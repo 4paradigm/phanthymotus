@@ -56,6 +56,14 @@ class Config:
     second_opinion_model: str = ""
     max_diff_lines: int = 3000
     llm_max_tokens: int = 32000
+    # Sent as `reasoning_effort` ("low" | "medium" | "high") when set; empty
+    # leaves the gateway's default, which for Claude is its maximum thinking.
+    llm_reasoning_effort: str = ""
+    # Whether a bare `/request_bot_review` also runs the tests and the LLM
+    # review. Off: it builds, and `review` asks for the rest — most triggers are
+    # authors iterating on a build, and a 10-minute review on each of them is
+    # what kept the queue 30 deep.
+    review_by_default: bool = False
     # Hosts fetch_doc may read (comma-separated in DOC_FETCH_HOSTS). Empty means
     # doc_tools.DEFAULT_DOC_HOSTS.
     doc_fetch_hosts: tuple[str, ...] = ()
@@ -251,6 +259,8 @@ def load_config() -> Config:
         second_opinion_model=os.environ.get("SECOND_OPINION_MODEL", ""),
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
         llm_max_tokens=_env_int("LLM_MAX_TOKENS", 32000),
+        llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "").strip(),
+        review_by_default=_env_bool("REVIEW_BY_DEFAULT", False),
         doc_fetch_hosts=tuple(
             h.strip().lower() for h in os.environ.get("DOC_FETCH_HOSTS", "").split(",")
             if h.strip()

@@ -220,3 +220,97 @@ def test_prose_that_merely_mentions_the_trigger_is_not_a_trigger():
 def test_a_quoted_trigger_line_still_counts():
     body = "> /request_bot_review force jp61\n\n感谢审查。"
     assert parse(body)["perception_variants"] == ["6.1"]
+
+
+# ── build first, review on request ───────────────────────────────────────────
+
+import asyncio
+
+from agents.pr_review import trigger as trig
+from agents.pr_review.config import Config
+
+
+def test_review_token_is_parsed():
+    for spelling in ("review", "--review", "-r"):
+        assert parse_trigger_command(f"/request_bot_review {spelling}")["review"]
+    assert not parse_trigger_command("/request_bot_review")["review"]
+
+
+class FakeGH:
+    def __init__(self):
+        self.comments = []
+
+    async def add_reaction(self, *a):
+        pass
+
+    async def get_pr(self, repo, n):
+        return {"state": "open", "head": {"sha": "a" * 40, "ref": "b"},
+                "base": {"ref": "main"}, "title": "t", "body": "", "user": {"login": "u"}}
+
+    async def post_comment(self, repo, n, body):
+        self.comments.append(body)
+        return 1
+
+
+class FakeQueue:
+    def __init__(self):
+        self.jobs = []
+
+    def has_pending_job(self, *a):
+        return False
+
+    async def enqueue(self, job):
+        self.jobs.append(job)
+
+
+class FakeStore:
+    def __init__(self, prior):
+        self.prior = prior
+
+    async def find_jobs_for_commit(self, *a):
+        return self.prior
+
+
+def make(body, prior=(), cfg=None):
+    q = FakeQueue()
+    cfg = cfg or Config(repo_names=("4paradigm/phanthymotus-driver",))
+    asyncio.run(trig.create_job_from_comment(
+        "4paradigm/phanthymotus-driver", 7, 1, body, "u", cfg, FakeGH(), q,
+        FakeStore(list(prior)), source="poll"))
+    return q.jobs[0] if q.jobs else None
+
+
+def test_bare_trigger_only_builds():
+    job = make("/request_bot_review")
+    assert job.build_only and job.skip_tests
+
+
+def test_review_runs_tests_and_review():
+    job = make("/request_bot_review review")
+    assert not job.build_only and not job.skip_tests
+
+
+def test_skip_build_still_means_review():
+    job = make("/request_bot_review skip-build")
+    assert job.skip_build and not job.build_only
+
+
+def test_review_by_default_flag():
+    job = make("/request_bot_review", cfg=Config(
+        repo_names=("4paradigm/phanthymotus-driver",), review_by_default=True))
+    assert not job.build_only
+
+
+def test_build_only_prior_does_not_block_a_review():
+    built = {"status": "review_done", "finished_at": 1, "options": {"build_only": True}}
+    assert make("/request_bot_review review", prior=[built]) is not None
+    assert make("/request_bot_review", prior=[built]) is None
+    reviewed = {"status": "review_done", "finished_at": 1, "options": {"build_only": False}}
+    assert make("/request_bot_review review", prior=[reviewed]) is None
+
+
+def test_build_only_next_step_comment_asks_for_results_then_review():
+    from agents.pr_review.comments import format_review_next_step
+    body = format_review_next_step("a" * 40)
+    assert "测试结果" in body and "/request_bot_review review" in body
+    assert "aaaaaaa" in body

@@ -515,6 +515,26 @@ Once this PR is approved, the version becomes installable from the web console.
     return out
 
 
+def format_review_next_step(head_sha: str) -> str:
+    """Closing comment for a build-only job: test it, report it, then ask for review."""
+    return f"""{BOT_MARKER}
+## PR Review Agent — 下一步
+
+`{head_sha[:7]}` 已完成构建，本次**没有**运行测试和代码评审。
+
+如果你用上面的镜像在真机上测试成功了：
+
+1. 在本 PR 里评论你的测试结果：在哪台机器上测的、测了什么、结果如何（日志、截图或视频都可以）。
+2. 然后评论下面这条命令，运行测试用例和代码评审：
+
+```
+/request_bot_review review
+```
+
+评审会把你的真机测试结果作为依据之一；会动硬件的改动，没有真机结果通常不能合并。
+"""
+
+
 def format_no_build_needed(head_sha: str) -> str:
     """No buildable changes detected — proceeding straight to review."""
     return f"""{BOT_MARKER}
@@ -818,7 +838,11 @@ def format_help_message() -> str:
 ```
 /request_bot_review
 ```
-Triggers a full build and review of the current PR head commit.
+Builds the current PR head commit and posts the image references. It does not
+run the tests or the code review — ask for those with `review`:
+```
+/request_bot_review review
+```
 
 ### Options
 
@@ -832,19 +856,25 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review force
   ```
 
+- **`review`** — Also run the test suites and the code review (slow: several
+  minutes per PR). Combine with anything below, e.g. `review force`.
+  ```
+  /request_bot_review review
+  ```
+
 - **`skip-build`** — Skip the build step, only run the review (requires cached build)
   ```
   /request_bot_review skip-build
   ```
 
-- **`build-only`** — Only build, skip the review step
+- **`build-only`** — Only build (the default; kept for old habits)
   ```
   /request_bot_review build-only
   ```
 
-- **`skip-tests`** — Skip running `agent-core/tests` / `perception/tests` /
-  `actucore/tests` in the images this job builds. They run by default, do not
-  block the review, and are fed to the reviewer as context.
+- **`skip-tests`** — With `review`, skip the test suites (agent-core,
+  perception, actucore and the driver's own tests) that otherwise run in the
+  images this job builds and are fed to the reviewer as context.
   ```
   /request_bot_review skip-tests
   ```
