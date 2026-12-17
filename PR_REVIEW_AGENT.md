@@ -507,9 +507,13 @@ four minutes under qemu; its one failure passed alone on both the PR and main.
 from `DEPLOY_APPROVAL_AUTHORS`) is summarised into the system message, so the
 real-machine rule can be checked against the record rather than the PR text.
 
-**Throughput and restarts.** `MAX_CONCURRENT_JOBS` (4) bounds jobs and
-`MAX_CONCURRENT_BUILDS` (2) bounds builds and test runs inside them, so jobs
-waiting on the LLM do not hold the docker daemon. A stop leaves queued jobs
+**Throughput and restarts.** `MAX_CONCURRENT_JOBS` (8) bounds jobs,
+`MAX_CONCURRENT_BUILDS` (1) bounds builds and `MAX_CONCURRENT_TESTS` (3) test
+runs, each counted separately, so jobs waiting on the LLM do not hold the docker
+daemon. The build host is also a Kubernetes node serving production pods with
+~7 GB free; on 12-15, two-wide qemu builds coincided with 500+ global OOM kills
+there (nginx, next-server, coredns, CSI). Test containers are capped at
+`TEST_MEMORY_LIMIT` (4g) — a ceiling, not a reservation. A stop leaves queued jobs
 queued and the next start runs them again (`JobQueue.restore`); only jobs that
 had started are closed out as interrupted.
 

@@ -67,3 +67,14 @@ def test_claude_code_only_rejection_takes_the_fallback():
     assert is_refusal('HTTP 400: {"error":{"message":"This service only accepts '
                       'requests from Claude Code. Please use Claude Code. '
                       '本服务仅支持 Claude Code 客户端，请使用 Claude Code 访问。"}}')
+
+
+def test_builds_and_tests_have_separate_slots():
+    from agents.pr_review import worker
+    from agents.pr_review.config import Config
+    worker._build_slots = worker._test_slots = None
+    cfg = Config(max_concurrent_builds=1, max_concurrent_tests=3)
+    assert worker._build_slot(cfg)._value == 1
+    assert worker._test_slot(cfg)._value == 3
+    assert worker._build_slot(cfg) is not worker._test_slot(cfg)
+    worker._build_slots = worker._test_slots = None

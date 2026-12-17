@@ -182,9 +182,12 @@ async def run_job(
 # ── The pipeline itself ────────────────────────────────────────────────────────
 
 
-# Bounds builds and test runs across all workers (see Config.max_concurrent_builds).
-# Created on first use so it binds to the running event loop.
+# Bound builds and test runs across all workers, separately: a qemu build of
+# perception takes several GB and every core it can get, a test container a few
+# hundred MB and one core (see Config). Created on first use so they bind to the
+# running event loop.
 _build_slots: asyncio.Semaphore | None = None
+_test_slots: asyncio.Semaphore | None = None
 
 
 def _build_slot(config) -> asyncio.Semaphore:
@@ -192,6 +195,13 @@ def _build_slot(config) -> asyncio.Semaphore:
     if _build_slots is None:
         _build_slots = asyncio.Semaphore(max(1, config.max_concurrent_builds))
     return _build_slots
+
+
+def _test_slot(config) -> asyncio.Semaphore:
+    global _test_slots
+    if _test_slots is None:
+        _test_slots = asyncio.Semaphore(max(1, config.max_concurrent_tests))
+    return _test_slots
 
 
 async def _run_once(
@@ -284,7 +294,7 @@ async def _run_once(
         # Tests run before the build-failure return, so a job where core built
         # and perception did not still gets core's suite. plan_suites only
         # picks components whose own build succeeded.
-        async with _build_slot(config):
+        async with _test_slot(config):
             test_results = await _run_tests(job, results, worktree, config, store,
                                             changed_files)
         if any(t.status not in (None, "skipped") for t in test_results):

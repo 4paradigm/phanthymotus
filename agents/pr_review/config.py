@@ -81,11 +81,16 @@ class Config:
     deploy_approval_authors: tuple[str, ...] = ("4pd-pr-assistant",)
 
     # Worker
-    max_concurrent_jobs: int = 4
-    # Builds and test runs at once, independent of max_concurrent_jobs. A job is
-    # mostly waiting on the LLM, so jobs can run wider than the docker daemon
-    # and the disk can take ~16 GB perception builds.
-    max_concurrent_builds: int = 2
+    max_concurrent_jobs: int = 8
+    # Builds at once, independent of max_concurrent_jobs. A job is mostly
+    # waiting on the LLM, so jobs run wider than builds. One, because the build
+    # host is also a Kubernetes node serving production pods with ~7 GB free:
+    # on 12-15 qemu builds at two-wide coincided with 500+ global OOM kills
+    # (nginx, next-server, coredns, CSI).
+    max_concurrent_builds: int = 1
+    # Test runs at once, counted apart from builds: a test container is a few
+    # hundred MB and one core (675 kuavo5-w tests peaked near 500 MB).
+    max_concurrent_tests: int = 3
     # What actually bounds a build: time since its last line of output. A live
     # docker build prints constantly (buildx progress, compiler lines, layer
     # exports); a wedged one prints nothing. Slowness is not a hang — bounding
@@ -148,7 +153,7 @@ class Config:
     # A VPC host should set TEST_PYPI_INDEX to the mirror for speed; tester.py
     # falls back to pypi.org if the configured index fails.
     test_pypi_index: str = "https://pypi.org/simple/"
-    test_memory_limit: str = "8g"
+    test_memory_limit: str = "4g"
     test_max_reported_failures: int = 5
     test_context_max_chars: int = 3000
 
@@ -259,8 +264,9 @@ def load_config() -> Config:
         pr_context_max_comments=_env_int("PR_CONTEXT_MAX_COMMENTS", 20),
         deploy_approval_authors=tuple(a.lower() for a in _env_csv(
             "DEPLOY_APPROVAL_AUTHORS", ("4pd-pr-assistant",))),
-        max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 4),
-        max_concurrent_builds=_env_int("MAX_CONCURRENT_BUILDS", 2),
+        max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 8),
+        max_concurrent_builds=_env_int("MAX_CONCURRENT_BUILDS", 1),
+        max_concurrent_tests=_env_int("MAX_CONCURRENT_TESTS", 3),
         build_idle_timeout_seconds=_env_int("BUILD_IDLE_TIMEOUT_SECONDS", 600),
         build_timeout_seconds=_env_int("BUILD_TIMEOUT_SECONDS", 7200),
         job_timeout_seconds=_env_int("JOB_TIMEOUT_SECONDS", 14400),
@@ -279,7 +285,7 @@ def load_config() -> Config:
             "TEST_PYTEST_SPEC", "pytest==8.3.4 pytest-asyncio"
         ),
         test_pypi_index=os.environ.get("TEST_PYPI_INDEX", "https://pypi.org/simple/"),
-        test_memory_limit=os.environ.get("TEST_MEMORY_LIMIT", "8g"),
+        test_memory_limit=os.environ.get("TEST_MEMORY_LIMIT", "4g"),
         test_max_reported_failures=_env_int("TEST_MAX_REPORTED_FAILURES", 5),
         test_context_max_chars=_env_int("TEST_CONTEXT_MAX_CHARS", 3000),
         host=os.environ.get("HOST", "0.0.0.0"),
