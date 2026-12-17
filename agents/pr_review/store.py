@@ -23,6 +23,7 @@ import logging
 import shutil
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import BuildResult, ReviewJob, TestResult
@@ -710,12 +711,14 @@ class JobStore:
             cursor = conn.execute(
                 """UPDATE jobs
                    SET status = ?, error = ?, finished_at = ?
-                   WHERE status IN (?, ?, ?)""",
+                   WHERE status IN (?, ?)""",
                 (
                     "cancelled",
                     "Interrupted by an unclean agent shutdown",
                     time.time(),
-                    "queued", "running", "retrying",
+                    # Not "queued": a job that never started is restored and
+                    # run by the next start (JobQueue.restore).
+                    "running", "retrying",
                 ),
             )
             conn.commit()
@@ -725,6 +728,48 @@ class JobStore:
         if n:
             logger.warning(f"Reconciled {n} orphaned job(s) from a previous run")
         return n
+
+    async def queued_jobs(self) -> list[ReviewJob]:
+        """Jobs left queued by the previous run, as jobs that can run again."""
+        return await asyncio.to_thread(self._queued_jobs_sync)
+
+    def _queued_jobs_sync(self) -> list[ReviewJob]:
+        conn = self._connect()
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = ? ORDER BY created_at",
+                ("queued",),
+            ).fetchall()
+        finally:
+            conn.close()
+        jobs = []
+        for r in rows:
+            try:
+                jobs.append(ReviewJob(
+                    id=r["id"],
+                    repo_full_name=r["repo"],
+                    pr_number=r["pr_number"],
+                    pr_head_sha=r["head_sha"],
+                    pr_head_ref=r["head_ref"] or "",
+                    pr_base_ref=r["base_ref"] or "main",
+                    comment_id=0,
+                    requester=r["requester"] or "",
+                    source=r["source"] or "poll",
+                    pr_author=_col(r, "pr_author", "") or "",
+                    pr_title=_col(r, "pr_title", "") or "",
+                    pr_body=_col(r, "pr_body", "") or "",
+                    skip_build=bool(r["skip_build"]),
+                    build_only=bool(r["build_only"]),
+                    skip_tests=bool(_col(r, "skip_tests", 0)),
+                    force_targets=_load_json(r["force_targets"], []),
+                    perception_variants=_load_json(
+                        _col(r, "perception_variants", ""), []),
+                    created_at=datetime.fromtimestamp(r["created_at"], timezone.utc),
+                ))
+            except Exception as e:
+                logger.warning(f"Cannot restore queued job {r['id']}: {e}")
+        return jobs
 
     async def prune(self, days: int) -> int:
         return await asyncio.to_thread(self._prune_sync, days)

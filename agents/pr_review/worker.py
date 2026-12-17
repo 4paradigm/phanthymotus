@@ -182,6 +182,18 @@ async def run_job(
 # ── The pipeline itself ────────────────────────────────────────────────────────
 
 
+# Bounds builds and test runs across all workers (see Config.max_concurrent_builds).
+# Created on first use so it binds to the running event loop.
+_build_slots: asyncio.Semaphore | None = None
+
+
+def _build_slot(config) -> asyncio.Semaphore:
+    global _build_slots
+    if _build_slots is None:
+        _build_slots = asyncio.Semaphore(max(1, config.max_concurrent_builds))
+    return _build_slots
+
+
 async def _run_once(
     job: ReviewJob,
     config: Config,
@@ -251,7 +263,8 @@ async def _run_once(
             ),
         )
 
-        results = await _execute_builds(job, plan, worktree, config, store)
+        async with _build_slot(config):
+            results = await _execute_builds(job, plan, worktree, config, store)
         job.build_results = results
         await store.save_job(job)
 
@@ -271,7 +284,8 @@ async def _run_once(
         # Tests run before the build-failure return, so a job where core built
         # and perception did not still gets core's suite. plan_suites only
         # picks components whose own build succeeded.
-        test_results = await _run_tests(job, results, worktree, config, store)
+        async with _build_slot(config):
+            test_results = await _run_tests(job, results, worktree, config, store)
         if any(t.status not in (None, "skipped") for t in test_results):
             await _post(
                 job, github_client,
