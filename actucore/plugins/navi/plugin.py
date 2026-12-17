@@ -3139,7 +3139,7 @@ class NaviPlugin:
             if place_route:
                 match_ms = self._map_pose["last_match_stamp_ms"]
                 pose_ms = self._map_pose.get("stamp_ms") or match_ms
-                obs_ms = min(self._map_pose_received_ms, depth_ms)
+                obs_ms = min(self._map_pose_received_ms, safety_ms)
                 pose_age = self._map_pose.get("pose_age_ms")
                 match_age = self._map_pose.get("match_age_ms")
                 if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
@@ -3158,7 +3158,7 @@ class NaviPlugin:
                 # Expensive sweep checks must not extend the original command lease
                 # or authorize a turn from a limiter baseline the watchdog has reset.
                 nominal_deadline = int(now * 1000) + ttl_ms
-                deadline = min(match_deadline, depth_ms + int(depth_age), nominal_deadline)
+                deadline = min(match_deadline, safety_ms + int(depth_age), nominal_deadline)
                 remaining_ms = deadline - sent_ms
                 twist = tuple(decision.values[i] for i in (0, 1, 5))
                 steps, _ = self._next_limiter_steps(twist, now, remaining_ms < ttl_ms)
