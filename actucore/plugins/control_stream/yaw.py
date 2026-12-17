@@ -59,10 +59,27 @@ def validate(d):
             return low
         return value
 
-    bound("max_hz", 10, default=10)
-    bound("watchdog_ms", 150, 500)
+    # max_hz is the driver's own pace ceiling, not a floor to meet. A chassis
+    # that can only be commanded at 5 Hz is the *stricter* robot — rejecting
+    # its declaration only teaches integrators to overdeclare. Adopt it and
+    # compute ttl at the adopted pace so a command never outlives a period at
+    # that rate; anything above the card's own 10 Hz changes nothing.
+    declared_hz = rate.get("max_hz")
+    if declared_hz is None:
+        hz = 10.
+    elif not number(declared_hz) or declared_hz <= 0:
+        errors.append(f"max_hz={declared_hz!r}, expected a positive number")
+        hz = 10.
+    else:
+        hz = min(10., float(declared_hz))
+
+    # The watchdog must outlast one command period at the adopted rate, or the
+    # driver stops executing between commands and the stream starves. Stricter
+    # (smaller) declarations are adopted — ttl_ms already caps the command ttl
+    # at the watchdog, so a large claim costs nothing.
+    bound("watchdog_ms", math.ceil(1000. / hz))
     age = bound("max_obs_age_ms", 1, default=250)
     ttl = bound("max_command_ttl_ms", 100, default=200)
     if errors:
         raise ValueError("; ".join(errors))
-    return YawLimits(cap, floor, min(.04, delta), min(int(ttl), ttl_ms(10, d)), min(250, age) / 1000)
+    return YawLimits(cap, floor, min(.04, delta), min(int(ttl), ttl_ms(hz, d)), min(250, age) / 1000)

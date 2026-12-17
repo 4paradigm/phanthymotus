@@ -25,7 +25,9 @@ class TurnBinder:
             e = json.loads(msg.data)
             ts, epoch = e["timestamp"], e["track_epoch"]
             if (e["schema"] != "motus.visible_speaker/1" or not number(ts)
-                    or not 0 <= time.time() - ts <= .5 or not isinstance(epoch, str)
+                    # .05 earliness tolerates a producer clock slightly fast;
+                    # zero tolerance would drop every such frame.
+                    or not -.05 <= time.time() - ts <= .5 or not isinstance(epoch, str)
                     or len(epoch) != 32 or any(c not in "0123456789abcdef" for c in epoch)):
                 return
             reason = e["reason"]

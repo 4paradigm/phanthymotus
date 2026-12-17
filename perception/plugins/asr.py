@@ -659,7 +659,7 @@ def _asr_topics_in(audio_topic="", direction_topic="", visual_topic=""):
             {"topic": direction_topic, "format": "sensor/sound-direction",
              "desc": "sound direction input"},
             {"topic": visual_topic, "format": "data/json", "schema": VISIBLE_SCHEMA,
-             "desc": VISIBLE_SCHEMA, "optional": True}]
+             "desc": VISIBLE_SCHEMA}]
 
 
 _ASR_PUB_QOS = QoSProfile(
@@ -790,7 +790,7 @@ TOOLS = [
         "topic_in":  [{"format": AUDIO_FORMAT, "desc": "mic audio input"},
                       {"format": "sensor/sound-direction", "desc": "sound direction input"},
                       {"format": "data/json", "schema": VISIBLE_SCHEMA,
-                       "desc": VISIBLE_SCHEMA, "optional": True}],
+                       "desc": VISIBLE_SCHEMA}],
         # 两条输出。第二条是未触发唤醒词的话语，带 priority 0 —— 它**不会自动流
         # 到 LLM**：agent-core 订阅的是画布上连进 decision_core 入口的 topic
         # （api/mcp_manage.py 的 all_topics 来自那次 start 调用的参数），不是这里
@@ -1582,7 +1582,7 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
             capture_history.popleft()
         vad.accept_waveform(float_samples)
 
-        # Detect speech onset → notify main thread for on_hearing hook
+        # Detect speech onset → notify main thread (dialogue session tracking)
         _is_speaking = vad.is_speech_detected()
         if _is_speaking and not _was_speaking:
             result_q.put(("speech_start", ts, ts))
@@ -2380,22 +2380,8 @@ class _ASRNode(Node):
                         # transcribed and judged by its own start time.
                         with self._dialogue_lock:
                             self._dialogue.on_speech_start(float(item[1]))
-                    try:
-                        import urllib.request as _urllib_req
-                        import json as _json_hook
-                        _hook_req = _urllib_req.Request(
-                            "https://localhost:15678/api/hooks/fire",
-                            data=_json_hook.dumps({"hook": "on_hearing"}).encode(),
-                            headers={"Content-Type": "application/json"},
-                            method="POST"
-                        )
-                        import ssl as _ssl
-                        _ctx = _ssl.create_default_context()
-                        _ctx.check_hostname = False
-                        _ctx.verify_mode = _ssl.CERT_NONE
-                        _urllib_req.urlopen(_hook_req, timeout=2, context=_ctx)
-                    except Exception as _he:
-                        log.debug(f"[asr] fire on_hearing failed: {_he}")
+                    # on_hearing 由 agent-core（collector）按前景/回声门控触发；
+                    # 这里再发一次会让 LED/表情闪两下，且绕过那个门控。
                     continue
                 utterance, start_ts, end_ts = item[:3]
                 # Fourth element since speaker recognition: how many leading

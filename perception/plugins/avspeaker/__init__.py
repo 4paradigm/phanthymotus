@@ -62,13 +62,16 @@ class Inputs:
                     if (obj["schema"] != PLAYBACK_SCHEMA or obj.get("unit", "s16") != "s16"
                             or type(value) not in (int, float)
                             or type(stamp) not in (int, float) or not 0 <= value <= 32768
-                            or not 0 <= time.time() - stamp <= .3):
+                            # .05 earliness: a producer clock 30 ms fast must
+                            # not drop 100% of frames (0 tolerance rejects any
+                            # positive offset).
+                            or not -.05 <= time.time() - stamp <= .3):
                         raise ValueError()
                     self.levels.append((stamp, value))
                     return
                 ts = msg.header.stamp
                 stamp = ts.sec + ts.nanosec * 1e-9
-                if not 0 <= time.time() - stamp <= .3:
+                if not -.05 <= time.time() - stamp <= .3:
                     raise ValueError()
                 if role == "audio":
                     if msg.format != "audio/pcm-16k" or not 0 < len(msg.data) <= 6400 or len(msg.data) % 2:
@@ -94,7 +97,7 @@ class Inputs:
                 return None
             stamp, jpeg = self.video
             end = self.audio[-1][0]
-            if not (0 <= now - stamp < .20 and 0 <= now - end < .11 and abs(end-stamp) < .1):
+            if not (-.05 <= now - stamp < .20 and -.05 <= now - end < .11 and abs(end-stamp) < .1):
                 return None
             if self.reference and (not self.levels or abs(end-self.levels[-1][0]) > .07):
                 return None
@@ -195,7 +198,7 @@ class AVSpeakerPlugin:
                 proc.stdin.write(json.dumps([stamp, len(jpeg), playback]).encode()+b"\n"+pcm+jpeg)
                 proc.stdin.flush()
                 result = json.loads(proc.stdout.readline())
-                if done.is_set() or not 0 <= time.time() - observed <= .25:
+                if done.is_set() or not -.05 <= time.time() - observed <= .25:
                     continue
                 event = dict(result, schema=SCHEMA, timestamp=observed, reference=inputs.reference,
                              track_epoch=epoch)

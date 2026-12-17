@@ -1,4 +1,10 @@
-"""Shared ACP transport for actuator completion callbacks."""
+"""Shared ACP transport for actuator completion callbacks.
+
+AGENT_CORE_URL must be a loopback host (localhost / 127.0.0.1 / ::1): only
+then is Agent Core's self-signed certificate accepted below. A LAN hostname
+fails the TLS handshake and burns the whole ACP timeout instead of failing
+fast with a readable cause.
+"""
 import json
 import os
 import ssl
