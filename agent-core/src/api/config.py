@@ -1303,17 +1303,15 @@ async def _do_start_project_impl():
         tool_name = card.get('toolName', '')
         card_id = card.get('id', '')
         verify_route = None
-        typed = False
-        if tool_name == 'vla':
-            schema = find_tool(card.get('mcpId', ''), tool_name).get('inputSchema')
-            properties = schema.get('properties') if isinstance(schema, dict) else None
-            typed = isinstance(properties, dict) and 'input_bindings' in properties
+        schema = (find_tool(card.get('mcpId', ''), tool_name) or {}).get('inputSchema')
+        properties = schema.get('properties') if isinstance(schema, dict) else None
+        typed = isinstance(properties, dict) and 'input_bindings' in properties
         try:
             if card_id in to_servo:
                 command, feedback = to_servo[card_id]
                 if card_id in topic_errors:
                     raise ValueError(topic_errors[card_id])
-                if not _exclusive_command_link(command):
+                if card_id not in continuous_feedback and not _exclusive_command_link(command):
                     raise ValueError('VLA/Servo 反馈环的指令连线不唯一')
                 # Legacy shared rows can carry instance fields, but cannot authorize early Servo start.
                 servo_key = f'tool_config:{card.get("mcpId", "")}:{tool_name}'
@@ -1330,7 +1328,7 @@ async def _do_start_project_impl():
                 command, _ = to_vla[card_id]
                 if command['toCardId'] not in verified_servos:
                     raise ValueError('Servo 尚未启动并确认输入，不能启动 VLA')
-                if not _exclusive_command_link(command):
+                if command['toCardId'] not in continuous_feedback and not _exclusive_command_link(command):
                     raise ValueError('VLA/Servo 反馈环的指令连线不唯一')
 
                 def verify_route(info):
@@ -1394,8 +1392,9 @@ async def _do_start_project_impl():
 # 进程的线程把 GIL 饿死、容器正在重启）会让停止永远挂着。容器内实测：
 # `timeout=None` 对着一个只 accept 不回的端口 25 秒仍未返回；给 5 秒则 5.3 秒失败。
 STOP_CARD_TIMEOUT_S = 5.0
-# 反馈环下游可能仍在收尾已接纳的动作块、释放控制权，不能只等普通卡的 5 秒。
-# stop 与确认 idle 的轮询共用这 18 秒，不是每次 info 各给 18 秒。
+# 18 秒是保守工程估算（estimated），尚未在真机上实测收敛，待实测后校准。
+# 相比普通卡的 5 秒，为下游 Servo 收尾在途动作块、减速停稳、释放底层控制权留出余量。
+# stop 和轮询确认 idle 的多轮 RPC 共用这 18 秒，不是每次 info 各给 18 秒。
 STOP_SERVO_TIMEOUT_S = 18.0
 
 

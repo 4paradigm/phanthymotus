@@ -44,6 +44,18 @@ def _mcp_server(actucore):
     (('vla', 'servo'), 'second-source'),
 ])
 def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path, save_order, case):
+    _run_canvas(monkeypatch, tmp_path, save_order, case, 'sync_chunk')
+
+
+@pytest.mark.parametrize('mode', [None, 'continuous', 'sync_chunk'])
+@pytest.mark.parametrize('case', ['extra-target', 'second-source', 'unregistered-tap'])
+def test_nonexclusive_feedback(monkeypatch, tmp_path, mode, case):
+    # Ordinary cycles keep layout order. The unregistered tap still forms a direct feedback pair.
+    order = ('vla', 'recorder', 'servo') if case == 'unregistered-tap' else ('servo', 'vla')
+    _run_canvas(monkeypatch, tmp_path, order, case, mode)
+
+
+def _run_canvas(monkeypatch, tmp_path, save_order, case, mode):
     root = Path(__file__).resolve().parents[2]
     for path in ('agent-core/src', 'actucore', 'perception/utils'):
         monkeypatch.syspath_prepend(str(root / path))
@@ -94,7 +106,9 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 camera_keys=['top_rgb', 'wrist_rgb'])
     budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
                   max_exec_steps=20, chunk_deadline_ms=15000)
-    positive = case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth', 'recorder-tap', 'servo-ready'}
+    continuous = mode != 'sync_chunk'
+    positive = continuous or case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth',
+                                      'recorder-tap', 'servo-ready'}
     servo_state = {'servo-ready': 'ready', 'servo-paused': 'paused'}.get(case, 'running')
     missing_instance_confirm = case in {'no-confirmation', 'shared-confirmation'}
     initial_topic = '/fixture/registered'
@@ -114,8 +128,11 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                   for key, topic in views.items()}
     shared = dict(provider='vla_cloud', endpoint='http://inference.invalid', cloud_model_name='eight-axis-fixture',
                   timeout_ms=5000, action_space='joint_position')
-    instance = dict(execution_mode='sync_chunk', sync_chunk={**budget, 'exec_steps': 10},
-                    rate_hz=14, camera_map=camera_map)
+    instance = dict(rate_hz=14, camera_map=camera_map)
+    if mode is not None:
+        instance['execution_mode'] = mode
+    if not continuous:
+        instance['sync_chunk'] = {**budget, 'exec_steps': 10}
     if case != 'registered-topic':
         instance['topic'] = '' if case == 'blank-topic' else command
 
@@ -202,6 +219,8 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
             return {'state': 'idle' if action == 'stop' else 'running'}
         if tool == 'teleop':
             return {'topic_out': [dict(topic=command, format='control/joint')]}
+        if tool == 'mirror':
+            return {'control_interface': descriptor}
         topic = views[tool]
         return {'topic_out': [dict(topic=topic, format=formats[tool])],
                 'camera_info': [dict(schema='motus.camera/1', topic=topic, id=camera_map[topic]['camera_id'])]}
@@ -221,14 +240,17 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
 
     connections = [wire(key, 'vla', topic, formats[key], '3' if formats[key] == 'image/depth-zlib' else '0')
                    for key, topic in views.items()]
-    # The invalid-control cases keep resolvable edge snapshots so they cannot
-    # pass merely because the legacy cold-start fallback could not find a topic.
-    extra_control = case in {'missing-sink', 'second-source'}
+    # Ordinary cycles need resolvable snapshots to exercise negotiation rather than missing topics.
+    extra_control = case in {'missing-sink', 'second-source', 'extra-target'}
     connections += [wire('servo', 'vla', state if extra_control else '', 'state/joint', '1'),
                     wire('vla', 'servo', command if extra_control else '/stale/canvas/command',
                          'control/joint')]
     if case == 'missing-sink':
         connections.append(wire('vla', 'missing', command, 'control/joint'))
+    elif case == 'extra-target':
+        cards.append(dict(id='fixture-mirror', mcpId='fixture', toolName='mirror',
+                          topicIn=[{'format': 'control/joint'}]))
+        connections.append(wire('vla', 'mirror', command, 'control/joint'))
     elif case == 'second-source':
         cards.append(dict(id='fixture-teleop', mcpId='fixture', toolName='teleop'))
         connections.append(wire('teleop', 'servo', command, 'control/joint'))
@@ -280,10 +302,13 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
 
     try:
         with _mcp_server(actucore) as url:
-            tools = [*bundle.get_all_tools(), servo_tool, recorder_tool]
+            tools = [*bundle.get_all_tools(), servo_tool]
+            if case != 'unregistered-tap':
+                tools.append(recorder_tool)
             config.main['services'] = {'mcp': [dict(id='fixture', url=url, tools=tools)]}
             info = asyncio.run(save_and_start())
         assert all('confirm_motion' not in args for args in servo_starts)
+        plain = {k: v for k, v in descriptor.items() if k != 'sync_chunk'}
         if not positive:
             assert not config.main['core']['project_running']
             assert not subscriptions and not infer_timeouts and not publisher_topics
@@ -295,6 +320,8 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 assert not starts and not provider_args
                 if case == 'shared-confirmation':
                     assert not servo_configs and not servo_starts
+            elif case == 'unregistered-tap':
+                assert not servo_starts and not starts and not provider_args
             elif case in {'wrong-live-input', 'servo-paused'}:
                 assert lifecycle == ['servo-start', 'servo-live']
                 assert not starts and not provider_args
@@ -302,17 +329,18 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                     assert servo_input is None and not graph.keys() & feedback.keys()
             else:
                 invalid_start, = starts
-                assert invalid_start['control_interface'] == {k: v for k, v in descriptor.items() if k != 'sync_chunk'}
+                assert invalid_start['control_interface'] == plain
+                assert 'motus.sync_chunk/1' in card.dispatch('info', {})['error']
             return
         expected_lifecycle = ['servo-start', 'servo-live', 'vla-start']
-        if case == 'recorder-tap':
+        if case in {'recorder-tap', 'unregistered-tap'}:
             expected_lifecycle.append('recorder-start')
             assert recorder_inputs == [command, state]
         assert lifecycle == expected_lifecycle
         assert servo_configs == [dict(action='config', instance_id='fixture-servo', confirm_motion=True)]
         assert servo_input == command
         start, = starts
-        assert start['control_interface'] == descriptor
+        assert start['control_interface'] == (plain if continuous else descriptor)
         assert start['instance_id'] == 'fixture-vla'
         assert start['input_topics'] == [*views.values(), state]
         assert start['input_bindings'] == [
@@ -322,13 +350,18 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
         assert {topic: info['id'] for topic, info in start['camera_info'].items()} == {
             topic: item['camera_id'] for topic, item in camera_map.items()}
         received_desc, received_cfg = provider_args[0]
-        assert received_desc == descriptor
+        assert received_desc == start['control_interface']
         expected_config = {**shared, **instance}
         assert {key: received_cfg[key] for key in expected_config} == expected_config
-        assert infer_timeouts == [5000]
-        assert set(subscriptions) == {*views.values(), state, ready, receipt}
-        assert card._sync.options == dict(**budget, exec_steps=10, dof=8, chunk_size=50,
-                                          ready_topic=ready, receipt_topic=receipt, watchdog_ms=500)
+        assert info['execution_mode'] == (mode or 'continuous')
+        if continuous:
+            assert card._sync is None and not infer_timeouts
+            assert set(subscriptions) == {*views.values(), state}
+        else:
+            assert infer_timeouts == [5000]
+            assert set(subscriptions) == {*views.values(), state, ready, receipt}
+            assert card._sync.options == dict(**budget, exec_steps=10, dof=8, chunk_size=50,
+                                              ready_topic=ready, receipt_topic=receipt, watchdog_ms=500)
         assert info['state'] == 'paused'
         assert info['rate_hz'] == 14
         assert info['topic'] == command and publisher_topics == [command]

@@ -42,7 +42,12 @@ Driver 的 `control_interface.sync_chunk` 为同一组上限，并显式声明 `
 | VLA 回执检查 | 5 秒 | 前两步均成功后，确认 `session_id`、`generation` 未变且 `sync_lease_pending` 为 `false`。 |
 | VLA `stop` | 5 秒 | 仅当前三步均成功才停止 VLA；否则报告失败并保留回执订阅。 |
 
-画布上只删除 Servo、保留 VLA 时，不走上述四阶段成对停机流程；若未确认的租约超时（`sync_phase: blocked`），操作员须确认下游已停稳，待 VLA 暂停或停止且推理线程退出后，再显式调用 `reset_sync(confirm_stopped=true)`。
+`STOP_SERVO_TIMEOUT_S` 的 18 秒是保守工程估算（estimated），尚待真机实测校准。相比普通卡的 5 秒，额外余量用于 Servo 收尾在途动作块、减速停稳、释放底层控制权，以及通过多轮 RPC 轮询确认 `idle`。
+
+画布上只删除一端时，不走上述四阶段成对停机流程：
+
+- **删除 Servo、保留 VLA**：若未确认的租约超时（`sync_phase: blocked`），操作员须确认下游已停稳，待 VLA 暂停或停止且推理线程退出后，再显式调用 `reset_sync(confirm_stopped=true)`。
+- **删除 VLA、保留 Servo**：Core 仅对 VLA 执行普通 `stop`（5 秒预算），不确认终态回执。指令断流后，Servo 依靠自身的 TTL 和看门狗（watchdog）回落到安全保持，并在下次独立停启或建立新会话时清理旧状态。VLA 停止不代表设备已停稳。
 
 ## 四道返回门与块完成
 

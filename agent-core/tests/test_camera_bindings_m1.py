@@ -162,10 +162,13 @@ def test_ambiguous_sources_fail_before_sink_start(canvas, kind):
     assert 'sink' not in canvas.starts
 
 
-@pytest.mark.parametrize('tool,declared', [('vla', False), ('unrelated', True)])
-def test_old_cards_keep_topic_and_camera_passthrough_without_typed_bindings(canvas, tool, declared):
+@pytest.mark.parametrize('tool,declared', [('vla', False), ('navi', False), ('navi', True)])
+def test_typed_bindings_follow_input_schema_not_tool_name(canvas, tool, declared):
     canvas.sources['a'] = {'topic_out': [dict(port('/x'), camera_info=optics('/x', 'model-key'))],
                            'camera_info': [optics('/x', 'front')]}
     assert canvas.start([('a', 0)], tool, declared)
-    assert canvas.starts['sink'] == {'action': 'start', 'instance_id': 'sink', 'input_topic': '/x',
-                                    'camera_info': {'/x': optics('/x', 'front')}}
+    expected = {'action': 'start', 'instance_id': 'sink', 'input_topic': '/x',
+                'camera_info': {'/x': optics('/x', 'front')}}
+    if declared:
+        expected['input_bindings'] = [dict(port('/x'), camera_info=optics('/x', 'model-key'))]
+    assert canvas.starts['sink'] == expected
