@@ -354,3 +354,61 @@ def test_worker_crash_restarts_cleanly_and_bad_wav_is_rejected(tmp_path):
             adapter.transcribe(bad.getvalue())
     finally:
         adapter.release()
+
+
+@pytest.mark.parametrize("jp,has_compat", [("511", True), ("61", False)])
+def test_worker_env_exposes_private_cuda_runtime_for_jp5_and_jp6(
+    tmp_path, monkeypatch, jp, has_compat
+):
+    import subprocess
+    runtime = tmp_path / ("jp" + jp)
+    worker = runtime / "bin" / "qwen3_asr_worker"
+    worker.parent.mkdir(parents=True)
+    cuda_root = runtime / "cuda-runtime" / "usr" / "local" / "cuda-11.8"
+    compat_dir = cuda_root / "compat"
+    target_lib = cuda_root / "targets" / "aarch64-linux" / "lib"
+    target_lib.mkdir(parents=True)
+    if has_compat:
+        compat_dir.mkdir(parents=True)
+        (compat_dir / "libcuda.so.1").write_bytes(b"stub")
+
+    child_env_file = tmp_path / "child_env.json"
+    worker.write_text(
+        "#!/usr/bin/env python3\nimport json,os,pathlib\n"
+        f"pathlib.Path({str(child_env_file)!r}).write_text(json.dumps("
+        "{'ld_library_path':os.environ.get('LD_LIBRARY_PATH','')}))\n"
+        "print(json.dumps({'ready':True,'gpu':True}),flush=True)\n"
+    )
+    worker.chmod(0o755)
+
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/existing/lib")
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    seen_env = {}
+    real_popen = subprocess.Popen
+
+    def capture_popen(cmd, **kwargs):
+        seen_env.update(kwargs["env"])
+        launch_env = dict(kwargs["env"])
+        # Drop fake stub ELF before execing python3 so ld.so does not warn.
+        launch_env.pop("LD_PRELOAD", None)
+        kwargs["env"] = launch_env
+        return real_popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", capture_popen)
+    adapter = Qwen3ASRAdapter(str(tmp_path))
+    adapter._worker = worker
+    try:
+        adapter.prepare()
+    finally:
+        adapter.release()
+
+    ld_parts = seen_env["LD_LIBRARY_PATH"].split(":")
+    if has_compat:
+        assert ld_parts[:3] == [str(compat_dir), str(target_lib), "/existing/lib"]
+        assert seen_env["LD_PRELOAD"].split()[0] == str(compat_dir / "libcuda.so.1")
+    else:
+        assert ld_parts[:2] == [str(target_lib), "/existing/lib"]
+        assert str(compat_dir) not in ld_parts
+        assert "LD_PRELOAD" not in seen_env
+    child_ld = json.loads(child_env_file.read_text())["ld_library_path"].split(":")
+    assert child_ld == ld_parts
