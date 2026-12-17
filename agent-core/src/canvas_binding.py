@@ -34,9 +34,12 @@ def bound_libraries(sources: list[str]) -> tuple[str, ...]:
         topic = link.get('fromTopic')
         if not topic:
             ports = card.get('topicOut') or []
-            index = str(link.get('fromPortIdx', 0))
-            if index.isdecimal() and int(index) < len(ports):
-                topic = ports[int(index)].get('topic')
+            try:
+                index = int(link.get('fromPortIdx', 0))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= index < len(ports):
+                topic = ports[index].get('topic')
         source = f'dds:{topic}'
         if topic and source in targets:
             targets[source].add(core)

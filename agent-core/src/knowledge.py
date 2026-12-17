@@ -1,17 +1,23 @@
 """Per-card SQLite document store and local full-text retrieval."""
 
+import asyncio
 import hashlib
+import logging
 import re
 import sqlite3
 import unicodedata
 from contextlib import closing, contextmanager
+from itertools import islice
 from pathlib import Path
 
+import canvas_binding
 import config
 from knowledge_formats import pdf_pages, word_paragraphs
 
+log = logging.getLogger(__name__)
 MAX_DOCUMENTS = 128
 MAX_BYTES = 128 * 1024 * 1024
+MAX_PASSAGES = 4
 CHUNK_SIZE = 600
 OVERLAP = 60
 _CJK = r'\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff'
@@ -138,6 +144,29 @@ class KnowledgeStore:
         expression = ' OR '.join(f'"{term}"' for term in terms)
         with self._connect() as db:
             return [row[0] for row in db.execute(
-                'SELECT body FROM passages WHERE passages MATCH ? ORDER BY rank, rowid LIMIT 4',
-                (expression,),
+                'SELECT body FROM passages WHERE passages MATCH ? ORDER BY rank, rowid LIMIT ?',
+                (expression, MAX_PASSAGES),
             )]
+
+
+async def retrieve(sources: list[str], query: str) -> list[str] | None:
+    """None means no authorized binding. An empty list means no matches."""
+    libraries = canvas_binding.bound_libraries(sources)
+    if not libraries:
+        return None
+
+    def search() -> list[str]:
+        matches = []
+        for card_id in libraries:
+            try:
+                matches.append(KnowledgeStore(card_id).search(query))
+            except (sqlite3.Error, OSError):
+                log.exception('Cannot search RAG card %s', card_id)
+        # Interleave by rank, with one shared context budget across cards.
+        ordered = (hits[i] for i in range(MAX_PASSAGES) for hits in matches if i < len(hits))
+        return list(islice(ordered, MAX_PASSAGES))
+
+    passages = await asyncio.to_thread(search)
+    if libraries != canvas_binding.bound_libraries(sources):
+        return None
+    return passages

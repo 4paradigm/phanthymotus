@@ -661,9 +661,9 @@ import api.inspection
 app_api.include_router(api.inspection.router)
 
 import api.canvas
-app_api.include_router(api.canvas.router)
-
 import api.knowledge
+
+app_api.include_router(api.canvas.router)
 app_api.include_router(api.knowledge.router)
 
 import api.agent_definition

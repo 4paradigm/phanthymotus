@@ -44,8 +44,8 @@ def pdf_pages(data: bytes):
 
 
 def word_paragraphs(data: bytes):
-    from defusedxml.ElementTree import fromstring
     from defusedxml.common import DefusedXmlException
+    from defusedxml.ElementTree import fromstring
 
     try:
         with ZipFile(BytesIO(data)) as archive:

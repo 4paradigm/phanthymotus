@@ -4,13 +4,14 @@ client/__init__.py — LLM client singleton with unified usage tracking.
 All LLM calls should go through `client.call()` to ensure usage is recorded.
 """
 
-import client.llm
-import perf_log
-import llm_logger as _llm_logger
 from uuid import uuid4
 
+import llm_logger as _llm_logger
+import perf_log
+from client.llm import Client, log_request_body
+
 # Raw client instance (for direct access if needed)
-llm = client.llm.Client()
+llm = Client()
 
 
 def _get_logger_safely():
@@ -43,6 +44,7 @@ async def call(
     model_override: str | None = None,
     trace_id: str = '',
     caller_info: dict | None = None,
+    log_content: bool = True,
 ) -> dict:
     """Unified LLM call with automatic usage recording.
 
@@ -57,6 +59,7 @@ async def call(
             just this request (raises RoundReconsider) without ending the turn
         model_override: Optional model name override
         trace_id: Optional trace ID for usage attribution
+        log_content: Include request/response bodies in diagnostic logs.
         caller_info: Optional caller metadata {'agent_type': 'main_agent'|'subagent'}
 
     Returns:
@@ -72,20 +75,24 @@ async def call(
     # Log request. Diagnostics must never be able to stop the agent loop — a
     # corrupt JSONL file used to raise here and kill every turn before the HTTP
     # call was even attempted.
-    logger = _get_logger_safely()
+    logger = _get_logger_safely() if log_content else None
     if logger is not None:
         await _log_safely(
             logger.log_request(request_id, trace_id, caller_info,
                                message_list, tool_list, model_name),
             'log_request')
 
-    response = await llm(
-        message_list=message_list,
-        tool_list=tool_list,
-        cancel_event=cancel_event,
-        reconsider_event=reconsider_event,
-        model_override=model_override,
-    )
+    token = log_request_body.set(log_content)
+    try:
+        response = await llm(
+            message_list=message_list,
+            tool_list=tool_list,
+            cancel_event=cancel_event,
+            reconsider_event=reconsider_event,
+            model_override=model_override,
+        )
+    finally:
+        log_request_body.reset(token)
 
     # Log response
     if logger is not None:
