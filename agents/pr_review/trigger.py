@@ -60,6 +60,14 @@ async def create_job_from_comment(
 
     Returns the enqueued job, or None if the comment was ignored or skipped.
     """
+    # The agent's own comments quote the command — the skip notice, the test
+    # results footer, and the build-only "next step" comment, which carries
+    # `/request_bot_review review` on a line of its own and so parses as a real
+    # trigger. It posts under the same account people use, so the account
+    # cannot tell them apart; the marker can. Without this, every build-only
+    # job requested its own review.
+    if comments.BOT_MARKER in (comment_body or ""):
+        return None
     trigger = parse_trigger_command(comment_body)
     if trigger is None:
         return None
@@ -86,6 +94,15 @@ async def create_job_from_comment(
         return None
 
     if pr_info.get("state") != "open":
+        # Said on the PR: silently ignoring it left the requester waiting for
+        # an eyes reaction that never came (#806 after it merged).
+        try:
+            await github_client.add_reaction(repo_full_name, comment_id, "confused")
+            await github_client.post_comment(
+                repo_full_name, pr_number,
+                comments.format_skipped_not_open(pr_info.get("merged_at") is not None))
+        except Exception as e:
+            logger.warning(f"Failed to post not-open notice: {e}")
         logger.info(f"Skipping {repo_full_name}#{pr_number}: PR is not open")
         return None
 

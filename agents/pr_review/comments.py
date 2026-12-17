@@ -736,6 +736,16 @@ Push a new commit to review the change, or use
 """
 
 
+def format_skipped_not_open(merged: bool) -> str:
+    """A trigger on a PR that is closed or already merged."""
+    state = "已合并" if merged else "已关闭"
+    return f"""{BOT_MARKER}
+## PR Review Agent — 未执行
+
+这个 PR {state}，不再构建或评审。需要的话请在新的 PR 上触发。
+"""
+
+
 def format_skipped_already_reviewed(
     head_sha: str, status: str, finished_at: float | None
 ) -> str:

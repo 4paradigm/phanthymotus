@@ -321,3 +321,28 @@ def test_build_only_next_step_comment_asks_for_results_then_review():
     body = format_review_next_step("a" * 40)
     assert "测试结果" in body and "/request_bot_review review" in body
     assert "aaaaaaa" in body
+
+
+def test_the_agents_own_comments_never_trigger():
+    from agents.pr_review.comments import format_review_next_step
+    # The next-step comment has `/request_bot_review review` on its own line.
+    assert parse_trigger_command(format_review_next_step("a" * 40))["review"]
+    assert make(format_review_next_step("a" * 40)) is None
+
+
+class ClosedGH(FakeGH):
+    async def get_pr(self, repo, n):
+        pr = await super().get_pr(repo, n)
+        pr.update(state="closed", merged_at="2026-12-17T09:31:00Z")
+        return pr
+
+
+def test_closed_pr_gets_a_notice_not_silence():
+    gh = ClosedGH()
+    q = FakeQueue()
+    asyncio.run(trig.create_job_from_comment(
+        "4paradigm/phanthymotus-driver", 7, 1, "/request_bot_review review", "u",
+        Config(repo_names=("4paradigm/phanthymotus-driver",)), gh, q,
+        FakeStore([]), source="poll"))
+    assert q.jobs == []
+    assert gh.comments and "已合并" in gh.comments[-1]
