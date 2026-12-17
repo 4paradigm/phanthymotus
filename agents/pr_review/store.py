@@ -708,17 +708,19 @@ class JobStore:
     def _reconcile_orphans_sync(self) -> int:
         conn = self._connect()
         try:
+            # Everything that had not finished goes back to the queue and runs
+            # again from the start. "build_success" is in-flight too: it is the
+            # status for the whole test-and-review stage, and leaving it out
+            # stranded #873 and #815 at "generating review" on 12-17.
             cursor = conn.execute(
                 """UPDATE jobs
-                   SET status = ?, error = ?, finished_at = ?
-                   WHERE status IN (?, ?)""",
+                   SET status = ?, stage = ?, stage_detail = ?, error = ?,
+                       attempt = 0, started_at = NULL, finished_at = NULL
+                   WHERE status IN (?, ?, ?)""",
                 (
-                    "cancelled",
-                    "Interrupted by an unclean agent shutdown",
-                    time.time(),
-                    # Not "queued": a job that never started is restored and
-                    # run by the next start (JobQueue.restore).
-                    "running", "retrying",
+                    "queued", "queued", "",
+                    "Interrupted by an agent restart; queued to run again",
+                    "running", "retrying", "build_success",
                 ),
             )
             conn.commit()

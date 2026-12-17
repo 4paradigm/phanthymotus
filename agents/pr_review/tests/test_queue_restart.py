@@ -41,22 +41,25 @@ def test_queued_jobs_survive_stop_and_are_restored(tmp_path):
         for j in waiting + [running]:
             q._jobs.append(j)
             await store.save_job(j)
+        reviewing = job(4, status=JobStatus.BUILD_SUCCESS)
+        q._jobs.append(reviewing)
+        await store.save_job(reviewing)
         await q.stop()
-        assert running.status == JobStatus.CANCELLED
         assert all(j.status == JobStatus.QUEUED for j in waiting)
 
-        # Next process: an unclean exit would have left `running` too.
+        # Next process: everything that had not finished runs again —
+        # including a job in its review stage (build_success).
         await store.reconcile_orphans()
         restored = await store.queued_jobs()
-        assert [j.pr_number for j in restored] == [1, 2]
+        assert [j.pr_number for j in restored] == [1, 2, 3, 4]
         assert restored[0].pr_title == "first"
         assert restored[0].force_targets == ["core"]
         assert restored[0].id == waiting[0].id
 
         q2 = JobQueue(max_workers=0, config=None, github_client=GH(),
                       workspace_mgr=None, store=store)
-        assert await q2.restore(restored) == 2
-        assert q2.queue_size() == 2
+        assert await q2.restore(restored) == 4
+        assert q2.queue_size() == 4
     asyncio.run(go())
 
 

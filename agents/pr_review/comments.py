@@ -688,8 +688,8 @@ def format_interrupted(head_sha: str, was_running: bool) -> str:
 ## PR Review Agent — Interrupted
 
 Review of `{head_sha[:7]}` {what} because the agent was stopped or restarted.
-
-Comment `/request_bot_review` again to retrigger.
+It is queued again and will run from the start when the agent is back — no need
+to retrigger.
 """
 
 
