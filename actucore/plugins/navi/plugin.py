@@ -1164,18 +1164,18 @@ class NaviPlugin:
                 or not self._map_pose_received_ms <= now_ms):
             raise ValueError("地图定位时间无效或已过期")
         recv_elapsed = now_ms - self._map_pose_received_ms
-        if recv_elapsed > self._config.max_obs_age_ms:
-            raise ValueError("地图定位时间无效或已过期")
         pose_age = pose.get("pose_age_ms")
         match_age = pose.get("match_age_ms")
         if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
             pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
-            if (pose_age + recv_elapsed > pose_max_age_ms
+            if (recv_elapsed > pose_max_age_ms
+                    or pose_age + recv_elapsed > pose_max_age_ms
                     or match_age + recv_elapsed > match_max_age_ms):
                 raise ValueError("地图定位时间无效或已过期")
         else:
             pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
-            if (stamp > self._map_pose_received_ms + 100
+            if (recv_elapsed > self._config.max_obs_age_ms
+                    or stamp > self._map_pose_received_ms + 100
                     or now_ms - stamp > pose_max_age_ms
                     or now_ms - match > match_max_age_ms):
                 raise ValueError("地图定位时间无效或已过期")
@@ -3147,7 +3147,7 @@ class NaviPlugin:
                     match_deadline = min(
                         self._map_pose_received_ms + (match_max_age_ms - match_age),
                         self._map_pose_received_ms + (pose_max_age_ms - pose_age),
-                        self._map_pose_received_ms + int(self._config.max_obs_age_ms),
+                        self._map_pose_received_ms + pose_max_age_ms,
                     )
                 else:
                     pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
