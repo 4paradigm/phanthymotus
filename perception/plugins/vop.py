@@ -599,6 +599,8 @@ class _VOPNode(Node):
         return _label(self._vocabulary, cls_id)
 
     def _publish_overlay_frame(self, frame, boxes, scores, classes, header) -> None:
+        if self._pub_overlay.get_subscription_count() == 0:
+            return
         try:
             import cv2
 
