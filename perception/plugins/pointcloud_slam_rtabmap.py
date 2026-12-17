@@ -34,7 +34,7 @@ def _g2o_available():
         return False
 
 
-def reprocess_database(database_path, *, timeout_s=30., use_g2o=None, force_3dof=False,
+def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof=False,
                        voxel_size_m=0.08, max_obstacle_height_m=None):
     """Run an offline global proximity loop-closure & graph optimization pass before saving.
 

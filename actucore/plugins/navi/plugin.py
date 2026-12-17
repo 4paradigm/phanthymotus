@@ -1072,7 +1072,14 @@ class NaviPlugin:
             previous_state, paused = self._state, self._paused
             half_length = (self._config.reactive_rear_m or 2. * self._config.half_width_m) / 2.
             half_width = self._config.half_width_m
-            radius = math.hypot(half_length, half_width) + .10 * half_width
+            rect_radius = math.hypot(half_length, half_width)
+            turn_radius = self._config.turn_radius_m
+            if turn_radius is not None and turn_radius < rect_radius:
+                radius = turn_radius + .10 * half_width
+                nav_half_length, nav_half_width = None, None
+            else:
+                radius = rect_radius + .10 * half_width
+                nav_half_length, nav_half_width = half_length, half_width
             tracking_margin = self._config.clearance_margin_m
         # Inflate and search outside the control lock. Cancellation and the
         # current action's command/stop timer remain responsive during A*.
@@ -1083,7 +1090,7 @@ class NaviPlugin:
                 snapshot.get("map_id"), snapshot.get("revision"), snapshot.get("segment_id"),
                 snapshot.get("frame_id"), snapshot.get("width"), snapshot.get("height"),
                 snapshot.get("resolution_m"), origin_d.get("x"), origin_d.get("y"), origin_d.get("yaw"),
-                snapshot.get("cells"), radius, tracking_margin, half_length, half_width,
+                snapshot.get("cells"), radius, tracking_margin, nav_half_length, nav_half_width,
                 json.dumps(snapshot.get("places"), sort_keys=True, ensure_ascii=False),
             )
             cached = getattr(self, "_cached_nav_map", None)
@@ -1091,7 +1098,7 @@ class NaviPlugin:
                 grid = cached[1]
             else:
                 grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
-                                     half_length_m=half_length, half_width_m=half_width)
+                                     half_length_m=nav_half_length, half_width_m=nav_half_width)
                 self._cached_nav_map = (cache_key, grid)
             if name not in grid.places:
                 raise ValueError(f"当前地图没有地点标记 {name!r}")

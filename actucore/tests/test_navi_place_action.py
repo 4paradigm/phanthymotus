@@ -1247,3 +1247,18 @@ def test_place_missing_half_length_emits_degraded_warning_and_falls_back_to_half
     assert grid._rect is not None
     assert grid._rect[0] * grid.resolution == pytest.approx(s.card._config.half_width_m)
     assert grid._rect[1] * grid.resolution == pytest.approx(s.card._config.half_width_m)
+
+
+def test_place_honors_turn_radius_for_rounded_chassis(place_card):
+    s = place_card
+    s.card._config.half_width_m = 0.275
+    s.card._config.reactive_rear_m = None
+    s.card._config.turn_radius_m = 0.32
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    assert s.card._cached_nav_map is not None
+    grid = s.card._cached_nav_map[1]
+    assert grid._rect is None
+    assert grid._radius * grid.resolution == pytest.approx(0.32 + 0.10 * 0.275, abs=1e-6)

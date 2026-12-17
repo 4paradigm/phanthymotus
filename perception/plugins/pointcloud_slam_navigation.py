@@ -52,7 +52,7 @@ def _scan(points):
     return _voxel(points[keep], .11)
 
 
-_GRID_CACHE_VERSION = 2
+_GRID_CACHE_VERSION = 3
 
 
 def _grid(database, *, stop_event=None, timeout_s=30.):
@@ -137,10 +137,14 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
                 odom_edges = []
         ordered = [poses[k][:2, 3] for k in sorted(poses) if k > 0]
         if ordered:
-            clear_r = .35
-            rad = int(math.ceil(clear_r / size))
-            yy, xx = np.ogrid[-rad:rad + 1, -rad:rad + 1]
-            disk = (xx * xx + yy * yy) * (size * size) <= clear_r * clear_r
+            # Clear blind-spot unknown (-1) cells wide enough for larger-chassis
+            # planning envelopes (e.g. turn_radius_m ~0.35 m + margin), while
+            # keeping occupied (100) carving conservative at 0.35 m so real
+            # walls/furniture beside the path are never erased.
+            clear_unk_r = .50
+            unk_rad = int(math.ceil(clear_unk_r / size))
+            uyy, uxx = np.ogrid[-unk_rad:unk_rad + 1, -unk_rad:unk_rad + 1]
+            unk_disk = (uxx * uxx + uyy * uyy) * (size * size) <= clear_unk_r * clear_unk_r
             pts = list(ordered)
             seg_pairs = edges if edges else list(zip(ordered, ordered[1:]))
             for pt, nxt in seg_pairs:
@@ -151,14 +155,18 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
                         pts.append(pt + (nxt - pt) * (s / steps))
             for px, py in pts:
                 gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
-                y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
-                x0, x1 = max(0, gx - rad), min(width, gx + rad + 1)
+                y0, y1 = max(0, gy - unk_rad), min(height, gy + unk_rad + 1)
+                x0, x1 = max(0, gx - unk_rad), min(width, gx + unk_rad + 1)
                 if y0 >= y1 or x0 >= x1:
                     continue
-                sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
+                sub = unk_disk[y0 - (gy - unk_rad):y1 - (gy - unk_rad), x0 - (gx - unk_rad):x1 - (gx - unk_rad)]
                 patch = data[y0:y1, x0:x1]
                 patch[sub & (patch == -1)] = 0
             # Carve occupied cells along the robot's own consecutive traversed path.
+            clear_occ_r = .35
+            occ_rad = int(math.ceil(clear_occ_r / size))
+            oyy, oxx = np.ogrid[-occ_rad:occ_rad + 1, -occ_rad:occ_rad + 1]
+            occ_disk = (oxx * oxx + oyy * oyy) * (size * size) <= clear_occ_r * clear_occ_r
             occ_pts = list(ordered)
             occ_pairs = odom_edges if odom_edges else list(zip(ordered, ordered[1:]))
             for pt, nxt in occ_pairs:
@@ -169,11 +177,11 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
                         occ_pts.append(pt + (nxt - pt) * (s / steps))
             for px, py in occ_pts:
                 gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
-                y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
-                x0, x1 = max(0, gx - rad), min(width, gx + rad + 1)
+                y0, y1 = max(0, gy - occ_rad), min(height, gy + occ_rad + 1)
+                x0, x1 = max(0, gx - occ_rad), min(width, gx + occ_rad + 1)
                 if y0 >= y1 or x0 >= x1:
                     continue
-                sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
+                sub = occ_disk[y0 - (gy - occ_rad):y1 - (gy - occ_rad), x0 - (gx - occ_rad):x1 - (gx - occ_rad)]
                 patch = data[y0:y1, x0:x1]
                 patch[sub & (patch == 100)] = 0
     except sqlite3.Error:
