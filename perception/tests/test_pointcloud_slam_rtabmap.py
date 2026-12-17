@@ -366,3 +366,76 @@ def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_su
     assert '--Optimizer/GravitySigma' not in seen_cmd
     with sqlite3.connect(db) as conn:
         assert conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0] == 4
+
+
+def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_path, monkeypatch):
+    from pathlib import Path
+    import subprocess
+    mod = backend()
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
+
+    def _run_with_capture(db_path):
+        seen = []
+        def _fake_run(cmd, **kw):
+            seen.extend(cmd)
+            out_path = Path(cmd[-1])
+            with sqlite3.connect(out_path) as conn:
+                conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+                conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
+        monkeypatch.setattr(mod.subprocess, 'run', _fake_run)
+        assert mod.reprocess_database(db_path, use_g2o=True, voxel_size_m=0.08) is True
+        return seen
+
+    def _flag(cmd, name):
+        idx = cmd.index(name)
+        return cmd[idx + 1]
+
+    # DB with RGB keyframes in Data.image -> Reg/Strategy=2 + visual/ICP/grid precision params
+    rgb_db = tmp_path / 'rgb.db'
+    with sqlite3.connect(rgb_db) as conn:
+        conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+        conn.execute('CREATE TABLE Data(id INTEGER PRIMARY KEY, image BLOB)')
+        conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
+        conn.execute('INSERT INTO Data(id, image) VALUES (1, ?)', (b'\xff\xd8\xff\xe0fakejpeg',))
+    rgb_cmd = _run_with_capture(rgb_db)
+    assert _flag(rgb_cmd, '--Reg/Strategy') == '2'
+    assert _flag(rgb_cmd, '--Vis/MinInliers') == '15'
+    assert _flag(rgb_cmd, '--Vis/MinDepth') == '0.2'
+    assert _flag(rgb_cmd, '--Vis/MaxDepth') == '4.5'
+    assert _flag(rgb_cmd, '--GFTT/MinDistance') == '10'
+    assert _flag(rgb_cmd, '--RGBD/NeighborLinkRefining') == 'false'
+    assert _flag(rgb_cmd, '--Icp/PointToPlane') == 'true'
+    assert _flag(rgb_cmd, '--Icp/CorrespondenceRatio') == '0.2'
+    assert _flag(rgb_cmd, '--Grid/NoiseFilteringRadius') == '0.10'
+    assert _flag(rgb_cmd, '--Grid/NoiseFilteringMinNeighbors') == '5'
+    assert _flag(rgb_cmd, '--Grid/RayTracing') == 'false'
+
+    # DB with empty/NULL Data.image -> stays ICP-only (Reg/Strategy=1)
+    scan_db = tmp_path / 'scan_only.db'
+    with sqlite3.connect(scan_db) as conn:
+        conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+        conn.execute('CREATE TABLE Data(id INTEGER PRIMARY KEY, image BLOB)')
+        conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
+        conn.execute('INSERT INTO Data(id, image) VALUES (1, NULL)')
+        conn.execute('INSERT INTO Data(id, image) VALUES (2, ?)', (b'',))
+    scan_cmd = _run_with_capture(scan_db)
+    assert _flag(scan_cmd, '--Reg/Strategy') == '1'
+    assert '--Vis/MinInliers' not in scan_cmd
+    assert _flag(scan_cmd, '--Icp/PointToPlane') == 'true'
+    assert _flag(scan_cmd, '--Grid/NoiseFilteringRadius') == '0.10'
+
+
+def test_mapping_parameters_enable_point_to_plane_icp_and_rgb_depth_bounds(tmp_path):
+    mod = backend()
+    base = {'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300, 'max_update_ms': 100}
+    scan = mod.mapping_parameters(tmp_path / 'scan.db', '/private/s', base)
+    assert scan['Icp/PointToPlane'] == 'true'
+    assert scan['Icp/PointToPlaneK'] == '10'
+    assert scan['Icp/PointToPlaneMinComplexity'] == '0.02'
+    assert 'Vis/MaxDepth' not in scan
+    rgb = mod.mapping_parameters(tmp_path / 'rgb.db', '/private/r', dict(base, rgb_input={'topic': '/rgb'}))
+    assert rgb['Icp/PointToPlane'] == 'true'
+    assert rgb['Vis/MinDepth'] == '0.2'
+    assert rgb['Vis/MaxDepth'] == '4.5'
+    assert rgb['GFTT/MinDistance'] == '10'

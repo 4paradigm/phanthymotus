@@ -55,6 +55,74 @@ def _scan(points):
 _GRID_CACHE_VERSION = 3
 
 
+def _gpu_visual_match_counts(pairs, kf_idx, kf_poses, *, max_dist=_GPU_CROSS_KF_MAX_DIST, ratio=.75):
+    """Count Lowe-ratio ORB matches per keyframe without adjacent-keyframe self-suppression."""
+    n_kf = len(kf_poses)
+    counts = np.zeros(n_kf, dtype=np.int32)
+    if not n_kf:
+        return counts
+    xy = np.array([p[:2, 3] for p in kf_poses], dtype=float)
+    yaws = np.array([_yaw(p) for p in kf_poses], dtype=float)
+    for pair in pairs:
+        if len(pair) < 2:
+            continue
+        m0 = pair[0]
+        if m0.distance > max_dist:
+            continue
+        k0 = int(kf_idx[m0.trainIdx])
+        # Ignore runner-ups from spatially nearby keyframes of the same view so
+        # overlapping keyframes do not cannibalize each other in cross-KF knnMatch.
+        second = None
+        for m in pair[1:]:
+            km = int(kf_idx[m.trainIdx])
+            if km == k0:
+                second = m
+                break
+            if (math.hypot(float(xy[km, 0] - xy[k0, 0]), float(xy[km, 1] - xy[k0, 1])) >= 2.5
+                    or abs(math.remainder(float(yaws[km] - yaws[k0]), 2 * math.pi)) >= math.radians(50)):
+                second = m
+                break
+        if second is None or m0.distance < ratio * second.distance:
+            counts[k0] += 1
+    return counts
+
+
+def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_parallax,
+                         best_vm=0, rival_vm=0):
+    """Decide whether a refined global relocalization candidate is safe to lock.
+
+    Scan-only mode preserves the strict parallax + 0.12 uniqueness requirement.
+    With live RGB keyframes, enables autonomous stationary lock when strong
+    geometry is corroborated by visual matches or a high-precision unique peak.
+    """
+    if not has_visual_query:
+        return (moved_parallax and score >= .78 and (score - rival) >= .12
+                and med_err <= _GLOBAL_ACCEPT_MEDIAN)
+    if med_err > _GLOBAL_ACCEPT_MEDIAN:
+        return False
+    visual_confirmed = (
+        best_vm >= 15
+        and best_vm >= max(int(rival_vm * 1.5), rival_vm + 5)
+    )
+    if visual_confirmed:
+        return score >= _GLOBAL_ACCEPT_INLIER
+    visual_supported = (
+        score >= .82
+        and med_err <= .085
+        and best_vm >= 6
+        and score >= rival
+        and (best_vm >= rival_vm + 3
+             or (best_vm >= rival_vm + 2 and (score - rival) >= .03)
+             or (score >= .88 and med_err <= .075 and best_vm >= rival_vm))
+    )
+    if visual_supported:
+        return True
+    if score >= .85 and med_err <= .08 and (score - rival) >= .04:
+        return True
+    margin = .08 if moved_parallax else .10
+    return score >= .78 and (score - rival) >= margin
+
+
 def _grid(database, *, stop_event=None, timeout_s=30.):
     import os
     cache_path = database.with_suffix('.grid.npz')
@@ -780,20 +848,9 @@ class SavedMapNavigation:
                     if gpu_des is None or gpu_des.empty() or gpu_des.size()[1] < 8:
                         return []
                     pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 4)
-                    counts = np.zeros(len(self._visual_keyframes), dtype=np.int32)
-                    kf_idx = self._visual_kf_idx
-                    for pair in pairs:
-                        if len(pair) < 2:
-                            continue
-                        m0 = pair[0]
-                        if m0.distance > _GPU_CROSS_KF_MAX_DIST:
-                            continue
-                        k0 = int(kf_idx[m0.trainIdx])
-                        # Find the best second-nearest match for Lowe ratio check
-                        # (prefer same-keyframe runner-up if present, otherwise next best).
-                        second = next((m for m in pair[1:] if int(kf_idx[m.trainIdx]) == k0), pair[1])
-                        if m0.distance < .75 * second.distance:
-                            counts[k0] += 1
+                    counts = _gpu_visual_match_counts(
+                        pairs, self._visual_kf_idx, [kf_pose for kf_pose, _ in self._visual_keyframes]
+                    )
                     return [(int(counts[i]), self._visual_keyframes[i][0])
                             for i in range(len(self._visual_keyframes))]
                 except Exception:
@@ -924,22 +981,13 @@ class SavedMapNavigation:
             default=0,
         )
         rival_vm = max(rival_vm_checks, rival_vm_global)
-        visual_confirmed = (
-            has_visual_query
-            and best_vm >= 20
-            and best_vm >= max(int(rival_vm * 1.5), rival_vm + 8)
+        accepted = _accept_global_match(
+            score, rival, med_err,
+            has_visual_query=has_visual_query,
+            moved_parallax=moved_parallax,
+            best_vm=best_vm,
+            rival_vm=rival_vm,
         )
-        if visual_confirmed:
-            accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
-        elif has_visual_query:
-            # Without visual confirmation, require clear geometric uniqueness over the
-            # best distinct rival so symmetric walls in a room never alias.
-            margin = .08 if moved_parallax else .12
-            accepted = (score >= .78 and (score - rival) >= margin
-                        and med_err <= _GLOBAL_ACCEPT_MEDIAN)
-        else:
-            accepted = (moved_parallax and score >= .78 and (score - rival) >= .12
-                        and med_err <= _GLOBAL_ACCEPT_MEDIAN)
         correction = best @ inv if accepted else None
         return correction, score, rival, med_err, best_vm
 

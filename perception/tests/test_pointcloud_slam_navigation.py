@@ -320,3 +320,49 @@ def test_rigid_rejects_non_orthogonal_or_reflection_matrices():
     bad_bottom[3, 0] = 1.
     with pytest.raises(ValueError):
         rigid(bad_bottom)
+
+
+@pytest.mark.parametrize('kwargs,expected', [
+    # Tianyi live stationary case: 92.7% inliers, 6.7cm median, 7..11 visual matches
+    (dict(score=.927, rival=.85, med_err=.067, has_visual_query=True, moved_parallax=False, best_vm=9, rival_vm=2), True),
+    # Stationary with moderate visual matches & tight unique geometry
+    (dict(score=.88, rival=.84, med_err=.070, has_visual_query=True, moved_parallax=False, best_vm=7, rival_vm=4), True),
+    # Stationary with very strong unique geometry even when lighting suppresses ORB matches
+    (dict(score=.91, rival=.85, med_err=.065, has_visual_query=True, moved_parallax=False, best_vm=2, rival_vm=1), True),
+    # Strong visual confirmation locks even with moderate geometry
+    (dict(score=.74, rival=.73, med_err=.090, has_visual_query=True, moved_parallax=False, best_vm=16, rival_vm=5), True),
+    # Truly ambiguous symmetric corridor (tied geometry + weak/tied visuals) stays rejected
+    (dict(score=.92, rival=.92, med_err=.065, has_visual_query=True, moved_parallax=False, best_vm=4, rival_vm=4), False),
+    (dict(score=.84, rival=.84, med_err=.075, has_visual_query=True, moved_parallax=False, best_vm=8, rival_vm=8), False),
+    # Excessive median error stays rejected
+    (dict(score=.93, rival=.70, med_err=.12, has_visual_query=True, moved_parallax=False, best_vm=25, rival_vm=0), False),
+    # Scan-only mode preserves strict parallax + 0.12 uniqueness contract
+    (dict(score=.95, rival=.50, med_err=.05, has_visual_query=False, moved_parallax=False), False),
+    (dict(score=.96, rival=.95, med_err=.05, has_visual_query=False, moved_parallax=True), False),
+    (dict(score=.90, rival=.75, med_err=.06, has_visual_query=False, moved_parallax=True), True),
+])
+def test_accept_global_match_enables_autonomous_stationary_lock_without_symmetric_aliasing(kwargs, expected):
+    assert navigation._accept_global_match(**kwargs) is expected
+
+
+def test_gpu_visual_match_counts_ignores_adjacent_same_place_keyframe_runner_ups():
+    from types import SimpleNamespace as NS
+
+    kf_poses = [
+        navigation._planar(0.0, 0.0, 0.0),   # kf 0: target pose
+        navigation._planar(0.5, 0.1, 0.05),  # kf 1: adjacent overlapping keyframe (<2.5m, <50deg)
+        navigation._planar(8.0, 0.0, 0.0),   # kf 2: distant corridor keyframe (>=2.5m)
+    ]
+    kf_idx = np.array([0, 1, 2], dtype=np.int32)
+    pairs = [
+        # Overlapping same-place runner-up in kf 1 must NOT suppress kf 0
+        [NS(trainIdx=0, distance=20.), NS(trainIdx=1, distance=22.)],
+        # Distant runner-up in kf 2 with close distance MUST still fail 0.75 Lowe ratio
+        [NS(trainIdx=0, distance=20.), NS(trainIdx=2, distance=22.)],
+        # Distant runner-up in kf 2 with much larger distance passes 0.75 Lowe ratio
+        [NS(trainIdx=0, distance=20.), NS(trainIdx=1, distance=22.), NS(trainIdx=2, distance=40.)],
+        # Match exceeding _GPU_CROSS_KF_MAX_DIST is rejected
+        [NS(trainIdx=0, distance=45.), NS(trainIdx=2, distance=90.)],
+    ]
+    counts = navigation._gpu_visual_match_counts(pairs, kf_idx, kf_poses)
+    assert counts.tolist() == [2, 0, 0]

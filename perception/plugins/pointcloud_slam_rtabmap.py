@@ -48,37 +48,72 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
     g2o = _g2o_available() if use_g2o is None else bool(use_g2o)
     tmp_db = db.with_name(f'.{db.stem}.{os.getpid()}.reprocess.db')
     voxel = str(float(voxel_size_m)) if isinstance(voxel_size_m, (int, float)) and not isinstance(voxel_size_m, bool) and voxel_size_m > 0 else '0.08'
-    cmd = [
-        exe,
-        '--Reg/Strategy', '1',
-        '--Icp/VoxelSize', voxel,
-        '--Icp/MaxCorrespondenceDistance', '0.3',
-        '--Grid/CellSize', voxel,
-        '--RGBD/ProximityBySpace', 'true',
-        '--RGBD/ProximityOdomGuess', 'true',
-        '--RGBD/ProximityAngle', '180',
-        '--RGBD/ProximityMaxGraphDepth', '0',
-        '--RGBD/ProximityPathMaxNeighbors', '5',
-        '--RGBD/LocalRadius', '6.0',
-        '--RGBD/OptimizeMaxError', '3.0',
-        '--Optimizer/Strategy', '1' if g2o else '0',
-    ]
-    if g2o and not force_3dof:
-        cmd.extend(['--Optimizer/GravitySigma', '0.3'])
-    if force_3dof:
-        cmd.extend(['--Reg/Force3DoF', 'true'])
-    if (not isinstance(max_obstacle_height_m, bool)
-            and isinstance(max_obstacle_height_m, (int, float))
-            and max_obstacle_height_m > 0):
-        cmd.extend(['--Grid/MaxObstacleHeight', str(float(max_obstacle_height_m))])
-    cmd.extend([str(db), str(tmp_db)])
     started = time.monotonic()
     try:
         orig_nodes = 0
+        has_rgb = False
         with sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
             orig_nodes = int(conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0])
-        if orig_nodes < 2:
-            return False
+            if orig_nodes < 2:
+                return False
+            has_data = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Data'"
+            ).fetchone() is not None
+            if has_data:
+                cols = {row[1] for row in conn.execute('PRAGMA table_info(Data)').fetchall()}
+                if 'image' in cols:
+                    has_rgb = conn.execute(
+                        'SELECT 1 FROM Data WHERE image IS NOT NULL AND length(image) > 0 LIMIT 1'
+                    ).fetchone() is not None
+        cmd = [
+            exe,
+            '--Reg/Strategy', '2' if has_rgb else '1',
+            '--Icp/VoxelSize', voxel,
+            '--Icp/MaxCorrespondenceDistance', '0.3',
+            '--Icp/CorrespondenceRatio', '0.2',
+            '--Icp/PointToPlane', 'true',
+            '--Icp/PointToPlaneK', '10',
+            '--Icp/PointToPlaneMinComplexity', '0.02',
+            '--Grid/CellSize', voxel,
+            '--Grid/NoiseFilteringRadius', '0.10',
+            '--Grid/NoiseFilteringMinNeighbors', '5',
+            '--Grid/RayTracing', 'false',
+            '--RGBD/ProximityBySpace', 'true',
+            '--RGBD/ProximityOdomGuess', 'true',
+            '--RGBD/ProximityAngle', '180',
+            '--RGBD/ProximityMaxGraphDepth', '0',
+            '--RGBD/ProximityPathMaxNeighbors', '5',
+            '--RGBD/LocalRadius', '6.0',
+            '--RGBD/OptimizeMaxError', '3.0',
+            '--Optimizer/Strategy', '1' if g2o else '0',
+        ]
+        if has_rgb:
+            cmd.extend([
+                '--Vis/MinInliers', '15',
+                '--Vis/MinDepth', '0.2',
+                '--Vis/MaxDepth', '4.5',
+                '--GFTT/MinDistance', '10',
+                '--Kp/MaxFeatures', '500',
+                '--RGBD/LoopCovLimited', 'true',
+                '--RGBD/NeighborLinkRefining', 'false',
+            ])
+            if cuda_available():
+                cmd.extend([
+                    '--GFTT/Gpu', 'true',
+                    '--ORB/Gpu', 'true',
+                    '--FAST/Gpu', 'true',
+                    '--Kp/NNStrategy', '4',
+                    '--Vis/CorNNType', '4',
+                ])
+        if g2o and not force_3dof:
+            cmd.extend(['--Optimizer/GravitySigma', '0.3'])
+        if force_3dof:
+            cmd.extend(['--Reg/Force3DoF', 'true'])
+        if (not isinstance(max_obstacle_height_m, bool)
+                and isinstance(max_obstacle_height_m, (int, float))
+                and max_obstacle_height_m > 0):
+            cmd.extend(['--Grid/MaxObstacleHeight', str(float(max_obstacle_height_m))])
+        cmd.extend([str(db), str(tmp_db)])
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=float(timeout_s))
         if proc.returncode != 0 or not tmp_db.is_file() or tmp_db.stat().st_size == 0:
             return False
@@ -90,8 +125,8 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
             return False
         os.replace(tmp_db, db)
         elapsed = time.monotonic() - started
-        log.info('[rtabmap] offline reprocess succeeded (%d nodes, g2o=%s, 3dof=%s, %.2fs)',
-                 new_nodes, g2o, bool(force_3dof), elapsed)
+        log.info('[rtabmap] offline reprocess succeeded (%d nodes, rgb=%s, g2o=%s, 3dof=%s, %.2fs)',
+                 new_nodes, has_rgb, g2o, bool(force_3dof), elapsed)
         return True
     except Exception as exc:
         elapsed = time.monotonic() - started
@@ -151,6 +186,8 @@ def mapping_parameters(database_path, namespace, settings):
         'sync_queue_size': settings['max_pending'], 'qos_odom': 1, 'qos_scan': 1,
         'wait_for_transform': .2, 'latch': True,
         'Reg/Strategy': '1', 'Icp/Strategy': '0',
+        'Icp/PointToPlane': 'true', 'Icp/PointToPlaneK': '10',
+        'Icp/PointToPlaneMinComplexity': '0.02',
         'Optimizer/Strategy': '1' if _g2o_available() else '0',
         'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
@@ -176,6 +213,9 @@ def mapping_parameters(database_path, namespace, settings):
         # unlimited graph-depth proximity loop closure with multi-frame submaps.
         parameters.update({'Reg/Strategy': '2',
                            'Vis/MinInliers': '15',
+                           'Vis/MinDepth': '0.2',
+                           'Vis/MaxDepth': '4.5',
+                           'GFTT/MinDistance': '10',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
                            'Rtabmap/DetectionRate': '2',
                            'RGBD/NeighborLinkRefining': 'false',

@@ -352,3 +352,130 @@ def test_only_a_responsive_failed_start_can_shorten_an_existing_retry_deadline(
 def test_fusion_fallback_recoverable_classifies_transient_vs_hard_faults(reason, loss_kind, expected):
     from plugins.rgbd_recovery import fusion_fallback_recoverable
     assert fusion_fallback_recoverable(reason, loss_kind) is expected
+
+
+@pytest.mark.parametrize('frontend', ['f2m_feature', 'f2f_optical_flow'])
+def test_estimator_parameters_set_indoor_visual_resilience_defaults(frontend):
+    params = runtime.estimator_parameters({'frame_id': 'camera_optical', 'visual_frontend': frontend}, 'run')
+    assert params['Vis/MinInliers'] == '15'
+    assert params['Vis/MinDepth'] == '0.2'
+    assert params['Vis/MaxDepth'] == '4.5'
+    assert params['GFTT/MinDistance'] == '10'
+    assert params['GFTT/QualityLevel'] == '0.0005'
+    assert params['Odom/KeyFrameThr'] == '0.5'
+
+
+def test_rotation_only_restart_warm_relocks_eskf_after_visual_recovery(sessions, monkeypatch):
+    import json
+    from test_rgbd_imu import packet
+    from test_rgbd_odometry_contract import declarations as make_declarations
+
+    _, now, _ = sessions
+    seconds = [20.]
+    monkeypatch.setattr(time, 'monotonic', lambda: seconds[0])
+    assisted_runtime(monkeypatch)
+    monkeypatch.setattr(runtime, 'require_rotation_hint_runtime', lambda path: None)
+    monkeypatch.setitem(sys.modules, 'geometry_msgs.msg', NS(QuaternionStamped=object))
+
+    from plugins.rgbd_odometry_contract import validate_start_inputs
+    calibration = validate_start_inputs(make_declarations(), ['/rgb', '/depth', '/imu'], True)
+    calibration.update(imu_assisted=True, short_term_compensation=True, depth_geometry=False,
+                       inertial_association=True, _start_with_rotation_only=True)
+    session = runtime.RgbdSession(calibration, _FakeExecutor(), '/rgbd_odometry/i_one/state/odom')
+    session.process.returncode = 0
+    try:
+        assert session.fallback is not None
+        assert session.fallback['recoverable'] is True
+        assert 'recovering visual tracking before retrying ESKF' in session.fallback['reason']
+        segment = session.segment
+
+        ms = 1_000_000
+        start = 2_000 * ms
+        relocked = False
+        for k in range(18):
+            stamp = start + k * 100 * ms
+            seconds[0] += 0.1
+            for offset in range(95, -1, -5):
+                imu_stamp = stamp - offset * ms
+                now[0] = imu_stamp + 1 * ms
+                p = packet(imu_stamp, camera_frame_id='camera_optical', clock_id='camera-global',
+                           translation_source='sdk_factory_extrinsics',
+                           camera_from_gyro_translation=[0., 0., 0.],
+                           camera_from_accel_translation=[0., 0., 0.])
+                session._imu(NS(data=json.dumps(p)))
+            now[0] = stamp + 10 * ms
+            session.gate.input(stamp, now_ns=now[0])
+            header = NS(stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9), frame_id=segment + '_odom')
+            pose_msg = NS(header=header, child_frame_id='camera_optical',
+                          pose=NS(pose=NS(position=NS(x=0., y=0., z=0.),
+                                          orientation=NS(x=0., y=0., z=0., w=1.)),
+                                  covariance=[.001 if i % 7 == 0 else 0. for i in range(36)]))
+            info_msg = NS(header=header, lost=False, inliers=50)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+            if session._fusing():
+                relocked = True
+                break
+        assert relocked
+        assert session.segment == segment
+        assert session.fallback is None
+        assert session.fusion.state == 'tracking' and session.fusion.filter is not None
+        assert session._warm_relocks == 1
+    finally:
+        session.close()
+
+
+def test_warm_fusion_seeds_active_imu_and_recovers_from_lost_in_single_cooldown(sessions, monkeypatch):
+    import json
+    from test_rgbd_imu import packet
+    from test_rgbd_odometry_contract import declarations as make_declarations
+
+    _, now, _ = sessions
+    seconds = [50.]
+    monkeypatch.setattr(time, 'monotonic', lambda: seconds[0])
+    assisted_runtime(monkeypatch)
+    from plugins.rgbd_odometry_contract import validate_start_inputs
+    calibration = validate_start_inputs(make_declarations(), ['/rgb', '/depth', '/imu'], True)
+    calibration.update(imu_assisted=True, short_term_compensation=True, depth_geometry=False,
+                       inertial_association=False)
+    session = runtime.RgbdSession(calibration, _FakeExecutor(), '/rgbd_odometry/i_one/state/odom')
+    session.process.returncode = 0
+    try:
+        ms = 1_000_000
+        start = 5_000 * ms
+        for i in range(30):
+            t = start + i * 5 * ms
+            now[0] = t + ms
+            p = packet(t, camera_frame_id='camera_optical', clock_id='camera-global',
+                       translation_source='sdk_factory_extrinsics',
+                       camera_from_gyro_translation=[0., 0., 0.],
+                       camera_from_accel_translation=[0., 0., 0.])
+            session._imu(NS(data=json.dumps(p)))
+        session.fusion.input_period_ns = 125 * ms
+        session.fusion.processing_p95_ns = 90 * ms
+        session.fusion.fault('visual correction absent beyond the inertial bridge')
+        session._check_fusion(now[0])
+        assert session.fallback is not None and session.fallback['recoverable'] is True
+        warm = session._warm_fusion
+        assert warm is not None
+        assert warm.imu.state == 'active'
+        assert len(warm.samples) == len(session.fusion.samples)
+        assert warm.input_period_ns == 125 * ms and warm.processing_p95_ns == 90 * ms
+
+        # If warm enters lost, a single cooldown replaces it directly (no 2x cooldown).
+        warm.fault('transient warm timeout')
+        seconds[0] += 1.05
+        stamp = start + 29 * 5 * ms
+        now[0] = stamp + 5 * ms
+        header = NS(stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9), frame_id=session.segment + '_odom')
+        pose_msg = NS(header=header, child_frame_id='camera_optical',
+                      pose=NS(pose=NS(position=NS(x=0., y=0., z=0.),
+                                      orientation=NS(x=0., y=0., z=0., w=1.)),
+                              covariance=[.001 if i % 7 == 0 else 0. for i in range(36)]))
+        info_msg = NS(header=header, lost=False, inliers=50)
+        session._step_warm_fusion(stamp, pose_msg, info_msg, now[0])
+        assert session._warm_fusion is not None and session._warm_fusion is not warm
+        assert session._warm_fusion.state == 'initializing'
+        assert len(session._warm_fusion.warmup) == 1
+    finally:
+        session.close()

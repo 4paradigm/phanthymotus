@@ -565,8 +565,14 @@ def estimator_parameters(calibration, segment):
               'publish_tf': False, 'subscribe_rgbd': True, 'qos': 1, 'qos_imu': 2,
               'topic_queue_size': 2, 'sync_queue_size': 2,
               'Odom/ResetCountdown': '0', 'Odom/Strategy': '1' if optical else '0',
+              'Odom/KeyFrameThr': '0.5',
               'Vis/CorType': '1' if optical else '0',
-              'Vis/MaxFeatures': str(max_features)}
+              'Vis/MaxFeatures': str(max_features),
+              'Vis/MinInliers': '15',
+              'Vis/MinDepth': '0.2',
+              'Vis/MaxDepth': '4.5',
+              'GFTT/MinDistance': '10',
+              'GFTT/QualityLevel': '0.0005'}
     native_imu = (calibration.get('imu_topic') and not calibration.get('short_term_compensation') and
                   not association_enabled(calibration))
     if not optical and not native_imu:
@@ -1393,8 +1399,12 @@ class RgbdSession:
                         if warm is not None and warm.state != 'lost':
                             try:
                                 warm.observe_imu(packet, now)
-                            except ValueError:
+                            except ValueError as error:
                                 self._warm_fusion = None
+                                self._warm_reinit_at = time.monotonic()
+                                if ('translation' in str(error).lower() and
+                                        getattr(self, 'fallback', None) is not None):
+                                    self.fallback['recoverable'] = False
                     return
                 sample = self.imu.observe(packet, now)
                 if sample is None:
@@ -1671,8 +1681,8 @@ class RgbdSession:
         hints = getattr(self, 'rotation_hints', None)
         mode = ('controller_rotation' if self.calibration.get('controller_rotation') else
                 'visual' if hints and hints.enabled else 'visual_only')
-        recoverable = (fusion_fallback_recoverable(reason, self.fusion.loss_kind) and
-                       not getattr(self, '_started_with_rotation_only', False))
+        recoverable = (fusion_fallback_recoverable(reason, self.fusion.loss_kind) or
+                       getattr(self, '_started_with_rotation_only', False))
         self.fallback = dict(mode=mode, reason=reason, since_ns=now, recoverable=recoverable,
                              fused_visual_offset_m=None if offset is None else round(offset[0], 4),
                              fused_visual_offset_deg=None if offset is None else round(float(np.rad2deg(offset[1])), 2))
@@ -1730,12 +1740,35 @@ class RgbdSession:
         gate.reason = mode.replace('_', '-') + ' fallback after ESKF loss: ' + reason
         logging.getLogger(__name__).warning('RGB-D %s: %s', self.segment, gate.reason)
 
-    def _new_warm_fusion(self):
+    def _new_warm_fusion(self, previous=None):
         warm = ShortTermFusion(
             self.segment, self.calibration['frame_id'], self.calibration['clock_id'],
             self.calibration['K'], self.calibration.get('depth_geometry', False),
             inertial_association=association_enabled(self.calibration))
         warm.recovery_policy = self.gate.recovery_policy
+        for donor in (previous, getattr(self, 'fusion', None), getattr(self, 'gate', None)):
+            if donor is None:
+                continue
+            for attr in ('input_period_ns', 'processing_p95_ns', 'result_period_ns', 'native_processing_p95_ns'):
+                if getattr(warm, attr, None) is None:
+                    value = getattr(donor, attr, None)
+                    if value is not None:
+                        setattr(warm, attr, value)
+        if self.imu is not None and self.imu.state == 'active':
+            warm.imu = deepcopy(self.imu)
+            # Seed recent IMU samples/extrinsics so warm re-lock does not wait
+            # through a redundant ImuAttitude gravity warmup or empty buffer.
+            best = None
+            for donor in (previous, getattr(self, 'fusion', None)):
+                if (donor is not None and donor.translations is not None and donor.samples and
+                        donor.samples[-1][0] >= self.imu.last_stamp - 200_000_000):
+                    if best is None or donor.samples[-1][0] > best.samples[-1][0]:
+                        best = donor
+            if best is not None:
+                warm.translations = best.translations.copy()
+                warm.lever = best.lever.copy()
+                warm.samples.extend(best.samples)
+                warm.imu_coverage.extend(best.imu_coverage)
         return warm
 
     def _step_warm_fusion(self, stamp, pose_msg, info_msg, now):
@@ -1746,17 +1779,16 @@ class RgbdSession:
             return
         now_s = time.monotonic()
         warm = getattr(self, '_warm_fusion', None)
-        if warm is None:
+        if warm is not None and warm.state == 'lost':
             if now_s - getattr(self, '_warm_reinit_at', 0.) < ESKF_WARM_REINIT_COOLDOWN_S:
                 return
-            self._warm_fusion = self._new_warm_fusion()
+            warm = self._warm_fusion = self._new_warm_fusion(previous=warm)
             self._warm_reinit_at = now_s
-            return
-        if warm.state == 'lost':
-            if now_s - getattr(self, '_warm_reinit_at', 0.) >= ESKF_WARM_REINIT_COOLDOWN_S:
-                self._warm_fusion = None
-                self._warm_reinit_at = now_s
-            return
+        elif warm is None:
+            if now_s - getattr(self, '_warm_reinit_at', 0.) < ESKF_WARM_REINIT_COOLDOWN_S:
+                return
+            warm = self._warm_fusion = self._new_warm_fusion()
+            self._warm_reinit_at = now_s
         if not warm.samples or warm.samples[-1][0] < stamp:
             return
         try:

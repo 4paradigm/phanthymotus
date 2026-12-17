@@ -1288,3 +1288,32 @@ def test_place_snapped_start_sets_escape_target_instead_of_replan_loop(place_car
     # Must actively drive toward escape_target instead of triggering an infinite replan loop.
     assert route.recovery == ""
     assert s.packets[-1]["values"][0] > 0.
+
+
+def test_place_escape_does_not_stall_near_boundary_and_replan_resets_timer(place_card):
+    s = place_card
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[:, :22] = 100
+    encoded = base64.b64encode(zlib.compress(cells.tobytes())).decode()
+    s.grid(cells=encoded, places=[{"name": "前台", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0.55, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    route = s.card._place_route
+    assert route is not None and route.escape_target is not None
+    ex, ey = route.escape_target
+    # Place robot 8 cm short of escape_target (still inside the inflated wall so lookahead fails,
+    # distance ~0.085 m < 0.15 m) with a lateral offset: must drive through at healthy speed
+    # toward route.path[route.index] instead of braking to ~0.05 m/s or spinning.
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=ex - 0.08, y=ey + 0.03, yaw=0.)
+    s.card._tick()
+    assert route.escape_target is not None
+    assert s.packets[-1]["values"][0] >= 0.15
+    # Mid-run replan assigning a new escape_target must reset accumulated escape_s.
+    route.escape_s = 12.0
+    route.escape_target = (ex - 0.5, ey)
+    s.card._replan_place(route, (0.55, 0., 0.))
+    assert route.escape_target == route.path[0]
+    assert route.escape_s == 0.

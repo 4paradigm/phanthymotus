@@ -1284,10 +1284,19 @@ class NaviPlugin:
                          and abs(math.remainder(current[2] - pose[2], 2. * math.pi)) < math.radians(5))
             route.recovery = "reconnect" if not same_spot else ""
             if path is not None:
+                prev_escape = route.escape_target
                 route.path, route.index, route.replan_failures = path, 1, 0
                 route.escape_target = escape_target
-                if escape_target is None:
+                if escape_target is None or escape_target != prev_escape:
                     route.escape_s = 0.
+                if escape_target is not None:
+                    log.info(
+                        "navi: replan (%.2f, %.2f) outside static free space; "
+                        "escaping %.2f m to clear entry (%.2f, %.2f) under live depth guard",
+                        pose[0], pose[1],
+                        math.hypot(escape_target[0] - pose[0], escape_target[1] - pose[1]),
+                        escape_target[0], escape_target[1],
+                    )
             else:
                 route.replan_failures += 1
                 if same_spot or route.replan_failures >= 3:
@@ -1381,17 +1390,30 @@ class NaviPlugin:
                     pass
             if not handed_over:
                 route.escape_s += dt
-                # Estimated (pending real-robot calibration): 15 s budget to pivot/step out
-                # of a stale obstacle edge into static free space.
-                if route.escape_s > 15.0:
-                    self._state.failed_reason = "未能从障碍边缘脱困至自由空间"
-                    return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason)
                 ex, ey = route.escape_target
                 dx, dy = ex - x, ey - y
                 distance = math.hypot(dx, dy)
-                error = math.atan2(dy, dx) - yaw
+                aim_x, aim_y = ex, ey
+                if distance < 0.15 and len(route.path) > route.index:
+                    aim_x, aim_y = route.path[route.index]
+                error = math.atan2(aim_y - y, aim_x - x) - yaw
                 yaw_err = math.atan2(math.sin(error), math.cos(error))
-                waypoint = policy_mod.MapWaypoint(distance, yaw_err, False)
+                # Estimated (pending real-robot calibration): 15 s budget to pivot/step out
+                # of a stale obstacle edge into static free space.
+                if route.escape_s > 15.0:
+                    last_reason = self._last_decision.reason if self._last_decision else ""
+                    log.warning(
+                        "navi: escape timeout after %.1fs at (%.2f, %.2f, yaw=%.2f) -> "
+                        "entry=(%.2f, %.2f) dist=%.2fm yaw_err=%.2frad last=%r",
+                        route.escape_s, x, y, yaw, ex, ey, distance, yaw_err, last_reason,
+                    )
+                    self._state.failed_reason = "未能从障碍边缘脱困至自由空间"
+                    return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason)
+                # Escape target is a pass-through entry into free space, not a stop point:
+                # keep drive distance >= lookahead_m so we do not brake to a crawl or disable
+                # DWA 3-6 cm short of the static free-space handover boundary.
+                drive_distance = max(distance, lookahead_m)
+                waypoint = policy_mod.MapWaypoint(drive_distance, yaw_err, False)
                 decision = policy_mod.decide_command(
                     detections=None, depth=depth, odom=odom, config=self._config,
                     state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
