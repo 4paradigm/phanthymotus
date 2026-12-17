@@ -1262,3 +1262,29 @@ def test_place_honors_turn_radius_for_rounded_chassis(place_card):
     grid = s.card._cached_nav_map[1]
     assert grid._rect is None
     assert grid._radius * grid.resolution == pytest.approx(0.32 + 0.10 * 0.275, abs=1e-6)
+
+
+def test_place_snapped_start_sets_escape_target_instead_of_replan_loop(place_card):
+    import math
+    s = place_card
+    # Place a wall along x < 0.2 (cols < 22 with origin_x=-2.0, res=0.1) so start (0.55, 0.0)
+    # is within footprint radius of the wall and grid.plan() snaps start to a clear cell (x > 0.55).
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[:, :22] = 100
+    encoded = base64.b64encode(zlib.compress(cells.tobytes())).decode()
+    s.grid(cells=encoded, places=[{"name": "前台", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0.55, y=0., yaw=0.)
+    res = s.start()
+    assert res["state"] == "running"
+    route = s.card._place_route
+    assert route is not None
+    assert math.hypot(route.path[0][0] - 0.55, route.path[0][1] - 0.) > 1e-3
+    assert route.escape_target == route.path[0]
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0.55, y=0., yaw=0.)
+    s.card._tick()
+    # Must actively drive toward escape_target instead of triggering an infinite replan loop.
+    assert route.recovery == ""
+    assert s.packets[-1]["values"][0] > 0.

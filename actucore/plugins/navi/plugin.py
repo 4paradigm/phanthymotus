@@ -1105,6 +1105,8 @@ class NaviPlugin:
             goal = grid.places[name]
             try:
                 path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
+                if math.hypot(path[0][0] - x, path[0][1] - y) > 1e-3:
+                    escape_target = path[0]
             except ValueError as err:
                 escaped = grid.find_escape_entry((x, y), (goal["x"], goal["y"]), heading=yaw)
                 if escaped is None:
@@ -1268,6 +1270,8 @@ class NaviPlugin:
                     escape_target, path = escaped
                 else:
                     path, reason = None, str(error)
+        if path is not None and escape_target is None and math.hypot(path[0][0] - pose[0], path[0][1] - pose[1]) > 1e-3:
+            escape_target = path[0]
         with self._lock:
             if self._place_route is not route or self._state.failed_reason:
                 return
