@@ -307,3 +307,10 @@ def test_build_only_prior_does_not_block_a_review():
     assert make("/request_bot_review", prior=[built]) is None
     reviewed = {"status": "review_done", "finished_at": 1, "options": {"build_only": False}}
     assert make("/request_bot_review review", prior=[reviewed]) is None
+
+
+def test_build_only_next_step_comment_asks_for_results_then_review():
+    from agents.pr_review.comments import format_review_next_step
+    body = format_review_next_step("a" * 40)
+    assert "测试结果" in body and "/request_bot_review review" in body
+    assert "aaaaaaa" in body

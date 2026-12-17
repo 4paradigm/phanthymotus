@@ -321,7 +321,13 @@ async def _run_once(
         )
 
     # 5. Review
-    if not job.build_only:
+    if job.build_only:
+        # The build is all that was asked for. Say what comes next, so an
+        # author who never asked for a review knows the step exists and what
+        # the reviewer expects to see first: a real-machine result.
+        await _post(job, github_client,
+                    comments.format_review_next_step(job.pr_head_sha))
+    else:
         job.set_stage(Stage.RULE_CHECKS)
         await store.save_job(job)
         diff_stat = await workspace_mgr.get_diff_stat(worktree, base_ref)
