@@ -188,8 +188,8 @@ def test_dialogue_subscriptions_exist_only_in_the_dialogue_mode(monkeypatch):
 
 def test_av_binds_by_audio_window_not_latest_face(worker_for):
     node = _make_node([f"{KEYWORD}介绍一下自己", "你会做什么"])
-    node.enable_visual_dialogue()
-    assert node._visible_sub.topic == "/perception/avspeaker/events"
+    node.enable_visual_dialogue("/renamed/events")
+    assert node._visible_sub.topic == "/renamed/events"
     w = worker_for(node, start=False)
     now = time.time()
     for ago, target in ((.43, 1), (.35, 1), (.16, 2), (.08, 2)):
@@ -455,3 +455,20 @@ def test_asr_kws_still_drops_a_bare_wake_word_and_has_no_session(worker_for):
         assert key not in published[0]
     assert _sessions(node) == []
     assert node._dialogue_mode is False
+
+
+def test_canvas_visible_input_is_optional_and_rewirable():
+    args = {"input_topics": ["/new/name", "/direction", "/audio"],
+            "input_bindings": {"/new/name": {"format": "data/json", "schema": asr.VISIBLE_SCHEMA},
+                               "/direction": {"format": "sensor/sound-direction"}}}
+    assert asr._asr_ports(args) == ("/audio", "/direction", "/new/name")
+    assert asr.TOOLS[0]["topic_in"][2]["schema"] == asr.VISIBLE_SCHEMA
+    node = _make_node([])
+    node.enable_visual_dialogue("/new/name")
+    node.enable_visual_dialogue("/other")
+    assert node._visible_sub.topic == "/other"
+    node.enable_visual_dialogue("")
+    assert node._turn_binder is None and node._visible_sub is None
+    args["input_bindings"]["/new/name"]["schema"] = "motus.playback_level/1"
+    with pytest.raises(ValueError):
+        asr._asr_ports(args)

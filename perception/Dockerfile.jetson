@@ -612,7 +612,7 @@ COPY perception/plugins/requirements.avspeaker.txt /tmp/requirements.avspeaker.t
 RUN if [ "$ENABLE_AVSPEAKER" = "1" ]; then \
     /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3,10)' && \
     /usr/bin/python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps \
-        --target=/opt/avspeaker -i "$PYPI_MIRROR" -r /tmp/requirements.avspeaker.txt && \
+        --require-hashes --target=/opt/avspeaker -i "$PYPI_MIRROR" -r /tmp/requirements.avspeaker.txt && \
     PYTHONPATH=/opt/avspeaker /usr/bin/python3 -S -c 'import cv2, mediapipe as mp, webrtcvad; mp.solutions.face_mesh.FaceMesh().close()' && \
     du -sk /opt/avspeaker; fi
 

@@ -4,11 +4,19 @@ Perception 的 avspeaker 根据人声活动和连续唇动选择唯一候选。�
 
 ## 部署和接线
 
-1. 从仓库根目录构建 Perception，使用 perception/Dockerfile.jetson 和构建参数 JP_VERSION=61、ENABLE_AVSPEAKER=1。默认关闭。独立进程使用 /usr/bin/python3 -S 和 /opt/avspeaker，避免覆盖主环境的 NumPy。requirements.avspeaker.txt 的 22 个 CPython 3.10 Linux ARM64 兼容 wheel 在 PyPI 的压缩文件合计 99,884,095 字节。构建时检查 FaceMesh 并打印安装目录大小。实际镜像增量仍需在同一基线分别构建开关两版并比较 docker image inspect 的 Size。
+1. 从仓库根目录构建 Perception，使用 perception/Dockerfile.jetson 和构建参数 JP_VERSION=61、ENABLE_AVSPEAKER=1。默认关闭。独立进程使用 /usr/bin/python3 -S 和 /opt/avspeaker，避免覆盖主环境的 NumPy。requirements.avspeaker.txt 的 22 个 CPython 3.10 Linux ARM64 兼容 wheel 在 PyPI 的压缩文件合计 99,884,095 字节。解包条目合计 254,310,740 字节，不代表镜像增量。使用 `ENABLE_AVSPEAKER=1 ./deploy/build_perception.sh --jp-version 6.1` 传入开关，pip 校验每个 wheel 的 SHA256。该版本的 mediapipe 顶层模块同时导入 solutions 和 tasks，单换 FaceLandmarker 仍会加载绘图库。构建时检查 FaceMesh 并打印安装目录大小。实际镜像增量仍需在同一基线分别构建开关两版并比较 docker image inspect 的 Size。
 2. 启用 perception/config.yaml 的 plugins.avspeaker.enabled 和 actucore/config.yaml 的 plugins.speaker_facing.enabled。Q1 用 mic.publish_playback_level 开启回放电平。各节点需时钟同步。
 3. 将 image/jpeg、audio/pcm-16k 和可选的 motus.playback_level/1 连接到 avspeaker。后者是 std_msgs/String JSON，提供秒级 Unix timestamp 和 rms_s16。视频和音频使用消息头时间。连接 /perception/avspeaker/events 到 speaker_facing。输出为 std_msgs/String JSON，schema 为 motus.visible_speaker/1，包含 timestamp、reference、audio、reason、target，仅 speaking 时包含归一化横坐标 x，左边为 0。
 4. 启动数据源及两张处理卡，用 {"action":"follow","seconds":10} 空跑。info 返回 proposed_yaw_rad_s。空跑不发布速度。follow 返回唯一 action_id，执行期间占用 base。到时上报 completed，仅代表时段结束。检查 observed_speaker 判断是否发现过候选。取消、停止、事件异常或掉流超时上报 failed，并附原因。ACP 回执不证明底盘物理停止。
-5. 实机还需要支持 motus.control/1 的 base_link 速度执行器，例如 phanthymotus-driver PR #833 的接口。用 control/velocity 连接下游，核验下游的 watchdog 和急停、摄像头方向、通道映射、时延及机器人播放时的抑制效果。仅在现场监督下开放 allow_live，下游须声明 dry_run=false，follow 也须显式传 dry_run=false 和 confirm_hardware=true，并持续提供回放参考。只输出 wz，其他五轴为零。观测过期 250 ms 停止转向，断流 1 秒结束任务。验收时检查取消与断流后的实际停车、ACP 回调和并发底盘动作互斥。
+5. 当前版本仅允许空跑，即使配置 allow_live 也拒绝实机 follow。后续实机验收依赖兼容的 base_link 速度执行器（Q1 见 phanthymotus-driver #833）。需记录设备、方向、时延、回放抑制、急停、互斥、取消及断流后的实际停车和 ACP 回执，完成评审再开放。
+
+## 阈值依据
+
+以下是离线设计估值，未在真机标定。
+
+- 人脸眼距至少 24 像素用于排除低分辨率唇部。0.45 秒窗口内至少三次差分，至少两次唇间距变化达到眼距的 0.022，累计达到 0.085，观察跨度至少 0.16 秒且最近 0.16 秒仍有变化，用于过滤静态张嘴和单帧抖动。五个 20 ms 音频块中至少三个且最后一个满足 VAD 与 RMS ≥120，降低短噪声触发。回放门限 50 s16 是低电平抑制初值，需结合现场底噪调整。
+- 横向偏差超过画宽 10% 才开始，降至 5.5% 停止，形成滞回。2 秒内换人要求 0.35 秒连续证据，避免插话引起摆动。建议速度上限 0.30 rad/s，每个 100 ms 周期增加至多 0.04 rad/s（首步可达到下游最小可动速度），同时服从下游上下界与步长，允许立即归零。
+- 10 Hz 下 watchdog 取 150–500 ms（留半周期余量，最多五周期），TTL 由 control_stream 按两周期计算并受下游限制。观测最多保留 250 ms 或下游更短上限。迟到及乱序帧不续期，过期归零，连续 1 秒无有效输入结束。
 
 ## 回放参考协议
 
@@ -18,8 +26,8 @@ Perception 的 avspeaker 根据人声活动和连续唇动选择唯一候选。�
 
 ## 多人连续对话与轨迹路由（可选）
 
-1. 在 `perception/config.yaml` 中将 `plugins.asr.av_dialogue_input` 设为当前 ASR 使用的精确 PCM 输入话题（默认空字符串，关闭）；仅在 `asr_kws_dialogue` 连续对话模式下生效。ASR 会按整段语音采集时间窗口 `[audio_start_ts, audio_end_ts]`（而非转写返回时刻）将 `avspeaker` 事件绑定为 `av_dialogue`（`bound` / `ambiguous` / `overlap` / `unavailable`），并在短暂停顿（≤2 s）期间保留可见人脸几何位置同时清空唇动历史，避免停顿续说丢失轨迹或旧位置误转。
-2. 在 Agent Core 中设置环境变量 `AV_DIALOGUE_ASR_TOPIC` 为对应的本地 ASR 输出话题（须以 `/` 开头且以 `/asr` 结尾，默认未设置即关闭）。启用后：
+1. 将 avspeaker 的 `motus.visible_speaker/1` 输出接到 ASR 的可选 `data/json` 端口，同时连接 PCM。仅在 `asr_kws_dialogue` 连续对话模式下生效。ASR 会按整段语音采集时间窗口 `[audio_start_ts, audio_end_ts]`（而非转写返回时刻）将 `avspeaker` 事件绑定为 `av_dialogue`（`bound` / `ambiguous` / `overlap` / `unavailable`），并在短暂停顿（≤2 s）期间保留可见人脸几何位置同时清空唇动历史，避免停顿续说丢失轨迹或旧位置误转。
+2. Agent Core 仅对 `av_dialogue.source_topic` 与当前 DDS 来源匹配且包含会话 ID 的轮次启用。未接线时保持原流程。Q1 屏幕反馈另需开启 `expression.lifecycle_hooks`，语音不会自动触发身体手势。
    - 仅在唯一绑定的 `mouth` 语音端点上执行低延迟社交应答（唤醒空喊/“你在听吗”）或“打断一下”播报中断（纯打断短语只请求中断播报，不另开 LLM 轮次）；多端点或非 `mouth` 资源一律退回常规流程，不跨设备广播。
    - 多人同时发言或轨迹歧义（`ambiguous`）只走口头澄清话术，不将混合转写作为工具命令执行。
    - 连续对话忙时去重同时比较 `(text, session_id, speaker/track)`，避免同一会话中不同发言人问同一问题被误判重复而漏答。

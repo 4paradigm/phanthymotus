@@ -557,3 +557,14 @@ def test_loading_progress_retains_instance_identity(driver, monkeypatch, termina
     assert left[-1]['status'] == expected[terminal]
     if terminal != 'timeout':
         assert any(p['status'] == 'loading' and p.get('message') == 'downloading' for p in left)
+
+
+def test_canvas_input_bindings_require_matching_json_schema(driver):
+    layout = _two_sources_into(GREEDY, 'decision_core')
+    schema = 'motus.visible_speaker/1'
+    layout['cards'][0]['topicOut'][0]['schema'] = schema
+    layout['cards'][-1]['topicIn'] = [{'format': 'data/json', 'schema': schema}]
+    assert _start(layout)
+    bindings = driver.starts[GREEDY]['input_bindings']
+    assert bindings['/remote_control/message']['schema'] == schema
+    assert bindings['/ubuntu/mic/audio']['format'] == 'audio/pcm-16k'

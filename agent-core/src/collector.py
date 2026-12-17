@@ -210,14 +210,14 @@ def _event_facts(ev: dict) -> 'steer_judge.Facts':
     """把一条事件翻成规则层要的事实（见 steer_judge.Facts）。"""
     source = ev.get('source', '') or ''
     fields = _asr_fields(ev)
-    is_asr = 'asr' in source.lower()
+    is_asr = 'asr' in source.lower() or av_dialogue.enabled(source, fields)
     text = fields.get('text') if isinstance(fields.get('text'), str) else ''
     if not text and isinstance(ev.get('text'), str) and not ev['text'].startswith('{'):
         text = ev['text']
     speaker = _asr_speaker_key(fields) if is_asr else ''
     session_id = fields.get('session_id') or None
     duplicate = False
-    if is_asr and text and _pending_has_same_asr_text(text, session_id=session_id, speaker=speaker):
+    if is_asr and text and _pending_has_same_asr_text(*_asr_dedup_key(ev)):
         duplicate = True
     elif 'scheduler:' in source.lower():
         duplicate = any(item.get('source', '') == source
@@ -328,6 +328,8 @@ def _asr_dedup_key(ev: dict) -> tuple[str, str | None, str]:
     fields = _asr_fields(ev)
     text = _extract_asr_text_field(ev)
     session_id = fields.get('session_id') or None
+    if not av_dialogue.enabled(ev.get("source"), fields):
+        return text, None, ""
     return text, session_id, _asr_speaker_key(fields)
 
 
@@ -589,6 +591,7 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
         'ts': batch[-1]['ts'],
         '_perf_trigger_emit_ts': time.time(),
         '_urgent': urgent,
+        '_av_turn': any(av_dialogue.enabled(e.get('source'), _asr_fields(e)) for e in batch),
         '_bot_channel_event': bool(bot_payloads),
         '_trusted_bot_channel_event': bool(bot_payloads) and len(trusted_payloads) == len(bot_payloads),
         '_viewer_channel_event': has_viewer_only_channel_event(batch),
@@ -720,7 +723,7 @@ def _slim_acp_result(status, result):
 def _render_av_dialogue_text(ev: dict, base_text: str) -> str:
     """为携带 av_dialogue 的 ASR 事件生成安全送入 LLM 的文本，防止多人混声触发工具。"""
     source = ev.get('source', '')
-    if source.startswith('dds:/') and source.endswith('/asr'):
+    if av_dialogue.enabled(source, _asr_fields(ev)):
         fields = _asr_fields(ev)
         if isinstance(fields.get('av_dialogue'), dict) and fields.get('session_id'):
             route, line = av_dialogue.plan(fields, _recent_robot_speech())
@@ -737,7 +740,7 @@ def _render_av_dialogue_event(ev: dict) -> dict:
     """出队 steering 时按相同规则安全改写 av_dialogue 事件，不修改队列内原始对象。"""
     base_text = _slim_event_text(ev.get('text', ''))
     rendered = _render_av_dialogue_text(ev, base_text)
-    if rendered == ev.get('text', ''):
+    if rendered == base_text:
         return ev
     out = dict(ev)
     out['text'] = rendered
@@ -1195,7 +1198,7 @@ async def _apply_verdict(ev: dict, facts: 'steer_judge.Facts', verdict: str, rea
 
     if verdict == 'interrupt':
         if facts.is_asr:
-            _fire_hearing_hook()
+            _fire_hearing_hook(ev)
         _priority_pending.append(ev)
         # 和 interrupt 模式同一条路：turn 抛 TurnCancelled，run_forever 接住后调
         # _interrupt_active_outputs —— TTS、动作、ACP pending 都在那里停。
@@ -1203,14 +1206,14 @@ async def _apply_verdict(ev: dict, facts: 'steer_judge.Facts', verdict: str, rea
             _cancel_event.set()
     elif verdict == 'steer':
         if facts.is_asr:
-            _fire_hearing_hook()
+            _fire_hearing_hook(ev)
         _turn_steers += 1
         _put_steering(ev)
         if _reconsider_event:
             _reconsider_event.set()
     elif verdict == 'queue':
         if facts.is_asr:
-            _fire_hearing_hook()
+            _fire_hearing_hook(ev)
         _put_steering(ev)
     elif verdict == 'ignore':
         overheard = _as_overheard(ev)
@@ -1277,10 +1280,21 @@ def project_running() -> bool:
     return bool((config.main.get('core') or {}).get('project_running', False))
 
 
-def _fire_hearing_hook() -> None:
+async def _finish_av_route(route, *, ev, facts, seq):
+    if not project_running():
+        return
+    if _busy:
+        await _apply_verdict(ev, facts, 'steer' if route == 'steer' else 'queue',
+                             '视听对话', 'rule', seq)
+    else:
+        await _emit_batch([ev], urgent=True)
+
+
+def _fire_hearing_hook(ev) -> None:
     """有效前景人声进入处理时非阻塞触发 on_hearing（用于倾听表情/灯效反馈）。"""
     import hooks
-    av_dialogue.fire_hook_async(hooks, 'on_hearing')
+    if av_dialogue.enabled(ev.get('source'), _asr_fields(ev)):
+        av_dialogue.fire_hook_async(hooks, 'on_hearing')
 
 
 async def _drain_loop():
@@ -1350,20 +1364,15 @@ async def _drain_loop():
         # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
         facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
         if facts is not None and facts.is_asr and facts.session_id:
-            if priority > 0 and source.startswith('dds:/') and source.endswith('/asr'):
-                fields = _asr_fields(ev)
-                if isinstance(fields.get('av_dialogue'), dict):
-                    import hooks
-                    route = await _voice_router.route(
-                        source, fields, busy=_busy, recent=_recent_robot_speech(),
-                        hooks=hooks, note=note_robot_speech)
-                    if route == 'handled':
-                        continue
-                    if route == 'steer' and _busy:
-                        _note_dialogue(ev, facts)
-                        await _apply_verdict(ev, facts, 'steer', '语音打断', 'rule', _turn_seq)
-                        continue
             _note_dialogue(ev, facts)
+            if priority > 0 and av_dialogue.enabled(source, _asr_fields(ev)):
+                from functools import partial
+                import hooks
+                if _voice_router.submit(
+                        source, _asr_fields(ev), busy=_busy, recent=_recent_robot_speech(),
+                        hooks=hooks, note=note_robot_speech,
+                        on_result=partial(_finish_av_route, ev=ev, facts=facts, seq=_turn_seq)):
+                    continue
 
         if priority > 0:
             # ── P>0: 送 main agent ──
@@ -1375,7 +1384,7 @@ async def _drain_loop():
                                                '回声：空闲时转写到机器人自己刚说的话', 'rule')
                     continue
                 if facts is not None and facts.is_asr and facts.text:
-                    _fire_hearing_hook()
+                    _fire_hearing_hook(ev)
                 await _emit_batch([ev], urgent=True)
             else:
                 # 忙时判定。连续对话里的语音（dialogue: true）在**任何**模式下都走
@@ -1398,7 +1407,7 @@ async def _drain_loop():
                         print(f'[collector] dedup: ASR text "{_asr_text[:30]}" already pending, skip')
                         continue
                     if _asr_text:
-                        _fire_hearing_hook()
+                        _fire_hearing_hook(ev)
 
                 # 按模式处理
                 if _interrupt_mode == 'steer':

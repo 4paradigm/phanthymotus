@@ -1,7 +1,6 @@
 """Opt-in turn routing for a local ASR stream. Never drive motion from a transcript."""
 import asyncio
 import logging
-import os
 import re
 import time
 
@@ -9,10 +8,6 @@ import steer_judge
 
 
 TRACK = re.compile(r"[0-9a-f]{32}:[1-9][0-9]{0,18}")
-INTERRUPTS = {"打断一下", "请等一下", "稍等一下", "先听我说", "让我说完", "等一等"}
-FEEDBACK = {"你在听吗", "你还在听吗", "你听得到吗", "你能听见我吗"}
-
-
 def track_of(fields):
     turn = fields.get("av_dialogue")
     if isinstance(turn, dict) and turn.get("state") == "bound":
@@ -37,12 +32,12 @@ def plan(fields, recent):
         if steer_judge.is_echo(text, recent) or steer_judge.is_backchannel(text):
             return "ignore", ""
         if (fields.get("robot_speaking") is True and
-                (steer_judge.normalize(steer_judge.first_clause(text)) in INTERRUPTS
+                (steer_judge.normalize(steer_judge.first_clause(text)) in steer_judge.AV_INTERRUPTS
                  or fields.get("kws_triggered") is True)):
             return "barge", ""
         # No playback attribution. Existing AEC/judge handles genuine follow-ups.
         return ("normal" if fields.get("robot_speaking") is True else "ignore"), ""
-    if fields.get("wake_only") is True or normalized in FEEDBACK:
+    if fields.get("wake_only") is True or normalized in steer_judge.AV_FEEDBACK:
         return "listen", "嗯，我在听，您请说。"
     if normalized in {"嗯", "嗯嗯", "哦", "噢", "嗯哼"} and not fields.get("kws_triggered"):
         return "ignore", ""
@@ -115,24 +110,56 @@ def consume_idle_hook_pending():
 
 
 def fire_speaking_hooks(hooks):
-    """机器人真正开口播报时同步触发视觉/灯效与可选的安全讲话手势。"""
+    """Speech dispatch only changes the opt-in screen. Never request body motion."""
     clear_idle_hook_pending()
-    fired = fire_hook_async(hooks, "on_speaking")
-    if _has_binding(hooks, "on_speak_gesture"):
-        busy_check = getattr(hooks, "notify_resource_busy", None)
-        if not (callable(busy_check) and busy_check("on_speak_gesture")):
-            fired = fire_hook_async(hooks, "on_speak_gesture", barrier_aware=True) or fired
-    return fired
+    return fire_hook_async(hooks, "on_speaking")
+
+
+def enabled(source, fields):
+    turn = fields.get("av_dialogue")
+    return bool(isinstance(source, str) and source.startswith("dds:/")
+                and isinstance(turn, dict) and fields.get("session_id")
+                and turn.get("source_topic") == source[4:])
 
 
 class VoiceRouter:
     def __init__(self):
         self.last_prompt = -float("inf")
 
+        self.pending = set()
+
+    def submit(self, source, fields, *, busy, recent, hooks, note, on_result):
+        """Never block the collector on a device. Only hook routes need a task."""
+        if not enabled(source, fields):
+            return False
+        action, _ = plan(fields, recent)
+        if action in ("answer", "normal"):
+            return False
+        if action == "ignore":
+            return True
+        if action != "barge" and self.pending:
+            return action == "listen"
+
+        async def deliver():
+            try:
+                result = await self.route(source, fields, busy=busy, recent=recent, hooks=hooks, note=note)
+            except Exception:
+                logging.exception("AV route unavailable")
+                result = "normal"
+            if result != "handled":
+                try:
+                    await on_result(result)
+                except Exception:
+                    logging.exception("AV route fallback failed")
+
+        task = asyncio.create_task(deliver())
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
+        return True
+
     async def route(self, source, fields, *, busy, recent, hooks, note):
         """Return handled, steer or normal. Keep callbacks off other agents/channels."""
-        topic = os.getenv("AV_DIALOGUE_ASR_TOPIC", "")
-        if not topic.startswith("/") or not topic.endswith("/asr") or source != "dds:" + topic:
+        if not enabled(source, fields):
             return "normal"
         action, line = plan(fields, recent)
         if action == "normal" or action == "answer":
@@ -140,8 +167,8 @@ class VoiceRouter:
         if action == "ignore":
             return "handled"
         end = fields.get("audio_end_ts")
-        if type(end) not in (float, int) or not 0 <= time.time() - end <= 3:
-            return "normal" if action == "barge" else "handled"
+        if type(end) not in (float, int) or not time.time() - 3 <= end <= time.time():
+            return "handled" if action == "listen" else "normal"
         # Only one explicitly wired speech endpoint. Never broadcast to other devices.
         hook = "on_interrupt_speak" if action == "barge" else "on_notify"
         bindings = hooks.list_hooks()
@@ -152,7 +179,7 @@ class VoiceRouter:
         if any(voice[0].get(k) != outputs[0].get(k) for k in ("mcp_id", "tool")):
             return "normal"
         if action != "barge" and (busy or time.monotonic() - self.last_prompt < 3.):
-            return "handled" if action == "listen" or not busy else "normal"
+            return "handled" if action == "listen" else "normal"
         try:
             if "mouth" not in hooks.notify_resources("on_notify"):
                 return "normal"
@@ -163,13 +190,13 @@ class VoiceRouter:
                 if delivered(result):
                     fire_hook_async(hooks, "on_hearing")
                     # 仅说了“打断一下”等纯打断短语时只停播报，不再为打断词本身另开 LLM 轮次。
-                    if (steer_judge.normalize(fields.get("text") or "") in INTERRUPTS
+                    if (steer_judge.normalize(fields.get("text") or "") in steer_judge.AV_INTERRUPTS
                             and not fields.get("kws_triggered")):
                         return "handled"
                     return "steer" if busy else "normal"
                 return "normal"
             if hooks.notify_resource_busy("on_notify"):
-                return "handled"
+                return "normal" if action == "clarify" else "handled"
             result = await asyncio.wait_for(
                 hooks.fire(hook, extra_params={"text": line}, barrier_aware=True), timeout=1.)
             if delivered(result):
@@ -180,7 +207,7 @@ class VoiceRouter:
                 return "handled"
         except asyncio.TimeoutError:
             # A request may have reached TTS. Do not send a duplicate.
-            return "normal" if action == "barge" else "handled"
+            return "handled" if action == "listen" else "normal"
         except Exception:
             logging.exception("AV dialogue speech hook unavailable")
         return "normal"

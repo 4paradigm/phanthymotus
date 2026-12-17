@@ -1202,7 +1202,7 @@ async def _countdown_body(seconds: float) -> None:
 # ── 事件回调：名字照着上面那张表，代码读起来就是状态机 ──────────────────────
 
 def _fire_speaking_hooks() -> None:
-    """真实语音播报开始时触发 on_speaking 与可选的安全讲话手势 hook。"""
+    """仅视听对话轮派发语音时触发屏幕反馈。"""
     import av_dialogue
     import hooks
     av_dialogue.fire_speaking_hooks(hooks)
@@ -2043,6 +2043,7 @@ class Event:
             from peer.delegation import current_cancel_event as _cancel_ctx
             _cancel_token = _cancel_ctx.set(cancel_ev)
             try:
+                self._av_turn = bool(ev.get("_av_turn"))
                 await self._one_turn(ev, cancel_event=cancel_ev, reconsider_event=reconsider_ev)
             except TurnCancelled:
                 print(f'[decision] turn cancelled by user message')
@@ -2079,12 +2080,13 @@ class Event:
                 # 避免抢先清掉正在展示的 speaking 表情或灯效。
                 if not self._chat_only_active and not ev.get('_bot_channel_event'):
                     import av_dialogue as _av_idle
-                    if _mouth_busy():
+                    if ev.get("_av_turn") and _mouth_busy():
                         _av_idle.mark_idle_hook_pending()
                     else:
                         _av_idle.clear_idle_hook_pending()
                         import hooks as _hooks_idle
                         asyncio.create_task(_hooks_idle.fire('on_idle'))
+                self._av_turn = False
                 # Bot 输入不进入共享历史，避免在后续人工 turn 中延迟执行。
                 # 这一轮跑的时候历史被清过，就不存：它属于被清掉的那段对话。
                 if (self._current_turn and not ev.get('_bot_channel_event')
@@ -2566,7 +2568,8 @@ class Event:
             _restart_countdown()
             return
         collector.note_robot_speech(report)   # 自动播报也是机器人说的话（回声规则）
-        _fire_speaking_hooks()
+        if getattr(self, "_av_turn", False):
+            _fire_speaking_hooks()
 
         global _last_narration_gate
         _last_narration_gate = ''
@@ -3109,7 +3112,7 @@ class Event:
                             # channel_reply 是发到消息平台的字，不出声，不算。
                             _spoken = _utterance_text(args)
                             collector.note_robot_speech(_spoken)
-                            if _spoken and not (chat_only_turn or bot_restricted):
+                            if _spoken and trigger_event.get("_av_turn") and not (chat_only_turn or bot_restricted):
                                 _fire_speaking_hooks()
                         result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方

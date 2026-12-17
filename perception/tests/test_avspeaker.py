@@ -9,6 +9,17 @@ from plugins.avspeaker.dialogue import TurnBinder
 
 
 class TestAVSpeaker(unittest.TestCase):
+    def test_restart_after_worker_error(self):
+        from unittest.mock import Mock
+        from plugins.avspeaker import AVSpeakerPlugin
+        plugin = AVSpeakerPlugin({}, Mock())
+        old = plugin.node = Mock()
+        plugin.state = {"state": "error"}
+        with patch.object(plugin, "_start") as start:
+            plugin.dispatch("avspeaker", {"action": "start"})
+            old.destroy_node.assert_called_once()
+            start.assert_called_once()
+
     def test_pause_keeps_geometry_but_requires_new_lip_evidence(self):
         f = SpeakerFusion()
         def frame(i, voice):

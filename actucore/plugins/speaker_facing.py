@@ -2,56 +2,28 @@
 import json
 import logging
 import math
-import os
-import ssl
 import threading
 import time
-import urllib.request
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import control_stream
 
+from .control_stream.acp import post_completion
+from .control_stream.yaw import YawLimits, validate
+
 TOPIC = "/actucore/speaker_facing/cmd"
-TOOL = "speaker_facing"
-AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
-
-
-def validate(d):
-    problems = control_stream.check({"control_mode": "twist", "action_dim": 6, "control_hz": 10}, d)
-    if (problems or d.get("mode") != "twist" or d.get("dof") != 6 or d.get("frame") != "base_link"
-            or d.get("joint_names") != AXES or d.get("units", {}).get("angular") != "rad/s"):
-        raise ValueError("Connect a base_link twist actuator with ordered vx..wz axes")
-    limits, rate = d["limits"], d["rate"]
-    if not (limits["lower"][5] <= -.2 and limits["upper"][5] >= .2
-            and 0 <= limits["min_magnitude"][5] <= .2 <= limits["max_delta_per_step"][5]
-            and limits["zero_immediate"] is True and 10 <= rate["max_hz"]
-            and 150 <= rate["watchdog_ms"] <= 500 and rate["max_obs_age_ms"] >= 250
-            and rate["max_command_ttl_ms"] >= 200):
-        raise ValueError("Incompatible yaw limits, brake or watchdog")
-    return min(.30, -limits["lower"][5], limits["upper"][5])
-
-
-def post_completion(payload):
-    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-    context = ssl.create_default_context()
-    if urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1"):
-        # Agent Core uses a self-signed certificate on loopback.
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-    req = urllib.request.Request(url.rstrip("/") + "/api/acp/complete",
-                                 data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=2, context=context) as response:
-        response.read()
 
 
 class SpeakerFacingPlugin:
     PREFIX = "speaker"
+    NAME = "facing"
+    TOOL = f"{PREFIX}_{NAME}"
+    # Release gate pending supervised stop and direction traces. No runtime bypass.
+    LIVE_VALIDATED = False
 
     def __init__(self, cfg, executor):
         self.executor = executor
-        self.allow_live = cfg.get("allow_live") is True
+        self.allow_live = self.LIVE_VALIDATED and cfg.get("allow_live") is True
         self.lock = threading.RLock()
         self.node = self.action_id = self.event = None
         self.seq = 0
@@ -60,7 +32,7 @@ class SpeakerFacingPlugin:
         self.callback = post_completion
 
     def get_tools(self):
-        return [{"name": "facing", "type": "processor", "multiInstance": False,
+        return [{"name": self.NAME, "type": "processor", "multiInstance": False,
                  "description": "面向当前可见发言人，仅原地旋转。默认空跑。",
                  "topic_in": [{"format": "data/json", "desc": "motus.visible_speaker/1"}],
                  "topic_out": [{"format": "control/velocity", "topic": TOPIC,
@@ -99,8 +71,9 @@ class SpeakerFacingPlugin:
                 if type(secs) is not int or not 1 <= secs <= 60 or type(dry) is not bool:
                     return {"state": "error", "error": "Invalid duration or dry_run"}
                 if not dry and (not self.allow_live or args.get("confirm_hardware") is not True or not self.live):
-                    return {"state": "error", "error": "Live downstream and confirmation required"}
+                    return {"state": "error", "error": "Dry run only pending hardware validation, downstream and confirmation"}
                 self.event = None
+                self.latest_stamp = -math.inf
                 self.yaw = 0.
                 self.target = None
                 self.focus = None
@@ -133,8 +106,8 @@ class SpeakerFacingPlugin:
         if len(topics) != 1:
             raise ValueError("Wire one visible speaker event topic")
         descriptor = args.get("control_interface") or {}
-        self.limit = validate(descriptor) if descriptor else .30
-        self.live = descriptor.get("dry_run") is False
+        self.bounds = validate(descriptor) if descriptor else YawLimits(.30, 0., .04, 200, .25)
+        self.live = bool(descriptor) and descriptor.get("dry_run") is not True
         self.node = node = Node("speaker_facing")
         publisher = node.create_publisher(String, TOPIC, 1)
         self.send = lambda data: publisher.publish(String(data=json.dumps(data, allow_nan=False)))
@@ -150,27 +123,26 @@ class SpeakerFacingPlugin:
             try:
                 e = json.loads(raw)
                 ts = e["timestamp"]
-                # Inference may have started before follow was accepted.
-                if type(ts) in (int, float) and ts < self.started and self.event is None:
-                    return
+                now = time.time()
                 if (e["schema"] != "motus.visible_speaker/1" or type(ts) not in (float, int)
-                        or not self.started <= ts <= time.time() or time.time()-ts > .25
-                        or (self.event and ts <= self.event["timestamp"])):
-                    raise ValueError()
+                        or not self.started <= ts <= now or now - ts > self.bounds.age
+                        or ts <= self.latest_stamp):
+                    return  # Dropped frames never refresh the stream watchdog.
                 if not self.dry and e.get("reference") is not True:
-                    raise ValueError()
+                    return self._finish("invalid_event")
                 if e["reason"] == "speaking":
                     if (e["audio"] != "speech" or type(e["target"]) is not int or e["target"] < 1
                             or type(e["x"]) not in (float, int) or not 0 <= e["x"] <= 1):
                         raise ValueError()
                     self.observed_speaker = True
+                self.latest_stamp = ts
                 self.event, self.last_seen = e, time.monotonic()
             except (ValueError, KeyError, TypeError, OverflowError):
-                self._finish("invalid_event")
+                self.event = None  # Neutral until fresh input or timeout.
 
     def _turn(self, now):
         e = self.event
-        if not e or not 0 <= now-e["timestamp"] <= .25 or e["reason"] != "speaking":
+        if not e or not 0 <= now-e["timestamp"] <= self.bounds.age or e["reason"] != "speaking":
             self.target = None
             return 0.
         key = (e.get("track_epoch"), e["target"])
@@ -189,17 +161,19 @@ class SpeakerFacingPlugin:
         error = .5 - e["x"]
         if abs(error) <= (.055 if self.yaw else .10) or error*self.yaw < 0:
             return 0.
-        return math.copysign(min(self.limit, max(.2, abs(error)), max(.2, abs(self.yaw)+.04)), error)
+        return math.copysign(min(self.bounds.cap, max(self.bounds.floor, abs(error)),
+                                 max(self.bounds.floor, abs(self.yaw) + self.bounds.step)), error)
 
     def _emit(self, yaw):
         if self.dry:
             return
         self.seq += 1
         now = int(time.time()*1000)
-        self.send(control_stream.build(seq=self.seq, source="mcp__actucore__speaker_facing",
+        # A brake is unconditional, so it has no image observation and uses now.
+        self.send(control_stream.build(seq=self.seq, source="mcp__actucore__" + self.TOOL,
                   mode="twist", dof=6, values=[0., 0., 0., 0., 0., yaw],
                   stamp_ms=now, obs_stamp_ms=int(self.event["timestamp"]*1000) if yaw else now,
-                  ttl_ms=200))
+                  ttl_ms=self.bounds.ttl))
 
     def tick(self, node):
         with self.lock:
@@ -228,7 +202,7 @@ class SpeakerFacingPlugin:
         status = "completed" if reason == "duration_elapsed" else "failed"
         self.last_result = {"reason": reason, "dry_run": self.dry,
                             "observed_speaker": self.observed_speaker, "physical_stop_confirmed": False}
-        payload = dict(action_id=action_id, tool=TOOL, status=status,
+        payload = dict(action_id=action_id, tool=self.TOOL, status=status,
                        result=self.last_result, ts=time.time())
         threading.Thread(target=self._report, args=(payload,), daemon=False).start()
 

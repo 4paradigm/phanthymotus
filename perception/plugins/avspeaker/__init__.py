@@ -118,13 +118,15 @@ class AVSpeakerPlugin:
                  "inputSchema": {"type": "object", "required": ["action"], "properties": {
                      "action": {"type": "string", "enum": ["start", "info", "stop"]}}},
                  "topic_in": [{"format": fmt, "desc": role} for fmt, role in FORMATS.items()],
-                 "topic_out": [{"topic": TOPIC, "format": "data/json", "desc": SCHEMA}]}]
+                 "topic_out": [{"topic": TOPIC, "format": "data/json", "schema": SCHEMA, "desc": SCHEMA}]}]
 
     def dispatch(self, name, args):
         with self.lock:
             if args.get("action") == "stop":
                 self._close()
-            elif args.get("action") == "start" and self.node is None:
+            elif args.get("action") == "start" and self.state.get("state") == "error":
+                self._close()
+            if args.get("action") == "start" and self.node is None:
                 try:
                     self._start(args)
                 except Exception as exc:
@@ -157,7 +159,7 @@ class AVSpeakerPlugin:
                                      qos_profile_sensor_data)
         self.proc = subprocess.Popen(
             ["/usr/bin/python3", "-S", "-u", str(Path(__file__).with_name("worker.py"))],
-            env={**os.environ, "PYTHONPATH": "/opt/avspeaker"},
+            env={**os.environ, "PYTHONPATH": "/opt/avspeaker", "GLOG_minloglevel": "2"},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.executor.add_node(node)
         self.done = threading.Event()

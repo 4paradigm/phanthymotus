@@ -852,6 +852,7 @@ System Event (ASR arrives / LLM starts / error)
 | Hook | Trigger | Example |
 |------|---------|---------|
 | `on_hearing` | Voice activity detected | LED blink blue |
+| `on_speaking` | Opt-in audiovisual turn dispatches speech, not playback completion | Screen feedback only, never body motion |
 | `on_kws_wakeup` | Wake word detected | LED solid blue 2s |
 | `on_thinking` | LLM inference starts | LED rainbow breathe |
 | `on_error` | LLM failure | LED red flash 5s |
@@ -879,3 +880,13 @@ its dashboard.
 
 [Apache License 2.0](LICENSE)
 
+
+## Optional audiovisual dialogue contracts
+
+These canvas ports carry JSON in `std_msgs/String`, with synchronized Unix timestamps in seconds.
+
+- `motus.playback_level/1` (driver → avspeaker). The Q1 mic emits one block RMS from playback channels 1 and 2 with the PCM stamp. Require `schema`, `timestamp`, and finite `rms_s16` in [0, 32768]. The unit is signed 16-bit amplitude, not dB. If supplied, `unit` must be `s16`. Invalid or unsynchronized references cannot validate a pair.
+- `motus.visible_speaker/1` (avspeaker → ASR and/or speaker_facing). Fields are `schema`, observation `timestamp`, `reference` (reference connected), `audio`, `reason`, `track_epoch` and `target`. Only `reason=speaking` with `audio=speech` supplies a positive target and normalized `x` in [0, 1] from left to right. IDs are local to a tracking epoch and do not identify people.
+- Wire this optional ASR input in continuous dialogue mode. Only turns with matching ASR source metadata use audiovisual routing, track-aware deduplication and screen feedback. No speech-triggered gestures. The facing card is dry-run only pending hardware validation.
+
+[Wiring and limitations](perception/plugins/avspeaker/README.md) · [Q1 producer #917](https://github.com/4paradigm/phanthymotus-driver/pull/917)
