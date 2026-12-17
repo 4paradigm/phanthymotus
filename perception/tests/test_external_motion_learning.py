@@ -341,3 +341,21 @@ def test_corroborated_attitude_stays_in_translation_model_without_training_angul
     assert learner.rank > 0
     np.testing.assert_allclose(learner.info()['scale'][3:], 1.)
     np.testing.assert_allclose(learner.info()['bias'][3:], 0.)
+
+
+def test_learned_linear_scale_persists_across_stationary_periods_with_fixed_attitude():
+    learner = ExternalMotionLearner()
+    # Walk with a 1.7x slip scale under corroborated attitude (Bumi body_imu mode).
+    for index in range(12):
+        speed = 0.25 if index % 2 == 0 else 0.45
+        rate = np.array([speed, 0., 0., 0., 0., 0.])
+        target = se3_exp(np.array([1.7 * speed * .5, 0., 0., 0., 0., 0.]))
+        start = index * 500_000_000
+        learner.add(start, start + 500_000_000, [(rate, .5, None, True)], target)
+    assert learner.info()['scale'][0] == pytest.approx(1.7, abs=0.02)
+    # Remain stationary longer than the 10 s sliding window; learned scale must persist.
+    for index in range(12, 40):
+        start = index * 500_000_000
+        learner.add(start, start + 500_000_000, [(np.zeros(6), .5, None, True)], np.eye(4))
+    assert learner.info()['scale'][0] == pytest.approx(1.7, abs=0.02)
+    assert learner.corrected_velocity(np.array([0.3, 0., 0., 0., 0., 0.]))[0] == pytest.approx(0.51, abs=0.01)

@@ -328,23 +328,31 @@ class ExternalMotionLearner:
             residual[:, partial] = partial_target - se3_log(pose[:, partial])
             return np.where(residual_axes, residual / sigmas, 0.)
 
-        return evaluate
+        return evaluate, bool(np.any(residual_axes[:, 3:]))
 
     @staticmethod
     def _fit_stage(evaluate, point, axes):
         """Fit one twist block and linearize its conditional estimating equation."""
         difference = 1e-5
-        perturbations = np.r_[np.zeros((1, 12)), difference * np.eye(12)]
         columns = np.r_[axes, axes + 6]
+        full_perturbations = np.r_[np.zeros((1, 12)), difference * np.eye(12)]
+        stage_perturbations = np.zeros((1 + len(columns), 12))
+        stage_perturbations[1 + np.arange(len(columns)), columns] = difference
 
-        def linearize():
+        def linearize(*, full=False):
+            perturbations = full_perturbations if full else stage_perturbations
             values = evaluate(point + perturbations)[..., axes]
             residual = values[0]
             weights = np.sqrt(np.minimum(1., _HUBER / np.maximum(np.linalg.norm(residual, axis=1), 1e-12)))
-            jacobian = (values[1:] - residual) / difference
-            jacobian *= weights[None, :, None]
-            jacobian = jacobian.reshape(12, -1).T
-            scale, bias = jacobian[:, axes], jacobian[:, axes + 6]
+            diff = ((values[1:] - residual) / difference) * weights[None, :, None]
+            if full:
+                jacobian = diff.reshape(12, -1).T
+                scale, bias = jacobian[:, axes], jacobian[:, axes + 6]
+            else:
+                jacobian = None
+                stage_jac = diff.reshape(len(columns), -1).T
+                half = len(axes)
+                scale, bias = stage_jac[:, :half], stage_jac[:, half:]
             # The norm perpendicular to the other column measures the independent
             # effect of a one-prior-sigma change, in window noise sigmas. Keep
             # bias fixed at steady speed; near zero, bias alone can be measured.
@@ -363,7 +371,7 @@ class ExternalMotionLearner:
             return residual, weights, jacobian, left[:, :rank], singular[:rank], basis
 
         for _ in range(5):
-            residual, weights, jacobian, left, scales, basis = linearize()
+            residual, weights, _, left, scales, basis = linearize(full=False)
             rank = len(scales)
             if not rank:
                 break
@@ -387,18 +395,23 @@ class ExternalMotionLearner:
                 break
         # Recompute at the accepted point, including sensitivities to held
         # parameters. The update basis alone must not erase their uncertainty.
-        _, _, jacobian, left, scales, basis = linearize()
+        _, _, jacobian, left, scales, basis = linearize(full=True)
         gain = (basis / scales) @ left.T
         return point, np.eye(12) - gain @ jacobian, 2. * gain @ gain.T, left.T @ jacobian
 
     def _solve(self):
-        evaluate = self._residual_model()
+        evaluate, has_angular = self._residual_model()
         point = self.parameters / _PARAMETER_SCALE
         # SO(3) residuals and their robust weights determine angular calibration
         # independently of translation-model mismatch. Then fit linear motion
         # with that angular calibration held fixed, retaining the SE(3) model.
-        point, angular_null, angular_noise, angular_measured = self._fit_stage(
-            evaluate, point, np.arange(3, 6))
+        if has_angular:
+            point, angular_null, angular_noise, angular_measured = self._fit_stage(
+                evaluate, point, np.arange(3, 6))
+        else:
+            angular_null = np.eye(12)
+            angular_noise = np.zeros((12, 12))
+            angular_measured = np.empty((0, 12))
         point, linear_null, linear_noise, linear_measured = self._fit_stage(
             evaluate, point, np.arange(3))
         measured = np.vstack((angular_measured, linear_measured))
