@@ -7,3 +7,5 @@ plugins:
     enabled: true
     # The A3 loco_servo preview interface supports forward motion and yaw.
     use_lateral: false
+    # Same ADU clock. Require the RGB capture time on both derived streams.
+    require_camera_stamps: true

@@ -92,6 +92,19 @@ def test_explicit_engine_loads_its_local_vocabulary(tmp_path):
     assert plugin._vocabulary == ["desk", "person"]
 
 
+def test_switch_leaves_the_local_engine_and_only_returns_to_the_configured_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    engine = tmp_path / "custom.engine"
+    engine.touch()
+    plugin, _ = _plugin(cfg={"model": str(engine)})
+    assert plugin._switch_model(str(tmp_path / "other.engine"))["status"] == "error"
+    assert plugin._switch_model("ovdeim-m-768") is None
+    assert plugin._configured_engine_path() is None
+    assert plugin._switch_model(str(engine)) is None
+    assert plugin._configured_engine_path() == str(engine)
+
+
 def test_bundled_model_is_fetched_by_its_canonical_name(monkeypatch):
     """With no engine path configured, the bundle is looked up by model name.
 
@@ -766,6 +779,7 @@ def test_the_card_offers_every_bundled_model_and_nothing_else():
 
 def test_each_model_downloads_into_its_own_directory(monkeypatch):
     """Every bundle ships a vocab.json, and the vocabularies differ."""
+    import os
     from utils import model_downloader
 
     seen = []
@@ -774,7 +788,7 @@ def test_each_model_downloads_into_its_own_directory(monkeypatch):
                         seen.append((name, model_dir)) or {})
     for model in model_downloader.VOP_MODEL_BUNDLES:
         model_downloader.ensure_vop_model("/models/vop", model=model)
-    assert seen == [(f"vop/{m}", f"/models/vop/{m}")
+    assert seen == [(f"vop/{m}", os.path.join("/models/vop", m))
                     for m in model_downloader.VOP_MODEL_BUNDLES]
     with pytest.raises(ValueError, match="Unknown vop model"):
         model_downloader.ensure_vop_model("/models/vop", model="nope")

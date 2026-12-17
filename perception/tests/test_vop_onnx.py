@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -76,6 +77,36 @@ def test_a3_model_and_vocabulary_must_match_the_release_manifest(tmp_path):
     vocab.write_bytes(b"")
     with pytest.raises(ValueError, match="size mismatch for vocab.json"):
         plugin._resolve_engine()
+
+
+def test_pinned_cos_build_loads_a_cold_bundle_and_reuses_it(tmp_path, monkeypatch):
+    from utils import model_downloader as dl
+
+    payload = {"yoloe-26s-seg.onnx": b"model", "vocab.json": b'{"classes":["desk"]}'}
+    files = {k: {"size": len(v), "sha256": hashlib.sha256(v).hexdigest()}
+             for k, v in payload.items()}
+    manifest = payload["manifest.json"] = json.dumps({"files": files}).encode()
+    digest = hashlib.sha256(manifest).hexdigest()
+    calls = []
+
+    def get(url, timeout):
+        assert url.startswith(f"{dl.COS_BASE}/vision/yoloe-26s-seg/onnx/{digest}/")
+        calls.append(url.rsplit("/", 1)[-1])
+        return io.BytesIO(payload[calls[-1]])
+
+    monkeypatch.setattr(dl, "urlopen", get)
+    progress = Mock()
+    dl.fetch_a3_vop_onnx(str(tmp_path), len(manifest), digest, progress)
+    assert calls[0] == "manifest.json" and set(calls) == set(payload)
+    assert progress.called
+    calls.clear()
+    dl.fetch_a3_vop_onnx(str(tmp_path), len(manifest), digest)
+    assert not calls
+    (tmp_path / "vocab.json").write_bytes(b"corrupt")
+    dl.fetch_a3_vop_onnx(str(tmp_path), len(manifest), digest)
+    assert calls == ["vocab.json"]
+    with pytest.raises(ValueError, match="pinned manifest"):
+        dl.fetch_a3_vop_onnx(str(tmp_path), 0, "")
 
 
 def test_onnx_session_runs_in_the_shared_worker(monkeypatch):

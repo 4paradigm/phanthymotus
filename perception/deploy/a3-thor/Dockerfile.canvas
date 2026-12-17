@@ -1,0 +1,6 @@
+# Use the matching DRIVE OS build, including visual_depth header propagation.
+FROM perception-a3-driveos:local
+COPY perception/deploy/driveos/merge_config.py /tmp/merge_canvas.py
+COPY perception/deploy/a3-thor/canvas.yaml /tmp/canvas.yaml
+RUN python3 /tmp/merge_canvas.py /work/config.yaml /tmp/canvas.yaml /work/config.yaml && \
+    rm /tmp/merge_canvas.py /tmp/canvas.yaml

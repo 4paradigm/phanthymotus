@@ -1120,6 +1120,89 @@ def test_only_a_summary_is_enough_to_carry_the_geometry():
     assert card._config.half_fov_rad == 0.888
 
 
+def _a3_pair():
+    rgb = "/agibot_a3/camera_chest_front_d457_rgb"
+    binding = _binding(objects=rgb + "/objects", depth_map=rgb + "/visual_depth")
+    declarations = [_decl(binding[k], id="agibot/a3/chest_front_d457/rgb")
+                    for k in ("objects", "depth_map")]
+    card = _card(max_obs_age_ms=500)
+    assert not card._adopt_camera(declarations, binding)
+    return card
+
+
+def test_a3_native_depth_is_not_registered_rgb():
+    binding = _binding(objects="/agibot_a3/camera_chest_front_d457_rgb/objects",
+                       depth_map="/agibot_a3/camera_chest_front_d457_depth")
+    decls = [_decl(binding["objects"], id="agibot/a3/chest_front_d457/rgb"),
+             _decl(binding["depth_map"], id="agibot/a3/chest_front_d457/depth")]
+    assert "不同的相机" in _card()._adopt_camera(decls, binding)
+
+
+@pytest.mark.parametrize("stamp", [None, 0, True, "10", float("nan"), 9.1, 9.5, 10.01])
+def test_a3_rejects_unusable_or_expired_frames(monkeypatch, stamp):
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: 10.)
+    card = _a3_pair()
+    for role in ("objects", "depth_summary"):
+        card._on_string(role, SimpleNamespace(data=json.dumps(
+            {"image_stamp": stamp, "timestamp": 10., "objects": []})))
+    assert card._objects_ms == card._depth_ms == 0
+
+
+def _a3_depth(card, ms):
+    stamp = SimpleNamespace(sec=ms // 1000, nanosec=(ms % 1000) * 10**6)
+    card._on_depth_map(SimpleNamespace(header=SimpleNamespace(stamp=stamp),
+                                      data=zlib.compress(b"\xd0\x07" * (640 * 480))))
+
+
+def _a3_objects(card, stamp):
+    card._on_string("objects", SimpleNamespace(data=json.dumps(
+        {"image_stamp": stamp, "objects": [{"name": "desk", "position": [0., 0.]}]})))
+
+
+@pytest.mark.parametrize("ms", [0, 9100, 9500, 10001])
+def test_a3_bad_depth_header_cannot_fall_back_to_arrival(monkeypatch, ms):
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: 10.)
+    card = _a3_pair()
+    _a3_depth(card, ms)
+    assert card.observation()[1] is None
+
+
+@pytest.mark.parametrize("image,depth,expected", [(9.8, 9510, 9510), (9.6, 9900, 9600)])
+def test_a3_command_uses_oldest_snapshot_despite_new_callbacks(monkeypatch, image, depth, expected):
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: 10.)
+    card = _a3_pair()
+    _a3_objects(card, image)
+    _a3_depth(card, depth)
+
+    def decide(**inputs):
+        assert inputs["detections"] and inputs["depth"]["map"] is not None
+        _a3_objects(card, 9.99)
+        _a3_depth(card, 9990)
+        return navi_plugin.policy_mod.Decision([.1, 0, 0, 0, 0, 0], "approaching")
+
+    monkeypatch.setattr(navi_plugin.policy_mod, "step", decide)
+    assert card.next_command()["obs_stamp_ms"] == expected
+
+
+def test_a3_rechecks_expiry_after_decision_and_preserves_stop(monkeypatch):
+    now = [10.]
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: now[0])
+    card = _a3_pair()
+    _a3_objects(card, 9.8)
+    _a3_depth(card, 9510)
+
+    def slow_step(**inputs):
+        now[0] += .02
+        return navi_plugin.policy_mod.Decision([.1, 0, 0, 0, 0, 0], "approaching")
+
+    monkeypatch.setattr(navi_plugin.policy_mod, "step", slow_step)
+    assert card.next_command() is None
+    assert card._seq == 0
+    monkeypatch.setattr(navi_plugin.policy_mod, "step", lambda **kw:
+                        navi_plugin.policy_mod.Decision([0.] * 6, "arrived"))
+    assert card.next_command()["values"] == [0.] * 6
+
+
 def test_two_different_cameras_refuse_to_start():
     """vop reports a normalised offset, the depth map is a grid of distances, and
     this card turns both into metres with **one** field of view — which is only

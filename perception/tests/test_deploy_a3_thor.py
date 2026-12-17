@@ -1,4 +1,4 @@
-"""The A3 Thor Perception target must stay a vop-only CPU deployment."""
+"""Separate the CPU detection smoke test from the DRIVE OS canvas preview."""
 
 from __future__ import annotations
 
@@ -14,6 +14,23 @@ DEPLOY = Path(__file__).resolve().parents[1] / "deploy" / "a3-thor"
 
 def _read(name: str) -> str:
     return (DEPLOY / name).read_text(encoding="utf-8")
+
+
+def test_canvas_profile_extends_driveos_without_changing_the_shared_defaults():
+    import runpy
+
+    driveos = DEPLOY.parent / "driveos"
+    merge = runpy.run_path(str(driveos / "merge_config.py"))["merge"]
+    base = yaml.safe_load((DEPLOY.parents[1] / "config.yaml").read_text(encoding="utf-8"))
+    current = merge(base, yaml.safe_load((driveos / "config.yaml").read_text(encoding="utf-8")))
+    cards = merge(current, yaml.safe_load(_read("canvas.yaml")))["plugins"]
+    assert cards["vop"]["enabled"] and cards["vop"]["publish_bbox"]
+    assert cards["visual_depth"]["enabled"]
+    assert cards["vop"]["backend"] == "tensorrt"
+    assert cards["visual_depth"]["backend"] == "yolo"
+    assert (cards["vop"]["fps"], cards["visual_depth"]["fps"]) == (24, 16)
+    assert cards["tts"] == current["plugins"]["tts"]
+    assert "FROM perception-a3-driveos:local" in _read("Dockerfile.canvas")
 
 
 def test_config_enables_only_the_onnx_vop_card():

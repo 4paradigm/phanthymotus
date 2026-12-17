@@ -83,6 +83,7 @@ def test_a3_thor_config_exposes_the_existing_navi_card(monkeypatch):
     spec.loader.exec_module(main)
 
     cfg = main._load_config()
+    assert cfg["plugins"]["navi"]["require_camera_stamps"] is True
     bundle = main.ActuCoreBundle(cfg, executor=None)
     assert cfg["mcp_port"] == 15730
     [card] = bundle.get_all_tools()

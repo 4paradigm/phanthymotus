@@ -923,7 +923,8 @@ class VideoObjectPerceptionPlugin:
 
     def _configured_engine_path(self) -> str | None:
         configured = self._configured_model
-        if configured.endswith(".engine") and os.path.isfile(configured):
+        if (configured == self._model_name and configured.endswith(".engine")
+                and os.path.isfile(configured)):
             return configured
         return None
 
@@ -1018,7 +1019,12 @@ class VideoObjectPerceptionPlugin:
         name = canonical_model_name(str(requested))
         if name == self._model_name:
             return None
-        if name not in VOP_MODELS and not name.endswith(".engine"):
+        if self._backend == "onnx":
+            return {"status": "error",
+                    "message": "The ONNX model is fixed by the deployment configuration"}
+        # Only the deployment may supply a local engine path. Runtime
+        # switches select named bundles or the original configured engine.
+        if name not in VOP_MODELS and name != self._configured_model:
             return {"status": "error",
                     "message": f"unknown vop model {requested!r}; "
                                f"available: {', '.join(VOP_MODELS)}"}

@@ -153,7 +153,9 @@ def test_both_topics_are_published_for_one_frame():
     plugin, executor = _plugin(model=_FakeModel())
     plugin.dispatch("visual_depth", {"action": "start", "input_topic": "/cam/rgb"})
     node = executor.nodes[0]
-    _feed(node)
+    image = _FakeCompressedImage(frame_bytes(640, 480))
+    image.header.stamp.sec, image.header.stamp.nanosec = 42, 125000000
+    node._image_cb(image)
 
     depth_pub = next(p for p in node.publishers if p.topic.endswith("/visual_depth"))
     summary_pub = next(p for p in node.publishers if p.topic.endswith("/visual_depth_summary"))
@@ -162,6 +164,8 @@ def test_both_topics_are_published_for_one_frame():
     values = np.frombuffer(zlib.decompress(depth_pub.messages[0]), dtype="<u2")
     assert values.size == W * H
     assert json.loads(summary_pub.messages[0])["scale"] == "metric"
+    assert depth_pub.raw_messages[0].header is image.header
+    assert json.loads(summary_pub.messages[0])["image_stamp"] == 42.125
 
 
 def test_model_output_is_resampled_to_the_renderer_size():

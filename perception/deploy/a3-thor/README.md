@@ -3,40 +3,21 @@
 这个构建目标只运行 `vop`，用于在 A3 Thor 上验证：
 
 ```text
-D457 RGB → vop → navi
+D457 RGB → vop → /objects
 ```
 
 它不依赖 TensorRT 或 Orin 的 engine bundle，在 Perception 的独立 ORT worker 中使用 ONNX Runtime CPU 推理。
-`navi` 由 `actucore/deploy/a3-thor` 单独部署。这条路线帧率低，适合先打通
-链路，不是最终性能方案。
+该 CPU 镜像仅验证 VOP 检测。完整静态画布请使用
+[DRIVE OS 双卡配置](../../../actucore/deploy/a3-thor/README.md)，该配置单独构建，不改变共享镜像。
 
-## 1. 导出 ONNX 模型
+## 1. 发布 CPU 验证模型
 
-在一台有 `ultralytics` 和网络的机器上执行（不必是 A3）：
-
-```sh
-python3 perception/tools/export_vop_onnx.py --out ./vop-onnx
-```
-
-默认导出 `yoloe-26s-seg.onnx`、`vocab.json` 和 `manifest.json`。CPU 上更轻量的选择：
-
-```sh
-python3 perception/tools/export_vop_onnx.py --weights yolov8n.pt --out ./vop-onnx
-```
-
-每轮验收使用同一份导出。在构建机或导出机上记录 `manifest.json` 的 SHA256，随验收记录保存。
-通过公司文件存储或已授权的 SSH 把三份文件作为一组交付。对照源端记录检查 manifest 的哈希，再放进 A3 的模型目录：
-
-```sh
-mkdir -p /opt/phanthy-motus/models/vop
-sha256sum vop-onnx/manifest.json
-cp vop-onnx/yoloe-26s-seg.onnx vop-onnx/vocab.json vop-onnx/manifest.json /opt/phanthy-motus/models/vop/
-```
-
-VOP 加载前按 manifest 检查模型和词表的字节数与 SHA256。模型或词表损坏时会报告具体文件。
-
-如果使用 `yolov8n.onnx`，把 `config.yaml` 里的
-`model: /models/vop/yoloe-26s-seg.onnx` 改成对应文件名。
+此步骤只适用于单独的 ONNX 检测验证镜像。发布方使用
+`python3 perception/tools/export_vop_onnx.py --out ./vop-onnx` 导出一套
+`yoloe-26s-seg.onnx`、`vocab.json` 和 `manifest.json`，在发布记录中固定清单的
+字节数和 SHA256，三份文件发布到仓库 `COS_BASE` 下的
+`vision/yoloe-26s-seg/onnx/<清单 SHA256>/`。构建者从可信发布记录获得这两个值。
+未发布或校验不一致时构建失败。请勿以目标机器上的旧权重替代本次发布。
 
 ## 2. 构建镜像
 
@@ -44,6 +25,8 @@ VOP 加载前按 manifest 检查模型和词表的字节数与 SHA256。模型�
 
 ```sh
 docker build --platform linux/arm64 \
+  --build-arg VOP_ONNX_MANIFEST_SIZE="${VOP_ONNX_MANIFEST_SIZE:?}" \
+  --build-arg VOP_ONNX_MANIFEST_SHA256="${VOP_ONNX_MANIFEST_SHA256:?}" \
   -f perception/deploy/a3-thor/Dockerfile \
   -t perception-a3-vop:local .
 ```
@@ -67,13 +50,12 @@ sed 's|__IMAGE__|perception-a3-vop:local|' perception/deploy/a3-thor/service.yml
 
 ```sh
 docker exec embodied-perception python3 /work/tools/check_vop_onnx.py \
-  --model /models/vop/yoloe-26s-seg.onnx \
+  --model /opt/a3-vop/yoloe-26s-seg.onnx \
   --image /models/vop/chair.jpg --expect chair
 ```
 
 输出 `ok: true` 表示模型和同批词表可用，并识别出了指定的类别。
-若使用 YOLOv8n，命令参数与部署配置都应指向 `yolov8n.onnx`。
-在同一个模型目录中保留该模型对应的 `vocab.json`。
+镜像内的模型位于 `/opt/a3-vop`，运行时挂载的 `/models` 不会覆盖它。
 
 再查卡片注册，并打开真实 RGB 流：
 
@@ -92,23 +74,5 @@ curl -fsS http://127.0.0.1:15720/mcp -H 'Content-Type: application/json' \
 ```
 
 vop 会在 `/agibot_a3/camera_chest_front_d457_rgb/objects` 发布 `data/json`，
-把它接到 navi 的检测输入。
-
-## 5. 接到 navi
-
-navi 需要：
-
-- `data/json`：vop 的 `/agibot_a3/camera_chest_front_d457_rgb/objects`
-- `image/depth-zlib`：A3 Driver 的 `/agibot_a3/camera_chest_front_d457_depth`
-- 下游 `control/velocity`：A3 Driver 的 `loco_servo`
-
-先确认 `loco_servo.info` 里 `dry_run: true`，再调用
-`navi.navigate_to`，检查 `preview_velocity`。这一阶段不会让 A3 行走。
-
-## 限制
-
-- A3 配置将 VOP 输入限到 3 fps。真机用静止目标验证时，应检查持续出框的频率和延迟。
-- VOP 同时发布像素框和归一化框。Navi 可以用归一化框采样深度。A3 相机仍需现场确认
-  RGB 和深度已对齐，并用实际视场和距离核对效果。
-- 使用已包含 640×480 深度输出修复的 A3 Driver。Navi 应收到可解码的深度帧，
-  在 `navi.info` 中能看到目标框和距离。最后查看 `loco_servo.info` 的速度预览。
+检查 `image_stamp`、目标框和帧率即可。此处上限为 3 fps，无法评估持续导航。
+请勿直连独立的 D457 原生深度流与 RGB 检测结果。两者使用不同的成像坐标系。
