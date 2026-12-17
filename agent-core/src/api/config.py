@@ -1502,7 +1502,7 @@ async def _stop_cards(cards, progress: bool = False, *, connections=(), layout_c
         from mcp_client import call_tool_direct
 
         async def interrupt():
-            reply = await call_tool_direct(vla['mcpId'], 'vla',
+            reply = await call_tool_direct(vla['mcpId'], vla['toolName'],
                                            {'action': 'interrupt', 'instance_id': vla['id']})
             if reply.get('state') not in ('interrupted', 'idle') or reply.get('error'):
                 raise RuntimeError('VLA interrupt 未确认')

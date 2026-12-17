@@ -85,6 +85,22 @@ def test_role_pixels_survive_reversed_wires_and_callbacks(n, monkeypatch):
     assert card.observation() is None
 
 
+def test_missing_pillow_rejects_png_before_subscription_but_not_jpeg(monkeypatch):
+    _stub_ros_messages()
+    monkeypatch.setitem(sys.modules, 'PIL', None)
+    monkeypatch.setitem(sys.modules, 'PIL.Image', None)
+    wires, mapping = ports(2)
+    topics = [w['topic'] for w in wires]
+    graph = _Graph({topic: ['sensor_msgs/msg/CompressedImage'] for topic in topics})
+    card = make_card(provider='vla_cloud', camera_map=mapping)
+    caps = _caps(n_cameras=2, camera_keys=NAMES[:2])
+    binding, reason = card._bind_inputs(graph, topics, caps, wires)
+    assert binding is None and 'image/png' in reason and 'Pillow' in reason and not graph.subscribed
+    wires[1]['format'] = 'image/jpeg'
+    binding, reason = card._bind_inputs(graph, topics, caps, wires)
+    assert binding and not reason and len(graph.subscribed) == 2
+
+
 @pytest.mark.parametrize('provider, formats, depth_dds, error', [
     ('vla_cloud', {'top': 'image/jpeg', 'left': 'image/depth-zlib'}, 'CompressedImage', None),
     ('vla_cloud', None, 'CompressedImage', 'camera_formats'),
@@ -164,7 +180,9 @@ def test_canonical_camera_ids_use_their_own_suffix_not_wire_order(count, keys):
     assert [binding['cameras'][name]['camera_id'] for name in names] == [w['camera_info']['id'] for w in wires]
 
 
-@pytest.mark.parametrize('ident, keys', [('rig/head', ['front']), ('rig/..', None), ('rig/', ['cam0'])])
+@pytest.mark.parametrize('ident, keys', [
+    ('rig/head', ['front']), ('rig/..', None), ('rig/', ['cam0']), ('front.cam', None), ('cam 0', ['front']),
+])
 def test_legacy_single_unmatched_suffix_keeps_identity_and_uses_cam0(ident, keys):
     _stub_ros_messages()
     wires, _ = ports(1)
@@ -173,13 +191,15 @@ def test_legacy_single_unmatched_suffix_keeps_identity_and_uses_cam0(ident, keys
     graph = _Graph({topic: ['sensor_msgs/msg/CompressedImage']})
     binding, reason = make_card()._bind_inputs(graph, [topic], _caps(n_cameras=1, camera_keys=keys), wires)
     assert not reason and binding['images'] == {'cam0': topic} and not binding['named_cameras']
-    assert binding['cameras']['cam0']['camera_id'] == ident
+    view = binding['cameras']['cam0']
+    assert view['camera_id'] == view['role'] == ident and view['id_source'] == 'legacy_single'
     with pytest.raises(ValueError):
         resolve_cameras(wires, expected_keys=keys)  # no legacy fallback for other callers
 
 
 @pytest.mark.parametrize('ids, keys', [
     (['rig/head', 'other/head'], None), (['rig/head', 'rig/..'], None),
+    (['front.cam', 'left'], None), (['cam 0'], ['front', 'left']),
     (['rig/head', 'rig/right'], ['head', 'left']), (['head'], ['front']),
     (['rig/head'], 'head'), (['rig/head'], [{}]), (['rig/head'], ['head', 'head']),
 ])

@@ -1028,6 +1028,11 @@ class VLAPlugin:
             bound['cameras'] = cameras
             bound['named_cameras'] = any(v['id_source'] != 'legacy_single' for v in cameras.values())
         bound['images'] = {key: view['topic'] for key, view in cameras.items()}
+        if any(view['format'] == 'image/png' for view in cameras.values()):
+            try:
+                import PIL.Image  # noqa: F401 — PNG conversion needs Pillow before the first inference.
+            except (ImportError, OSError):
+                return None, 'image/png requires Pillow (PIL.Image); install Pillow or use image/jpeg'
         depth_format = 'image/depth-zlib'
         formats = capabilities.get('camera_formats')
         if (any(view['format'] == depth_format for view in cameras.values()) or
