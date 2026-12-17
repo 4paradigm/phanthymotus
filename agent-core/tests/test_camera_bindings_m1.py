@@ -73,11 +73,40 @@ def test_wire_order_does_not_assign_camera_identity_or_format(canvas, reversed_w
 
 
 def test_only_the_wired_port_of_a_multi_output_source_contributes(canvas):
-    canvas.sources['stereo'] = {'topic_out': [port('/x'), port('/y', 'image/png')],
+    canvas.sources['stereo'] = {'topic_out': [dict(port('/x'), camera_info=optics('/y', 'unwired')),
+                                              port('/y', 'image/png')],
                                 'camera_info': [optics('/y', 'front'), optics('/x', 'wrist')]}
     assert canvas.start([('stereo', '1')])
     assert canvas.starts['sink']['input_bindings'] == [{**port('/y', 'image/png'), 'camera_info': optics('/y', 'front')}]
     assert canvas.starts['sink']['camera_info'] == {'/y': optics('/y', 'front')}
+
+
+@pytest.mark.parametrize('calibrated', [False, True], ids=['driver', 'sim'])
+def test_three_port_ids_bind_the_model_without_replacing_calibration(canvas, calibrated):
+    bindings, calibration = [], {}
+    for key, role in [('camera_right', 'right_wrist'), ('camera', 'head'), ('camera_left', 'left_wrist')]:
+        topic = '/limx_tron2/' + key
+        view = dict(port(topic), camera_info=optics(topic, key))
+        bindings.append(view)
+        source = canvas.sources[role] = {'topic_out': [view]}
+        if calibrated:
+            calibration[topic] = dict(optics(topic, 'limx/tron2/' + role), format='image/jpeg',
+                                      width=640 if role == 'head' else 848, height=480)
+            source['camera_info'] = [calibration[topic]]
+    assert canvas.start([(role, 0) for role in canvas.sources])
+    got = canvas.starts['sink']
+    assert got['input_bindings'] == bindings
+    assert got['camera_info'] == (calibration or {b['topic']: b['camera_info'] for b in bindings})
+
+
+@pytest.mark.parametrize('override', [None, {'schema': 'wrong'}, {'topic': '/other'}, {'format': 'image/png'},
+                                      {'id': ''}, {'id': 1}, {'id': ' front'}, {'id': 'a\nb'}, {'id': 'a' * 257}])
+def test_bad_port_identity_never_falls_back_to_top_level_calibration(canvas, override):
+    declaration = None if override is None else {**optics('/x', 'front'), **override}
+    canvas.sources['stereo'] = {'topic_out': [port('/other'), dict(port('/x'), camera_info=declaration)],
+                                'camera_info': [optics('/x', 'calibration')]}
+    assert canvas.start([('stereo', 1)]) is False
+    assert 'sink' not in canvas.starts
 
 
 def test_another_source_cannot_declare_a_wired_camera(canvas):
@@ -96,8 +125,12 @@ def test_a_non_image_wire_does_not_carry_camera_info(canvas):
     assert 'camera_info' not in canvas.starts['sink']
 
 
-def test_an_incompatible_declaration_for_the_wired_port_is_rejected(canvas):
-    canvas.sources['a'] = {'topic_out': [port('/x')], 'camera_info': [{**optics('/x', 'bad'), 'schema': 'other'}]}
+@pytest.mark.parametrize('with_port_id', [False, True])
+def test_an_incompatible_declaration_for_the_wired_port_is_rejected(canvas, with_port_id):
+    view = port('/x')
+    if with_port_id:
+        view['camera_info'] = optics('/x', 'model-key')
+    canvas.sources['a'] = {'topic_out': [view], 'camera_info': [{**optics('/x', 'bad'), 'schema': 'other'}]}
     assert canvas.start([('a', 0)]) is False
     assert 'sink' not in canvas.starts
 
@@ -131,7 +164,8 @@ def test_ambiguous_sources_fail_before_sink_start(canvas, kind):
 
 @pytest.mark.parametrize('tool,declared', [('vla', False), ('unrelated', True)])
 def test_old_cards_keep_topic_and_camera_passthrough_without_typed_bindings(canvas, tool, declared):
-    canvas.sources['a'] = {'topic_out': [port('/x')], 'camera_info': [optics('/x', 'front')]}
+    canvas.sources['a'] = {'topic_out': [dict(port('/x'), camera_info=optics('/x', 'model-key'))],
+                           'camera_info': [optics('/x', 'front')]}
     assert canvas.start([('a', 0)], tool, declared)
     assert canvas.starts['sink'] == {'action': 'start', 'instance_id': 'sink', 'input_topic': '/x',
                                     'camera_info': {'/x': optics('/x', 'front')}}

@@ -1,4 +1,4 @@
-const statusText = {
+const qqStatusText = {
   starting: '正在向腾讯 QQ 请求二维码…',
   waiting: '请使用 QQ 扫码创建并连接 QQ 机器人',
   configuring: '已授权，正在保存 QQ 渠道…',
@@ -10,29 +10,34 @@ const statusText = {
   failed: '无法完成 QQ 连接，请检查网络后重试。',
   cancelled: '已取消扫码。',
 };
-const finalStates = new Set(['connected', 'expired', 'failed', 'cancelled']);
+const qqFinalStates = new Set(['connected', 'expired', 'failed', 'cancelled']);
 const qrPrefix = 'data:image/svg+xml;base64,';
 
-async function request(action, sessionId) {
-  const response = await fetch('/api/channel/qq/qr/' + action, {
-    method: 'POST',
-    cache: 'no-store',
-    keepalive: action === 'cancel',
-    ...(sessionId ? {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId }),
-    } : {}),
-  });
-  if (!response.ok) throw new Error(response.status === 403
-    ? '请先启用 Dashboard 身份验证。' : statusText.failed);
-  return response.json();
-}
-
-export function openQQOnboarding(container, onClose) {
+export function openQROnboarding(container, {
+  platform, qrAlt, statusText, finalStates, startBody, showErrorDetail = false,
+}, onClose) {
+  async function request(action, sessionId) {
+    const body = action === 'start' ? startBody : { session_id: sessionId };
+    const response = await fetch(`/api/channel/${platform}/qr/${action}`, {
+      method: 'POST',
+      cache: 'no-store',
+      keepalive: action === 'cancel',
+      ...(body ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      } : {}),
+    });
+    if (!response.ok) {
+      const error = showErrorDetail ? await response.json().catch(() => ({})) : {};
+      throw new Error(response.status === 403 ? '请先启用 Dashboard 身份验证。'
+        : typeof error.detail === 'string' ? error.detail : statusText.failed);
+    }
+    return response.json();
+  }
   container.innerHTML = `
-    <div class="channel-qq-onboarding">
+    <div class="channel-qr-onboarding channel-${platform}-onboarding">
       <p role="status"></p>
-      <img alt="QQ 连接二维码" hidden width="196" height="196" />
+      <img alt="${qrAlt}" hidden width="196" height="196" />
       <div class="channel-form-actions">
         <button class="btn-primary" type="button" data-retry hidden>重新扫码</button>
         <button class="btn-ghost" type="button" data-close>取消</button>
@@ -98,4 +103,11 @@ export function openQQOnboarding(container, onClose) {
   label.textContent = statusText.starting;
   advance('start');
   return cancel;
+}
+
+export function openQQOnboarding(container, onClose) {
+  return openQROnboarding(container, {
+    platform: 'qq', qrAlt: 'QQ 连接二维码',
+    statusText: qqStatusText, finalStates: qqFinalStates,
+  }, onClose);
 }

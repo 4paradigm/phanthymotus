@@ -100,6 +100,10 @@ class GitWorkspaceManager:
         name = repo_full_name.split("/")[-1]
         return self._data_dir / f"{name}.git"
 
+    def bare_path(self, repo_full_name: str) -> Path:
+        """Path to a repo's bare clone, for readers that work on git objects."""
+        return self._bare_path(repo_full_name)
+
     def _get_fetch_lock(self, repo_full_name: str) -> asyncio.Lock:
         if repo_full_name not in self._fetch_locks:
             self._fetch_locks[repo_full_name] = asyncio.Lock()
@@ -205,6 +209,43 @@ class GitWorkspaceManager:
                 cwd=str(bare_path),
                 label=f"fetch PR #{pr_number}",
             )
+
+    async def pin_refs(self, repo_full_name: str, refs: list[str]) -> dict[str, str]:
+        """Fetch and resolve refs a review may read: `main` or `pull/<n>`.
+
+        Returns name -> commit sha for each ref that resolved. A ref that cannot
+        be fetched is left out rather than failing the job: a linked PR that was
+        mistyped in a description must not cost the review. The shas are what
+        the reviewer reads, so a later fetch by another job cannot move them.
+        """
+        bare_path = self._bare_path(repo_full_name)
+        pinned: dict[str, str] = {}
+        if not bare_path.exists():
+            return pinned
+        async with self._get_fetch_lock(repo_full_name):
+            for ref in dict.fromkeys(refs):
+                if ref == "main":
+                    local = "refs/heads/main"
+                    spec = f"+{local}:{local}"
+                elif ref.startswith("pull/") and ref[5:].isdigit():
+                    local = f"refs/{ref}/head"
+                    spec = f"+{local}:{local}"
+                else:
+                    continue
+                try:
+                    await self._run_git_network(
+                        ["git", "fetch", "origin", spec], cwd=str(bare_path),
+                        label=f"pin {repo_full_name} {ref}")
+                except Exception as e:
+                    logger.warning(f"pin_refs: {repo_full_name} {ref}: {e}")
+                    # Fall through: an older copy already in the clone is still
+                    # better than nothing, and rev-parse decides.
+                rc, out = await self._run_git_status(
+                    ["git", "rev-parse", "--verify", "--quiet", local + "^{commit}"],
+                    cwd=str(bare_path))
+                if rc == 0 and out.strip():
+                    pinned[ref] = out.strip().splitlines()[-1]
+        return pinned
 
     # ── Worktrees ─────────────────────────────────────────────────────────────
 

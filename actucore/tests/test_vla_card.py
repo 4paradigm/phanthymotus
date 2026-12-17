@@ -1280,10 +1280,15 @@ def test_the_model_can_reach_execute():
     """`x-action-params` is the model's entire reach (mcp_client.py
     `_to_openai_schema`). Without execute listed there, a policy could be
     paused and resumed but never told what to do."""
-    schema = make_card().get_tools()[0]["inputSchema"]
+    tool = make_card().get_tools()[0]
+    schema = tool["inputSchema"]
 
     assert set(schema["x-action-params"]) == {"execute", "pause", "interrupt", "resume"}
-    assert schema["x-action-params"]["execute"]["params"] == ["task"]
+    execute = schema["x-action-params"]["execute"]
+    assert execute["params"] == execute["required"] == ["task"]
+    assert schema["required"] == ["action"]
+    assert all(word in tool["description"] for word in ("视觉", "抓取", "放置"))
+    assert "execute(task=" in execute["description"]
     assert {"start", "stop"} <= set(schema["properties"]["action"]["enum"])
 
 

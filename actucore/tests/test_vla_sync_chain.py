@@ -1,4 +1,4 @@
-"""Eight-axis, dual-camera sync loop with real VLA/HTTP and simulated peers."""
+"""Continuous and synchronous control loops with real VLA/HTTP and simulated peers."""
 
 import base64
 from copy import deepcopy
@@ -56,9 +56,9 @@ def wall_ms():
     return time.time_ns() // 1_000_000
 
 
-def jpeg(rgb):
+def jpeg(rgb, size=(224, 224)):
     data = BytesIO()
-    Image.new("RGB", (224, 224), rgb).save(data, format="JPEG")
+    Image.new("RGB", size, rgb).save(data, format="JPEG")
     return data.getvalue()
 
 
@@ -145,6 +145,7 @@ class Servo:
 class Rig:
     def __init__(self, cloud):
         self.cloud = cloud
+        self.cameras = CAMERAS
         self.graph = deepcopy(GRAPH)
         self.receipt_reliabilities = ()
         self.wires = [dict(topic=topic, format="image/jpeg", camera_info=dict(
@@ -173,8 +174,8 @@ class Rig:
     def action(self, action, **args):
         return self.card.dispatch("vla", dict(action=action, **args))
 
-    def start(self):
-        return self.action("start", control_interface=deepcopy(DESCRIPTOR),
+    def start(self, descriptor=DESCRIPTOR):
+        return self.action("start", control_interface=deepcopy(descriptor),
                            input_topics=[w["topic"] for w in self.wires], input_bindings=self.wires)
 
     def run(self):
@@ -233,7 +234,7 @@ class Rig:
     def camera(self, key, stamp, frame):
         sec, ms = divmod(stamp, 1000)
         header = SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=ms * 1_000_000))
-        return self.node.subscriptions[CAMERAS[key]](SimpleNamespace(header=header, data=frame, format="jpeg"))
+        return self.node.subscriptions[self.cameras[key]](SimpleNamespace(header=header, data=frame, format="jpeg"))
 
     def state(self, stamp, measured=MEASURED, names=NAMES):
         return self.emit(STATE, stamp_ms=stamp, values=measured, joint_names=names)
@@ -311,6 +312,84 @@ def rig(monkeypatch, cloud):
     yield session
     session.cloud.release.set()
     session.card.stop()
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["declared-keys", "mapped-opaque-ids"])
+def test_continuous_three_views_two_full_18d_chunks(rig, cloud, monkeypatch, mapped):
+    axes = ("proximal_pitch", "proximal_roll", "proximal_yaw", "elbow", "wrist_yaw", "wrist_pitch", "wrist_roll")
+    names = [*(f"{axis}_L_Joint" for axis in axes), "left_gripper",
+             *(f"{axis}_R_Joint" for axis in axes), "right_gripper", "head_pitch_Joint", "head_yaw_Joint"]
+    groups = [dict(name=name, resource=name, offset=offset, count=count, unit="normalized" if count == 1 else "rad")
+              for name, offset, count in [("arm_l", 0, 7), ("gripper_l", 7, 1), ("arm_r", 8, 7),
+                                          ("gripper_r", 15, 1), ("head", 16, 2)]]
+    descriptor = dict(control_interface="motus.control/1", mode="joint_position", dof=18, joint_names=names,
+                      groups=groups, rate=dict(expected_hz=30, max_hz=50, watchdog_ms=200, max_obs_age_ms=5000))
+    shapes = {"camera": [480, 640, 3], "camera_left": [480, 848, 3], "camera_right": [480, 848, 3]}
+    cloud.caps = dict(schema="motus.vla/1", model="m-" + "a" * 64, ready=True, control_mode="joint_position",
+                      state_dim=18, action_dim=18, chunk_size=15, action_horizon=15, control_hz=15, supports_rtc=False,
+                      needs_state=True, needs_eef_state=False, n_cameras=3, camera_keys=list(shapes),
+                      image_size=0, image_shapes=shapes)
+    if mapped:
+        cloud.caps.update(state_names=names, action_names=names)
+    roles = dict(camera="head", camera_left="left_wrist", camera_right="right_wrist")
+    rig.cameras = {key: f"/fixture/{role}/compressed" for key, role in roles.items()}
+    rig.wires = [dict(topic=STATE, format="state/joint")]
+    mapping = {}
+    for key in reversed(roles):  # Neither wiring order nor first arrival identifies a model slot.
+        topic = rig.cameras[key]
+        camera_id = f"limx/tron2/{roles[key]}" if mapped else key
+        if mapped:
+            mapping[topic] = dict(camera_id=camera_id, role=roles[key], cam_key=key)
+        rig.graph[topic] = ["sensor_msgs/msg/CompressedImage"]
+        rig.wires.append(dict(topic=topic, format="image/jpeg", camera_info=dict(
+            schema="motus.camera/1", id=camera_id, topic=topic)))
+    rig.action("config", execution_mode="continuous", cloud_model_name="", timeout_ms=2000, camera_map=mapping)
+    started = rig.start(descriptor)
+    assert started["state"] in ("paused", "loading"), started
+    assert started["execution_mode"] == "continuous" and started["capabilities"] == cloud.caps
+    assert started["rate_hz"] == 15 and rig.node.period == pytest.approx(1 / 15)
+    assert rig.card._request_timeout_ms == 2000 and rig.card._provider._infer_timeout == 2.0
+    assert rig.node.subscriptions.keys() == {*rig.cameras.values(), STATE}
+    rig.until(lambda: rig.action("info")["state"] == "paused")
+    info = rig.action("info")
+    assert "/healthz" in cloud.gets and info["format"] == "control/joint"
+    assert info["control_interface"]["rate"] == descriptor["rate"]
+
+    task = "拿起桌上的蓝色方块放进盒子"
+    for block in range(2):
+        colors = ("red", "green", "blue") if not block else ("yellow", "cyan", "magenta")
+        frames = {key: jpeg(color, (shape[1], shape[0])) for (key, shape), color in zip(shapes.items(), colors)}
+        measured = [(axis + block) / 100 for axis in range(18)]
+        cloud.actions = [[v + step / 1000 for v in measured] for step in range(15)]
+        capture = wall_ms() - 800  # Older than a local policy budget; inside the negotiated 5 s.
+        for key in ("camera_left", "camera", "camera_right"):
+            assert rig.camera(key, capture, frames[key])
+        assert rig.state(capture, measured, names)
+        if not block:
+            rig.quiet(calls=0, commands=0)
+            assert rig.action("execute", task=task)["state"] == "running"
+        rig.until(lambda: len(rig.commands) == block * 15 + 1)
+        assert len(cloud.calls) == block + 1
+        session = cloud.calls[0]["session_id"]
+        assert session and cloud.calls[-1] == dict(
+            schema="motus.vla/1", model=cloud.caps["model"], session_id=session, seq=block + 1,
+            t_capture_ms=capture, prompt=task, state=measured, inference_delay=0,
+            images={key: base64.b64encode(frame).decode() for key, frame in frames.items()})
+        for step, values in enumerate(cloud.actions):
+            if step:
+                time.sleep(rig.node.period)
+                rig.node.timer()
+            command = rig.commands[-1]
+            assert command["schema"] == "motus.control/1" and command["mode"] == "joint_position"
+            assert command["dof"] == 18 and command["values"] == values and "gripper" not in command
+            assert command["seq"] == block * 15 + step + 1 and command["chunk"] == dict(index=step, size=15)
+            assert command["ttl_ms"] == 133 and command["obs_stamp_ms"] == capture
+            assert "execution_mode" not in command and "chunk_deadline_ms" not in command
+
+    # No new observation: once the original capture expires it cannot start a third request.
+    monkeypatch.setattr(rig.card, "_wall_ms", lambda: capture + 5001)
+    rig.quiet(calls=2, commands=30)
+    assert cloud.gets.count("/capabilities") == 1
 
 
 @pytest.mark.parametrize(("publishers", "reliability"), [

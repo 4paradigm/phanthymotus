@@ -16,6 +16,8 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
     'mixed', 'mixed-dynamic', 'mixed-depth', 'depth-first', 'single', 'manual', 'duplicate',
     'probe', 'probe-clean', 'probe-error', 'late-probe', 'budget-update', 'budget-clamp',
     'recorder-tap', 'recorder-offline', 'recorder-active', 'stale-error', 'probe-failed',
+    'port-only', 'port-and-calibration', 'port-null', 'port-schema', 'port-topic', 'port-format', 'port-id',
+    'port-duplicate-calibration', 'port-bad-calibration',
 ])
 def test_instance_preview_and_save(scenario):
     result = subprocess.run(
@@ -109,6 +111,20 @@ const layout = {cards: [card('v', 'actu', 'vla'), card('c', 'driver', 'camera'),
   connections: [edge('c', 'v', 1, 0, 'image/jpeg'), edge('c', 'v', 1, 0, 'image/jpeg'),
                 edge('c', 'v', 0, 1, 'image/jpeg'), edge('c', 'v', 2, 0, 'image/jpeg'),
                 edge('v', 's', 0, 0, 'control/joint')]};
+if (scenario.startsWith('port-')) {
+  const meta = {schema: 'motus.camera/1', topic: '/actual', id: 'camera_left'};
+  layout.cards[1].topicOut = [null, {...camera.topic_out[1], camera_info: {...meta, id: 'stale'}}];
+  camera.camera_info[1].id = 'limx/tron2/left_wrist';
+  if (scenario === 'port-only') delete camera.camera_info;
+  if (scenario === 'port-and-calibration') meta.format = 'image/jpeg';
+  if (scenario === 'port-duplicate-calibration') camera.camera_info.push(camera.camera_info[1]);
+  if (scenario === 'port-bad-calibration') camera.camera_info[1].format = null;
+  if (scenario === 'port-schema') meta.schema = 'motus.camera/2';
+  if (scenario === 'port-topic') meta.topic = '/wrong';
+  if (scenario === 'port-format') meta.format = 'image/png';
+  if (scenario === 'port-id') meta.id = 'camera\u200bleft';
+  camera.topic_out[1].camera_info = scenario === 'port-null' ? null : meta;
+}
 if (scenario === 'ambiguous') layout.connections.push(edge('v', 'missing', 0, 0, 'control/joint'));
 if (['recorder-tap', 'recorder-offline', 'recorder-active'].includes(scenario)) {
   layout.cards.push({...card('r', 'perc', 'recorder'), topicIn: [{format: '*'}], topicOut: []});
@@ -169,6 +185,7 @@ globalThis.fetch = async (url, opt) => {
 };
 const source = readFileSync(dir + '/sidebar.js', 'utf8').replace(/^import .*;$/gm, '');
 const options = readFileSync(dir + '/config-options.js', 'utf8');
+const configScope = readFileSync(dir + '/config-scope.js', 'utf8');
 const scope = 'instance';
 const schema = {properties: {execution_mode: {type: 'string', scope, enum: ['continuous', 'sync_chunk'], default: 'continuous'},
   camera_map: {type: 'object', scope, default:{}}, sync_chunk: {type:'object', scope},
@@ -177,7 +194,7 @@ if (probeScenario) Object.assign(schema.properties, {
   provider: {type: 'string', enum: ['vla_cloud', 'mock']}, endpoint: {type: 'string'},
   api_key: {type: 'string', format: 'password'}, cloud_model_name: {type: 'string'}, timeout_ms: {type: 'integer'},
 });
-const src = options + '\n' + source + '\nexport function seed(value, shared) {_toolConfigs = {"actu:vla:v":value, "actu:vla":shared};}' +
+const src = [options, configScope, source].join('\n') + '\nexport function seed(value, shared) {_toolConfigs = {"actu:vla:v":value, "actu:vla":shared};}' +
   '\nconst isProjectRunning = () => false, ensureEdit = async () => true, isDisplayOnly = () => false;' +
   '\n//# sourceURL=sidebar-modal-under-test.js';
 const modal = await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
@@ -212,7 +229,18 @@ const choose = async (topic, value) => {
   select.value = value;
   await select.fire('change');
 };
-if (scenario === 'closed') { assert.equal(sync.value, ''); assert.equal(writes.length, 0); }
+if (scenario.startsWith('port-')) {
+  const label = body.querySelector('.vla-cam-id').textContent;
+  if (scenario === 'port-only' || scenario === 'port-and-calibration') {
+    assert.equal(label, '相机 ID：camera_left');
+    await choose('/actual', 'top_rgb');
+    assert.equal(JSON.parse(map.value)['/actual'].camera_id, 'camera_left');
+  } else {
+    assert.equal(label, '未核实相机 ID');
+    assert.equal(selectFor('/actual'), undefined);
+    assert.deepEqual(JSON.parse(map.value), saved.camera_map);
+  }
+} else if (scenario === 'closed') { assert.equal(sync.value, ''); assert.equal(writes.length, 0); }
 else if (probeScenario) {
   const button = body.querySelectorAll('.vla-probe-btn').find(e => e.textContent === '探测模型');
   if (scenario === 'late-probe') pending.resolve();

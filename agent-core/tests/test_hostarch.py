@@ -30,6 +30,8 @@ def _fresh(monkeypatch, tmp_path):
     ('Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)', 'jetson-jp6'),
     # Thor，2026-10-30 实测 /proc/version；JetPack 7.2.1 / L4T R39.2.1。读不到驱动版本 → 按 7.1
     ('Linux version 6.8.12-1021-tegra (buildbrain@03d5624e-58e4-4d2e-841c-81)', 'jetson-jp7.1'),
+    # 智元 A3 的 ADU：DRIVE OS 7.0.4.0 上的 Thor，不是 JetPack（2026-12-03 实测内核串）
+    ('Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)', 'driveos-7'),
     ('Linux version 6.11.0-26-generic (buildd@lcy02-amd64-074)', 'none'),
     ('Linux version 9.9.1-tegra', 'none'),
 ])

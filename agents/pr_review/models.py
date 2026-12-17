@@ -86,6 +86,50 @@ class BuildTarget(str, Enum):
 SUPPORTED_JP_VERSIONS = ("5.11", "6.1")
 DEFAULT_JP_VERSION = "5.11"
 
+# NVIDIA DRIVE OS lines (Thor on DRIVE OS 7 — the AgiBot A3's ADU). Not a JetPack
+# version: the scripts take `--driveos-version` instead and tag
+# `-driveos<ver>`. It rides in the same variant slot as a JetPack version, as
+# the string `driveos<ver>`, so one job can build e.g. jp6.1 and DRIVE OS 7.0
+# side by side. Requested as `dos7` (the jp511-style short form).
+SUPPORTED_DRIVEOS_VERSIONS = ("7.0",)
+DRIVEOS_VARIANT_PREFIX = "driveos"
+DRIVEOS_TOKEN_PATTERN = re.compile(r"^(?:driveos|dos)-?(\d+(?:\.\d+)?)?$", re.IGNORECASE)
+
+
+def is_driveos_variant(variant: str) -> bool:
+    return (variant or "").startswith(DRIVEOS_VARIANT_PREFIX)
+
+
+def variant_suffix(variant: str) -> str:
+    """The tag suffix a variant builds: `jetson-jp6.1` or `driveos7.0`."""
+    return variant if is_driveos_variant(variant) else f"jetson-jp{variant}"
+
+
+def variant_script_args(variant: str) -> list[str]:
+    """The build_perception.sh / build_actucore.sh flag that selects it."""
+    if is_driveos_variant(variant):
+        return ["--driveos-version", variant[len(DRIVEOS_VARIANT_PREFIX):]]
+    return ["--jp-version", variant]
+
+
+def normalize_driveos_version(raw: str | None) -> str | None:
+    """`dos7` / `dos70` / `driveos7.0` / bare `dos` → `driveos7.0`; None if unknown.
+
+    A bare `dos` (or a major alone) takes the newest supported release of that
+    major — there is one today, so no guess is involved.
+    """
+    if not raw:
+        version = SUPPORTED_DRIVEOS_VERSIONS[-1]
+    elif raw in SUPPORTED_DRIVEOS_VERSIONS:
+        version = raw
+    else:
+        by_digits = {v.replace(".", ""): v for v in SUPPORTED_DRIVEOS_VERSIONS}
+        version = by_digits.get(raw.replace(".", ""))
+        if version is None:
+            majors = [v for v in SUPPORTED_DRIVEOS_VERSIONS if v.split(".")[0] == raw]
+            version = majors[-1] if majors else None
+    return f"{DRIVEOS_VARIANT_PREFIX}{version}" if version else None
+
 # The targets a JetPack version means something for — `worker._build_plan`
 # expands exactly these over the requested versions. Core and drivers have no
 # variant, so a version token next to them is noise.
@@ -157,6 +201,13 @@ class BuildResult:
     # the build's identity, not a detail of it: one job can produce two
     # perception images, and only this tells them apart.
     variant: str = ""
+    # Git tree hash of the source this image was built from. Two runs of the
+    # same PR get different merge commits (a fresh `git merge` each time) but
+    # the same tree when nothing changed, which is what makes a build reusable.
+    source_tree: str = ""
+    # Set when this result was taken from an earlier identical build rather
+    # than built in this job: the id of the job that built it.
+    reused_from: str = ""
     # Wall clock for the whole script invocation, None while still building.
     # Recorded because "was it slow or was it stuck?" is the first question
     # asked of a long build, and reading it off log timestamps is tedious.
@@ -210,6 +261,15 @@ class TestResult:
     # a failing suite.
     timeout_kind: str = ""
     skip_reason: str = ""
+    # Failing ids that fail on the base branch too, from re-running the same
+    # paths there. A red that main already has is not this PR's finding; the
+    # local reviews always made that check by hand.
+    preexisting_ids: list[str] = field(default_factory=list)
+    # Failing ids that passed when re-run alone on the PR's code — flaky.
+    flaky_ids: list[str] = field(default_factory=list)
+    # Extra deterministic checks run alongside (driver suites: the repo's
+    # scripts/check_service_yml.py), as "name: ok" / "name: FAILED …" lines.
+    checks: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         return f"{self.component} tests"
@@ -225,7 +285,7 @@ def build_label(
     """
     name = driver_path or target.value
     if variant:
-        return f"{name} (jetson-jp{variant})"
+        return f"{name} ({variant_suffix(variant)})"
     return name
 
 
@@ -360,9 +420,9 @@ def normalize_jp_version(raw: str) -> str | None:
 def parse_trigger_command(comment_body: str) -> dict | None:
     """Parse a `/request_bot_review` command out of a comment body.
 
-    Returns {"skip_build", "build_only", "skip_tests", "force", "force_targets",
-    "perception_variants", "help"}, or None when the comment does not contain
-    the trigger.
+    Returns {"skip_build", "build_only", "skip_tests", "review", "force",
+    "force_targets", "perception_variants", "help"}, or None when the comment
+    does not contain the trigger.
     """
     if not comment_body:
         return None
@@ -379,6 +439,7 @@ def parse_trigger_command(comment_body: str) -> dict | None:
             "skip_build": False,
             "build_only": False,
             "skip_tests": False,
+            "review": False,
             "force": False,
             "force_targets": [],
             "perception_variants": [],
@@ -393,6 +454,10 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 result["build_only"] = True
             elif lowered == "skip-tests":
                 result["skip_tests"] = True
+            elif lowered in ("review", "--review", "-r"):
+                # Run the tests and the LLM review too. Without it the job only
+                # builds (see trigger.create_job_from_comment).
+                result["review"] = True
             elif lowered in ("force", "--force", "-f"):
                 # Re-review a commit that was already reviewed.
                 result["force"] = True
@@ -403,6 +468,18 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 # here, so `/request_bot_review actucore` parsed to an empty
                 # force list and silently did nothing.
                 result["force_targets"].append(lowered)
+            elif DRIVEOS_TOKEN_PATTERN.match(lowered):
+                variant = normalize_driveos_version(
+                    DRIVEOS_TOKEN_PATTERN.match(lowered).group(1)
+                )
+                if variant is None:
+                    logger.warning(
+                        f"Ignoring unsupported DRIVE OS version {token!r} "
+                        f"(supported: {', '.join(SUPPORTED_DRIVEOS_VERSIONS)})"
+                    )
+                    continue
+                if variant not in result["perception_variants"]:
+                    result["perception_variants"].append(variant)
             elif JP_TOKEN_PATTERN.match(lowered):
                 version = normalize_jp_version(
                     JP_TOKEN_PATTERN.match(lowered).group(1)

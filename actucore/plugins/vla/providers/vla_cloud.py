@@ -92,8 +92,7 @@ class VLACloudProvider:
     Config keys:
         endpoint   base URL, e.g. https://vla.internal:8443
         api_key    bearer token; issued and checked by the server
-        cloud_model_name  which model to ask for, when the endpoint serves
-                   several. Free text: these names live on the server.
+        cloud_model_name  overrides the model advertised by the endpoint.
         timeout_ms absolute HTTP exchange budget, default 500 ms.
 
     Direct HTTP(S) only; HTTPS verifies the endpoint hostname. No environment
@@ -125,7 +124,7 @@ class VLACloudProvider:
         # `cloud_model_name`, not `model_name`: that one holds a locally
         # staged checkpoint, and sending its name to a server would be a
         # plausible-looking request for something the server has never heard of.
-        self._model = str(config.get("cloud_model_name") or "")
+        self._model = str(config.get("cloud_model_name") or "").strip()
         self._timeout = float(config.get("timeout_ms", 500)) / 1000.0
         if not math.isfinite(self._timeout) or not 0 < self._timeout < threading.TIMEOUT_MAX:
             raise ValueError("vla_cloud timeout_ms must be positive and finite")
@@ -177,7 +176,9 @@ class VLACloudProvider:
                 raise _RequestError("vla_cloud provider closed")
             self._seq += 1
             seq = self._seq
-            formats = (self._capabilities or {}).get("camera_formats")
+            capabilities = self._capabilities or {}
+            formats = capabilities.get("camera_formats")
+            model = self._model or capabilities.get("model")
         payload = {
             "schema": SCHEMA,
             "session_id": self._session,
@@ -206,8 +207,8 @@ class VLACloudProvider:
         eef_state = getattr(observation, "eef_state", None)
         if eef_state:
             payload["eef_state"] = [float(v) for v in eef_state]
-        if self._model:
-            payload["model"] = self._model
+        if isinstance(model, str) and model.strip():
+            payload["model"] = model
 
         reply = self._post("/infer", payload)
         # Out-of-order replies are dropped rather than applied: a chunk computed

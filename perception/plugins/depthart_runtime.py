@@ -1,4 +1,11 @@
-"""K-aware metric depth using a prebuilt TensorRT engine and SelectiveScan plugin."""
+"""K-aware metric depth: a prebuilt TensorRT engine and SelectiveScan plugin, or the ONNX.
+
+The JetPack lines run the engine. DRIVE OS 7 runs the ONNX on ONNX Runtime CUDA
+(DepthARTOnnxSession): TensorRT 10.13.1 there segfaults inside libnvinfer while
+building the plugin graph, and the plugin-free graph is NaN under FP16. The same
+graph in FP32 on ONNX Runtime is finite and agrees with the CPU to 0.026 m —
+measured on the A3 ADU, 367 ms a frame.
+"""
 from __future__ import annotations
 
 import ctypes
@@ -231,7 +238,32 @@ class _CameraSession:
         return self._session.infer(frame, camera)
 
 
-class DepthARTSession:
+class _DepthARTBase:
+    input_size = None
+
+    def for_camera(self, camera):
+        return _CameraSession(self, camera)
+
+    def infer(self, frame, camera):
+        blob, matrix, crop = prepare_image(frame, camera, self.input_size)
+        self.last_crop = crop
+        height, width = frame.shape[:2]
+        if not self._crop_logged and (crop[2], crop[3]) != (width, height):
+            # Once per engine, not per frame: at 2 fps a per-frame line would
+            # bury the log, and a crop is a property of the wiring, not of this
+            # frame. Said at all because the depth map then covers less than
+            # the camera does, and nothing else downstream would reveal it.
+            self._crop_logged = True
+            log.warning(
+                "[depthart] %dx%d source centre-cropped to %dx%d to fit the "
+                "%dx%d engine canvas — the depth map covers %.0f%% of the "
+                "frame's height. Horizontal field of view is unaffected.",
+                width, height, crop[2], crop[3], *self.input_size,
+                crop[3] / height * 100)
+        return self._run(blob, matrix), None
+
+
+class DepthARTSession(_DepthARTBase):
     def __init__(self, engine_path, plugin_path):
         from utils.tensorrt_runtime import TensorRTEngine
 
@@ -259,26 +291,55 @@ class DepthARTSession:
         self.last_crop = None
         self._crop_logged = False
 
-    def for_camera(self, camera):
-        return _CameraSession(self, camera)
-
-    def infer(self, frame, camera):
-        blob, matrix, crop = prepare_image(frame, camera, self.input_size)
-        self.last_crop = crop
-        height, width = frame.shape[:2]
-        if not self._crop_logged and (crop[2], crop[3]) != (width, height):
-            # Once per engine, not per frame: at 2 fps a per-frame line would
-            # bury the log, and a crop is a property of the wiring, not of this
-            # frame. Said at all because the depth map then covers less than
-            # the camera does, and nothing else downstream would reveal it.
-            self._crop_logged = True
-            log.warning(
-                "[depthart] %dx%d source centre-cropped to %dx%d to fit the "
-                "%dx%d engine canvas — the depth map covers %.0f%% of the "
-                "frame's height. Horizontal field of view is unaffected.",
-                width, height, crop[2], crop[3], *self.input_size,
-                crop[3] / height * 100)
-        return self._engine.infer(blob, auxiliary_inputs={"camera_K": matrix}), None
+    def _run(self, blob, matrix):
+        return self._engine.infer(blob, auxiliary_inputs={"camera_K": matrix})
 
     def close(self):
         self._engine.close()
+
+
+class DepthARTOnnxSession(_DepthARTBase):
+    """The same model from its ONNX, on ONNX Runtime CUDA in plugins/ort_worker.py's child.
+
+    Returns what DepthARTSession returns — `[depth]`, [1,1,H,W] metres — so the
+    card does not care which one it holds. GPU only: on the CPU it is 3 s a frame.
+    """
+
+    def __init__(self, onnx_path):
+        from plugins import ort_worker
+
+        onnx_path = Path(onnx_path)
+        if not onnx_path.is_file():
+            raise FileNotFoundError(f"DepthART ONNX missing: {onnx_path}")
+        self._key = f"depthart-{id(self):x}"
+        self._session = ort_worker.get_worker().load(
+            self._key, str(onnx_path), ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            {"log_severity_level": 3})
+        try:
+            if self._session.get_providers()[0] != "CUDAExecutionProvider":
+                raise RuntimeError("DepthART ONNX needs ONNX Runtime's CUDA provider, got "
+                                   f"{self._session.get_providers()}")
+            inputs = {i.name: tuple(i.shape) for i in self._session.get_inputs()}
+            image = inputs.get("image")
+            if (image is None or len(image) != 4 or tuple(image[:2]) != (1, 3)
+                    or not all(isinstance(d, int) for d in image)
+                    or inputs.get("camera_K") != (1, 3, 3)):
+                raise ValueError("DepthART requires static image [1,3,H,W] and camera_K [1,3,3] inputs")
+        except BaseException:
+            self.close()
+            raise
+        self.input_size = (image[3], image[2])
+        self._outputs = [o.name for o in self._session.get_outputs()]
+        self.last_crop = None
+        self._crop_logged = False
+
+    def _run(self, blob, matrix):
+        return list(self._session.run(self._outputs, {
+            "image": np.ascontiguousarray(blob, dtype=np.float32),
+            "camera_K": np.ascontiguousarray(matrix, dtype=np.float32)}))
+
+    def close(self):
+        key, self._key = self._key, None
+        if key is not None:
+            from plugins import ort_worker
+            ort_worker.get_worker().unload(key)

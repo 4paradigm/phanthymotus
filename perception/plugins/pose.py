@@ -1680,7 +1680,11 @@ class PosePerceptionPlugin:
     # ── MCP surface ──────────────────────────────────────────────────────
 
     def get_tools(self) -> list:
-        return TOOLS
+        from copy import deepcopy
+
+        tools = deepcopy(TOOLS)
+        tools[0]["configSchema"]["properties"]["action_backend"]["default"] = self._action_backend
+        return tools
 
     def dispatch(self, name: str, args: dict) -> dict | None:
         action = args.get("action", name)

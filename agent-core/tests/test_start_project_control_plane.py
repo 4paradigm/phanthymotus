@@ -195,6 +195,133 @@ def test_it_is_asked_before_the_consumer_has_started(driver):
     assert list(driver.starts).index(VLA) < list(driver.starts).index(ARM)
 
 
+@pytest.mark.parametrize('tool, fmt, reverse, case', [
+    ('loco_servo_arm', 'control/joint', False, 'state-topic'),
+    ('loco_servo_arm', 'control/joint', True, 'both'),
+    ('servo_eef', 'control/eef', False, 'topic-out'),
+    *(('servo_eef', 'control/eef', False, case) for case in (
+        'legacy', 'legacy-not-idle', 'legacy-multi', 'legacy-empty', 'legacy-relative',
+        'legacy-no-topic', 'legacy-sync-sink', 'legacy-sync-vla')),
+    ('custom_sink', 'control/joint', False, 'state-topic'),
+    *(('custom_sink', 'control/joint', False, case) for case in (
+        'wrong-port', 'wrong-format', 'shared-confirmation', 'wrong-input', 'wrong-live-port',
+        'paused', 'paused-flag',
+        'missing-state', 'wrong-state', 'conflicting-state', 'changed-state', 'no-descriptor')),
+])
+def test_direct_feedback_uses_live_sink_not_layout_snapshots(driver, monkeypatch, tool, fmt, reverse, case):
+    command, state = '/robot/cmd', '/robot/joints'
+    cards = [_card(VLA, 'vla'), _card(ARM, tool)]
+    if reverse:
+        cards.reverse()
+    links = [_conn(VLA, ARM, fmt, '/old/cmd'),
+             dict(_conn(ARM, VLA, 'state/joint', '/old/joints'), fromPortIdx='1')]
+    if case == 'wrong-port':
+        links[1]['fromPortIdx'] = '0'
+    vla = dict(name='vla', topic_out=[dict(topic=command, format=fmt)],
+               topic_in=[dict(format='state/joint')], inputSchema={'properties': {'input_bindings': {}}})
+    sink = dict(name=tool, topic_in=[dict(format='control/other' if case == 'wrong-format' else fmt)],
+                topic_out=[dict(format='state/other'), dict(topic=state, format='state/joint')])
+    legacy = case.startswith('legacy')
+    if legacy:
+        # A single-instance eef actuator advertises one static joint stream
+        # but its running info names only the input and control interface.
+        links[1]['fromPortIdx'] = '0'
+        sink.update(type='actuator', multiInstance=case == 'legacy-multi', topic_out=sink['topic_out'][1:])
+        if case == 'legacy-relative':
+            sink['topic_out'][0]['topic'] = 'joints'
+        vla['configSchema'] = {'properties': {'execution_mode': {'scope': 'instance'}}}
+    services = {'mcp': [dict(id='mcp-' + t['name'], tools=[t]) for t in (vla, sink)]}
+    monkeypatch.setattr(config, 'main', {'services': services})
+    if case == 'shared-confirmation':
+        config.main[f'tool_config:mcp-{tool}:{tool}'] = {'confirm_motion': True}
+    if case == 'legacy-sync-vla':
+        config.main[f'tool_config:mcp-vla:vla:{VLA}'] = {'execution_mode': 'sync_chunk'}
+
+    stops = []
+    mcp = sys.modules['api.mcp_manage']
+    original = mcp.mcp_call_tool
+
+    async def interrupt(*args):
+        stops.append('interrupt')
+        return {'state': 'interrupted'}
+
+    async def call(mcp_id, req, timeout_s=None):
+        result = await original(mcp_id, req, timeout_s)
+        action = req.arguments['action']
+        if action == 'stop':
+            stops.append(req.tool)
+            if legacy and req.tool == tool:
+                result['data'] = {'state': 'stopped'}
+        if action != 'info':
+            return result
+        data = result['data']
+        if req.tool == 'vla':
+            data.update(state='paused', topic_out=vla['topic_out'], session_id='s', generation=1,
+                        sync_lease_pending=False)
+        elif tool in stops:
+            stops.append('check-idle')
+            data['state'] = 'stopped' if case == 'legacy-not-idle' else 'idle'
+        else:
+            # A cold info sees 300 ms until the sink's saved config is replayed on start.
+            desc = dict(ARM_DESCRIPTOR, mode='eef_pose' if fmt == 'control/eef' else 'joint_position',
+                        rate={'max_obs_age_ms': 5000 if ARM in driver.starts else 300})
+            if case == 'legacy-sync-sink':
+                desc['sync_chunk'] = {'schema': 'motus.sync_chunk/1'}
+            data.update(state='paused' if case == 'paused' else 'ready', paused=case == 'paused-flag',
+                        input='/wrong' if case == 'wrong-input' else command,
+                        control_interface=None if case == 'no-descriptor' else desc)
+            data.pop('topic_out')
+            if case == 'wrong-live-port':
+                data['topic_in'] = [dict(format=fmt, topic='/wrong')]
+            if legacy:
+                data['state'] = 'running'
+                if case == 'legacy-empty':
+                    data['topic_out'] = []
+                if case == 'legacy-no-topic':
+                    data['state_topic'] = ''
+            elif case == 'changed-state':
+                live = state if driver.infos.count(ARM) == 1 else '/changed'
+                data['topic_out'] = [{}, dict(topic=live, format='state/joint')]
+            elif case in ('topic-out', 'both', 'conflicting-state'):
+                data['topic_out'] = sink['topic_out']
+            if not legacy and case not in ('topic-out', 'missing-state', 'changed-state'):
+                data['state_topic'] = '/wrong' if case in ('wrong-state', 'conflicting-state') else state
+        return result
+
+    monkeypatch.setattr(mcp, 'mcp_call_tool', call)
+    monkeypatch.setattr('mcp_client.call_tool_direct', interrupt)
+    ok = _run({'cards': cards, 'connections': links})
+    if case not in ('state-topic', 'topic-out', 'both', 'legacy', 'legacy-not-idle'):
+        assert not ok and VLA not in driver.starts
+        if case in ('wrong-port', 'wrong-format', 'shared-confirmation'):
+            assert ARM not in driver.starts
+        return
+    assert ok and list(driver.starts) == [ARM, VLA]
+    assert driver.starts[ARM]['input_topic'] == command
+    assert driver.starts[VLA]['input_bindings'] == [dict(topic=state, format='state/joint')]
+    assert driver.starts[VLA]['control_interface']['rate']['max_obs_age_ms'] == 5000
+    results = asyncio.run(config_api._do_stop_project())
+    if case == 'legacy-not-idle':
+        assert not any(item['ok'] for item in results)
+        assert stops == ['interrupt', tool, 'check-idle']
+        return
+    assert all(item['ok'] for item in results)
+    assert stops == (['interrupt', tool, 'check-idle', 'vla'] if legacy else ['interrupt', tool, 'vla'])
+
+
+@pytest.mark.parametrize('extra', [
+    [_conn(VLA, ARM2)],                        # second command sink
+    [_conn(ARM2, ARM)],                        # second command source
+    [_conn(ARM, VLA, 'state/eef')],           # another feedback edge
+    [_conn(VLA, ARM2, 'data/json'), _conn(ARM2, VLA, 'data/json')],
+])
+def test_only_an_isolated_command_feedback_cycle_can_start_its_sink_early(extra):
+    cards = [_card(VLA, 'vla'), _card(ARM, 'custom_sink'), _card(ARM2, 'other')]
+    links = [_conn(VLA, ARM), _conn(ARM, VLA, 'state/joint'), *extra]
+    _, cyclic = config_api.order_cards_by_dependency(cards, links)
+    assert {VLA, ARM} <= {c['id'] for c in cyclic}
+
+
 def test_no_control_link_means_no_extra_calls_and_no_argument(driver):
     layout = {
         'cards': [_card(VLA, 'vla'), _card(ARM, 'servo')],

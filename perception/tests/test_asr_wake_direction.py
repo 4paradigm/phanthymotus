@@ -409,7 +409,10 @@ def test_vad_first_sample_stamps_align_utterance_and_wake_direction(monkeypatch,
 
 
 def test_rewiring_a_running_asr_resubscribes_to_the_new_direction(monkeypatch):
-    monkeypatch.setattr(asr, '_build_asr_adapter', lambda cfg: object())
+    class _Stub(asr.ASRAdapter):
+        def transcribe(self, wav_bytes, language):
+            return ''
+    monkeypatch.setattr(asr, '_build_asr_adapter', lambda cfg: _Stub())
 
     def start_pipeline(node):
         node._sub = node.create_subscription(object, node._input_topic, None, None)
@@ -492,3 +495,38 @@ def test_wake_direction_rejects_negative_endpoint_and_canonicalizes_rounding(ang
     assert asr._wake_direction_fields('小范', [1, 2], 2, 2,
         1700000000.0, 0, [window(angle, 1700000000000000, 1700000000020000)],
         True) == expected
+
+
+def test_audio_before_the_vad_worker_starts_is_not_a_dead_worker():
+    """The subscription exists before the VAD process is started.
+
+    A chunk in that window used to see `is_alive() == False` and tear the
+    pipeline down, so start() returned idle and orphaned the worker.
+    """
+    node = asr._ASRNode.__new__(asr._ASRNode)
+    node._stop_event = asr.threading.Event()
+    node._first_chunk_event = asr.threading.Event()
+    node._vad_proc = SimpleNamespace(exitcode=None, is_alive=lambda: False)  # created, not started
+    queued = []
+    node._pcm_queue = SimpleNamespace(put_nowait=queued.append)
+    node._check_audio_contract = lambda fmt, data: data
+    msg = SimpleNamespace(format='audio/pcm-16k', data=b'\0\0',
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1700000000, nanosec=0)))
+
+    node._audio_cb(msg)
+
+    assert not node._stop_event.is_set() and len(queued) == 1
+
+
+def test_an_exited_vad_worker_stops_asr():
+    node = asr._ASRNode.__new__(asr._ASRNode)
+    node._stop_event = asr.threading.Event()
+    node._first_chunk_event = asr.threading.Event()
+    node._vad_proc = SimpleNamespace(exitcode=1, is_alive=lambda: False)
+    node._pcm_queue = node._utterance_queue = None
+    msg = SimpleNamespace(format='audio/pcm-16k', data=b'\0\0',
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1700000000, nanosec=0)))
+
+    node._audio_cb(msg)
+
+    assert node._stop_event.is_set() and node.state == "error"

@@ -276,7 +276,7 @@ class VLAPlugin:
             "name": "vla",
             "type": "processor",
             "multiInstance": False,
-            "description": "语言指令驱动的端到端策略；把动作流发到连上的驱动命令卡片",
+            "description": "根据自然语言指令和视觉观测执行抓取、放置等物体操作，向已连接的驱动卡发送动作流。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -324,9 +324,9 @@ class VLAPlugin:
                 # instructions, and carrying out the second by replaying a plan
                 # made before the objection would be the wrong answer.
                 "x-action-params": {
-                    "execute": {"params": ["task"],
-                                "description": "下达自然语言指令并开始执行；"
-                                               "已在执行时即为换指令"},
+                    "execute": {"params": ["task"], "required": ["task"],
+                                "description": "卡片就绪后直接调用 execute(task=...) 开始或切换任务。"
+                                               "用自然语言描述动作，保留用户指定的目标物和目标位置。"},
                     "pause": {"params": [],
                               "description": "暂停执行。连续模式暂存已开始块的剩余步骤；"
                                              "同步模式丢弃未发送步骤，等待真实终态"},

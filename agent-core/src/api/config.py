@@ -162,11 +162,12 @@ def _vla_servo_feedback_links(cards, connections):
             continue
         command, = commands
         dst = command.get('toCardId')
-        if (by_id.get(dst) or {}).get('toolName') != 'servo' or len(incoming[dst]) != 1:
+        # The shape determines ordering (also during teardown, when registration
+        # may be gone). Validate both tools' actual ports before any early start.
+        if dst == src or dst not in by_id or len(incoming[dst]) != 1:
             continue
-        feedback = [conn for conn in incoming.get(src, [])
-                    if conn.get('fromCardId') == dst and conn.get('format') == 'state/joint']
-        if len(feedback) == 1:
+        feedback = [conn for conn in incoming.get(src, []) if conn.get('fromCardId') == dst]
+        if len(feedback) == 1 and feedback[0].get('format') == 'state/joint':
             pairs.append((command, feedback[0]))
 
     if pairs:
@@ -654,6 +655,7 @@ async def _do_start_project_impl():
     to_servo = {cmd['toCardId']: (cmd, feedback) for cmd, feedback in feedback_pairs}
     to_vla = {cmd['fromCardId']: (cmd, feedback) for cmd, feedback in feedback_pairs}
     command_topics = {}
+    continuous_feedback = set()
     verified_servos = set()
     omitted = {id(cmd) for cmd, _ in feedback_pairs}
     ordered, cyclic = _order_cards(cards, [conn for conn in connections if id(conn) not in omitted])
@@ -903,11 +905,11 @@ async def _do_start_project_impl():
             return int(raw_idx if typed else raw_idx or 0)
         except (TypeError, ValueError, OverflowError):
             if typed:
-                raise ValueError from None
+                raise ValueError('反馈环端口索引无效') from None
             return 0
 
-    def _binding_of_connection(conn: dict, typed: bool) -> tuple[dict, str]:
-        """Resolve the wire and return the live port topic separately as camera evidence.
+    def _binding_of_connection(conn: dict, typed: bool) -> tuple[dict, dict]:
+        """Resolve the wire and return the live port separately as camera evidence.
 
         The three sources are tried in turn rather than chosen by which one
         *exists*: the old code took the source card's presence in
@@ -916,7 +918,7 @@ async def _do_start_project_impl():
         and blocked both fallbacks.
         """
         if id(conn) in command_topics:
-            return {'topic': command_topics[id(conn)], 'format': conn['format']}, ''
+            return {'topic': command_topics[id(conn)], 'format': conn['format']}, {}
         from_card_id = conn.get('fromCardId', '')
         raw_idx = conn.get('fromPortIdx', 0)
         try:
@@ -933,8 +935,7 @@ async def _do_start_project_impl():
         if typed and outputs and not 0 <= port_idx < len(outputs):
             raise ValueError(f'{from_card_id}: 来源端口 {port_idx} 不存在')
         live = _port(outputs, port_idx)
-        live_topic = live.get('topic') or ''
-        topic = live_topic
+        topic = live.get('topic') or ''
         fmt = live.get('format') or conn.get('format') or ''
         # Persisted fallbacks, for a source that could not answer info(). Both
         # are snapshots taken by the canvas page and can be stale or, for a
@@ -969,7 +970,17 @@ async def _do_start_project_impl():
             fmt = fmt or port.get('format') or ''
         if typed and topic and any(i != port_idx and p.get('topic') == topic for i, p in enumerate(outputs)):
             raise ValueError(f'{from_card_id}: {topic} 由其他来源端口发布')
-        return {'topic': topic, 'format': fmt}, live_topic
+        return {'topic': topic, 'format': fmt}, live
+
+    def _checked_camera(entry, live):
+        topic, fmt = live.get('topic'), live.get('format')
+        camera_id = entry.get('id') if isinstance(entry, dict) else None
+        if (not isinstance(camera_id, str) or not 0 < len(camera_id) <= 256
+                or camera_id != camera_id.strip() or not camera_id.isprintable()
+                or not isinstance(topic, str) or not topic.startswith('/') or entry.get('topic') != topic
+                or entry.get('schema') != 'motus.camera/1' or not fmt or entry.get('format', fmt) != fmt):
+            raise ValueError(f'{topic}: camera_info 必须标识当前端口的 motus.camera/1 相机')
+        return entry
 
     def _resolve_input_topics(card: dict, typed: bool) -> tuple[list, list, dict]:
         """Resolve every inbound wire in layout order; one unresolved wire fails the card."""
@@ -978,7 +989,7 @@ async def _do_start_project_impl():
         for conn in connections:
             if conn.get('toCardId') != card_id:
                 continue
-            binding, live_topic = _binding_of_connection(conn, typed)
+            binding, live = _binding_of_connection(conn, typed)
             topic = binding['topic']
             if not topic:
                 unresolved.append(conn)
@@ -986,16 +997,19 @@ async def _do_start_project_impl():
             if typed:
                 if topic in topics:
                     raise ValueError(f'多条输入连线声明同一 topic {topic}')
-                if live_topic and binding['format'] in ('image/jpeg', 'image/png', 'image/depth-zlib'):
+                if binding['format'] in ('image/jpeg', 'image/png', 'image/depth-zlib'):
                     source = conn.get('fromCardId')
                     for entry in _camera_declarations(source):
-                        if entry['topic'] != live_topic:
+                        if entry['topic'] != live.get('topic'):
                             continue
-                        if entry.get('schema') != 'motus.camera/1':
-                            raise ValueError(f'{source}: {topic} 的 camera_info.schema 不兼容')
                         if topic in camera_info:
                             raise ValueError(f'{source}: {topic} 有多个 motus.camera/1 声明')
-                        camera_info[topic] = binding['camera_info'] = entry
+                        camera_info[topic] = binding['camera_info'] = _checked_camera(entry, live)
+                    # A port can name a model feature independently of the optical
+                    # calibration ID. Keep the full calibration in the topic map.
+                    if 'camera_info' in live:
+                        binding['camera_info'] = _checked_camera(live['camera_info'], live)
+                        camera_info.setdefault(topic, binding['camera_info'])
                 bindings.append(binding)
             if topic not in topics:
                 topics.append(topic)
@@ -1069,10 +1083,24 @@ async def _do_start_project_impl():
             for other in connections if other is not link and not _is_exempt_passive(other)
         )
 
-    def _feedback_command_topic(command: dict) -> str:
-        source = next(c for c in cards if c.get('id') == command['fromCardId'])
+    def _feedback_port(tool, link, *, output):
+        ports = tool.get('topic_out' if output else 'topic_in') or []
+        idx = _port_index(link.get('fromPortIdx' if output else 'toPortIdx', 0), typed=True)
+        if (not isinstance(ports, list) or not 0 <= idx < len(ports)
+                or not isinstance(ports[idx], dict) or ports[idx].get('format') != link['format']):
+            raise ValueError(f'{tool.get("name") or "反馈环"} 端口 {idx} 与连线 {link["format"]} 不一致')
+        return ports[idx]
+
+    def _prepare_feedback(command: dict, feedback: dict):
+        source = cards_by_id[command['fromCardId']]
+        target = cards_by_id[command['toCardId']]
         mcp_id, card_id = source.get('mcpId', ''), source['id']
         tool = find_tool(mcp_id, 'vla')
+        sink = find_tool(target.get('mcpId', ''), target.get('toolName', ''))
+        port = _feedback_port(tool, command, output=True)
+        _feedback_port(sink, command, output=False)
+        _feedback_port(sink, feedback, output=True)
+        _feedback_port(tool, feedback, output=False)
         rows = f'tool_config:{mcp_id}:vla'
         shared = config.main.get(rows) or {}
         instance = config.main.get(f'{rows}:{card_id}') or {}
@@ -1082,11 +1110,6 @@ async def _do_start_project_impl():
         for body, _ in plan_config_calls(tool, shared, instance, card_id):
             effective.update(body)
         props = (tool.get('configSchema') or {}).get('properties') or {}
-        outputs = tool.get('topic_out') or []
-        port_idx = _port_index(command.get('fromPortIdx', 0), typed=True)
-        if not 0 <= port_idx < len(outputs) or outputs[port_idx].get('format') != command['format']:
-            raise ValueError('VLA 指令输出端口与注册声明不一致')
-        port = outputs[port_idx]
         topic = effective.get('topic', port.get('topic'))
         if 'topic' in effective and topic in ('', None):
             # Replaying a blank topic resets the plugin to its schema default,
@@ -1094,25 +1117,53 @@ async def _do_start_project_impl():
             topic = (props.get('topic') or {}).get('default')
         if not isinstance(topic, str) or not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', topic):
             raise ValueError('无法从 VLA 实例配置或注册声明确定绝对指令 topic')
-        return topic
+        command_topics[id(command)] = topic
+        default_mode = (props.get('execution_mode') or {}).get('default', 'continuous')
+        if effective.get('execution_mode', default_mode) == 'continuous':
+            continuous_feedback.add(target['id'])
 
     def _verify_servo(info, command, feedback):
         topic = command_topics[id(command)]
-        if info.get('state') not in ('running', 'ready') or info.get('input') != topic:
+        if (info.get('state') not in ('running', 'ready') or info.get('paused')
+                or info.get('input') != topic):
             raise ValueError(f'Servo 未运行或未订阅指令 topic {topic}')
-        outputs = info.get('topic_out') or []
+        if info.get('topic_in'):
+            bound = _feedback_port(info, command, output=False)
+            if bound.get('topic', topic) != topic:
+                raise ValueError(f'Servo 实际输入端口与指令 topic {topic} 不一致')
+        descriptor = info.get('control_interface')
+        if not isinstance(descriptor, dict) or descriptor.get('control_interface') != 'motus.control/1':
+            raise ValueError('Servo 未声明 motus.control/1 动作空间')
+        card_id = feedback['fromCardId']
         idx = _port_index(feedback.get('fromPortIdx', 0), typed=True)
-        port = outputs[idx] if 0 <= idx < len(outputs) else {}
-        if port.get('format') != 'state/joint' or not port.get('topic') or port['topic'] == topic:
+        if 'topic_out' not in info:
+            # Resolve a live state_topic against its exact registered port. Older
+            # continuous sinks may omit both keys, but only a single fixed output
+            # on a single-instance tool is then unambiguous. Never infer a sync route.
+            card = cards_by_id[card_id]
+            sink = find_tool(card['mcpId'], card['toolName'])
+            port = _feedback_port(sink, feedback, output=True)
+            if 'state_topic' not in info and (
+                    sink.get('multiInstance') or len(sink['topic_out']) != 1
+                    or card_id not in continuous_feedback or 'sync_chunk' in descriptor):
+                raise ValueError('Servo 未报告反馈输出')
+            info['topic_out'] = [{} for _ in range(idx)] + [port]
+        port = _feedback_port(info, feedback, output=True)
+        state = port.get('topic')
+        if (not isinstance(state, str) or not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', state)
+                or state == topic or info.get('state_topic', state) != state):
             raise ValueError('Servo 未发布有效的 state/joint 输出')
+        # The second info() supplies the descriptor, after VLA inputs were resolved.
+        # A rebind in between must not let the policy consume the old stream.
+        outputs = resolved_topics.setdefault(card_id, info['topic_out'])
+        if outputs[idx].get('topic') != state:
+            raise ValueError('Servo 反馈 topic 在启动期间发生变化')
 
     def _verify_vla(info, command):
         topic = command_topics[id(command)]
         outputs = info.get('topic_out') or [info]
-        idx = _port_index(command.get('fromPortIdx', 0), typed=True)
-        port = outputs[idx] if 0 <= idx < len(outputs) else {}
-        if (info.get('state') not in ('running', 'loading', 'paused')
-                or port.get('topic') != topic or port.get('format') != command['format']):
+        port = _feedback_port({'topic_out': outputs}, command, output=True)
+        if info.get('state') not in ('running', 'loading', 'paused') or port.get('topic') != topic:
             raise ValueError(f'VLA 实际指令输出不匹配 Servo 订阅的 {topic}')
         if not info.get('topic_out'):
             # Legacy VLA info reports its sole output at the top level.
@@ -1164,12 +1215,15 @@ async def _do_start_project_impl():
                 # one of those must not fail a start.
                 reachable = (info or {}).get('code') == 200
                 payload = payload_of(info)
-                if pair is not None and conn is pair[0]:
-                    _verify_servo(payload, *pair)
                 descriptor = payload.get('control_interface')
             except Exception as error:
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
                 reachable, descriptor, payload = False, None, {}
+            if pair is not None and conn is pair[0]:
+                try:
+                    _verify_servo(payload, *pair)
+                except ValueError as error:
+                    return {}, str(error)
             if isinstance(descriptor, dict) and descriptor:
                 descriptors.append(descriptor)
                 sources.append(tool_name)
@@ -1227,9 +1281,9 @@ async def _do_start_project_impl():
                 print(f'[start-project] channel {ch_id} restart failed: {e}')
 
     topic_errors = {}
-    for command, _ in feedback_pairs:
+    for command, feedback in feedback_pairs:
         try:
-            command_topics[id(command)] = _feedback_command_topic(command)
+            _prepare_feedback(command, feedback)
         except ValueError as error:
             topic_errors[id(command)] = str(error)
 
@@ -1250,7 +1304,7 @@ async def _do_start_project_impl():
                 if not _exclusive_command_link(command):
                     raise ValueError('VLA/Servo 反馈环的指令连线不唯一')
                 # Legacy shared rows can carry instance fields, but cannot authorize early Servo start.
-                servo_key = f'tool_config:{card.get("mcpId", "")}:servo'
+                servo_key = f'tool_config:{card.get("mcpId", "")}:{tool_name}'
                 shared = config.main.get(servo_key) or {}
                 instance = config.main.get(f'{servo_key}:{card_id}') or {}
                 if not isinstance(shared, dict) or not isinstance(instance, dict):
@@ -1389,6 +1443,10 @@ async def _stop_cards(cards, progress: bool = False, *, connections=()) -> list[
                     if state in rules['failed']:
                         raise RuntimeError(reason or str(payload.get('reason') or '')[:200]
                                            or '设备停止未确认')
+                    if require_idle and action == 'stop' and state == 'stopped' and not payload.get('error'):
+                        # Some drivers acknowledge the verb first; only info confirms idle.
+                        action = 'info'
+                        continue
                     if not is_pending(payload, state, rules):
                         if require_idle and (state != 'idle' or payload.get('error')):
                             raise RuntimeError(reason or 'Servo 未明确确认 idle')

@@ -269,6 +269,29 @@ def test_the_config_key_is_cloud_model_name_but_the_wire_field_is_model(http):
     assert http.payload()["model"] == "pi05-droid"
 
 
+@pytest.mark.parametrize("configured, advertised, expected", [
+    (" override ", "m-negotiated", "override"),
+    ("", "m-negotiated", "m-negotiated"),
+    ("  ", "m-negotiated", "m-negotiated"),
+    ("", None, None),
+    ("", "", None),
+    ("", "   ", None),
+    ("", 123, None),
+])
+def test_infer_uses_only_configured_or_negotiated_cloud_model(http, configured, advertised, expected):
+    http._responses["/capabilities"] = {**CAPABILITIES, "model": advertised}
+    http._responses["/infer"] = {"actions": [[0.0] * 14]}
+    provider = make_provider(cloud_model_name=configured, model_name="local-checkpoint")
+    provider.capabilities()
+    provider.infer(_observation())
+
+    assert [req.selector for req, _ in http.requests] == ["/capabilities", "/infer"]
+    if expected is None:
+        assert "model" not in http.payload()
+    else:
+        assert http.payload()["model"] == expected
+
+
 def test_a_locally_staged_checkpoint_name_is_never_sent(http):
     """`model_name` belongs to the local providers and must not leak here.
 
@@ -282,6 +305,7 @@ def test_a_locally_staged_checkpoint_name_is_never_sent(http):
 
     provider.infer(_observation())
 
+    assert [req.selector for req, _ in http.requests] == ["/infer"]
     assert "model" not in http.payload()
 
 
