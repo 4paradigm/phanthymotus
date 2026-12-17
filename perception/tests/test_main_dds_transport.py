@@ -52,7 +52,7 @@ def test_invalid_main_profile_fails_before_ros_init(monkeypatch, tmp_path):
     def init():
         pytest.fail('ROS must not initialize with an invalid configured profile')
     monkeypatch.setattr(main.rclpy, 'init', init, raising=False)
-    with pytest.raises(ET.ParseError):
+    with pytest.raises(RuntimeError, match='DDS profile'):
         main.main()
     assert os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] == str(profile)
 

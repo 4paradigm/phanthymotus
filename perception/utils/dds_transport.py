@@ -17,7 +17,13 @@ def receive_environment(directory):
             "DDS profile must be a readable regular file: " + str(profile) +
             "; repair the FASTRTPS_DEFAULT_PROFILES_FILE mount before starting Perception. "
             "Refusing to start ROS with an unisolated fallback profile.")
-    tree = ET.parse(profile)
+    try:
+        tree = ET.parse(profile)
+    except (ET.ParseError, OSError) as exc:
+        raise RuntimeError(
+            f'DDS profile is not valid XML: {profile} ({exc}); '
+            'repair FASTRTPS_DEFAULT_PROFILES_FILE before starting Perception. '
+            'Refusing to start ROS with an unisolated fallback profile.') from exc
     changed = False
     for transport in tree.findall('.//{*}transport_descriptor'):
         kind = transport.find('{*}type')
@@ -31,7 +37,9 @@ def receive_environment(directory):
         changed = True
     if changed:
         path = Path(directory)/'native-dds.xml'
-        ET.register_namespace('', 'http://www.eprosima.com')
+        root_tag = tree.getroot().tag
+        if root_tag.startswith('{') and '}' in root_tag:
+            ET.register_namespace('', root_tag[1:root_tag.index('}')])
         tree.write(path, encoding='unicode')
         env['FASTRTPS_DEFAULT_PROFILES_FILE'] = str(path)
     return env

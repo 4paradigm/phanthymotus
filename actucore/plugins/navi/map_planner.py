@@ -9,7 +9,8 @@ import zlib
 import numpy as np
 
 
-_MAX_CELLS = 16 * 1024 * 1024
+# 4M cells (~100 m x 100 m at 0.05 m/cell) bounds Jetson EDT memory/latency.
+_MAX_CELLS = 4 * 1024 * 1024
 _STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 
 
@@ -66,6 +67,18 @@ def _edt_sq(blocked):
     h, w = blocked.shape
     if not blocked.any():
         return np.full((h, w), np.inf, dtype=np.float32)
+    try:
+        from scipy.ndimage import distance_transform_edt
+        dist = distance_transform_edt(~blocked)
+        return (dist * dist).astype(np.float32, copy=False)
+    except ImportError:
+        pass
+    try:
+        import cv2
+        dist = cv2.distanceTransform((~blocked).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        return (dist * dist).astype(np.float32, copy=False)
+    except ImportError:
+        pass
     inf = np.float32(1e9)
     tmp = np.where(blocked, np.float32(0.), inf)
     for x in range(w):
@@ -288,6 +301,8 @@ class NavigationMap:
         """Check the swept base footprint between two map-frame positions."""
         return self._clear(self._grid(start), self._grid(end), self._radius)
 
+    # Estimated (pending real-robot calibration): max_shift_m=0.35 m snaps a free-cell
+    # goal near a wall to the nearest footprint-clear center without leaving the spot.
     def _nearest_clear_goal(self, goal, radius, max_shift_m=.35):
         """Snap a free-cell goal whose safety disk grazes an obstacle to the nearest clear cell."""
         b = self._grid(goal)
@@ -310,6 +325,8 @@ class NavigationMap:
                 return self._world(cand)
         return None
 
+    # Estimated (pending real-robot calibration): max_shift_m=0.20 m absorbs typical
+    # localization jitter when the start footprint grazes a static-map obstacle.
     def _nearest_clear_start(self, start, radius, heading=None, max_shift_m=.20):
         """Snap a free-cell start whose footprint grazes an obstacle to the nearest clear cell."""
         a = self._grid(start)
@@ -366,6 +383,8 @@ class NavigationMap:
                 entered_free = True
         return entered_free
 
+    # Estimated (pending real-robot calibration): max_escape_m=0.85 m bounds how far
+    # the base may step out from a stale obstacle edge before giving up.
     def find_escape_entry(self, start, goal, *, max_escape_m=.85, heading=None):
         """Find the nearest footprint-clear entry cell with a valid path to goal.
 

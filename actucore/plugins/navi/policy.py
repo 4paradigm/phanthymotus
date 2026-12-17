@@ -637,10 +637,20 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
     if (isinstance(turn_r, (int, float)) and not isinstance(turn_r, bool)
             and math.isfinite(turn_r) and float(turn_r) >= config.half_width_m):
         config.turn_radius_m = float(turn_r)
+    notes: list[str] = []
+    half_length = footprint.get("half_length")
+    if (isinstance(half_length, (int, float)) and not isinstance(half_length, bool)
+            and math.isfinite(half_length) and float(half_length) > 0.):
+        config.reactive_rear_m = 2. * float(half_length)
+    else:
+        notes.append(
+            f"底盘 footprint 未声明 half_length —— 地点导航与后悬扫掠检查按 "
+            f"half_length=half_width（±{config.half_width_m:g} m）回退，可能低估实际车长"
+        )
     if footprint.get("source") == "estimate":
-        return [f"底盘的 footprint 标注为 estimate（±{declared:g} m），"
-                "不是量出来的，避障余量按此理解"]
-    return []
+        notes.append(f"底盘的 footprint 标注为 estimate（±{declared:g} m），"
+                     "不是量出来的，避障余量按此理解")
+    return notes
 
 
 def _adopt_camera(config: Config, declaration: dict) -> list[str]:

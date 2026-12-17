@@ -1082,10 +1082,7 @@ async def _do_start_project_impl():
                 if (isinstance(tool, dict) and tool.get('name') == card.get('toolName')
                         and (tool.get('inputSchema') or {}).get('x-input-bindings') is True):
                     return True
-        return any(
-            isinstance(p, dict) and p.get('format') in ('data/navigation-map', 'state/map-pose')
-            for p in _consumer_input_ports(card)
-        )
+        return False
 
     def _upstream_input_bindings(card_id: str) -> dict:
         """Explicit `{topic: format}` bindings for connected inputs on canvas."""

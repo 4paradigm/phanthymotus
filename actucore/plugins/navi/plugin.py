@@ -1370,6 +1370,8 @@ class NaviPlugin:
                     pass
             if not handed_over:
                 route.escape_s += dt
+                # Estimated (pending real-robot calibration): 15 s budget to pivot/step out
+                # of a stale obstacle edge into static free space.
                 if route.escape_s > 15.0:
                     self._state.failed_reason = "未能从障碍边缘脱困至自由空间"
                     return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason)
@@ -1428,6 +1430,8 @@ class NaviPlugin:
                     route.near_goal_stall_s = 0.
                 else:
                     route.near_goal_stall_s += dt
+                    # Estimated (pending real-robot calibration): 10 s stall limit inside
+                    # the near-goal zone before failing as goal occupied.
                     if route.near_goal_stall_s >= 10.0:
                         self._state.failed_reason = "目标点附近被障碍物占据，无法继续接近"
                         return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason,
@@ -1435,6 +1439,7 @@ class NaviPlugin:
             elif goal_dist > near_goal_zone_m + .50:
                 route.near_goal_best_m = None
                 route.near_goal_stall_s = 0.
+        # Estimated (pending real-robot calibration): 12 s cap on final goal_yaw alignment.
         align_timeout_s = 12.0
         need_goal_align = False
         yaw_diff = 0.

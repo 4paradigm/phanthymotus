@@ -1230,3 +1230,17 @@ def test_place_monotonic_age_accepts_clock_skew_and_head_ignores_place_tag_vop(p
     s.card._objects = {"objects": [{"name": "chair", "bbox_norm": [0.1, 0.1, 0.3, 0.3]}]}
     stats = s.card._box_stats()
     assert stats["matching_target"] == 0
+
+
+def test_place_missing_half_length_emits_degraded_warning_and_falls_back_to_half_width(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    degraded = s.card.info().get("degraded") or []
+    assert any("half_length" in msg for msg in degraded)
+    assert s.start()["state"] == "running"
+    # Without declared half_length, NavigationMap falls back to half_length == half_width.
+    assert s.card._place_map is not None
+    assert s.card._place_map._half_length == pytest.approx(s.card._config.half_width_m)
+    assert s.card._place_map._half_width == pytest.approx(s.card._config.half_width_m)

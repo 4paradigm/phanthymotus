@@ -114,5 +114,5 @@ def test_invalid_configured_profile_fails_instead_of_losing_network_isolation(mo
     profile = tmp_path/'broken.xml'
     profile.write_text('<broken')
     monkeypatch.setenv('FASTRTPS_DEFAULT_PROFILES_FILE', str(profile))
-    with pytest.raises(ET.ParseError):
+    with pytest.raises(RuntimeError, match='DDS profile'):
         runtime.estimator_environment(tmp_path)

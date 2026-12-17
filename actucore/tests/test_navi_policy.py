@@ -1827,3 +1827,16 @@ def test_visible_target_front_blocked_pivots_toward_open_side_after_escape_delay
             break
     assert escaped is not None, "expected in-place escape pivot toward open left side"
     assert escaped.values[5] > 0.0
+
+
+def test_adopt_footprint_warns_when_half_length_missing_and_adopts_when_present():
+    cfg_missing = P.Config()
+    notes_missing = P._adopt_footprint(cfg_missing, {"footprint": {"half_width": 0.275, "source": "measured"}})
+    assert cfg_missing.half_width_m == pytest.approx(0.275)
+    assert any("half_length" in n for n in notes_missing)
+
+    cfg_present = P.Config()
+    notes_present = P._adopt_footprint(cfg_present, {"footprint": {"half_width": 0.275, "half_length": 0.45, "source": "measured"}})
+    assert cfg_present.half_width_m == pytest.approx(0.275)
+    assert cfg_present.reactive_rear_m == pytest.approx(0.90)
+    assert not any("half_length" in n for n in notes_present)
