@@ -5,11 +5,10 @@ file is fetched under the name it has at the source.
 """
 from __future__ import annotations
 
-import fcntl
-import json
 import os
-from pathlib import Path
 import subprocess
+
+from utils.install_cuda_bundle import ensure_cuda_bundle
 
 REVISION = "de38ee8d9f5ae6399194a19a92028448ed26ab78"
 MANIFEST_SHA256 = "330f6882f40a92d091eccccf53b7c1a0f535f8708b9f47343aed68069864f46f"
@@ -94,78 +93,46 @@ def _sources():
     return [os.environ.get("WHISPER_TURBO_MODEL_BASE_URL") or BASE_URL, API_URL]
 
 
+def _whisper_post_install(root, runtime):
+    # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.
+    lora_link = (root / MODEL_FILE).parent / "lora"
+    if (root / "lora").is_dir() and not (lora_link.is_symlink() and os.readlink(lora_link) == "../lora"):
+        lora_link.unlink(missing_ok=True)
+        lora_link.symlink_to("../lora")
+    # Releases carry canonical libraries; recreate loader aliases locally.
+    for real in sorted((runtime / "lib").glob("*.so.*.*")):
+        library, version = real.name.split(".so.", 1)
+        for alias in (library + ".so", library + ".so." + version.split(".")[0]):
+            link = real.with_name(alias)
+            if link.is_symlink() and os.readlink(link) == real.name:
+                continue
+            link.unlink(missing_ok=True)
+            link.symlink_to(real.name)
+
+
 def ensure_release(model_dir, jetpack, on_status=None):
     """Install one JetPack runtime; serialize shared-cache first use."""
     if jetpack not in ("511", "61", "dos70"):
         raise RuntimeError("Whisper Turbo requires JetPack 5.1.1 / 6.1 or DRIVE OS 7; "
                            "WHISPER_TURBO_JP_VERSION must be 511, 61 or dos70")
     prefix = "dos70" if jetpack == "dos70" else "jp" + jetpack
-    from utils.model_downloader import ensure_verified_bundle
-    from utils.model_progress import fetch_status
-
-    sources = _sources()
-    progress, _ = fetch_status(on_status, "Whisper Turbo")
-    root = Path(model_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    runtime = root / prefix
-    with (root / ".install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        ensure_verified_bundle("whisper-turbo-manifest", str(root), sources,
-                               {"release.json": {"size": MANIFEST_SIZE,
-                                                 "sha256": MANIFEST_SHA256}})
-        manifest = json.loads((root / "release.json").read_text())
-        files = {item["path"]: item for item in manifest["files"]}
-        worker = prefix + "/bin/whisper_turbo_worker"
-        if worker not in files and jetpack != "dos70":
-            raise RuntimeError("Whisper release has no worker for JetPack " + jetpack)
-        wanted = [name for name in files
-                  if name.startswith((prefix + "/", "lora/"))]
-        wanted += [MODEL_FILE,
-                   "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
-        overrides = OVERRIDES.get(jetpack, {})
-        ensure_verified_bundle(
-            "whisper-turbo", str(root), sources,
-            {name: {"size": files[name]["size"], "sha256": files[name]["sha256"]}
-             for name in wanted if name not in overrides},
-            progress_cb=progress)
-        if overrides:
-            ensure_verified_bundle("whisper-turbo-overrides", str(root), OVERRIDES_URL,
-                                   overrides, progress_cb=progress)
-        if jetpack == "dos70":
-            ensure_verified_bundle("whisper-turbo-dos70", str(root), DOS70_URL,
-                                   DOS70_RUNTIME, progress_cb=progress)
-        for program in (runtime / "bin").iterdir():
-            program.chmod(0o755)
-        # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.
-        lora_link = (root / MODEL_FILE).parent / "lora"
-        if (root / "lora").is_dir() and not (lora_link.is_symlink() and os.readlink(lora_link) == "../lora"):
-            lora_link.unlink(missing_ok=True)
-            lora_link.symlink_to("../lora")
-        # Releases carry canonical libraries; recreate loader aliases locally.
-        for real in sorted((runtime / "lib").glob("*.so.*.*")):
-            library, version = real.name.split(".so.", 1)
-            for alias in (library + ".so", library + ".so." + version.split(".")[0]):
-                link = real.with_name(alias)
-                if link.is_symlink() and os.readlink(link) == real.name:
-                    continue
-                link.unlink(missing_ok=True)
-                link.symlink_to(real.name)
-        # JP5 needs a private CUDA 11.8 runtime for lazy module loading. Never
-        # install these packages into the system used by other plugins.
-        packages = manifest.get("cuda_runtime_packages", {}).get(prefix, [])
-        cuda_root = runtime / "cuda-runtime"
-        marker = cuda_root / ".release"
-        if packages and (not marker.is_file() or marker.read_text() != MANIFEST_SHA256):
-            for package in packages:
-                archive = runtime / package["filename"]
-                progress, stage = fetch_status(on_status, "Whisper Turbo CUDA runtime")
-                ensure_verified_bundle(
-                    "whisper-turbo-cuda", str(runtime), package["url"].rsplit("/", 1)[0],
-                    {package["filename"]: {"size": package["size"],
-                                            "sha256": package["sha256"]}}, progress_cb=progress)
-                if stage:
-                    stage("extract")
-                subprocess.run(["dpkg-deb", "-x", str(archive), str(cuda_root)], check=True)
-                archive.unlink()
-            marker.write_text(MANIFEST_SHA256)
-    return runtime / "bin" / "whisper_turbo_worker"
+    extra_bundles = (("whisper-turbo-dos70", DOS70_URL, DOS70_RUNTIME),) if jetpack == "dos70" else ()
+    return ensure_cuda_bundle(
+        "whisper-turbo",
+        "Whisper Turbo",
+        model_dir,
+        prefix,
+        _sources(),
+        MANIFEST_SIZE,
+        MANIFEST_SHA256,
+        "whisper_turbo_worker",
+        [MODEL_FILE, "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"],
+        extra_prefixes=("lora/",),
+        overrides=OVERRIDES.get(jetpack) or None,
+        overrides_url=OVERRIDES_URL,
+        extra_bundles=extra_bundles,
+        require_manifest_worker=(jetpack != "dos70"),
+        post_install=_whisper_post_install,
+        on_status=on_status,
+        run_cmd=subprocess.run,
+    )
