@@ -584,6 +584,7 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
     # Keep local input separate from formatted XML, channel history and status metadata.
     if all(ev['source'].startswith('dds:/') and '/channel/' not in ev['source'] for ev in batch):
         trigger['_input_text'] = '\n'.join(_input_text(ev, _asr_fields(ev)) for ev in batch).strip()
+        trigger['_web_text'] = all(_infer_channel(ev) == 'remote_web' for ev in batch)
     if batch[0].get('_chat_only_key'):
         trigger['_chat_only_channel'] = batch[0]['_chat_only_key'][0]
     from channel.manager import manager as channel_manager

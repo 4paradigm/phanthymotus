@@ -328,7 +328,7 @@ def _elide_call(tc: dict, value_chars: int, max_chars: int) -> dict:
     return {**tc, 'function': {**fn, 'arguments': elided}}
 
 
-def _scrub(message_list: list[dict]) -> list[dict]:
+def _scrub(message_list: list[dict], *, tool_allowed: typing.Callable[[str], bool] | None = None) -> list[dict]:
     """丢弃结构非法的 tool_call、非法的 arguments，以及失去归属的 tool 结果。
 
     glm 偶发在正常 tool_call 后追加一条 id/name 均为空串的条目。它一旦落盘，
@@ -363,6 +363,8 @@ def _scrub(message_list: list[dict]) -> list[dict]:
                 if not _valid_tool_call(tc):
                     continue
                 fn = tc['function']
+                if tool_allowed and not tool_allowed(fn['name']):
+                    continue
                 args = fn.get('arguments')
                 if args not in (None, '') and not _is_json_object(args):
                     tc = {**tc, 'function': {**fn, 'arguments': '{}'}}
@@ -1660,6 +1662,7 @@ def get_recent_context_rich(max_turns: int = 20, max_chars: int = 6000) -> str:
 
 class Event:
     _private_turn = False
+    _web_reply_active = False
 
     def __init__(self):
         self._turns: list[list[dict]] = []  # 每轮对话的消息列表
@@ -2077,6 +2080,7 @@ class Event:
                     self._discard_current_row()
                 self._chat_only_active = False
                 self._private_turn = False
+                self._web_reply_active = False
 
     def forget_conversation(self) -> None:
         """丢掉内存里的对话上下文，并让正在跑的 turn 停下、不落盘。
@@ -2435,8 +2439,8 @@ class Event:
         if not work and not turn_alive:
             _narration_gate('no active work', stop=True)   # 活干完了，没什么好报的
             return
-        if self._private_turn:
-            _narration_gate('private knowledge turn', stop=False)
+        if self._private_turn or self._web_reply_active:
+            _narration_gate('direct text or private knowledge turn', stop=False)
             return
         if getattr(self, '_chat_only_active', False) or (_last_turn_restricted and not turn_alive):
             # 受限 turn 派出去的活，不该由我们代为出声
@@ -2595,6 +2599,11 @@ class Event:
         if chat_only_turn:
             reconsider_event = None
         tool_restricted = chat_only_turn or bot_restricted or viewer_restricted
+        local_text = trigger_event.get('_input_text')
+        if tool_restricted or _trigger_channel_ids(trigger_event):
+            local_text = None
+        web_reply = bool(local_text and trigger_event.get('_web_text'))
+        self._web_reply_active = web_reply
         bot_reply_source_ids = set(trigger_event.get('_bot_channel_message_ids', []))
         replied_message_ids: set[str] = set()
 
@@ -2701,13 +2710,14 @@ class Event:
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
-        local_text = trigger_event.get('_input_text')
-        if tool_restricted or _trigger_channel_ids(trigger_event):
-            local_text = None
         local_finish = LocalFinish() if local_text else None
         turn_tools = self._sys_tools
         if local_finish:
             turn_tools = {**turn_tools, **_build_system_tools([('finish', local_finish.__call__)])}
+        if web_reply:
+            turn_tools = {name: tool for name, tool in turn_tools.items() if not name.startswith('task_')}
+            bound_schemas = [schema for schema in bound_schemas
+                             if schema['name'].split('__')[:3] != ['mcp', 'channel', 'channel_reply']]
         system_tools = list(turn_tools.values())
         from event.desktop import search_configured
         if not search_configured():
@@ -2731,6 +2741,10 @@ class Event:
         )
         # 绑定工具全名集合，用于 L2 环境快照过滤
         bound_tool_names = {s['name'] for s in bound_schemas}
+        offered_tools = {tool['function']['name'] for tool in all_tool_list}
+
+        def web_tool_allowed(name: str) -> bool:
+            return mcp_client.offered_name(name, offered_tools)
 
         # ── 冻结 system message（turn 内复用，保证 prefix caching 命中）────
         references = None
@@ -2741,7 +2755,7 @@ class Event:
 
         def build_system():
             return prompt_mod.build_system(mcp_client.registry, bound_tool_names,
-                                           knowledge=references is not None)
+                                           knowledge=references is not None, web_reply=web_reply)
 
         frozen_system = build_system()
 
@@ -2773,7 +2787,7 @@ class Event:
             if _no_output_retried or _turn_interacted or not text:
                 return False
             # 受限 turn 本来就不该播任何东西；没有播报通道时催也没用。
-            if tool_restricted or not _narration_enabled():
+            if web_reply or tool_restricted or not _narration_enabled():
                 return False
             import hooks as _h
             if not _h.has_bindings('on_notify'):
@@ -2808,6 +2822,8 @@ class Event:
 
             # ── 构建分层 prompt ────────────────────────────────────────────
             history = [] if bot_restricted else self._build_history()
+            if web_reply:
+                history = _scrub(history, tool_allowed=web_tool_allowed)
             # 本轮已产生的消息也要加入历史（多轮工具调用场景）
             current_history = history + _sanitize(_scrub(turn_messages))
 
@@ -2896,7 +2912,7 @@ class Event:
             except Exception as e:
                 from client.llm import LLMErrorKind, _classify_error
                 kind, _ = _classify_error(e)
-                if kind == LLMErrorKind.CONTEXT_OVERFLOW and round_idx == 0:
+                if kind == LLMErrorKind.CONTEXT_OVERFLOW and round_idx == 0 and not web_reply:
                     # 上下文溢出：强制压缩后重试一次
                     print(f'[decision] context overflow — force compressing history')
                     if len(self._turns) > 2 and not bot_restricted:
@@ -2936,6 +2952,13 @@ class Event:
             for _bad in _renamed.values():
                 print(f'[decision] {_bad} is not a tool name — the model repeated the '
                       f'MCP id; corrected before dispatch')
+            if web_reply and (calls := response.get('tool_calls')):
+                # Drop obsolete calls before dispatch and history. Text emitted alongside
+                # a rejected call may be internal reasoning and is never a final answer.
+                accepted = [call for call in calls if web_tool_allowed(call['function']['name'])]
+                response['tool_calls'] = accepted
+                if not accepted:
+                    response['content'] = ''
             turn_messages.append(response)
             self._flush_current_turn(trigger_event)
             _flush_spans()
@@ -3410,6 +3433,8 @@ class Event:
         output = response.get('content', '') if response else ''
         if local_finish and response and response.get('tool_calls'):
             output = local_finish.answer
+        if web_reply and not output:
+            output = '本轮未生成可显示的答复。'
         decision = {
             'text': output,
             'decisions': decisions,
