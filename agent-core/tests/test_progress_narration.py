@@ -857,6 +857,15 @@ class TestReportProgress(_Fixture):
         self.assertEqual(called, [])
         self.assertIsNone(ell._silence_countdown)
 
+    def test_private_turn_is_not_sent_to_the_narrator(self):
+        collector._busy = True
+        self.inst._private_turn = True
+        self.inst._current_turn = [{'role': 'tool', 'content': 'private passage'}]
+        called = []
+        self._stub('progress', record=called)
+        self._run()
+        self.assertEqual(called, [])
+
     def test_restricted_turn_work_is_not_narrated(self):
         """不可信 bot / viewer 的 turn 本来就不播任何东西，它派出去的活也不该。"""
         called = []

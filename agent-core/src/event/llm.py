@@ -24,8 +24,9 @@ import config
 import client
 import event
 import event_bus
-import knowledge
+import canvas_binding
 import collector
+import knowledge
 import mcp_client
 import perf_log
 import prompt as prompt_mod
@@ -1658,6 +1659,8 @@ def get_recent_context_rich(max_turns: int = 20, max_chars: int = 6000) -> str:
 
 
 class Event:
+    _private_turn = False
+
     def __init__(self):
         self._turns: list[list[dict]] = []  # 每轮对话的消息列表
         self._context_pressure = None  # (prompt_tokens, context_tokens)：本机模型答的上一轮
@@ -1802,19 +1805,9 @@ class Event:
 
     def _get_bound_tool_schemas(self) -> list[dict]:
         """从画布 executor connections 获取绑定到 decision_core 的工具 schemas。"""
-        layout = config.main.get('canvas_layout', {})
-        cards = layout.get('cards', [])
-        exec_conns = layout.get('execConnections', [])
-
-        # 找到 agentcore 卡片的 cardId
-        core_card_ids = {c['id'] for c in cards if c.get('mcpId') == 'agentcore'}
-
-        # 从 executor connections 直接收集绑定的工具 schemas
         schemas = []
         self._bound_instance_ids = {}  # full_name → card_id (for multiInstance tools)
-        for ec in exec_conns:
-            if ec.get('fromCardId') not in core_card_ids:
-                continue
+        for ec in canvas_binding.bound_connections():
             mcp_id = ec.get('toMcpId', '')
             tool_name = ec.get('toToolName', '')
             card_id = ec.get('toCardId', '')
@@ -2050,7 +2043,7 @@ class Event:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                detail = type(e).__name__ if ev.get('_private_turn') else str(e)
+                detail = type(e).__name__ if self._private_turn else str(e)
                 print(f'[decision] error in _one_turn: {detail}')
                 # Fire on_error hook (LED feedback etc.)
                 if not self._chat_only_active and not ev.get('_bot_channel_event'):
@@ -2083,6 +2076,7 @@ class Event:
                     # 重启续跑时当成主对话读回来。
                     self._discard_current_row()
                 self._chat_only_active = False
+                self._private_turn = False
 
     def forget_conversation(self) -> None:
         """丢掉内存里的对话上下文，并让正在跑的 turn 停下、不落盘。
@@ -2128,7 +2122,7 @@ class Event:
         不存在 —— 手动刷新也刷不出来，因为要刷的行还没有。这里按当前 turn 索引 upsert，
         turn 结束时 `_save_current_turn` 再写同一个索引覆盖掉（那一份已 compact）。
         """
-        if not self._current_turn or (trigger_event and trigger_event.get('_private_turn')):
+        if not self._current_turn or self._private_turn:
             return
         import chat_history
         try:
@@ -2168,7 +2162,7 @@ class Event:
 
     def _save_current_turn(self, trigger_event: dict):
         """保存 _current_turn 到内存历史 + SQLite。"""
-        if trigger_event.get('_private_turn'):
+        if self._private_turn:
             return
         # 保存前 compact：截断大 tool results，减少 tier1 历史占用
         turn = _compact_turn(self._current_turn)
@@ -2440,6 +2434,9 @@ class Event:
         turn_alive = _turn_running()
         if not work and not turn_alive:
             _narration_gate('no active work', stop=True)   # 活干完了，没什么好报的
+            return
+        if self._private_turn:
+            _narration_gate('private knowledge turn', stop=False)
             return
         if getattr(self, '_chat_only_active', False) or (_last_turn_restricted and not turn_alive):
             # 受限 turn 派出去的活，不该由我们代为出声
@@ -2740,8 +2737,7 @@ class Event:
         if local_text:
             sources = trigger_event['payload']['sources']
             references = await knowledge.retrieve(sources, local_text)
-        if references:
-            trigger_event['_private_turn'] = True
+        self._private_turn = bool(references)
 
         def build_system():
             return prompt_mod.build_system(mcp_client.registry, bound_tool_names,
@@ -2848,7 +2844,8 @@ class Event:
             tool_count = len(all_tool_list)
             # Estimate prompt size (rough: 1 token ≈ 3 chars for CJK)
             prompt_chars = sum(len(m.get('content') or '') for m in messages)
-            last_user = next((m.get('content', '')[:200] for m in reversed(messages) if m.get('role') == 'user'), '')
+            last_user = '' if references else next(
+                (m.get('content', '')[:200] for m in reversed(messages) if m.get('role') == 'user'), '')
             print(f'[decision] llm request: round={round_idx} messages={msg_count} tools={tool_count} ~chars={prompt_chars} last_user={last_user}')
 
             # ── 调用 LLM（含上下文溢出恢复 + 取消检查）──────────────────────

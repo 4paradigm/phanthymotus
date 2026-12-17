@@ -58,6 +58,15 @@ def bound_libraries(sources: list[str]) -> tuple[str, ...]:
     return tuple(bound)
 
 
+def bound_connections() -> list[dict]:
+    """Only decision cores grant tool access. Legacy core cards omitted toolName."""
+    layout = config.main.get('canvas_layout') or {}
+    cores = {c['id'] for c in layout.get('cards') or []
+             if c.get('id') and c.get('mcpId') == 'agentcore'
+             and c.get('toolName', 'decision_core') == 'decision_core'}
+    return [link for link in layout.get('execConnections') or [] if link.get('fromCardId') in cores]
+
+
 def bound_tool_names() -> set[str]:
     """Full tool names (`mcp__<mcp_id>__<tool>`) wired to the decision core.
 
@@ -66,16 +75,8 @@ def bound_tool_names() -> set[str]:
     "not authorised", and conflating them would silently widen or narrow
     permission depending on device uptime.
     """
-    layout = config.main.get('canvas_layout', {}) or {}
-    cards = layout.get('cards', []) or []
-    exec_conns = layout.get('execConnections', []) or []
-
-    core_card_ids = {c['id'] for c in cards if c.get('mcpId') == 'agentcore'}
-
     names = set()
-    for ec in exec_conns:
-        if ec.get('fromCardId') not in core_card_ids:
-            continue
+    for ec in bound_connections():
         mcp_id = ec.get('toMcpId', '')
         tool_name = ec.get('toToolName', '')
         if not mcp_id or not tool_name:

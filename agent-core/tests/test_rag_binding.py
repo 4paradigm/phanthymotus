@@ -3,7 +3,7 @@ import pytest
 import config
 import mcp_client
 from api.mcp_manage import MCPCallRequest, mcp_call_tool
-from canvas_binding import bound_libraries
+from canvas_binding import bound_libraries, is_bound
 
 
 @pytest.fixture
@@ -42,6 +42,20 @@ def test_only_enabled_libraries_on_one_unambiguous_core(layout):
     assert bound_libraries(batch[:1]) == ('hotel',)
     layout['execConnections'].clear()
     assert not bound_libraries(batch[:1])
+
+
+def test_only_the_core_can_authorize_tools(layout, monkeypatch):
+    from event import llm
+    name = 'mcp__device__read'
+    monkeypatch.setattr(mcp_client, 'registry', {'device': {
+        'online': True, 'schemas': {name: {'name': name, 'parameters': {}}},
+    }})
+    link = {'toMcpId': 'device', 'toToolName': 'read'}
+    layout['execConnections'].append(link)
+    for source in ('web', 'hotel', 'core'):
+        link['fromCardId'] = source
+        assert is_bound(name) == (source == 'core')
+        assert bool(llm._get_bound_tool_schemas()) == (source == 'core')
 
 
 async def test_resource_does_not_subscribe_or_dispatch_as_a_model_tool(layout, monkeypatch):

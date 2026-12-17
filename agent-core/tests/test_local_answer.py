@@ -39,7 +39,8 @@ def local_turn(tmp_path, monkeypatch):
         generate.side_effect = [*prior, finish]
         async with llm.Event() as agent:
             await agent._one_turn(trigger)
-            if trigger.get('_private_turn'):
+            assert agent._private_turn == (not generate.await_args.kwargs['log_content'])
+            if agent._private_turn:
                 agent._save_current_turn(trigger)
                 assert not agent._turns
                 assert agent._current_index is None
