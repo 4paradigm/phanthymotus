@@ -12,6 +12,7 @@
  */
 
 import { showToast } from './toast.js';
+import { appendLocalActivity } from './activity-log.js';
 
 import { showTopicDetail } from './detail-panel.js';
 import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, hasSharedRequired } from './sidebar.js';
@@ -2994,7 +2995,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
       const resultText = _formatCallResult(json.data);
       _showResult(el, resultText, false);
       // The panel can afford a 144-entry list; one log line cannot.
-      _logActivity('mcp_result', `${toolName} → ${_truncate(resultText, 400)}`);
+      _logActivity('mcp_result', `${toolName} → ${_truncate(resultText, 400)}`, { manual: true });
     } else {
       const errText = json.message || '执行失败';
       _showResult(el, errText, true);
@@ -3104,21 +3105,8 @@ function _flashStartError(msg) {
   setTimeout(() => toast.remove(), 5000);
 }
 
-function _logActivity(type, msg) {
-  const logEl = document.getElementById('activity-log');
-  if (!logEl) return;
-
-  const now  = new Date();
-  const time = now.toTimeString().slice(0, 8);
-  const entry = document.createElement('div');
-  entry.className = 'log-entry';
-  entry.innerHTML = `
-    <span class="log-time">${_esc(time)}</span>
-    <span class="log-type ${_esc(type)}">${_esc(type.replace('_', ' '))}</span>
-    <span class="log-msg">${_esc(msg)}</span>
-  `;
-  logEl.appendChild(entry);
-  logEl.scrollTop = logEl.scrollHeight;
+function _logActivity(type, msg, extra = {}) {
+  appendLocalActivity(type, msg, extra);
 }
 
 // ── Card drag (world-space pointer capture) ───────────────────────────────────
