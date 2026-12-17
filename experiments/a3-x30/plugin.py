@@ -1,0 +1,2362 @@
+"""The navi card — go to a thing you can see.
+
+Three wires in (what is there, how far away it is, and optionally how fast we
+are actually going) and one command stream out. The card's own job is small:
+negotiate once at start, then run `policy.step` on a timer and publish what it
+returns. All of the behaviour is in `policy.py`, all of the geometry in
+`depth.py`, and both are ROS-free so they can be tested without a robot.
+
+Built on the same skeleton as `plugins/vla/plugin.py`, including the several
+rules in it that were learned the hard way and apply verbatim here:
+
+* the downstream action space arrives as `control_interface` on `start`; with
+  no downstream card there is nothing to negotiate against and the card refuses
+  rather than publishing into a void;
+* `negotiate.check` failing means **refuse to start**, not start and fail once
+  per command — at 10 Hz the second outcome is a stopped robot with no reason
+  given anywhere an operator looks;
+* `input_topic` and `input_topics` are both read and unioned, because
+  agent-core sends both and reading only the plural binds the card to nothing;
+* inputs are assigned to roles by **what is on the topic**, never by its name;
+* `start`/`stop` are absent from `x-action-params`: agent-core turns each entry
+  into an LLM-callable function, and this card's `start` needs both an input
+  topic and a downstream descriptor that only agent-core can supply. A model
+  that stopped it could not start it again.
+
+── one way this card is not like the vla card ───────────────────────────────
+
+`navigate_to` **completes**. A policy runs until stopped, which is why the vla
+card cannot declare `x-completion`; arriving somewhere is a finite action with
+an answer, so this one does, and pushes the ACP callback when it gets there.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import queue
+import threading
+import time
+import uuid
+from dataclasses import replace
+
+from ..control_stream import build as build_message
+from ..control_stream import negotiate
+from . import camera as camera_mod
+from . import depth as depth_mod
+from . import odom as odom_mod
+from . import policy as policy_mod
+from .canvas23 import check_route
+from .canvas26 import Canvas26
+
+log = logging.getLogger(__name__)
+
+DEFAULT_TOPIC = "/actucore/navi/cmd"
+CONTROL_MODE = "twist"
+ACTION_DIM = 6
+REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
+_DEPTH_PAIR_HISTORY = 8
+
+# The format the downstream port must speak. Only one, unlike the vla card:
+# a body twist is the only thing this card knows how to produce.
+TOPIC_FORMAT = "control/velocity"
+
+# How often the descriptor is echoed back into the stream. See next_command.
+_DESCRIPTOR_EVERY = 50
+
+# A direct hardware depth topic is allowed to come up after Navi.  Do not wait
+# in ``start`` (that would turn an upstream loading delay into a canvas-wide
+# timeout), but do not leave an untyped input retrying forever either.
+_DEPTH_TYPE_WAIT_S = 5.0
+
+# The six twist axes. **The order is fixed by the protocol** — motus.control/1's
+# MODES comment, loco_servo's AXIS_NAMES on the driver side and motus.odom/1's
+# AXES are all this same list — so a twist producer knows what its six numbers
+# are called without asking anything downstream. That is what lets this card
+# name them even with no chassis wired, instead of leaving the renderer to call
+# them joint1..joint6.
+TWIST_AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
+
+# These policy fields are shared by the operator's config dialog and the
+# config action. Defaults come from startup configuration, before a particular
+# downstream chassis adopts/clamps the effective policy limits.
+_TUNING_FIELDS = ("stop_distance_m",)
+_BOOL_TUNING_FIELDS = frozenset(("use_lateral",))
+_RUNTIME_CONFIG_FIELDS = frozenset((*_TUNING_FIELDS, "obstacle_stop_m",
+                                    "slow_distance_m",
+                                    "vx_max", "vy_max", "wz_max",
+                                    "search_rate", "use_lateral"))
+# Older saved canvases still send these keys on start. Nominal gains and gain
+# scheduling modes belong to startup YAML, not runtime operator controls;
+# arrival tolerance belongs to one navigate_to action.
+_IGNORED_LEGACY_FIELDS = frozenset(("k_yaw", "k_fwd", "adaptive_k_yaw",
+                                    "adaptive_k_fwd", "response_yaw_gain",
+                                    "stop_tolerance_m", "align_full_stop"))
+
+
+def _new_callback_group(node):
+    """Allocate an isolated ROS2 callback group on real rclpy nodes."""
+    if not hasattr(node, "default_callback_group"):
+        return None
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+    return MutuallyExclusiveCallbackGroup()
+
+
+def _cb_kwargs(group):
+    return {"callback_group": group} if group is not None else {}
+
+
+def _sensor_qos(depth=2):
+    """BEST_EFFORT, to match what every producer this card reads actually uses.
+
+    **A reliable subscriber does not match a best-effort publisher.** ROS2 treats
+    that as an incompatible QoS pair and simply never delivers — no error on
+    either side, no warning in any log, and `ros2 topic info` still shows one
+    publisher and one subscription. The card reports "还没有收到任何检测结果"
+    while vop is demonstrably publishing, which reads as a broken camera.
+
+    Passing a bare `1` for the depth argument is what produced that: the integer
+    form is shorthand for the *default* profile, and the default is RELIABLE.
+    Every producer here is best-effort and deliberately so — perception's vop and
+    visual_depth both use `_PUB_QOS`, the R1 driver's loco_state uses
+    `_LOW_LAT_QOS`, and all three would rather drop a frame than block on one.
+
+    Latest-value inputs use depth 2. Capture mounts carry distinct frame stamps.
+    """
+    from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
+                           ReliabilityPolicy)
+
+    return QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                      history=HistoryPolicy.KEEP_LAST,
+                      depth=depth,
+                      durability=DurabilityPolicy.VOLATILE)
+
+
+class NaviPlugin:
+    PREFIX = "navi"          # no underscore — dispatch routes on partition("_")
+
+    def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
+        self._cfg = dict(plugin_cfg or {})
+        self._executor = executor
+        self._namespace = (namespace or "").strip("/")
+        self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
+        # A second, human-only port. Derived from the command topic so a card
+        # given a custom one keeps the pair together.
+        self._view_topic = str(self._cfg.get("view_topic") or
+                               (self._topic.rsplit("/", 1)[0] + "/view"))
+        self._view_hz = float(self._cfg.get("view_hz", 5.0))
+        # How much of the depth colour is mixed over the camera frame, 0..1.
+        self._view_blend = max(0.0, min(1.0, float(
+            self._cfg.get("view_blend", 1.0))))
+
+        # Guards bookkeeping only — never a node start/stop, or a stop would
+        # queue behind the start it is meant to cancel. Same rule as every
+        # other plugin here that holds per-instance state.
+        self._lock = threading.RLock()
+        self._descriptor: dict = {}
+        self._canvas = None
+        self._node = None
+        self._publisher = None
+        self._timer = None
+        self._running = False
+        self._starting = False
+        self._stopping = False
+        self._start_cancelled = False
+        self._paused = False
+        self._rate_hz = 10.0
+        self._ttl_ms = 300
+        self._seq = 0
+        self._published = 0
+        self._publish_failures = 0
+        self._published_twist = (0., 0., 0.)
+        self._published_until_s = 0.
+        self._last_send_s = 0.
+        self._last_error = ""
+        self._last_decision = None
+        self._last_tick = 0.0
+
+        self._config = policy_mod.Config(**{
+            k: v for k, v in self._cfg.items()
+            if (k in policy_mod.Config.__dataclass_fields__
+                and k != "stop_tolerance_m")
+        })
+        self._state = policy_mod.State()
+
+        # Observations. A separate lock from `_lock`: these are written by ROS
+        # executor threads and read by the timer thread, and sharing would put
+        # a publish behind the decode of a depth frame.
+        self._obs_lock = threading.RLock()
+        self._snapshot = threading.local()
+        self._objects = None
+        self._view_publisher = None
+        self._view_next_at = 0.0
+        self._view_failed = False
+        self._view_queue = None
+        self._view_thread = None
+        self._view_stop = threading.Event()
+        # (width, height) of the frame vop's boxes are in, from its camera
+        # declaration. (0, 0) until one arrives — and then no box is converted,
+        # which is the honest answer rather than a guessed resolution.
+        self._objects_frame = (0, 0)
+        # Latest camera frame, still compressed. Optional input: without it the
+        # overlay draws the depth map alone, exactly as before.
+        self._image_jpeg = None
+        self._image_ms = 0
+        self._objects_ms = 0
+        # The last N detection payloads, for `list_visible_objects` to intersect.
+        # A deque rather than a list: this is written every frame on the hot
+        # path and has to be bounded — a card left running for an hour should
+        # not be holding thirty thousand frames of detections.
+        from collections import deque
+        self._recent = deque(maxlen=int(self._cfg.get("stable_frames", 10)))
+        self._depth_map = None
+        self._depth_raw = None
+        self._view_depth_map = None
+        self._depth_bands = {}
+        self._depth_ms = 0
+        self._depth_source_ms = None
+        self._depth_header_host_time = False
+        self._depth_mount_required = False
+        self._depth_source_ns = None
+        self._depth_capture_ms = None
+        self._depth_frame_id = None
+        self._depth_vendor = {}
+        self._depth_mounts = {}
+        self._static_depth_mount = None
+        self._depth_mount_validated: bool | None = None
+        self._depth_frames = {}
+        self._paired_depth = None
+        self._motion_samples = deque(maxlen=256)
+        self._odom = None
+        self._odom_ms = 0
+        self._odom_interface = {}
+        self._odom_max_age_ms = int(self._config.max_obs_age_ms)
+        from .leg30 import LegInput30
+        self._leg30=LegInput30()
+        self._binding = {}
+        self._acp_action_id = ""
+        self._limit_notes: list = []
+        self._response_notes: list = []
+        self._odom_notes: list = []
+        # What `_adopt_camera` had to change or assume. Separate from
+        # `_limit_notes` only because they are populated at different points in
+        # `_start`; both end up in `degraded`.
+        self._camera_notes: list = []
+        # A depth input whose producer has not appeared yet.  Kept separately
+        # from the policy timer so stop/unwind can cancel it explicitly instead
+        # of relying on node destruction happening at the right instant.
+        self._depth_bind_timer = None
+        self._depth_bind_deadline = 0.0
+        self._depth_bind_topic = ""
+
+    # ── tool ─────────────────────────────────────────────────────────────────
+
+    def get_tools(self) -> list:
+        tuning_properties = {
+            "stop_distance_m": {"type": "number", "minimum": 0,
+                                "title": "目标停止距离 stop_distance_m（m）",
+                                "description": "期望停在目标前的距离，按相机到目标"
+                                               "计算；到达距离阈值为此值加停止容差"},
+        }
+        stop_tolerance_spec = {
+            "type": "number", "minimum": 0,
+            "default": policy_mod.Config.__dataclass_fields__["stop_tolerance_m"].default,
+            "title": "本次停止距离容差 stop_tolerance_m（m）",
+            "description": "仅覆盖本次 navigate_to；不写入卡片配置。"
+                           "未填时每次恢复 0.05m，用于容纳相机测距误差。"
+                           "距离不大于停止距离加该容差时满足距离条件，"
+                           "仍需有效观测及原有对正条件。",
+        }
+        for key, spec in tuning_properties.items():
+            spec["default"] = self._cfg.get(
+                key, policy_mod.Config.__dataclass_fields__[key].default)
+        return [{
+            "name": "navi",
+            "type": "processor",
+            "multiInstance": False,
+            "description": ("视觉导航：朝一个目标走过去。目标不在视野里时会**自行"
+                            "原地转身搜索**，所以不需要先手动转动机器人。"
+                            "路上按深度减速避障，到设定距离停下。"
+                            "底盘速度范围、横移能力、搜索转速和转向响应均从"
+                            "下游 Driver 描述符读取；未声明响应时使用通用默认"
+                            "转向P。info 可查看最终采用的限制和增益。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["start", "stop", "list_visible_objects",
+                                        "navigate_to", "stop_navigation",
+                                        "pause", "resume", "info", "config"]},
+                    "target": {"type": "string",
+                               "description": "要走过去的东西。用 list_visible_objects "
+                                              "返回的 key（如 chair#azure）最准；"
+                                              "也接受纯名字，但同名多个时挑哪一个不保证"},
+                    **{key: dict(spec) for key, spec in tuning_properties.items()},
+                    "stop_tolerance_m": dict(stop_tolerance_spec),
+                    # Handed over by agent-core from the card wired downstream.
+                    # Not operator-editable: it is a reading of another card,
+                    # and a hand-typed copy is a copy that goes stale.
+                    "control_interface": {"type": "object"},
+                },
+                "required": ["action"],
+                "x-action-params": {
+                    "list_visible_objects": {
+                        "params": [],
+                        "description": "列出**当前视野里**稳定看到的物体（最近若干帧"
+                                       "的交集，单帧检测会闪）。"
+                                       "用在**需要甄别或让人挑选**的时候：眼前有好几"
+                                       "个同类、要报给用户看、或者指令本身含糊（「过去"
+                                       "那边」）。目的明确的寻找和跟随不用先调它，"
+                                       "直接 navigate_to 即可。"
+                                       "另外它只看得到眼前 —— 返回为空**不代表目标不"
+                                       "存在**，navigate_to 会自己转身去找，别拿它当"
+                                       "存在性检查。",
+                    },
+                    "navigate_to": {
+                        "params": ["target", "stop_distance_m", "stop_tolerance_m"],
+                        "description":
+                            "朝目标走过去。**目标不必现在就看得见** —— 看不见时会"
+                            "自行原地转身搜索，转满一圈仍未找到才算失败，所以不要"
+                            "为了让它「先看见」而自己去发转向指令。已在导航时再调"
+                            "即为换目标（旧目标立即作废）。异步：立即返回 "
+                            "action_id，到达或失败时回调通知，失败的回调里带着原因"
+                            "（没找到 / 被挡住 / 长时间没有进展）。"
+                            "**如果失败原因是「没找到」，先调 list_visible_objects "
+                            "看一眼机器人现在到底认出了什么**，再把看到的东西报给"
+                            "用户让他确认 —— 检测模型给同一个物体的类别并不稳定"
+                            "（同一个灭火器可能这一分钟叫 fire extinguisher、"
+                            "下一分钟叫 bottle），所以「没找到」往往是名字对不上，"
+                            "而不是东西不在。"
+                            "**任务目的明确时直接调这个就行**（「去沙发那边」"
+                            "「跟着那个人」），用普通名字即可，不必先 "
+                            "list_visible_objects —— 那一步在这里只是多一次往返。",
+                    },
+                    "stop_navigation": {"params": [],
+                                        "description": "停止导航，放弃当前目标"},
+                    "pause": {"params": [], "description": "暂停，保留目标"},
+                    "resume": {"params": [], "description": "继续"},
+                    "config": {
+                        "params": list(_TUNING_FIELDS),
+                        "description": "配置默认停止距离。"
+                                       "只更新填写的参数；配置保留到本进程后续"
+                                       "启动，容器重启后需由画布配置或 YAML 恢复。",
+                    },
+                },
+                # Unlike the vla card, this one finishes: arriving is an answer.
+                "x-completion": {"actions": ["navigate_to"], "timeout": 300},
+                "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
+                            "on_interrupt_motion": {"action": "stop_navigation"}},
+                "x-is-dangerous": True,
+                "x-resource": ["base"],
+            },
+            # agent-core submits schema defaults along with dialog values.
+            # Tuning defaults must therefore reflect this card's startup YAML,
+            # rather than overwrite it or copy a previous chassis's limits.
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "rate_hz": {"type": "number", "default": 10,
+                                "description": "指令频率，Hz。会被下游的 max_hz 夹住",
+                                "scope": "instance"},
+                    "obstacle_stop_m": {"type": "number",
+                                        "default": self._cfg.get("obstacle_stop_m", 0.6),
+                                        "description": "正前方障碍近于这个距离就完全"
+                                                       "不前进（米）。达到或超过到达"
+                                                       "距离阈值时，目标可能先被当作"
+                                                       "障碍挡停；请结合底盘实际外廓核对",
+                                        "scope": "instance"},
+                    **{key: {**spec, "scope": "instance"}
+                       for key, spec in tuning_properties.items()},
+                },
+                "required": [],
+            },
+            # Declared rather than discovered after start — a card that names no
+            # topic until it runs leaves a downstream card with "missing topic"
+            # the moment this one fails to start, which reads like a wiring
+            # problem on a canvas that is wired correctly.
+            "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT,
+                           "desc": "motus.control/1 twist 指令流"},
+                          {"topic": self._view_topic, "format": "image/jpeg",
+                           "desc": "这张卡片看到的与决定的：深度图、走廊、目标框与"
+                                   "距离、三个轴的指令。只给人看"}],
+            "topic_in": [
+                {"format": "data/json",
+                 "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
+                {"format": "image/jpeg",
+                 "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
+                         "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
+                         "于是一眼能同时看到它看见了什么和它在反应什么"},
+                {"format": "image/depth-zlib",
+                 "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
+                {"format": "state/odom",
+                 "desc": "motus.odom/1（可选，接上才有卡死检测）"},
+            ],
+        }]
+
+    def dispatch(self, name: str, args: dict):
+        action = args.get("action") or name
+        if action == "start":
+            return self._start(args)
+        if action == "stop":
+            return self._stop()
+        if action == "list_visible_objects":
+            return self._list_visible_objects()
+        if action == "navigate_to":
+            return self._navigate_to(args)
+        if action == "stop_navigation":
+            return self._stop_navigation()
+        if action == "pause":
+            return self._halt(True)
+        if action == "resume":
+            return self._halt(False)
+        if action == "info":
+            return self._info()
+        if action == "config":
+            return self._config_action(args)
+        return None
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+
+    def start(self):
+        """Bundle lifecycle. Deliberately inert — same rule as the driver cards.
+
+        A container restart must not put a robot back on the move towards a
+        target somebody asked for an hour ago.
+        """
+
+    def stop(self):
+        self._stop()
+
+    # ── actions ──────────────────────────────────────────────────────────────
+
+    def _start(self, args: dict):
+        with self._lock:
+            if self._stopping:
+                return self._error("stop in progress")
+            if self._running or self._starting:
+                return self._error("already running")
+            self._starting = True
+            self._start_cancelled = False
+        try:
+            result = self._start_impl(args)
+            with self._lock:
+                if not self._start_cancelled:
+                    self._starting = False
+                    return result
+            self._unwind()
+        except BaseException:
+            with self._lock:
+                self._starting = False
+            raise
+        with self._lock:
+            self._starting = False
+        return {"state": "idle", "message": "启动已取消"}
+
+    def _start_impl(self, args: dict):
+        # No downstream is **not** a reason to refuse starting.
+        #
+        # "Don't wire the chassis yet, I just want to see what it computes" is a
+        # legitimate way to bring this card up, and the most common one while
+        # tuning it: the commands still go out on the topic, you watch them, and
+        # the robot does not move. Refusing here demanded a robot that can move
+        # before its decisions could be observed at all.
+        #
+        # Nothing is relaxed when a downstream *is* present — that is the case
+        # where hardware moves, and a mismatched action space has to be refused
+        # at start rather than failing one command at a time at 10 Hz.
+        descriptor = args.get("control_interface") or {}
+        if not check_route(self._topic, descriptor):
+            return self._error("X26 只允许 X22 预览话题及 dry_run 直线底盘")
+        capabilities = self._capabilities()
+
+        if descriptor:
+            problems = negotiate.check(capabilities, descriptor, label="策略")
+            if problems:
+                return self._error("导航策略与下游动作空间不匹配："
+                                   + "；".join(problems))
+            mode = descriptor.get("mode")
+            if mode != CONTROL_MODE:
+                return self._error(
+                    f"下游 mode 是 {mode!r}，这张卡片只会产生 {CONTROL_MODE!r} —— "
+                    "它输出的是底盘速度，不是关节角")
+
+        # Fit the policy's ceilings to the robot before the first tick.
+        #
+        # Without this the card happily runs a configuration the chassis cannot
+        # execute — a `wz_max` under the robot's own deadband means every turn
+        # command snaps to all-or-nothing, and nothing anywhere says so. The
+        # notes go into `degraded` so the adjustment is visible rather than
+        # merely correct.
+        # Rebuild the effective policy configuration for every start.
+        # adopt_limits mutates its input; reusing the previous Config would
+        # preserve the former chassis's yaw and velocity restrictions.
+        self._config = policy_mod.Config(**{
+            k: v for k, v in self._cfg.items()
+            if (k in policy_mod.Config.__dataclass_fields__
+                and k != "stop_tolerance_m")
+        })
+        self._limit_notes = policy_mod.adopt_limits(self._config, descriptor)
+        self._response_notes = policy_mod.adopt_response(self._config, descriptor)
+
+        rate = negotiate.effective_rate(capabilities, descriptor,
+                                        self._cfg.get("rate_hz"))
+
+        inputs = list(args.get("input_topics") or [])
+        single = args.get("input_topic")
+        if single and single not in inputs:
+            inputs.insert(0, single)
+
+        with self._lock:
+            if self._running:
+                return self._error("already running")
+            self._descriptor = descriptor
+            self._rate_hz = rate
+            self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
+            self._seq = 0
+            self._published = 0
+            self._publish_failures = 0
+            self._last_decision = None
+            self._published_twist = (0., 0., 0.)
+            self._published_until_s = 0.
+            self._last_send_s = 0.
+            self._last_tick = 0.
+            self._paused = False
+            self._last_error = ""
+            self._state = policy_mod.State()
+
+        with self._obs_lock:
+            self._image_jpeg = None
+            self._image_ms = 0
+            self._objects = self._odom = self._depth_map = self._depth_raw = self._view_depth_map = None
+            self._objects_ms = self._odom_ms = self._depth_ms = 0
+            self._depth_bands = {}
+            self._recent.clear()
+        try:
+            self._open_publisher()
+            binding, problem = self._bind_inputs(
+                self._node, inputs, args.get("camera_info"),
+                args.get("input_bindings"),
+            )
+        except Exception as error:                            # noqa: BLE001
+            self._unwind()
+            return self._error(f"启动失败：{error}")
+
+        if problem:
+            self._unwind()
+            # Refused at start rather than running and publishing nothing: the
+            # latter leaves the reason only in info().error while the canvas
+            # shows a card that looks perfectly healthy.
+            return self._error(problem)
+
+        # Camera geometry, now that the inputs are bound and we know which
+        # topic carries the depth. This has to come after `_bind_inputs` and
+        # after `adopt_limits` — the corridor's half-width is read from the
+        # chassis footprint and its *angular* extent from the camera, and both
+        # have to be settled before the first tick converts one into the other.
+        watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
+        if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
+            self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+        length = (descriptor.get("footprint") or {}).get("half_length")
+        if type(length) in (int, float) and math.isfinite(length) and length > 0.:
+            self._config.reactive_rear_m = 2. * length
+        camera_problem = self._adopt_camera(args.get("camera_info"), binding)
+        if camera_problem:
+            self._unwind()
+            return self._error(camera_problem)
+
+        source = camera_mod.for_topic(args.get("input_bindings"), binding.get("depth_map"))
+        self._config.reactive_unregistered_depth = (
+            source.get("registration_to_color") == "unknown"
+            or self._depth_vendor.get("registration_to_color") == "unknown")
+        self._binding = binding
+        # Callers may supply producer contracts keyed by the actual wired
+        # topic.  Selecting only after role binding prevents a second odometry
+        # producer on the canvas from donating timing to the wrong stream.
+        interfaces = args.get("odom_interfaces") or {}
+        interface = (interfaces.get(binding.get("odom"))
+                     if isinstance(interfaces, dict) else None)
+        # One-release compatibility for callers that used the earlier scalar
+        # hand-off. It is deliberately lower priority than the topic-keyed map.
+        if interface is None:
+            interface = args.get("odom_interface")
+        from .leg30 import INTERFACE30
+        self._adopt_odom_interface(INTERFACE30, bound_topic=binding.get("odom"))
+        with self._lock:
+            self._running = True
+        try:
+            self._activate_node()
+        except Exception as exc:
+            self._unwind()
+            return self._error(f"X26 预览调度启动失败：{exc}")
+        log.info("navi started: topic=%s %.1f Hz ttl=%d ms inputs=%s",
+                 self._topic, rate, self._ttl_ms, binding)
+        return {"state": "running", "topic": self._topic, "rate_hz": rate,
+                "ttl_ms": self._ttl_ms, "inputs": binding,
+                "degraded": self._degradations()}
+
+    def _adopt_odom_interface(self, interface, *, bound_topic=None):
+        """Adopt timing declared by the state producer, never a robot constant.
+
+        A driver may stamp a sample at measurement time or when the reply was
+        received.  Navi does not guess which.  It uses the declared rate plus
+        delay budget to decide how long a sample remains usable; old drivers
+        that declare neither keep the existing observation-age fallback.
+        """
+        self._odom_interface = dict(interface) if isinstance(interface, dict) else {}
+        self._odom_notes = []
+        fallback = int(self._config.max_obs_age_ms)
+        max_age = fallback
+        try:
+            if not self._odom_interface:
+                if bound_topic:
+                    self._odom_notes.append(
+                        f"state/odom 未声明 timing，已使用通用 {fallback}ms 观测有效期")
+                self._odom_max_age_ms = fallback
+                return
+            if self._odom_interface.get("schema") != "motus.odom/1":
+                raise ValueError("schema must be motus.odom/1")
+            declared_topic = self._odom_interface.get("topic")
+            if declared_topic is not None and declared_topic != bound_topic:
+                raise ValueError("declared topic does not match the bound odom topic")
+            rate = self._odom_interface.get("rate_hz")
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+                raise ValueError("rate_hz must be a number")
+            rate = float(rate)
+            timing = self._odom_interface.get("timing") or {}
+            if not isinstance(timing, dict):
+                raise ValueError("timing must be an object")
+            stamp_source = timing.get("stamp_source")
+            delay = timing.get("max_measurement_delay_ms")
+            if "max_measurement_delay_ms" in timing and (
+                    delay is None or isinstance(delay, bool)):
+                raise ValueError("invalid measurement delay")
+            delay_ms = float(delay) if delay is not None else 0.0
+            if (stamp_source not in {"robot", "received"}
+                    or not math.isfinite(rate) or rate <= 0
+                    or not math.isfinite(delay_ms) or delay_ms < 0):
+                raise ValueError("invalid rate or timing")
+            # Three source periods tolerate one delayed/missed poll. The
+            # Driver's measurement-delay bound covers a sample stamped before
+            # it became observable on the bus.
+            max_age = int(math.ceil(3000.0 / rate + delay_ms))
+            if delay is None:
+                max_age = max(max_age, fallback)
+                self._odom_notes.append(
+                    f"state/odom 未声明测量延迟，已使用 {max_age}ms 里程计有效期")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            if bound_topic:
+                self._odom_notes.append(
+                    "odom_interface 的 schema/topic/timing 声明无效，"
+                    f"已使用通用 {fallback}ms 观测有效期")
+            # A malformed declaration is the same as no timing contract. Keep
+            # the legacy receipt-time semantics as well as the configured budget;
+            # otherwise `_on_string` would trust an unvalidated producer stamp.
+            self._odom_interface = {}
+            max_age = fallback
+        self._odom_max_age_ms = max(100, max_age)
+
+    def _adopt_camera(self, declarations, binding: dict) -> str:
+        """Adopt the depth camera's geometry; return a reason to refuse, or "".
+
+        Two jobs, and only the second can refuse a start.
+
+        **Adopt.** The half field of view belongs to the camera and used to be
+        typed into this card's config by hand. On r1_sz it read 0.55 rad against
+        a lens measuring 0.888, which made the metric corridor 1.86 m wide —
+        wider than any door — so every doorframe counted as dead ahead and the
+        robot turned away from openings it fitted through. Missing declarations
+        are not fatal: the conservative fallback stands and `degraded` says so.
+
+        **Check both eyes are the same eye.** vop reports a *normalised* lateral
+        offset and the depth map is a grid of distances; this card turns both
+        into metres with one field of view, which is only correct if both come
+        from the same lens. Nothing has ever enforced that — inputs are bound by
+        what they carry, deliberately, so wiring camera A's vop to camera B's
+        depth has always been available and would produce confidently wrong
+        distances. Now that both sides declare an `id`, it is a comparison.
+        """
+        from .camera import camera_id, for_topic, horizontal_intrinsics
+
+        depth_topic = binding.get("depth_map") or binding.get("depth_summary")
+        depth_decl = for_topic(declarations, depth_topic) if depth_topic else {}
+        self._camera_notes = policy_mod._adopt_camera(self._config, depth_decl)
+        self._config.reactive_intrinsics = horizontal_intrinsics(depth_decl)
+        vendor = depth_decl.get("vendor")
+        vendor = vendor if isinstance(vendor, dict) else {}
+        self._depth_vendor = vendor
+        self._config.reactive_vertical_intrinsics = camera_mod.vertical_intrinsics(depth_decl)
+        clock = vendor.get("clock_reference")
+        self._depth_header_host_time = (
+            (isinstance(clock, dict) and clock.get("timestamp_basis") == "host_realtime")
+            or vendor.get("timestamp_source") == "driver_receive"
+        )
+        with self._obs_lock:
+            self._depth_mount_required = bool(binding.get("depth_map") and (
+                camera_mod.mount_topic(vendor) or vendor.get("body_mount_required") is True))
+            self._motion_samples.clear()
+            self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
+            self._depth_frame_id = None
+            self._depth_mounts.clear()
+            self._static_depth_mount = None
+            self._depth_mount_validated = None
+            self._depth_frames.clear()
+            self._paired_depth = None
+            declared_mount = vendor.get("body_mount")
+            if isinstance(declared_mount, dict) and declared_mount.get("mode") == "static" and "matrix" in declared_mount:
+                static_sample = dict(declared_mount)
+                static_sample.setdefault("status", "available")
+                parsed = camera_mod.capture_mount(vendor, static_sample)
+                if parsed is not None:
+                    _, self._static_depth_mount, self._depth_mount_validated = parsed
+
+        objects_decl = for_topic(declarations, binding.get("objects"))
+        self._objects_frame = (objects_decl.get("width") or 0,
+                               objects_decl.get("height") or 0)
+        depth_id, objects_id = camera_id(depth_decl), camera_id(objects_decl)
+        if depth_id and objects_id and depth_id != objects_id:
+            return (f"两路输入来自不同的相机：检测结果来自 {objects_id}，深度图来自 "
+                    f"{depth_id}。这张卡片用同一个视场角把两者都换算成米，"
+                    f"两颗镜头就会算出看起来合理但错的距离 —— 请把 vop 和 "
+                    f"visual_depth 接到同一颗相机上")
+        return ""
+
+    def _capabilities(self) -> dict:
+        return {"control_mode": CONTROL_MODE,
+                "action_dim": ACTION_DIM,
+                "control_hz": float(self._cfg.get("rate_hz") or 10.0),
+                "chunk_size": 1,
+                "model": "visual-servo/1"}
+
+    def _list_visible_objects(self):
+        """当前稳定看到的东西，按可靠程度排序。
+
+        取最近 N 帧的**交集**而不是最新一帧：单帧检测会闪 —— 一把确实在那里的
+        椅子可能十帧里只出现七帧，而某一帧会凭空多出一个 0.4 置信度的东西。把
+        单帧结果交给 LLM 去挑目标，它迟早会挑到一个下一帧就不存在的，然后卡片
+        立刻进入搜索模式，表现为机器人朝一个从来没有过的方向转圈。
+
+        每一项都带 `key`，那是 navigate_to 应当收到的东西：名字区分不了两把不同
+        颜色的椅子，而 key 可以。
+        """
+        self._resolve_depth()
+        with self._obs_lock:
+            frames = list(self._recent)
+            depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
+                     if self._depth_ms else None)
+        if not frames:
+            # Report your own state before pointing at anyone else's. A card
+            # that is not running receives nothing, of course — and this used to
+            # answer "check that vop is running and the camera has a picture"
+            # regardless, sending people upstream to investigate something that
+            # was working, when the answer was in this card's own state.
+            if not self._running:
+                return {"objects": [], "frames": 0,
+                        "message": "本卡片未在运行（state=idle），因此没有订阅任何"
+                                   "输入。请在画布上启动项目 —— 容器重启后卡片不会"
+                                   "自行恢复订阅。"}
+            if not self._binding.get("objects"):
+                return {"objects": [], "frames": 0,
+                        "message": "没有接 vop 的检测结果输入，无从列出物体"}
+            return {"objects": [], "frames": 0,
+                    "message": f"已订阅 {self._binding['objects']}，但还没收到任何"
+                               f"检测结果 —— 确认 vop 卡片在运行且相机有画面"}
+
+        # Same bar as the tracker's: something that would be *chased* after
+        # `confirm_hits` of `confirm_window` frames should be *listed* on the
+        # same evidence. The two used to disagree by an order of magnitude —
+        # ten frames to appear in this list, one frame to start driving a
+        # chassis — and the list was the strict one.
+        need = self._stability_bar(len(frames))
+        items = policy_mod.stable_objects(frames, min_frames=need,
+                                          config=self._config)
+        out = []
+        for item in items:
+            distance = policy_mod.target_distance(item["object"], depth,
+                                                  self._config)
+            out.append({
+                "key": item["key"],
+                "name": item["name"],
+                # Colour as readable text, not raw fields. Under
+                # `publish_color: full` vop carries twelve numbers per object;
+                # on r1_sz this reply reached 7356 characters, and it goes into
+                # LLM context whole on every call. None of those numbers helps
+                # the caller, who is choosing a target and needs only the key
+                # and a description.
+                "color": policy_mod.colour_text(item["object"]),
+                "bearing": round(item["bearing"], 3),
+                "distance_m": distance,
+                "confidence": item["confidence"],
+                "stability": f"{item['seen_in_frames']}/{item['of_frames']} 帧",
+                "description": policy_mod.describe(item["object"], distance),
+            })
+        return {"objects": out, "count": len(out),
+                "frames": len(frames), "min_frames": need,
+                # Carry the degradations here too: whether `distance_m` is a
+                # number or None depends on which depth source is wired, and the
+                # list alone does not show the difference.
+                "degraded": self._degradations()}
+
+    def _navigate_to(self, args: dict):
+        target = (args.get("target") or "").strip()
+        if not target:
+            return self._error("navigate_to 需要 target —— 一个 vop 认得的名字")
+        with self._lock:
+            if self._starting:
+                return self._error("卡片正在启动，请稍后再试")
+            if not self._running:
+                return {"state": "idle",
+                        "message": "卡片未在运行，请先在画布上启动"}
+            # Tolerance is a property of this action, not persistent card
+            # configuration.  Start each target from the strict default so a
+            # generous tolerance used for one approach cannot leak into the
+            # next one.
+            distance_updates = {
+                "stop_tolerance_m":
+                    policy_mod.Config.__dataclass_fields__["stop_tolerance_m"].default,
+            }
+            for key in ("stop_distance_m", "stop_tolerance_m"):
+                if key not in args or args[key] is None:
+                    continue
+                try:
+                    if isinstance(args[key], bool):
+                        raise ValueError("must be a finite nonnegative number")
+                    value = float(args[key])
+                    if not math.isfinite(value) or value < 0:
+                        raise ValueError("must be a finite nonnegative number")
+                    distance_updates[key] = value
+                except (TypeError, ValueError, OverflowError) as error:
+                    return self._error(f"配置 {key} 无效：{error}")
+            try:
+                candidate = replace(self._config, **distance_updates)
+            except (TypeError, ValueError, OverflowError) as error:
+                return self._error(f"停止距离配置无效：{error}")
+            self._config = candidate
+            # A new target discards everything remembered about the old one —
+            # the search direction and the stuck timer both refer to a target
+            # that is no longer being chased.
+            if self._canvas is None or self._canvas.fault:
+                return self._error("X26 调度未就绪")
+            from .park29 import StationaryDesk
+            gate=self._leg30.info()
+            if (not gate["ready"] or not self._odom_interface or self._state.target
+                    or self._node.count_publishers(self._binding["odom"])!=1):
+                return self._error("X30 请先停止旧目标并确认唯一里程计发布者及连续反馈 "+gate["reason"])
+            self._leg_token=(gate["session"],gate["errors"])
+            self._canvas.reset()
+            self._canvas.park29=StationaryDesk()
+            self._state = policy_mod.State(target=target)
+            self._last_tick = time.time()
+            self._paused = False
+            # **The card mints this, agent-core does not supply it.** The ACP
+            # contract runs the other way from what it looks like: an async tool
+            # returns an `action_id` in its reply, agent-core parses it out and
+            # registers the pending action (`mcp_client.py`, the ACP section),
+            # and the completion later refers back to it. Reading it out of
+            # `args` — which is what this did first — finds nothing, so no
+            # pending is ever registered and no completion can be matched.
+            self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            arrival = {"stop_distance_m": self._config.stop_distance_m,
+                       "stop_tolerance_m": self._config.stop_tolerance_m,
+                       "arrival_distance_m": self._config.arrival_distance_m}
+        log.info("navi navigate_to: target=%r", target)
+        out = {"state": "running", "target": target, "topic": self._topic,
+               # agent-core reads this back out to register the pending action.
+               # Without it in the reply the action completes instantly as far
+               # as the barrier is concerned, and the completion POST below
+               # later refers to an id nobody is waiting on.
+               "action_id": self._acp_action_id,
+               **arrival,
+               "degraded": self._degradations()}
+
+        # Answer "is this target visible right now" immediately.
+        #
+        # Not visible is **not** a refusal — "turn around and find the chair" is
+        # legitimate, and the target may well be out of frame. But replying only
+        # "running" is not enough either: that is what this did, so a mistyped
+        # key bought a cheerful "started", and the reason surfaced sixteen
+        # seconds later in info().last, after a full turn, long after the caller
+        # had stopped looking. It can be known at the moment of the call.
+        visible = self._visible_keys()
+        if visible and not self._matches_anything(target, visible):
+            out["warning"] = (f"目标 {target!r} 不在当前可见列表里，将转身搜索；"
+                              f"若它其实就在眼前，多半是 key 抄错了")
+            out["visible_now"] = visible
+        return out
+
+    def _stability_bar(self, frames: int) -> int:
+        """How many of `frames` an object must appear in to count as really there."""
+        ratio = self._config.confirm_hits / max(1, self._config.confirm_window)
+        return max(1, min(frames, int(round(frames * ratio))))
+
+    def _visible_keys(self) -> list:
+        with self._obs_lock:
+            frames = list(self._recent)
+        if not frames:
+            return []
+        return [o["key"] for o in policy_mod.stable_objects(
+            frames, min_frames=self._stability_bar(len(frames)),
+            config=self._config)]
+
+    @staticmethod
+    def _matches_anything(target: str, keys) -> bool:
+        """和 select_target 同一套宽松度：key 全等，或名字部分匹配。"""
+        wanted = target.strip().lower()
+        return any(wanted == k.lower() or wanted in k.split("#")[0].lower()
+                   for k in keys)
+
+    def _stop_navigation(self):
+        with self._lock:
+            if not self._running:
+                return {"state": "idle", "message": "卡片未在运行"}
+            action_id, self._acp_action_id = self._acp_action_id, ""
+            target = self._state.target
+            self._state = policy_mod.State()
+            if self._canvas is not None:
+                self._canvas.zero("stop_navigation",force=bool(target))
+                self._canvas.cancel()
+            if action_id:
+                result = {"status": "cancelled", "reason": "用户停止导航", "target": target}
+                threading.Thread(target=self._post_acp, args=(action_id, "failed", result),
+                                 daemon=True, name="navi_acp").start()
+        if self._canvas is not None and self._canvas.fault:
+            return self._error("预览异常，需复核接收端零速及状态")
+        return {"state": "running", "message": "导航目标已清空，需核对预览接收端归零"}
+
+    def _halt(self, halted: bool):
+        with self._lock:
+            if not self._running:
+                return {"state": "idle", "message": "卡片未在运行"}
+            # A paused policy does not tick, so it cannot clear its own gain
+            # schedule before resume. Keep the track, but restart gain gently.
+            self._state.adaptive_fwd_scale = 1.0
+            if self._paused and not halted:
+                self._last_tick = time.time()
+            if halted and self._canvas is not None:
+                self._canvas.zero("pause")
+            self._paused = bool(halted)
+        return {"state": "paused" if halted else "running",
+                "target": self._state.target}
+
+    def _stop(self, *, cancel_start=True):
+        with self._lock:
+            if self._starting and cancel_start:
+                self._start_cancelled = True
+                # The start owner will unwind once it has finished binding.
+                return {"state": "stopped"}
+            if not self._running and self._node is None and self._view_thread is None:
+                return {"state": "idle"}
+            self._running = False
+            self._stopping = True
+            canvas = self._canvas
+            if canvas is not None:
+                canvas.zero("stop")
+                canvas.signal()
+            self._paused = False
+            self._view_stop.set()
+            node, self._node = self._node, None
+            self._timer = None
+            self._publisher = None
+            self._view_publisher = None
+
+        try:
+            if node is not None and self._executor is not None:
+                try:
+                    self._executor.remove_node(node)
+                except Exception as error:
+                    log.warning("navi could not detach stopped node: %s", error)
+            if canvas is not None:
+                canvas.close()
+                self._canvas = None
+            self._stop_view_thread()
+            self._cancel_pending_depth_bind(node)
+            if node is not None:
+                # destroy_node also destroys the timer and all subscriptions.
+                node.destroy_node()
+        finally:
+            with self._lock:
+                self._stopping = False
+        return {"state": "stopped"}
+
+    def _unwind(self):
+        self._stop(cancel_start=False)
+
+    def _stop_view_thread(self):
+        self._view_stop.set()
+        thread, self._view_thread = self._view_thread, None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._view_queue = None
+
+    def _config_action(self, args: dict):
+        changed = {}
+        ignored = []
+        for key, value in (args or {}).items():
+            if key in _IGNORED_LEGACY_FIELDS:
+                ignored.append(key)
+                continue
+            field = policy_mod.Config.__dataclass_fields__.get(key)
+            if field is None:
+                continue
+            if key not in _RUNTIME_CONFIG_FIELDS:
+                ignored.append(key)
+                continue
+            if value is None:
+                if key in _BOOL_TUNING_FIELDS:
+                    return self._error(f"配置 {key} 无效：must be a boolean")
+                continue
+            # Coerce to the field's own type. Blanket `float()` turned
+            # `use_lateral` into 1.0 — truthy, so it worked, which is exactly
+            # how a field ends up holding the wrong type for a year.
+            cast = (bool if field.type in ("bool", bool)
+                    else int if field.type in ("int", int) else float)
+            try:
+                if key in _BOOL_TUNING_FIELDS and not isinstance(value, bool):
+                    raise ValueError("must be a boolean")
+                if key not in _BOOL_TUNING_FIELDS and isinstance(value, bool):
+                    raise ValueError("must be a finite nonnegative number")
+                changed[key] = cast(value)
+                if key not in _BOOL_TUNING_FIELDS:
+                    if not math.isfinite(changed[key]) or changed[key] < 0:
+                        raise ValueError("must be a finite nonnegative number")
+            except (TypeError, ValueError, OverflowError) as error:
+                return self._error(f"配置 {key} 无效：{error}")
+
+        with self._lock:
+            if self._starting and changed:
+                return self._error("卡片正在启动，暂不能修改参数")
+            # Stage a complete replacement so the policy never observes half
+            # of a config request. Copy effective geometry adopted from the
+            # camera/chassis; rebuilding from YAML would discard that reading.
+            try:
+                candidate = replace(self._config, **changed)
+            except (TypeError, ValueError, OverflowError) as error:
+                return self._error(f"配置无效：{error}")
+            notes = self._limit_notes
+            if self._running and changed:
+                # Restore requested ceilings before adoption, including those
+                # unchanged by this request. Otherwise an already-clamped
+                # ceiling loses its explanatory note on the next gain change.
+                for key in ("vx_max", "vy_max", "wz_max", "search_rate"):
+                    setattr(candidate, key, changed.get(
+                        key, self._cfg.get(
+                            key, policy_mod.Config.__dataclass_fields__[key].default)))
+                notes = policy_mod.adopt_limits(candidate, self._descriptor)
+            if any(key in changed and getattr(candidate, key) != getattr(self._config, key)
+                   for key in ("stop_distance_m",
+                               "stop_tolerance_m", "slow_distance_m")):
+                # A successful gain/boundary change starts a fresh schedule;
+                # tracker state and unrelated navigation counters stay intact.
+                self._state.adaptive_fwd_scale = 1.0
+            self._config = candidate
+            self._cfg.update(changed)
+            self._limit_notes = notes
+            result = {"status": "configured", "config": changed,
+                      "effective_config": {key: getattr(candidate, key)
+                                           for key in changed}}
+            if ignored:
+                result["ignored_parameters"] = ignored
+            return result
+
+    def _info(self):
+        with self._lock:
+            decision = self._last_decision
+            return {
+                "state": ("running" if self._running and not self._paused else
+                          "paused" if self._running else "idle"),
+                "topic": self._topic,
+                # **agent-core registers monitored topics from here, not from
+                # the tool schema.** After starting each card, api/config.py
+                # takes `topic_out` out of its `info()` reply and calls
+                # `register_topic_internal`; inspection subscribes off the back
+                # of that, and only then does the canvas data-flow panel have
+                # anything to show. Without it the card is entirely healthy, the
+                # messages really are on the bus, and the panel is empty for
+                # ever — which is exactly how it presented on r1_sz: subscribing
+                # to /actucore/navi/cmd with rclpy received commands at 10 Hz
+                # while the canvas showed nothing.
+                # Both ports. agent-core registers the bus topics off this
+                # reply, so a port missing here is a card that publishes into a
+                # topic the dashboard never subscribes to — healthy everywhere,
+                # invisible in the panel.
+                "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT},
+                              {"topic": self._view_topic,
+                               "format": "image/jpeg"}],
+                "target": self._state.target,
+                "controller": "reactive" if self._running else None,
+                "rate_hz": self._rate_hz,
+                "config": {**{key: getattr(self._config, key)
+                              for key in _TUNING_FIELDS},
+                           "max_obs_age_ms": self._config.max_obs_age_ms,
+                           "stop_tolerance_m": self._config.stop_tolerance_m,
+                           "arrival_distance_m": self._config.arrival_distance_m,
+                           "k_fwd": self._config.k_fwd,
+                           "adaptive_k_fwd": self._config.adaptive_k_fwd,
+                           "k_yaw": self._config.k_yaw,
+                           "response_yaw_gain": self._config.response_yaw_gain,
+                           "vx_max": self._config.vx_max,
+                           "vy_max": self._config.vy_max,
+                           "wz_max": self._config.wz_max,
+                           "search_rate": self._config.search_rate,
+                           "use_lateral": self._config.use_lateral,
+                           "obstacle_stop_m": self._config.obstacle_stop_m,
+                           "slow_distance_m": self._config.slow_distance_m},
+                "published": self._published,
+                "canvas23": self._canvas.describe() if self._canvas else None,
+                "gains": {
+                    "forward": {"base": self._config.k_fwd,
+                                "effective": getattr(decision, "k_fwd_effective", None)},
+                    "yaw": {"base": (self._config.response_yaw_gain
+                                      if self._config.response_yaw_gain is not None
+                                      else self._config.k_yaw),
+                            "effective": getattr(decision, "k_yaw_effective", None),
+                            "source": ("driver_response"
+                                       if self._config.response_yaw_gain is not None
+                                       else "configured_default")}},
+                "leg30":self._leg30.info(),
+                "leg_publishers":self._node.count_publishers(self._binding["odom"]) if self._node and self._binding.get("odom") else None,
+                "odom_timing": {"max_age_ms": self._odom_max_age_ms,
+                                "interface": dict(self._odom_interface)},
+                # (width, height) of the frame vop's boxes are in. (0, 0) means
+                # no declaration arrived and boxes cannot be used — see
+                # `_degradations`.
+                "objects_frame": list(self._objects_frame),
+                "image_age_ms": ((time.time_ns()//1_000_000) - self._image_ms
+                                 if self._image_ms else None),
+                # Why the overlay has a box or has not, without guessing: how
+                # many detections arrived, how many carry a usable box, and how
+                # many of those are the thing being chased.
+                "boxes": self._box_stats(),
+                "inputs": dict(self._binding),
+                # Which precision the card is actually operating at. A card
+                # falling back to the summary and a card working properly look
+                # identical from downstream, and the difference is metres.
+                "degraded": self._degradations(),
+                "last": ({"status": decision.status, "reason": decision.reason,
+                          "values": decision.values,
+                          "distance_m": decision.distance_m,
+                          "bearing": decision.bearing,
+                          "k_fwd_effective": getattr(decision, "k_fwd_effective", None),
+                          "k_yaw_effective": getattr(decision, "k_yaw_effective", None)}
+                         if decision else None),
+                # **Coasting has to be visible here.** A robot walking towards a
+                # prediction and a robot walking towards something it can see
+                # produce identical commands, and only this says which is which.
+                "track": self._state.tracker.describe(),
+                "error": self._last_error,
+            }
+
+    def _degradations(self) -> list:
+        # No degradations while not running. A degradation means "running, but
+        # missing something"; a card that has not started has nothing bound
+        # because it has not started, and reporting "only the depth summary is
+        # wired" there is inventing a fact — which it did on r1_sz, with
+        # `inputs` empty.
+        if not self._running:
+            return []
+        out = []
+        if self._config.obstacle_stop_m >= self._config.arrival_distance_m:
+            out.append(
+                f"障碍停车距离 obstacle_stop_m={self._config.obstacle_stop_m:g} m "
+                f"达到或超过到达阈值 arrival_distance_m={self._config.arrival_distance_m:g} m；"
+                "目标可能先触发避障停车而无法到达。请结合实际底盘外廓核对距离设置；"
+                "自适应P不会降低避障停车距离")
+        if not self._binding.get("depth_map"):
+            out.append("仅接深度摘要，退化为三分区避障。距离按目标所在的三分之一画面估计，"
+                       "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
+        else:
+            mount = (self._depth_vendor or {}).get("body_mount")
+            if (isinstance(mount, dict) and mount.get("schema") == "motus.camera_mount/1"
+                    and not camera_mod.ground_origin(mount)):
+                out.append(
+                    f"相机声明了 body_mount，但 parent_frame={mount.get('parent_frame')!r} "
+                    "没有声明原点在地面（`origin: \"ground_projected\"`），"
+                    "**未启用机身投影**，退回 2D 相机模式。"
+                    "机身投影把外参的 z 当作相机离地高度来滤地面；若原点其实在骨盆或底盘平面，"
+                    "地面不会被滤掉，会被当成正前方一堵墙。"
+                    "请由该机型 Driver 把外参归一化到机身中心在地面的投影，并声明 origin。")
+        if not self._binding.get("odom"):
+            out.append("没接 state/odom —— 无卡死保护，撞上东西不会自己停；"
+                       "目标被遮挡时只能按**指令**（而非实测）推算它去了哪；"
+                       "搜索的「转满一圈」也按指令算，机器人没真转也会报 target lost。"
+                       "dry_run、姿态被拒、死区归零都会让两者对不上")
+        # The chassis is wired but swallowing everything. Without this the card
+        # reports a healthy stream of commands, the driver reports APPLIED, and
+        # the robot stands still — which is exactly how it presented on r1_sz
+        # right after a deploy reset the driver's config to its image defaults.
+        if self._descriptor.get("dry_run"):
+            out.append("下游底盘是 dry_run —— 指令会被完整接收、检查、计数，"
+                       "然后**丢掉**，机器人不会动")
+        if self._descriptor.get("rotate_only"):
+            out.append("下游底盘是 rotate_only —— vx/vy 会被清零，只执行转向")
+        if self._running and not self._descriptor:
+            out.append("没有接驱动的底盘命令卡片 —— 指令只发到话题上，"
+                       "不会驱动任何硬件（想看它算什么的话，这是对的）")
+        out.extend(self._limit_notes)
+        out.extend(self._response_notes)
+        out.extend(self._odom_notes)
+        out.extend(self._camera_notes)
+        if self._depth_mount_validated is False:
+            mount_mode = (self._depth_vendor.get("body_mount") or {}).get("mode")
+            mount_kind = "静态外参" if mount_mode == "static" else "动态外参"
+            out.append(f"相机{mount_kind}未经过精度标定验证（accuracy_validated=false），高度过滤结果仅供参考")
+        if self._depth_vendor.get("reprojection_verified") is False or self._depth_vendor.get("calibration_warning"):
+            warning = self._depth_vendor.get("calibration_warning")
+            out.append(str(warning) if warning else "深度相机重投影标定未验证（reprojection_verified=false），测距与避障精度可能受限")
+        if not all(self._objects_frame) and not self._box_stats()["with_bbox_norm"]:
+            # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
+            # cannot be normalised, and `target_distance` silently drops from
+            # "percentile over the whole target" to "one small patch at its
+            # centre" — the degradation this card documents as the cost of vop
+            # running without `publish_bbox`, reached by a different route and
+            # previously reported by nothing. The overlay's missing box is the
+            # same fact, seen.
+            out.append("vop 没有声明 camera_info 的分辨率 —— 它的像素框无法归一化，"
+                       "目标距离退化成中心一小块取样（而不是整框取分位），叠加图上"
+                       "也不会有目标框")
+        for hint in (self._binding.get("unknown") or []):
+            out.append(f"有一路输入没有被使用：{hint}")
+        return out
+
+    def _error(self, message: str):
+        with self._lock:
+            self._last_error = message
+        log.warning("navi: %s", message)
+        return {"state": "error", "message": message}
+
+    # ── wiring ───────────────────────────────────────────────────────────────
+
+    # The output-topic suffixes perception defines for itself
+    # (plugins/vop.py::output_topic_for, plugins/visual_depth.py::
+    # output_topics_for). Roles come from these, not from whether a topic
+    # currently has a publisher — see _bind_inputs.
+    #
+    # The order matters: visual_depth_summary has to precede visual_depth, or
+    # the summary topic is matched as a depth map by its shared prefix.
+    _ROLE_SUFFIXES = (
+        ("/visual_depth_summary", "depth_summary"),
+        ("/visual_depth", "depth_map"),
+
+        # Hardware drivers may publish metric depth directly. Support both
+        # normal camera/depth paths and namespaced head cameras.
+        ("/camera/head/depth", "depth_map"),
+        ("/camera/depth", "depth_map"),
+        ("/camera_chest_front_d457_depth", "depth_map"),
+        ("/depth", "depth_map"),
+
+        ("/objects", "objects"),
+        ("/state/odom", "odom"),
+    )
+
+    @staticmethod
+    def _declared_format(bindings, topic: str) -> str:
+        """Return the explicit format for one bound topic, if one was sent.
+
+        Agent Core may carry bindings as a topic-keyed mapping or as entries
+        containing ``topic``, ``format`` and ``port_index``.  Port index is not
+        used to infer a type: the resolved topic is the stable identity once
+        the canvas is started.  Accepting both shapes keeps this reader
+        compatible with existing callers while avoiding a positional guess.
+        """
+        if isinstance(bindings, dict):
+            entry = bindings.get(topic)
+            if isinstance(entry, str):
+                return entry
+            if isinstance(entry, dict):
+                return str(entry.get("format") or "")
+            entries = bindings.get("bindings") or bindings.get("inputs") or ()
+        else:
+            entries = bindings or ()
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("topic") == topic:
+                return str(entry.get("format") or "")
+        return ""
+
+    def _cancel_pending_depth_bind(self, node=None):
+        timer, self._depth_bind_timer = self._depth_bind_timer, None
+        self._depth_bind_deadline = 0.0
+        self._depth_bind_topic = ""
+        if timer is not None and node is not None:
+            try:
+                node.destroy_timer(timer)
+            except Exception:                                 # noqa: BLE001
+                pass
+
+    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None):
+        """把连上来的话题分派到角色。
+
+        **上游此刻有没有在发布，不参与这个判断。** 这一条是真机上换来的：
+        perception 的卡片启动时会先回一个 `loading`（TensorRT engine 在后台加
+        载），agent-core 明确支持这种返回并会轮询到 `settled`，但在那之前 ROS
+        图上是空的。早先这里靠查图里的消息类型定角色，于是 visual_depth 还在
+        加载时，它的话题被判成「无发布者、认不出」，navi 启动失败，整个项目按
+        严格模式回滚 —— 而日志的下一行正是 `visual_depth settled: running`。
+        连线完全正确，报错却说没连上。
+
+        所以角色按**话题名**判定：后缀由 perception 自己的 `output_topic_for` /
+        `output_topics_for` 决定，是个确定的契约，不依赖时序。消息类型只在名字
+        认不出来时作为兜底 —— 那时图里有没有发布者才真的有参考价值。
+
+        还没有数据不是错误：`observation()` 的过期检查已经覆盖它，而那条路径的
+        结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
+        """
+        bound = {"objects": "", "depth_map": "", "depth_summary": "", "odom": "",
+                 "image": ""}
+        unknown = []
+
+        for topic in topics:
+            role = self._role_of(topic)
+            if not role:
+                fmt = (self._declared_format(input_bindings, topic)
+                       or self._declared_format(declarations, topic))
+                # Older canvases only send topic names. VOP's /objects
+                # output names its camera even before DDS discovers it.
+                if fmt == "image/jpeg" or (
+                        not fmt and topic + "/objects" in topics):
+                    role = "image"
+            if not role:
+                role, hint = self._role_from_graph(node, topic)
+                if not role:
+                    unknown.append(hint)
+                    continue
+            # First topic of a role wins. Two depth maps wired to one card is
+            # a slip on the canvas, and silently switching to whichever came
+            # last only makes "why is the distance wrong" harder to answer.
+            if not bound[role]:
+                bound[role] = topic
+
+        missing = []
+        if not bound["objects"]:
+            missing.append("vop 的检测结果")
+        if not bound["depth_map"] and not bound["depth_summary"]:
+            missing.append("深度（深度图或深度摘要，至少一路）")
+        if missing:
+            return bound, ("导航需要的观测没有连上：" + "、".join(missing)
+                           + "。请在画布上把 vop 卡片和 visual_depth 卡片的输出"
+                             "连到本卡片的输入端口。"
+                           + (f"（无法识别的输入：{'、'.join(unknown)}）"
+                              if unknown else ""))
+
+        # Everything required is present, but something else is wired and not
+        # recognised: do not block the start — the observations are all there —
+        # and do not pretend not to have noticed either. The operator drew that
+        # line on purpose, and an ignored input looks exactly like a working one
+        # on the canvas. It goes into the degradations.
+        bound["unknown"] = unknown
+        from .leg30 import LegInput30, TOPIC30
+        if bound["odom"] or unknown:
+            return bound, "X30 自动绑定腿部里程计，请移除其他里程计或未知输入"
+        self._leg30=LegInput30()
+        bound["odom"]=TOPIC30
+
+        from sensor_msgs.msg import CompressedImage
+        from std_msgs.msg import String
+
+        qos = _sensor_qos()
+        if bound["depth_map"]:
+            topic = bound["depth_map"]
+            # ``camera_info`` is optical metadata, not a wire-format registry.
+            # Prefer the canvas binding when supplied; keep the declaration
+            # fallback for callers that already attach format to it.
+            fmt = self._declared_format(input_bindings, topic)
+            if not fmt:
+                fmt = self._declared_format(declarations, topic)
+            declared = {"image/depth-zlib": CompressedImage}.get(fmt)
+            if fmt and declared is None:
+                # `image/depth-z16` used to be accepted here. It is retired:
+                # every driver that published it was already producing exactly
+                # 640x480 little-endian 16UC1 — the zlib form's contract — and
+                # the raw form costs ~614 KB/frame, which saturates ARM64 CPU
+                # on DDS serialization. The sources were converted in
+                # phanthymotus-driver#419. Named explicitly rather than lumped
+                # in with "incompatible", because a robot still running a
+                # pre-#419 driver image hits exactly this and the fix is to
+                # update that image, not to rewire the canvas.
+                if fmt == "image/depth-z16":
+                    return bound, (
+                        f"深度输入是 image/depth-z16：{topic}。该格式已停用 —— "
+                        f"请把这台机器的驱动镜像更新到含 phanthymotus-driver#419 "
+                        f"的版本，它会改发 image/depth-zlib（同样是 640x480 "
+                        f"uint16 毫米，只是压缩过）。")
+                return bound, f"深度输入格式不兼容：{fmt}（JPEG预览不能作米制深度）"
+
+            def bind_depth():
+                types = set(dict(node.get_topic_names_and_types()).get(topic) or [])
+                # Only CompressedImage now. A raw `sensor_msgs/msg/Image` on a
+                # depth topic lands in the `types and not observed` branch
+                # below and is refused by type rather than bound to a decoder
+                # that no longer exists.
+                supported = {"sensor_msgs/msg/CompressedImage": CompressedImage}
+                observed = [supported[t] for t in types if t in supported]
+                if len(types) > 1 or (types and not observed):
+                    raise ValueError(f"深度话题类型冲突：{topic}: {sorted(types)}")
+                if declared and observed and observed[0] is not declared:
+                    raise ValueError(f"深度声明与ROS类型不一致：{topic}")
+                selected = declared or (observed[0] if observed else None)
+                if selected is None and topic.endswith("/visual_depth"):
+                    selected = CompressedImage
+                if selected is None:
+                    return False
+                node.create_subscription(
+                    selected, topic, lambda msg: self._on_depth_map(msg, node=node), qos,
+                    **_cb_kwargs(_new_callback_group(node)),
+                )
+                self._cancel_pending_depth_bind(node)
+                with self._lock:
+                    if self._last_error.startswith(f"深度话题 {topic} 等待超过"):
+                        self._last_error = ""
+                return True
+
+            try:
+                ready = bind_depth()
+            except ValueError as error:
+                return bound, str(error)
+            if not ready:
+                def retry_depth():
+                    # A stopped/restarted card must never let a timer from its
+                    # previous node create a late duplicate subscription.
+                    if not self._running or self._node is not node:
+                        self._cancel_pending_depth_bind(node)
+                        return
+                    try:
+                        if bind_depth():
+                            return
+                    except Exception as error:
+                        with self._lock:
+                            self._last_error = f"深度订阅失败：{error}"
+                        self._cancel_pending_depth_bind(node)
+                        return
+                    if time.monotonic() >= self._depth_bind_deadline:
+                        with self._lock:
+                            self._last_error = (
+                                f"深度话题 {topic} 等待超过 {_DEPTH_TYPE_WAIT_S:g}s，"
+                                "尚未发现可识别的 ROS 消息类型；持续等待发布者"
+                            )
+                        # Keep retrying while Navi is running. A late driver
+                        # must not leave depth permanently unsubscribed.
+                        self._depth_bind_deadline = float("inf")
+
+                self._depth_bind_topic = topic
+                self._depth_bind_deadline = time.monotonic() + _DEPTH_TYPE_WAIT_S
+                self._depth_bind_timer = node.create_timer(0.1, retry_depth)
+        if bound["depth_map"]:
+            vendor = camera_mod.for_topic(declarations, bound["depth_map"]).get("vendor")
+            mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
+            if mount:
+                bound["body_mount"] = mount
+                node.create_subscription(
+                    String, mount, lambda m: self._on_string("body_mount", m, node=node),
+                    _sensor_qos(depth=_DEPTH_PAIR_HISTORY),
+                    **_cb_kwargs(_new_callback_group(node)),
+                )
+        if bound["image"]:
+            # Kept as bytes and decoded only when a frame is drawn: the camera
+            # runs at 15 fps and the overlay at 5, so decoding on arrival would
+            # spend two thirds of the work on frames nobody looks at.
+            node.create_subscription(
+                CompressedImage, bound["image"], self._on_image, qos,
+                **_cb_kwargs(_new_callback_group(node)),
+            )
+        obs_group = _new_callback_group(node)
+        for role in ("objects", "depth_summary", "odom"):
+            # A summary has its own receipt time and cannot refresh a wired depth map.
+            if role == "depth_summary" and bound["depth_map"]:
+                continue
+            if bound[role]:
+                node.create_subscription(
+                    String, bound[role],
+                    lambda message, r=role: self._on_string(r, message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
+        return bound, ""
+
+    def _role_of(self, topic: str) -> str:
+        """角色，纯按话题名。认不出返回 ''。"""
+        for suffix, role in self._ROLE_SUFFIXES:
+            if topic.endswith(suffix):
+                return role
+        return ""
+
+    def _role_from_graph(self, node, topic: str):
+        """兜底：名字认不出时问 ROS 图。返回 (role, hint)。
+
+        到这里才看发布者是合理的 —— 名字已经没能给出答案，图是仅剩的线索。
+        """
+        types = dict(node.get_topic_names_and_types()).get(topic) or []
+
+        # Hardware depth topics do not always follow perception's
+        # `/visual_depth` naming convention. If ROS tells us this is an Image
+        # stream and the topic itself is clearly depth, bind it as metric depth
+        # instead of treating it as a camera preview.
+        # Only accept real depth endpoints. Avoid turning topics such as
+        # `/camera/depth_preview` (JPEG preview) into metric depth.
+        topic_lower = topic.lower()
+        if topic_lower.endswith("/depth"):
+            if any(n.endswith("Image") for n in types):
+                return "depth_map", "raw depth Image"
+            if any(n.endswith("CompressedImage") for n in types):
+                return "depth_map", "compressed depth"
+
+        if any(n.endswith(("CompressedImage", "Image")) for n in types):
+            # **The camera, not the depth map.** perception derives its depth
+            # topic from the camera's (`<camera>/visual_depth`), so a
+            # CompressedImage whose name does not end in that suffix cannot be
+            # the depth map — `_role_of` would already have caught it. Guessing
+            # `depth_map` here instead would bind the raw camera as depth and
+            # produce distances from JPEG bytes; guessing wrong this way costs
+            # only the loud "depth is not connected" refusal at start.
+            return "image", ""
+        if any(n.endswith("String") for n in types):
+            # Three different payloads ride on String and the name says
+            # nothing, so a wrong guess means reading a depth summary as
+            # odometry or the reverse — and the robot then acts on entirely the
+            # wrong numbers. Do not guess.
+            return "", f"{topic}（String，但话题名不符合 perception 的命名约定，无法确定用途）"
+        return "", f"{topic}（{'/'.join(types) or '暂无发布者，且话题名不符合命名约定'}）"
+
+    def _normalise_boxes(self, payload: dict) -> dict:
+        """Give every detection a `bbox_norm`, from the pixel box vop publishes.
+
+        **These two sides never agreed on a key.** vop publishes `bbox` in *its
+        camera's* pixels; `policy.target_distance` asks for `bbox_norm` in 0..1.
+        Nobody publishes that name, so the box path has never once run: every
+        target's distance has come from the centre-patch fallback, and
+        `_degradations()` did not catch it because it checks the config switch
+        rather than whether a box ever arrived.
+
+        `sample_box`'s own docstring says why the normalised form is the one
+        that crosses the boundary: vop's pixels are in its camera's resolution
+        and the depth map has been resampled to 640x480, so passing pixels
+        across "produces plausible numbers for the wrong part of the image".
+        The contract was right; the key name was never wired.
+
+        The frame size comes from the camera declaration on the objects topic
+        (`motus.camera/1`). **No declaration, no conversion** — inferring the
+        resolution from a box that happens to be large would be exactly the kind
+        of plausible guess this card keeps being bitten by.
+        """
+        objects = (payload or {}).get("objects")
+        if not isinstance(objects, list):
+            return payload
+        width, height = self._objects_frame
+        for obj in objects:
+            if not isinstance(obj, dict) or obj.get("bbox_norm"):
+                continue
+            box = obj.get("bbox")
+            if not box or len(box) != 4 or not (width and height):
+                continue
+            x1, y1, x2, y2 = (float(v) for v in box)
+            obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
+        return payload
+
+    def _on_string(self, role, message, *, node=None):
+        if role == "body_mount" and self._static_depth_mount is not None:
+            return
+        try:
+            payload = json.loads(message.data)
+        except Exception:                                     # noqa: BLE001
+            return          # one bad frame must not take the stream down
+        if not isinstance(payload, dict):
+            return
+        now = (time.time_ns()//1_000_000)
+        paired_received = None
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            if role=="odom" and (not self._odom_interface or not self._leg30.accept(payload)):
+                self._odom=None
+                self._odom_ms=0
+                return
+            if role == "objects":
+                self._objects = self._normalise_boxes(payload)
+                self._objects_ms = now
+                self._recent.append(payload)
+                if self._canvas is not None:
+                    self._canvas.prepare(0, now)
+            elif role == "depth_summary":
+                self._depth_bands = depth_mod.bands_from_summary(payload)
+                self._depth_ms = now
+            elif role == "body_mount":
+                measurement = camera_mod.capture_mount(self._depth_vendor, payload)
+                if measurement is not None:
+                    stamp_ns, mount, validated = measurement
+                    is_static = (self._depth_vendor.get("body_mount") or {}).get("mode") == "static"
+                    if is_static:
+                        self._depth_mount_validated = validated
+                        self._static_depth_mount = mount
+                        if self._depth_source_ns is not None:
+                            paired_received = self._pair_depth(self._depth_source_ns)
+                    else:
+                        if payload.get("status") == "unavailable" and (
+                                stamp_ns in self._depth_mounts
+                                or self._depth_source_ns is not None and stamp_ns < self._depth_source_ns
+                                and stamp_ns not in self._depth_frames):
+                            return
+                        self._depth_mount_validated = validated
+                        self._depth_mounts[stamp_ns] = mount
+                        paired_received = self._pair_depth(stamp_ns)
+                        if len(self._depth_mounts) > 32:
+                            # Retain transforms for the eight buffered depth frames.
+                            oldest = next(stamp for stamp in self._depth_mounts if stamp not in self._depth_frames)
+                            self._depth_mounts.pop(oldest)
+            elif role == "odom":
+                # All three axes the policy uses, not just `vx`. The stuck
+                # detector only ever wanted forward speed, but the tracker
+                # compensates its prediction for the robot's whole twist —
+                # yaw most of all, since on a legged chassis turning is what
+                # moves a target across the frame fastest.
+                #
+                # `axis_of` returns None for an unmeasured axis rather than
+                # 0.0, and both consumers depend on the difference: a robot
+                # that cannot answer "am I moving" must not look stopped, and
+                # one that cannot answer "am I turning" must not have its own
+                # rotation assumed to be zero.
+                self._odom = {axis: odom_mod.axis_of(payload, axis)
+                              for axis in ("vx", "vy", "wz")}
+                stamp = payload.get("stamp_ms")
+                if self._odom_interface:
+                    # A declared interface makes stamp_ms authoritative. An
+                    # absent/non-finite stamp is not silently upgraded to a
+                    # fresh receipt-time sample, because the declared maximum
+                    # measurement delay would then be meaningless.
+                    if (isinstance(stamp, (int, float))
+                            and not isinstance(stamp, bool)
+                            and math.isfinite(stamp)):
+                        self._odom_ms = int(stamp)
+                    else:
+                        self._odom_ms = 0
+                else:
+                    # Backwards compatibility for old producers whose timing
+                    # contract predates stamp_source.
+                    self._odom_ms = now
+                if (0 < self._odom_ms <= now
+                        and (not self._motion_samples or self._motion_samples[-1][0] < self._odom_ms)):
+                    vx, vy, wz = (self._odom[k] for k in ("vx", "vy", "wz"))
+                    # The experiment commands a differential body twist.
+                    twist = (vx, vy if vy is not None else 0., wz)
+                    if not all(v is not None and math.isfinite(v) for v in twist):
+                        twist = None
+                    self._motion_samples.append((self._odom_ms, twist))
+
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
+
+    def _on_image(self, message):
+        """The raw camera frame, kept compressed until something draws it."""
+        with self._obs_lock:
+            self._image_jpeg = bytes(message.data)
+            self._image_ms = (time.time_ns()//1_000_000)
+
+    def _pair_depth(self, source_ns):
+        frame = self._depth_frames.get(source_ns)
+        mount = (self._static_depth_mount
+                 if self._static_depth_mount is not None
+                 else self._depth_mounts.get(source_ns))
+        if frame is not None and mount is not None and (
+                self._paired_depth is None or self._paired_depth[0] < source_ns):
+            self._paired_depth = source_ns, *frame, mount
+            return frame[1]  # First local receipt of this depth frame.
+        return None
+
+    def _resume_on_depth_pair(self, received_ms):
+        # A delayed transform can complete a valid pair between timer ticks.
+        # Re-run the normal decision once, including the newest raw-depth veto.
+        with self._lock:
+            if (self._timer is None or not self._running or self._paused
+                    or self._last_decision is None
+                    or self._last_decision.reason != policy_mod.WAITING_FOR_DEPTH_MOUNT):
+                return
+            # A due timer can already be queued on this callback group.
+            if self._timer.is_ready():
+                return
+            now = time.time()
+            if now - self._last_send_s < 1. / self._rate_hz:
+                return
+            depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
+            if not 0 <= int(now * 1000) - received_ms <= depth_age:
+                return
+            before = self._published
+            self._tick()
+            if self._published != before:
+                self._timer.reset()
+
+    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None,
+                       capture_ms=None, frame_id=None, node=None):
+        if received_ms is None:
+            received_ms = (time.time_ns()//1_000_000)
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            if (source_ms is not None and self._depth_source_ms is not None
+                    and source_ms <= self._depth_source_ms):
+                return
+            self._depth_map = depth
+            self._view_depth_map = depth
+            self._depth_raw = None
+            self._depth_bands = depth_mod.nearest_by_band(depth)
+            self._depth_ms = received_ms
+            self._depth_source_ms = source_ms
+            self._depth_source_ns = source_ns
+            self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+            self._depth_frame_id = frame_id or self._depth_vendor.get("frame_id")
+            if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                self._depth_frames[source_ns] = (depth, received_ms, self._depth_frame_id)
+                if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                    self._depth_frames.pop(next(iter(self._depth_frames)))
+                paired_received = self._pair_depth(source_ns)
+            else:
+                paired_received = None
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
+
+    def _resolve_depth(self):
+        canvas = self._canvas
+        if canvas is not None:
+            canvas.resolve()
+        else:
+            self._decode_current_depth()
+
+    def _decode_current_depth(self):
+        """Decode the latest compressed depth frame on demand, outside `_obs_lock`."""
+        with self._obs_lock:
+            raw = self._depth_raw if self._depth_map is None else None
+            raw_ns = self._depth_source_ns
+            paired = self._paired_depth
+            paired_raw = (paired[1] if paired is not None
+                          and isinstance(paired[1], (bytes, bytearray)) else None)
+            paired_ns = paired[0] if paired_raw is not None else None
+        if raw is not None:
+            try:
+                decoded = depth_mod.decode(raw)
+                decoded.setflags(write=False)
+                canvas = self._canvas
+                bands = {} if canvas and canvas.full_map else depth_mod.nearest_by_band(decoded)
+            except depth_mod.DepthError as error:
+                with self._obs_lock:
+                    if self._depth_raw is raw:
+                        self._depth_raw = None
+                        self._depth_ms = 0
+                self._last_error = f"深度图解码失败：{error}"
+            else:
+                with self._obs_lock:
+                    if self._depth_raw is raw:
+                        self._depth_map = decoded
+                        self._view_depth_map = decoded
+                        self._depth_bands = bands
+                        self._depth_raw = None
+                    if raw_ns is not None and raw_ns in self._depth_frames and self._depth_frames[raw_ns][0] is raw:
+                        _, rec_ms, fid = self._depth_frames[raw_ns]
+                        self._depth_frames[raw_ns] = (decoded, rec_ms, fid)
+                    if self._paired_depth is not None and self._paired_depth[1] is raw:
+                        p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                        self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                        if paired_raw is raw:
+                            paired_raw = None
+        if paired_raw is not None:
+            try:
+                decoded = depth_mod.decode(paired_raw)
+            except depth_mod.DepthError:
+                with self._obs_lock:
+                    if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                        self._paired_depth = None
+            else:
+                with self._obs_lock:
+                    if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                        p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                        self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                    if paired_ns is not None and paired_ns in self._depth_frames and self._depth_frames[paired_ns][0] is paired_raw:
+                        _, rec_ms, fid = self._depth_frames[paired_ns]
+                        self._depth_frames[paired_ns] = (decoded, rec_ms, fid)
+
+    def _on_depth_map(self, message, *, node=None):
+        """Store compressed depth bytes in the ROS callback; decode lazily on tick."""
+        received_ms = (time.time_ns()//1_000_000)
+        data = bytes(getattr(message, "data", b"") or b"")
+        if not data:
+            return
+        header = getattr(message, "header", None)
+        stamp = getattr(header, "stamp", None)
+        sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+        source_ms = source_ns = capture_ms = None
+        if type(sec) is int and sec >= 0 and type(nsec) is int and 0 <= nsec < 10**9 and (sec or nsec):
+            ns = sec * 10**9 + nsec
+            capture_ms = ns / 1e6
+            if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
+                source_ms, source_ns = ns // 10**6, ns
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            if (source_ms is not None and self._depth_source_ms is not None
+                    and source_ms <= self._depth_source_ms):
+                return
+            self._depth_raw = data
+            if self._canvas is not None:
+                self._canvas.prepare(1, received_ms)
+            self._depth_map = None
+            self._depth_bands = {}
+            self._depth_ms = received_ms
+            self._depth_source_ms = source_ms
+            self._depth_source_ns = source_ns
+            self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+            self._depth_frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+            if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                self._depth_frames[source_ns] = (data, received_ms, self._depth_frame_id)
+                if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                    self._depth_frames.pop(next(iter(self._depth_frames)))
+                paired_received = self._pair_depth(source_ns)
+            else:
+                paired_received = None
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
+    def _open_publisher(self):
+        from rclpy.node import Node
+        from sensor_msgs.msg import CompressedImage
+        from std_msgs.msg import String
+
+        node = Node(f"navi_{abs(hash(self._topic)) % 100000}")
+        with self._lock:
+            self._node = node
+        self._publisher = node.create_publisher(String, self._topic, 10)
+        if self._view_hz > 0:
+            self._view_failed = False
+            self._view_publisher = node.create_publisher(
+                CompressedImage, self._view_topic, 2)
+            self._view_queue = queue.Queue(maxsize=1)
+            self._view_stop = threading.Event()
+            self._view_thread = threading.Thread(
+                target=self._view_worker, args=(self._view_queue, self._view_stop, self._view_publisher),
+                daemon=True, name="navi_view")
+            self._view_thread.start()
+
+    def _activate_node(self):
+        self._canvas = Canvas26(self)
+        self._executor.add_node(self._node)
+        self._canvas.start()
+
+    def observation(self):
+        """The three inputs, with anything stale replaced by None.
+
+        Staleness is checked here rather than in the policy so that "too old"
+        and "never arrived" are the same thing to the decision — both mean the
+        card cannot see, and both must stop the robot.
+        """
+        for attempt in range(3):
+            self._resolve_depth()
+            now = (time.time_ns()//1_000_000)
+            max_age = self._config.max_obs_age_ms
+            with self._obs_lock:
+                if attempt < 2 and self._depth_map is None and self._depth_raw is not None:
+                    continue
+                objects = self._objects if now - self._objects_ms <= max_age else None
+                feedback_age = self._odom_max_age_ms
+                feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
+                depth_age = self._config.max_depth_age_ms or max_age
+                registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
+                fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
+                               and now - self._depth_ms <= registered_age)
+                depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
+                         if fresh_depth else None)
+                if depth is not None:
+                    stamp = self._depth_source_ms or self._depth_ms
+                    # Receipt freshness is checked above. Check transport age
+                    # when the frame arrived, and enforce total capture-to-now age
+                    # when the depth header uses host wall-clock time so outgoing
+                    # commands never exceed downstream staleness gates.
+                    if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
+                        depth = None
+                    else:
+                        delta = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
+                        # Uncompensated depth and head-mounted RGB-D (body_mount)
+                        # must satisfy total capture-to-now age <= registered_age
+                        # so outgoing commands stay below downstream staleness gates.
+                        # Ego-registered LiDAR depth bridges carry 300-1100ms
+                        # projection latency compensated by planar_delta and stay
+                        # bounded by receipt age <= registered_age + transport <= 1200ms.
+                        if ((now - self._depth_ms > depth_age and delta is None)
+                                or (self._depth_header_host_time
+                                    and (delta is None or self._depth_mount_required)
+                                    and now - stamp > registered_age)):
+                            depth = None
+                        else:
+                            depth["frame_id"] = self._depth_frame_id
+                            depth["capture_ms"] = self._depth_capture_ms
+                            depth["received_ms"] = self._depth_ms
+                            depth["age_ms"] = now - self._depth_ms
+                            depth["source_ms"] = self._depth_source_ms
+                            depth["body_mount_required"] = self._depth_mount_required
+                            depth["body_from_optical"] = (
+                                self._static_depth_mount
+                                if self._static_depth_mount is not None
+                                else self._depth_mounts.get(self._depth_source_ns)
+                            )
+                            depth["planar_delta"] = delta
+                            if depth["body_from_optical"] is None and self._paired_depth is not None:
+                                paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
+                                paired_ms = paired_ns // 10**6
+                                if (not isinstance(paired_map, (bytes, bytearray))
+                                        and now - paired_received <= registered_age
+                                        and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS):
+                                    p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
+                                    if p_delta is not None:
+                                        depth.update(paired_map=paired_map, body_from_optical=mount,
+                                                     planar_delta=p_delta, paired_received_ms=paired_received,
+                                                     paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
+                odom_age = now - self._odom_ms
+                odom = (self._odom
+                        if 0 <= odom_age <= feedback_age else None)
+                # Record timing under the same lock as the selected input.
+                self._snapshot.stamps = dict(objects_ms=self._objects_ms,
+                                             depth_ms=self._depth_ms, snapshot_ms=now, odom_ms=self._odom_ms)
+                return objects, depth, odom
+        return None, None, None
+
+    def next_command(self):
+        """One tick of the policy, as a message or None.
+
+        Public and ROS-free so the whole decision path — including the sequence
+        numbers and the two timestamps — is testable without a node.
+        """
+        with self._lock:
+            return self._next_command()
+
+    def _next_command(self, publisher=None):
+        now = time.time()
+        dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
+        self._last_tick = now
+        live = publisher is not None
+        inactive_s = dt
+        if live:
+            # The preceding packet can cover part of this tracker interval,
+            # even when its replacement failed or depth went silent.
+            if any(self._published_twist):
+                inactive_s = min(max(0., dt), max(0., now - self._published_until_s))
+            fraction = 1. - inactive_s / dt if dt > 0. else 0.
+            self._state.commanded = tuple(v * fraction for v in self._published_twist)
+        self._snapshot.stamps = None
+        objects, depth, odom = self.observation()
+        stamps = self._snapshot.stamps
+        # Account for a command only after we know whether it can be emitted.
+        decision = policy_mod.decide_command(
+            detections=objects, depth=depth, odom=odom, config=self._config,
+            state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
+        if self._canvas is not None:
+            failure = ""
+            if (self._state.target and not self._state.failed_reason and
+                    (not self._state.arrived or (getattr(self._canvas,"park29",None) is not None
+                    and self._canvas.park29.entered is not None and not self._canvas.park29.done))):
+                gate=self._leg30.info()
+                if not gate["ready"] or (gate["session"],gate["errors"])!=self._leg_token:
+                    failure="腿部里程计中断、异常或会话变化，停止预览"
+                elif self._binding.get("odom") and (not self._odom_interface or not odom
+                        or any(odom.get(k) is None or not math.isfinite(odom[k]) for k in ("vx","vy","wz"))):
+                    failure = "已绑定的里程计缺测、过期或时序未确认，停止预览"
+                elif getattr(self._canvas,"park29",None) is not None:
+                    decision=self._canvas.park29.step(self,decision,objects,depth,odom,stamps,dt)
+            if failure:
+                self._state.failed_reason=failure
+                decision=replace(decision,status=policy_mod.FAILED,reason=failure,values=None)
+            decision = self._canvas.hold.filter(
+                self._state, decision, self._config.arrival_distance_m, stamps, (time.time_ns()//1_000_000))
+        if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
+            decision = self._state.pending_stop
+        message = None
+        if decision.publishes:
+            try:
+                # Timestamp after the observation snapshot. Preserve the true
+                # observation times and keep the previous tick for policy dt.
+                message = self._message_for(decision, depth, time.time_ns()//1_000_000, stamps)
+                self._decision_stamps = stamps
+                if publisher is not None:
+                    from std_msgs.msg import String
+                    payload = String()
+                    payload.data = json.dumps(message, ensure_ascii=False)
+                # Include serialization time; never refresh the observation stamp.
+                reason = self._canvas.before_send(message) if self._canvas else None
+                checked_ms = (time.time_ns()//1_000_000)
+                reason = reason or self._command_time_error(message, checked_ms)
+                if reason:
+                    decision = replace(decision, values=None, status=policy_mod.BLIND, reason=reason)
+                    message = None
+                elif live:
+                    before_publish = time.time_ns() // 1_000_000
+                    publisher.publish(payload)
+                    after_publish = time.time_ns() // 1_000_000
+                    if stamps is not None:
+                        stamps.update(before_publish=before_publish, after_publish=after_publish)
+                    self._published += 1
+            except Exception as error:
+                if not live:
+                    raise
+                self._last_error = f"{type(error).__name__}: {error}"
+                self._publish_failures += 1
+                if self._publish_failures == 1 or self._publish_failures % 100 == 0:
+                    log.warning("navi publish failed (count=%d): %s",
+                                self._publish_failures, error)
+                if not any(decision.values):
+                    self._state.pending_stop = decision
+                self._state.arrived = False
+                decision = replace(decision, values=None, status="publish_failed",
+                                   reason=f"ROS 发布失败：{self._last_error}")
+                message = None
+            else:
+                if message is not None and self._publish_failures:
+                    log.info("navi publish recovered after %d consecutive failures",
+                             self._publish_failures)
+                    self._publish_failures = 0
+                if live and message is not None:
+                    values = message["values"]
+                    if self._canvas is not None:
+                        self._canvas.sent(message, stamps)
+                    self._published_twist = (values[0], values[1], values[5])
+                    self._last_send_s = checked_ms / 1000.
+                    self._published_until_s = min(
+                        message["stamp_ms"] + message["ttl_ms"],
+                        message["obs_stamp_ms"] + self._config.max_obs_age_ms)/1000.
+                    self._state.pending_stop = None
+                    self._state.arrived = decision.status == policy_mod.ARRIVED
+        decision = policy_mod.account_command(decision, self._state, self._config,
+                                              dt if message is not None else inactive_s)
+        if live:
+            if message is None and time.time() < self._published_until_s:
+                self._state.commanded = self._published_twist
+            if decision.status == policy_mod.FAILED:
+                self._state.pending_stop = None
+                if message is not None:
+                    decision.values = message["values"]
+        self._last_decision = decision
+        return message
+
+    def _command_time_error(self, message, now_ms):
+        if not any(message["values"]):
+            return None  # Never suppress a stop.
+        obs, stamp = message["obs_stamp_ms"], message["stamp_ms"]
+        if not 0 < obs <= stamp <= now_ms:
+            return "invalid observation or command timestamp"
+        if now_ms - obs >= self._config.max_obs_age_ms:
+            return "observation expired before publication"
+        if now_ms - stamp >= message["ttl_ms"]:
+            return "command expired before publication"
+        return None
+
+    def _message_for(self, decision, depth, now_ms, stamps=None):
+        values = decision.values
+        obs_ms = (self._objects_ms if stamps is None else stamps["objects_ms"]) or 0
+        if any(values) and depth:
+            source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+            recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+            if (self._depth_header_host_time
+                    and isinstance(source_ms, (int, float))
+                    and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                depth_ms = int(source_ms)
+            else:
+                depth_ms = recv_ms
+            if stamps is not None:
+                stamps["depth_ms"] = depth_ms
+            # Local depth supports the detour or a retained doorway
+            # while the original target is temporarily occluded.
+            track = self._state.tracker.track
+            if (decision.status == policy_mod.SEARCHING
+                    or self._state.reactive.target_heading is not None
+                    or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
+                obs_ms = depth_ms
+            else:
+                obs_ms = min(obs_ms, depth_ms)
+        elif not any(values):
+            obs_ms = now_ms
+        return self._command_message(values, now_ms, obs_ms)
+
+    def _command_message(self, values, now_ms, obs_ms):
+        """Build one guarded normal-navigation command."""
+        self._seq += 1
+        message = build_message(
+            seq=self._seq,
+            values=values,
+            mode=CONTROL_MODE,
+            dof=ACTION_DIM,
+            source=f"mcp__actucore__{self.PREFIX}",
+            stamp_ms=now_ms,
+            # When the picture this was computed from was taken, not now. A
+            # command generated this instant from a 1100 ms old frame is the
+            # characteristic failure here, and only this number catches it.
+            obs_stamp_ms=obs_ms,
+            ttl_ms=self._ttl_ms,
+            priority=int(self._cfg.get("priority", 50)),
+        )
+
+        # Echo the downstream descriptor periodically, so the stream describes
+        # itself.
+        #
+        # The dashboard's control renderer takes `joint_names` and `limits` out
+        # of `control_interface`; without them it can only label by index and
+        # infer a range from the extremes it has seen. Under `twist` that
+        # labelling actively misleads: the one non-zero entry is captioned
+        # "joint6" when it is the yaw rate, and the reader concludes the robot
+        # is driving six joints.
+        #
+        # Every N commands rather than every one: the descriptor is a hundred
+        # numbers and a constant — it cannot change after negotiation — so
+        # carrying it at 10 Hz would multiply the command stream for nothing.
+        # The first command always carries it, so a panel opened at any time has
+        # names straight away instead of waiting out a cycle.
+        if self._seq % _DESCRIPTOR_EVERY == 1:
+            # With a downstream, echo its descriptor — real limits are what
+            # give the panel's range bars a scale. Without one, still carry the
+            # axis names: the order is the protocol's, not anyone's to ask.
+            message["control_interface"] = self._descriptor or {
+                "control_interface": negotiate.SCHEMA,
+                "mode": CONTROL_MODE,
+                "dof": ACTION_DIM,
+                "joint_names": list(TWIST_AXES),
+            }
+        return message
+
+    def _tick(self):
+        with self._lock:
+            publisher = self._publisher
+            if publisher is None or not self._running or self._paused:
+                return
+            try:
+                self._next_command(publisher)
+                if (self._canvas is not None and self._last_decision is not None
+                        and self._last_decision.status in (policy_mod.FAILED,policy_mod.STUCK)):
+                    self._canvas.zero("policy_failed")
+                self._maybe_complete()
+            except Exception as error:                        # noqa: BLE001
+                self._last_error = f"{type(error).__name__}: {error}"
+                if self._canvas is not None:
+                    self._canvas.fault=self._last_error
+                    self._canvas.signal()
+                    self._canvas.zero("tick_fault")
+                log.warning("navi tick failed: %s", error)
+                return
+        # **Before the early return, not after it.** The tick publishes nothing
+        # when the decision is to publish nothing — blind, searching, arrived,
+        # refused — and those are exactly the moments somebody wants the picture
+        # for. Drawing only while commands flow would make the overlay go dark
+        # precisely when the robot stops explaining itself.
+        self._publish_view()
+
+    def _publish_view(self):
+        """Hand the current decision to the render thread. **Never render here.**
+
+        This runs on the timer that feeds the chassis at `rate_hz`. Rendering a
+        frame costs **27 ms measured on Orin 5** — a quarter of a 10 Hz command
+        period — so doing it inline stalls the command stream every time the
+        overlay ticks. The module docstring already said a picture for a human
+        must not be able to stop a robot; that was written about exceptions, and
+        only exceptions were guarded. Latency is the same promise.
+
+        So the tick does the cheap part — a snapshot of references, microseconds
+        — and a worker does the rest at its own pace. One slot, newest wins: an
+        overlay frame from two seconds ago is worse than a dropped one, exactly
+        as with the camera frames upstream.
+        """
+        view_queue = self._view_queue
+        if view_queue is None or self._view_hz <= 0:
+            return
+        now = time.monotonic()
+        if now < self._view_next_at:
+            return
+        self._view_next_at = now + 1.0 / self._view_hz
+
+        track = self._state.tracker.track
+        with self._obs_lock:
+            age_ms = (time.time_ns()//1_000_000) - self._image_ms
+            jpeg = (self._image_jpeg
+                    if 0 <= age_ms <= self._config.max_obs_age_ms else None)
+        snapshot = {
+            # Arrays and payloads are *replaced* by their callbacks, never
+            # mutated in place, so holding a reference is a safe snapshot.
+            "depth_m": self._depth_map if self._depth_map is not None else self._view_depth_map,
+            "objects": self._objects,
+            "jpeg": jpeg,
+            "decision": self._last_decision,
+            "track": self._state.tracker.describe(),
+            # The scalar, not the Track: that object is mutated in place by the
+            # tick and reading it from another thread would tear.
+            "bearing": track.bearing_rad if track is not None else None,
+            "target": (self._state.target or "").strip().lower(),
+            "clearance": self._state.last_clearance,
+            "coverage": self._state.last_coverage,
+        }
+        try:
+            view_queue.put_nowait(snapshot)
+        except queue.Full:
+            try:
+                view_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                view_queue.put_nowait(snapshot)
+            except queue.Full:
+                pass
+
+    def _view_worker(self, view_queue, stop, publisher):
+        """Render and publish, off the command tick.
+
+        A failure disables the port and is logged once: the command stream must
+        carry on, and a log line per frame from a broken codec would bury it.
+        """
+        while not stop.is_set():
+            try:
+                snapshot = view_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                from sensor_msgs.msg import CompressedImage
+
+                from . import view as view_mod
+
+                box, measured = self._box_for(snapshot)
+                frame = view_mod.render(
+                    depth_m=snapshot["depth_m"],
+                    decision=snapshot["decision"],
+                    track=snapshot["track"],
+                    box=box, measured=measured,
+                    clearance=snapshot["clearance"],
+                    coverage=snapshot["coverage"],
+                    rgb_jpeg=snapshot["jpeg"], blend=self._view_blend,
+                    config=self._config)
+                message = CompressedImage()
+                message.format = "jpeg"
+                message.data = view_mod.encode(frame)
+                if stop.is_set():
+                    return
+                publisher.publish(message)
+            except Exception as error:                        # noqa: BLE001
+                if stop.is_set():
+                    return
+                if not self._view_failed:
+                    self._view_failed = True
+                    log.warning("navi view render failed, disabling it: %s",
+                                error, exc_info=True)
+                return
+
+    def _box_stats(self) -> dict:
+        """Why the overlay has a box or has not, without guessing.
+
+        Four things have to line up — a detection arrived, vop attached a pixel
+        box, the camera declared a resolution to normalise it with, and the name
+        matches what is being chased — and all four failures look identical on
+        the picture. These say which.
+        """
+        payload = self._objects or {}
+        objects = payload.get("objects") or []
+        target = (self._state.target or "").strip().lower()
+        named = [o for o in objects
+                 if target and (target in str(o.get("name") or "").lower()
+                                or str(o.get("name") or "").lower() in target)]
+        return {
+            "detections": len(objects),
+            "with_bbox": sum(1 for o in objects if o.get("bbox")),
+            "with_bbox_norm": sum(1 for o in objects if o.get("bbox_norm")),
+            "matching_target": len(named),
+            "target_has_box": sum(1 for o in named if o.get("bbox_norm")),
+        }
+
+    def _box_for(self, snapshot: dict):
+        """`(box, measured_distance)` for the thing being chased, or `(None, None)`.
+
+        The measured distance is drawn **next to the tracker's**, and that
+        comparison is the point. The two are different quantities: one is what
+        the depth map says right now, the other is a filtered estimate that has
+        been ego-motion compensated every tick since the last observation. When
+        there is no odometry the compensation runs on the *commanded* twist, so
+        a robot told to walk at 1 m/s that does not quite manage it has its
+        target dragged 0.1 m closer per tick with nothing to pull it back but a
+        4 Hz detector — which shows up as a tracked range **below the nearest
+        thing in the whole picture**, an impossible reading that nothing was
+        reporting.
+
+        Associated here rather than carried through the tracker on purpose: the
+        tracker works in metres and bearings and has no use for a rectangle, and
+        threading one through it to draw a picture would put display concerns
+        into the estimator. The cost is that this is a *display-time* guess —
+        the nearest detection by bearing, of the right name — and when the
+        detector is not seeing the target at all there is simply no box, which
+        is itself the thing worth showing.
+        """
+        payload = snapshot["objects"] or {}
+        target = snapshot["target"]
+        bearing = snapshot["bearing"]
+        if not target or bearing is None:
+            return None, None
+        best, best_gap, best_obj = None, 1e9, None
+        for obj in payload.get("objects") or []:
+            name = str(obj.get("name") or "").lower()
+            if target not in name and name not in target:
+                continue
+            box = obj.get("bbox_norm")
+            if not box:
+                continue
+            position = obj.get("position") or [0.0, 0.0]
+            obj_bearing = float(position[0]) * self._config.half_fov_rad
+            gap = abs(obj_bearing - bearing)
+            if gap < best_gap:
+                best, best_gap, best_obj = box, gap, obj
+        if best_obj is None:
+            return None, None
+        depth_m = snapshot["depth_m"]
+        source = ({"map": depth_m, "bands": dict(self._depth_bands)}
+                  if depth_m is not None or self._depth_bands else None)
+        try:
+            measured = policy_mod.target_distance(best_obj, source, self._config)
+        except Exception:                                     # noqa: BLE001
+            measured = None
+        return best, measured
+
+    def _maybe_complete(self):
+        """Report the outcome once, on arrival **or** failure.
+
+        Both are answers the caller is owed. Reporting only success is how an
+        action that failed sits open until the ACP timeout, holding the barrier
+        and telling nobody why.
+        """
+        decision = self._last_decision
+        if decision is None:
+            return
+        if decision.status == policy_mod.ARRIVED:
+            status = "completed"
+        elif decision.status == policy_mod.FAILED:
+            status = "failed"
+        else:
+            return
+
+        with self._lock:
+            action_id, self._acp_action_id = self._acp_action_id, ""
+        if not action_id:
+            return
+
+        result = {"status": decision.status, "reason": decision.reason,
+                  "target": self._state.target,
+                  "distance_m": decision.distance_m}
+        threading.Thread(target=self._post_acp, args=(action_id, status, result),
+                         daemon=True, name="navi_acp").start()
+
+    def _post_acp(self, action_id: str, status: str, result: dict):
+        """POST the completion to agent-core, off the timer thread.
+
+        On a thread because this runs from the publish tick: a slow or hanging
+        HTTP call here would stall the command stream, and a stalled stream is
+        a robot whose watchdog stops it — a network hiccup must not become a
+        motion fault.
+        """
+        import json as _json
+        import os as _os
+        import ssl as _ssl
+        import urllib.request as _urllib
+
+        url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+        context = _ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = _ssl.CERT_NONE
+        payload = _json.dumps({"action_id": action_id, "status": status,
+                               "result": result, "tool": "navi",
+                               "ts": time.time()}).encode()
+        request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
+                                  headers={"Content-Type": "application/json"})
+        try:
+            _urllib.urlopen(request, timeout=10, context=context).read()
+            log.info("navi ACP %s: %s", status, result.get("reason"))
+        except Exception as error:                            # noqa: BLE001
+            log.warning("navi ACP callback failed: %s", error)
