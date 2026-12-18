@@ -56,6 +56,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import copy
 import queue
 import threading
 import time
@@ -698,10 +699,15 @@ def encode_depth(depth_m: np.ndarray, max_depth_m: float) -> bytes:
             f"Expected a {DEPTH_WIDTH}x{DEPTH_HEIGHT} depth map, got "
             f"{depth_m.shape[1]}x{depth_m.shape[0]}"
         )
-    mm = np.rint(np.nan_to_num(depth_m, nan=0.0, posinf=0.0, neginf=0.0) * 1000.0)
+    # Keep one private scratch buffer. Reject non-finite values before
+    # conversion, just like out-of-range readings. Never mutate the map
+    # shared by calibration, summary generation and the publisher.
+    with np.errstate(over="ignore", invalid="ignore"):
+        mm = np.multiply(depth_m, 1000.0)
+        np.rint(mm, out=mm)
     ceiling = min(65535.0, max(1.0, max_depth_m) * 1000.0)
-    mm[(mm < 1) | (mm > ceiling)] = 0
-    return zlib.compress(mm.astype("<u2").tobytes(), 1)
+    mm[~((mm >= 1) & (mm <= ceiling))] = 0
+    return zlib.compress(np.ascontiguousarray(mm, dtype="<u2"), 1)
 
 
 def sample_region_over_frames(frames, region: str = "center") -> dict:
@@ -754,21 +760,24 @@ def summarize_depth(depth_m: np.ndarray, scale: str = "metric", bands: int = 3) 
     names = ["left", "center", "right"] if bands == 3 else [f"band{i}" for i in range(bands)]
 
     regions = {}
+    nearest, farthest = np.inf, -np.inf
     for i, name in enumerate(names):
         chunk = depth_m[:, edges[i]:edges[i + 1]]
         chunk_valid = valid[:, edges[i]:edges[i + 1]]
         if not chunk_valid.any():
             regions[name] = None
             continue
-        regions[name] = round(float(np.percentile(chunk[chunk_valid], 5)), 3)
+        samples = chunk[chunk_valid]
+        nearest = min(nearest, float(samples.min()))
+        farthest = max(farthest, float(samples.max()))
+        regions[name] = round(float(np.percentile(samples, 5, overwrite_input=True)), 3)
 
-    overall = depth_m[valid]
     return {
         "scale": scale,
         "unit": "m" if scale == "metric" else "relative",
         "nearest_by_region": regions,
-        "range": [round(float(overall.min()), 3), round(float(overall.max()), 3)] if overall.size else None,
-        "valid_fraction": round(float(valid.mean()), 3),
+        "range": [round(nearest, 3), round(farthest, 3)] if nearest <= farthest else None,
+        "valid_fraction": round(float(np.count_nonzero(valid) / valid.size), 3) if valid.size else float("nan"),
     }
 
 
@@ -902,6 +911,8 @@ class _DepthNode(Node):
         self._model = model
         self._fps = fps
         self._frame_interval = 1.0 / max(fps, 0.1)
+        from plugins.frame_pacing import LatestFrame, paced_rgb
+        self._paced = LatestFrame(self._frame_interval) if paced_rgb(self._input_topic, fps) else None
         self._cal_a = cal_a
         self._cal_b = cal_b
         # Where *this instance's* fit came from. **Not the card's.**
@@ -1012,12 +1023,15 @@ class _DepthNode(Node):
 
     def _image_cb(self, msg: CompressedImage):
         now = time.monotonic()
-        if now - self._last_inference_time < self._frame_interval:
+        if self._paced is None and now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
         # Drop the stale frame rather than queue up: a depth map from two
         # seconds ago is worse than no depth map.
-        frame = (msg.data, msg.header)
+        frame = (msg.data, copy.deepcopy(msg.header))
+        if self._paced is not None:
+            self._paced.offer(frame, now)
+            return
         try:
             self._frame_queue.put_nowait(frame)
         except queue.Full:
@@ -1036,7 +1050,8 @@ class _DepthNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes, header = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, header = (self._paced.take(self._stop_event) if self._paced is not None
+                                      else self._frame_queue.get(timeout=1.0))
             except queue.Empty:
                 continue
             try:

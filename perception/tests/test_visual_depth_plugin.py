@@ -34,6 +34,31 @@ from plugins.vision_runtime import LetterboxMeta  # noqa: E402
 W, H = depth_plugin.DEPTH_WIDTH, depth_plugin.DEPTH_HEIGHT
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_streaming_depth_preserves_pixels_summary_and_input(dtype):
+    rng = np.random.default_rng(31)
+    image = rng.uniform(-0.2, 11, (W, H)).astype(dtype).T
+    image[:, :round(W / 3)] = np.nan
+    image[0, -8:] = [np.inf, -np.inf, 0, .0005, .1695, 8., 8.001, 65.536]
+    snapshot = image.copy()
+    image.setflags(write=False)
+    mm = np.rint(np.nan_to_num(image, nan=0., posinf=0., neginf=0.) * 1000.)
+    mm[(mm < 1) | (mm > 8000)] = 0
+    assert depth_plugin.encode_depth(image, 8) == zlib.compress(mm.astype("<u2").tobytes(), 1)
+    valid = np.isfinite(image) & (image > 0)
+    samples = image[valid]
+    for bands in (3, 5):
+        summary = depth_plugin.summarize_depth(image, bands=bands)
+        assert summary["range"] == [round(float(v), 3) for v in (samples.min(), samples.max())]
+        assert summary["valid_fraction"] == round(float(valid.mean()), 3)
+        for i, result in enumerate(summary["nearest_by_region"].values()):
+            col = slice(round(i * W / bands), round((i + 1) * W / bands))
+            values = image[:, col][valid[:, col]]
+            expected = round(float(np.percentile(values, 5)), 3) if values.size else None
+            assert result == expected
+    np.testing.assert_array_equal(image, snapshot)
+
+
 class _FakeModel:
     """Stands in for VisionEngineSession: infer(frame) -> (outputs, meta)."""
 
@@ -149,6 +174,46 @@ def _feed(node, marker=frame_bytes(640, 480)):
     node._image_cb(_FakeCompressedImage(marker))
 
 
+@pytest.mark.parametrize("paced", [False, True])
+def test_streaming_capture_matches_in_flight_frame_and_latest_replacement(monkeypatch, paced):
+    entered, resume = threading.Event(), threading.Event()
+
+    class BlockFirst(_FakeModel):
+        def infer(self, frame):
+            entered.set()
+            assert resume.wait(5)
+            return super().infer(frame)
+
+    monkeypatch.setenv("MOTUS_A3_PACED_RGB", "1" if paced else "0")
+    plugin, executor = _plugin(cfg={"fps": 24}, model=BlockFirst())
+    args = {"input_topic": "/agibot_a3/camera_chest_front_d457_rgb"}
+    plugin.dispatch("visual_depth", {"action": "start", **args})
+    node = executor.nodes[0]
+    assert (node._paced is not None) is paced
+    # Isolate header pairing from OS scheduling. Test queue expiry separately.
+    from types import SimpleNamespace
+    clock = [1.]
+    monkeypatch.setattr(depth_plugin, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    if paced:
+        node._paced.clock = lambda: clock[0]
+    pub = next(p for p in node.publishers if p.topic.endswith("/visual_depth"))
+    try:
+        for second in (11, 12, 13):
+            clock[0] += .05
+            msg = _FakeCompressedImage(frame_bytes(640, 480))
+            msg.header.stamp.sec, msg.header.stamp.nanosec = second, 123456789
+            node._image_cb(msg)
+            msg.header.stamp.sec = 42
+            assert entered.wait(3)
+        resume.set()
+        assert _wait_until(lambda: len(pub.raw_messages) == 2)
+        assert [(m.header.stamp.sec, m.header.stamp.nanosec) for m in pub.raw_messages] == [
+            (11, 123456789), (13, 123456789)]
+    finally:
+        resume.set()
+        plugin.dispatch("visual_depth", {"action": "stop", **args})
+
+
 def test_both_topics_are_published_for_one_frame():
     plugin, executor = _plugin(model=_FakeModel())
     plugin.dispatch("visual_depth", {"action": "start", "input_topic": "/cam/rgb"})
@@ -164,7 +229,8 @@ def test_both_topics_are_published_for_one_frame():
     values = np.frombuffer(zlib.decompress(depth_pub.messages[0]), dtype="<u2")
     assert values.size == W * H
     assert json.loads(summary_pub.messages[0])["scale"] == "metric"
-    assert depth_pub.raw_messages[0].header is image.header
+    assert depth_pub.raw_messages[0].header.stamp.sec == 42
+    assert depth_pub.raw_messages[0].header.stamp.nanosec == 125000000
     assert json.loads(summary_pub.messages[0])["image_stamp"] == 42.125
 
 

@@ -728,6 +728,21 @@ def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
     plugin.dispatch("vop", {"action": "stop"})
 
 
+def test_paced_rgb_publishes_matching_capture(monkeypatch):
+    monkeypatch.setenv("MOTUS_A3_PACED_RGB", "1")
+    plugin, executor = _plugin(cfg={"fps": 24}, model=_FakeModel())
+    topic = "/agibot_a3/camera_chest_front_d457_rgb"
+    plugin.dispatch("vop", {"action": "start", "input_topic": topic})
+    node = executor.nodes[0]
+    try:
+        assert node._paced is not None
+        node._image_cb(_stamped(200, 11))
+        assert _wait_until(lambda: node.publishers[0].messages)
+        assert json.loads(node.publishers[0].messages[0])["image_stamp"] == 11.
+    finally:
+        plugin.dispatch("vop", {"action": "stop", "input_topic": topic})
+
+
 def test_an_empty_detection_still_reports_count_zero():
     plugin, executor = _plugin(model=_FakeModel(rows=[]))
     plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})

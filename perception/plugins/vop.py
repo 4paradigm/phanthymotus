@@ -493,6 +493,8 @@ class _VOPNode(Node):
         self._publish_bbox = bool(publish_bbox)
         self._publish_color = publish_color if publish_color in COLOR_LEVELS else "name"
         self._frame_interval = 1.0 / max(fps, 0.1)
+        from plugins.frame_pacing import LatestFrame, paced_rgb
+        self._paced = LatestFrame(self._frame_interval) if paced_rgb(self._input_topic, fps) else None
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
         # Only for a camera stream, and only when asked for: an idle publisher
@@ -575,12 +577,15 @@ class _VOPNode(Node):
 
     def _image_cb(self, msg: CompressedImage):
         now = time.monotonic()
-        if now - self._last_inference_time < self._frame_interval:
+        if self._paced is None and now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
         # The header travels with its frame, so the result and the overlay
         # name the picture they came from even when the queue overwrites.
         frame = (msg.data, msg.header)
+        if self._paced is not None:
+            self._paced.offer(frame, now)
+            return
         # Drop old frame if queue full (no backpressure)
         try:
             self._frame_queue.put_nowait(frame)
@@ -601,7 +606,8 @@ class _VOPNode(Node):
         consecutive_errors = 0
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes, header = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, header = (self._paced.take(self._stop_event) if self._paced is not None
+                                      else self._frame_queue.get(timeout=1.0))
             except queue.Empty:
                 continue
             started = time.time()
