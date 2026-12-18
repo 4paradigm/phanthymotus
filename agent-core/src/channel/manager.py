@@ -17,6 +17,10 @@ import time
 
 import config
 from channel.adapter import ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError
+from channel.adapters.lan import (
+    RATE_LIMIT_MAX as _LAN_MESSAGE_RATE_MAX,
+    RATE_LIMIT_WINDOW_S as _LAN_MESSAGE_RATE_WINDOW,
+)
 from channel import acl, chat_only
 
 
@@ -42,10 +46,6 @@ _CHAT_HISTORY_TEXT_MAX = 500
 # 避免可信 Bot 之间因为逻辑错误互相无限 @ 下去，把 LLM 拖入死循环。
 _MENTION_RATE_WINDOW = 300.0
 _MENTION_RATE_MAX = 5
-from channel.adapters.lan import (
-    RATE_LIMIT_MAX as _LAN_MESSAGE_RATE_MAX,
-    RATE_LIMIT_WINDOW_S as _LAN_MESSAGE_RATE_WINDOW,
-)
 
 
 def _valid_reply_context(value) -> bool:

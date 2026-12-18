@@ -739,7 +739,10 @@ def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
     LAN authority lasts for this turn only. System tools use a read-only
     allowlist even for operator/*: scheduling, delegation, shell execution and
     persistent writes cannot retain that authority for later execution.
-    Replies remain available without having to grant the channel tool explicitly.
+    Replies remain available without having to grant the channel tool in
+    `tool_filter` (e.g. a peer with `tool_filter: "camera"` should still receive
+    the answer to its own request); reply destination and `expect_reply` rules
+    are enforced separately by `_lan_reply_in_scope`.
     """
     if not peers or name == 'finish':
         return True

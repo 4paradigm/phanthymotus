@@ -230,9 +230,14 @@ class LanAdapter(ChannelAdapter):
             if not future.done():
                 future.set_result({'status': 'replied', 'peer_id': peer_id,
                                    'message_id': reply_to, 'text': text})
-            self._requests.pop(reply_to, None)
-            return True, ''
+                self._requests.pop(reply_to, None)
+                return True, ''
 
+        # Legacy peers (before correlated replies) omit both `reply_channel_id`
+        # and `expect_reply`, expecting a single text-only reply to be allowed.
+        legacy_request = ('reply_channel_id' not in payload
+                          and 'expect_reply' not in payload
+                          and not reply_to)
         msg = InboundMessage(
             platform='lan',
             channel_id=self.channel_id,
@@ -243,7 +248,7 @@ class LanAdapter(ChannelAdapter):
             message_id=f'{peer_id}:{wire_id}',
             sender_type='bot',
             chat_type='p2p',
-            expect_reply=bool(payload.get('expect_reply')),
+            expect_reply=True if legacy_request else bool(payload.get('expect_reply')),
             lan_message_id=wire_id,
             lan_reply_channel_id=payload.get('reply_channel_id', ''),
         )

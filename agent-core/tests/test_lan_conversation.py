@@ -316,6 +316,34 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
                     res = await mcp_manage.mcp_call_tool('channel', req)
                     self.assertIn('require a LAN peer target', res['data']['result'])
 
+    async def test_legacy_request_allows_text_reply_and_done_waiter_falls_through(self):
+        # Legacy request (omits reply_channel_id and expect_reply) defaults expect_reply=True.
+        ok, reason = await self.a.accept('robot-a', {'message_id': 'leg1', 'text': 'status?'})
+        self.assertTrue(ok, reason)
+        self.assertTrue(self.inbound.call_args.args[0].expect_reply)
+
+        # New-protocol request with explicit expect_reply=False stays final.
+        ok, reason = await self.a.accept('robot-a', {
+            'message_id': 'new1', 'reply_channel_id': 'sender-ch',
+            'text': 'fyi', 'expect_reply': False})
+        self.assertTrue(ok, reason)
+        self.assertFalse(self.inbound.call_args.args[0].expect_reply)
+
+        # If a sync waiter future is already done, accept() must not silently swallow the reply.
+        self.inbound.reset_mock()
+        with mock.patch.object(lan.transport, 'post_json',
+                               return_value=({'accepted': True}, '')):
+            req = await self.a.request('robot-b', 'recon', expect_reply=True)
+        done_future = asyncio.get_running_loop().create_future()
+        done_future.set_result({'status': 'disconnected'})
+        self.a._waiters[req['message_id']] = done_future
+        ok, reason = await self.a.accept('robot-b', {
+            'message_id': 'rep1', 'reply_to_message_id': req['message_id'],
+            'text': 'late result', 'expect_reply': False})
+        self.assertTrue(ok, reason)
+        self.inbound.assert_awaited_once()
+        self.assertEqual(self.inbound.call_args.args[0].text, 'late result')
+
 
 class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):
     async def test_skill_context_isolated_on_success_failure_and_cancel(self):

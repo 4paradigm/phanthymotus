@@ -282,10 +282,14 @@ the remote work and must not be treated as success. If the caller
 needs to continue while the peer works, omit waiting (`wait_timeout_s: 0`) and let
 the peer send one final result. Replies carry the original request ID and are
 accepted only from the authenticated requesting peer; final replies cannot request
-another reply, preventing accidental ping-pong. LAN messages are text-only for now;
+another reply, preventing accidental ping-pong. Deduplication markers (600 s)
+and async request correlations (up to 24 hours) are kept in memory on the
+adapter instance, so restarting `agent-core` clears both (transport-layer nonce
+checks still bound low-level replays). LAN messages are text-only for now;
 each robot needs its own LAN input and output channel cards. When upgrading paired
 robots independently, a receiver running a single LAN channel still accepts legacy
-peers that send their own sender `channel_id` without `reply_channel_id`; receivers
+peers that send their own sender `channel_id` without `reply_channel_id` (and
+allows one text-only reply when `expect_reply` is also omitted); receivers
 running multiple LAN channels require explicit matching `target_channel_id`.
 
 ### 5. Call a Tool on Another Peer
