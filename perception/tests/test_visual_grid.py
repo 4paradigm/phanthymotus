@@ -74,12 +74,14 @@ def test_drawn_ticks_project_back_to_full_image(card, tmp_path, monkeypatch, mod
             (tw, th), _ = cv2.getTextSize(text, font, size, 1)
             start, end = ((origin[0], origin[0] + tw) if axis == 0 else (origin[1] - th, origin[1]))
             assert not labels[axis] or start > labels[axis][-1][1]
-            labels[axis].append((float(text), end))
+            labels[axis].append((text, end))
         return put_text(image, text, origin, font, size, colour, *args)
 
     def record_line(image, start, end, colour, thickness):
-        if thickness == 1:
+        if colour != grid._DARK:
             axis = 0 if start[0] == end[0] else 1
+            zero_axis = mode == "pm1" and labels[axis][-1][0] == "0"
+            assert thickness == (2 if zero_axis else 1)
             positions[axis].append(end[axis])
         return line(image, start, end, colour, thickness)
 
@@ -89,6 +91,8 @@ def test_drawn_ticks_project_back_to_full_image(card, tmp_path, monkeypatch, mod
     result = call("capture_by_photo", image_path=_photo(tmp_path, 643, 479), roi=roi,
                   coord_mode=mode, grid_lines=16)
     _jpeg(result)
+    if mode == "pm1":
+        assert {"-0.1", "0", "+0.1"} <= {text for text, _ in labels[1]}
     crop = [124, 152, 354, 364]
     assert result["crop_pixels"] == crop and result["coord_mode"] == mode
     norm = [u / n for u, n in zip(crop, (643, 479, 643, 479))]
@@ -98,7 +102,8 @@ def test_drawn_ticks_project_back_to_full_image(card, tmp_path, monkeypatch, mod
     for axis, (n, border) in enumerate(((643, grid._LEFT), (479, grid._TOP))):
         assert len(labels[axis]) == len(positions[axis]) >= 3
         scale = (result["rendered_size"][axis] - border) / (crop[axis + 2] - crop[axis])
-        for (value, _), pos in zip(labels[axis], positions[axis]):
+        for (text, _), pos in zip(labels[axis], positions[axis]):
+            value = float(text)
             original = {"pixel": value, "norm01": value * n, "pm1": (value + 1) * n / 2}[mode]
             expected = (original - crop[axis] + 0.5) * scale - 0.5
             assert pos - border == pytest.approx(expected, abs=0.500001)

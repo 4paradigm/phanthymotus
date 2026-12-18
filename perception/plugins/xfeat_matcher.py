@@ -125,7 +125,7 @@ def _candidate(view, live, template_shape, search_shape, target):
     count = int(mask.sum())
     score = min(1.0, 0.5 + 0.5 * (count - 10) / 20)
     # Report the same OpenCV rotation convention as the NCC engine.
-    return _Match(score, -rotation % 360, scale, float(x), float(y), count)
+    return _Match(score, round(-rotation % 360, 2), round(scale, 4), float(x), float(y), count)
 
 
 class XFeatMatcher:

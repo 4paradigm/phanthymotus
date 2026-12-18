@@ -27,14 +27,14 @@ _ACTIONS = {
     "capture_by_stream": ["window_s", *_CAPTURE], "capture_by_photo": ["image_path", *_CAPTURE],
 }
 _HINTS = {
-    "pm1": "直接读顶部 X、左侧 Y 作为 归一化点坐标 point_x、point_y，不要再按裁剪框归一化。",
+    "pm1": "直接读顶部 X、左侧 Y 作为归一化点坐标 point_x、point_y，不要再按裁剪框归一化。",
     "norm01": "顶部 X、左侧 Y 是全图比例。归一化点坐标为 point_x=2*X-1，point_y=2*Y-1。",
     "pixel": "顶部 X、左侧 Y 是原图像素。归一化点坐标为 point_x=2*X/W-1，point_y=2*Y/H-1。",
 }
 TOOLS = [{
     "name": "visual_grid", "type": "actuator", "multiInstance": True,
     "description": ("返回带原图坐标刻度的 JPEG，不执行动作。可先看全图，再传 roi 放大局部。"
-                    "默认 pm1 刻度可直接用于 归一化点坐标 point_x、point_y。"),
+                    "默认 pm1 刻度可直接用于归一化点坐标 point_x、point_y。"),
     "topic_in": [{"format": "image/jpeg", "desc": "camera image input (optional)"}],
     "inputSchema": {
         "type": "object", "required": ["action"],
@@ -124,10 +124,10 @@ def _ticks(lo, hi, pixels, rendered, step):
         # Invert cv2.resize's pixel-centre mapping using the actual rounded output size.
         source = (value - lo) / unit
         position = round((source + 0.5) * rendered / pixels - 0.5)
-        yield position, f"{value:g}"
+        yield position, value
 
 
-def _draw(view, x_ticks, y_ticks):
+def _draw(view, x_ticks, y_ticks, mode):
     canvas = cv2.copyMakeBorder(view, _TOP, 0, _LEFT, 0, cv2.BORDER_CONSTANT, value=_DARK)
     h, w = canvas.shape[:2]
     if w >= _LEFT + 32 and h >= _TOP + 12:
@@ -137,7 +137,9 @@ def _draw(view, x_ticks, y_ticks):
         cv2.arrowedLine(canvas, (7, 16), (7, 23), _Y, 1, cv2.LINE_AA, tipLength=0.4)
     for horizontal, ticks, colour in ((True, x_ticks, _X), (False, y_ticks, _Y)):
         previous = 0
-        for pos, text in ticks:
+        for pos, value in ticks:
+            zero_axis = mode == "pm1" and value == 0
+            text = f"{value:+g}" if mode == "pm1" and value else f"{value or 0:g}"
             (tw, th), _ = cv2.getTextSize(text, _FONT, 0.45, 1)
             if horizontal:
                 x = _LEFT + pos
@@ -152,9 +154,10 @@ def _draw(view, x_ticks, y_ticks):
             if along < previous:
                 continue
             previous = along + (tw + 4 if horizontal else th + 7)
-            cv2.putText(canvas, text, origin, _FONT, 0.45, colour, 1, cv2.LINE_AA)
-            cv2.line(canvas, start, end, _DARK, 2)
-            cv2.line(canvas, start, end, colour, 1)
+            ink = (255, 80, 255) if zero_axis else colour
+            cv2.putText(canvas, text, origin, _FONT, 0.45, ink, 1, cv2.LINE_AA)
+            cv2.line(canvas, start, end, _DARK, 4 if zero_axis else 2)
+            cv2.line(canvas, start, end, ink, 2 if zero_axis else 1)
     body = canvas[_TOP:, _LEFT:]
     cv2.addWeighted(body, 0.68, view, 0.32, 0, dst=body)
     return canvas
@@ -182,7 +185,7 @@ def _render(image, roi, mode, count, limit):
     left, top, right, bottom = {"pm1": pm1, "norm01": norm, "pixel": crop}[mode]
     step = _step(mode, right - left, bottom - top, width, height, count)
     canvas = _draw(view, _ticks(left, right, cw, width, step),
-                   _ticks(top, bottom, ch, height, step))
+                   _ticks(top, bottom, ch, height, step), mode)
     ok, jpeg = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         raise BadInput("cannot encode grid JPEG")
