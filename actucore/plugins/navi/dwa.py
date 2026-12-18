@@ -59,7 +59,6 @@ def solve(
     half_width: float = 0.28,
     rear: float = 0.56,
     margin: float = 0.03,
-    turn_radius: float | None = None,
     braking: float = 0.45,
     hold: float = 0.25,
     stop_line: float = 0.60,

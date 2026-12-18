@@ -1364,14 +1364,8 @@ def _lidar_guards_front(depth, config: Config, state: State, dt: float = 0.0) ->
 
 def _pivot_floor(config: Config, stop_line: float, *, lidar_front: bool = False) -> float:
     """Minimum frontal clearance required for safe in-place pivoting."""
-    floor_m = reactive.pivot_safety_floor(stop_line)
-    if lidar_front and config.turn_radius_m is not None:
-        # Estimated (pending real-robot calibration): when verified 360-deg
-        # LiDAR guards the chassis and turn_radius_m is declared, allow
-        # tight-corridor in-place pivots down to 0.12 m frontal clearance
-        # (depth-only mode keeps the stricter reactive.pivot_safety_floor).
-        return min(floor_m, 0.12)
-    return floor_m
+    del config, lidar_front
+    return reactive.pivot_safety_floor(stop_line)
 
 
 def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) -> bool:

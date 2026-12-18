@@ -1695,3 +1695,8 @@ def test_failed_start_unwinds_allocated_node_and_view_worker(monkeypatch, fail_s
     assert card._view_thread is None
     assert events == ["join view", "destroy node"]
 
+
+def test_navi_tool_schema_declares_x_input_bindings_inside_input_schema():
+    tools = _card().get_tools()
+    assert tools[0]["inputSchema"]["x-input-bindings"] is True
+

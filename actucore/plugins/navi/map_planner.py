@@ -12,9 +12,11 @@ import numpy as np
 # 4M cells (~100 m x 100 m at 0.05 m/cell) bounds Jetson EDT memory/latency.
 _MAX_CELLS = 4 * 1024 * 1024
 _MAX_AXIS = 4096
-# Bound the pure-Python EDT fallback so an image without scipy/cv2 cannot stall
-# a synchronous MCP request for tens of seconds on a multi-million-cell map.
+# Bound the pure-Python 1D fallback used only for unbounded/huge-radius calls
+# when neither scipy nor cv2 is installed. Normal NavigationMap construction
+# uses the vectorized NumPy bounded EDT below, which handles full-size maps.
 _MAX_PYTHON_EDT_CELLS = 250_000
+_MAX_NUMPY_BOUNDED_RADIUS = 128
 _STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 
 
@@ -66,7 +68,30 @@ def _edt_1d(f):
     return out
 
 
-def _edt_sq(blocked):
+def _numpy_bounded_edt_sq(blocked, r_cap):
+    """Exact vectorized NumPy 2D squared EDT for distances <= r_cap cells.
+
+    Cells strictly farther than r_cap from every blocked cell return > r_cap^2.
+    """
+    h, w = blocked.shape
+    cap_sq = np.float32((r_cap + 1) * (r_cap + 1))
+    g = np.full((h, w), cap_sq, dtype=np.float32)
+    dy_max = min(r_cap, h - 1)
+    for dy in range(dy_max, 0, -1):
+        d2 = np.float32(dy * dy)
+        g[dy:][blocked[:-dy]] = d2
+        g[:-dy][blocked[dy:]] = d2
+    g[blocked] = np.float32(0.)
+    out = g.copy()
+    dx_max = min(r_cap, w - 1)
+    for dx in range(1, dx_max + 1):
+        d2 = np.float32(dx * dx)
+        np.minimum(out[:, dx:], g[:, :-dx] + d2, out=out[:, dx:])
+        np.minimum(out[:, :-dx], g[:, dx:] + d2, out=out[:, :-dx])
+    return out
+
+
+def _edt_sq(blocked, max_radius=None):
     """Exact 2D squared Euclidean distance (in cells^2) to the nearest blocked cell center."""
     h, w = blocked.shape
     if not blocked.any():
@@ -83,6 +108,10 @@ def _edt_sq(blocked):
         return (dist * dist).astype(np.float32, copy=False)
     except ImportError:
         pass
+    if max_radius is not None:
+        r_cap = max(1, int(math.ceil(max_radius)) + 2)
+        if r_cap <= _MAX_NUMPY_BOUNDED_RADIUS:
+            return _numpy_bounded_edt_sq(blocked, r_cap)
     if h * w > _MAX_PYTHON_EDT_CELLS:
         raise ValueError(
             "navigation map is too large for pure-Python distance transform; "
@@ -149,7 +178,7 @@ class NavigationMap:
         if not ((cells == -1) | (cells == 0) | (cells == 100)).all():
             raise ValueError("invalid occupancy value")
         self._blocked = cells != 0
-        self._edt_sq = _edt_sq(self._blocked)
+        self._edt_sq = _edt_sq(self._blocked, max_radius=max(self._preferred_radius, self._radius))
         places = payload.get("places")
         if not isinstance(places, list):
             raise ValueError("invalid navigation map places")

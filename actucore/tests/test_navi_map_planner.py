@@ -271,3 +271,40 @@ def test_find_escape_entry_recovers_near_boundary_start_without_weakening_goal()
     split_grid = NavigationMap(snapshot(split_rows, resolution_m=.05), .30)
     # Start at x=0.90 (free cell just left of wall at cols 20..21 = x 1.00..1.10), goal on right at x=1.60.
     assert split_grid.find_escape_entry((.90, 1.0), (1.60, 1.0)) is None
+
+
+def test_large_floorplan_plans_without_scipy_or_cv2(monkeypatch):
+    """Full-size maps (>250k cells) must succeed using the pure-NumPy bounded EDT."""
+    import builtins
+    import numpy as np
+    real_import = builtins.__import__
+
+    def no_native_edt(name, *args, **kwargs):
+        if name == "cv2" or name.startswith("scipy"):
+            raise ImportError(f"blocked {name} for test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_native_edt)
+    # 600x600 cells (360,000 cells, 30 m x 30 m at 0.05 m/cell) with a dividing wall + doorway.
+    cells = np.zeros((600, 600), dtype=np.int8)
+    cells[0, :] = cells[-1, :] = cells[:, 0] = cells[:, -1] = 100
+    cells[:, 300] = 100
+    cells[280:320, 300] = 0  # 2.0 m doorway
+    payload = {
+        "schema": "motus.navigation_map/1",
+        "map_id": "big-floor",
+        "frame_id": "map",
+        "segment_id": "seg-1",
+        "revision": 1,
+        "width": 600,
+        "height": 600,
+        "resolution_m": 0.05,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+        "places": [],
+    }
+    grid = NavigationMap(payload, 0.45, tracking_margin_m=0.15)
+    path = grid.plan((5.0, 15.0), (25.0, 15.0))
+    assert path[0] == (5.0, 15.0)
+    assert path[-1] == (25.0, 15.0)
+    assert all(grid.segment_clear(a, b) for a, b in zip(path, path[1:]))

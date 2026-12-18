@@ -1067,7 +1067,12 @@ class NaviPlugin:
             half_width = self._config.half_width_m
             rect_radius = math.hypot(half_length, half_width)
             turn_radius = self._config.turn_radius_m
-            if turn_radius is not None and turn_radius < rect_radius:
+            # Only use the rounded disk-only envelope when no explicit chassis
+            # length (`half_length`/`front`/`rear`) was declared; otherwise keep
+            # the full rectangular swept-rear-corner check intact.
+            if (self._config.reactive_rear_m is None
+                    and turn_radius is not None
+                    and half_width <= turn_radius < rect_radius):
                 radius = turn_radius + .10 * half_width
                 nav_half_length, nav_half_width = None, None
             else:
@@ -1307,6 +1312,12 @@ class NaviPlugin:
                     self._state.failed_reason = reason
 
     def _step_origins(self, now):
+        """Return every driver limiter baseline still reachable at `now`.
+
+        Invariant: includes every prior post-limiter twist the downstream driver
+        could still hold after a dropped/short-delivered packet, plus `(0, 0, 0)`
+        once a watchdog timeout could have reset the sink to rest.
+        """
         rest = (0., 0., 0.)
         if not self._limited_twists:
             # A fresh sink can accept the first tuple directly, or have been
@@ -1340,6 +1351,12 @@ class NaviPlugin:
         return tuple(result)
 
     def _next_limiter_steps(self, twist, now, short_delivery):
+        """Advance the reachable driver limiter states after publishing `twist`.
+
+        Invariant: preserves every twist the sink could hold whether the packet
+        was applied or dropped; if branching exceeds `_MAX_LIMITER_STATES`,
+        returns `(), True` so the caller brakes rather than skipping sweep checks.
+        """
         origins = self._step_origins(now)
         reached = tuple(dict.fromkeys(self._limited_step(twist, prior) for prior in origins))
         if self._place_route is None or not (self._descriptor.get("limits") or {}).get("max_delta_per_step"):

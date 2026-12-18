@@ -544,7 +544,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             v_floor=max(forward_floor, .03) if state.side_limited else forward_floor,
             w_floor=yaw_floor,
             half_width=half_width, rear=rear, margin=margin,
-            turn_radius=turn_radius, braking=braking, hold=hold,
+            braking=braking, hold=hold,
             stop_line=stop_line, dt=dt,
             nominal_v=nom_v, nominal_w=nom_w,
             side_coverage=side_coverage,
