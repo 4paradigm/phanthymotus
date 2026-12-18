@@ -118,7 +118,7 @@ class EstimateGate:
         self.result_period_ns = self.native_processing_p95_ns = None
         self.result_intervals = deque(maxlen=32)
         self.anchor_info = None
-        self.landmark_history = deque(maxlen=6)
+        self.landmark_history = deque(maxlen=16)
         self.uncertain_seed = None
         self.last_verification_pose = None
         self.last_verification_points = {}
@@ -243,7 +243,7 @@ class EstimateGate:
     def _recent_landmarks(self, stamp):
         points = {}
         for when, info in self.landmark_history:
-            if 0 < stamp-when <= 1_500_000_000:
+            if 0 < stamp-when <= 3_000_000_000:
                 points.update(self._matched_points(info))
         return points
 

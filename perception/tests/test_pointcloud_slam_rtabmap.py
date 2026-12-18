@@ -82,10 +82,10 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['subscribe_odom'] is True and params['approx_sync'] is False
     assert all(params[k] is False for k in ('subscribe_rgb', 'subscribe_rgbd', 'subscribe_depth'))
     assert params['Reg/Strategy'] == '2'
-    assert params['Vis/MinInliers'] == '25'
-    assert params['RGBD/OptimizeMaxError'] == '1.5'
+    assert params['Vis/MinInliers'] == '20'
+    assert params['RGBD/OptimizeMaxError'] == '2.0'
     assert params['RGBD/ProximityOdomGuess'] == 'true'
-    assert params['RGBD/ProximityAngle'] == '45'
+    assert params['RGBD/ProximityAngle'] == '60'
     assert params['RGBD/ProximityBySpace'] == 'true'
     assert params['RGBD/ProximityMaxGraphDepth'] == '0'
     assert params['RGBD/ProximityPathMaxNeighbors'] == '2'
@@ -95,7 +95,7 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert 'RGBD/AngularUpdate' not in params
     assert 'Mem/STMSize' not in params
     assert params['Icp/MaxCorrespondenceDistance'] == '0.3'
-    assert params['Icp/CorrespondenceRatio'] == '0.25'
+    assert params['Icp/CorrespondenceRatio'] == '0.2'
     assert params['Icp/MaxTranslation'] == '0.5'
     assert params['Icp/MaxRotation'] == '0.5'
     assert params['Icp/OutlierRatio'] == '0.7'
@@ -366,7 +366,7 @@ def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_su
     assert '--Optimizer/Strategy' in seen_cmd and '1' in seen_cmd
     assert '--Optimizer/Robust' not in seen_cmd
     assert '--Reg/Force3DoF' in seen_cmd
-    assert '--RGBD/ProximityOdomGuess' in seen_cmd and '--RGBD/ProximityAngle' in seen_cmd and '45' in seen_cmd
+    assert '--RGBD/ProximityOdomGuess' in seen_cmd and '--RGBD/ProximityAngle' in seen_cmd and '60' in seen_cmd
     assert '--Icp/MaxCorrespondenceDistance' in seen_cmd and '0.3' in seen_cmd
     assert '--Icp/VoxelSize' in seen_cmd and '0.06' in seen_cmd
     assert '--Grid/MaxObstacleHeight' in seen_cmd and '2.0' in seen_cmd
@@ -407,13 +407,13 @@ def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_
         conn.execute('INSERT INTO Data(id, image) VALUES (1, ?)', (b'\xff\xd8\xff\xe0fakejpeg',))
     rgb_cmd = _run_with_capture(rgb_db)
     assert _flag(rgb_cmd, '--Reg/Strategy') == '2'
-    assert _flag(rgb_cmd, '--Vis/MinInliers') == '25'
+    assert _flag(rgb_cmd, '--Vis/MinInliers') == '20'
     assert _flag(rgb_cmd, '--Vis/MinDepth') == '0.2'
     assert _flag(rgb_cmd, '--Vis/MaxDepth') == '4.5'
     assert _flag(rgb_cmd, '--GFTT/MinDistance') == '10'
     assert _flag(rgb_cmd, '--RGBD/NeighborLinkRefining') == 'false'
     assert _flag(rgb_cmd, '--Icp/PointToPlane') == 'true'
-    assert _flag(rgb_cmd, '--Icp/CorrespondenceRatio') == '0.25'
+    assert _flag(rgb_cmd, '--Icp/CorrespondenceRatio') == '0.2'
     assert _flag(rgb_cmd, '--Icp/MaxTranslation') == '0.5'
     assert _flag(rgb_cmd, '--Icp/MaxRotation') == '0.5'
     assert _flag(rgb_cmd, '--Icp/OutlierRatio') == '0.7'
