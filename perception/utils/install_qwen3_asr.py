@@ -6,7 +6,6 @@ The cache keeps the release's own layout (`jp511/bin/...`, `jp61/bin/...`,
 from __future__ import annotations
 
 import os
-import subprocess
 
 from utils.install_cuda_bundle import ensure_cuda_bundle
 
@@ -50,5 +49,4 @@ def ensure_release(model_dir, jetpack, on_status=None):
         "qwen3_asr_worker",
         [MODEL_FILE, "LICENSE.qwen3-asr", "LICENSE.transcribe.cpp", "MODEL_CARD.json"],
         on_status=on_status,
-        run_cmd=subprocess.run,
     )

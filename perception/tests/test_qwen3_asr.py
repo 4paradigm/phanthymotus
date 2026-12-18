@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -69,7 +70,7 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
         Path(command[-1]).mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(downloads, "urlopen", open_url)
-    monkeypatch.setattr(install.subprocess, "run", extract)
+    monkeypatch.setattr(subprocess, "run", extract)
 
     worker = install.ensure_release(tmp_path, jp, on_status=statuses.append)
     assert worker == tmp_path / ("jp" + jp) / "bin/qwen3_asr_worker"
@@ -454,3 +455,19 @@ def test_silence_gate_preserves_quiet_audible_speech_and_logs_drops(tmp_path, ca
         assert "rms=" in caplog.text and "peak=" in caplog.text
     finally:
         adapter.release()
+
+
+def test_qwen3_language_schema_visibility_and_options():
+    from plugins.asr_base import MULTILINGUAL_LANGUAGE_OPTIONS
+
+    schema = next(
+        tool["configSchema"]["properties"]
+        for tool in asr.TOOLS
+        if "configSchema" in tool
+    )
+    field = schema["qwen3_language"]
+    assert field["default"] == "auto"
+    assert field["scope"] == "shared"
+    assert field["x-show-when"] == {"asr_model": "qwen3-asr-q5"}
+    assert [opt["const"] for opt in field["oneOf"]] == list(MULTILINGUAL_LANGUAGE_OPTIONS)
+    assert schema["whisper_language"]["x-show-when"] == {"asr_model": "whisper-turbo-q5"}

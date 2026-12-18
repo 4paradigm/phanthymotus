@@ -8,7 +8,7 @@
 #   - Jetson Orin host running JetPack 5.1.1 with /usr/local/cuda-11.4 installed
 #   - Separately fetched cmake >= 3.18 binary (Ubuntu 20.04 ships cmake 3.16)
 #
-# Runs inside the perception JP5.1.1 Ubuntu 20.04 image and enforces a GLIBC <= 2.31
+# Runs inside the perception JP5.1.1 Ubuntu 20.04 image and enforces a GLIBC <= 2.29
 # ceiling (the published c2d880ab binary's actual max symbols via `readelf -V` are
 # GLIBC_2.29 / GLIBCXX_3.4.26, compatible with both JP5.1.1 and JP6.1).
 #

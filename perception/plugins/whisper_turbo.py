@@ -5,7 +5,7 @@ import ctypes.util
 import os
 
 from plugins.asr_base import (
-    MULTILINGUAL_LANGUAGE_OPTIONS as LANGUAGE_OPTIONS,
+    MULTILINGUAL_LANGUAGE_OPTIONS,
     PersistentWorkerAdapter,
 )
 from utils.install_whisper_turbo import MODEL_FILE, ensure_release
@@ -53,7 +53,7 @@ class WhisperTurboAdapter(PersistentWorkerAdapter):
 
     def _parse_reply(self, reply, language):
         detected = str(reply.get("predicted_language") or "").strip().lower()
-        if detected == "auto" or detected not in LANGUAGE_OPTIONS:
+        if detected == "auto" or detected not in MULTILINGUAL_LANGUAGE_OPTIONS:
             detected = ""
         text = str(reply.get("raw_text") or "").strip()
         return text, detected
