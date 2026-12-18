@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 from types import SimpleNamespace
 import uuid
-from copy import deepcopy
+from copy import copy, deepcopy
 from array import array
 from concurrent.futures import Future, TimeoutError
 from contextlib import nullcontext
@@ -911,8 +911,9 @@ class RtabmapNode(Node):
         # Keep gyro search initialization out of native gravity/pose observations.
         # The native IMU converter uses a null local transform to mean absent.
         data.imu_local_transform.rotation.w = 0.
-        data.laser_scan = deepcopy(cloud)
         if self._raw_scan_input:
+            data.laser_scan = copy(cloud)
+            data.laser_scan.header = deepcopy(cloud.header)
             # Match pinned util3d::laserScanFromPointCloud's XYZ format while
             # preserving intensity, normals, colors and vendor fields on the wire.
             fields = {field.name: field.datatype for field in cloud.fields}
@@ -921,6 +922,8 @@ class RtabmapNode(Node):
             color = 'rgb' in fields or 'rgba' in fields
             data.laser_scan_format = 5 + 3 * normals + (1 if intensity else 2 if color else 0)
         else:
+            data.laser_scan = copy(cloud)
+            data.laser_scan.header = deepcopy(cloud.header)
             data.laser_scan.fields = [PointField(name=name, offset=i*4, datatype=7, count=1)
                                      for i, name in enumerate(('x', 'y', 'z'))]
             data.laser_scan.width, data.laser_scan.height = len(points), 1

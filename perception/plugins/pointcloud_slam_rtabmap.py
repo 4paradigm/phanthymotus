@@ -80,16 +80,16 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
             '--Grid/RayTracing', 'false',
             '--RGBD/ProximityBySpace', 'true',
             '--RGBD/ProximityOdomGuess', 'true',
-            '--RGBD/ProximityAngle', '180',
+            '--RGBD/ProximityAngle', '45',
             '--RGBD/ProximityMaxGraphDepth', '0',
-            '--RGBD/ProximityPathMaxNeighbors', '5',
-            '--RGBD/LocalRadius', '6.0',
-            '--RGBD/OptimizeMaxError', '3.0',
+            '--RGBD/ProximityPathMaxNeighbors', '2',
+            '--RGBD/LocalRadius', '3.5',
+            '--RGBD/OptimizeMaxError', '1.5',
             '--Optimizer/Strategy', '1' if g2o else '0',
         ]
         if has_rgb:
             cmd.extend([
-                '--Vis/MinInliers', '15',
+                '--Vis/MinInliers', '25',
                 '--Vis/MinDepth', '0.2',
                 '--Vis/MaxDepth', '4.5',
                 '--GFTT/MinDistance', '10',
@@ -212,7 +212,7 @@ def mapping_parameters(database_path, namespace, settings):
         # distort accurate visual-IMU odometry along corridors, while enabling
         # unlimited graph-depth proximity loop closure with multi-frame submaps.
         parameters.update({'Reg/Strategy': '2',
-                           'Vis/MinInliers': '15',
+                           'Vis/MinInliers': '25',
                            'Vis/MinDepth': '0.2',
                            'Vis/MaxDepth': '4.5',
                            'GFTT/MinDistance': '10',
@@ -220,11 +220,12 @@ def mapping_parameters(database_path, namespace, settings):
                            'Rtabmap/DetectionRate': '2',
                            'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
-                           'RGBD/OptimizeMaxError': '3.0',
+                           'RGBD/OptimizeMaxError': '1.5',
                            'RGBD/ProximityOdomGuess': 'true',
+                           'RGBD/ProximityAngle': '45',
                            'RGBD/ProximityMaxGraphDepth': '0',
-                           'RGBD/ProximityPathMaxNeighbors': '5',
-                           'RGBD/LocalRadius': '6.0',
+                           'RGBD/ProximityPathMaxNeighbors': '2',
+                           'RGBD/LocalRadius': '3.5',
                            'Grid/RangeMax': '0'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
