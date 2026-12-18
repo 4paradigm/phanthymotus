@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -109,7 +110,7 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
         extractions.append(command)
         Path(command[-1]).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(downloads, "urlopen", open_url)
-    monkeypatch.setattr(install.subprocess, "run", extract)
+    monkeypatch.setattr(subprocess, "run", extract)
     worker = install.ensure_release(tmp_path, jp)
     assert worker == tmp_path / ("jp" + jp) / "bin/whisper_turbo_worker"
     assert worker.stat().st_mode & 0o111
@@ -155,7 +156,7 @@ def test_drive_os_runtime_comes_from_cos_and_model_from_the_release(tmp_path, mo
         path = parts.path.lstrip("/")
         return io.BytesIO(ours[path] if parts.hostname == "dos70.test" else blobs[path])
     monkeypatch.setattr(downloads, "urlopen", open_url)
-    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: pytest.fail("no CUDA debs on dos70"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("no CUDA debs on dos70"))
     worker = install.ensure_release(tmp_path, "dos70")
     assert worker == tmp_path / "dos70/bin/whisper_turbo_worker"
     assert worker.read_bytes() == b"worker for sm_101" and worker.stat().st_mode & 0o111

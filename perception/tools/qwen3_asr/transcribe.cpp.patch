@@ -1,0 +1,185 @@
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -557,7 +557,7 @@
+             if (ncopies % warp_size == 0 || c < ncopies) {
+                 const int row = min(row0 + i, nrows_x - 1);
+                 const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
+-                if constexpr (unaligned) {
++                if (unaligned) {
+                     const int off = (uintptr_t) src % 16;
+                     if (16*ic < off + nunits_stage*unit_size) {
+                         cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
+--- a/src/arch/qwen3_asr/model.cpp
++++ b/src/arch/qwen3_asr/model.cpp
+@@ -840,6 +840,15 @@
+         return st;
+     }
+     build_prompt_tokens(cm->hparams, cm->chat_tokens, T_enc, system_ids, lang_prefix_ptr, prompt_ids, audio_positions);
++    const bool fast_lid = (lang_prefix_ptr == nullptr) && transcribe::env::flag("QWEN3_FAST_LID");
++    const bool lid8_on  = (lang_prefix_ptr == nullptr) && transcribe::env::flag("QWEN3_LID8");
++    int32_t    lang_word_id = -1;
++    if (fast_lid) {
++        lang_word_id = cm->tok.find("language");
++        if (lang_word_id >= 0) {
++            prompt_ids.push_back(lang_word_id);
++        }
++    }
+     const int T_prompt   = static_cast<int>(prompt_ids.size());
+     const int prefix_len = audio_positions.empty() ? 0 : static_cast<int>(audio_positions.front());
+     const int suffix_len = T_prompt - prefix_len - T_enc;
+@@ -864,7 +873,14 @@
+     // hold prompt + decode budget, rounded up to a power of two (the step
+     // graph's flash-attn path wants pow2 attention width). A pre-allocated
+     // smaller cache is freed and re-allocated.
+-    int want_n_ctx = 1024;
++    int min_kv_floor = 1024;
++    if (const char * mkv = std::getenv("QWEN3_MIN_KV"); mkv && mkv[0]) {
++        const int v = std::atoi(mkv);
++        if (v == 128 || v == 256 || v == 512 || v == 1024 || v == 2048) {
++            min_kv_floor = v;
++        }
++    }
++    int want_n_ctx = min_kv_floor;
+     while (want_n_ctx < T_prompt + max_new) {
+         want_n_ctx *= 2;
+     }
+@@ -989,8 +1005,61 @@
+     };
+ 
+     std::vector<int32_t> generated_ids;
+-    int32_t              next_tok = argmax(logits);
+-    generated_ids.push_back(next_tok);
++    int32_t              next_tok = 0;
++    bool                 none_speech_early = false;
++    if (fast_lid && lang_word_id >= 0) {
++        generated_ids.push_back(lang_word_id);
++        if (lid8_on) {
++            // 8 supported languages (zh,en,ja,th,fr,de,es,ru) + None(2240)
++            static constexpr int32_t k_lid_tids[9] = { 8453, 6364, 10769, 26392, 8585, 5938, 15154, 8522, 2240 };
++            float en_scale  = 0.25f;
++            float en_min_p2 = 0.10f;
++            if (const char * es = std::getenv("QWEN3_EN_SCALE"); es && es[0]) en_scale = std::atof(es);
++            if (const char * ep = std::getenv("QWEN3_EN_MIN_P2"); ep && ep[0]) en_min_p2 = std::atof(ep);
++            float max_l = -1e30f;
++            for (int32_t tid : k_lid_tids) {
++                if (tid < vocab && logits[tid] > max_l) max_l = logits[tid];
++            }
++            float probs[9] = {};
++            float sum_e    = 0.0f;
++            for (int j = 0; j < 9; ++j) {
++                probs[j] = (k_lid_tids[j] < vocab) ? std::exp(logits[k_lid_tids[j]] - max_l) : 0.0f;
++                sum_e += probs[j];
++            }
++            float max_non_en = 0.0f;
++            for (int j = 0; j < 9; ++j) {
++                probs[j] /= std::max(1e-12f, sum_e);
++                if (k_lid_tids[j] != 6364 && k_lid_tids[j] != 2240 && probs[j] > max_non_en) {
++                    max_non_en = probs[j];
++                }
++            }
++            float   best_v = -1e30f;
++            int32_t best_t = k_lid_tids[0];
++            for (int j = 0; j < 9; ++j) {
++                const int32_t tid = k_lid_tids[j];
++                if (tid >= vocab) continue;
++                float v = logits[tid];
++                if (tid == 6364 && en_scale < 1.0f && max_non_en >= en_min_p2) {
++                    v += std::log(std::max(1e-6f, en_scale));
++                }
++                if (v > best_v) {
++                    best_v = v;
++                    best_t = tid;
++                }
++            }
++            next_tok = best_t;
++        } else {
++            next_tok = argmax(logits);
++        }
++        generated_ids.push_back(next_tok);
++        if (next_tok == 2240) {
++            none_speech_early = true;
++            next_tok          = cm->hparams.eos_token_id;
++        }
++    } else {
++        next_tok = argmax(logits);
++        generated_ids.push_back(next_tok);
++    }
+     t_prefill_logits_us = ggml_time_us() - t_prefill_logits_start;
+ 
+     // Step loop.
+@@ -1001,7 +1070,7 @@
+     // workload (T_prompt written + up to max_new generated). Metal's flash-attn
+     // kernels dispatch ~30% faster (M4 Max) when K/V ne[1] is a power of 2, so
+     // round up; floor of 1024 (smaller just hits the slow-misaligned branch).
+-    int max_n_kv = 1024;
++    int max_n_kv = min_kv_floor;
+     while (max_n_kv < T_prompt + max_new) {
+         max_n_kv *= 2;
+     }
+@@ -1046,13 +1115,17 @@
+     const ggml_fp16_t        mask_neg_inf = ggml_fp32_to_fp16(-INFINITY);
+     std::vector<ggml_fp16_t> step_mask(max_n_kv, mask_neg_inf);
+ 
++    // Qwen3-ASR uses BOTH <|im_end|> (eos_id=151645) and <|endoftext|> (151643) as EOS/silence stop.
++    const int32_t eot_id = 151643;
++    auto is_stop_tok = [&](int32_t tok) { return tok == eos_id || tok == eot_id; };
++
+     // Per-step timers.
+     int64_t       t_step_set_us     = 0;
+     int64_t       t_step_comp_us    = 0;
+     int64_t       t_step_get_us     = 0;
+     const int64_t t_step_loop_start = ggml_time_us();
+     bool          repeating         = false;
+-    while (next_tok != eos_id && static_cast<int32_t>(generated_ids.size()) < max_new && cur_past + 1 <= max_n_kv) {
++    while (!is_stop_tok(next_tok) && static_cast<int32_t>(generated_ids.size()) < max_new && cur_past + 1 <= max_n_kv) {
+         const int64_t t_set0 = ggml_time_us();
+ 
+         ggml_backend_tensor_set(sb.input_id_in, &next_tok, 0, sizeof(int32_t));
+@@ -1089,7 +1162,7 @@
+         cc->kv_cache.n    = cur_past + 1;
+         cc->kv_cache.head = cur_past + 1;
+         t_step_get_us += ggml_time_us() - t_comp1;
+-        if (next_tok != eos_id && transcribe::stop_on_repetition(generated_ids, "qwen3_asr run")) {
++        if (!is_stop_tok(next_tok) && transcribe::stop_on_repetition(generated_ids, "qwen3_asr run")) {
+             cc->mark_repetition_stop();
+             repeating = true;
+             break;
+@@ -1101,7 +1174,7 @@
+     // Decode stopped at EOS (complete) or the generation budget / context width
+     // (truncated). Surface the latter via transcribe_was_truncated() + WARN; a
+     // repetition stop has already done both.
+-    if (!repeating && next_tok != eos_id) {
++    if (!repeating && !is_stop_tok(next_tok)) {
+         cc->was_truncated = true;
+         transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                             "qwen3_asr run: output truncated at %d tokens — decode reached the "
+@@ -1118,8 +1191,8 @@
+     int64_t t_step_build_us = t_step_build_once_us;
+     int64_t t_step_alloc_us = 0;
+ 
+-    // Strip trailing EOS if present (match the reference transcript).
+-    if (!generated_ids.empty() && generated_ids.back() == eos_id) {
++    // Strip trailing EOS / EOT if present (match the reference transcript).
++    if (!generated_ids.empty() && is_stop_tok(generated_ids.back())) {
+         generated_ids.pop_back();
+     }
+ 
+@@ -1132,7 +1205,10 @@
+     // (strip prefix); forced emits "text" (we already seeded the prefix). The
+     // split is unconditional — absent prefix leaves transcript_text = raw_text.
+     std::string transcript_text = raw_text;
+-    if (auto sep = raw_text.find("<asr_text>"); sep != std::string::npos) {
++    if (none_speech_early) {
++        transcript_text.clear();
++        cc->detected_language.clear();
++    } else if (auto sep = raw_text.find("<asr_text>"); sep != std::string::npos) {
+         // Auto-detect path: surface the model-picked language name as
+         // detected_language (reverse-mapped to BCP-47), but only when the
+         // caller did NOT supply a hint (the field reports what the model told
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -9,3 +9,4 @@
+ add_subdirectory(hello)
+ add_subdirectory(hello_stream)
+ add_subdirectory(turn_live)
++add_subdirectory(fast_worker)
