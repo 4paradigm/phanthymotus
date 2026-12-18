@@ -462,6 +462,14 @@ plugins:
     max_search_pixels: 4000000
     image_roots: ["/models", "/tmp", "/work"]
 
+  # 坐标网格：仅按请求返回带原图刻度的 JPEG。
+  visual_grid:
+    enabled: true
+    window_s: 1.0
+    max_image_bytes: 67108864
+    max_image_pixels: 60000000
+    image_roots: ["/models", "/tmp", "/work"]
+
   aruco:
     enabled: true
     dictionary: DICT_4X4_50

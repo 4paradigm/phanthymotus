@@ -13,6 +13,7 @@ perception/main.py — Perception Stack bundle 统一入口。
   ocr              文字识别（RapidOCR + TensorRT）
   barcode          扫码（zxing-cpp，二维码/条形码，零模型，按需识别）
   button_locator   遥控器按键定位（模板匹配或高对比轮廓，按需返回图像坐标）
+  visual_grid      按需返回带原图坐标刻度的 JPEG，供视觉模型读点
   aruco            ArUco 定位（相机光学坐标系位姿，可选监控叠加图）
   table_db         表格数据库（导入 xlsx/csv，增删改查与计数，SQLite，只用标准库）
   pose             人体关键点与动作分类（COCO-17 + TensorRT，动作为几何规则）
@@ -296,6 +297,14 @@ class PerceptionBundle:
                 log.info("ButtonLocatorPlugin loaded")
             except Exception:
                 log.exception("ButtonLocatorPlugin failed to load; continuing without it")
+
+        if plugins_cfg.get("visual_grid", {}).get("enabled", False):
+            try:
+                from plugins.visual_grid import VisualGridPlugin
+                self._plugins.append(VisualGridPlugin(plugins_cfg["visual_grid"], executor))
+                log.info("VisualGridPlugin loaded")
+            except Exception:
+                log.exception("VisualGridPlugin failed to load; continuing without it")
 
         if plugins_cfg.get("aruco", {}).get("enabled", False):
             from plugins.aruco import ArucoPlugin
@@ -631,12 +640,25 @@ def make_handler():
                         else:
                             err(-32601, f"Unknown tool: {name}")
                     else:
+                        images = []
+                        if isinstance(result, dict) and "_mcp_images" in result:
+                            result = result.copy()
+                            images = result.pop("_mcp_images")
+                        text = json.dumps(result)
                         if not is_info:
                             if music_call:
                                 log.info("[mcp] phanthy_music result received (payload omitted)")
                             else:
-                                log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                                log.info(f"[mcp] tools/call result: {text[:200]}")
+                        content = [{"type": "text", "text": text}]
+                        if isinstance(images, list):
+                            for img in images:
+                                if (isinstance(img, dict) and isinstance(img.get("mimeType"), str)
+                                        and img["mimeType"].startswith("image/")
+                                        and isinstance(img.get("data"), str) and img["data"]):
+                                    content.append({"type": "image", "mimeType": img["mimeType"],
+                                                    "data": img["data"]})
+                        ok({"content": content})
                 else:
                     err(-32601, f"Method not found: {method}")
             except BrokenPipeError:

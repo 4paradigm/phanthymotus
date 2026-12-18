@@ -4586,6 +4586,17 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
 未找到是正常业务结果，`ok=false` 表示输入或读取失败。反光、遮挡、俯仰变化或多个相同遥控器
 可能导致误识；零样本模式只认外观和方位，不能辨别 A/B 字符。
 
+## 全图坐标网格 (`visual_grid`)
+
+`capture_by_photo` 读取白名单内的 `image_path`；相机接线并 `start` 后，`capture_by_stream`
+取最新一帧（`window_s` 默认 1 秒，过期返回 `no_frames`）。结果是 MCP 内联 JPEG 和坐标说明，
+不识别目标、不执行动作。先看全图，再传全图比例 `roi=[左,上,右,下]` 放大局部，宽高至少 0.02。
+
+顶部 X、左侧 Y 始终是**原图**刻度。默认 `pm1` 可直接读作 TRON2 的 `point_x, point_y`
+（`2*u/W-1, 2*v/H-1`）；也可选 `norm01` 或 `pixel`。`grid_lines` 指定期望密度（默认 8），
+小图按 `upscale_max_px`（默认 768）最多放大 4 倍，大图长边最多保留 1280 像素。
+`crop_pixels` 为原图左闭右开边界，`rendered_size` 包含标尺，勿用渲染图尺寸换算坐标。
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one
