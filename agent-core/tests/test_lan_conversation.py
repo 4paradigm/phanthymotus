@@ -1,6 +1,8 @@
 """Two robot LAN conversations, without hardware or a model."""
 import asyncio
+import contextlib
 import importlib
+import io
 import json
 import os
 import pathlib
@@ -20,6 +22,7 @@ from channel.adapters import lan
 from channel.manager import ChannelManager
 from event.llm import _lan_channel_tool_allowed
 
+event_llm = importlib.import_module('event.llm')
 skills = importlib.import_module('event.skills')
 
 
@@ -222,6 +225,38 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
                 error = await manager.send_to_channel('a-channel', peer='Commander', text='x', **kwargs)
                 self.assertTrue(error.startswith('Error'))
                 send.assert_not_awaited()
+
+    async def test_control_characters_preserved_in_payload_and_escaped_in_logs(self):
+        raw = 'ping\x00\nline2\r\x1b[31mred\x1b[0m' + ('A' * 300)
+        accepted, reason = await self.a.accept('robot-a', {'message_id': 'ctrl', 'text': raw})
+        self.assertTrue(accepted, reason)
+        msg = self.inbound.call_args.args[0]
+        # Raw text stays intact in the payload handed to the model.
+        self.assertEqual(msg.text, raw)
+
+        class _StopAfterLog(Exception):
+            pass
+
+        agent = event_llm.Event.__new__(event_llm.Event)
+        agent._desktop_tools = mock.MagicMock()
+        agent._subagent_mgr = None
+        buf = io.StringIO()
+        trigger = {'source': 'a-channel', 'text': msg.text, '_lan_peer_ids': ['robot-a']}
+        with contextlib.redirect_stdout(buf), \
+             mock.patch.object(event_llm, 'push_event', side_effect=_StopAfterLog):
+            with self.assertRaises(_StopAfterLog):
+                await agent._one_turn(trigger)
+        logged = buf.getvalue()
+        self.assertIn('[decision] received event:', logged)
+        self.assertIn(r'ping\x00\nline2\r\x1b[31mred\x1b[0m', logged)
+        self.assertNotIn('\x00', logged)
+        self.assertNotIn('\x1b', logged)
+        self.assertNotIn('\r', logged)
+        self.assertEqual(len(logged.splitlines()), 1)
+        # Bounded even when input is all control characters.
+        bounded = event_llm._safe_log_text('\x00' * 300, 200)
+        self.assertLessEqual(len(bounded), 200)
+        self.assertNotIn('\x00', bounded)
 
 
 class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):

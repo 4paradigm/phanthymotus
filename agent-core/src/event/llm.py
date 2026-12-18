@@ -83,6 +83,16 @@ def _decoded_json(value):
     return parsed if isinstance(parsed, (dict, list)) else value
 
 
+def _safe_log_text(text: object, limit: int = 200) -> str:
+    """Escape control characters and cap length before printing untrusted text."""
+    raw = text if isinstance(text, str) else str(text or '')
+    escaped = ''.join(
+        ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
+        for ch in raw[:limit]
+    )
+    return escaped[:limit]
+
+
 def _tool_content(result):
     """一个 tool role 消息的 `content`，保证是服务端收得下的形状。
 
@@ -2758,7 +2768,7 @@ class Event:
 
         # Log incoming event
         _urgent_tag = ' [URGENT]' if trigger_event.get('_urgent') else ''
-        print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={trigger_event.get("text", "")[:300]}')
+        print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={_safe_log_text(trigger_event.get("text", ""), 200)}')
 
         # Fire on_thinking hook (non-blocking LED feedback etc.)
         import hooks
@@ -2934,7 +2944,10 @@ class Event:
             tool_count = len(all_tool_list)
             # Estimate prompt size (rough: 1 token ≈ 3 chars for CJK)
             prompt_chars = sum(len(m.get('content') or '') for m in messages)
-            last_user = next((m.get('content', '')[:200] for m in reversed(messages) if m.get('role') == 'user'), '')
+            last_user = _safe_log_text(
+                next((m.get('content', '') for m in reversed(messages) if m.get('role') == 'user'), ''),
+                200,
+            )
             print(f'[decision] llm request: round={round_idx} messages={msg_count} tools={tool_count} ~chars={prompt_chars} last_user={last_user}')
 
             # ── 调用 LLM（含上下文溢出恢复 + 取消检查）──────────────────────

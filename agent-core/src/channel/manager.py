@@ -968,8 +968,9 @@ class ChannelManager:
         elif not source_message_id:
             return (
                 'Error: missing source_message_id; no message was sent.\n'
-                'Cause: replies need the exact triggering message; proactive bot messages need '
-                'trusted_bot_id.'
+                'Cause: replies need the exact triggering message_id as source_message_id. '
+                'For a proactive LAN message, set peer to the paired robot name or ID; '
+                'for a proactive Feishu bot message, set trusted_bot_id.'
             )
         else:
             all_messages = config.main.get('channel_message_contexts', {})
