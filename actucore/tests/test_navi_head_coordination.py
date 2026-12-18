@@ -15,11 +15,34 @@ ACTUCORE = Path(__file__).resolve().parents[1]
 if str(ACTUCORE) not in sys.path:
     sys.path.insert(0, str(ACTUCORE))
 
+from plugins.navi import lidar as lidar_mod  # noqa: E402
 from plugins.navi import plugin as navi_plugin  # noqa: E402
 from plugins.navi import policy as P  # noqa: E402
 from plugins.navi.track import Track  # noqa: E402
 from test_navi_card import _FakeNode, _card  # noqa: E402
 from test_navi_rotate_to import _head_servo_descriptor, _loco_servo_descriptor  # noqa: E402
+
+
+# A verified `motus.scan/1` declaration for a scanner already in base_link.
+BASE_SCAN = {
+    "schema": "motus.scan/1",
+    "frame_id": "base_link",
+    "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk"},
+}
+
+
+def polar_cloud(angles, distances) -> bytes:
+    """Pack polar returns (angle left-positive, metres) as `sensor/pointcloud` bytes."""
+    import struct
+    pts = [(d * math.cos(a), d * math.sin(a), 0.0) for a, d in zip(angles, distances)]
+    return struct.pack("<II", 12, len(pts)) + b"".join(struct.pack("<fff", *p) for p in pts)
+
+
+def ring_scan(distance: float, n: int = 360):
+    """A verified, evenly spaced 360-degree scan parsed into base_link points."""
+    angles = [-math.pi + i * 2 * math.pi / n for i in range(n)]
+    return lidar_mod.parse_pointcloud(polar_cloud(angles, [distance] * n),
+                                      scan_interface=BASE_SCAN)
 
 
 def _mount_for(yaw_left_rad: float = 0.0, pitch_down_rad: float = math.radians(29.35)) -> np.ndarray:
@@ -610,10 +633,7 @@ def test_vor_gating_odom_and_blind_no_counter_rotation():
 
 
 def test_lidar_glitch_single_point_frame_is_ignored():
-    """A 1-point Slamtec glitch frame must not overwrite a fresh valid LiDAR scan."""
-    import json
-    import time
-    from types import SimpleNamespace
+    """A 1-point glitch frame must not overwrite a fresh valid LiDAR scan."""
     from plugins.navi.plugin import NaviPlugin
 
     plugin = NaviPlugin.__new__(NaviPlugin)
@@ -623,17 +643,10 @@ def test_lidar_glitch_single_point_frame_is_ignored():
     plugin._lidar_points = None
     plugin._lidar_meta = {}
     plugin._lidar_ms = 0
+    plugin._lidar_scan_interface = BASE_SCAN
 
     angles = [i * (2 * math.pi / 36) for i in range(36)]
-    scan_if = {
-        "schema": "motus.scan/1",
-        "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis"},
-    }
-    good = {
-        "scan_interface": scan_if,
-        "laser_points": [{"angle": a, "distance": 2.0, "valid": True} for a in angles],
-    }
-    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(good)))
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=polar_cloud(angles, [2.0] * 36)))
     assert plugin._lidar_points is not None
     assert len(plugin._lidar_points) >= 30
     prev_pts = plugin._lidar_points
@@ -642,20 +655,15 @@ def test_lidar_glitch_single_point_frame_is_ignored():
     # Now inject a 1-point sparse scan 50 ms later -> must preserve the full
     # previous ring AND conservatively merge the newly closer 1.5 m return
     # without refreshing _lidar_ms.
-    glitch = {
-        "scan_interface": scan_if,
-        "laser_points": [{"angle": 0.0, "distance": 1.5, "valid": True}],
-    }
-    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(glitch)))
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=polar_cloud([0.0], [1.5])))
     assert len(plugin._lidar_points) == len(prev_pts) + 1
     assert any(math.isclose(f, 1.5, abs_tol=1e-4) and math.isclose(r, 0.0, abs_tol=1e-4)
                for f, r in plugin._lidar_points)
     assert plugin._lidar_ms == prev_ms
 
     # An empty 0-point glitch frame keeps the retained scan untouched.
-    empty_glitch = {"scan_interface": scan_if, "laser_points": []}
     before_empty = plugin._lidar_points
-    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(empty_glitch)))
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=polar_cloud([], [])))
     assert plugin._lidar_points is before_empty
     assert plugin._lidar_ms == prev_ms
 
@@ -843,10 +851,7 @@ def test_live_head_mount_vor_saturation_fov_arrival_and_lidar_hold(monkeypatch):
     assert -0.26 <= h_arr.desired_yaw_rad < -0.10
 
     # 4) LiDAR forward-coverage hold across a 1-frame doorway ray gap in a 360-deg scan.
-    full_scan, meta = lidar_mod.parse_scan({
-        "frame_id": "base_link", "angle_min": -math.pi,
-        "angle_increment": math.pi / 180.0, "ranges": [2.0] * 360,
-    })
+    full_scan, meta = ring_scan(2.0)
     st_lidar = P.State(target="chair")
     depth_ok = {
         "source_ms": 1000, "map": np.full((60, 80), 3.0, dtype=np.float32),
@@ -857,32 +862,6 @@ def test_live_head_mount_vor_saturation_fov_arrival_and_lidar_hold(monkeypatch):
     gapped = full_scan[np.abs(np.arctan2(full_scan[:, 1], full_scan[:, 0]) - 0.12) > 0.14]
     depth_gap = dict(depth_ok, lidar_points=gapped)
     assert P._lidar_guards_front(depth_gap, cfg, st_lidar, 0.1) is True
-
-    # 5) Duplicate LiDAR stamp_ms must not refresh _lidar_ms.
-    clock = [1000.0]
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: clock[0])
-    plugin = NaviPlugin.__new__(NaviPlugin)
-    plugin._obs_lock = __import__("threading").Lock()
-    plugin._node = None
-    plugin._config = P.Config()
-    plugin._lidar_points = None
-    plugin._lidar_meta = {}
-    plugin._lidar_ms = 0
-    plugin._lidar_source_ms = None
-    scan_msg = {
-        "stamp_ms": 5000,
-        "frame_id": "base_link",
-        "laser_points": [{"angle": i * 0.2, "distance": 2.0, "valid": True} for i in range(12)],
-    }
-    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(scan_msg)))
-    assert plugin._lidar_ms == 1000000
-    clock[0] = 1000.3
-    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(scan_msg)))  # duplicate stamp_ms=5000
-    assert plugin._lidar_ms == 1000000
-
-
-
-
 
 
 def test_searching_candidate_locks_head_gaze_instead_of_recentering():

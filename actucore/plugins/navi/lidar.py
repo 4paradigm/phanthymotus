@@ -1,4 +1,9 @@
-"""2D LiDAR scan parsing and `base_link` projection for `navi`.
+"""2D LiDAR point-cloud parsing and `base_link` projection for `navi`.
+
+Input is the generic `sensor/pointcloud` binary layout plus an optional
+`motus.scan/1` declaration (spec: `phanthymotus-driver/README_dev.md`
+§ LiDAR Scans). Vendor scan formats are
+the driver's business: a driver converts its native scan into this layout.
 
 ROS-free pure NumPy module so scan decoding, mount transforms, chassis
 self-filtering, and angular downsampling can be unit-tested offline.
@@ -20,58 +25,6 @@ DEFAULT_SELF_FILTER_BOX = {
     "rear": 0.30,
     "half_width": 0.28,
 }
-
-
-def _extract_polar(payload: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Return `(angles_rad, distances_m)` from Slamtec or ROS LaserScan JSON."""
-    if not isinstance(payload, dict):
-        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-
-    # 1. Slamtec format: {"laser_points": [{"angle": rad, "distance": m, "valid": bool}, ...]}
-    pts = payload.get("laser_points")
-    if pts is None and isinstance(payload.get("data"), list):
-        pts = payload.get("data")
-    if isinstance(pts, list) and pts:
-        angles = []
-        dists = []
-        for item in pts:
-            if not isinstance(item, dict):
-                continue
-            if item.get("valid") is False:
-                continue
-            ang = item.get("angle")
-            dist = item.get("distance")
-            if (isinstance(ang, bool) or isinstance(dist, bool)
-                    or not isinstance(ang, (int, float))
-                    or not isinstance(dist, (int, float))):
-                continue
-            a, d = float(ang), float(dist)
-            if math.isfinite(a) and math.isfinite(d) and d > 0.0:
-                angles.append(a)
-                dists.append(d)
-        return np.asarray(angles, dtype=np.float64), np.asarray(dists, dtype=np.float64)
-
-    # 2. Standard ROS LaserScan JSON: {"angle_min": ..., "angle_increment": ..., "ranges": [...]}
-    ranges = payload.get("ranges")
-    angle_min = payload.get("angle_min")
-    angle_inc = payload.get("angle_increment")
-    if (isinstance(ranges, list) and ranges
-            and isinstance(angle_min, (int, float)) and not isinstance(angle_min, bool)
-            and isinstance(angle_inc, (int, float)) and not isinstance(angle_inc, bool)):
-        raw_d = np.array(
-            [float(r) if (isinstance(r, (int, float)) and not isinstance(r, bool)) else np.nan
-             for r in ranges],
-            dtype=np.float64,
-        )
-        raw_a = float(angle_min) + np.arange(len(ranges), dtype=np.float64) * float(angle_inc)
-        valid = np.isfinite(raw_d) & np.isfinite(raw_a) & (raw_d > 0.0)
-        for name, op in (("range_min", np.greater_equal), ("range_max", np.less_equal)):
-            bound = payload.get(name)
-            if type(bound) in (int, float) and math.isfinite(bound):
-                valid &= op(raw_d, bound)
-        return raw_a[valid], raw_d[valid]
-
-    return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
 
 def _filter_and_bin(
@@ -139,13 +92,15 @@ def _filter_and_bin(
     }
 
 
-_VERIFIED_MOUNT_SOURCES = ("measured", "slamtec_chassis", "chassis_sdk", "vendor-spec", "urdf")
+# Generic provenance names only. A producer states *how* its mount was obtained;
+# navi must not learn any vendor's name to trust it.
+_VERIFIED_MOUNT_SOURCES = ("measured", "chassis_sdk", "vendor-spec", "urdf")
 
 
-def _parse_scan_interface(iface: dict | None, *, frame_id: str | None = None):
+def _parse_scan_interface(iface: dict | None):
     """Extract `(mx, my, myaw, verified_mount, frame_id, self_box)` from a `motus.scan/1` dict."""
     iface = iface if isinstance(iface, dict) else {}
-    eff_frame = iface.get("frame_id") or frame_id or ""
+    eff_frame = iface.get("frame_id") or ""
     mount = iface.get("mount_to_base") if isinstance(iface.get("mount_to_base"), dict) else {}
     mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
     my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
@@ -158,38 +113,6 @@ def _parse_scan_interface(iface: dict | None, *, frame_id: str | None = None):
     ) or (not mount and eff_frame in ("base_link", "base_footprint"))
     box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else None
     return mx, my, myaw, verified_mount, eff_frame, box
-
-
-def parse_scan(
-    payload: dict,
-    *,
-    max_range_m: float = 6.0,
-    min_range_m: float = 0.05,
-    default_self_box: dict | None = None,
-    bin_deg: float = 2.0,
-) -> tuple[np.ndarray, dict]:
-    """Parse a 2D scan JSON payload into `base_link` `[forward_m, right_m]` points.
-
-    Returns `(points_Nx2, meta)`.
-    """
-    empty = np.empty((0, 2), dtype=np.float64)
-    angles, dists = _extract_polar(payload)
-    raw_count = int(dists.size)
-    if raw_count == 0:
-        return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
-
-    iface = payload.get("scan_interface") if isinstance(payload, dict) else None
-    frame_id = payload.get("frame_id") if isinstance(payload, dict) else None
-    mx, my, myaw, verified_mount, _, box = _parse_scan_interface(iface, frame_id=frame_id)
-    ang_base = angles + myaw
-    forward = mx + dists * np.cos(ang_base)
-    right = -(my + dists * np.sin(ang_base))
-    return _filter_and_bin(
-        forward, right, dists,
-        raw_count=raw_count, verified_mount=verified_mount,
-        max_range_m=max_range_m, min_range_m=min_range_m,
-        box=box if box is not None else default_self_box, bin_deg=bin_deg,
-    )
 
 
 def parse_pointcloud(

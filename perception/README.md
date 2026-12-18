@@ -612,6 +612,24 @@ vs 0.021 ms per chunk, which was the single largest cost in this callback.
 `plugins/tts.py` and every mic driver in `phanthymotus-driver` still write
 `list(...)` and can have the same saving.
 
+### `<output>/robot_voice`: when the robot is audible, for ASR
+
+The card publishes `std_msgs/String` JSON on `<output topic>/robot_voice`, only
+on transitions (and `speech: false` once at start and on stop):
+
+    {"speech": true|false, "t": <mic-clock epoch seconds>}
+
+`t` is in **microphone** clock. Start = the reference chunk's stamp plus the
+measured delay (the bare stamp before one is measured — early, never late);
+end = the mute window's end, reference end + `_tail_s()`, declared once a
+microphone chunk's stamp reaches it. That window is maintained whether or not
+`mute_while_talking` is on — with the mute on it is exactly what is muted.
+RELIABLE QoS: unlike an audio frame, a lost `speech: false` is never made up for.
+ASR's `asr_kws_dialogue` subscribes `<its audio input>/robot_voice` by
+convention (see § asr_kws_dialogue). The reference is still TTS only, so music
+is not robot voice here. `info().diagnostics` reports `robot_voice_speaking`,
+`robot_voice_last` and `robot_voice_transitions`.
+
 ---
 
 ## Model downloads: the two rules
@@ -827,6 +845,20 @@ listing only what its model has, and changing either reloads nothing. Adding a t
   the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
   business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
   audit-only by its own policy and is left out.
+- **Lexicon.** The archives' `frontend_lexicon.json` is no longer read. The frontend
+  takes `KOKORO_TRT_LEXICON` (`utils/model_downloader.py`) instead: one 1.5 MB file
+  for both engines and every platform line, on COS as
+  `kokoro-trt/frontend_lexicon-v<N>-<date>.json`, pinned by size and SHA256 and
+  downloaded to `<model_dir>/lexicon/`. It is pinned apart from the plans for two
+  reasons. It changes weekly and the plans do not, so in the archive every fix cost
+  each robot a ~320 MB download, and the six archives had drifted: v13 on JP6/JP5,
+  v17 on DRIVE OS. And it has to ship with `kokoro_trt_frontend.py`: v18's 4,213
+  terms take 67 ms per scan with the older regex frontend and 0.3 ms with the trie,
+  and its `jieba_phrases` are read only by the current frontend. To update it,
+  upload the new file under a new versioned name, verify a downloaded copy, and
+  change the pin in the same commit as any frontend change it needs. Currently v18
+  (lanxijiang/Kokoro-Multi-TRT-JP61 `v18_20261215`): 4,213 entries, 6,160 English
+  overrides, 5,414 Chinese readings, 1,786 jieba phrases and 412 units.
 - **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
   source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
   computes them from the acoustic stage's F0. The runtime recognises the variant by
@@ -2043,10 +2075,54 @@ place it is again the *only* remaining cause, and the log line
 
 ---
 
+## asr_kws_dialogue (唤醒后连续对话)
+
+A third `trigger_mode`. Everything `asr_kws` does, plus a **session**: after the
+wake word, or once the robot itself starts speaking, anyone may talk to the
+robot without the wake word until the session lapses. The clock is a pure,
+clock-injected class in `plugins/asr_dialogue.py`
+(`tests/test_asr_dialogue.py`); `plugins/asr.py` only feeds it and publishes.
+
+    deadline = last activity + dialogue_active_s     (default 20, 5–300)
+
+Activities: the wake word; any utterance accepted in the session, at its end
+(no speaker lock); the robot's voice going silent. While `robot_voice` says the
+robot is audible the session cannot expire. An utterance belongs to the session
+when its `audio_start_ts` is at or before the deadline; otherwise the session
+ends (`timeout`) and the utterance goes to `asr_background` exactly as in
+`asr_kws`. A wake word inside a session ends it (`rewake`) and opens a new one.
+
+| Config (shared) | Default | |
+|---|---|---|
+| `dialogue_active_s` | 20 | clamped to 5–300 |
+| `dialogue_open_on_robot_speech` | true | the robot starting to speak opens a session (`opened_by: robot_speech`), so it can be interrupted without the wake word |
+| `dialogue_wake_grace_ms` | 800 | a bare wake word waits this long: speech *starting* (pre-roll stripped) inside it is published as the wake utterance; otherwise `{"text": "【唤醒】", "wake_only": true, "kws_triggered": true}` |
+
+All three apply live. Changing `trigger_mode` or `asr_kws_keyword` (or the
+model) ends the session with reason `config`; stopping the card, `stop`.
+`asr_kws` itself is unchanged — a bare wake word there is still dropped.
+
+Topics, all by naming convention — nothing new to wire on the canvas:
+
+| Topic | Dir | Payload |
+|---|---|---|
+| `<input>/robot_voice` | in | from echo_cancellation, see § Echo Cancellation. Never arriving is fine: the session then runs on utterances alone, and `info().dialogue.robot_voice_note` says so |
+| `<asr>/dialogue_control` | in | `{"op": "end", "session_id"?}` — ends the session (`control`); a `session_id` that is not the current one is ignored. BEST_EFFORT reader |
+| `<asr>/asr_session` | out | `{"event": "start"\|"end", "session_id", "opened_by": "wake"\|"robot_speech", "reason" (end only: timeout\|control\|config\|stop\|rewake), "t"}`. RELIABLE |
+| `<asr>` | out | wake utterances: the usual payload with `kws_triggered: true` plus `session_id`, `session_opened_by`, `robot_speaking`. In-session non-wake: the same plus `dialogue: true`, `kws_triggered: false`, `priority: 1` |
+
+`robot_speaking` is true when the utterance's speech overlaps an interval in
+which `robot_voice` said the robot was audible. Expiry and the end of the grace
+are noticed by the worker's idle tick, with 1 s (grace: 0.3 s) of slack for
+VAD's onset latency; a VAD onset inside the window holds the session until its
+utterance is transcribed (bounded at 15 s), and the tick never runs while
+utterances are still queued — each is judged by its own start time.
+
 ## asr_kws and espeak
 
-`trigger_mode` has two values: `vad` (transcribe and forward everything) and
-`asr_kws` (forward only what follows a wake word). `asr_kws` is the default.
+`trigger_mode` has three values: `vad` (transcribe and forward everything),
+`asr_kws` (forward only what follows a wake word) and `asr_kws_dialogue`
+(`asr_kws` plus a session, see above). `asr_kws` is the default.
 
 There used to be a third, `kws`, which ran a second sherpa `KeywordSpotter` on
 the raw audio with its own zipformer bundle and its own `waiting_wake` state in
@@ -4486,6 +4562,56 @@ at the form rather than the schema (`web/js/sidebar.js`):
   this — it is read by a model, not shown in the form.
 
 
+## 直播推流 (`stream`)
+
+Wire a camera's `image/jpeg` output and a microphone's `audio/pcm-16k` output into the card.
+`start_stream` encodes both into one stream and pushes it to the URL entered on the card (protocol is inferred from the scheme):
+
+| scheme | outlet |
+| --- | --- |
+| `rtmp://` / `rtmps://` | a live platform (Bilibili, Douyu, Huya, YouTube, Twitch, SRS, etc.); the stream key belongs to the address |
+| `tcp://host:port` | MPEG-TS over TCP: this machine listens and a player opens `tcp://host:port`. RTSP is not offered — the ffmpeg in this image (4.4) has no listen mode in its rtsp *muxer* (`-h muxer=rtsp` lists no `rtsp_flags`), so it cannot serve one; measured on Q5 |
+
+The card has no settings modal (`configSchema` is omitted): `url`, `fps` (default 15), and `bitrate_kbps` (default 2500) are entered directly on the card for `start_stream`, and `stop_stream` stops streaming.
+
+Which input is the picture and which is the sound is decided from the ROS graph **by message
+type**, never by topic name or by wiring order — the canvas does not carry port order through
+to `start`, so any "first one is the camera" rule would be a coin flip.
+
+`info`, `stop_stream`, and error logs replace an RTMP URL's last path segment with `***` (a
+`tcp://host:port` has no key, and its port is what a viewer has to be told, so it is shown as
+entered), and the MCP call log omits this card's arguments entirely so stream keys never land
+on disk. Every action but `info` declares `readOnly: false`: `peer/tools.py` treats the whole
+perception layer as read-only to a `viewer` peer, which is true of ASR/TTS/OCR and false here,
+so without that declaration a viewer peer could start a stream to an address of its own
+choosing with no local LLM and no human in the path.
+
+Both pipes share one clock. Every tick writes the newest frame and exactly that tick's worth of
+PCM — the last frame is repeated when the camera is late, silence is padded when the microphone
+is late — so a clip's frame count matches its duration. Before launching ffmpeg, the card waits for a fresh frame (newer than 3 s); once live, a camera silent for `stall_timeout_s` (default 10 s) ends the stream and reports why.
+
+### 接口：谁进、谁出、什么格式
+
+| 方向 | 谁 | 内容 | 格式 |
+| --- | --- | --- | --- |
+| 入 | Core（画布解析连线后传 `start`） | 话题列表 | `input_topics: ["/cam","/mic"]` |
+| 入 | 相机卡 | 画面 | `image/jpeg`（`sensor_msgs/CompressedImage`） |
+| 入 | 麦克风卡 | 声音 | `audio/pcm-16k`（`audio_msgs/AudioChunk`） |
+| 入 | 人（卡面输入）/ Core | 推流地址、帧率、码率 | `start_stream` 参数：`url` / `fps` / `bitrate_kbps` |
+| 出 | 网络 | 直播流 | RTMP/FLV、MPEG-TS/TCP |
+| 出 | Core | 状态 | MCP JSON：`state`/`duration_s`/`frames`/`video_age_s`/`audio_age_s` |
+
+**没有 `topic_out`，这是有意的。** 它产出的是对外的连接，不是平台内的一条流；给它一个输出话题，
+就等于允许把它再接给别的卡，那是错的。
+
+### Measured
+
+Q5 (Orin NX), 848×480, `/nvidia_desktop/camera/rgb` + `/nvidia_desktop/mic/audio` at 15 fps:
+verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as well as cross-robot auto-discovery on UniXAI Panther. Input ages stayed between 0.01 s and 0.08 s.
+
+`ffmpeg` is already in this image (it is installed for the model decoders), so
+`Dockerfile.jetson` needs no change for this card.
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one
@@ -4666,7 +4792,11 @@ Three rules that follow, each with a reason:
 |-----------|--------------|--------|
 | Input (mic) | `/{namespace}/mic/audio` or `/{namespace}/ext_mic/{id}/audio` | `audio/pcm-16k` |
 | Output (ASR result) | `{input_topic}/asr` | `data/json` |
+| Output (ASR overheard) | `{input_topic}/asr_background` | `data/json` |
+| Output (ASR dialogue session) | `{input_topic}/asr/asr_session` | `data/json` |
+| Input (ASR dialogue control) | `{input_topic}/asr/dialogue_control` | `data/json` |
 | Output (echo_cancellation) | `{input_topic}/clean` | `audio/pcm-16k` |
+| Output (robot voice window) | `{input_topic}/clean/robot_voice` | `data/json` |
 | Output (vop) | `{input_topic}/objects` | `data/json` |
 | Output (visual_depth map) | `{input_topic}/visual_depth` | `image/depth-zlib` |
 | Output (visual_depth summary) | `{input_topic}/visual_depth_summary` | `data/json` |

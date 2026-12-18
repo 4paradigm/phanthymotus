@@ -19,29 +19,21 @@ from plugins.navi import lidar as lidar_mod  # noqa: E402
 from plugins.navi import plugin as navi_plugin  # noqa: E402
 from plugins.navi import policy as P  # noqa: E402
 from test_navi_card import _FakeNode, _card  # noqa: E402
-from test_navi_head_coordination import _mount_for  # noqa: E402
+from test_navi_head_coordination import BASE_SCAN, _mount_for, polar_cloud, ring_scan  # noqa: E402
 from test_navi_rotate_to import _head_servo_descriptor, _loco_servo_descriptor  # noqa: E402
 
 
-def test_parse_slamtec_scan_conventions_self_filter_and_binning():
-    payload = {
-        "stamp_ms": 1000,
-        "frame_id": "base_link",
-        "scan_interface": {
-            "schema": "motus.scan/1",
-            "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis"},
-            "self_filter_box": {"front": 0.30, "rear": 0.30, "half_width": 0.28},
-        },
-        "laser_points": [
-            {"angle": 0.0, "distance": 0.20, "valid": True},          # self-hit -> filtered
-            {"angle": 0.0, "distance": 1.50, "valid": True},          # forward -> (1.5, 0.0)
-            {"angle": -0.005, "distance": 2.50, "valid": True},       # same 2-deg bin, farther -> dropped
-            {"angle": math.pi / 2, "distance": 1.20, "valid": True},  # left -> (0.0, -1.2)
-            {"angle": -math.pi / 2, "distance": 1.00, "valid": True}, # right -> (0.0, +1.0)
-            {"angle": 0.5, "distance": 1.00, "valid": False},         # invalid -> dropped
-        ],
-    }
-    pts, meta = lidar_mod.parse_scan(payload)
+def test_parse_pointcloud_self_filter_and_binning():
+    angles = [0.0, 0.0, -0.005, math.pi / 2, -math.pi / 2]
+    distances = [
+        0.20,   # self-hit -> filtered
+        1.50,   # forward -> (1.5, 0.0)
+        2.50,   # same 2-deg bin, farther -> dropped
+        1.20,   # left -> (0.0, -1.2)
+        1.00,   # right -> (0.0, +1.0)
+    ]
+    iface = dict(BASE_SCAN, self_filter_box={"front": 0.30, "rear": 0.30, "half_width": 0.28})
+    pts, meta = lidar_mod.parse_pointcloud(polar_cloud(angles, distances), scan_interface=iface)
     assert meta["verified_mount"] is True
     assert pts.shape == (3, 2)
     # Forward point kept nearest (1.5 m, not 2.5 m).
@@ -53,24 +45,12 @@ def test_parse_slamtec_scan_conventions_self_filter_and_binning():
     assert np.any(np.isclose(pts[:, 1], 1.0, atol=1e-2))
 
 
-def test_parse_standard_ros_laserscan_json_with_mount_offset():
-    payload = {
-        "angle_min": -math.pi / 2,
-        "angle_increment": math.pi / 2,
-        "ranges": [1.0, 2.0, None],
-        "scan_interface": {
-            "schema": "motus.scan/1",
-            "mount_to_base": {"x": 0.10, "y": 0.0, "yaw": 0.0, "source": "measured"},
-            "self_filter_box": {"front": 0.2, "rear": 0.2, "half_width": 0.2},
-        },
-    }
-    pts, meta = lidar_mod.parse_scan(payload)
-    assert meta["verified_mount"] is True
-    assert pts.shape == (2, 2)
-    # Index 1 is angle=0 -> forward = 2.0 + 0.10 = 2.10 m.
-    fwd = pts[np.argmax(pts[:, 0])]
-    assert fwd[0] == pytest.approx(2.10, abs=1e-3)
-    assert fwd[1] == pytest.approx(0.0, abs=1e-3)
+def test_vendor_names_are_not_trusted_mount_sources():
+    cloud = polar_cloud([0.0], [1.5])
+    for source, verified in (("slamtec_chassis", False), ("chassis_sdk", True)):
+        iface = dict(BASE_SCAN, mount_to_base=dict(BASE_SCAN["mount_to_base"], source=source))
+        _, meta = lidar_mod.parse_pointcloud(cloud, scan_interface=iface)
+        assert meta["verified_mount"] is verified
 
 
 def test_mask_target_legs_keeps_side_obstacles():
@@ -92,13 +72,14 @@ def test_navi_binds_optional_lidar_and_stops_for_near_lidar_obstacle(monkeypatch
         "input_topics": [
             "/nvidia_desktop/camera/head/objects",
             "/nvidia_desktop/camera/head/visual_depth_summary",
-            "/nvidia_desktop/state/laser_scan",
+            "/nvidia_desktop/state/laser_scan/points",
         ],
+        "scan_info": {"/nvidia_desktop/state/laser_scan/points": BASE_SCAN},
         "control_interface": _loco_servo_descriptor(max_vx=0.3, max_wz=1.0),
     })
     assert started["state"] == "running", started
     inputs = {topic: cb for _, topic, cb, _ in node.subscription_details}
-    assert "/nvidia_desktop/state/laser_scan" in inputs
+    assert "/nvidia_desktop/state/laser_scan/points" in inputs
 
     assert card.dispatch("navi", {"action": "navigate_to", "target": "chair"})["state"] == "running"
 
@@ -111,10 +92,8 @@ def test_navi_binds_optional_lidar_and_stops_for_near_lidar_obstacle(monkeypatch
         inputs["/nvidia_desktop/camera/head/visual_depth_summary"](SimpleNamespace(data=json.dumps({
             "nearest_by_region": {"left": 3.0, "center": 3.0, "right": 3.0},
         })))
-        inputs["/nvidia_desktop/state/laser_scan"](SimpleNamespace(data=json.dumps({
-            "stamp_ms": int(now[0] * 1000),
-            "laser_points": [{"angle": 0.0, "distance": lidar_front_m, "valid": True}],
-        })))
+        inputs["/nvidia_desktop/state/laser_scan/points"](
+            SimpleNamespace(data=polar_cloud([0.0], [lidar_front_m])))
         return card.next_command()
 
     # Clear corridor -> robot walks forward.
@@ -142,10 +121,7 @@ def test_lidar_unlocks_wide_head_yaw_in_avoiding_and_forward_coverage():
 
     # In AVOIDING with fresh LiDAR, head_command allows wide gaze beyond 24 deg.
     state = P.State(target="person")
-    scan, meta = lidar_mod.parse_scan({
-        "frame_id": "base_link", "angle_min": -math.pi,
-        "angle_increment": math.pi / 180., "ranges": [2.] * 360,
-    })
+    scan, meta = ring_scan(2.)
     depth = {
         "body_from_optical": _mount_for(yaw_left_rad=math.radians(30.0)),
         "lidar_points": scan, "lidar_verified_mount": meta["verified_mount"],
@@ -213,8 +189,7 @@ def test_initial_search_checks_a_lidar_only_rear_obstacle():
 
 def test_wide_gaze_requires_measured_forward_coverage():
     yaw = math.radians(55.)
-    full, _ = lidar_mod.parse_scan({"frame_id": "base_link", "angle_min": -math.pi,
-                                    "angle_increment": math.pi/180., "ranges": [2.] * 360})
+    full, _ = ring_scan(2.)
     rear = full[full[:, 0] < 0.]
     outside_center = full[np.abs(np.arctan2(full[:, 1], full[:, 0])) > .35]
     for rays, verified in ((full[:1], True), (rear, True), (outside_center, True),
@@ -227,10 +202,13 @@ def test_wide_gaze_requires_measured_forward_coverage():
 
 
 def test_valid_distant_scan_covers_forward_without_inventing_near_obstacles():
-    scan = {"frame_id": "base_link", "angle_min": -math.pi,
-            "angle_increment": math.pi / 180., "range_max": 12.}
-    for distance, expected in [(8., True), (14., False), (None, False)]:
-        points, meta = lidar_mod.parse_scan(dict(scan, ranges=[distance] * 360))
+    # Returns beyond the scanner's range are the producer's to drop, so "no
+    # return" is an empty cloud here.
+    for distance, expected in [(8., True), (None, False)]:
+        if distance is None:
+            points, meta = lidar_mod.parse_pointcloud(polar_cloud([], []), scan_interface=BASE_SCAN)
+        else:
+            points, meta = ring_scan(distance)
         assert not len(points)
         depth = {"lidar_points": points, "lidar_verified_mount": meta["verified_mount"],
                  "lidar_far_returns": meta.get("far_returns")}
@@ -357,7 +335,7 @@ def test_navi_plugin_binds_and_receives_sensor_pointcloud_lidar():
     plugin._lidar_scan_interface = {
         "schema": "motus.scan/1",
         "frame_id": "base_link",
-        "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis"},
+        "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk"},
     }
     plugin._on_lidar_pointcloud(SimpleNamespace(data=buf))
     assert plugin._lidar_meta["verified_mount"] is True

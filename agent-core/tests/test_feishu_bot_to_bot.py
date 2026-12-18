@@ -340,7 +340,22 @@ class InternalChannelReplyDispatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_forwards_bot_mention_arguments(self):
         send_reply = mock.AsyncMock(return_value='sent')
 
-        with mock.patch('channel.manager.manager.send_reply', send_reply):
+        # `_dispatch_internal` reads the tool's declared actions off the registry,
+        # so register the channel MCP the way `init_all()` does. Driving it with an
+        # empty registry tested a state `call_tool` cannot reach: it only routes
+        # here once the registry says this MCP is internal.
+        reg = dict(mcp_client.registry)
+        reg.pop('channel', None)
+        cfg = {'services': {'mcp': [{
+            'id': 'channel', 'transport': 'internal', 'online': True,
+            'tools': [{'name': 'channel_reply', 'inputSchema': {
+                'type': 'object',
+                'properties': {'action': {'type': 'string', 'enum': ['send']}}}}],
+        }]}}
+        with mock.patch.object(mcp_client, 'registry', reg), \
+                mock.patch.object(config, 'main', cfg), \
+                mock.patch('channel.manager.manager.send_reply', send_reply):
+            mcp_client._register_internal_mcps()
             result = await mcp_client._dispatch_internal(
                 'channel',
                 'channel_reply',

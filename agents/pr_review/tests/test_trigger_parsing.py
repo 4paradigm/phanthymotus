@@ -17,9 +17,13 @@ import re
 import pytest
 
 from agents.pr_review.comments import format_help_message
+from agents.pr_review.builder import log_filename
 from agents.pr_review.models import (
     SUPPORTED_JP_VERSIONS,
+    BuildTarget,
+    build_label,
     parse_trigger_command,
+    variant_script_args,
 )
 
 
@@ -117,6 +121,43 @@ def test_an_unrecognised_argument_is_logged(caplog):
     assert "jpp61" in caplog.text
 
 
+# ── DRIVE OS (dos7) ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("token", ["dos7", "dos70", "dos7.0", "DOS7", "driveos7",
+                                   "driveos7.0", "driveos-7", "dos"])
+def test_every_driveos_spelling_resolves_to_driveos_7_0(token):
+    assert parse(f"/request_bot_review {token}")["perception_variants"] == ["driveos7.0"]
+
+
+def test_dos7_alone_asks_for_perception_and_next_to_actucore_only_actucore():
+    assert parse("/request_bot_review dos7")["force_targets"] == ["perception"]
+    assert parse("/request_bot_review actucore dos7")["force_targets"] == ["actucore"]
+
+
+def test_jetpack_and_driveos_can_be_asked_for_together():
+    assert parse("/request_bot_review jp61 dos7")["perception_variants"] == ["6.1", "driveos7.0"]
+
+
+@pytest.mark.parametrize("token", ["dos8", "dos7.5", "driveos6"])
+def test_an_unsupported_driveos_version_is_dropped(token):
+    assert parse(f"/request_bot_review {token}")["perception_variants"] == []
+
+
+def test_a_driveos_variant_builds_with_driveos_version_and_is_labelled_by_its_tag_suffix():
+    assert variant_script_args("driveos7.0") == ["--driveos-version", "7.0"]
+    assert variant_script_args("6.1") == ["--jp-version", "6.1"]
+    assert build_label(BuildTarget.PERCEPTION, None, "driveos7.0") == "perception (driveos7.0)"
+    assert build_label(BuildTarget.PERCEPTION, None, "6.1") == "perception (jetson-jp6.1)"
+    assert log_filename(0, BuildTarget.ACTUCORE, None, "driveos7.0") == "0-actucore-driveos7.0.log"
+
+
+def test_the_help_advertises_dos7_and_it_parses():
+    help_text = format_help_message()
+    assert "/request_bot_review dos7" in help_text
+    assert parse("/request_bot_review dos7")["perception_variants"] == ["driveos7.0"]
+
+
 # ── The help message and the parser must agree ───────────────────────────────
 
 
@@ -179,3 +220,129 @@ def test_prose_that_merely_mentions_the_trigger_is_not_a_trigger():
 def test_a_quoted_trigger_line_still_counts():
     body = "> /request_bot_review force jp61\n\n感谢审查。"
     assert parse(body)["perception_variants"] == ["6.1"]
+
+
+# ── build first, review on request ───────────────────────────────────────────
+
+import asyncio
+
+from agents.pr_review import trigger as trig
+from agents.pr_review.config import Config
+
+
+def test_review_token_is_parsed():
+    for spelling in ("review", "--review", "-r"):
+        assert parse_trigger_command(f"/request_bot_review {spelling}")["review"]
+    assert not parse_trigger_command("/request_bot_review")["review"]
+
+
+class FakeGH:
+    def __init__(self):
+        self.comments = []
+
+    async def add_reaction(self, *a):
+        pass
+
+    async def get_pr(self, repo, n):
+        return {"state": "open", "head": {"sha": "a" * 40, "ref": "b"},
+                "base": {"ref": "main"}, "title": "t", "body": "", "user": {"login": "u"}}
+
+    async def post_comment(self, repo, n, body):
+        self.comments.append(body)
+        return 1
+
+
+class FakeQueue:
+    def __init__(self):
+        self.jobs = []
+
+    def has_pending_job(self, *a):
+        return False
+
+    async def enqueue(self, job):
+        self.jobs.append(job)
+
+
+class FakeStore:
+    def __init__(self, prior):
+        self.prior = prior
+
+    async def find_jobs_for_commit(self, *a):
+        return self.prior
+
+
+def make(body, prior=(), cfg=None):
+    q = FakeQueue()
+    cfg = cfg or Config(repo_names=("4paradigm/phanthymotus-driver",))
+    asyncio.run(trig.create_job_from_comment(
+        "4paradigm/phanthymotus-driver", 7, 1, body, "u", cfg, FakeGH(), q,
+        FakeStore(list(prior)), source="poll"))
+    return q.jobs[0] if q.jobs else None
+
+
+def test_bare_trigger_only_builds():
+    job = make("/request_bot_review")
+    assert job.build_only and job.skip_tests
+
+
+def test_review_runs_tests_and_review():
+    job = make("/request_bot_review review")
+    assert not job.build_only and not job.skip_tests
+
+
+def test_skip_build_still_means_review():
+    job = make("/request_bot_review skip-build")
+    assert job.skip_build and not job.build_only
+
+
+def test_review_by_default_flag():
+    job = make("/request_bot_review", cfg=Config(
+        repo_names=("4paradigm/phanthymotus-driver",), review_by_default=True))
+    assert not job.build_only
+
+
+def test_build_only_prior_does_not_block_a_review():
+    built = {"status": "review_done", "finished_at": 1, "options": {"build_only": True}}
+    assert make("/request_bot_review review", prior=[built]) is not None
+    assert make("/request_bot_review", prior=[built]) is None
+    reviewed = {"status": "review_done", "finished_at": 1, "options": {"build_only": False}}
+    # An explicit review always runs, even on a reviewed commit — no force.
+    assert make("/request_bot_review review", prior=[reviewed]) is not None
+    assert make("/request_bot_review", prior=[reviewed]) is None
+
+
+def test_review_is_still_stopped_by_a_job_in_flight():
+    running = {"status": "running", "finished_at": None, "options": {}}
+    assert make("/request_bot_review review", prior=[running]) is None
+
+
+def test_build_only_next_step_comment_asks_for_results_then_review():
+    from agents.pr_review.comments import format_review_next_step
+    body = format_review_next_step("a" * 40)
+    assert "测试结果" in body and "/request_bot_review review" in body
+    assert "aaaaaaa" in body
+
+
+def test_the_agents_own_comments_never_trigger():
+    from agents.pr_review.comments import format_review_next_step
+    # The next-step comment has `/request_bot_review review` on its own line.
+    assert parse_trigger_command(format_review_next_step("a" * 40))["review"]
+    assert make(format_review_next_step("a" * 40)) is None
+
+
+class ClosedGH(FakeGH):
+    async def get_pr(self, repo, n):
+        pr = await super().get_pr(repo, n)
+        pr.update(state="closed", merged_at="2026-12-17T09:31:00Z")
+        return pr
+
+
+def test_closed_pr_gets_a_notice_not_silence():
+    gh = ClosedGH()
+    q = FakeQueue()
+    asyncio.run(trig.create_job_from_comment(
+        "4paradigm/phanthymotus-driver", 7, 1, "/request_bot_review review", "u",
+        Config(repo_names=("4paradigm/phanthymotus-driver",)), gh, q,
+        FakeStore([]), source="poll"))
+    assert q.jobs == []
+    assert gh.comments and "已合并" in gh.comments[-1]

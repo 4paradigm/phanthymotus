@@ -155,6 +155,14 @@ class PlaceRoute:
     last_yaw_err_rad: float | None = None
 
 
+def _translates(descriptor: dict) -> bool:
+    """Whether a twist action space has a non-zero vx or vy limit."""
+    limits = descriptor.get("limits") or {}
+    return any(abs(float(bound[i] or 0.0)) > 1e-6
+               for bound in (limits.get("upper") or [], limits.get("lower") or [])
+               for i in (0, 1) if i < len(bound))
+
+
 class NaviPlugin:
     PREFIX = "navi"          # no underscore — dispatch routes on partition("_")
 
@@ -267,7 +275,6 @@ class NaviPlugin:
         self._odom_ms = 0
         self._lidar_points = None
         self._lidar_ms = 0
-        self._lidar_source_ms = None
         self._lidar_meta = {}
         self._lidar_scan_interface = {}
         self._odom_interface = {}
@@ -564,8 +571,6 @@ class NaviPlugin:
             descriptor = per_port.get("0") if isinstance(per_port.get("0"), dict) else {}
             if "2" in per_port and isinstance(per_port["2"], dict):
                 head_descriptor = per_port["2"]
-        if not head_descriptor and isinstance(args.get("head_control_interface"), dict):
-            head_descriptor = args["head_control_interface"]
         capabilities = self._capabilities()
 
         if descriptor:
@@ -587,28 +592,15 @@ class NaviPlugin:
             if head_descriptor.get("mode") != CONTROL_MODE:
                 return self._error(
                     f"头部协调下游 mode 是 {head_descriptor.get('mode')!r}，只接受 {CONTROL_MODE!r}")
-            limits = head_descriptor.get("limits") or {}
-            upper = limits.get("upper") or []
-            lower = limits.get("lower") or []
-            has_linear = any(
-                (i < len(upper) and abs(float(upper[i] or 0.0)) > 1e-6)
-                or (i < len(lower) and abs(float(lower[i] or 0.0)) > 1e-6)
-                for i in (0, 1)
-            )
-            if has_linear:
+            # The canvas already keeps loco_servo off port 2 by format
+            # (`control/head_velocity`); this guards descriptors that reach
+            # start some other way, by what the action space can do.
+            if _translates(head_descriptor):
                 return self._error(
                     "head_cmd（port 2）只能接头部/云台旋转执行器，"
                     "检测到下游含底盘平动自由度（vx/vy），请改接到 cmd（port 0）")
             if descriptor:
-                base_limits = descriptor.get("limits") or {}
-                b_up = base_limits.get("upper") or []
-                b_lo = base_limits.get("lower") or []
-                base_has_linear = any(
-                    (i < len(b_up) and abs(float(b_up[i] or 0.0)) > 1e-6)
-                    or (i < len(b_lo) and abs(float(b_lo[i] or 0.0)) > 1e-6)
-                    for i in (0, 1)
-                )
-                if not base_has_linear:
+                if not _translates(descriptor):
                     return self._error(
                         "同时连接 cmd（port 0）与 head_cmd（port 2）时，"
                         "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
@@ -679,7 +671,6 @@ class NaviPlugin:
             self._objects_ms = self._odom_ms = self._depth_ms = 0
             self._lidar_points = None
             self._lidar_ms = 0
-            self._lidar_source_ms = None
             self._lidar_meta = {}
             self._lidar_scan_interface = {}
             self._latest_mount = None
@@ -2122,7 +2113,6 @@ class NaviPlugin:
         ("/state/odom", "odom"),
         ("/state/laser_scan/points", "lidar"),
         ("/laser_scan/points", "lidar"),
-        ("/state/laser_scan", "lidar"),
     )
 
     @staticmethod
@@ -2367,23 +2357,12 @@ class NaviPlugin:
             lidar_topic = bound["lidar"]
             if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):
                 self._lidar_scan_interface = dict(scan_info[lidar_topic])
-            lidar_fmt = (self._declared_format(input_bindings, lidar_topic)
-                         or self._declared_format(declarations, lidar_topic))
-            use_pointcloud = (lidar_fmt == "sensor/pointcloud"
-                              or lidar_topic.endswith("/points"))
-            if use_pointcloud:
-                from std_msgs.msg import UInt8MultiArray
-                node.create_subscription(
-                    UInt8MultiArray, lidar_topic,
-                    lambda message: self._on_lidar_pointcloud(message, node=node), qos,
-                    **_cb_kwargs(obs_group),
-                )
-            else:
-                node.create_subscription(
-                    String, lidar_topic,
-                    lambda message: self._on_string("lidar", message, node=node), qos,
-                    **_cb_kwargs(obs_group),
-                )
+            from std_msgs.msg import UInt8MultiArray
+            node.create_subscription(
+                UInt8MultiArray, lidar_topic,
+                lambda message: self._on_lidar_pointcloud(message, node=node), qos,
+                **_cb_kwargs(obs_group),
+            )
         return bound, ""
 
     def _role_of(self, topic: str) -> str:
@@ -2468,7 +2447,7 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
-    def _store_lidar_scan(self, pts, meta, now: int, source_ms=None):
+    def _store_lidar_scan(self, pts, meta, now: int):
         """Store parsed LiDAR obstacles under `self._obs_lock`, without hiding close sparse returns."""
         far = meta.get("far_returns")
         total_pts = len(pts) + (len(far) if far is not None else 0)
@@ -2491,8 +2470,6 @@ class NaviPlugin:
         self._lidar_points = pts
         self._lidar_meta = meta
         self._lidar_ms = now
-        if source_ms is not None:
-            self._lidar_source_ms = source_ms
 
     def _on_lidar_pointcloud(self, message, *, node=None):
         """Receive Motus `sensor/pointcloud` UInt8MultiArray bytes from a LiDAR card."""
@@ -2528,18 +2505,6 @@ class NaviPlugin:
             elif role == "depth_summary":
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
-            elif role == "lidar":
-                raw_stamp = payload.get("stamp_ms")
-                source_ms = None
-                if (isinstance(raw_stamp, (int, float))
-                        and not isinstance(raw_stamp, bool)
-                        and math.isfinite(raw_stamp)):
-                    source_ms = int(raw_stamp)
-                    prev_src = getattr(self, "_lidar_source_ms", None)
-                    if prev_src is not None and source_ms <= prev_src:
-                        return
-                pts, meta = lidar_mod.parse_scan(payload)
-                self._store_lidar_scan(pts, meta, now, source_ms=source_ms)
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:

@@ -23,15 +23,22 @@ export function cardSharedKeys(props) {
 }
 
 /**
- * Keys the sidebar's tool dialog shows. Every tool-level key while the tool has
- * no card; once it has one, only the "tool" keys — the rest are the card's.
+ * Keys the sidebar's tool dialog shows. Every tool-level key, until a card on
+ * the canvas can take the shared ones over; then only the "tool" keys.
+ *
+ * A card can take over only if it has a dialog at all, and it has one only when
+ * the tool has instance-scope fields (canvas.js `hasInstanceFields`; the same
+ * rule as sidebar.js `sidebarOwnsConfig`). asr and loco_servo have none: their
+ * cards have no gear, so their settings stay here with a card placed —
+ * otherwise this dialog opens empty and nothing can reach them.
  * A tool with no tool-level keys at all shows its instance keys as defaults.
  */
 export function sidebarKeys(props, hasCards) {
   const keys = Object.keys(props);
   const toolLevel = keys.filter(k => props[k].scope !== 'instance');
   if (!toolLevel.length) return keys;
-  return hasCards ? toolLevel.filter(k => isToolScope(props[k])) : toolLevel;
+  const cardTakesOver = hasCards && keys.some(k => props[k].scope === 'instance');
+  return cardTakesOver ? toolLevel.filter(k => isToolScope(props[k])) : toolLevel;
 }
 
 /**

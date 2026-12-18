@@ -193,11 +193,11 @@ def get_dds_topics() -> set:
 _publishers: dict = {}  # topic → Publisher
 
 
-def publish(topic: str, data: str) -> None:
-    """发布 String 消息到指定 DDS topic。"""
+def publish(topic: str, data: str) -> bool:
+    """发布 String 消息到指定 DDS topic。返回是否真的发出去了（bridge 没起来时为 False）。"""
     if not _HAS_RCLPY or not _running or not _node_main:
         print(f'[ros2_bridge] publish skipped: rclpy={_HAS_RCLPY} running={_running} node={_node_main is not None}')
-        return
+        return False
     if topic not in _publishers:
         from std_msgs.msg import String
         _publishers[topic] = _node_main.create_publisher(String, topic, 10)
@@ -205,6 +205,7 @@ def publish(topic: str, data: str) -> None:
     msg = String()
     msg.data = data
     _publishers[topic].publish(msg)
+    return True
 
 
 def _resolve_msg_type(fmt: str):

@@ -1,0 +1,31 @@
+# DRIVE OS 7 (Thor) overrides, merged onto perception/config.yaml at image build
+# time (merge_config.py). Only what differs from the shared defaults lives here.
+# Engine bundles are not configured here: utils/tensorrt_runtime.py selects the
+# `dos70` family on this platform and utils/model_downloader.py fetches it.
+plugins:
+  tts:
+    # phanthyvoice-multi is the default: 8 languages, ONNX Runtime CUDA on this
+    # line (TensorRT 10.13.1 cannot build two of its stages), read back verbatim
+    # by ASR in zh/en/ja on the A3 (2026-12-13), RTF ~0.2 with the frontend.
+    # VITS2 has a dos70 TensorRT release (RTF 0.02). The sherpa engines run on
+    # the GPU — first audio on the A3 (2026-12-12), gpu vs cpu: mms-th 334 vs
+    # 1760 ms, kokoro-multi 871 vs 5611 ms, matcha 370 vs 298 ms. One device key
+    # covers every engine, so gpu.
+    engine: phanthyvoice-multi
+    available_engines: [phanthyvoice-multi, phanthyvoice-zh-en, matcha-zh-en,
+                        vits2-zh-en, mms-th, kokoro-multi]
+    # model_dir follows the *configured* engine (tts.py _model_dir_for).
+    model_dir: /models/phanthyvoice-multi
+    device: gpu
+    japanese_worker_device: cpu
+  asr:
+    # SenseVoice int8: 212 ms on cpu, 441 ms on the GPU (quantised ops fall back
+    # per node). Measured on the A3, 2026-12-12.
+    device: cpu
+  face_recognition:
+    # scrfd 316 → 17 ms, edgeface 58 → 9 ms on the A3's GPU.
+    device: auto
+  speaker_recognition:
+    device: cpu
+  vop:
+    fps: 3
