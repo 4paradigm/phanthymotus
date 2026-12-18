@@ -11,6 +11,7 @@ from pathlib import Path
 import queue
 import signal
 import subprocess
+_REAL_POPEN = subprocess.Popen
 import tempfile
 import threading
 import time
@@ -35,6 +36,7 @@ from .rgbd_recovery import (AuxiliaryHealthProbe, ASSISTANCE_RETRY_S,
 from .rgbd_fusion import (MAX_FRAME_AGE_NS, MAX_VISUAL_RESULT_AGE_NS, ShortTermFusion, log_rotation,
                           observation_covariance, pose_values)
 from .rgbd_body_mount import CaptureMounts
+from .rgbd_decode_worker import RgbdDecodeWorker
 from .rgbd_geometry import GeometryWorker, observation_quality
 from .spatial_quality import MotionGate, QualityReport
 from .spatial_recovery import RecoveryPolicy
@@ -1027,6 +1029,7 @@ class RgbdSession:
         self.last_native_report_at = None
         self.stop_event = threading.Event()
         self.process = self.worker = None
+        self._decode_worker = None
         self.spin_worker = None
         self.geometry_worker = None
         self.rotation_hints = None
@@ -1115,6 +1118,28 @@ class RgbdSession:
                 cmd.extend(['-r', 'rotation_hint:=/' + self.segment + '/rotation_hint'])
             self.process = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT,
                 start_new_session=True, env=estimator_environment(self.directory.name))
+            # Spawn a dedicated GIL-free decode/PNG child process for real native
+            # sessions on aligned cameras so co-located plugins (e.g. pointcloud_slam)
+            # cannot starve rgbd_odometry on the shared perception GIL.
+            if (isinstance(self.process, _REAL_POPEN) and
+                    os.environ.get('MOTUS_RGBD_DECODE_PROCESS', '1') != '0'):
+                c_size = tuple(calibration.get('color_size', (640, 480)))
+                d_size = tuple(calibration.get('depth_size', (640, 480)))
+                floating = calibration.get('depth_format') == 'image/depth-f32-zlib'
+                geom = calibration.get('image_geometry')
+                aligned_ok = (geom is None or
+                              (getattr(geom, '_aligned', False) and
+                               not getattr(getattr(geom, 'color', None), 'distorted', False) and
+                               getattr(geom, 'scale', .001) == .001 and not floating))
+                if c_size == d_size and aligned_ok:
+                    try:
+                        self._decode_worker = RgbdDecodeWorker(
+                            color_size=c_size, depth_size=d_size, floating=floating)
+                    except Exception as error:
+                        logging.getLogger(__name__).warning(
+                            'RGB-D %s: falling back to inline decode (worker spawn failed: %s)',
+                            self.segment, error)
+                        self._decode_worker = None
             worker = threading.Thread(target=self._work, name=self.segment, daemon=True)
             worker.start()
             self.worker = worker
@@ -1525,56 +1550,71 @@ class RgbdSession:
                 # Prepare images while IMU arrives, retaining the original wait budget.
                 imu_deadline = time.monotonic() + .15
                 decode_started=time.monotonic_ns()
-                image = cv2.imdecode(np.frombuffer(color.data, np.uint8), cv2.IMREAD_COLOR)
                 depth_width,depth_height=self.calibration.get('depth_size',(640,480))
                 color_width,color_height=self.calibration.get('color_size',(640,480))
                 floating = self.calibration.get('depth_format') == 'image/depth-f32-zlib'
-                registry = getattr(self, 'input_registry', None)
-                if registry is not None and isinstance(pair, RgbdPair):
-                    raw_depth = registry.decode_raw_depth(pair.depth_context, depth.data, depth_width, depth_height,
-                                                          floating=floating)
-                else:
-                    raw_depth = decode_depth_zlib(bytes(depth.data), depth_width, depth_height, floating=floating)
-                if image is None or image.shape != (color_height, color_width, 3):
-                    raise ValueError('RGB-D payload does not match declared image dimensions')
-                geometry = self.calibration.get('image_geometry')
-                if geometry is None:
-                    if (color_width, color_height) != (depth_width, depth_height):
-                        raise ValueError('RGB-D camera geometry is required for different image sizes')
-                    depth_image = raw_depth
-                else:
-                    rectified = geometry.rectify_color(image)
-                    if rectified is not image:
-                        encoded, buffer = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                        if not encoded:
-                            raise ValueError('rectified RGB encoding failed')
-                        color.data = array('B', buffer.tobytes())
-                    image = rectified
-                    depth_image = (raw_depth if geometry._aligned and geometry.scale == .001 and not floating
-                                   else geometry.align_depth(raw_depth))
-                image_quality = observation_quality(image, depth_image)
+                image = depth_image = image_quality = png_bytes = None
+                decode_worker = getattr(self, '_decode_worker', None)
+                if decode_worker is not None:
+                    need_depth = bool(self._fusing() and self.calibration.get('depth_geometry', False))
+                    try:
+                        image_quality, png_bytes, rect_jpg, depth_image = decode_worker.process_frame(
+                            bytes(color.data), bytes(depth.data), need_depth=need_depth)
+                        if rect_jpg is not None:
+                            color.data = array('B', rect_jpg)
+                    except (BrokenPipeError, OSError):
+                        decode_worker.close()
+                        self._decode_worker = None
+                        png_bytes = None
+                if png_bytes is None:
+                    image = cv2.imdecode(np.frombuffer(color.data, np.uint8), cv2.IMREAD_COLOR)
+                    registry = getattr(self, 'input_registry', None)
+                    if registry is not None and isinstance(pair, RgbdPair):
+                        raw_depth = registry.decode_raw_depth(pair.depth_context, depth.data, depth_width, depth_height,
+                                                              floating=floating)
+                    else:
+                        raw_depth = decode_depth_zlib(bytes(depth.data), depth_width, depth_height, floating=floating)
+                    if image is None or image.shape != (color_height, color_width, 3):
+                        raise ValueError('RGB-D payload does not match declared image dimensions')
+                    geometry = self.calibration.get('image_geometry')
+                    if geometry is None:
+                        if (color_width, color_height) != (depth_width, depth_height):
+                            raise ValueError('RGB-D camera geometry is required for different image sizes')
+                        depth_image = raw_depth
+                    else:
+                        rectified = geometry.rectify_color(image)
+                        if rectified is not image:
+                            encoded, buffer = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                            if not encoded:
+                                raise ValueError('rectified RGB encoding failed')
+                            color.data = array('B', buffer.tobytes())
+                        image = rectified
+                        depth_image = (raw_depth if geometry._aligned and geometry.scale == .001 and not floating
+                                       else geometry.align_depth(raw_depth))
+                    image_quality = observation_quality(image, depth_image)
+                    png_pixels = depth_image
+                    # Uncompressed lossless PNG (level 0) is ~2x faster to encode
+                    # in Python and decode in RTAB-Map than level-1 RLE while
+                    # staying well within the 1 MB loopback UDP buffer (~615 KB).
+                    png_parameters = [cv2.IMWRITE_PNG_COMPRESSION, 0]
+                    if depth_image.dtype != np.uint16:
+                        # RTAB-Map encodes float depth as four PNG byte channels.
+                        png_pixels = np.ascontiguousarray(depth_image, dtype='<f4').view(np.uint8).reshape(
+                            color_height, color_width, 4)
+                    ok, png = cv2.imencode('.png', png_pixels, png_parameters)
+                    if not ok:
+                        raise ValueError('RGB-D lossless depth encoding failed')
+                    png_bytes = png.tobytes()
                 out = RGBDImage()
                 out.header = deepcopy(depth.header)
                 # RTAB-Map supports lossless PNG depth in RGBDImage. Keep the
                 # native inter-process message bounded instead of fragmenting
                 # 1.5 MB of raw RGB/depth over best-effort DDS on every frame.
                 out.rgb_compressed = color
-                png_pixels = depth_image
-                # Uncompressed lossless PNG (level 0) is ~2x faster to encode
-                # in Python and decode in RTAB-Map than level-1 RLE while
-                # staying well within the 1 MB loopback UDP buffer (~615 KB).
-                png_parameters = [cv2.IMWRITE_PNG_COMPRESSION, 0]
-                if depth_image.dtype != np.uint16:
-                    # RTAB-Map encodes float depth as four PNG byte channels.
-                    png_pixels = np.ascontiguousarray(depth_image, dtype='<f4').view(np.uint8).reshape(
-                        color_height, color_width, 4)
-                ok, png = cv2.imencode('.png', png_pixels, png_parameters)
-                if not ok:
-                    raise ValueError('RGB-D lossless depth encoding failed')
                 out.depth_compressed = CompressedImage()
                 out.depth_compressed.header = deepcopy(depth.header)
                 out.depth_compressed.format = 'png'
-                out.depth_compressed.data = array('B', png.tobytes())
+                out.depth_compressed.data = array('B', png_bytes)
                 k = self.calibration['K'].ravel().tolist()
                 for field in ('rgb_camera_info', 'depth_camera_info'):
                     info = CameraInfo()
@@ -2202,7 +2242,15 @@ class RgbdSession:
         if self.worker is not None:
             self.worker.join(timeout=5)
             if self.worker.is_alive():
-                raise RuntimeError('RGB-D decoding worker did not stop')
+                if getattr(self, '_decode_worker', None) is not None:
+                    self._decode_worker.close()
+                    self._decode_worker = None
+                    self.worker.join(timeout=2)
+                if self.worker.is_alive():
+                    raise RuntimeError('RGB-D decoding worker did not stop')
+        if getattr(self, '_decode_worker', None) is not None:
+            self._decode_worker.close()
+            self._decode_worker = None
         if getattr(self, 'geometry_worker', None) is not None and not self.geometry_worker.close(5):
             raise RuntimeError('RGB-D geometry worker did not stop')
         if self.process is not None:
