@@ -1296,9 +1296,9 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                     expect_reply=expect_reply,
                     trusted_bot_id=trusted_bot_id,
                 )
-                if req.arguments.get('peer'):
+                if any(req.arguments.get(k) for k in ('peer', 'target_channel_id', 'wait_timeout_s')):
                     reply_kwargs.update(
-                        peer=req.arguments['peer'],
+                        peer=req.arguments.get('peer', ''),
                         target_channel_id=req.arguments.get('target_channel_id', ''),
                         wait_timeout_s=req.arguments.get('wait_timeout_s', 0),
                         cancel_event=req.arguments.get('_cancel_event'),

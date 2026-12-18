@@ -33,6 +33,8 @@ INBOX_MESSAGE_PATH = '/api/peer/inbox/message'
 INBOX_PING_PATH = '/api/peer/inbox/ping'
 MAX_REPLY_WAIT_S = 30 * 60
 REQUEST_TTL_S = 24 * 60 * 60
+RATE_LIMIT_WINDOW_S = 60.0
+RATE_LIMIT_MAX = 60
 
 # channel_id → adapter, so api/peer.py can route a verified inbound request to
 # the right channel. Module-level because the HTTP handler has no other handle
@@ -61,7 +63,14 @@ async def deliver(peer_id: str, payload: dict) -> tuple[bool, str]:
     target = payload.get('channel_id', '')
     adapter = _active.get(target) if target else None
     if target and adapter is None:
-        return False, 'unknown LAN channel_id'
+        # Legacy peers put their own sender channel_id in `channel_id` and do
+        # not send `reply_channel_id`. When only one LAN channel runs locally,
+        # fall back to it so mixed-version upgrades keep working; explicit
+        # new-protocol targets (carrying `reply_channel_id`) still fail fast.
+        if len(adapters) == 1 and 'reply_channel_id' not in payload:
+            adapter = adapters[0]
+        else:
+            return False, 'unknown LAN channel_id'
     if adapter is None:
         # A peer does not necessarily know our channel ids. One running lan
         # channel is the common case, so route there rather than reject; with
@@ -199,8 +208,8 @@ class LanAdapter(ChannelAdapter):
         if key in self._seen:
             return True, 'duplicate'
         rate_window = [stamp for stamp in self._inbound_rate.get(peer_id, [])
-                       if now - stamp < 60]
-        if len(rate_window) >= 60:
+                       if now - stamp < RATE_LIMIT_WINDOW_S]
+        if len(rate_window) >= RATE_LIMIT_MAX:
             self._inbound_rate[peer_id] = rate_window
             return False, 'peer message rate limit exceeded'
         rate_window.append(now)

@@ -283,7 +283,10 @@ needs to continue while the peer works, omit waiting (`wait_timeout_s: 0`) and l
 the peer send one final result. Replies carry the original request ID and are
 accepted only from the authenticated requesting peer; final replies cannot request
 another reply, preventing accidental ping-pong. LAN messages are text-only for now;
-each robot needs its own LAN input and output channel cards.
+each robot needs its own LAN input and output channel cards. When upgrading paired
+robots independently, a receiver running a single LAN channel still accepts legacy
+peers that send their own sender `channel_id` without `reply_channel_id`; receivers
+running multiple LAN channels require explicit matching `target_channel_id`.
 
 ### 5. Call a Tool on Another Peer
 

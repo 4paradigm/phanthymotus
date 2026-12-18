@@ -3045,7 +3045,7 @@ class Event:
             resp_tools = []
             for c in (response.get('tool_calls') or []):
                 name = c['function']['name']
-                args_str = c['function'].get('arguments', '')[:300]
+                args_str = _safe_log_text(c['function'].get('arguments', ''), 300)
                 resp_tools.append(f'{name}({args_str})')
             print(f'[decision] llm response: round_time={_round_elapsed:.2f}s text={resp_text!r}')
             if resp_tools:
@@ -3211,7 +3211,23 @@ class Event:
                         if name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
                         if not await _lan_channel_tool_allowed(name, trigger_event, args):
-                            result = 'Error: LAN peer permission or reply scope does not allow dispatch.'
+                            _is_final_lan = False
+                            if name == 'mcp__channel__channel_reply' and args.get('source_message_id'):
+                                from channel.manager import manager as _ch_mgr
+                                _src_id = args.get('source_message_id')
+                                for _rc in trigger_event.get('_lan_reply_contexts', []):
+                                    if _rc.get('message_id') == _src_id:
+                                        _cur = _ch_mgr.reply_context(_rc.get('channel_id', ''), _src_id)
+                                        if _cur and _cur.get('expect_reply') is False:
+                                            _is_final_lan = True
+                                            break
+                            if _is_final_lan:
+                                result = (
+                                    'Error: LAN peer message is a final reply (expect_reply=false) '
+                                    'and does not accept another reply.'
+                                )
+                            else:
+                                result = 'Error: LAN peer permission or reply scope does not allow dispatch.'
                         else:
                             if name != 'mcp__channel__channel_reply' and _is_utterance(name):
                                 # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。

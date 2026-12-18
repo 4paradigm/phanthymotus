@@ -286,6 +286,36 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(event_llm._lan_peer_tool_allowed('activate_skill', [revoked]))
                 self.assertFalse(event_llm._lan_peer_tool_allowed('mcp__driver__move', [revoked]))
 
+    async def test_legacy_foreign_channel_id_falls_back_only_for_single_adapter(self):
+        # Multiple adapters running: unknown channel_id is always rejected.
+        self.assertFalse((await lan.deliver('robot-a', {
+            'channel_id': 'legacy-sender-ch', 'text': 'hi'}))[0])
+        await self.b.stop()
+        # Single adapter running: legacy sender (no reply_channel_id) falls back.
+        ok, reason = await lan.deliver('robot-a', {
+            'channel_id': 'legacy-sender-ch', 'text': 'hi'})
+        self.assertTrue(ok, reason)
+        # Single adapter running: new-protocol explicit unknown target still rejected.
+        ok, reason = await lan.deliver('robot-a', {
+            'channel_id': 'wrong-target', 'reply_channel_id': 'sender-ch', 'text': 'hi'})
+        self.assertFalse(ok)
+        self.assertIn('unknown LAN channel_id', reason)
+
+    async def test_mcp_manage_forwards_lan_wait_args_without_peer(self):
+        from api import mcp_manage
+        manager = ChannelManager()
+        manager._adapters['a-channel'] = self.a
+        with mock.patch('channel.manager.manager', manager), \
+             mock.patch.object(manager, 'resolve_target_channel', return_value=('a-channel', '')):
+            for extra in ({'wait_timeout_s': 120}, {'target_channel_id': 'remote-ch'}):
+                with self.subTest(extra=extra):
+                    req = mcp_manage.MCPCallRequest(
+                        tool='channel_reply',
+                        arguments={'action': 'send', 'text': 'hi', **extra},
+                    )
+                    res = await mcp_manage.mcp_call_tool('channel', req)
+                    self.assertIn('require a LAN peer target', res['data']['result'])
+
 
 class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):
     async def test_skill_context_isolated_on_success_failure_and_cancel(self):
