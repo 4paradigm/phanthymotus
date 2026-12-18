@@ -94,8 +94,11 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert 'RGBD/LinearUpdate' not in params
     assert 'RGBD/AngularUpdate' not in params
     assert 'Mem/STMSize' not in params
-    assert 'Icp/MaxCorrespondenceDistance' not in params
-    assert 'Icp/CorrespondenceRatio' not in params
+    assert params['Icp/MaxCorrespondenceDistance'] == '0.3'
+    assert params['Icp/CorrespondenceRatio'] == '0.25'
+    assert params['Icp/MaxTranslation'] == '0.5'
+    assert params['Icp/MaxRotation'] == '0.5'
+    assert params['Icp/OutlierRatio'] == '0.7'
     assert params['RGBD/LoopCovLimited'] == 'true'
     assert params['Grid/RangeMax'] == '0'
     assert params['Mem/BadSignaturesIgnored'] == 'false'
@@ -322,14 +325,17 @@ def test_g2o_runtime_detection_enables_robust_optimizer(tmp_path, monkeypatch):
     assert params['Optimizer/Strategy'] == '1'
     assert 'Optimizer/Robust' not in params
     assert params['Optimizer/GravitySigma'] == '0.3'
+    assert params['Mem/UseOdomGravity'] == 'true'
     planar = mod.mapping_parameters(tmp_path / 'g2o_3dof.db', '/private/g2o', dict(cfg, force_3dof=True))
     assert planar['Reg/Force3DoF'] == 'true'
     assert 'Optimizer/GravitySigma' not in planar
+    assert 'Mem/UseOdomGravity' not in planar
     monkeypatch.setattr(mod, '_g2o_available', lambda: False)
     toro = mod.mapping_parameters(tmp_path / 'toro.db', '/private/toro', cfg)
     assert toro['Optimizer/Strategy'] == '0'
     assert 'Optimizer/Robust' not in toro
     assert 'Optimizer/GravitySigma' not in toro
+    assert 'Mem/UseOdomGravity' not in toro
 
 
 def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_success(tmp_path, monkeypatch):
@@ -407,7 +413,11 @@ def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_
     assert _flag(rgb_cmd, '--GFTT/MinDistance') == '10'
     assert _flag(rgb_cmd, '--RGBD/NeighborLinkRefining') == 'false'
     assert _flag(rgb_cmd, '--Icp/PointToPlane') == 'true'
-    assert _flag(rgb_cmd, '--Icp/CorrespondenceRatio') == '0.2'
+    assert _flag(rgb_cmd, '--Icp/CorrespondenceRatio') == '0.25'
+    assert _flag(rgb_cmd, '--Icp/MaxTranslation') == '0.5'
+    assert _flag(rgb_cmd, '--Icp/MaxRotation') == '0.5'
+    assert _flag(rgb_cmd, '--Icp/OutlierRatio') == '0.7'
+    assert _flag(rgb_cmd, '--Mem/UseOdomGravity') == 'true'
     assert _flag(rgb_cmd, '--Grid/NoiseFilteringRadius') == '0.10'
     assert _flag(rgb_cmd, '--Grid/NoiseFilteringMinNeighbors') == '5'
     assert _flag(rgb_cmd, '--Grid/RayTracing') == 'false'

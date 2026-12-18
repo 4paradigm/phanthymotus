@@ -8,9 +8,9 @@ from .rgbd_odometry_contract import SIGMA_LIMIT_M
 from .spatial_time import FrameContext
 
 RELATIVE_POS_VAR_MIN = 1e-4      # (0.01 m)^2 floor avoids over-rigid neighbor links
-RELATIVE_POS_VAR_MAX = 0.0625    # (0.25 m)^2 cap prevents single-edge loop tearing
+RELATIVE_POS_VAR_MAX = 0.0225    # (0.15 m)^2 cap prevents weak odom edges yielding to noisy loops
 RELATIVE_ROT_VAR_MIN = 2.5e-5    # (0.005 rad)^2 floor
-RELATIVE_ROT_VAR_MAX = 0.0225    # (0.15 rad)^2 cap
+RELATIVE_ROT_VAR_MAX = 0.0049    # (0.07 rad ~= 4 deg)^2 cap prevents loop-induced roll/pitch/yaw bending
 RELATIVE_MAX_DT_S = 5.0
 
 

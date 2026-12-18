@@ -393,7 +393,9 @@ class ShortTermFusion:
                 self.state, self.reason, self.good = 'coasting', 'visual correction delayed', 0
                 self._start_pause()
             if stamp-self.last_visual > self.bridge_budget_ns:
-                self.fault('visual correction absent beyond the inertial bridge')
+                self._start_pause()
+                if stamp-self.last_visual > self.bridge_budget_ns:
+                    self.fault('visual correction absent beyond the inertial bridge')
 
     def position_sigma(self):
         covariance = np.array(self.filter.camera_pose()['covariance']).reshape(6, 6)
@@ -423,7 +425,7 @@ class ShortTermFusion:
         angular_motion = max(np.linalg.norm(log_rotation(first_rotation.T@pose_values(p)[1]))
                              for _, p in self.warmup)
         velocity = (positions[-1]-positions[0])/dt_s
-        stationary_visual = (angular_motion <= .005 and np.linalg.norm(velocity) <= .05 and
+        stationary_visual = (angular_motion <= .03 and np.linalg.norm(velocity) <= .05 and
                              np.max(np.linalg.norm(positions-positions[-1], axis=1)) <= .025)
         if not stationary_visual and self.warm_prior is None:
             self.visual_fallback_stamp = stamp

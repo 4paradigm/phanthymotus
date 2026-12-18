@@ -895,3 +895,23 @@ def test_wrong_frame_duplicate_stops_later_native_delivery(monkeypatch, through_
     rejected, = captures.drain(now)
     assert rejected['pose'] is None and fusion.loss_kind == 'frame'
     assert forwarded == [earlier, duplicate]
+
+
+def test_dropped_native_frame_tightens_deadline_when_newer_frame_completes():
+    fusion = Fusion()
+    frames = CaptureObservations(fusion)
+    frames.add_frame(1_000_000_000, None, None, 1_010_000_000)
+    frames.add_frame(1_133_000_000, None, None, 1_143_000_000)
+    assert frames.native_in_flight(1_150_000_000) == 2
+    # Frame 2 finishes at 1_200 ms while Frame 1 was dropped by native RTAB-Map.
+    msg, info = messages(1_133_000_000)
+    frames.result('pose', msg, 1_200_000_000)
+    frames.result('info', info, 1_200_000_000)
+    assert frames.native_in_flight(1_210_000_000) == 1
+    assert frames.frames[1_000_000_000]['deadline'] == 1_200_000_000 + frames.FIFO_REORDER_GRACE_NS
+    # Within the 50 ms reorder grace, Frame 1 is still held; right after, both drain promptly.
+    assert frames.drain(1_240_000_000) == []
+    out = frames.drain(1_250_000_000)
+    assert [s['stamp'] for s in out] == [1_000_000_000, 1_133_000_000]
+    assert fusion.frames[0][1] is None and fusion.frames[1][1] is not None
+    assert frames.native_in_flight(1_250_000_000) == 0

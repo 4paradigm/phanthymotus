@@ -28,7 +28,7 @@ class RgbdPair:
 
 
 class RgbdPairer:
-    def __init__(self, max_pending=5, max_skew_ns=20_000_000,
+    def __init__(self, max_pending=5, max_skew_ns=45_000_000,
                  max_bytes=16*1024*1024, max_wait_ns=1_000_000_000):
         self.queues = {k: deque() for k in ('color', 'depth')}
         self.max_pending, self.max_bytes = max_pending, max_bytes

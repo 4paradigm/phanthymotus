@@ -70,7 +70,10 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
             '--Reg/Strategy', '2' if has_rgb else '1',
             '--Icp/VoxelSize', voxel,
             '--Icp/MaxCorrespondenceDistance', '0.3',
-            '--Icp/CorrespondenceRatio', '0.2',
+            '--Icp/CorrespondenceRatio', '0.25',
+            '--Icp/MaxTranslation', '0.5',
+            '--Icp/MaxRotation', '0.5',
+            '--Icp/OutlierRatio', '0.7',
             '--Icp/PointToPlane', 'true',
             '--Icp/PointToPlaneK', '10',
             '--Icp/PointToPlaneMinComplexity', '0.02',
@@ -106,7 +109,7 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
                     '--Vis/CorNNType', '4',
                 ])
         if g2o and not force_3dof:
-            cmd.extend(['--Optimizer/GravitySigma', '0.3'])
+            cmd.extend(['--Optimizer/GravitySigma', '0.3', '--Mem/UseOdomGravity', 'true'])
         if force_3dof:
             cmd.extend(['--Reg/Force3DoF', 'true'])
         if (not isinstance(max_obstacle_height_m, bool)
@@ -226,6 +229,11 @@ def mapping_parameters(database_path, namespace, settings):
                            'RGBD/ProximityMaxGraphDepth': '0',
                            'RGBD/ProximityPathMaxNeighbors': '2',
                            'RGBD/LocalRadius': '3.5',
+                           'Icp/MaxCorrespondenceDistance': '0.3',
+                           'Icp/CorrespondenceRatio': '0.25',
+                           'Icp/MaxTranslation': '0.5',
+                           'Icp/MaxRotation': '0.5',
+                           'Icp/OutlierRatio': '0.7',
                            'Grid/RangeMax': '0'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
@@ -256,6 +264,7 @@ def mapping_parameters(database_path, namespace, settings):
         parameters['Reg/Force3DoF'] = 'true'
     elif _g2o_available() and not is_optical:
         parameters['Optimizer/GravitySigma'] = '0.3'
+        parameters['Mem/UseOdomGravity'] = 'true'
     parameters.update(native_overrides(settings.get('native_parameters', {})))
     return parameters
 

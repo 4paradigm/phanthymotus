@@ -485,3 +485,37 @@ def test_new_calibration_does_not_extend_an_old_prediction_anchor(change):
     c.observe_imu(source(end, **change), end)
     out = c.observe_frame(end, *images(), None, end)
     assert out['vendor']['fusion']['prediction'] is None
+
+
+def test_stationary_warmup_tolerates_normal_vo_angular_jitter():
+    from plugins.rgbd_fusion import exp_rotation, quaternion
+    fusion = ShortTermFusion('run', 'optical', 'capture-clock', K)
+    color, depth = images()
+    for i in range(120):
+        t = 1_000_000_000 + i * 5_000_000
+        fusion.observe_imu(source(t), t)
+        if i in (0, 50, 110):
+            # 0.015 rad (~0.86 deg) VO jitter is normal for stationary RGB-D odometry.
+            p = pose()
+            if i == 110:
+                p['quaternion'] = quaternion(exp_rotation([0., 0., .015]))
+            fusion.observe_frame(t, color, depth, p, t)
+    assert fusion.filter is not None
+    assert fusion.visual_fallback_stamp is None
+
+
+def test_expire_refreshes_bridge_budget_before_faulting():
+    from plugins.spatial_recovery import RecoveryPolicy
+    c, anchor = warmed()
+    c.recovery_policy = RecoveryPolicy()
+    c.input_period_ns = 300_000_000
+    c.processing_p95_ns = 500_000_000
+    # Feed IMU up to anchor + 1.5s without any visual correction; bridge budget
+    # from RecoveryPolicy is 4*300ms + 500ms = 1.7s, so 1.5s must coast, not fault.
+    for i in range(1, 301):
+        t = anchor + i * 5_000_000
+        c.observe_imu(source(t), t)
+    c.last_frame = anchor + 1_400_000_000
+    c._expire(anchor + 1_500_000_000)
+    assert c.state != 'lost'
+    assert c.bridge_budget_ns == 1_700_000_000

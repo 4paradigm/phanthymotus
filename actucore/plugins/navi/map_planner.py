@@ -301,6 +301,11 @@ class NavigationMap:
         """Check the swept base footprint between two map-frame positions."""
         return self._clear(self._grid(start), self._grid(end), self._radius)
 
+    def has_margin(self, position, margin_m):
+        """Check whether position clears static obstacles by at least radius + margin_m."""
+        p = self._grid(position)
+        return self._clear(p, p, self._radius + max(0., _number(margin_m)) / self.resolution)
+
     # Estimated (pending real-robot calibration): max_shift_m=0.35 m snaps a free-cell
     # goal near a wall to the nearest footprint-clear center without leaving the spot.
     def _nearest_clear_goal(self, goal, radius, max_shift_m=.35):

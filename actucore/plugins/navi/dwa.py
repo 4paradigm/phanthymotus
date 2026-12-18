@@ -126,8 +126,12 @@ def solve(
 
     # Roll out true (v_cand, w_cand) over eff_horizon, then continue straight along
     # end heading th_end if needed so every candidate probes at least min_probe_m
-    # ahead without artificially exaggerating curvature on slow arcs.
-    min_probe_m = max(1.15, float(stop_line) + 0.55)
+    # ahead without artificially exaggerating curvature on slow arcs. Cap by
+    # goal_dist when close to a target/wall-adjacent goal so straight arcs do
+    # not probe past the goal into the surface behind it.
+    base_probe_m = max(1.15, float(stop_line) + 0.55)
+    goal_probe_m = max(0.25, float(goal_dist) + 0.15)
+    min_probe_m = min(base_probe_m, goal_probe_m)
     eff_horizon = float(horizon_s)
     max_arc_len = max(min_probe_m, float(v_hi) * eff_horizon)
     n_steps = max(int(steps), int(math.ceil(max_arc_len / 0.08)))

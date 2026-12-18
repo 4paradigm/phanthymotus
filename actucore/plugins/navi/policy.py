@@ -1801,7 +1801,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     depth_map = (depth or {}).get("map")
     bands = (depth or {}).get("bands") or {}
     has_bands = any(isinstance(v, (int, float)) and math.isfinite(v) and v > 0. for v in bands.values())
-    if depth_map is None and not has_bands:
+    lidar_only_bridge = (
+        waypoint is not None
+        and depth_map is None
+        and not has_bands
+        and bool((depth or {}).get("depth_stale_lidar_guard"))
+        and _lidar_guards_front(depth, config, state, dt)
+    )
+    if depth_map is None and not has_bands and not lidar_only_bridge:
         if (config.head_wz_max > 0.0 and state.head_search.active
                 and _live_camera_yaw_pitch(depth)[0] is not None):
             return Decision(stop, SEARCHING, "等待头部扫视并回正")
@@ -1887,7 +1894,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
         return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
-    lidar_covers_front = use_body and _lidar_guards_front(depth, config, state, dt)
+    lidar_covers_front = lidar_only_bridge or (use_body and _lidar_guards_front(depth, config, state, dt))
     if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if not state.startup_ground_checked:
@@ -1909,11 +1916,22 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if use_body:
         depth_map = paired_map
         depth = dict(depth, map=depth_map)
-    state.last_clearance, state.last_coverage = _clearance(depth, config)
+    if lidar_only_bridge:
+        state.last_clearance, state.last_coverage = None, 1.0
+    else:
+        state.last_clearance, state.last_coverage = _clearance(depth, config)
     if state.last_coverage < config.coverage_min:
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
 
-    if bands_only:
+    if lidar_only_bridge:
+        registered = False
+        forward_stop = config.obstacle_stop_m
+        depth_view = None
+        raw_obstacles = np.empty((0, 2), dtype=float)
+        obstacles = np.empty((0, 2), dtype=float)
+        on_goal = None
+        goal_surface = None
+    elif bands_only:
         registered = False
         forward_stop = config.obstacle_stop_m
         depth_view = None
@@ -2309,7 +2327,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if depth.get("depth_stale_lidar_guard"):
         if not lidar_covers_front:
             return Decision(stop, BLIND, "反应式避障：等待有效深度")
-        target_speed = min(target_speed, 0.15)
+        target_speed = min(target_speed, 0.22)
 
     if lidar_covers_front:
         cam_yaw_now, _ = _live_camera_yaw_pitch(depth)

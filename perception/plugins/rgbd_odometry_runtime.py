@@ -656,7 +656,9 @@ def _native_frame_changed(msg, segment, frame):
 class CaptureObservations:
     """Bounded exact-stamp joins with capture-order delivery and late-result discard."""
     MAX_IN_FLIGHT = 8
+    MAX_NATIVE_IN_FLIGHT = 2
     IMU_JOIN_GRACE_NS = 150_000_000
+    FIFO_REORDER_GRACE_NS = 50_000_000
 
     def __init__(self, fusion, startup_gate=None):
         self.fusion = fusion
@@ -678,6 +680,18 @@ class CaptureObservations:
 
     def has_capacity(self):
         return len(self.frames) < self.MAX_IN_FLIGHT
+
+    def native_in_flight(self, now=None):
+        """Count captures still waiting on native RTAB-Map (not yet completed or expired)."""
+        count = 0
+        for entry in self.frames.values():
+            ready = ('pose' in entry and 'info' in entry) or getattr(entry.get('info'), 'lost', False)
+            if ready:
+                continue
+            if now is not None and now >= entry['deadline']:
+                continue
+            count += 1
+        return count
 
     def _native_period_ns(self):
         return int(np.median(self.native_intervals)) if self.native_intervals else None
@@ -732,6 +746,18 @@ class CaptureObservations:
                 if len(self.native_intervals) >= 5:
                     self.fusion.result_period_ns = self._native_period_ns()
                     self.fusion.native_processing_p95_ns = int(np.percentile(self.native_delays, 95))
+            if completes or (kind == 'info' and getattr(msg, 'lost', False)):
+                # Native RTAB-Map processes captures strictly FIFO. When a newer
+                # capture finishes, any earlier incomplete capture was almost
+                # certainly dropped in DDS or topic_queue_size; tighten its
+                # deadline to a short reorder grace instead of blocking for 500 ms.
+                reorder_deadline = now + self.FIFO_REORDER_GRACE_NS
+                for earlier_stamp, earlier in self.frames.items():
+                    if earlier_stamp >= stamp:
+                        break
+                    if not (('pose' in earlier and 'info' in earlier) or
+                            getattr(earlier.get('info'), 'lost', False)):
+                        earlier['deadline'] = min(earlier['deadline'], reorder_deadline)
         return self.drain(now)
 
     def _joined_visual(self, entry):
@@ -1501,6 +1527,7 @@ class RgbdSession:
         from sensor_msgs.msg import CompressedImage, CameraInfo
         from rtabmap_msgs.msg import RGBDImage
         import cv2
+        cam_params = None
         while not self.stop_event.is_set():
             if not self.rgbd.get_subscription_count():
                 # The private, volatile reader may still be discovering this
@@ -1509,10 +1536,12 @@ class RgbdSession:
                 continue
             if self._fusing():
                 with self.lock:
-                    native_full = not self.observations.has_capacity()
+                    now_ns = time.time_ns()
+                    native_full = (not self.observations.has_capacity() or
+                                   self.observations.native_in_flight(now_ns) >= self.observations.MAX_NATIVE_IN_FLIGHT)
                 if native_full:
-                    # Leave the unsent pair in the latest-frame queue. The
-                    # watchdog/result callbacks drain submitted captures.
+                    # Leave the unsent pair in the latest-frame queue so native
+                    # topic_queue_size=2 never overflows and drops frames.
                     self.stop_event.wait(.01)
                     continue
             try:
@@ -1615,14 +1644,22 @@ class RgbdSession:
                 out.depth_compressed.header = deepcopy(depth.header)
                 out.depth_compressed.format = 'png'
                 out.depth_compressed.data = array('B', png_bytes)
-                k = self.calibration['K'].ravel().tolist()
+                if cam_params is None:
+                    cam_k = self.calibration['K'].ravel().tolist()
+                    cam_params = (
+                        cam_k,
+                        [0.] * 5,
+                        [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                        [cam_k[0], 0., cam_k[2], 0., 0., cam_k[4], cam_k[5], 0., 0., 0., 1., 0.],
+                    )
+                cam_k, cam_d, cam_r, cam_p = cam_params
                 for field in ('rgb_camera_info', 'depth_camera_info'):
                     info = CameraInfo()
                     info.header = deepcopy(out.header)
                     info.width, info.height = color_width, color_height
-                    info.k, info.d, info.distortion_model = k, [0.] * 5, 'plumb_bob'
-                    info.r = np.eye(3).ravel().tolist()
-                    info.p = [k[0], 0., k[2], 0., 0., k[4], k[5], 0., 0., 0., 1., 0.]
+                    info.k, info.d, info.distortion_model = cam_k, cam_d, 'plumb_bob'
+                    info.r = cam_r
+                    info.p = cam_p
                     setattr(out, field, info)
                 decode_ns = max(0, time.monotonic_ns() - decode_started)
                 if hasattr(self, 'stage_times'):

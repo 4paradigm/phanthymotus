@@ -1368,7 +1368,12 @@ class NaviPlugin:
         except ValueError as error:
             self._place_lost()
             return wait_for_route(str(error))
-        if depth is None or depth.get("map") is None:
+        lidar_bridge = (
+            depth is not None
+            and bool(depth.get("depth_stale_lidar_guard"))
+            and bool(depth.get("lidar_verified_mount"))
+        )
+        if depth is None or (depth.get("map") is None and not lidar_bridge):
             return wait_for_route("地点导航需要新鲜的完整深度图")
         route = self._place_route
         if route.recovery == "planning":
@@ -1377,17 +1382,21 @@ class NaviPlugin:
                           2. * self._config.half_width_m)
         if route.escape_target is not None:
             # Check if the robot has reached clear free space and can hand over
-            # to normal static-map-guided tracking.
+            # to normal static-map-guided tracking. Require a small 5 cm margin
+            # (or arrival within 6 cm of escape_target) so localization jitter
+            # does not flip-flop across the static boundary into repeated replans.
             handed_over = False
-            for try_yaw in (yaw, None):
-                try:
-                    target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=try_yaw)
-                    route.escape_target = None
-                    route.escape_s = 0.
-                    handed_over = True
-                    break
-                except ValueError:
-                    pass
+            escape_dist = math.hypot(route.escape_target[0] - x, route.escape_target[1] - y)
+            if escape_dist <= 0.06 or route.grid.has_margin((x, y), 0.05):
+                for try_yaw in (yaw, None):
+                    try:
+                        target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=try_yaw)
+                        route.escape_target = None
+                        route.escape_s = 0.
+                        handed_over = True
+                        break
+                    except ValueError:
+                        pass
             if not handed_over:
                 route.escape_s += dt
                 ex, ey = route.escape_target
@@ -1552,15 +1561,16 @@ class NaviPlugin:
                 route.turn_sign = 1 if wz > 0 else -1
             if not clear((vx, vy, wz), onward):
                 pivot = decision.checked_pivot_wz
-                if pivot and clear((0., 0., pivot)):
-                    stop[5] = pivot
-                elif vx > 0. and wz and not vy and clear((vx, 0., 0.), onward):
-                    stop[0] = vx  # The rear can clear the jamb before turning.
-                elif vx > 0.:
-                    candidates = [(vx * scale, vy * scale, wz * scale) for scale in (.6, .35)]
+                found_forward = False
+                if vx > 0.:
+                    candidates = []
+                    if wz and not vy:
+                        candidates.append((vx, 0., 0.))
                     if wz:
-                        candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25),
-                                           (vx * .6, vy * .6, wz * .25)])
+                        candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25)])
+                    candidates.extend([(vx * scale, vy * scale, wz * scale) for scale in (.75, .6, .35)])
+                    if wz:
+                        candidates.append((vx * .6, vy * .6, wz * .25))
                     fvx = self._config.floor_vx
                     if fvx > 0. and vx > fvx:
                         ratio = fvx / vx
@@ -1582,7 +1592,10 @@ class NaviPlugin:
                             continue
                         if clear((svx, svy, swz), onward):
                             stop[0], stop[1], stop[5] = svx, svy, swz
+                            found_forward = True
                             break
+                if not found_forward and pivot and clear((0., 0., pivot)):
+                    stop[5] = pivot
                 decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
                                                distance_m=decision.distance_m, bearing=decision.bearing)
         # Final-step deadband unsticking when already close (<= 0.45 m) to the goal.
@@ -2822,7 +2835,8 @@ class NaviPlugin:
                     and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms
                     and bool(self._lidar_meta.get("verified_mount"))
                 )
-                bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
+                bridge_age = max(registered_age, 1500) if fresh_verified_lidar else registered_age
+                lidar_only_bridge_age = max(bridge_age, 5000) if fresh_verified_lidar else bridge_age
                 fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
                                and now - self._depth_ms <= bridge_age)
                 depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
@@ -2870,7 +2884,7 @@ class NaviPlugin:
                                 paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
                                 paired_ms = paired_ns // 10**6
                                 if (not isinstance(paired_map, (bytes, bytearray))
-                                        and now - paired_received <= registered_age
+                                        and now - paired_received <= bridge_age
                                         and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS):
                                     p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
                                     if p_delta is not None:
@@ -2903,6 +2917,11 @@ class NaviPlugin:
                         )
                     depth["lidar_verified_mount"] = bool(
                         self._lidar_meta.get("verified_mount"))
+                    if (depth.get("map") is None and fresh_verified_lidar
+                            and self._depth_ms > 0
+                            and 0 <= now - self._depth_ms <= lidar_only_bridge_age):
+                        depth["depth_stale_lidar_guard"] = True
+                        depth["age_ms"] = now - self._depth_ms
                 return objects, depth, odom
         return None, None, None
 
@@ -3118,7 +3137,7 @@ class NaviPlugin:
                 and self._lidar_ms > 0
                 and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
             )
-            if not place_route and depth.get("depth_stale_lidar_guard") and self._lidar_ms:
+            if depth.get("depth_stale_lidar_guard") and self._lidar_ms and (not place_route or depth.get("map") is None):
                 depth_ms = int(self._lidar_ms)
             else:
                 source_ms = depth.get("paired_source_ms") or depth.get("source_ms")

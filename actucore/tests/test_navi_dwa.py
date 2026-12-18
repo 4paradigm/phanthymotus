@@ -89,3 +89,16 @@ def test_dwa_smoothness_prevents_symmetric_oscillation_and_stays_fast():
         dwa.solve(dense, 0.05, 3.0, v_max=0.30, w_max=0.80)
     avg_ms = (time.perf_counter() - t0) * 100.0
     assert avg_ms < 25.0, f"DWA too slow: {avg_ms:.2f} ms/call"
+
+
+def test_dwa_short_goal_near_wall_drives_straight_without_veering():
+    wall = np.column_stack((np.full(21, 1.0), np.linspace(-1.0, 1.0, 21)))
+    res = dwa.solve(
+        wall, 0.0, 0.25,
+        v_max=0.30, w_max=0.80, v_floor=0.0, w_floor=0.0,
+        half_width=0.35, rear=0.70, margin=0.035, stop_line=0.60,
+        nominal_v=0.05, nominal_w=0.0,
+    )
+    assert res is not None
+    assert res.vx > 0.0
+    assert abs(res.wz) < 0.05

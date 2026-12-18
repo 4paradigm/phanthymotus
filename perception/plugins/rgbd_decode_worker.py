@@ -21,9 +21,9 @@ _REQ_HDR = struct.Struct('<IIB')   # color_len, depth_len, flags (bit 0 = need_d
 _RESP_HDR = struct.Struct('<IIII')  # meta_len, png_len, rect_len, depth_len
 
 
-def _read_exact(stream, size: int) -> bytes | None:
+def _read_exact_buffer(stream, size: int) -> bytearray | None:
     if size <= 0:
-        return b''
+        return bytearray()
     buf = bytearray(size)
     view = memoryview(buf)
     offset = 0
@@ -34,7 +34,12 @@ def _read_exact(stream, size: int) -> bytes | None:
         n = len(chunk)
         view[offset:offset + n] = chunk
         offset += n
-    return bytes(buf)
+    return buf
+
+
+def _read_exact(stream, size: int) -> bytes | None:
+    buf = _read_exact_buffer(stream, size)
+    return None if buf is None else bytes(buf)
 
 
 def decode_frame_payload(color_bytes: bytes, depth_bytes: bytes, config: dict, *, need_depth: bool = False):
@@ -156,16 +161,16 @@ class RgbdDecodeWorker:
         meta_bytes = _read_exact(self.process.stdout, meta_len)
         png_bytes = _read_exact(self.process.stdout, png_len)
         rect_bytes = _read_exact(self.process.stdout, rect_len)
-        depth_out = _read_exact(self.process.stdout, depth_len)
-        if meta_bytes is None or png_bytes is None or rect_bytes is None or depth_out is None:
+        depth_buf = _read_exact_buffer(self.process.stdout, depth_len)
+        if meta_bytes is None or png_bytes is None or rect_bytes is None or depth_buf is None:
             raise BrokenPipeError('RGB-D decode worker truncated response')
         meta = json.loads(meta_bytes.decode('utf-8'))
         if 'error' in meta:
             raise ValueError(meta['error'])
         depth_arr = None
-        if depth_out:
+        if depth_buf:
             w, h = self.color_size
-            depth_arr = np.frombuffer(depth_out, dtype=np.dtype(meta['depth_dtype'])).reshape(h, w).copy()
+            depth_arr = np.frombuffer(depth_buf, dtype=np.dtype(meta['depth_dtype'])).reshape(h, w)
         return meta['quality'], png_bytes, (rect_bytes or None), depth_arr
 
     def close(self) -> None:

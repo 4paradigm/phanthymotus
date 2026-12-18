@@ -210,3 +210,16 @@ def test_receipt_fallback_rejects_distant_arrivals_across_a_wall_clock_step():
     second = replace(first, ingress_monotonic_ns=first.ingress_monotonic_ns+200_000_000)
     pairer.push('color', msg(), first)
     assert pairer.push('depth', msg(), second) is None
+
+
+def test_one_frame_30fps_phase_slip_pairs_while_two_frame_slip_rejects():
+    pairer = RgbdPairer()
+    c = context(1_000_000_000)
+    d_33ms = context(1_033_500_000)
+    pairer.push('color', msg(), c)
+    pair = pairer.push('depth', msg(), d_33ms)
+    assert pair is not None and pair.skew_ns == 33_500_000
+
+    pairer2 = RgbdPairer()
+    pairer2.push('color', msg(), context(2_000_000_000))
+    assert pairer2.push('depth', msg(), context(2_067_000_000)) is None

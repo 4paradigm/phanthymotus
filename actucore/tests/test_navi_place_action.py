@@ -1317,3 +1317,73 @@ def test_place_escape_does_not_stall_near_boundary_and_replan_resets_timer(place
     s.card._replan_place(route, (0.55, 0., 0.))
     assert route.escape_target == route.path[0]
     assert route.escape_s == 0.
+
+
+def test_place_bridges_transient_depth_dropout_with_fresh_verified_lidar(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    # Feed a fresh verified 360-deg LiDAR ring at 3.5 m.
+    angles = np.linspace(-np.pi, np.pi, 72, endpoint=False)
+    lidar_pts = np.column_stack((3.5 * np.cos(angles), -3.5 * np.sin(angles))).astype(np.float32)
+    lidar_meta = {"verified_mount": True, "far_returns": lidar_pts}
+    s.card._store_lidar_scan(lidar_pts, lidar_meta, int(s.now[0] * 1000))
+    assert s.start()["state"] == "running"
+
+    # Simulate a 2.5 s depth hiccup (common on Tianyi: 1.0–4.1 s) while LiDAR & pose stay fresh.
+    s.now[0] += 2.5
+    now_ms = int(s.now[0] * 1000)
+    s.card._store_lidar_scan(lidar_pts, lidar_meta, now_ms)
+    s.pose(x=0.2, y=0., yaw=0.)
+    s.card._tick()
+    pkt = s.packets[-1]
+    assert pkt["values"][0] > 0.15, f"expected smooth LiDAR-bridged forward motion, got {pkt}"
+    assert now_ms - pkt["obs_stamp_ms"] <= 200
+
+    # Beyond the 5 s transient bridge window, place nav must still fail-safe to zero.
+    s.now[0] += 3.0
+    now_ms = int(s.now[0] * 1000)
+    s.card._store_lidar_scan(lidar_pts, lidar_meta, now_ms)
+    s.pose(x=0.3, y=0., yaw=0.)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+
+
+def test_place_sweep_fallback_prefers_forward_arc_over_inplace_pivot(place_card, monkeypatch):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    route = s.card._place_route
+    assert route is not None
+
+    # Force policy to request a forward+turn command with a non-zero checked_pivot_wz,
+    # where the requested turn clips a static obstacle, but straight (vx, 0, 0) and
+    # in-place pivot (0, 0, pivot) are both clear. Must preserve forward motion!
+    from plugins.navi import policy as policy_mod
+    monkeypatch.setattr(
+        policy_mod, "decide_command",
+        lambda **kw: policy_mod.Decision(
+            [0.25, 0., 0., 0., 0., 0.45], policy_mod.APPROACHING, "test",
+            distance_m=2.0, bearing=0.1, checked_pivot_wz=0.45,
+            place_body_points=np.empty((0, 2), dtype=float),
+        ),
+    )
+    orig_clear = route.grid.motion_clear
+
+    def fake_motion_clear(pose, twist, duration_s, *, waypoint=None, body_points=None):
+        vx, vy, wz = twist
+        if vx > 0. and wz >= 0.40:
+            return False
+        return orig_clear(pose, twist, duration_s, waypoint=waypoint, body_points=body_points)
+
+    monkeypatch.setattr(route.grid, "motion_clear", fake_motion_clear)
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    s.card._tick()
+    pkt = s.packets[-1]
+    assert pkt["values"][0] == pytest.approx(0.25)
+    assert pkt["values"][5] == pytest.approx(0.0)
