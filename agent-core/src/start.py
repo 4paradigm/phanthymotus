@@ -617,6 +617,9 @@ app_api.include_router(api.world.router)
 import api.file
 app_api.include_router(api.file.router)
 
+import api.knowledge
+app_api.include_router(api.knowledge.router)
+
 import api.logging
 app_api.include_router(api.logging.router)
 

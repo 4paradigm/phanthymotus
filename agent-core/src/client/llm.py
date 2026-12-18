@@ -1,4 +1,5 @@
 import typing
+from contextvars import ContextVar
 import base64
 import os
 import pathlib
@@ -12,6 +13,7 @@ import json
 import config
 
 LOG_PATH = pathlib.Path('./resource/log')
+log_request_body = ContextVar('log_request_body', default=True)
 
 
 def _prepare_messages(messages: list[dict]) -> list[dict]:
@@ -134,7 +136,7 @@ async def _log_request(request: httpx.Request):
     的斜杠，如 zai-org/glm-5.2），也要整体吞掉异常——调试日志不该拖垮真实请求。
     """
     try:
-        if not request.content:
+        if not log_request_body.get() or not request.content:
             return
         body = json.loads(request.content)
         model = str(body.get('model', 'unknown')).replace('/', '_')
@@ -154,8 +156,25 @@ def _valid_tool_call(tc) -> bool:
     return isinstance(fn, dict) and bool(fn.get('name'))
 
 
+class TurnCancelled(Exception):
+    """用户消息抢占时抛出，中断正在进行的 sensor turn。"""
+    pass
+
+
+class RoundReconsider(Exception):
+    """`reconsider_event` 打断了一次还在飞的 LLM 请求时抛出。
+
+    跟 `TurnCancelled` 不同：不结束这个 turn，`turn_messages` 也不清空——调用方
+    （`_one_turn` 的主循环）捕获后原地把新到的 steering drain 进上下文，直接发起
+    新一轮请求，不把这次失败的请求记进历史。"""
+    pass
+
+
 class LocalModelUnavailable(RuntimeError):
     """选了本机模型，而 ModelHub 现在给不出（没加载、在加载、没回应、不存在）。"""
+
+
+REQUEST_ERRORS = (openai.OpenAIError, httpx.HTTPError, OSError, asyncio.TimeoutError, LocalModelUnavailable)
 
 
 class LLMErrorKind:
@@ -659,6 +678,7 @@ class Client():
         cancel_event: 'asyncio.Event | None' = None,
         reconsider_event: 'asyncio.Event | None' = None,
         model_override: 'str | None' = None,
+        retry: bool = True,
     ) -> dict:
 
         message_list = _prepare_messages(message_list)
@@ -689,6 +709,8 @@ class Client():
                 try:
                     return await client.chat.completions.create(**kwargs)
                 except openai.BadRequestError as e:
+                    if not retry:
+                        raise
                     err = str(e)
                     if 'stream_options' in kwargs and 'stream_options' in err:
                         print(f'[llm] {model} @ {url} rejects stream_options — '
@@ -754,7 +776,7 @@ class Client():
             )
             # include_usage 让最后一帧带 usage。个别网关不认这个字段，认了 400
             # 就记住并降级——usage 没了只是统计缺一行，不该让整次调用失败。
-            if not getattr(client, '_no_stream_options', False):
+            if retry and not getattr(client, '_no_stream_options', False):
                 kwargs['stream_options'] = {'include_usage': True}
 
             hb = (asyncio.create_task(_heartbeat(model, url, t0, acc))
@@ -804,7 +826,8 @@ class Client():
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
-                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}: {e}')
+                detail = f': {e}' if log_request_body.get() else ''
+                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}{detail}')
                 raise
             finally:
                 # CancelledError 走不到上面的 except（它是 BaseException），
@@ -849,7 +872,8 @@ class Client():
                             msg['tool_calls'] = [tc.to_dict() for tc in m.tool_calls]
                         except Exception:
                             pass
-                    print(f'[llm] WARNING: message.to_dict() failed ({parse_err}), using fallback parse')
+                    error = str(parse_err) if log_request_body.get() else type(parse_err).__name__
+                    print(f'[llm] WARNING: message.to_dict() failed ({error}), using fallback parse')
                 msg = _finalize_message(msg)
                 _attach_reasoning(msg, _attr(response.choices[0].message,
                                              'reasoning_content', '') or '')
@@ -859,7 +883,8 @@ class Client():
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
-                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}: {e}')
+                detail = f': {e}' if log_request_body.get() else ''
+                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}{detail}')
                 raise
 
         async def _go(client, model, think_mode: bool, attempt: int = 0,
@@ -871,6 +896,8 @@ class Client():
         async def _race(configs, client_list, endpoint_dead, max_retries: int,
                         ladder: list | None = None, _override_model: str | None = None) -> dict:
             """在一组 endpoint 上竞速 + 按错误类型重试。endpoint_dead 原地改写。"""
+            if not retry:
+                max_retries = 0
             last_error = None
             for attempt in range(max_retries + 1):
                 # 筛选存活的 endpoint
@@ -884,6 +911,8 @@ class Client():
                     endpoint_dead = [False] * len(client_list)
                     alive = [(i, client_list[i], configs[i]) for i in range(len(client_list))]
 
+                if not retry:
+                    alive = alive[:1]
                 # 竞速调用所有存活 endpoint
                 task_list = [
                     asyncio.create_task(_go(c, _override_model or cfg['model'],
@@ -910,14 +939,12 @@ class Client():
                 if cancel_task and cancel_task in done:
                     for t in task_list:
                         t.cancel()
-                    from event.llm import TurnCancelled
                     raise TurnCancelled("Interrupted by user message during LLM call")
 
                 # reconsider 先完成 → 这次请求作废，但 turn 不结束，调用方原地重问
                 if reconsider_task and reconsider_task in done:
                     for t in task_list:
                         t.cancel()
-                    from event.llm import RoundReconsider
                     raise RoundReconsider("Higher-priority input arrived during LLM call")
 
                 # 检查是否有成功的
@@ -931,6 +958,8 @@ class Client():
                 kind, retry_after = _classify_error(error)
 
                 print(f'[llm] error classified as {kind} (attempt {attempt + 1}/{max_retries + 1})')
+                if not retry:
+                    raise error
 
                 if kind == LLMErrorKind.BILLING:
                     # 标记触发 402 的 endpoint 为 dead，切换到下一个

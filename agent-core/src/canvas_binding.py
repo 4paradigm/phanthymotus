@@ -13,8 +13,50 @@ gate has one definition instead of two divergent ones.
 
 import config
 
+WEB_MESSAGE_SOURCE = 'dds:/remote_control/message'
 
-def bound_tool_names() -> set[str]:
+
+def decision_core_ids(layout: dict) -> set[str]:
+    return {card['id'] for card in layout.get('cards') or []
+            if isinstance(card, dict) and card.get('mcpId') == 'agentcore'
+            and card.get('toolName') == 'decision_core'
+            and isinstance(card.get('id'), str) and card['id']}
+
+
+def decision_core_for(sources=()) -> str | None:
+    """Only bind a batch when all its inputs resolve to the same core."""
+    layout = config.main.get('canvas_layout') or {}
+    cores = decision_core_ids(layout)
+    if len(cores) == 1:
+        return cores.pop()
+    if not cores or not sources:
+        return None
+
+    cards = {c['id']: c for c in layout['cards'] if isinstance(c, dict) and c.get('id')}
+    targets = {source: set() for source in sources}
+    for link in layout.get('connections') or []:
+        card = cards.get(link.get('fromCardId'))
+        target = link.get('toCardId')
+        if not card or target not in cores:
+            continue
+        if card.get('mcpId') == 'agentcore' and card.get('toolName') == 'remote_message':
+            source = WEB_MESSAGE_SOURCE
+        else:
+            ports = card.get('topicOut') or []
+            index = link.get('fromPortIdx', 0)
+            topic = link.get('fromTopic')
+            if not topic and isinstance(index, int) and 0 <= index < len(ports):
+                topic = ports[index].get('topic')
+            source = f'dds:{topic}' if topic else None
+        if source in targets:
+            targets[source].add(target)
+    if not all(targets.values()):
+        return None
+    matched = set.union(*targets.values())
+    return matched.pop() if len(matched) == 1 else None
+
+
+def bound_tool_names(*, core_id: str | None = None) -> set[str]:
     """Full tool names (`mcp__<mcp_id>__<tool>`) wired to the decision core.
 
     Reads the same canvas layout event/llm.py does. Includes tools whose MCP is
@@ -30,7 +72,8 @@ def bound_tool_names() -> set[str]:
 
     names = set()
     for ec in exec_conns:
-        if ec.get('fromCardId') not in core_card_ids:
+        source_id = ec.get('fromCardId')
+        if source_id not in core_card_ids or (core_id is not None and source_id != core_id):
             continue
         mcp_id = ec.get('toMcpId', '')
         tool_name = ec.get('toToolName', '')

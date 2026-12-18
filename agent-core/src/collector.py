@@ -21,9 +21,12 @@ import json as _json
 import time
 from collections import deque
 
+import canvas_binding
 import config
 import event_bus
+import knowledge
 import steer_judge
+from canvas_binding import WEB_MESSAGE_SOURCE
 
 
 # ── P>0 管道 ─────────────────────────────────────────────────────────────────
@@ -1223,6 +1226,25 @@ def project_running() -> bool:
     return bool((config.main.get('core') or {}).get('project_running', False))
 
 
+async def _queue_web_question(ev: dict, question: str) -> bool:
+    """Keep text questions out of mixed batches and shared Agent history."""
+    if ev['source'] != WEB_MESSAGE_SOURCE or not question.strip():
+        return False
+    from channel.chat_only import REPLY_TOOL
+
+    sources = (WEB_MESSAGE_SOURCE,)
+    scope = canvas_binding.decision_core_for(sources)
+    # Preserve explicitly wired robot control when the knowledge base is disabled.
+    if scope and canvas_binding.bound_tool_names(core_id=scope) - {REPLY_TOOL}:
+        if not await knowledge.active_store(sources) and canvas_binding.decision_core_for(sources) == scope:
+            return False
+
+    trigger = _build_trigger([ev], urgent=True)
+    trigger.update(source=ev['source'], text=question.strip(), _web_question={'scope': scope})
+    await _output.put(trigger)
+    return True
+
+
 async def _drain_loop():
     """持续从 event_bus 消费事件，按 priority 分流到两个管道。"""
     ring_size = config.main.get('event', {}).get('llm', {}).get('source_ring_size', 50)
@@ -1282,13 +1304,16 @@ async def _drain_loop():
                 import hooks
                 asyncio.create_task(hooks.fire('on_kws_wakeup'))
 
-        # Ring buffer 始终存储（所有事件，供 raw_input_info 查询）
+        # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
+        facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
+        # Keep private web questions out of the global raw_input_info history.
+        if source == WEB_MESSAGE_SOURCE and facts and await _queue_web_question(ev, facts.text):
+            continue
+
         if source not in _source_ring:
             _source_ring[source] = deque(maxlen=ring_size)
         _source_ring[source].append(ev)
 
-        # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
-        facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
         if facts is not None and facts.is_asr and facts.session_id:
             _note_dialogue(ev, facts)
 

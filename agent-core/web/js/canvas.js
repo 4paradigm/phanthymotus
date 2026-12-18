@@ -14,7 +14,7 @@
 import { showToast } from './toast.js';
 
 import { showTopicDetail } from './detail-panel.js';
-import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, hasSharedRequired } from './sidebar.js';
+import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, openToolConfigModal, hasSharedRequired } from './sidebar.js';
 import { startMicStream, stopMicStream, isMicActive, isMicSuspended } from './mic-stream.js';
 import { startCameraStream, stopCameraStream, isCameraActive, warmPermission } from './camera-stream.js';
 import { fetchInstanceConfig, micOptions, cameraOptions, describeMediaError } from './browser-source.js';
@@ -593,8 +593,9 @@ export function updateCanvasMcps(mcps) {
   // back to where the rebuild put it. Saved position and rendered position then
   // disagree permanently, which reads as "the connections drifted".
   if (_draggingCardId) { _mcpsPendingRefresh = true; return; }
-  let topicsChanged = false;
+  const changedCards = [];
   for (const card of _cards) {
+    let topicsChanged = false;
     const mcp = _allMcps.find(m => m.id === card.mcpId);
     if (!mcp) continue;
     const nameEl = card.el.querySelector('.canvas-card-driver');
@@ -627,19 +628,16 @@ export function updateCanvasMcps(mcps) {
       _fetchTopicsFromDriver(card, []);
     }
 
-    // Also trigger rebuild if instance-config button presence doesn't match live configSchema
-    if (!topicsChanged) {
-      const liveConfigSchema = typeof toolObj === 'object' ? toolObj.configSchema : null;
-      const liveHasInstanceFields = liveConfigSchema &&
-        Object.values(liveConfigSchema.properties || {}).some(d => d.scope === 'instance');
-      const hasBtn = !!card.el.querySelector('.canvas-card-instance-cfg-btn');
-      if (!!liveHasInstanceFields !== hasBtn) topicsChanged = true;
+    // The decision core has shared settings, even without instance fields.
+    const hasButton = !!card.el.querySelector('.canvas-card-instance-cfg-btn');
+    if (topicsChanged || (toolObj && _hasConfigButton(card.mcpId, card.toolName, toolObj) !== hasButton)) {
+      changedCards.push(card);
     }
   }
-  if (topicsChanged) {
-    // Rebuild cards that have new port counts
-    for (const card of _cards) {
-      const newEl = _buildCardEl({ id: card.id, mcpId: card.mcpId, toolName: card.toolName, driverName: card.driverName, x: card.x, y: card.y, topicIn: card.topicIn, topicOut: card.topicOut, topicOutFrom: card.topicOutFrom });
+  if (changedCards.length) {
+    // Keep other cards mounted, including the focused input and its IME session.
+    for (const card of changedCards) {
+      const newEl = _buildCardEl(card);
       card.el.replaceWith(newEl);
       card.el = newEl;
       _makeDraggable(newEl, card);
@@ -1108,6 +1106,12 @@ async function _clearCanvas() {
 
 // ── Card rendering ────────────────────────────────────────────────────────────
 
+function _hasConfigButton(mcpId, toolName, tool) {
+  if (!tool?.configSchema) return false;
+  if (tool.type === 'controller') return mcpId === 'agentcore' && toolName === 'decision_core';
+  return Object.values(tool.configSchema.properties || {}).some(field => field.scope === 'instance');
+}
+
 function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTopicIn, topicOut: savedTopicOut, topicOutFrom }) {
   const el = document.createElement('div');
   el.dataset.cardId = id;
@@ -1120,7 +1124,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   const schema  = typeof toolObj === 'object' ? toolObj.inputSchema : null;
   const toolType = (typeof toolObj === 'object' ? toolObj.type : '') || '';
   const configSchema = typeof toolObj === 'object' ? toolObj.configSchema : null;
-  const hasInstanceFields = configSchema && Object.values(configSchema.properties || {}).some(d => d.scope === 'instance');
+  const canConfigure = _hasConfigButton(mcpId, toolName, toolObj);
 
   // Priority: card saved topics (driver-inferred, real paths) > static tool definition > MCP fallback
   // Static tool.topic_out may have empty topic paths for multiInstance/dynamic tools,
@@ -1164,6 +1168,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
             <div class="canvas-card-driver" title="${_esc(driverName)}">${_esc(driverName)}</div>
           </div>
           <button class="tool-card-info-btn canvas-card-info-btn" title="详情"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button>
+          ${canConfigure ? '<button type="button" class="canvas-card-instance-cfg-btn" title="配置决策核心" aria-label="配置决策核心">⚙</button>' : ''}
           <button class="canvas-card-close" title="从画布移除">✕</button>
         </div>
       </div>
@@ -1171,6 +1176,11 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       <div class="canvas-port-col right">${outPortsHtml}</div>
       <div class="canvas-port-col bottom"><div class="canvas-port executor" data-dir="executor" data-format="executor" data-tip="连接执行器"></div></div>
     `;
+
+    el.querySelector('.canvas-card-instance-cfg-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openToolConfigModal(mcpId, toolName, configSchema, id);
+    });
 
     el.querySelector('.canvas-card-close').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1199,7 +1209,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
     const hasSensorActions = _actionVals(sensorActionDef).some(a => !_SENSOR_SYS_ACTIONS.has(a));
 
     // Instance config button (for multiInstance sensors with instance-scope fields)
-    const sensorInstanceCfgBtn = hasInstanceFields
+    const sensorInstanceCfgBtn = canConfigure
       ? `<button class="canvas-card-instance-cfg-btn" title="实例配置"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-1.42 3.42 2 2 0 0 1-1.42-.58l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-3.42-1.42 2 2 0 0 1 .58-1.42l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 1.42-3.42 2 2 0 0 1 1.42.58l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1.08 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 3.42 1.42 2 2 0 0 1-.58 1.42l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.08z"/></svg></button>`
       : '';
 
@@ -1435,7 +1445,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
     const showViewBtn = (effectiveType === 'processor' || effectiveType === 'actuator')
       && topicOut.length > 0;
 
-    const instanceCfgBtn = hasInstanceFields
+    const instanceCfgBtn = canConfigure
       ? `<button class="canvas-card-instance-cfg-btn" title="实例配置"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-1.42 3.42 2 2 0 0 1-1.42-.58l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-3.42-1.42 2 2 0 0 1 .58-1.42l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 1.42-3.42 2 2 0 0 1 1.42.58l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1.08 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 3.42 1.42 2 2 0 0 1-.58 1.42l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.08z"/></svg></button>`
       : '';
 
@@ -2936,6 +2946,15 @@ async function _fetchInfoAndShow(mcp, toolObj, opts) {
 // ── Execute ───────────────────────────────────────────────────────────────────
 
 async function _executeCard(el, mcpId, toolName, instanceId) {
+  const isMessage = mcpId === 'agentcore' && toolName === 'remote_message';
+  if (isMessage) {
+    const input = el.querySelector('.canvas-field-input[data-key="text"]');
+    if (!input?.value.trim()) {
+      input?.focus();
+      _showToast('请输入消息文本');
+      return;
+    }
+  }
   const btn = el.querySelector('.canvas-exec-btn');
   btn.disabled = true;
   btn.textContent = '执行中…';
@@ -2945,7 +2964,8 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
     const key = input.dataset.key;
     const val = input.value.trim();
     if (val !== '') {
-      if (input.type === 'number') args[key] = Number(val);
+      if (isMessage && key === 'text') args[key] = val;
+      else if (input.type === 'number') args[key] = Number(val);
       else if (val === 'true') args[key] = true;
       else if (val === 'false') args[key] = false;
       else args[key] = val;

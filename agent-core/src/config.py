@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import json
 import pathlib
+from contextlib import contextmanager, nullcontext
 
 
 # ── .env 加载 ─────────────────────────────────────────────────────────────────
@@ -494,6 +495,16 @@ def _migrate():
 _migrate()
 
 
+_layout_lock = threading.Lock()
+
+
+@contextmanager
+def canvas_snapshot():
+    """Keep the saved layout stable while committing an instance-scoped change."""
+    with _layout_lock:
+        yield main.get('canvas_layout') or {}
+
+
 class ConfigDB:
     def __getitem__(self, key: str):
         with _get_conn() as conn:
@@ -503,7 +514,8 @@ class ConfigDB:
         return json.loads(row[0])
 
     def __setitem__(self, key: str, value):
-        with _get_conn() as conn:
+        guard = _layout_lock if key == 'canvas_layout' else nullcontext()
+        with guard, _get_conn() as conn:
             conn.execute(
                 'INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)',
                 (key, json.dumps(value))

@@ -25,10 +25,13 @@ import client
 import event
 import event_bus
 import collector
+import knowledge
 import mcp_client
 import perf_log
 import prompt as prompt_mod
 from api.motus_stream import push_event
+from client.llm import REQUEST_ERRORS, RoundReconsider, TurnCancelled
+from event import knowledge_qa
 
 
 # 活动面板里一条触发事件能有多长。
@@ -44,6 +47,14 @@ from api.motus_stream import push_event
 # 中间省了多少 —— 不写明的话，半句话看起来就是全部。
 _ACTIVITY_TEXT_CHARS = 2000
 _ACTIVITY_TEXT_TAIL = 600
+
+
+def _publish_decision(source: str, text: str, decisions: list) -> None:
+    import ros2_bridge
+
+    ros2_bridge.publish('/decision_core', json.dumps({
+        'text': text, 'decisions': decisions, 'source': source, 'ts': time.time(),
+    }, ensure_ascii=False))
 
 
 def _activity_text(text) -> str:
@@ -131,22 +142,6 @@ def _sanitise_turn(turn: list) -> list:
             msg = {**msg, 'content': _tool_content(msg.get('content'))}
         out.append(msg)
     return out
-
-
-# ── Turn 取消异常 ────────────────────────────────────────────────────────────────
-
-class TurnCancelled(Exception):
-    """用户消息抢占时抛出，中断正在进行的 sensor turn。"""
-    pass
-
-
-class RoundReconsider(Exception):
-    """`reconsider_event` 打断了一次还在飞的 LLM 请求时抛出。
-
-    跟 `TurnCancelled` 不同：不结束这个 turn，`turn_messages` 也不清空——调用方
-    （`_one_turn` 的主循环）捕获后原地把新到的 steering drain 进上下文，直接发起
-    新一轮请求，不把这次失败的请求记进历史。"""
-    pass
 
 
 # ── 系统工具注册（静态，仅 finish / memory）──────────────────────────────────
@@ -1467,6 +1462,11 @@ async def _merge_summary(old: str, new: str, budget: int = 5000) -> str:
 import datetime as _dt
 
 
+async def _knowledge_tools(sources=()) -> dict:
+    store = await knowledge.active_store(sources, require_documents=True)
+    return _build_system_tools([('search_knowledge', store.lookup)]) if store else {}
+
+
 async def _search_history(
     query: typing.Annotated[str, "搜索关键词（支持中文）"],
     limit: typing.Annotated[int, "返回最多 N 条结果，默认 5"] = 5,
@@ -1657,6 +1657,7 @@ def get_recent_context_rich(max_turns: int = 20, max_chars: int = 6000) -> str:
 
 class Event:
     def __init__(self):
+        self._web_conversation = None
         self._turns: list[list[dict]] = []  # 每轮对话的消息列表
         self._context_pressure = None  # (prompt_tokens, context_tokens)：本机模型答的上一轮
         self._sys_tools:   dict       = {}
@@ -2010,7 +2011,7 @@ class Event:
         """事件驱动：通过 collector 批量获取事件，每批跑一轮推理。"""
         while True:
             ev = await collector.next_trigger()
-            self._chat_only_active = bool(ev.get('_chat_only_channel'))
+            self._chat_only_active = bool(ev.get('_chat_only_channel') or ev.get('_web_question'))
             self._current_turn = []  # 本轮消息，无论成功失败都会保存
             self._current_index = None
             # 注册取消信号（用户消息可通过此信号中断 sensor turn）
@@ -2046,7 +2047,9 @@ class Event:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                print(f'[decision] error in _one_turn: {e}')
+                private = ev.get('_web_question') or ev.get('_private_turn')
+                detail = type(e).__name__ if private else str(e)
+                print(f'[decision] error in _one_turn: {detail}')
                 # Fire on_error hook (LED feedback etc.)
                 if not self._chat_only_active and not ev.get('_bot_channel_event'):
                     import hooks
@@ -2054,9 +2057,9 @@ class Event:
                 # 把错误也记入本轮消息
                 self._current_turn.append({
                     'role': 'assistant',
-                    'content': f'[错误] {type(e).__name__}: {e}',
+                    'content': f'[错误] {detail}' if private else f'[错误] {type(e).__name__}: {detail}',
                 })
-                await push_event({'type': 'error', 'payload': {'message': str(e)}})
+                await push_event({'type': 'error', 'payload': {'message': detail}})
             finally:
                 _cancel_ctx.reset(_cancel_token)
                 self._turn_cancel = None
@@ -2089,6 +2092,7 @@ class Event:
         self._history_gen += 1
         self._cancel_compression()
         self._turns = []
+        self._web_conversation = None
         self._summary = None
         self._session_id = None
         self._next_index = 0
@@ -2126,6 +2130,12 @@ class Event:
         if not self._current_turn:
             return
         import chat_history
+        if trigger_event is not None and (
+            trigger_event.get('_private_turn') or chat_history.uses_knowledge(self._current_turn)
+        ):
+            trigger_event['_private_turn'] = True
+            self._discard_current_row()
+            return
         try:
             if not self._session_id:
                 self._session_id = chat_history.create_session(chat_history.KIND_MAIN)
@@ -2163,6 +2173,8 @@ class Event:
 
     def _save_current_turn(self, trigger_event: dict):
         """保存 _current_turn 到内存历史 + SQLite。"""
+        if trigger_event.get('_web_question') or trigger_event.get('_private_turn'):
+            return
         # 保存前 compact：截断大 tool results，减少 tier1 历史占用
         turn = _compact_turn(self._current_turn)
         self._current_turn[:] = turn
@@ -2459,6 +2471,10 @@ class Event:
         phase = 'new'
         live = self._current_turn if turn_alive else None
         if live:
+            import chat_history
+            if chat_history.uses_knowledge(live):
+                _narration_gate('private knowledge turn', stop=False)
+                return
             # 只讲**上次汇报之后新增的那几条**，理由同子代理那边：喂整个 turn 的话模型
             # 会从里面自己挑，两次之间跳掉中间过程，听着像两件不相干的事。
             #
@@ -2581,13 +2597,19 @@ class Event:
 
     async def _one_turn(self, trigger_event: dict, cancel_event: asyncio.Event | None = None,
                         reconsider_event: asyncio.Event | None = None):
+        web = None
+        if request := trigger_event.get('_web_question'):
+            if not self._web_conversation or self._web_conversation.scope != request['scope']:
+                self._web_conversation = knowledge_qa.WebConversation(request['scope'])
+            web = self._web_conversation
+
         import time as _time
         from uuid import uuid4
         _turn_t0 = _time.perf_counter()
         bot_restricted = _bot_channel_restricted(trigger_event)
         viewer_restricted = _viewer_channel_restricted(trigger_event)
         from channel import chat_only
-        chat_only_turn = bool(trigger_event.get('_chat_only_channel'))
+        chat_only_turn = bool(web or trigger_event.get('_chat_only_channel'))
         if chat_only_turn:
             reconsider_event = None
         tool_restricted = chat_only_turn or bot_restricted or viewer_restricted
@@ -2611,7 +2633,8 @@ class Event:
         _no_output_retried = False            # 哑火护栏只触发一次，防死循环
 
         # Reset Python sandbox namespace for this turn
-        self._desktop_tools.reset_python_namespace()
+        if not web:
+            self._desktop_tools.reset_python_namespace()
 
         # 性能追踪（开放 span 式）
         _trace_id = str(uuid4())
@@ -2619,6 +2642,7 @@ class Event:
         _spans = []  # 收集所有 span
         _spans_committed = 0  # 已落盘的 span 数（turn 跑到一半也提交，见 _flush_spans）
         _tool_names_collected = []
+        trigger_log_text = '' if web else trigger_event.get('text', '')[:300]
 
         def _flush_spans():
             """把本轮新产生的 span 落盘，让性能面板能看到正在跑的 turn。
@@ -2635,7 +2659,7 @@ class Event:
                     trace_id=_trace_id,
                     spans=new,
                     source=trigger_event.get('source', ''),
-                    trigger_text=trigger_event.get('text', '')[:300],
+                    trigger_text=trigger_log_text,
                 )
                 _spans_committed = len(_spans)
             except Exception as _pe:
@@ -2656,7 +2680,7 @@ class Event:
 
         # Log incoming event
         _urgent_tag = ' [URGENT]' if trigger_event.get('_urgent') else ''
-        print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={trigger_event.get("text", "")[:300]}')
+        print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={trigger_log_text}')
 
         # Fire on_thinking hook (non-blocking LED feedback etc.)
         import hooks
@@ -2696,12 +2720,19 @@ class Event:
         })
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
-        bound_schemas = self._get_bound_tool_schemas()
-        system_tools = list(self._sys_tools.values())
+        bound_schemas = [] if web else self._get_bound_tool_schemas()
+        turn_system_tools = self._sys_tools
+        payload = trigger_event.get('payload')
+        sources = payload.get('sources', ()) if isinstance(payload, dict) else ()
+        if not tool_restricted and (knowledge_tools := await _knowledge_tools(sources)):
+            turn_system_tools = {**self._sys_tools, **knowledge_tools}
+        system_tools = list(turn_system_tools.values())
         from event.desktop import search_configured
         if not search_configured():
             system_tools = [t for t in system_tools if t['schema']['name'] != 'WebSearch']
-        if chat_only_turn:
+        if web:
+            system_tools = [tool for tool in system_tools if tool['schema']['name'] == 'WebSearch']
+        elif chat_only_turn:
             system_tools = [self._sys_tools['finish']]
             bound_schemas = [chat_only.REPLY_SCHEMA] if any(
                 s['name'] == chat_only.REPLY_TOOL for s in bound_schemas) else []
@@ -2722,7 +2753,10 @@ class Event:
         bound_tool_names = {s['name'] for s in bound_schemas}
 
         # ── 冻结 system message（turn 内复用，保证 prefix caching 命中）────
-        frozen_system = prompt_mod.build_system(mcp_client.registry, bound_tool_names)
+        frozen_system = prompt_mod.build_system(
+            mcp_client.registry, bound_tool_names,
+            text_policy=knowledge_qa.TEXT_POLICY if web else None,
+        )
 
         finish_tool = 'finish'
         llm_cfg = config.main.get('event', {}).get('llm', {})
@@ -2731,7 +2765,9 @@ class Event:
         absolute_max = max_rounds * 5  # 绝对上限防死循环
         response    = None
         decisions   = []
-        turn_messages = self._current_turn  # alias for brevity
+        # Web questions and retrieved passages must never enter the shared history.
+        turn_messages = await web.prepare(trigger_event['text'], push_event) if web else self._current_turn
+        problem = ''
         _turn_usage = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0}
 
         round_idx = 0
@@ -2770,7 +2806,7 @@ class Event:
                 break
 
             # ── 截断续跑：达到 max_rounds 时截断 turn_messages ────────────
-            if round_idx >= max_rounds:
+            if not web and round_idx >= max_rounds:
                 if len(turn_messages) > truncate_keep:
                     turn_messages_new = [turn_messages[0]] + turn_messages[-truncate_keep:]
                     turn_messages.clear()
@@ -2786,11 +2822,13 @@ class Event:
                 _compact_turn_messages(turn_messages, compact_keep_recent)
 
             # ── 构建分层 prompt ────────────────────────────────────────────
-            history = [] if bot_restricted else self._build_history()
+            if web and (problem := await web.problem()):
+                break
+            history = [] if bot_restricted or web else self._build_history()
             # 本轮已产生的消息也要加入历史（多轮工具调用场景）
             current_history = history + _sanitize(_scrub(turn_messages))
 
-            if round_idx == 0:
+            if round_idx == 0 and not web:
                 # 首轮：加入 L4 触发事件（含 L2 动态快照）
                 messages = prompt_mod.build(
                     system_msg    = frozen_system,
@@ -2809,10 +2847,12 @@ class Event:
 
             await push_event({'type': 'llm_request', 'payload': {'round': round_idx}})
 
-            # 保存请求日志
+            # Do not duplicate private passages in the shared prompt dump or console.
+            log_content = not (web or trigger_event.get('_private_turn'))
+            logged_messages = messages if log_content else []
             pathlib.Path('./resource/log').mkdir(parents=True, exist_ok=True)
             pathlib.Path('./resource/log/llm.json').write_text(
-                json.dumps(messages, ensure_ascii=False)
+                json.dumps(logged_messages, ensure_ascii=False)
             )
             pathlib.Path('./resource/log/llm_tools.json').write_text(
                 json.dumps(all_tool_list, ensure_ascii=False, indent=2)
@@ -2823,7 +2863,7 @@ class Event:
             tool_count = len(all_tool_list)
             # Estimate prompt size (rough: 1 token ≈ 3 chars for CJK)
             prompt_chars = sum(len(m.get('content') or '') for m in messages)
-            last_user = next((m.get('content', '')[:200] for m in reversed(messages) if m.get('role') == 'user'), '')
+            last_user = next((m.get('content', '')[:200] for m in reversed(logged_messages) if m.get('role') == 'user'), '')
             print(f'[decision] llm request: round={round_idx} messages={msg_count} tools={tool_count} ~chars={prompt_chars} last_user={last_user}')
 
             # ── 调用 LLM（含上下文溢出恢复 + 取消检查）──────────────────────
@@ -2850,6 +2890,8 @@ class Event:
                     tool_list    = all_tool_list,
                     cancel_event = cancel_event,
                     reconsider_event = reconsider_event,
+                    retry        = not web,
+                    log_content  = log_content,
                     trace_id     = _trace_id,
                     caller_info  = {'agent_type': 'main_agent'},
                 )
@@ -2871,6 +2913,12 @@ class Event:
                 total_rounds += 1
                 continue
             except Exception as e:
+                if web:
+                    if not isinstance(e, REQUEST_ERRORS):
+                        raise
+                    problem = '暂时无法生成回答。'
+                    await push_event({'type': 'error', 'payload': {'message': type(e).__name__}})
+                    break
                 from client.llm import LLMErrorKind, _classify_error
                 kind, _ = _classify_error(e)
                 if kind == LLMErrorKind.CONTEXT_OVERFLOW and round_idx == 0:
@@ -2898,6 +2946,7 @@ class Event:
                         response = await client.call(
                             message_list = messages,
                             tool_list    = all_tool_list,
+                            log_content  = log_content,
                             trace_id     = _trace_id,
                             caller_info  = {'agent_type': 'main_agent'},
                         )
@@ -2912,6 +2961,13 @@ class Event:
             for _bad in _renamed.values():
                 print(f'[decision] {_bad} is not a tool name — the model repeated the '
                       f'MCP id; corrected before dispatch')
+            if web:
+                if cancel_event and cancel_event.is_set():
+                    raise TurnCancelled("Interrupted during web question")
+                response = knowledge_qa.restrict_response(response, all_tool_list)
+                if response.get('tool_calls') and (problem := await web.problem()):
+                    break
+                all_tool_list = []
             turn_messages.append(response)
             self._flush_current_turn(trigger_event)
             _flush_spans()
@@ -2921,11 +2977,11 @@ class Event:
             _round_end_ts = time.time()
             _spans.append({'span': f'llm_round_{round_idx}', 'component': 'core',
                            'start_ts': _round_start_ts, 'end_ts': _round_end_ts})
-            resp_text = (response.get('content') or '')[:300]
+            resp_text = (response.get('content') or '')[:300] if log_content else ''
             resp_tools = []
             for c in (response.get('tool_calls') or []):
                 name = c['function']['name']
-                args_str = c['function'].get('arguments', '')[:300]
+                args_str = c['function'].get('arguments', '')[:300] if log_content else ''
                 resp_tools.append(f'{name}({args_str})')
             print(f'[decision] llm response: round_time={_round_elapsed:.2f}s text={resp_text!r}')
             if resp_tools:
@@ -2939,7 +2995,7 @@ class Event:
             # 播报工具，或框架在连续沉默后生成的进度汇报（_report_progress）。
             # agent_thought 照发：仪表盘仍要看到模型在想什么，只是不再念出来。
             text = response.get('content') or ''
-            if text:
+            if text and log_content:
                 await push_event({'type': 'agent_thought', 'payload': {'text': text}})
 
             # 本轮是否发生了面向用户的输出。_round_already_notified 原本用于去重（模型
@@ -2952,9 +3008,10 @@ class Event:
             _usage = response.get('_usage')
             if _usage:
                 # 本机模型答的这一轮：记下 prompt 占了它上下文的多少，轮末据此提前压缩
-                self._context_pressure = (
-                    (_usage.get('prompt_tokens') or 0, _usage.get('context_tokens'))
-                    if _usage.get('served_by') == 'modelhub' else None)
+                if not web:
+                    self._context_pressure = (
+                        (_usage.get('prompt_tokens') or 0, _usage.get('context_tokens'))
+                        if _usage.get('served_by') == 'modelhub' else None)
                 _turn_usage['prompt_tokens'] += _usage.get('prompt_tokens') or 0
                 _turn_usage['completion_tokens'] += _usage.get('completion_tokens') or 0
                 _turn_usage['total_tokens'] += _usage.get('total_tokens') or 0
@@ -2974,10 +3031,14 @@ class Event:
                 try:
                     args = json.loads(call['function']['arguments'] or '{}')
                 except (json.JSONDecodeError, TypeError) as _ae:
-                    raw = str(call['function'].get('arguments'))[:200]
-                    print(f'[decision] malformed arguments for {name}: {_ae}; raw={raw!r}')
+                    message = f'malformed tool arguments for {name}'
+                    if log_content:
+                        raw = str(call['function'].get('arguments'))[:200]
+                        print(f'[decision] {message}: {_ae}; raw={raw!r}')
+                    else:
+                        print(f'[decision] {message}')
                     await push_event({'type': 'error', 'payload': {
-                        'message': f'malformed tool arguments for {name}: {_ae}'}})
+                        'message': f'{message}: {_ae}' if log_content else message}})
                     return {'id': call['id'], 'result':
                             f'Error: arguments for {name} were not valid JSON ({_ae}). '
                             f'Call the tool again with a well-formed JSON object.'}
@@ -3010,7 +3071,7 @@ class Event:
                     'payload': {'tool': name, 'args': args},
                 })
 
-                if chat_only_turn:
+                if trigger_event.get('_chat_only_channel'):
                     result = await chat_only.dispatch(name, args, trigger_event)
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
                     reason = 'an untrusted bot source' if bot_restricted else 'a viewer-role source'
@@ -3024,7 +3085,7 @@ class Event:
                         'Error: bot-triggered replies must use the current source_message_id '
                         'and cannot send files.'
                     )
-                elif name in self._sys_tools:
+                elif name in turn_system_tools:
                     # ACP barrier: finish 之前等音频播完（见 _ACP_BARRIER_SYSTEM_TOOLS）。
                     # 和下面的 mcp__ 分支同形：等待被 reconsider_event 截断时**不派发**
                     # 这次调用，由调用方决定作废整轮还是记成"没派出去"。
@@ -3054,7 +3115,12 @@ class Event:
                         else:
                             result = _not_dispatched(name, _barrier_result)
                     else:
-                        result = await self._sys_tools[name]['object'](**args)
+                        try:
+                            result = await turn_system_tools[name]['object'](**args)
+                        except (OSError, asyncio.TimeoutError):
+                            if not web:
+                                raise
+                            result = '查询暂不可用，请根据已知信息回答。'
                 elif name.startswith('mcp__'):
                     # ACP barrier: 只等与本次调用资源冲突的 pending（见 _needs_barrier）
                     # Pop `concurrent` before _needs_barrier looks at args and before
@@ -3334,7 +3400,7 @@ class Event:
             # 汇报的回灌在这里排空 —— 和 steering 同一个安全点。定时器可能在
             # assistant(tool_calls) 已入列、tool 结果还没入列的窗口触发，那时当场 append
             # 会造出 provider 会拒的消息序列。
-            while _pending_narration_feedback:
+            while not web and _pending_narration_feedback:
                 turn_messages.append(
                     _narration_feedback_message(_pending_narration_feedback.pop(0)))
 
@@ -3377,17 +3443,13 @@ class Event:
 
         # 检查是否需要压缩（保存由 run_forever 的 finally 统一处理）。放后台跑，
         # 不让下一个事件（尤其是现场语音）等两次 LLM 调用。
-        await self._maybe_compress(background=True)
-
-        # 发布决策到 /decision_core DDS topic
-        import ros2_bridge
-        decision = {
-            'text': response.get('content', '') if response else '',
-            'decisions': decisions,
-            'source': trigger_event.get('source', ''),
-            'ts': time.time(),
-        }
-        ros2_bridge.publish('/decision_core', json.dumps(decision, ensure_ascii=False))
+        answer = response.get('content', '') if response else ''
+        if web:
+            answer = problem or await web.finish(trigger_event['text'], answer)
+            decisions = []
+        else:
+            await self._maybe_compress(background=True)
+        _publish_decision(trigger_event.get('source', ''), answer, decisions)
 
         await push_event({'type': 'turn_end', 'payload': {
             'rounds': total_rounds + 1,
@@ -3403,7 +3465,7 @@ class Event:
         #
         # 活全干完时必须**显式取消**，不能只是"不重新计时"：turn 里那个定时器还在睡，
         # 它会一直活到下一个任务，然后对着刚起步几秒的新任务播一句进度。
-        if not _active_work_summary():
+        if not web and not _active_work_summary():
             _on_all_work_done()
 
         # 性能追踪：提交 spans
