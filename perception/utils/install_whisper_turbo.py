@@ -6,7 +6,6 @@ file is fetched under the name it has at the source.
 from __future__ import annotations
 
 import os
-import subprocess
 
 from utils.install_cuda_bundle import ensure_cuda_bundle
 
@@ -134,5 +133,4 @@ def ensure_release(model_dir, jetpack, on_status=None):
         require_manifest_worker=(jetpack != "dos70"),
         post_install=_whisper_post_install,
         on_status=on_status,
-        run_cmd=subprocess.run,
     )

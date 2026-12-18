@@ -8,7 +8,7 @@ import os
 import numpy as np
 
 from plugins.asr_base import (
-    MULTILINGUAL_LANGUAGE_OPTIONS as LANGUAGE_OPTIONS,
+    MULTILINGUAL_LANGUAGE_OPTIONS,
     PersistentWorkerAdapter,
 )
 from utils.install_qwen3_asr import MODEL_FILE, ensure_release
@@ -130,6 +130,6 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
             return "", ""
         raw_lang = str(reply.get("lang") or "").strip().lower()
         detected = _LANG_ALIASES.get(raw_lang, raw_lang)
-        if detected == "auto" or detected not in LANGUAGE_OPTIONS:
+        if detected == "auto" or detected not in MULTILINGUAL_LANGUAGE_OPTIONS:
             detected = language if language != "auto" else ""
         return text, detected

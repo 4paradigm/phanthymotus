@@ -30,7 +30,6 @@ def ensure_cuda_bundle(
     require_manifest_worker=True,
     post_install=None,
     on_status=None,
-    run_cmd=None,
 ):
     """Install one platform runtime; serialize shared-cache first use."""
     from utils.model_downloader import ensure_verified_bundle
@@ -84,7 +83,6 @@ def ensure_cuda_bundle(
         cuda_root = runtime / "cuda-runtime"
         marker = cuda_root / ".release"
         if packages and (not marker.is_file() or marker.read_text() != manifest_sha256):
-            runner = run_cmd or subprocess.run
             for package in packages:
                 archive = runtime / package["filename"]
                 cuda_progress, stage = fetch_status(on_status, display_name + " CUDA runtime")
@@ -98,7 +96,7 @@ def ensure_cuda_bundle(
                 )
                 if stage:
                     stage("extract")
-                runner(["dpkg-deb", "-x", str(archive), str(cuda_root)], check=True)
+                subprocess.run(["dpkg-deb", "-x", str(archive), str(cuda_root)], check=True)
                 archive.unlink()
             marker.write_text(manifest_sha256)
     return runtime / "bin" / worker_name

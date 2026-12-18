@@ -28,10 +28,12 @@ language detection.
 
 ### Qwen3-ASR Q5
 
-Select `asr_model: qwen3-asr-q5` with `device: gpu` on JetPack 5.1.1 or 6.1 to
-use the optional multilingual Qwen3-ASR 0.6B `Q5_K_M` backend (same 8
-languages: `zh`, `en`, `ja`, `fr`, `de`, `es`, `ru`, `th`, powered by a
-persistent `transcribe.cpp` CUDA worker). The pinned runtime/model bundle
+Select `asr_model: qwen3-asr-q5` with `device: gpu` to use the optional
+multilingual Qwen3-ASR 0.6B `Q5_K_M` backend (same 8 languages: `zh`, `en`,
+`ja`, `fr`, `de`, `es`, `ru`, `th`, powered by a persistent `transcribe.cpp`
+CUDA worker). Verified on JetPack 5.1.1 (Jetson Orin and Unitree G1); JetPack
+6.1 runtime selection and image builds are wired in, but have not yet been
+verified on physical JP6.1 hardware. The pinned runtime/model bundle
 downloads on first load and releases its GPU worker once the last instance
 stops. CUDA graphs are disabled (`GGML_CUDA_DISABLE_GRAPHS=1`) to keep unified
 memory bounded under multi-instance concurrency, and digital-silence segments
