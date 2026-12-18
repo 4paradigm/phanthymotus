@@ -2882,7 +2882,8 @@ class NaviPlugin:
                         )
                     depth["lidar_verified_mount"] = bool(
                         self._lidar_meta.get("verified_mount"))
-                    if (depth.get("map") is None and fresh_verified_lidar
+                    if (depth.get("map") is None and not depth.get("bands")
+                            and fresh_verified_lidar
                             and self._depth_ms > 0
                             and 0 <= now - self._depth_ms <= lidar_only_bridge_age):
                         depth["depth_stale_lidar_guard"] = True
