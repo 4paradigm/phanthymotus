@@ -211,7 +211,8 @@ def fake_worker(tmp_path, body):
     return adapter
 
 
-def test_worker_protocol_env_flags_and_languages(tmp_path):
+def test_worker_protocol_env_flags_and_languages(tmp_path, monkeypatch):
+    monkeypatch.setenv("QWEN3_LID8", "1")
     env_file = tmp_path / "env.json"
     adapter = fake_worker(
         tmp_path,
@@ -228,6 +229,12 @@ def test_worker_protocol_env_flags_and_languages(tmp_path):
         "  print(json.dumps({'text':'','raw_text':'language None','lang':''}),flush=True)\n"
         " elif lang=='fr':\n"
         "  print(json.dumps({'text':'bonjour','raw_text':'bonjour','lang':''}),flush=True)\n"
+        " elif lang=='ko':\n"
+        "  print(json.dumps({'text':'안녕하세요','lang':'Korean'}),flush=True)\n"
+        " elif lang=='yue':\n"
+        "  print(json.dumps({'text':'你好呀','lang':'Cantonese'}),flush=True)\n"
+        " elif lang=='zh':\n"
+        "  print(json.dumps({'text':'你好','lang':'zh-CN'}),flush=True)\n"
         " else:\n"
         "  print(json.dumps({'text':lang or 'auto','lang':lang or 'Chinese'}),flush=True)\n",
     )
@@ -236,10 +243,13 @@ def test_worker_protocol_env_flags_and_languages(tmp_path):
         adapter.prepare()
         pid = adapter._process.pid
         env = json.loads(env_file.read_text())
-        assert env == {"cgraph": "1", "fast_lid": "1", "lid8": "1", "min_kv": "512", "lazy": "LAZY"}
+        assert env == {"cgraph": "1", "fast_lid": "1", "lid8": None, "min_kv": "512", "lazy": "LAZY"}
         assert adapter.transcribe_rich(speech) == ("auto", {"lang": "zh"})
         assert adapter.transcribe_rich(speech, "fr-FR") == ("bonjour", {"lang": "fr"})
-        assert adapter.transcribe_rich(speech, "zh-CN") == ("zh", {"lang": "zh"})
+        assert adapter.transcribe_rich(speech, "zh-CN") == ("你好", {"lang": "zh"})
+        assert adapter.transcribe_rich(speech, "ko") == ("안녕하세요", {"lang": "ko"})
+        assert adapter.transcribe_rich(speech, "yue") == ("你好呀", {"lang": "yue"})
+        assert adapter.transcribe_rich(speech, "ar-SA") == ("ar", {"lang": "ar"})
         assert adapter.transcribe_rich(speech, "th") == ("", {})
         with pytest.raises(ValueError, match="Unsupported Qwen3-ASR language"):
             adapter.transcribe(speech, "xx")
@@ -459,6 +469,7 @@ def test_silence_gate_preserves_quiet_audible_speech_and_logs_drops(tmp_path, ca
 
 def test_qwen3_language_schema_visibility_and_options():
     from plugins.asr_base import MULTILINGUAL_LANGUAGE_OPTIONS
+    from plugins.qwen3_asr import QWEN3_LANGUAGE_OPTIONS
 
     schema = next(
         tool["configSchema"]["properties"]
@@ -469,5 +480,12 @@ def test_qwen3_language_schema_visibility_and_options():
     assert field["default"] == "auto"
     assert field["scope"] == "shared"
     assert field["x-show-when"] == {"asr_model": "qwen3-asr-q5"}
-    assert [opt["const"] for opt in field["oneOf"]] == list(MULTILINGUAL_LANGUAGE_OPTIONS)
+    consts = [opt["const"] for opt in field["oneOf"]]
+    assert consts == list(QWEN3_LANGUAGE_OPTIONS)
+    assert len(consts) == 31
+    for extra in ("ko", "yue", "ar", "vi", "pt", "it", "mk"):
+        assert extra in consts
     assert schema["whisper_language"]["x-show-when"] == {"asr_model": "whisper-turbo-q5"}
+    assert [opt["const"] for opt in schema["whisper_language"]["oneOf"]] == list(
+        MULTILINGUAL_LANGUAGE_OPTIONS
+    )

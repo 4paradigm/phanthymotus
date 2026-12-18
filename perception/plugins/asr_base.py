@@ -80,6 +80,7 @@ class PersistentWorkerAdapter(ASRAdapter):
     MODEL_FILE = ""
     JP_ENV_VAR = ""
     TEMP_PREFIX = "asr-worker-"
+    LANGUAGE_OPTIONS = MULTILINGUAL_LANGUAGE_OPTIONS
     LOAD_TIMEOUT_S = 60.0
     CALL_TIMEOUT_S = 130.0
 
@@ -175,7 +176,7 @@ class PersistentWorkerAdapter(ASRAdapter):
 
     def _normalize_language(self, language):
         code = language.split("-")[0].lower()
-        if code not in MULTILINGUAL_LANGUAGE_OPTIONS:
+        if code not in self.LANGUAGE_OPTIONS:
             raise ValueError(f"Unsupported {self.BACKEND_NAME} language: {code!r}")
         return code
 

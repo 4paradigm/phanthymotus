@@ -32,7 +32,7 @@ from plugins.vad_preroll import PcmHistory
 from plugins.asr_base import ASRAdapter, MULTILINGUAL_LANGUAGE_OPTIONS
 from plugins import asr_dialogue as dialogue
 from plugins.whisper_turbo import WhisperTurboAdapter
-from plugins.qwen3_asr import Qwen3ASRAdapter
+from plugins.qwen3_asr import QWEN3_LANGUAGE_OPTIONS, Qwen3ASRAdapter
 from utils.install_whisper_turbo import MODEL_DIR as WHISPER_TURBO_MODEL_DIR
 from utils.install_qwen3_asr import MODEL_DIR as QWEN3_ASR_MODEL_DIR
 
@@ -724,7 +724,7 @@ TOOLS = [
                 "qwen3_language": {
                     "type": "string", "title": "Qwen3 识别语种",
                     "oneOf": [{"const": value, "title": title}
-                              for value, title in MULTILINGUAL_LANGUAGE_OPTIONS.items()],
+                              for value, title in QWEN3_LANGUAGE_OPTIONS.items()],
                     "default": "auto", "scope": "shared",
                     "x-show-when": {"asr_model": "qwen3-asr-q5"},
                 },
@@ -2521,7 +2521,7 @@ class ASRPlugin:
             log.warning("[asr] unknown saved whisper_language %r; using auto", self._whisper_language)
             self._whisper_language = 'auto'
         self._qwen3_language = plugin_cfg.get('qwen3_language', 'auto')
-        if self._qwen3_language not in MULTILINGUAL_LANGUAGE_OPTIONS:
+        if self._qwen3_language not in QWEN3_LANGUAGE_OPTIONS:
             log.warning("[asr] unknown saved qwen3_language %r; using auto", self._qwen3_language)
             self._qwen3_language = 'auto'
         self._asr_model    = plugin_cfg.get('asr_model', DEFAULT_ASR_MODEL)
@@ -2948,10 +2948,10 @@ class ASRPlugin:
                         "message": f"Unknown whisper_language {whisper_language!r}; "
                                    f"available: {', '.join(MULTILINGUAL_LANGUAGE_OPTIONS)}"}
             qwen3_language = cfg.get('qwen3_language', self._qwen3_language)
-            if qwen3_language not in MULTILINGUAL_LANGUAGE_OPTIONS:
+            if qwen3_language not in QWEN3_LANGUAGE_OPTIONS:
                 return {"status": "error", "asr_model": self._asr_model,
                         "message": f"Unknown qwen3_language {qwen3_language!r}; "
-                                   f"available: {', '.join(MULTILINGUAL_LANGUAGE_OPTIONS)}"}
+                                   f"available: {', '.join(QWEN3_LANGUAGE_OPTIONS)}"}
             self._whisper_language = self._plugin_cfg['whisper_language'] = whisper_language
             self._qwen3_language = self._plugin_cfg['qwen3_language'] = qwen3_language
             # Shared config update
