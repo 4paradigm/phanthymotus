@@ -46,7 +46,7 @@ class Config:
     # LLM Review (OpenAI-compatible)
     llm_base_url: str = ""
     llm_api_key: str = ""
-    llm_model: str = "claude-opus-5-5"
+    llm_model: str = "claude-code-api/claude-opus-5-5"
     # Used once, instead of retrying, when llm_model declines a PR (an upstream
     # policy refusal). Empty disables the fallback.
     llm_fallback_model: str = ""
@@ -254,7 +254,7 @@ def load_config() -> Config:
         push_enabled=_env_bool("PUSH_ENABLED", True),
         llm_base_url=os.environ.get("LLM_BASE_URL", ""),
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
-        llm_model=os.environ.get("LLM_MODEL", "claude-opus-5-5"),
+        llm_model=os.environ.get("LLM_MODEL", "claude-code-api/claude-opus-5-5"),
         llm_fallback_model=os.environ.get("LLM_FALLBACK_MODEL", ""),
         second_opinion_model=os.environ.get("SECOND_OPINION_MODEL", ""),
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
