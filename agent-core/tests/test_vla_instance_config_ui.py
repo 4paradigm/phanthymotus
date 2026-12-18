@@ -14,7 +14,7 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
 @pytest.mark.parametrize('scenario', [
     'prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden',
     'mixed', 'mixed-dynamic', 'mixed-depth', 'depth-first', 'single', 'manual', 'duplicate',
-    'probe', 'probe-clean', 'probe-error', 'late-probe', 'budget-update', 'budget-clamp',
+    'probe', 'probe-clean', 'probe-error', 'late-probe', 'clear-cloud-model', 'budget-update', 'budget-clamp',
     'recorder-tap', 'recorder-offline', 'recorder-active', 'stale-error', 'probe-failed',
     'tap-passive', 'tap-output', 'tap-outgoing', 'tap-control', 'tap-no-wildcard',
     'port-only', 'port-and-calibration', 'port-null', 'port-schema', 'port-topic', 'port-format', 'port-id',
@@ -90,6 +90,7 @@ const deferred = () => {
 const pending = deferred(), pendingPut = deferred();
 const flush = () => new Promise(r => setImmediate(r));
 const probeScenario = ['probe', 'probe-clean', 'probe-error', 'late-probe'].includes(scenario);
+const clearCloudScenario = scenario === 'clear-cloud-model';
 const budgetScenario = ['budget-update', 'budget-clamp'].includes(scenario);
 const depth = ['mixed-depth', 'depth-first'].includes(scenario);
 const card = (id, mcpId, toolName) => ({id, mcpId, toolName});
@@ -197,7 +198,7 @@ const scope = 'instance';
 const schema = {properties: {execution_mode: {type: 'string', scope, enum: ['continuous', 'sync_chunk'], default: 'continuous'},
   camera_map: {type: 'object', scope, default:{}}, sync_chunk: {type:'object', scope},
   rate_hz: {type: 'number', scope}}};
-if (probeScenario) Object.assign(schema.properties, {
+if (probeScenario || clearCloudScenario) Object.assign(schema.properties, {
   provider: {type: 'string', enum: ['vla_cloud', 'mock']}, endpoint: {type: 'string'},
   api_key: {type: 'string', format: 'password'}, cloud_model_name: {type: 'string'}, timeout_ms: {type: 'integer'},
 });
@@ -248,6 +249,16 @@ if (scenario.startsWith('port-')) {
     assert.deepEqual(JSON.parse(map.value), saved.camera_map);
   }
 } else if (scenario === 'closed') { assert.equal(sync.value, ''); assert.equal(writes.length, 0); }
+else if (clearCloudScenario) {
+  await flush();
+  field('cloud_model_name').value = '';
+  await field('cloud_model_name').fire('input');
+  await ids['tool-config-save'].fire('click');
+  assert.deepEqual(writes, [
+    ['/api/canvas/tool-config/actu/vla/v', {execution_mode: 'sync_chunk', camera_map: saved.camera_map, sync_chunk: JSON.parse(sync.value)}],
+    ['/api/canvas/tool-config/actu/vla', {...shared, cloud_model_name: ''}],
+  ]);
+}
 else if (probeScenario) {
   const button = body.querySelectorAll('.vla-probe-btn').find(e => e.textContent === '探测模型');
   if (scenario === 'late-probe') pending.resolve();

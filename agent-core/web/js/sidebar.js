@@ -1228,13 +1228,19 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
     if (!(await ensureEdit())) return null;
     const values = {};
     for (const input of bodyEl.querySelectorAll('[data-key]')) {
-      if (!input.value.trim()) continue;
+      const key = input.dataset.key;
       // Skip fields hidden by x-show-when (their parent .tool-config-field has display:none)
       const fieldWrapper = input.closest('.tool-config-field');
       if (fieldWrapper && fieldWrapper.style.display === 'none'
-          && !(props[input.dataset.key] || {})['x-keep-when-hidden']) continue;
+          && !(props[key] || {})['x-keep-when-hidden']) continue;
+      if (!input.value.trim()) {
+        if (toolName === 'vla' && _vlaCloudKeys.includes(key) && props[key]?.type === 'string') {
+          values[key] = '';
+        }
+        continue;
+      }
       try {
-        values[input.dataset.key] = _readConfigValue(input, props[input.dataset.key]);
+        values[key] = _readConfigValue(input, props[key]);
       } catch (err) {
         alert(err.message);
         return null;
@@ -1980,7 +1986,7 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       const fieldWrapper = input.closest('.tool-config-field');
       if (fieldWrapper?.style.display === 'none' && !props[key]?.['x-keep-when-hidden']) continue;
       if (!input.value.trim()) {
-        if (probe && cloudInputs.has(key) && props[key].type === 'string') values[key] = '';
+        if (cloudInputs.has(key) && props[key].type === 'string') values[key] = '';
         continue;
       }
       values[key] = _readConfigValue(input, props[key]);
