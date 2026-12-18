@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 import config
 import aiohttp
+from api import layout_write
 from tool_config import find_tool
 import openai as openai_lib
 
@@ -212,6 +213,7 @@ async def _do_start_project():
     global _start_project_task
     import asyncio as _aio
 
+    await layout_write.wait()
     task = _start_project_task
     if task is not None and not task.done():
         print('[start-project] already in progress, ignoring concurrent call')
@@ -1242,6 +1244,14 @@ def teardown_running() -> bool:
     return task is not None and not task.done()
 
 
+async def canvas_replacement_allowed() -> bool:
+    import asyncio as _aio
+
+    core = await _aio.to_thread(config.main.get, 'core', {})
+    starting = _start_project_task is not None and not _start_project_task.done()
+    return not (core.get('project_running') or starting or teardown_running())
+
+
 async def _do_stop_project():
     """停止智能控制。**两段，保证不同。**
 
@@ -1357,6 +1367,8 @@ class ProjectRunningRequest(BaseModel):
 
 @router.put('/project-running')
 async def set_project_running(req: ProjectRunningRequest):
+    if req.running:
+        await layout_write.wait()
     core = config.main.get('core', {})
     core['project_running'] = req.running
     config.main['core'] = core

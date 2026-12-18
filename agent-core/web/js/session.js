@@ -1,6 +1,5 @@
 /**
- * session.js — Per-tab session id, shared by the canvas editor lock and the
- * /ws/motus connection.
+ * session.js — Per-tab canvas credential and its public id.
  *
  * sessionStorage (not localStorage) so each tab/window gets its own id — otherwise
  * all tabs of one browser would look like the same editor and could edit
@@ -12,13 +11,19 @@
  * and neither can depend on the other's init order.
  */
 
-const KEY = 'canvas_session_id';
+const KEY = 'canvas_session_credential';
+
+export function sessionCredential() {
+  let credential = sessionStorage.getItem(KEY);
+  if (!credential) {
+    const bytes = crypto.getRandomValues(new Uint8Array(48));
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    credential = `${hex.slice(0, 32)}.${hex.slice(32)}`;
+    sessionStorage.setItem(KEY, credential);
+  }
+  return credential;
+}
 
 export function sessionId() {
-  let id = sessionStorage.getItem(KEY);
-  if (!id) {
-    id = 'sess-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    sessionStorage.setItem(KEY, id);
-  }
-  return id;
+  return sessionCredential().split('.')[0];
 }

@@ -33,7 +33,7 @@ test('the Canvas opens live and cached joint streams with their own driver model
     { el: { querySelectorAll: () => [] }, toolName: 'joints', id: 'right' }];
   const openDetail = new Function('_cards', 'showTopicDetail', 'fetch', `
     const inputArgs = () => ({}), _inputTopicsFor = () => [], _parseMcpCallResult = value => value;
-    const _allMcps = [];
+    const _allMcps = [], _draftEditing = null;
     async ${extract('canvas.js', '_openTopicDetailFor')}
     return _openTopicDetailFor;
   `)(cards, detail, async url => ({ json: async () => ({

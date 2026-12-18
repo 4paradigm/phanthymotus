@@ -2,13 +2,13 @@
  * motus-stream.js — WebSocket client for /ws/motus.
  * Emits events to registered listeners.
  *
- * The connection also carries the tab's session_id: the backend treats it as the
+ * The connection also carries the tab's canvas credential. The backend treats it as the
  * canvas editor lock's liveness signal and releases the lock shortly after this
  * socket drops. So there must be exactly one connection per tab — connectMotus()
  * is idempotent for that reason (it is called from both app.js and dashboard.js).
  */
 
-import { sessionId } from './session.js';
+import { sessionCredential } from './session.js';
 
 let _ws = null;
 let _retryDelay = 1000;
@@ -69,7 +69,7 @@ export function connectMotus(onStatusChange) {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const token = localStorage.getItem('phanthy_access_token') || '';
     _ws = new WebSocket(`${proto}://${location.host}/ws/motus`
-      + `?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(sessionId())}`);
+      + `?token=${encodeURIComponent(token)}`, `canvas.${sessionCredential()}`);
 
     _ws.onopen = () => {
       _retryDelay = 1000;

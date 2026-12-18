@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 // Exercise the actual canvas handlers with a small DOM and controllable network.
-const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 // By function name, as config-topic-refresh.test.mjs does — slicing between
 // comment strings broke on unrelated comment edits.
 function code(name) {
@@ -18,7 +18,8 @@ function code(name) {
 }
 const handlers = ['_ensureEdit', '_projectEditLockReason', '_editLockReason', '_refuseEdit',
   '_editsLocked', '_clearCanvas', '_debouncedSave', '_saveLayout', '_writeLayout',
-  '_syncEmptyState'].map(code).join('\n');
+  '_canvasBusy', '_layoutSnapshot', '_editorLease',
+  '_staleEditorState', '_applyEditorState', '_syncEmptyState'].map(code).join('\n');
 
 function fixture({ confirmed = true, editor = true, running = false, known = true } = {}) {
   const removed = [], toasts = [], calls = [], stopped = [];
@@ -33,6 +34,10 @@ function fixture({ confirmed = true, editor = true, running = false, known = tru
     _connections: [{ fromCardId: 'card-0', toCardId: 'card-1' }],
     _execConnections: [{ fromCardId: 'card-1', toCardId: 'card-2' }],
     _isEditor: editor, _currentEditor: editor ? 'this-tab' : null,
+    _sessionCredential: 'private-key', _editorGeneration: 1, _editorInstance: 'server',
+    _draftEditing: null, _switchingCanvas: false, _takeoverBusy: false, _editorSyncing: false,
+    _takeover: null, _pastEditorInstances: new Set(), _pingTimer: null,
+    _saveCanvasDraft() {}, _scheduleReload() { reloads++; },
     _sessionId: 'this-tab', _projectRunning: running, _projectStateKnown: known,
     _clearing: false, _layoutGen: 0, _saveTimer: null, _saveDeferred: false,
     _pendingLayoutSaves: new Set(), _zoom: 1.2, _tx: 10, _ty: 20, _emptyEl: { style: {} },
@@ -71,7 +76,8 @@ test('clear saves one empty layout, removes all cards and stops browser sources'
   assert.equal(f.calls[0].url, '/api/canvas/layout');
   assert.deepEqual(f.calls[0].body, {
     cards: [], connections: [], execConnections: [],
-    transform: { zoom: 1.2, tx: 10, ty: 20 }, session_id: 'this-tab',
+    transform: { zoom: 1.2, tx: 10, ty: 20 }, session_id: 'private-key',
+    editor_generation: 1, editor_instance: 'server',
   });
   assert.deepEqual(f.removed, ['sensor', 'remote_mic', 'remote_camera']);
   assert.deepEqual(f.stopped, ['mic', 'camera']);
@@ -167,7 +173,7 @@ test('a 403 reloads once and says the edit lock was lost, not the network', asyn
   const f = fixture();
   f.ctx.fetch = async (url, options) => {
     f.calls.push({ url, body: JSON.parse(options.body) });
-    return { ok: false, status: 403, json: async () => ({}) };
+    return { ok: false, status: 403, json: async () => ({ editor: 'another-tab' }) };
   };
   await f.api._clearCanvas();
   assert.equal(f.reloads(), 1);

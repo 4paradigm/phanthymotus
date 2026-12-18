@@ -50,15 +50,19 @@ async def motus_ws(websocket: fastapi.WebSocket):
         await websocket.close(code=4001, reason='Unauthorized')
         return
 
-    await websocket.accept()
+    from api import canvas
+
+    protocol = next((value for value in websocket.scope.get('subprotocols', ())
+                     if value.startswith('canvas.')
+                     and canvas.valid_session_credential(value.removeprefix('canvas.'))), None)
+    await websocket.accept(subprotocol=protocol)
     queue: asyncio.Queue = asyncio.Queue(maxsize=256)
     _clients.add(queue)
 
     # This connection is also the canvas editor lock's liveness signal: the lock
     # is held by a session_id, and api/canvas releases it shortly after that
     # session's last connection drops (see canvas.session_disconnected).
-    from api import canvas
-    session_id = websocket.query_params.get('session_id', '')
+    session_id = protocol.partition('.')[2] if protocol else ''
     canvas.session_connected(session_id)
 
     # Send a welcome / connection-established event

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { inputArgs, inputKey } from './topic-derive.js';
 
-const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 function code(name) {
   const at = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   return at < 0 ? '' : source.slice(at, source.indexOf('\n}\n', at) + 3);
@@ -71,6 +71,8 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     _debouncedSave() { saves++; },
     _viewport: viewport, _isEditor: true, _clearing: false, _layoutGen: 0, _pendingLayoutSaves: new Set(),
     _sessionId: 'editor', _execConnections: [], AbortController, setTimeout, clearTimeout,
+    _sessionCredential: 'private-key', _editorGeneration: 1, _editorInstance: 'server',
+    _draftEditing: null, _editorSyncing: false, _staleEditorState: () => false, _applyEditorState() {},
     _zoom: 1, _tx: 0, _ty: 0, _updateEditorUI() {},
     fetch: async (url, init) => {
       if (url === '/api/canvas/layout') {
@@ -84,14 +86,16 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     (dom ? code('_fmtColorClass') + code('_esc') + code('_buildCardEl') : '')
     + (revalidate ? code('_inputTopicsFor') + code('_revalidateDerivedTopics') : '')
     + code('_parseMcpCallResult') + code('_fetchTopicsFromDriver') + code('_refreshConfiguredTopics')
-    + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
+    + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_renderCanvasLayout')
+    + code('_layoutSnapshot') + code('_editorLease')
+    + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
     + `\n({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
       add: _addCard, save: _saveLayout, reload: _reloadLayout, resolve: _resolveAllTopics, cards: () => _cards });`, scope);
   let listener, refreshing;
   const at = source.indexOf('  onMotusEvent(null, (event) => {');
   runInNewContext(source.slice(at, source.indexOf('\n  });', at) + 6), {
     onMotusEvent: (_mcp, fn) => { listener = fn; },
-    _refreshConfiguredTopics: payload => { refreshing = api.refresh(payload); },
+    _draftEditing: null, _refreshConfiguredTopics: payload => { refreshing = api.refresh(payload); },
   });
   return { ...api, changes: () => changes, saves: () => saves, persisted: () => persisted,
     config(payload) { listener({ type: 'tool_config_updated', payload }); return refreshing; } };
@@ -242,7 +246,7 @@ for (const mode of [null, 'offline']) {
     await p.info(p.cards()[0], [], { force: true });
     await p.save();
     p.output(mode);
-    await p.reload();
+    assert.equal(await p.reload(), true);
     await p.info(p.cards()[0], [], { force: true });
     p.poll(p.metadata);
     const c = p.cards()[0];
