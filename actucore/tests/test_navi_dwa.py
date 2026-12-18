@@ -105,3 +105,33 @@ def test_dwa_short_goal_near_wall_drives_straight_without_veering():
     assert res is not None
     assert res.vx > 0.0
     assert abs(res.wz) < 0.05
+
+
+def test_visual_mode_bypasses_dwa_while_place_mode_uses_it(monkeypatch):
+    from plugins.navi import reactive
+
+    left_wall = np.column_stack((np.linspace(0.4, 2.0, 17), np.full(17, -0.35)))
+    right_wall = np.column_stack((np.linspace(0.4, 2.0, 17), np.full(17, 0.65)))
+    corridor = np.vstack((left_wall, right_wall))
+
+    calls = []
+    real_solve = dwa.solve
+
+    def spy(*args, **kwargs):
+        calls.append(True)
+        return real_solve(*args, **kwargs)
+
+    monkeypatch.setattr(dwa, "solve", spy)
+    common = dict(
+        front=0.0, rear=0.50, half_width=0.25, margin=0.025,
+        speed=0.25, yaw_limit=0.80, braking=0.45, hold=0.25,
+        forward_floor=0.05, yaw_floor=0.10, yaw_gain=1.0,
+        measured=(0.15, 0.0, 0.0), dt=0.1, forward_stop=0.55,
+    )
+    vx_vis, _ = reactive.command(corridor, 0.0, 3.0, reactive.Avoidance(), use_dwa=False, **common)
+    assert vx_vis > 0.0
+    assert calls == [], "visual mode (use_dwa=False) must not invoke DWA"
+
+    vx_place, _ = reactive.command(corridor, 0.0, 3.0, reactive.Avoidance(), use_dwa=True, **common)
+    assert vx_place > 0.0
+    assert len(calls) == 1, "place mode (use_dwa=True) should invoke DWA"

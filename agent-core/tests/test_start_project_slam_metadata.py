@@ -270,7 +270,8 @@ def test_connected_cloud_capture_mount_is_forwarded_without_other_ports():
         collect_slam_inputs([wire], infos, lambda c: c['fromTopic'])
 
 
-def test_slam_routing_error_log_escapes_and_caps_untrusted_topic(rig, monkeypatch, capsys):
+def test_slam_routing_error_log_escapes_and_caps_untrusted_topic(rig, monkeypatch, caplog):
+    import logging
     topic = '/lidar/\nFORGED\r\x1b[31m\x00\u2028' + 'x' * 5000
     rig.ports['cloud'][1]['topic'] = topic
     rig.extra['cloud']['input_metadata'] = [
@@ -282,9 +283,11 @@ def test_slam_routing_error_log_escapes_and_caps_untrusted_topic(rig, monkeypatc
     monkeypatch.setattr(config_api, '_do_stop_project', stop)
     layout = {'cards': [_card('cloud', 'lidar_cloud'), _card('slam', 'pointcloud_slam')],
               'connections': [_wire('cloud', 1, 'slam', topic, 'sensor/pointcloud2')]}
-    assert run(layout) is False
-    output = capsys.readouterr().out
-    line = next(line for line in output.split('\n') if 'SLAM' in line)
+    with caplog.at_level(logging.WARNING, logger='api.config'):
+        assert run(layout) is False
+    messages = [record.getMessage() for record in caplog.records]
+    output = '\n'.join(messages)
+    line = next(msg for msg in messages if 'SLAM' in msg)
     assert '\\nFORGED\\r\\x1b' in line
     assert not any(c in output for c in ('\r', '\x1b', '\x00', '\u2028'))
     assert len(line) <= 1100

@@ -1518,8 +1518,7 @@ class NaviPlugin:
                                            distance_m=distance, bearing=0.)
             rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
             pivot_wz = math.copysign(rate, yaw_diff)
-            pivot_ok = route.grid.motion_clear(pose, (0., 0., pivot_wz), hold,
-                                               body_points=decision.place_body_points)
+            pivot_ok = clear((0., 0., pivot_wz))
             if pivot_ok:
                 route.align_s += dt
                 align_twist = [0.] * ACTION_DIM
