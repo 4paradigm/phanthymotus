@@ -1069,7 +1069,8 @@ class ChannelManager:
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
-                **({'context_message_limit': ch_cfg['config'].get('context_message_limit', 15)}
+                **({'context_message_limit': ch_cfg['config'].get('context_message_limit', 15),
+                    'read_all_context_images': ch_cfg['config'].get('read_all_context_images', True)}
                    if ch_cfg['platform'] == 'feishu' else {}),
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}

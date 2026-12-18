@@ -82,6 +82,9 @@ function _renderChannels(channels) {
           <button class="btn-ghost btn-sm" data-channel-action="trusted-bots">
             Trusted Bots: ${(ch.trusted_bots || []).length}
           </button>
+          <button class="btn-ghost btn-sm" data-channel-action="read-context-images">
+            上文读图：${ch.read_all_context_images !== false ? '开启' : '关闭'}
+          </button>
           <button class="btn-ghost btn-sm" data-channel-action="context-limit">
             上文消息：${Number(ch.context_message_limit) || 15} 条
           </button>` : ''}
@@ -157,10 +160,15 @@ function _showAddForm() {
           <input type="checkbox" id="channel-form-bot-to-bot" /> Allow group Bot @ Bot
         </label>
       </div>
+      <div class="channel-form-row hidden" id="channel-form-read-context-images-row">
+        <label title="读取上文条数范围内的全部图片，并由 Agent 逐张查看">
+          <input type="checkbox" id="channel-form-read-context-images" checked /> 读取上文中的全部图片
+        </label>
+      </div>
       <div class="channel-form-row hidden" id="channel-form-context-limit-row">
         <label for="channel-form-context-limit">上文消息条数</label>
         <input type="number" id="channel-form-context-limit" value="15" min="1" max="50" step="1" />
-        <span class="channel-users-hint">群聊 @ 时读取之前的消息，包含文字和图片。</span>
+        <span class="channel-users-hint">限定群聊 @ 之前的上文范围，不扫描群的全部历史。</span>
       </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
@@ -196,6 +204,7 @@ function _showAddForm() {
     document.getElementById('channel-form-wecom-secret-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-context-limit-row').classList.toggle('hidden', !isFeishu);
+    document.getElementById('channel-form-read-context-images-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-token-row').querySelector('label').textContent =
       isSlack ? 'Bot Token (xoxb-...)' : 'Bot Token';
     document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan || isWecom);
@@ -251,6 +260,8 @@ async function _submitAdd(formEl) {
     && document.getElementById('channel-form-bot-to-bot').checked;
   const contextLimit = platform === 'feishu'
     ? Number(document.getElementById('channel-form-context-limit').value) : undefined;
+  const readAllContextImages = platform === 'feishu'
+    && document.getElementById('channel-form-read-context-images').checked;
   if (platform === 'feishu' && (!Number.isInteger(contextLimit) || contextLimit < 1 || contextLimit > 50)) {
     alert('上文消息条数需为 1 到 50 的整数。');
     return;
@@ -293,7 +304,10 @@ async function _submitAdd(formEl) {
         config,
         enabled,
         bot_to_bot_enabled: botToBotEnabled,
-        ...(platform === 'feishu' ? { context_message_limit: contextLimit } : {}),
+        ...(platform === 'feishu' ? {
+          context_message_limit: contextLimit,
+          read_all_context_images: readAllContextImages,
+        } : {}),
       }),
     });
     const json = await res.json();
@@ -326,6 +340,7 @@ function _handleChannelAction(e) {
     case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
     case 'trusted-bots': _showTrustedBots(channel, item); break;
     case 'context-limit': _setContextLimit(channel, btn); break;
+    case 'read-context-images': _setContextImageReading(channel, btn); break;
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
     case 'delete':     _confirmChannelDelete(channel, item, btn); break;
@@ -349,7 +364,33 @@ async function _setQQGroup(channel, btn) {
   }
 }
 
-async function _setContextLimit(channel, btn) {
+async function _updateFeishuContext(channel, btn, updates, label) {
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/channel/${encodeURIComponent(channel.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Update failed (${res.status})`);
+    }
+    await _loadChannels();
+  } catch (e) {
+    alert(`${label}未能更新：${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function _setContextImageReading(channel, btn) {
+  return _updateFeishuContext(channel, btn, {
+    read_all_context_images: channel.read_all_context_images === false,
+  }, '上文读图设置');
+}
+
+function _setContextLimit(channel, btn) {
   const value = prompt('群聊 @ 时读取之前多少条消息？（1–50，文字和图片都计数）',
     String(channel.context_message_limit ?? 15));
   if (value === null) return;
@@ -358,23 +399,9 @@ async function _setContextLimit(channel, btn) {
     alert('上文消息条数需为 1 到 50 的整数。');
     return;
   }
-  btn.disabled = true;
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(channel.id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ context_message_limit: limit }),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.detail || `Update failed (${res.status})`);
-    }
-    await _loadChannels();
-  } catch (e) {
-    alert('上文消息条数未能更新：' + e.message);
-  } finally {
-    btn.disabled = false;
-  }
+  return _updateFeishuContext(channel, btn, {
+    context_message_limit: limit,
+  }, '上文消息条数');
 }
 
 async function _channelSetBotToBot(id, enabled, btn) {

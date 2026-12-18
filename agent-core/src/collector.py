@@ -710,21 +710,39 @@ _CHANNEL_CONTEXT_INSTRUCTIONS = (
     '“我发的图片”按本次 user_id 匹配，“最后一张”按消息顺序匹配；'
     '指向不明确或范围内找不到时先询问，不要套用其他会话或旧任务的内容。\n'
     '图片路径在每条历史消息的 files 中，当前消息自己的附件在顶层 files 中。'
-    '按本次要求选择相关图片并使用 Read 查看，不要默认读取全部图片。'
-    '上文查询、下载或读图失败时如实说明缺失内容，不要猜测图片内容。\n'
-    '通过 channel_reply 将事件顶层 message_id 作为 source_message_id 回复当前指令，'
-    '不要使用历史消息的 message_id。'
 )
+
+
+def _channel_context_instructions(context: dict) -> str:
+    # format_event_text has already selected the triggering Channel payload.
+    if 'read_all_images' not in context:
+        return _CHANNEL_CONTEXT_INSTRUCTIONS + (
+            '按本次要求选择相关图片并使用 Read 查看，不要默认读取全部图片。'
+        )
+    has_images = any(message.get('files') for message in context.get('messages', [])
+                     if isinstance(message, dict))
+    if context.get('read_all_images'):
+        image_rule = (
+            '上文读图已开启：必须使用 Read 查看 message_context 中所有含 files 的图片，'
+            '再按本次要求回答，不要遗漏或跳过。'
+            if has_images else '上文读图已开启，但本次上文没有可用图片；不要猜测图片内容。'
+        )
+    else:
+        image_rule = ('上文读图已关闭：不要读取 message_context 中的历史图片；'
+                      '如需看图，请用户重新发送或开启上文读图。')
+    return (_CHANNEL_CONTEXT_INSTRUCTIONS + image_rule +
+            '上文查询、下载或读图失败时如实说明缺失内容，不要猜测图片内容。\n'
+            '通过 channel_reply 将事件顶层 message_id 作为 source_message_id 回复当前指令，'
+            '不要使用历史消息的 message_id。')
 
 
 def format_event_text(ev: dict, *, slim: bool = False) -> str:
     """新轮次与 steering 共用群聊上文协议，原始事件保留给权限和路由判断。"""
-    text = ev.get('text', '')
-    if slim:
-        text = _slim_event_text(text)
-    if any(isinstance(payload.get('message_context'), dict)
-           for payload in _channel_payloads([ev])):
-        text = _CHANNEL_CONTEXT_INSTRUCTIONS + '\n' + text
+    text = _slim_event_text(ev.get('text', '')) if slim else ev.get('text', '')
+    for payload in _channel_payloads([ev]):
+        context = payload.get('message_context')
+        if isinstance(context, dict):
+            return _channel_context_instructions(context) + '\n' + text
     return text
 
 

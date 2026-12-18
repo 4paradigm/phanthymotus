@@ -7,7 +7,8 @@ channel/adapters/feishu.py — Feishu (Lark) adapter。
 便于统一处理错误码，也无需为每个调用开线程池。
 
 Requires: pip install lark-oapi
-Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, context_message_limit?}
+Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, context_message_limit?,
+         read_all_context_images?}
 
 Required Feishu permissions:
 - im:message                — 接收消息
@@ -654,10 +655,13 @@ class FeishuAdapter(ChannelAdapter):
         if msg.sender_type != 'user' or msg.chat_type != 'group':
             return {}
         limit = self.config.get('context_message_limit', 15)
-        context = {'limit': limit, 'messages': []}
+        read_images = self.config.get('read_all_context_images', True)
+        context = {'limit': limit, 'read_all_images': read_images, 'messages': []}
         try:
             if type(limit) is not int or not 1 <= limit <= 50:
                 raise ValueError('上文消息条数必须是 1 到 50 的整数')
+            if type(read_images) is not bool:
+                raise ValueError('上文读图开关必须是布尔值')
             before = int(msg.create_time)
             if before <= 0 or not msg.chat_id or not msg.message_id:
                 raise ValueError('缺少当前消息的时间或标识，无法确定上文范围')
@@ -700,7 +704,7 @@ class FeishuAdapter(ChannelAdapter):
                     text, files = await self._parse_content({
                         'message_id': item['message_id'], 'message_type': msg_type,
                         'content': (item.get('body') or {}).get('content', '{}'),
-                    }, images_only=True)
+                    }, images_only=True, download_images=read_images)
                 else:
                     text = f'[{msg_type}]'  # 历史中的文件、音视频和表情不自动下载。
                 context['messages'].append({
@@ -716,9 +720,18 @@ class FeishuAdapter(ChannelAdapter):
             print(f'[feishu] history read failed: {e}')
         return context
 
+    async def _image_attachment(self, message_id: str, image_key: str,
+                                *, enabled: bool = True) -> Attachment | None:
+        if enabled:
+            return await self._download(message_id, image_key, 'image', KIND_IMAGE,
+                                        name='image.jpg', fallback_ext='.jpg')
+        return None
+
     async def _parse_content(self, raw: dict, content: dict | None = None,
-                             *, images_only: bool = False) -> tuple[str, list[Attachment]]:
+                             *, images_only: bool = False,
+                             download_images: bool = True) -> tuple[str, list[Attachment]]:
         msg_type = raw['message_type']
+        download_images = download_images and msg_type in ('image', 'post')
         if content is None:
             content = _message_content(raw)
 
@@ -730,12 +743,11 @@ class FeishuAdapter(ChannelAdapter):
 
         if msg_type in ('image', 'sticker'):
             key = content.get('image_key', '')
-            att = await self._download(message_id, key, 'image', KIND_IMAGE,
-                                       name='image.jpg', fallback_ext='.jpg')
+            att = await self._image_attachment(message_id, key, enabled=download_images)
             if att:
                 attachments.append(att)
             label = '[表情]' if msg_type == 'sticker' else '[图片]'
-            if not att:
+            if not att and download_images:
                 label += '（下载失败，未获得图片内容）'
             return label, attachments
 
@@ -762,14 +774,14 @@ class FeishuAdapter(ChannelAdapter):
                     elif tag == 'a':
                         parts.append(f'{el.get("text", "")}({el.get("href", "")})')
                     elif tag == 'img':
-                        att = await self._download(message_id, el.get('image_key', ''),
-                                                   'image', KIND_IMAGE,
-                                                   name='image.jpg', fallback_ext='.jpg')
+                        att = await self._image_attachment(
+                            message_id, el.get('image_key', ''), enabled=download_images)
                         if att:
                             attachments.append(att)
                             parts.append('[图片]')
                         else:
-                            parts.append('[图片下载失败，未获得图片内容]')
+                            parts.append('[图片]' if not download_images
+                                         else '[图片下载失败，未获得图片内容]')
                     elif tag == 'media':
                         if images_only:
                             parts.append('[视频]')
