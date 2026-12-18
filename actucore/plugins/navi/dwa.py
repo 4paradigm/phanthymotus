@@ -170,15 +170,31 @@ def solve(
     obs = _subsample_obstacles(obstacles, max_range_m=max_reach, max_points=256)
 
     if len(obs):
-        df_n = f_nose[:, :, None] - obs[None, None, :, 0]
-        dr_n = r_nose[:, :, None] - obs[None, None, :, 1]
-        min_d_nose = np.sqrt(np.min(df_n * df_n + dr_n * dr_n, axis=2))
+        m_cand, n_s = f_nose.shape
+        obs_t = np.ascontiguousarray(obs.T, dtype=np.float32)  # (2, N)
+        obs_norm2 = obs[:, 0] * obs[:, 0] + obs[:, 1] * obs[:, 1]  # (N,)
 
-        df_c = f_ctr[:, :, None] - obs[None, None, :, 0]
-        dr_c = r_ctr[:, :, None] - obs[None, None, :, 1]
-        min_d_ctr = np.sqrt(np.min(df_c * df_c + dr_c * dr_c, axis=2))
+        # Evaluate nose and base-center distances via a single 2D BLAS matmul:
+        # ||p - o||^2 = ||p||^2 + ||o||^2 - 2 p·o, avoiding 3D broadcast temporaries.
+        half = m_cand * n_s
+        pts = np.empty((2 * half, 2), dtype=np.float32)
+        pts[:half, 0] = f_nose.ravel()
+        pts[:half, 1] = r_nose.ravel()
+        pts[half:, 0] = f_ctr.ravel()
+        pts[half:, 1] = r_ctr.ravel()
 
-        min_d_step = np.minimum(min_d_nose, min_d_ctr)  # (M, S)
+        pts_norm2 = pts[:, 0] * pts[:, 0] + pts[:, 1] * pts[:, 1]
+        d2 = pts @ obs_t  # (2*M*S, N)
+        d2 *= np.float32(-2.0)
+        d2 += pts_norm2[:, None]
+        d2 += obs_norm2[None, :]
+        min_d2 = np.min(d2, axis=1)
+        np.maximum(min_d2, np.float32(0.0), out=min_d2)
+        min_d2_step = np.minimum(
+            min_d2[:half].reshape(m_cand, n_s),
+            min_d2[half:].reshape(m_cand, n_s),
+        )
+        min_d_step = np.sqrt(min_d2_step)  # (M, S)
         min_d_arc = np.min(min_d_step, axis=1)  # (M,)
         clearance = min_d_arc - np.float32(body_r)
         step_clearance = min_d_step - np.float32(body_r)
