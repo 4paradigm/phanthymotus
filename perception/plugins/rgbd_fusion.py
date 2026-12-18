@@ -411,7 +411,7 @@ class ShortTermFusion:
             return False
         # Keep the shortest window that still covers three visual poses and
         # enough measured IMU samples. A slow sensor needs a longer window.
-        min_samples = 20
+        min_samples = 12 if self.warm_prior is not None else 20
         entries = [s for s in self.samples if self.warmup[0][0] <= s[0] <= stamp]
         if len(entries) >= min_samples:
             oldest_needed = entries[-min_samples][0]
@@ -470,7 +470,7 @@ class ShortTermFusion:
             prior = self.warm_prior
             gravity = prior.get('g')
             if gravity is None and self.imu is not None and self.imu.state == 'active':
-                q_imu = self.imu.orientation_at(stamp, stamp)
+                q_imu = self.imu.orientation_at(stamp, stamp, max_extrapolation_ns=50_000_000)
                 if q_imu is not None:
                     _, r_vis = pose_values(pose)
                     up_cam = rotation_from_quaternion(q_imu).T @ np.array([0., 0., 1.])

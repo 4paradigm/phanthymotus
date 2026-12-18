@@ -1068,6 +1068,7 @@ class RgbdSession:
         self._warm_fusion = None
         self._warm_reinit_at = 0.
         self._warm_relocks = 0
+        self._warm_last_reject = None
         self.started = time.monotonic()
         self.visual_initialization_started = self.mode_changed_at = self.started
         self.first_tracking_at = None
@@ -1899,6 +1900,7 @@ class RgbdSession:
             warm = self._warm_fusion = self._new_warm_fusion()
             self._warm_reinit_at = now_s
         if not warm.samples or warm.samples[-1][0] < stamp:
+            self._warm_last_reject = 'waiting_imu_coverage'
             return
         try:
             p, q = pose_msg.pose.pose.position, pose_msg.pose.pose.orientation
@@ -1910,21 +1912,28 @@ class RgbdSession:
             )
             observation_covariance(visual_pose)
         except (ValueError, TypeError, AttributeError, np.linalg.LinAlgError):
+            self._warm_last_reject = 'invalid_visual_covariance'
             return
         quality = dict(visual_usable=True, weight=1., depth_fraction=1.,
                        contrast=1., sharpness=1., reason=None)
         warm.observe_frame(stamp, None, None, visual_pose, now, image_quality=quality)
         if warm.state != 'tracking' or warm.filter is None:
+            self._warm_last_reject = warm.reason or warm.state
             return
         offset = warm.tracking_offset()
         if offset is None or offset[0] > FALLBACK_OFFSET_M or offset[1] > FALLBACK_OFFSET_RAD:
+            self._warm_last_reject = (
+                'offset_missing' if offset is None else
+                f'offset_exceeded({offset[0]:.3f}m,{float(np.rad2deg(offset[1])):.1f}deg)')
             self._warm_fusion = None
             self._warm_reinit_at = now_s
             return
         previous_mode = fallback['mode']
         warm.imu = self.imu
+        warm.last_visual_wall = now
         self.fusion = warm
         self._warm_fusion = None
+        self._warm_last_reject = None
         if getattr(self, 'geometry_worker', None) is not None:
             self.fusion.geometry_runner = self.geometry_worker
         old_obs = self.observations
@@ -1932,9 +1941,26 @@ class RgbdSession:
         if old_obs is not None:
             new_obs.visual_sink = old_obs.visual_sink
             new_obs.counts.update(old_obs.counts)
+            new_obs.native_delays.extend(old_obs.native_delays)
+            new_obs.native_intervals.extend(old_obs.native_intervals)
             new_obs.last_added = max(old_obs.last_added, stamp)
         else:
             new_obs.last_added = stamp
+        # Pre-register any captures already sent to RTAB-Map during fallback so
+        # their returning results are joined into ESKF instead of dropped as unqueued.
+        wait = new_obs._wait_budget()
+        for pending_stamp in sorted(getattr(self, 'contexts_by_stamp', ())):
+            if pending_stamp > new_obs.last_added and 0 <= now - pending_stamp < MAX_FRAME_AGE_NS:
+                q_report = getattr(self, 'quality_by_stamp', {}).get(pending_stamp)
+                iq = (dict(visual_usable=True, weight=1.,
+                           contrast=q_report.contrast, sharpness=q_report.sharpness,
+                           depth_fraction=q_report.depth_fraction, reason='usable')
+                      if q_report is not None else quality)
+                new_obs.frames[pending_stamp] = dict(
+                    color=None, depth=None, image_quality=iq, added=now,
+                    deadline=min(now + wait, pending_stamp + MAX_VISUAL_RESULT_AGE_NS))
+                new_obs.last_added = pending_stamp
+                new_obs.counts['queued'] += 1
         new_obs.last_tracking_info = info_msg
         self.observations = new_obs
         self.fallback = None
@@ -2225,6 +2251,23 @@ class RgbdSession:
             result['input_metadata']=[input_declaration(self.topic,'pose',self.calibration['frame_id'],context)]
         return result
 
+    def _warm_fusion_info(self):
+        warm = getattr(self, '_warm_fusion', None)
+        if warm is None and getattr(self, 'fallback', None) is None and getattr(self, '_warm_relocks', 0) == 0:
+            return None
+        return {
+            'active': warm is not None,
+            'state': warm.state if warm is not None else None,
+            'reason': warm.reason if warm is not None else None,
+            'warmup_len': len(warm.warmup) if warm is not None else 0,
+            'imu_samples': len(warm.samples) if warm is not None else 0,
+            'good': warm.good if warm is not None else 0,
+            'has_filter': warm.filter is not None if warm is not None else False,
+            'has_translations': warm.translations is not None if warm is not None else False,
+            'last_reject': getattr(self, '_warm_last_reject', None),
+            'relocks': getattr(self, '_warm_relocks', 0),
+        }
+
     def info(self):
         with self.lock:
             self._drain_imu()
@@ -2244,6 +2287,7 @@ class RgbdSession:
                     'input_rejections': {'count': self.counts['rejected_inputs'],
                                          'last_reason': self.input_rejection},
                     'fallback': deepcopy(self.fallback),
+                    'warm_fusion': self._warm_fusion_info(),
                     'mode': self._mode_info(),
                     'initialization': self._initialization_info(time.monotonic()),
                     'auxiliary_recovery': self._auxiliary_info(now, time.monotonic()),

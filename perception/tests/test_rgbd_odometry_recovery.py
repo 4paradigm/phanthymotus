@@ -424,6 +424,8 @@ def test_rotation_only_restart_warm_relocks_eskf_after_visual_recovery(sessions,
         assert session.fallback is None
         assert session.fusion.state == 'tracking' and session.fusion.filter is not None
         assert session._warm_relocks == 1
+        wf = session.info()['warm_fusion']
+        assert wf is not None and wf['relocks'] == 1 and wf['active'] is False and wf['last_reject'] is None
     finally:
         session.close()
 
@@ -537,5 +539,62 @@ def test_warm_relock_completes_while_robot_is_moving(sessions, monkeypatch):
         assert session.fallback is None
         assert session.fusion.state == 'tracking' and session.fusion.filter is not None
         assert session._warm_relocks == 1
+        wf = session.info()['warm_fusion']
+        assert wf is not None and wf['relocks'] == 1 and wf['active'] is False and wf['last_reject'] is None
+    finally:
+        session.close()
+
+
+def test_warm_relock_preregisters_inflight_captures_and_reports_diagnostics(sessions, monkeypatch):
+    import json
+    from test_rgbd_imu import packet
+    from test_rgbd_odometry_contract import declarations as make_declarations
+
+    _, now, _ = sessions
+    seconds = [120.]
+    monkeypatch.setattr(time, 'monotonic', lambda: seconds[0])
+    assisted_runtime(monkeypatch)
+    monkeypatch.setattr(runtime, 'require_rotation_hint_runtime', lambda path: None)
+    monkeypatch.setitem(sys.modules, 'geometry_msgs.msg', NS(QuaternionStamped=object))
+
+    from plugins.rgbd_odometry_contract import validate_start_inputs
+    calibration = validate_start_inputs(make_declarations(), ['/rgb', '/depth', '/imu'], True)
+    calibration.update(imu_assisted=True, short_term_compensation=True, depth_geometry=False,
+                       inertial_association=True, _start_with_rotation_only=True)
+    session = runtime.RgbdSession(calibration, _FakeExecutor(), '/rgbd_odometry/i_one/state/odom')
+    session.process.returncode = 0
+    try:
+        segment = session.segment
+        ms = 1_000_000
+        start = 12_000 * ms
+        inflight_stamp = None
+        for k in range(22):
+            stamp = start + k * 100 * ms
+            seconds[0] += 0.1
+            for offset in range(95, -1, -5):
+                imu_stamp = stamp - offset * ms
+                now[0] = imu_stamp + 1 * ms
+                p = packet(imu_stamp, camera_frame_id='camera_optical', clock_id='camera-global',
+                           translation_source='sdk_factory_extrinsics',
+                           camera_from_gyro_translation=[0., 0., 0.],
+                           camera_from_accel_translation=[0., 0., 0.])
+                session._imu(NS(data=json.dumps(p)))
+            now[0] = stamp + 80 * ms
+            # Simulate an already-sent capture waiting inside RTAB-Map (50 ms ahead of current result, 30 ms old).
+            inflight_stamp = stamp + 50 * ms
+            session.contexts_by_stamp[inflight_stamp] = (None, None)
+            session.gate.input(stamp, now_ns=now[0])
+            header = NS(stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9), frame_id=segment + '_odom')
+            pose_msg = NS(header=header, child_frame_id='camera_optical',
+                          pose=NS(pose=NS(position=NS(x=0.02 * k, y=0., z=0.),
+                                          orientation=NS(x=0., y=0., z=0., w=1.)),
+                                  covariance=[.001 if i % 7 == 0 else 0. for i in range(36)]))
+            info_msg = NS(header=header, lost=False, inliers=50)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+            if session._fusing():
+                break
+        assert session._fusing()
+        assert inflight_stamp in session.observations.frames
     finally:
         session.close()
