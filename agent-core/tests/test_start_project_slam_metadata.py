@@ -283,7 +283,7 @@ def test_slam_routing_error_log_escapes_and_caps_untrusted_topic(rig, monkeypatc
     monkeypatch.setattr(config_api, '_do_stop_project', stop)
     layout = {'cards': [_card('cloud', 'lidar_cloud'), _card('slam', 'pointcloud_slam')],
               'connections': [_wire('cloud', 1, 'slam', topic, 'sensor/pointcloud2')]}
-    with caplog.at_level(logging.WARNING, logger='api.config'):
+    with caplog.at_level(logging.WARNING, logger='main'):
         assert run(layout) is False
     messages = [record.getMessage() for record in caplog.records]
     output = '\n'.join(messages)

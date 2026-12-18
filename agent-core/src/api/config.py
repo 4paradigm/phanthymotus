@@ -12,7 +12,7 @@ from tool_config import find_tool
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
-log = logging.getLogger(__name__)
+log = logging.getLogger("main")
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
@@ -997,26 +997,25 @@ async def _do_start_project_impl():
                     out[topic] = entry
         return out
 
-    def _requires_slam_metadata(card: dict) -> bool:
-        """Opt-in strictly from the consumer's declared inputSchema."""
+    def _tool_of(card: dict) -> dict | None:
         mcp_id, tool_name = card.get('mcpId'), card.get('toolName')
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != mcp_id:
                 continue
             for tool in mcp.get('tools') or []:
                 if isinstance(tool, dict) and tool.get('name') == tool_name:
-                    return ((tool.get('inputSchema') or {}).get('x-slam-input-contract')
-                            == 'motus.slam_input/1')
-        return False
+                    return tool
+        return None
+
+    def _requires_slam_metadata(card: dict) -> bool:
+        """Opt-in strictly from the consumer's declared inputSchema."""
+        tool = _tool_of(card)
+        return ((tool.get('inputSchema') or {}).get('x-slam-input-contract')
+                == 'motus.slam_input/1') if tool else False
 
     def _consumer_input_ports(card: dict) -> list:
-        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
-            if mcp.get('id') != card.get('mcpId'):
-                continue
-            for tool in mcp.get('tools') or []:
-                if isinstance(tool, dict) and tool.get('name') == card.get('toolName'):
-                    return tool.get('topic_in') or []
-        return []
+        tool = _tool_of(card)
+        return (tool.get('topic_in') or []) if tool else []
 
     def _upstream_slam_inputs(card_id: str, input_ports: list) -> dict:
         from api.slam_metadata import collect_slam_inputs
@@ -1025,13 +1024,8 @@ async def _do_start_project_impl():
 
     def _requires_source_metadata(card: dict) -> bool:
         """Opt-in strictly from the consumer's declared inputSchema."""
-        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
-            if mcp.get('id') != card.get('mcpId'):
-                continue
-            for tool in mcp.get('tools') or []:
-                if isinstance(tool, dict) and tool.get('name') == card.get('toolName'):
-                    return (tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True
-        return False
+        tool = _tool_of(card)
+        return ((tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True) if tool else False
 
     def _upstream_source_metadata(card_id: str) -> dict:
         from api.slam_metadata import collect_connected_metadata
@@ -1053,26 +1047,14 @@ async def _do_start_project_impl():
         if not fmt:
             fmt = _port_format((from_card or {}).get('topicOut') or [], port_idx)
         if not fmt and from_card:
-            mcp_id = from_card.get('mcpId') or ''
-            tool_name = from_card.get('toolName') or ''
-            for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
-                if mcp.get('id') != mcp_id:
-                    continue
-                for tool in mcp.get('tools') or []:
-                    if isinstance(tool, dict) and tool.get('name') == tool_name:
-                        fmt = _port_format(tool.get('topic_out') or [], port_idx)
-                        break
+            tool = _tool_of(from_card)
+            if tool:
+                fmt = _port_format(tool.get('topic_out') or [], port_idx)
         return fmt
 
     def _requires_input_bindings(card: dict) -> bool:
-        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
-            if mcp.get('id') != card.get('mcpId'):
-                continue
-            for tool in mcp.get('tools') or []:
-                if (isinstance(tool, dict) and tool.get('name') == card.get('toolName')
-                        and (tool.get('inputSchema') or {}).get('x-input-bindings') is True):
-                    return True
-        return False
+        tool = _tool_of(card)
+        return ((tool.get('inputSchema') or {}).get('x-input-bindings') is True) if tool else False
 
     def _upstream_input_bindings(card_id: str) -> dict:
         """Explicit `{topic: format}` bindings for connected inputs on canvas."""

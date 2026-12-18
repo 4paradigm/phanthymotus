@@ -37,7 +37,11 @@ def receive_environment(directory):
         if size is None:
             prefix = transport.tag.rpartition('}')[0] + '}' if '}' in transport.tag else ''
             size = ET.SubElement(transport, prefix+'receiveBufferSize')
-        size.text = str(max(1048576, int(size.text or '0')))
+        try:
+            current = int((size.text or '').strip() or '0')
+        except ValueError:
+            current = 0
+        size.text = str(max(1048576, current))
         changed = True
     if changed:
         path = Path(directory)/'native-dds.xml'

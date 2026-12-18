@@ -638,13 +638,25 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
             and math.isfinite(turn_r) and float(turn_r) >= config.half_width_m):
         config.turn_radius_m = float(turn_r)
     notes: list[str] = []
-    half_length = footprint.get("half_length")
-    if (isinstance(half_length, (int, float)) and not isinstance(half_length, bool)
-            and math.isfinite(half_length) and float(half_length) > 0.):
-        config.reactive_rear_m = 2. * float(half_length)
+    def _pos_dim(value) -> float | None:
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and float(value) > 0.):
+            return float(value)
+        return None
+
+    half_length = _pos_dim(footprint.get("half_length"))
+    if half_length is None:
+        # Driver contract (`motus.control/1` footprint) documents `front` / `rear`
+        # overhangs; use the conservative symmetric envelope `max(front, rear)` so
+        # neither overhang is under-estimated in swept-corner checks.
+        overhangs = [v for v in (_pos_dim(footprint.get("front")), _pos_dim(footprint.get("rear"))) if v is not None]
+        if overhangs:
+            half_length = max(overhangs)
+    if half_length is not None:
+        config.reactive_rear_m = 2. * half_length
     else:
         notes.append(
-            f"底盘 footprint 未声明 half_length —— 地点导航与后悬扫掠检查按 "
+            f"底盘 footprint 未声明 half_length 或 front/rear —— 地点导航与后悬扫掠检查按 "
             f"half_length=half_width（±{config.half_width_m:g} m）回退，可能低估实际车长"
         )
     if footprint.get("source") == "estimate":

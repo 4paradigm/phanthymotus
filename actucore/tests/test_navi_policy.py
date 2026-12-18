@@ -1840,3 +1840,12 @@ def test_adopt_footprint_warns_when_half_length_missing_and_adopts_when_present(
     assert cfg_present.half_width_m == pytest.approx(0.275)
     assert cfg_present.reactive_rear_m == pytest.approx(0.90)
     assert not any("half_length" in n for n in notes_present)
+
+    cfg_overhangs = P.Config()
+    notes_overhangs = P._adopt_footprint(
+        cfg_overhangs,
+        {"footprint": {"half_width": 0.275, "front": 0.35, "rear": 0.45, "source": "measured"}},
+    )
+    assert cfg_overhangs.half_width_m == pytest.approx(0.275)
+    assert cfg_overhangs.reactive_rear_m == pytest.approx(0.90)
+    assert not any("half_length" in n for n in notes_overhangs)

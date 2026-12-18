@@ -1143,6 +1143,12 @@ class NaviPlugin:
                     "tag_name": name, "map_id": grid.map_id, "revision": grid.revision}
 
     def _map_pose_age_limits(self, *, monotonic_ages: bool = False):
+        # Estimated (pending real-robot calibration):
+        # - Monotonic mode: pose_age <= 1500 ms ensures fresh odometry propagation;
+        #   match_age <= 4000 ms bridges 2-4 missed 1-2 Hz Jetson scan matches
+        #   while odometry maintains short-horizon continuity.
+        # - Wall-clock fallback: 5000 ms / 8000 ms absorbs cross-container clock
+        #   skew when same-process monotonic ages are absent.
         obs_ms = int(self._config.max_obs_age_ms)
         if monotonic_ages:
             return max(1500, obs_ms), max(4000, obs_ms)
