@@ -1,0 +1,102 @@
+"""TTS speak 的 error 标记：随 on_speaking 钩子发给绑定的卡片（A3 face_play 据此先显示报错表情）。
+
+工具失败（比如搜索返回 404）时，LLM 会用一句普通的话告诉用户「查不到」，回合不会抛异常，
+agent-core 的 on_error 也就不会触发。让 LLM 在这句 speak 上标 error，开口时把它带给
+on_speaking 的绑定卡片。
+"""
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+from vision_stubs import _FakeExecutor  # noqa: F401  (sets up the ROS stubs)
+
+import plugins.tts as tts  # noqa: E402
+
+
+def _capture_hooks(monkeypatch):
+    sent, done = [], threading.Event()
+
+    def fake_post(path, payload, timeout):
+        sent.append((path, payload))
+        done.set()
+
+    monkeypatch.setattr(tts, "_post_json", fake_post)
+    return sent, done
+
+
+def test_fire_hook_sends_params_when_given(monkeypatch):
+    sent, done = _capture_hooks(monkeypatch)
+    tts.fire_hook("on_speaking", {"error": True})
+    assert done.wait(2)
+    assert sent == [("/api/hooks/fire", {"hook": "on_speaking", "params": {"error": True}})]
+
+
+def test_fire_hook_without_params_keeps_the_old_body(monkeypatch):
+    sent, done = _capture_hooks(monkeypatch)
+    tts.fire_hook("on_idle")
+    assert done.wait(2)
+    assert sent == [("/api/hooks/fire", {"hook": "on_idle"})]
+
+
+def test_speak_lists_the_error_flag():
+    schema = tts.TOOLS[0]["inputSchema"]
+    assert schema["properties"]["error"]["type"] == "boolean"
+    assert "error" in schema["x-action-params"]["speak"]["params"]
+
+
+class _Node:
+    state = "running"
+
+    def __init__(self):
+        self.queued = []
+
+    def enqueue(self, text, trace_id="", action_id="", error=False):
+        self.queued.append((text, error))
+
+
+def _ready_plugin():
+    """已加载好模型、有一个运行中节点的引擎插件（不真的建模型）。speak 只走
+    SherpaOnnxTTSPlugin（含 phanthyvoice / kokoro）；vits2 引擎不发钩子，这里不涉及。"""
+    plugin = tts.SherpaOnnxTTSPlugin.__new__(tts.SherpaOnnxTTSPlugin)
+    plugin._loading, plugin._load_error, plugin._adapter = False, None, object()
+    plugin._load_status = None
+    plugin._nodes_lock = threading.Lock()
+    node = _Node()
+    plugin._nodes = {"_default": node}
+    return plugin, node
+
+
+def test_speak_passes_the_error_flag_to_the_queue():
+    plugin, node = _ready_plugin()
+    plugin.dispatch("tts", {"action": "speak", "text": "联网查天气失败了", "error": True})
+    plugin.dispatch("tts", {"action": "speak", "text": "你好"})
+    assert node.queued == [("联网查天气失败了", True), ("你好", False)]
+
+
+@pytest.mark.parametrize("bad", ["true", 1, None])
+def test_speak_rejects_a_non_boolean_error(bad):
+    plugin, node = _ready_plugin()
+    with pytest.raises(ValueError):
+        plugin.dispatch("tts", {"action": "speak", "text": "x", "error": bad})
+    assert node.queued == []
+
+
+# ── vits2-zh-en（默认引擎）走的是另一份实现，钩子和 error 都要补上 ──────────────
+
+from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
+
+
+def test_vits2_queue_items_carry_the_error_flag():
+    assert vits2._utterance_error(("x", "speak-1", 0, None, True)) is True
+    assert vits2._utterance_error(("x", "speak-1", 0, None, "true")) is False
+    assert vits2._utterance_error(("x", "speak-1", 0, None)) is False
+    # 老形状照样能拆，error 不影响前四个字段
+    assert vits2._unpack_utterance(("x", "speak-1", 3, "en", True)) == ("x", "speak-1", 3, "en")
+
+
+def test_vits2_speak_rejects_a_non_boolean_error():
+    plugin = vits2.TTSPlugin.__new__(vits2.TTSPlugin)   # 参数校验在碰任何状态之前
+    with pytest.raises(ValueError):
+        plugin._speak({"text": "x", "error": "yes"}, "")

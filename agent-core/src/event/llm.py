@@ -1036,6 +1036,10 @@ _NARRATION_PROMPT = """[系统] 你已经有一段时间没有对用户说过任
 如果过程记录里确实还没有任何具体进展（比如刚开始、还没拿到任何结果），
 只输出 SKIP 三个字母 —— 这种时候沉默比说一句空话好。
 
+如果这句话是在告诉用户某件事**失败了、做不成**（工具报错、查不到、设备或网络出了
+故障），在句首加上 [ERROR] 标记。标记不会被念出来，只用来让机器人的表情 / 灯光显示
+「出错了」。进展顺利、只是还没做完的，不要加。
+
 当前等待（这是唯一可靠的时长来源）：
 {waiting}
 
@@ -1050,6 +1054,22 @@ _NARRATION_PROMPT = """[系统] 你已经有一段时间没有对用户说过任
 # 出故障了。宁可多播几个字，也不要播一个断掉的词。所以放宽上限，并且只在句读处收尾。
 _NARRATION_MAX_CHARS = 200
 _SENTENCE_ENDS = '。！？!?；;…'
+
+
+_NARRATION_ERROR_MARK = '[ERROR]'
+
+
+def _split_narration_error(text: str) -> tuple[str, bool]:
+    """去掉播报句首的 [ERROR] 标记，返回 (要念的话, 是否在报告失败)。
+
+    播报那次调用只产出一句话，没有结构化的状态；失败与否只能由写这句话的模型
+    自己标。标记随 on_notify 的 ``error`` 参数交给绑定的播报卡（perception tts 的
+    speak 接受同名参数，再随 on_speaking 交给表情 / 灯光卡）。
+    """
+    text = (text or '').strip()
+    if text.upper().startswith(_NARRATION_ERROR_MARK):
+        return text[len(_NARRATION_ERROR_MARK):].strip(), True
+    return text, False
 
 
 def _trim_narration(text: str, limit: int = _NARRATION_MAX_CHARS) -> str:
@@ -2517,6 +2537,7 @@ class Event:
                             caller_info={'agent_type': 'main_agent'}),
                 timeout=float(llm_cfg.get('narration_timeout_s', 20)))
             report = (response.get('content') or '').strip()
+            report, report_is_error = _split_narration_error(report)   # 去掉 [ERROR] 再判 SKIP / 重复
         except asyncio.TimeoutError:
             print('[decision] narration: LLM call timed out, backing off')
             _restart_countdown()
@@ -2541,7 +2562,8 @@ class Event:
             return
         report = _trim_narration(report)
 
-        results = await hooks.fire('on_notify', {'text': report}, barrier_aware=True)
+        notify = {'text': report, **({'error': True} if report_is_error else {})}
+        results = await hooks.fire('on_notify', notify, barrier_aware=True)
         if not _notify_fire_spoke(results):
             # 竞态：gate 判定时嘴还空着，真要说的时候被占了。LLM 的钱已经花了，退避。
             print(f'[decision] narration: all bindings skipped (busy) → "{report}"')
