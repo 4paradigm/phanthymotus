@@ -3,6 +3,8 @@
 # wangxinghong/asr-qwen3-0.6b-q5-v1 from upstream handy-computer/transcribe.cpp at
 # fcdf11ce393741db1bf7a84c9d3b6d74c6684866 plus the verbatim patch and worker beside
 # this script (kept verbatim to preserve exact provenance for release c2d880ab).
+# The published release pairs this ELF (`jp*/bin/qwen3_asr_worker.native`) with a
+# thin launcher (`jp*/bin/qwen3_asr_worker`) executed by `install_qwen3_asr.py`.
 #
 # Host preconditions (cannot be satisfied from the perception image alone):
 #   - Jetson Orin host running JetPack 5.1.1 with /usr/local/cuda-11.4 installed
@@ -62,8 +64,8 @@ export CUDA_HOME="/usr/local/cuda-11.4"
   "-DCMAKE_EXE_LINKER_FLAGS=-L/usr/local/cuda-11.4/lib64/stubs -lcuda -Wl,--allow-shlib-undefined"
 /cmake/bin/cmake --build /tmp/build-qwen3 --target asr_fast_worker -j"$(nproc)"
 BIN=/tmp/build-qwen3/bin/asr_fast_worker
-if readelf -V "$BIN" | awk "/Version needs/,/^$/" | grep -qE "GLIBC_2\.3[2-9]|GLIBCXX_3\.4\.3[0-9]"; then
-  echo "ERROR: Binary requires GLIBC > 2.31 or GLIBCXX >= 3.4.30" >&2
+if readelf -V "$BIN" | awk "/Version needs/,/^$/" | grep -qE "GLIBC_2\.3[0-9]|GLIBCXX_3\.4\.(2[7-9]|3[0-9])"; then
+  echo "ERROR: Binary requires GLIBC > 2.29 or GLIBCXX > 3.4.26" >&2
   exit 1
 fi
 strip -s "$BIN"

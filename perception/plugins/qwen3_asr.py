@@ -1,4 +1,4 @@
-"""Persistent CUDA Qwen3-ASR 0.6B Q5_K_M worker with fast 8-language LID."""
+"""Persistent CUDA Qwen3-ASR 0.6B Q5_K_M worker (30 native languages)."""
 from __future__ import annotations
 
 import logging
@@ -7,16 +7,54 @@ import os
 
 import numpy as np
 
-from plugins.asr_base import (
-    MULTILINGUAL_LANGUAGE_OPTIONS,
-    PersistentWorkerAdapter,
-)
+from plugins.asr_base import PersistentWorkerAdapter
 from utils.install_qwen3_asr import MODEL_FILE, ensure_release
 
 log = logging.getLogger(__name__)
+# All 30 native Qwen3-ASR BCP-47 languages embedded in the pinned GGUF
+# (`general.languages`) and `k_qwen3_asr_language_names[]` in transcribe.cpp.
+QWEN3_LANGUAGE_OPTIONS = {
+    "auto": "自动识别",
+    "zh": "中文",
+    "en": "英语",
+    "ja": "日语",
+    "fr": "法语",
+    "de": "德语",
+    "es": "西班牙语",
+    "ru": "俄语",
+    "th": "泰语",
+    "yue": "粤语",
+    "ko": "韩语",
+    "ar": "阿拉伯语",
+    "vi": "越南语",
+    "id": "印尼语",
+    "it": "意大利语",
+    "pt": "葡萄牙语",
+    "tr": "土耳其语",
+    "hi": "印地语",
+    "ms": "马来语",
+    "nl": "荷兰语",
+    "sv": "瑞典语",
+    "da": "丹麦语",
+    "fi": "芬兰语",
+    "pl": "波兰语",
+    "cs": "捷克语",
+    "fil": "菲律宾语",
+    "fa": "波斯语",
+    "el": "希腊语",
+    "ro": "罗马尼亚语",
+    "hu": "匈牙利语",
+    "mk": "马其顿语",
+}
 _LANG_ALIASES = {
-    "chinese": "zh", "english": "en", "japanese": "ja", "thai": "th",
-    "russian": "ru", "french": "fr", "german": "de", "spanish": "es",
+    "chinese": "zh", "english": "en", "cantonese": "yue", "arabic": "ar",
+    "german": "de", "french": "fr", "spanish": "es", "portuguese": "pt",
+    "indonesian": "id", "italian": "it", "korean": "ko", "russian": "ru",
+    "thai": "th", "vietnamese": "vi", "japanese": "ja", "turkish": "tr",
+    "hindi": "hi", "malay": "ms", "dutch": "nl", "swedish": "sv",
+    "danish": "da", "finnish": "fi", "polish": "pl", "czech": "cs",
+    "filipino": "fil", "persian": "fa", "greek": "el", "romanian": "ro",
+    "hungarian": "hu", "macedonian": "mk",
 }
 # Digital-silence floor (below quietest real speech in lang80: -62.9 dBFS, peak 0.0051).
 # Prevents fixed-language ja/fr/de/ru hallucinations on all-zero / muted-mic buffers.
@@ -51,6 +89,7 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
     MODEL_FILE = MODEL_FILE
     JP_ENV_VAR = "QWEN3_ASR_JP_VERSION"
     TEMP_PREFIX = "qwen3-asr-"
+    LANGUAGE_OPTIONS = QWEN3_LANGUAGE_OPTIONS
 
     def __init__(self, model_dir, device="gpu", num_threads=2):
         super().__init__(model_dir, device, num_threads)
@@ -88,7 +127,7 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
         env["CUDA_MODULE_LOADING"] = "LAZY"
         env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
         env["QWEN3_FAST_LID"] = "1"
-        env["QWEN3_LID8"] = "1"
+        env.pop("QWEN3_LID8", None)
         env["QWEN3_MIN_KV"] = "512"
         return env
 
@@ -129,7 +168,8 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
         if not text:
             return "", ""
         raw_lang = str(reply.get("lang") or "").strip().lower()
-        detected = _LANG_ALIASES.get(raw_lang, raw_lang)
-        if detected == "auto" or detected not in MULTILINGUAL_LANGUAGE_OPTIONS:
+        base_lang = raw_lang.split("-", 1)[0]
+        detected = _LANG_ALIASES.get(raw_lang) or _LANG_ALIASES.get(base_lang, base_lang)
+        if detected == "auto" or detected not in QWEN3_LANGUAGE_OPTIONS:
             detected = language if language != "auto" else ""
         return text, detected
