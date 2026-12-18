@@ -181,7 +181,7 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.a.accept('robot-c', reply))[0])
         self.assertTrue((await self.a.accept('robot-b', reply))[0])
         msg = self.inbound.call_args.args[0]
-        self.assertEqual(msg.in_reply_to, result['message_id'])
+        self.assertEqual(msg.text, 'found')
         self.assertFalse(msg.expect_reply)
         remote = ChannelManager()
         remote._adapters['a-channel'] = self.a
@@ -257,6 +257,34 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         bounded = event_llm._safe_log_text('\x00' * 300, 200)
         self.assertLessEqual(len(bounded), 200)
         self.assertNotIn('\x00', bounded)
+
+    async def test_manager_proactive_lan_rate_limit(self):
+        manager = ChannelManager()
+        manager._adapters['a-channel'] = self.a
+        clock = [1000.0]
+        with mock.patch('peer.store.list_peers', return_value=[self.peer]), \
+             mock.patch('channel.manager.time.time', side_effect=lambda: clock[0]), \
+             mock.patch.object(self.a, 'request', return_value={'status': 'accepted'}) as send:
+            for _ in range(60):
+                res = await manager.send_to_channel('a-channel', peer='Commander', text='ping')
+                self.assertEqual(json.loads(res)['status'], 'accepted')
+            self.assertEqual(send.await_count, 60)
+            throttled = await manager.send_to_channel('a-channel', peer='Commander', text='ping')
+            self.assertTrue(throttled.startswith('Error'))
+            self.assertEqual(send.await_count, 60)
+            clock[0] += 61.0
+            res = await manager.send_to_channel('a-channel', peer='Commander', text='ping')
+            self.assertEqual(json.loads(res)['status'], 'accepted')
+            self.assertEqual(send.await_count, 61)
+
+    async def test_revoked_peer_can_still_finish_but_cannot_reply_or_call_tools(self):
+        for revoked in (None, {'role': 'blocked', 'tool_filter': '*'}):
+            with self.subTest(revoked=revoked):
+                self.assertTrue(event_llm._lan_peer_tool_allowed('finish', [revoked]))
+                self.assertFalse(event_llm._lan_peer_tool_allowed(
+                    'mcp__channel__channel_reply', [revoked]))
+                self.assertFalse(event_llm._lan_peer_tool_allowed('activate_skill', [revoked]))
+                self.assertFalse(event_llm._lan_peer_tool_allowed('mcp__driver__move', [revoked]))
 
 
 class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):

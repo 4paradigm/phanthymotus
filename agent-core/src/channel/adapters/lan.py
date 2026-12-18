@@ -237,7 +237,6 @@ class LanAdapter(ChannelAdapter):
             expect_reply=bool(payload.get('expect_reply')),
             lan_message_id=wire_id,
             lan_reply_channel_id=payload.get('reply_channel_id', ''),
-            in_reply_to=reply_to,
         )
         try:
             accepted = await self._on_message(msg)

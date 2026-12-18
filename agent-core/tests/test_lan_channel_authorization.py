@@ -391,10 +391,12 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_rechecks_after_barrier_for_mcp_and_system_tools(self):
         registry = {'device': {'category': 'driver', 'tool_meta': {
             'mcp__device__navigate': {'type': 'actuator'}}}}
-        for tool in ('mcp__device__navigate', 'finish'):
+        for tool in ('mcp__device__navigate', 'activate_skill', 'finish'):
             changes = [{'role': 'blocked'}, None, {}]
             if tool.startswith('mcp__'):
                 changes += [{'role': 'viewer'}, {'tool_filter': 'camera'}]
+            elif tool == 'activate_skill':
+                changes += [{'role': 'viewer'}]
             for change in changes:
                 with self.subTest(tool=tool, change=change):
                     peer = {'role': 'operator', 'tool_filter': '*'}
@@ -411,6 +413,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
                          mock.patch('peer.store.get', side_effect=lambda _: dict(peer) if peer else None), \
                          mock.patch.object(llm_module, '_acp_barrier', barrier), \
                          mock.patch.object(llm_module, '_needs_barrier', return_value=(True, None)), \
+                         mock.patch.object(llm_module, '_sys_tool_needs_barrier', return_value=True), \
                          mock.patch.object(llm_module, 'push_event', mock.AsyncMock()), \
                          mock.patch.object(mcp_client, 'get_pending_actions', return_value={}), \
                          mock.patch.object(mcp_client, 'call_tool', invoke):
@@ -426,7 +429,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
                         finally:
                             release.set()
                             result = await task
-                        if change == {}:
+                        if change == {} or tool == 'finish':
                             invoke.assert_awaited_once()
                             self.assertEqual(result['result'], 'executed')
                         else:
@@ -461,7 +464,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
     async def test_reply_dispatch_stays_in_verified_conversation(self):
         event = await self.inbound()
         trigger = collector._build_trigger([event], urgent=True)
-        origin = {'message_id': 'msg_peer1', 'chat_id': 'peer1', 'user_id': 'peer1'}
+        origin = {'message_id': 'msg_peer1', 'chat_id': 'peer1', 'user_id': 'peer1', 'ts': 1}
         invoke = mock.AsyncMock(return_value='Reply sent')
         tests = [
             ({'source_message_id': 'msg_peer1'}, 'lan_test', origin, True),

@@ -67,7 +67,6 @@ class InboundMessage:
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
     lan_message_id: str = ''  # Wire ID; message_id is namespaced by authenticated peer
     lan_reply_channel_id: str = ''
-    in_reply_to: str = ''
     # Optional lazy media load, called by ChannelManager only after admission.
     prepare_attachments: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
 

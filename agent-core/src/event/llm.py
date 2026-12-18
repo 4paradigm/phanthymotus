@@ -721,12 +721,8 @@ def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
     if error:
         return False
     message_id = args.get('source_message_id')
-    contexts = config.main.get('channel_message_contexts', {})
-    current = (contexts.get(channel_id, {}) or {}).get(message_id)
-    if not current:
-        current = manager._get_last_context().get(channel_id)
-    if (not current or current.get('message_id') != message_id
-            or current.get('expect_reply') is False):
+    current = manager.reply_context(channel_id, message_id)
+    if not current or current.get('expect_reply') is False:
         return False
     return any(
         context['channel_id'] == channel_id and context['message_id'] == message_id
@@ -745,13 +741,13 @@ def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
     persistent writes cannot retain that authority for later execution.
     Replies remain available without having to grant the channel tool explicitly.
     """
-    if not peers:
+    if not peers or name == 'finish':
         return True
     from peer import tools
     for peer in peers:
         if not peer or peer['role'] not in ('viewer', 'operator'):
             return False
-        if name in ('finish', 'mcp__channel__channel_reply'):
+        if name == 'mcp__channel__channel_reply':
             continue
         if name.startswith('mcp__'):
             parts = name.split('__', 2)

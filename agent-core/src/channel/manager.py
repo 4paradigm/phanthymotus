@@ -267,6 +267,26 @@ class ChannelManager:
     def consume_trusted_bot_message(self, message_id: str):
         self._trusted_bot_messages.pop(message_id, None)
 
+    def reply_context(self, channel_id: str, source_message_id: str) -> dict | None:
+        """Look up the stored reply context for a triggering message."""
+        if not channel_id or not source_message_id:
+            return None
+        all_messages = config.main.get('channel_message_contexts', {})
+        if not isinstance(all_messages, dict):
+            all_messages = {}
+        channel_messages = all_messages.get(channel_id, {})
+        if not isinstance(channel_messages, dict):
+            channel_messages = {}
+        ctx = channel_messages.get(source_message_id)
+        if not _valid_reply_context(ctx) or ctx.get('message_id') != source_message_id:
+            ctx = None
+        if not ctx:
+            # 兼容升级前只保存的最后一条上下文。
+            last_ctx = self._get_last_context().get(channel_id)
+            if last_ctx and last_ctx.get('message_id') == source_message_id:
+                ctx = last_ctx
+        return ctx
+
     def _trusted_bot_mention_allowed(self, channel_id: str, chat_id: str, open_id: str) -> bool:
         """Rolling rate limit for proactive A2A @ requests (trusted_bot_id path only).
 
@@ -847,7 +867,6 @@ class ChannelManager:
             payload['chat_only'] = True
         if is_bot and msg.platform == 'lan' and not private_chat:
             payload['lan_peer_id'] = msg.user_id
-            payload['in_reply_to'] = msg.in_reply_to
         if trusted_bot_id or payload.get('lan_peer_id'):
             self._record_trusted_bot_message(payload)
         body = json.dumps(payload, ensure_ascii=False)
@@ -973,20 +992,7 @@ class ChannelManager:
                 'for a proactive Feishu bot message, set trusted_bot_id.'
             )
         else:
-            all_messages = config.main.get('channel_message_contexts', {})
-            if not isinstance(all_messages, dict):
-                all_messages = {}
-            channel_messages = all_messages.get(channel_id, {})
-            if not isinstance(channel_messages, dict):
-                channel_messages = {}
-            ctx = channel_messages.get(source_message_id)
-            if not _valid_reply_context(ctx) or ctx.get('message_id') != source_message_id:
-                ctx = None
-            if not ctx:
-                # 兼容升级前只保存的最后一条上下文。
-                last_ctx = self._get_last_context().get(channel_id)
-                if last_ctx and last_ctx.get('message_id') == source_message_id:
-                    ctx = last_ctx
+            ctx = self.reply_context(channel_id, source_message_id)
             if not ctx:
                 return (
                     'Error: unknown or expired source_message_id; no message was sent.\n'
