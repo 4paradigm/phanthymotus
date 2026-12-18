@@ -115,9 +115,11 @@ def advance_detour(state, measured, dt, rear, *, preserve_still=False):
     turn = wz * dt
     c, s = math.cos(turn), math.sin(turn)
     moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
-    # While measured nearly stationary at a place, an unseen jamb remains
-    # beside the base. Apply the full measured twist, including slow creep.
-    age = 0. if preserve_still and not moving else max(0., dt)
+    # While measured nearly stationary at a place, decay blind-zone points at a
+    # reduced rate (0.05x -> ~30 s stationary ceiling against the 1.5 s still
+    # budget) rather than freezing at 0, preserving unseen jambs through brief
+    # re-localization pauses while preventing permanent corner deadlocks.
+    age = 0.05 * max(0., dt) if preserve_still and not moving else max(0., dt)
     if len(state.near_points):
         pts = state.near_points
         f = pts[:, 0] + rear / 2. - vx * dt
@@ -406,7 +408,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
             front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
-            half_fov_rad=None, turn_radius=None, pivot_floor=None):
+            half_fov_rad=None, turn_radius=None, pivot_floor=None, use_dwa=False):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -518,9 +520,9 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     target_cap = braking_speed(target_room, braking, hold)
     cap = min(obstacle_cap, target_cap)
 
-    # Unified DWA local trajectory planner (shared by navigate_to & navigate_to_place).
-    # Evaluates constant-curvature arcs against the full fused obstacle set (live depth +
-    # 2D LiDAR + blind-zone memory) with smoothness and doorway-centering clearance cost.
+    # DWA local trajectory planner for saved-map place navigation (`use_dwa=True`).
+    # Visual-target mode (`navigate_to`, `use_dwa=False`) keeps its calibrated
+    # gap-heading / P-law / k_yaw controller unchanged.
     def _yaw_at_floor(floor, error):
         if abs(error) < max(.045, .24 * floor) or floor > yaw_limit:
             return 0.
@@ -532,7 +534,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     nom_w = _yaw_at_floor(yaw_floor, nom_corr) if nom_corr * best_heading > 0. else 0.
     nom_v = min(speed * max(0., math.cos(best_heading)), cap)
     dwa_v_max = min(speed, target_cap)
-    if (dwa_v_max > 0. and cap > 0. and target_room > .05 and abs(desired_yaw) <= 1.05
+    if (use_dwa and dwa_v_max > 0. and cap > 0. and target_room > .05 and abs(desired_yaw) <= 1.05
             and (front_clearance is None or front_clearance > stop_line + .02)):
         dwa_res = dwa_mod.solve(
             combined, desired_yaw, target_room,

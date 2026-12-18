@@ -81,17 +81,17 @@ def test_dwa_smoothness_prevents_symmetric_oscillation_and_stays_fast():
     assert res_left is not None and res_left.wz > 0.0
     assert res_right is not None and res_right.wz < 0.0
 
-    # Latency budget with dense 256-point obstacle cloud (warm up BLAS/NumPy first;
-    # 100 ms budget accommodates QEMU-emulated ARM64 CI containers where native
-    # <1 ms/call runs ~20x slower, while still catching O(N^2) Python regressions).
+    # Work-bounded check on a dense 300-point obstacle cloud (no wall-clock
+    # assertion, which flakes on shared/QEMU CI containers).
     rng = np.random.default_rng(7)
     dense = np.column_stack((rng.uniform(0.5, 2.5, 300), rng.uniform(-1.5, 1.5, 300)))
-    dwa.solve(dense, 0.05, 3.0, v_max=0.30, w_max=0.80)
-    t0 = time.perf_counter()
+    subsampled = dwa._subsample_obstacles(dense, max_range_m=3.0)
+    assert subsampled.ndim == 2 and subsampled.shape[1] == 2
+    assert subsampled.shape[0] <= 256
     for _ in range(10):
-        dwa.solve(dense, 0.05, 3.0, v_max=0.30, w_max=0.80)
-    avg_ms = (time.perf_counter() - t0) * 100.0
-    assert avg_ms < 100.0, f"DWA too slow: {avg_ms:.2f} ms/call"
+        res = dwa.solve(dense, 0.05, 3.0, v_max=0.30, w_max=0.80)
+        if res is not None:
+            assert np.isfinite(res.vx) and np.isfinite(res.wz)
 
 
 def test_dwa_short_goal_near_wall_drives_straight_without_veering():

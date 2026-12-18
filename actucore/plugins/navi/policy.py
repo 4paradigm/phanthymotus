@@ -2327,7 +2327,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if depth.get("depth_stale_lidar_guard"):
         if not lidar_covers_front:
             return Decision(stop, BLIND, "反应式避障：等待有效深度")
-        target_speed = min(target_speed, 0.22)
+        # Conservative cap while visual depth is expired (pending real-robot calibration).
+        target_speed = min(target_speed, 0.15)
 
     if lidar_covers_front:
         cam_yaw_now, _ = _live_camera_yaw_pitch(depth)
@@ -2343,6 +2344,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
+        use_dwa=(waypoint is not None),
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),

@@ -1,3 +1,4 @@
+import logging
 import time
 from urllib.parse import urlparse
 from typing import List
@@ -11,6 +12,7 @@ from tool_config import find_tool
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
+log = logging.getLogger(__name__)
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
@@ -996,24 +998,16 @@ async def _do_start_project_impl():
         return out
 
     def _requires_slam_metadata(card: dict) -> bool:
-        """Opt-in from the consumer schema; fall back to tool name only when schema is absent."""
+        """Opt-in strictly from the consumer's declared inputSchema."""
         mcp_id, tool_name = card.get('mcpId'), card.get('toolName')
-        found_schema = False
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != mcp_id:
                 continue
             for tool in mcp.get('tools') or []:
                 if isinstance(tool, dict) and tool.get('name') == tool_name:
-                    found_schema = True
-                    if ((tool.get('inputSchema') or {}).get('x-slam-input-contract')
-                            == 'motus.slam_input/1'):
-                        return True
-        if found_schema:
-            return False
-        # A saved canvas can outlive its cached tool schema. This name is the
-        # generic consumer, not a robot preset, and must never silently fall
-        # back to unaudited runtime guesses.
-        return tool_name == 'pointcloud_slam'
+                    return ((tool.get('inputSchema') or {}).get('x-slam-input-contract')
+                            == 'motus.slam_input/1')
+        return False
 
     def _consumer_input_ports(card: dict) -> list:
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
@@ -1030,18 +1024,14 @@ async def _do_start_project_impl():
         return collect_slam_inputs(inbound, resolved_info, _topic_of_connection, input_ports=input_ports)
 
     def _requires_source_metadata(card: dict) -> bool:
-        found_schema = False
+        """Opt-in strictly from the consumer's declared inputSchema."""
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != card.get('mcpId'):
                 continue
             for tool in mcp.get('tools') or []:
                 if isinstance(tool, dict) and tool.get('name') == card.get('toolName'):
-                    found_schema = True
-                    if (tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True:
-                        return True
-        if found_schema:
-            return False
-        return card.get('toolName') == 'pointcloud'
+                    return (tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True
+        return False
 
     def _upstream_source_metadata(card_id: str) -> dict:
         from api.slam_metadata import collect_connected_metadata
@@ -1267,7 +1257,7 @@ async def _do_start_project_impl():
                 # Keep producer/canvas-controlled text on one bounded log line.
                 # The event below retains the full diagnostic for the UI.
                 log_detail = repr(f'{tool_name}: {message}'[:1024])
-                print(f'[start-project] {log_detail[:1024]}')
+                log.warning('[start-project] %s', log_detail[:1024])
                 await push_event({'type': 'project_start_item', 'payload': {
                     'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
                     'status': 'error', 'message': message,

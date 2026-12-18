@@ -1338,7 +1338,7 @@ def test_place_bridges_transient_depth_dropout_with_fresh_verified_lidar(place_c
     s.pose(x=0.2, y=0., yaw=0.)
     s.card._tick()
     pkt = s.packets[-1]
-    assert pkt["values"][0] > 0.15, f"expected smooth LiDAR-bridged forward motion, got {pkt}"
+    assert pkt["values"][0] >= 0.15, f"expected smooth LiDAR-bridged forward motion, got {pkt}"
     assert now_ms - pkt["obs_stamp_ms"] <= 200
 
     # Beyond the 5 s transient bridge window, place nav must still fail-safe to zero.

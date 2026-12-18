@@ -89,6 +89,11 @@ def rig(monkeypatch):
     for name, module in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
                          ('api.inspection', inspection), ('channel.manager', channel)):
         monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(config.main, 'services', {'mcp': [{'id': 'test-mcp', 'tools': [
+        {'name': 'pointcloud_slam', 'inputSchema': {'x-slam-input-contract': 'motus.slam_input/1'}},
+        {'name': 'pointcloud', 'inputSchema': {'x-input-metadata-consumer': True}},
+        {'name': 'navi', 'inputSchema': {'x-input-bindings': True}},
+    ]}]})
     return types.SimpleNamespace(starts=starts, infos=infos, events=events,
                                  ports=ports, extra=extra)
 

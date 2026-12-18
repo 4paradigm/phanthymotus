@@ -11,6 +11,10 @@ import numpy as np
 
 # 4M cells (~100 m x 100 m at 0.05 m/cell) bounds Jetson EDT memory/latency.
 _MAX_CELLS = 4 * 1024 * 1024
+_MAX_AXIS = 4096
+# Bound the pure-Python EDT fallback so an image without scipy/cv2 cannot stall
+# a synchronous MCP request for tens of seconds on a multi-million-cell map.
+_MAX_PYTHON_EDT_CELLS = 250_000
 _STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 
 
@@ -79,6 +83,11 @@ def _edt_sq(blocked):
         return (dist * dist).astype(np.float32, copy=False)
     except ImportError:
         pass
+    if h * w > _MAX_PYTHON_EDT_CELLS:
+        raise ValueError(
+            "navigation map is too large for pure-Python distance transform; "
+            "install scipy or opencv (cv2)"
+        )
     inf = np.float32(1e9)
     tmp = np.where(blocked, np.float32(0.), inf)
     for x in range(w):
@@ -100,6 +109,8 @@ class NavigationMap:
         self.revision = _integer(payload.get("revision"), 1)
         self.width = _integer(payload.get("width"), 1)
         self.height = _integer(payload.get("height"), 1)
+        if self.width > _MAX_AXIS or self.height > _MAX_AXIS:
+            raise ValueError("navigation map axis exceeds the dimension limit")
         size = self.width * self.height
         if size > _MAX_CELLS:
             raise ValueError("navigation map exceeds the cell limit")

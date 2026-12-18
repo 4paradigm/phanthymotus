@@ -1,11 +1,11 @@
-"""Perception sets its BLAS thread limit before importing native modules."""
+"""Perception preserves caller BLAS thread settings process-wide (odometry caps its own subprocesses)."""
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 
-def test_perception_caps_openblas_before_ros_import():
+def test_perception_preserves_openblas_env_before_ros_import():
     source = Path(__file__).resolve().parents[1]
     probe = """
 from importlib.abc import MetaPathFinder
@@ -17,7 +17,7 @@ class BeforeROS(MetaPathFinder):
     def find_spec(self, fullname, *args):
         if fullname == 'rclpy':
             assert 'numpy' not in sys.modules
-            assert os.environ['OPENBLAS_NUM_THREADS'] == '1'
+            assert os.environ['OPENBLAS_NUM_THREADS'] == '8'
             assert os.environ['OMP_NUM_THREADS'] == '7'
             raise SystemExit(0)
 

@@ -7,7 +7,11 @@ import xml.etree.ElementTree as ET
 
 
 def receive_environment(directory):
-    """Copy an explicit UDP profile without changing transport isolation."""
+    """Copy an explicit UDP profile without changing transport isolation.
+
+    When rewritten, `native-dds.xml` is written as a process-private copy inside
+    `directory` and the mounted source profile file is left untouched.
+    """
     env = dict(os.environ)
     profile = env.get('FASTRTPS_DEFAULT_PROFILES_FILE')
     if not profile:

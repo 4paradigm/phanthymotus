@@ -30,6 +30,7 @@ an answer, so this one does, and pushes the ACP callback when it gets there.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -661,6 +662,7 @@ class NaviPlugin:
             self._last_error = ""
             self._state = policy_mod.State()
             self._navigation_map = self._map_pose = self._place_route = None
+            self._cached_nav_map = None
             self._map_pose_stamp_ms = self._map_pose_received_ms = self._min_map_match_ms = 0
             self._acp_action_id = ""
 
@@ -1077,11 +1079,16 @@ class NaviPlugin:
         escape_target = None
         try:
             origin_d = snapshot.get("origin") if isinstance(snapshot.get("origin"), dict) else {}
+            raw_cells = snapshot.get("cells")
+            cells_digest = (
+                hashlib.blake2b(raw_cells.encode("ascii"), digest_size=16).digest()
+                if isinstance(raw_cells, str) else None
+            )
             cache_key = (
                 snapshot.get("map_id"), snapshot.get("revision"), snapshot.get("segment_id"),
                 snapshot.get("frame_id"), snapshot.get("width"), snapshot.get("height"),
                 snapshot.get("resolution_m"), origin_d.get("x"), origin_d.get("y"), origin_d.get("yaw"),
-                snapshot.get("cells"), radius, tracking_margin, nav_half_length, nav_half_width,
+                cells_digest, radius, tracking_margin, nav_half_length, nav_half_width,
                 json.dumps(snapshot.get("places"), sort_keys=True, ensure_ascii=False),
             )
             cached = getattr(self, "_cached_nav_map", None)
@@ -1796,6 +1803,7 @@ class NaviPlugin:
                 self._publisher = None
                 self._head_publisher = None
                 self._view_publisher = None
+                self._cached_nav_map = None
             if node is not None and self._executor is not None:
                 try:
                     self._executor.remove_node(node)
