@@ -62,11 +62,10 @@ def _extract(session, image, top_k):
     return xy, _normalize(desc, 1)
 
 
-def _views(session, template):
+def _views(session, template, zoom):
     th, tw = template.shape[:2]
-    zoom = 2 if min(th, tw) < 120 else 1
-    if zoom == 2:
-        template = cv2.resize(template, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    if zoom > 1.0:
+        template = cv2.resize(template, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
     h, w = template.shape[:2]
     for angle in range(0, 360, 45):
         matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
@@ -169,15 +168,25 @@ class XFeatMatcher:
             if self.mode == "xfeat":
                 raise BadInput("XFeat unavailable: check xfeat_model_path and CPU worker")
             return None
+        zoom = 1.5 if min(template.shape[:2]) < 120 else 1.0
         cached = self._cache.get(name)
         if cached is None or cached[0] != digest:
-            cached = (digest, list(_views(self._session, template)))
+            cached = (digest, list(_views(self._session, template, zoom)))
             self._cache[name] = cached
         views = cached[1]
         if self.mode == "auto" and not any(len(xy) >= 15 for _, xy, _ in views):
             return None
-        live = _extract(self._session, search, 2048)
-        hits = [_candidate(v, live, template.shape[:2], search.shape[:2], target) for v in views]
+        # Match feature scales, but keep RANSAC and its pixel thresholds in the original ROI.
+        sh, sw = search.shape[:2]
+        live_zoom = min(zoom, 1280.0 / max(sh, sw)) if zoom > 1.0 else 1.0
+        if live_zoom > 1.01:
+            search = cv2.resize(search, None, fx=live_zoom, fy=live_zoom,
+                                interpolation=cv2.INTER_LINEAR)
+        else:
+            live_zoom = 1.0
+        xy, desc = _extract(self._session, search, 4096)
+        live = (xy / live_zoom, desc)
+        hits = [_candidate(v, live, template.shape[:2], (sh, sw), target) for v in views]
         best = max(filter(None, hits), key=lambda hit: hit.inliers, default=None)
         if best is None:
             return None, 0.0

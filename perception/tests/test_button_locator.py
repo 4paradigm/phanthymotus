@@ -434,8 +434,9 @@ def xcard(tmp_path, monkeypatch):
     assert len(unloaded) == 1
 
 
-def _fake_features(monkeypatch, poses, *, n=20, small=False, blank=False, centre=(138, 110)):
-    # Landmarks in the 79x129 reference; project each into its padded 2x view independently.
+def _fake_features(monkeypatch, poses, *, n=20, small=False, blank=False, centre=(138, 110),
+                   live_zoom=1.5):
+    # Project landmarks from the 79x129 reference into each padded 1.5x view.
     points = np.array([(x, y) for y in (8, 45, 80, 120) for x in (6, 20, 39, 58, 73)],
                       dtype=np.float32)[:n]
     if small:
@@ -448,20 +449,22 @@ def _fake_features(monkeypatch, poses, *, n=20, small=False, blank=False, centre
         views[view] = desc
         matrix = cv2.getRotationMatrix2D(KEY, rotation, scale)
         matrix[:, 2] += np.subtract(centre, KEY)
-        live.append((cv2.transform(points[None], matrix)[0], desc))
+        live.append((cv2.transform(points[None], matrix)[0] * live_zoom, desc))
 
     def extract(session, image, top_k):
         assert image.ndim == 3
         angle = calls.count(512) % 8 * 45
-        calls.append(top_k)
-        if top_k == 2048:
+        if top_k == 4096:
+            calls.append((top_k, image.shape[:2]))
             return empty if blank else tuple(np.vstack(a) for a in zip(*live))
+        calls.append(top_k)
         assert top_k == 512
         if angle not in views:
             return empty
         theta = math.radians(angle)
         c, s = math.cos(theta), math.sin(theta)
-        rotated = (points * 2 - [79, 129]) @ [[c, -s], [s, c]]
+        centre_xy = np.rint(np.array([79, 129]) * 1.5) / 2
+        rotated = (points * 1.5 - centre_xy) @ [[c, -s], [s, c]]
         return rotated + np.array(image.shape[1::-1]) / 2, views[angle]
 
     monkeypatch.setattr(xf, "_extract", extract)
@@ -481,7 +484,17 @@ def test_xfeat_rotated_scaled_target_and_roi(xcard, tmp_path, monkeypatch, angle
     assert result["pixel"] == [174, 138] and result["scale"] == pytest.approx(scale)
     assert result["angle_deg"] == pytest.approx(angle + 7, abs=1e-4)
     assert result["radius_px"] == pytest.approx(16 * scale)
-    assert calls == [512] * 8 + [2048]
+    assert calls == [512] * 8 + [(4096, (378, 486))]
+
+
+@pytest.mark.parametrize("width,zoom", [(848, 1.5), (1024, 1.25), (1400, 1.0)])
+def test_xfeat_live_zoom_restores_original_coordinates(xcard, tmp_path, monkeypatch, width, zoom):
+    call, name = xcard
+    calls = _fake_features(monkeypatch, [(135, 135, 0.85)], live_zoom=zoom)
+    frame = np.zeros((480, width), np.uint8)
+    result = call("locate_by_photo", image_path=_photo(tmp_path, frame), template_name=name)
+    assert calls[-1] == (4096, (round(480 * zoom), round(width * zoom)))
+    assert result["pixel"] == [138, 110] and result["scale"] == 0.85
 
 
 @pytest.mark.parametrize("rotation,scale,options", [
@@ -513,7 +526,7 @@ def test_xfeat_cache_observes_digest_reenroll_and_delete(xcard, tmp_path, monkey
     params = {"image_path": _photo(tmp_path, _reference()[0]), "template_name": name}
     for _ in range(2):
         assert call("locate_by_photo", **params)["found"]
-    assert calls == [512] * 8 + [2048, 2048]
+    assert calls == [512] * 8 + [(4096, (420, 540))] * 2
     # An older grayscale template from another writer has a different, valid SHA.
     png = tmp_path / "templates" / (name + ".png")
     meta = png.with_suffix(".json")
