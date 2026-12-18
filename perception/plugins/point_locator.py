@@ -1,4 +1,4 @@
-"""On-demand 2D button localisation. No image publication, model or motion command."""
+"""On-demand 2D anchor localisation from named templates. No motion commands."""
 
 from __future__ import annotations
 
@@ -27,16 +27,14 @@ from utils.ros_lifecycle import dispose_node
 
 
 _NAME = r"^[A-Za-z0-9_-]{1,64}$"
-_HINTS = ["center", "left", "right", "top", "bottom", "top_left", "top_right",
-          "bottom_left", "bottom_right", "brightest", "darkest"]
 _WINDOW = {
     "window_s": {"type": "number", "minimum": 0.1, "maximum": 10, "default": 1.0,
                  "title": "Frame window (seconds)", "scope": "instance"},
 }
-_ENROLL = ["template_name", "roi", "target_point", "button_radius_px"]
-_LOCATE = ["template_name", "roi", "button_hint", "min_confidence",
-           "min_radius_px", "max_radius_px", "require_unambiguous"]
-_OPTIONAL = (*_LOCATE, "button_radius_px", "window_s", "input_topic")
+_ENROLL = ["template_name", "roi", "target_point", "target_radius_px"]
+_LOCATE = ["template_name", "roi", "min_confidence", "require_unambiguous"]
+_OPTIONAL = ("roi", "min_confidence", "require_unambiguous", "target_radius_px",
+             "window_s", "input_topic")
 _ACTIONS = {
     "start": ["input_topic"], "stop": [], "info": ["input_topic"], "config": list(_WINDOW),
     "enroll_by_stream": _ENROLL, "enroll_by_photo": ["image_path", *_ENROLL],
@@ -45,9 +43,10 @@ _ACTIONS = {
 }
 _UNIT = {"type": "number", "minimum": 0, "maximum": 1}
 TOOLS = [{
-    "name": "button_locator", "type": "actuator", "multiInstance": True,
-    "description": ("定位遥控器按键，不执行动作。先用遥控器外框 roi 和按键中心 target_point 注册模板；"
-                    "定位时指定模板名，或不传模板名按外观与方位查找。只有 found=true 才有按键坐标。"),
+    "name": "point_locator", "type": "actuator", "multiInstance": True,
+    "description": ("端侧多模板 2D 锚点定位（XFeat 特征匹配）。最多注册 32 个命名模板，"
+                    "可定位带纹理的刚性或近似平面目标上的指定点，如不同按键、开关、插口、工装标记点。"
+                    "定位时必须指定 template_name，未命中返回 found=false。"),
     "topic_in": [{"format": "image/jpeg", "desc": "camera image input (optional)"}],
     "inputSchema": {
         "type": "object", "required": ["action"],
@@ -56,21 +55,23 @@ TOOLS = [{
             "input_topic": {"type": "string", "description": "相机 JPEG 话题，不接线时只读照片"},
             "image_path": {"type": "string", "format": "file", "accept": "image/*",
                            "uploadTo": "mcp", "description": "本地白名单内的照片路径，不接受 base64"},
-            "template_name": {"type": "string", "pattern": _NAME},
+            "template_name": {"type": "string", "pattern": _NAME,
+                              "description": "注册、定位和删除时必填的模板名称"},
             "roi": {"type": "array", "items": _UNIT, "minItems": 4, "maxItems": 4,
                     "description": "全图归一化 [左,上,右,下]，注册时必填，定位时可限制搜索范围"},
             "target_point": {"type": "array", "items": _UNIT, "minItems": 2, "maxItems": 2,
                              "description": "全图归一化 [x,y]，必须在注册框内部"},
-            "button_radius_px": {"type": "number", "exclusiveMinimum": 0, "maximum": 512},
-            "button_hint": {"type": "string", "enum": _HINTS, "default": "center"},
-            "min_confidence": {"type": "number", "minimum": 0.1, "maximum": 0.99,
-                               "description": "模板默认 0.55，零样本默认 0.35"},
-            "min_radius_px": {"type": "number", "minimum": 3, "maximum": 200, "default": 6},
-            "max_radius_px": {"type": "number", "minimum": 3, "maximum": 400, "default": 80},
+            "target_radius_px": {"type": "number", "minimum": 0.01, "maximum": 512},
+            "min_confidence": {"type": "number", "minimum": 0.1, "maximum": 0.99, "default": 0.55},
             "require_unambiguous": {"type": "boolean", "default": True},
             **_WINDOW,
         },
-        "x-action-params": {key: {"params": params} for key, params in _ACTIONS.items()},
+        "x-action-params": {
+            key: {"params": params,
+                  "required": [p for p in params if p not in _OPTIONAL
+                               or (p == "roi" and key.startswith("enroll_"))]}
+            for key, params in _ACTIONS.items()
+        },
     },
     "configSchema": {"type": "object", "properties": _WINDOW},
 }]
@@ -118,14 +119,14 @@ def _decode(data, max_pixels, color=False):
 
 
 def _point(u, v, radius, score, w, h):
-    # TRON2 converts back with round((p + 1) * n / 2), not (n - 1).
+    # The inverse mapping uses round((p + 1) * n / 2), not (n - 1).
     return {
         "pixel": [round(u, 2), round(v, 2)],
         "point_norm_01": [round(u / w, 6), round(v / h, 6)],
         "point_norm_pm1": [round(max(-1, min(1, 2 * p / n - 1)), 6) for p, n in ((u, w), (v, h))],
         "bbox_norm_01": [round(max(0, min(1, p / n)), 6) for p, n in (
             (u - radius, w), (v - radius, h), (u + radius, w), (v + radius, h))],
-        "radius_px": round(radius, 2), "confidence": round(score, 6),
+        "target_radius_px": round(radius, 2), "confidence": round(score, 6),
     }
 
 
@@ -195,7 +196,7 @@ def _match_template(image, template):
         factor = 2
     else:
         small, pattern, factor = image, template, 1
-    # A tight ROI around a smaller fob may not admit a single nominal-size rotation.
+    # A tight ROI around a smaller object may not admit a nominal-size rotation.
     coarse = [_peak(small, pattern, a, 1.0) or _peak(small, pattern, a, 0.92)
               for a in range(0, 360, 10)]
     seeds = []
@@ -226,85 +227,6 @@ def _target(peak, shape, target):
     return float(peak.x + x - (w - 1) / 2), float(peak.y + y - (h - 1) / 2)
 
 
-# ── High-contrast buttons without a template ────────────────────────────────
-
-class _Button(NamedTuple):
-    x: float
-    y: float
-    radius: float
-    confidence: float
-    brightness: float
-
-
-def _contrast(image, x, y, r):
-    # Compare the interior with a local annulus on the original, not equalised, image.
-    h, w = image.shape
-    x0, y0 = max(0, int(x - 1.6 * r)), max(0, int(y - 1.6 * r))
-    x1, y1 = min(w, int(x + 1.6 * r) + 1), min(h, int(y + 1.6 * r) + 1)
-    patch = image[y0:y1, x0:x1]
-    yy, xx = np.ogrid[y0:y1, x0:x1]
-    d2 = ((xx - x) ** 2 + (yy - y) ** 2) / (r * r)
-    ring = patch[(d2 >= 1.2 ** 2) & (d2 <= 1.55 ** 2)]
-    inside = float(np.median(patch[d2 < 0.8 ** 2]))
-    return inside, (inside - float(np.median(ring)) if ring.size else 0.0)
-
-
-def _buttons(image, hint, min_radius, max_radius, threshold):
-    h, w = image.shape
-    if min(h, w) < 2 * min_radius or np.ptp(image) == 0:
-        return []
-    boosted = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(image)
-    smooth = cv2.GaussianBlur(boosted, (5, 5), 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    block = 2 * max(10, min(80, int(max_radius))) + 1
-    candidates = []
-    for polarity, mode in ((1, cv2.THRESH_BINARY), (-1, cv2.THRESH_BINARY_INV)):
-        mask = cv2.adaptiveThreshold(smooth, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
-                                     mode, block, -6 * polarity)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            radius = math.sqrt(area / math.pi)
-            if not min_radius <= radius <= max_radius:
-                continue
-            left, top, width, height = cv2.boundingRect(contour)
-            if (left == 0 or top == 0 or left + width == w or top + height == h
-                    or min(width, height) < 0.65 * max(width, height)):
-                continue
-            circularity = 4 * math.pi * area / cv2.arcLength(contour, True) ** 2
-            if circularity < 0.65 or area < 0.88 * cv2.contourArea(cv2.convexHull(contour)):
-                continue
-            m = cv2.moments(contour)
-            x, y = m["m10"] / m["m00"], m["m01"] / m["m00"]
-            light, contrast = _contrast(image, x, y, radius)
-            confidence = min(1.0, polarity * contrast / 160) * min(1.0, circularity / 0.85)
-            if confidence >= threshold:
-                candidates.append(_Button(x, y, radius, confidence, light))
-
-    def rank(b):
-        if hint == "brightest":
-            return -b.brightness
-        if hint == "darkest":
-            return b.brightness
-        nx, ny = b.x / w, b.y / h
-        if hint == "center":
-            return (nx - 0.5) ** 2 + (ny - 0.5) ** 2
-        dx = nx if "left" in hint else 1 - nx if "right" in hint else 0
-        dy = ny if "top" in hint else 1 - ny if "bottom" in hint else 0
-        return dx * dx + dy * dy
-
-    # Nested contours and the two polarities can describe the same physical button.
-    kept = []
-    for b in sorted(candidates, key=lambda b: (rank(b), -b.confidence)):
-        if all(math.hypot(b.x - p.x, b.y - p.y) >= max(b.radius, p.radius) for p in kept):
-            kept.append(b)
-            if len(kept) == 8:
-                break
-    return kept
-
-
 # ── Templates shared by the cards in this bundle ─────────────────────────────
 
 def _atomic_write(path, data):
@@ -317,14 +239,18 @@ def _atomic_write(path, data):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def _validate_name(name):
+    if not isinstance(name, str) or not re.fullmatch(_NAME, name):
+        raise BadInput(f"template_name is required and must match {_NAME}")
+
+
 class _Templates:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.lock = threading.Lock()
 
     def _paths(self, name):
-        if not isinstance(name, str) or not re.fullmatch(_NAME, name):
-            raise BadInput(f"template_name must match {_NAME}")
+        _validate_name(name)
         return self.directory / (name + ".png"), self.directory / (name + ".json")
 
     def _names(self):
@@ -356,13 +282,13 @@ class _Templates:
         target = [x * image.shape[1] - x0, y * image.shape[0] - y0]
         if not (0 <= target[0] < w and 0 <= target[1] < h):
             raise BadInput("target_point is outside the pixel crop")
-        radius = _number(args.get("button_radius_px", min(h, w) / 8), "button_radius_px", 0.01, 512)
+        radius = _number(args.get("target_radius_px", min(h, w) / 8), "target_radius_px", 0.01, 512)
         if np.ptp(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop) == 0:
             raise BadInput("a constant template has no contrast")
         ok, encoded = cv2.imencode(".png", crop)
         if not ok:
             raise BadInput("cannot encode template")
-        record = {"target_rel_xy": target, "button_radius_px": radius,
+        record = {"target_rel_xy": target, "target_radius_px": radius,
                   "sha256": hashlib.sha256(encoded).hexdigest()}
         with self.lock:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -371,7 +297,7 @@ class _Templates:
             _atomic_write(png, encoded.tobytes())
             _atomic_write(meta, json.dumps(record).encode())
         return {"ok": True, "template_name": name, "template_size": [w, h],
-                "target_rel_xy": target, "button_radius_px": radius}
+                "target_rel_xy": target, "target_radius_px": radius}
 
     def load(self, name, color):
         png, meta = self._paths(name)
@@ -381,8 +307,7 @@ class _Templates:
                 raise BadInput("template files cannot be symlinks")
             record = json.loads(read_local(str(meta), roots, 4096))
             data = read_local(str(png), roots, 1024 * 1024)
-        # Each replace is atomic. A crash between the two must not pair a new fob
-        # with the old target point.
+        # A crash between atomic replacements must not pair a new image with an old anchor.
         if not isinstance(record, dict) or record.get("sha256") != hashlib.sha256(data).hexdigest():
             raise BadInput("inconsistent template files; enroll again")
         template = _decode(data, 512 * 512, color)
@@ -392,7 +317,7 @@ class _Templates:
                 and len(target) == 2 and all(type(v) in (int, float) for v in target)
                 and 0 <= target[0] < w and 0 <= target[1] < h):
             raise BadInput("invalid template geometry")
-        radius = _number(record.get("button_radius_px"), "button_radius_px", 0.01, 512)
+        radius = _number(record.get("target_radius_px"), "target_radius_px", 0.01, 512)
         return template, target, radius, record["sha256"]
 
 
@@ -401,54 +326,36 @@ def _locate(image, args, templates, max_search_pixels, matcher):
     search, x0, y0 = _crop(image, args.get("roi", [0, 0, 1, 1]))
     if search.shape[0] * search.shape[1] > max_search_pixels:
         raise BadInput(f"search exceeds max_search_pixels ({max_search_pixels}); narrow the roi")
-    use_template = "template_name" in args
-    threshold = _number(args.get("min_confidence", 0.55 if use_template else 0.35),
-                        "min_confidence", 0.1, 0.99)
-    lo = _number(args.get("min_radius_px", 6), "min_radius_px", 3, 200)
-    hi = _number(args.get("max_radius_px", 80), "max_radius_px", lo, 400)
-    hint = args.get("button_hint", "center")
-    if hint not in _HINTS:
-        raise BadInput("unknown button_hint")
+    threshold = _number(args.get("min_confidence", 0.55), "min_confidence", 0.1, 0.99)
     reject_ties = args.get("require_unambiguous", True)
     if not isinstance(reject_ties, bool):
         raise BadInput("require_unambiguous must be a boolean")
 
     result = {"ok": True, "found": False, "image_size": [w, h]}
-    if use_template:
-        name = args["template_name"]
-        template, target, radius, digest = templates.load(name, matcher.available)
-        matched = matcher.match(name, digest, template, search, target)
-        if matched is None:
-            if search.ndim == 3:
-                search = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
-                template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
-            peak, margin = _match_template(search, template)
-        else:
-            peak, margin = matched
-        score = peak.score if peak else 0.0
-        result.update(method="template", template_name=name, ambiguity_margin=round(margin, 6),
-                      engine="ncc" if matched is None else "xfeat")
-        if score < threshold:
-            return {**result, "reason": "low_confidence", "best_score": round(score, 6)}
-        if reject_ties and margin < 0.05:
-            return {**result, "reason": "ambiguous_orientation", "best_score": round(score, 6)}
-        if matched is None:
-            x, y = _target(peak, template.shape, target)
-        else:
-            x, y = peak.x, peak.y
-            result["inliers"] = peak.inliers
-        result.update(angle_deg=peak.angle, scale=peak.scale)
-        result.update(_point(x0 + x, y0 + y, radius * peak.scale, score, w, h))
+    name = args.get("template_name")
+    template, target, radius, digest = templates.load(name, matcher.available)
+    matched = matcher.match(name, digest, template, search, target)
+    if matched is None:
+        if search.ndim == 3:
+            search = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
+            template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+        peak, margin = _match_template(search, template)
     else:
-        buttons = _buttons(search, hint, lo, hi, threshold)
-        candidates = [{"pixel": [round(x0 + b.x, 2), round(y0 + b.y, 2)],
-                       "radius_px": round(b.radius, 2), "confidence": round(b.confidence, 6),
-                       "brightness": round(b.brightness, 2)} for b in buttons]
-        result.update(method="zeroshot", button_hint=hint, candidates=candidates)
-        if not buttons:
-            return {**result, "reason": "no_candidate"}
-        best = buttons[0]
-        result.update(_point(x0 + best.x, y0 + best.y, best.radius, best.confidence, w, h))
+        peak, margin = matched
+    score = peak.score if peak else 0.0
+    result.update(method="template", template_name=name, ambiguity_margin=round(margin, 6),
+                  engine="ncc" if matched is None else "xfeat")
+    if score < threshold:
+        return {**result, "reason": "low_confidence", "best_score": round(score, 6)}
+    if reject_ties and margin < 0.05:
+        return {**result, "reason": "ambiguous_orientation", "best_score": round(score, 6)}
+    if matched is None:
+        x, y = _target(peak, template.shape, target)
+    else:
+        x, y = peak.x, peak.y
+        result["inliers"] = peak.inliers
+    result.update(angle_deg=peak.angle, scale=peak.scale)
+    result.update(_point(x0 + x, y0 + y, radius * peak.scale, score, w, h))
     return {**result, "found": True}
 
 
@@ -456,7 +363,7 @@ def _locate(image, args, templates, max_search_pixels, matcher):
 
 class _Camera(Node):
     def __init__(self, topic, settings, byte_limit):
-        super().__init__(f"button_locator_{id(self)}")
+        super().__init__(f"point_locator_{id(self)}")
         self.topic = topic
         self.state = "starting"
         self._lock = threading.RLock()
@@ -515,8 +422,8 @@ def _settings(values):
     return values
 
 
-class ButtonLocatorPlugin:
-    PREFIX = "button_locator"
+class PointLocatorPlugin:
+    PREFIX = "point_locator"
 
     def __init__(self, plugin_cfg: dict, executor):
         self._executor = executor
@@ -527,7 +434,7 @@ class ButtonLocatorPlugin:
         self._defaults = _settings({k: plugin_cfg.get(k, spec["default"])
                                     for k, spec in _WINDOW.items()})
         # Filesystem permissions and resource ceilings are never MCP parameters.
-        self._templates = _Templates(plugin_cfg.get("template_dir", "/models/button_locator"))
+        self._templates = _Templates(plugin_cfg.get("template_dir", "/models/point_locator"))
         self._roots = {"image_roots": plugin_cfg.get("image_roots", DEFAULT_IMAGE_ROOTS)}
         self._bytes = plugin_cfg.get("max_image_bytes", DEFAULT_MAX_IMAGE_BYTES)
         self._pixels = plugin_cfg.get("max_image_pixels", 60_000_000)
@@ -566,7 +473,7 @@ class ButtonLocatorPlugin:
         else:
             inputs = [port for item in instances.values() for port in _topics(item["input_topic"])]
             state = "running" if instances else "idle"
-        return {"name": "ButtonLocator", "state": state, "instances": instances,
+        return {"name": "PointLocator", "state": state, "instances": instances,
                 "topic_in": inputs or _topics(topic), "config": cfg,
                 "matcher": self._matcher.mode, "xfeat_available": self._matcher.available}
 
@@ -665,6 +572,7 @@ class ButtonLocatorPlugin:
             if action == "list_templates":
                 return self._templates.list_templates()
             template_name = params.get("template_name")
+            _validate_name(template_name)
             # Serialize cache updates with matching, before decoding any queued image.
             with self._locate_lock:
                 if action == "delete_template":
@@ -672,7 +580,7 @@ class ButtonLocatorPlugin:
                     self._matcher.invalidate(template_name)
                     return result
                 enroll = action.startswith("enroll_")
-                color = enroll or ("template_name" in params and self._matcher.available)
+                color = enroll or self._matcher.available
                 if action.endswith("_by_photo"):
                     path = params.get("image_path")
                     if not isinstance(path, str) or not path:

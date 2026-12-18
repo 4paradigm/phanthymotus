@@ -12,7 +12,7 @@ perception/main.py — Perception Stack bundle 统一入口。
   measure          物体可见宽高测量（VOP + 深度 + camera_info）
   ocr              文字识别（RapidOCR + TensorRT）
   barcode          扫码（zxing-cpp，二维码/条形码，零模型，按需识别）
-  button_locator   遥控器按键定位（模板匹配或高对比轮廓，按需返回图像坐标）
+  point_locator    端侧多模板 2D 锚点定位（XFeat 特征匹配，按需返回指定点坐标）
   visual_grid      按需返回带原图坐标刻度的 JPEG，供视觉模型读点
   aruco            ArUco 定位（相机光学坐标系位姿，可选监控叠加图）
   table_db         表格数据库（导入 xlsx/csv，增删改查与计数，SQLite，只用标准库）
@@ -290,13 +290,13 @@ class PerceptionBundle:
             self._plugins.append(BarcodeScanPlugin(plugins_cfg["barcode"], executor))
             log.info("BarcodeScanPlugin loaded")
 
-        if plugins_cfg.get("button_locator", {}).get("enabled", False):
+        if plugins_cfg.get("point_locator", {}).get("enabled", False):
             try:
-                from plugins.button_locator import ButtonLocatorPlugin
-                self._plugins.append(ButtonLocatorPlugin(plugins_cfg["button_locator"], executor))
-                log.info("ButtonLocatorPlugin loaded")
+                from plugins.point_locator import PointLocatorPlugin
+                self._plugins.append(PointLocatorPlugin(plugins_cfg["point_locator"], executor))
+                log.info("PointLocatorPlugin loaded")
             except Exception:
-                log.exception("ButtonLocatorPlugin failed to load; continuing without it")
+                log.exception("PointLocatorPlugin failed to load; continuing without it")
 
         if plugins_cfg.get("visual_grid", {}).get("enabled", False):
             try:

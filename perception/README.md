@@ -4563,27 +4563,28 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
 `ffmpeg` is already in this image (it is installed for the model decoders), so
 `Dockerfile.jetson` needs no change for this card.
 
-## 遥控器按键定位 (`button_locator`)
+## 端侧多模板 2D 锚点定位 (`point_locator`)
 
-按需返回二维坐标，不发布话题、不执行按键动作。连接 `image/jpeg` 相机并 `start` 后，
+通过 XFeat 特征匹配，在带纹理的刚性或近似平面目标上定位指定点，例如不同按键、开关、插口或
+工装标记点。最多注册 32 个命名模板，每次按名称定位一个锚点。只返回二维坐标，不执行动作。
+
+连接 `image/jpeg` 相机并 `start` 后，
 仅保留最新一帧压缩图像，超过 `window_s`（默认 1 秒，可按实例 `config`）返回 `no_frames`。
 不接相机可直接传 `image_path` 读白名单目录内的照片；不接受 URL 或 base64。
 解码前检查图像尺寸。各实例的定位请求串行执行，裁剪后的搜索区域默认最多 400 万像素
 （`max_search_pixels`），超限时请用 `roi` 缩小搜索范围。
 
-1. `enroll_by_photo` / `enroll_by_stream`：在固定观察高度框住整个遥控器，包括钥匙环等
-   不对称特征。传 `template_name`、`roi=[左,上,右,下]`、`target_point=[x,y]` 和可选
-   `button_radius_px`。框和点都是**全图** [0,1] 坐标，点须在框内。裁剪宽高各 20–512 px。
-   模板由所有实例共享，默认存放在 `/models/button_locator`，最多 32 个；同名覆盖。
-   `list_templates` 列出名称，`delete_template` 按名称删除。
-2. `locate_by_photo` / `locate_by_stream`：可传 `roi` 缩小搜索区域。传 `template_name` 时
-   返回 `engine`、置信度和方向分差。分数不足（默认 0.55）返回 `low_confidence`，
-   竞争方向分差小于 0.05 默认返回 `ambiguous_orientation`。不传模板则按对比度找紧凑按钮
-   （默认置信度 0.35、半径 6–80 px），按 `button_hint` 选择位置或明暗，返回最多 8 个候选。
+1. `enroll_by_photo` / `enroll_by_stream`：框选目标，尽量包含有辨识度的非对称纹理。传
+   `template_name`、`roi=[左,上,右,下]`、`target_point=[x,y]` 和可选的 `target_radius_px`。
+   框和点都是**全图** [0,1] 坐标，点须在框内。裁剪宽高各 20–512 px。模板由所有实例共享，
+   默认存放在 `/models/point_locator`，同名覆盖。`list_templates` 列出名称，`delete_template` 删除模板。
+2. `locate_by_photo` / `locate_by_stream`：必须指定已注册的 `template_name`，可传 `roi` 限制
+   搜索范围。未命中返回 `found=false`：置信度不足（默认 0.55）为 `low_confidence`，
+   竞争方向分差小于 0.05 默认返回 `ambiguous_orientation`。不返回猜测坐标。
 
 `matcher` 和 `xfeat_model_path` 仅可在部署配置中设置。默认 `auto` 用隔离的 `ort_worker`
 在 CPU 上加载 XFeat（Apache-2.0）；权重不随仓库分发，部署到
-`/models/button_locator/xfeat_backbone.onnx` 或指定绝对路径，不接受符号链接。
+`/models/point_locator/xfeat_backbone.onnx` 或指定绝对路径，不接受符号链接。
 模板按名称和 SHA-256 缓存八个方向的特征，覆盖或删除后失效。模型缺失、加载失败或模板所有
 方向都不足 15 个关键点时，`auto` 改用旋转掩码 NCC（约 ±8% 缩放）。选定 XFeat 后，
 实况未匹配不重试 NCC。`xfeat` 强制使用模型，不可用时报错；`ncc` 不加载模型。
@@ -4591,9 +4592,9 @@ XFeat 要求至少 11 个内点、尺度 0.55–1.85、方向和覆盖范围一�
 `info` 返回 `matcher` 和 `xfeat_available`。
 
 只有 `ok=true` 且 `found=true` 才有可用坐标：`pixel`、`point_norm_01`、`point_norm_pm1`
-（TRON2 的 [-1,1] 全图坐标）、`bbox_norm_01`、`image_size`、`radius_px` 和 `confidence`。
-未找到是正常业务结果，`ok=false` 表示输入或读取失败。反光、遮挡、俯仰变化或多个相同遥控器
-可能导致误识；零样本模式只认外观和方位，不能辨别 A/B 字符。
+（[-1,1] 全图坐标）、`bbox_norm_01`、按匹配尺度换算的 `target_radius_px`，以及 `image_size`、
+`engine` 和 `confidence`。缺少模板名或输入无效时返回 `ok=false`。反光、遮挡、大幅透视变化
+或多个相同目标可能导致误识。
 
 ## 全图坐标网格 (`visual_grid`)
 

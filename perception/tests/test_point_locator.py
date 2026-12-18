@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 import pytest
 
-from plugins import button_locator as locator
+from plugins import point_locator as locator
 from plugins import xfeat_matcher as xf
 from vision_stubs import _FakeCompressedImage, _FakeExecutor
 
@@ -23,12 +23,12 @@ def card(tmp_path):
     cfg = {"template_dir": str(tmp_path / "templates"), "image_roots": [str(tmp_path)],
            "xfeat_model_path": str(tmp_path / "absent")}
     executor = _FakeExecutor()
-    plugin = locator.ButtonLocatorPlugin(cfg, executor)
+    plugin = locator.PointLocatorPlugin(cfg, executor)
 
     def call(action, **params):
         args = {"action": action, "_trace_id": "probe", "instance_id": "wrist",
                 "camera_info": {}, "input_bindings": [], "input_topics": [], **params}
-        result = plugin.dispatch("button_locator", args)
+        result = plugin.dispatch("point_locator", args)
         json.dumps(result, allow_nan=False)
         return result
 
@@ -76,13 +76,14 @@ def _reference(symmetric=False):
     h, w = pattern.shape
     image[y:y + h, x:x + w] = pattern
     return image, {"template_name": "fob_A-1", "roi": [x / W, y / H, (x + w) / W, (y + h) / H],
-                   "target_point": [(x + KEY[0]) / W, (y + KEY[1]) / H], "button_radius_px": 16}
+                   "target_point": [(x + KEY[0]) / W, (y + KEY[1]) / H], "target_radius_px": 16}
 
 
 def _enroll(call, root, symmetric=False):
     image, params = _reference(symmetric)
     enrolled = call("enroll_by_photo", image_path=_photo(root, image), **params)
     assert enrolled["ok"] and enrolled["target_rel_xy"] == list(KEY)
+    assert enrolled["target_radius_px"] == params["target_radius_px"]
     return enrolled["template_name"]
 
 
@@ -97,7 +98,7 @@ def test_rotated_key_fob_maps_a_not_b(card, tmp_path, angle, scale):
     assert result["template_name"] == name and result["method"] == "template"
     assert result["ambiguity_margin"] >= 0.05 and result["confidence"] >= 0.55
     assert abs((result["angle_deg"] - angle + 180) % 360 - 180) <= 2
-    assert result["radius_px"] == pytest.approx(16 * result["scale"])
+    assert result["target_radius_px"] == pytest.approx(16 * result["scale"])
     assert result["image_size"] == [W, H]
     assert math.dist(result["pixel"], target) < 2.5
     # Exact inverse used in TRON2 pick_place/geometry.py, including the last pixel clamp.
@@ -158,46 +159,14 @@ def test_template_rejects_blank_and_unrelated_background(card, tmp_path):
         assert result["best_score"] < 0.55 and "pixel" not in result
 
 
-CENTRES = {"top_left": (100, 70), "top_right": (250, 70), "center": (175, 140),
-           "brightest": (100, 210), "darkest": (250, 210)}
-
-
-def _buttons_scene():
-    image = np.full((H, W), 115, np.uint8)
-    for centre, value in zip(CENTRES.values(), (213, 31, 192, 251, 5)):
-        cv2.circle(image, centre, 16, value, -1, cv2.LINE_AA)
-    cv2.circle(image, (19, 19), 14, 255, -1)  # outside ROI
-    cv2.line(image, (130, 100), (220, 100), 255, 4)
-    cv2.circle(image, (175, 119), 2, 255, -1)
-    return image
-
-
-@pytest.mark.parametrize("hint, target", CENTRES.items())
-def test_both_polarities_and_hints_use_full_image_coordinates(card, tmp_path, hint, target):
+@pytest.mark.parametrize("action", ["locate_by_photo", "locate_by_stream"])
+@pytest.mark.parametrize("params", [{}, {"template_name": None}, {"template_name": ""},
+                                    {"template_name": "   "}])
+def test_locate_requires_a_named_template_before_reading_images(card, action, params):
     call, _ = card
-    result = call("locate_by_photo", image_path=_photo(tmp_path, _buttons_scene()),
-                  button_hint=hint, roi=[60 / W, 30 / H, 290 / W, 250 / H])
-    assert result["ok"] and result["found"] and result["method"] == "zeroshot"
-    assert result["button_hint"] == hint and result["image_size"] == [W, H]
-    assert math.dist(result["pixel"], target) < 1.5
-    assert result["candidates"][0]["pixel"] == result["pixel"]
-    assert len(result["candidates"]) == len(CENTRES)
-    assert result["radius_px"] == pytest.approx(16, abs=2)
-
-
-def test_no_button_and_candidate_limit(card, tmp_path):
-    call, _ = card
-    image = np.zeros((H, W), np.uint8)
-    cv2.line(image, (10, 10), (300, 10), 240, 6)
-    cv2.circle(image, (120, 50), 2, 255, -1)
-    result = call("locate_by_photo", image_path=_photo(tmp_path, image))
-    assert result["ok"] and not result["found"] and result["reason"] == "no_candidate"
-    assert result["candidates"] == []
-    for x in range(35, 350, 70):
-        for y in range(80, 250, 70):
-            cv2.circle(image, (x, y), 12, 250, -1)
-    result = call("locate_by_photo", image_path=_photo(tmp_path, image))
-    assert result["button_hint"] == "center" and len(result["candidates"]) == 8
+    result = call(action, **params)
+    assert not result["ok"] and result["reason"] == "bad_input"
+    assert "template_name" in result["detail"] and "pixel" not in result
 
 
 @pytest.mark.parametrize("changes", [
@@ -205,7 +174,7 @@ def test_no_button_and_candidate_limit(card, tmp_path):
     {"roi": [0, 0, 0.01, 0.01]}, {"roi": [-1, 0, 1, 1]}, {"roi": [0, 0, 1]},
     {"roi": [0.6, 0, 0.5, 1]}, {"target_point": [OFFSET[0] / W, 0.5]},
     {"target_point": [0.8, 0.5]}, {"target_point": [0.2, float("nan")]},
-    {"button_radius_px": -5},
+    {"target_radius_px": -5},
 ])
 def test_invalid_enrollment_never_writes(card, tmp_path, changes):
     call, _ = card
@@ -216,13 +185,13 @@ def test_invalid_enrollment_never_writes(card, tmp_path, changes):
 
 
 @pytest.mark.parametrize("changes", [
-    {"template_name": "../escape"}, {"min_radius_px": 2}, {"max_radius_px": 401},
-    {"min_radius_px": 12, "max_radius_px": 9}, {"min_confidence": 1}, {"button_hint": "near"},
+    {"template_name": "../escape"}, {"min_confidence": 1},
     {"require_unambiguous": "false"}, {"roi": [0, 0, True, 1]}, {"image_base64": "unused"},
 ])
 def test_invalid_locate_arguments_are_not_misses(card, tmp_path, changes):
     call, _ = card
-    result = call("locate_by_photo", image_path=_photo(tmp_path, _remote()), **changes)
+    params = {"template_name": _enroll(call, tmp_path), **changes}
+    result = call("locate_by_photo", image_path=_photo(tmp_path, _remote()), **params)
     assert not result["ok"] and result["reason"] == "bad_input"
 
 
@@ -235,9 +204,10 @@ def test_confined_paths_byte_and_pixel_limits(tmp_path):
     local = _photo(root, _remote())
     for path, cfg in [(outside, {}), (str(link), {}), (local, {"max_image_bytes": 50}),
                       (local, {"max_image_pixels": 100})]:
-        plugin = locator.ButtonLocatorPlugin({"image_roots": [str(root)], **cfg}, _FakeExecutor())
-        result = plugin.dispatch("locate_by_photo", {"image_path": path})
+        plugin = locator.PointLocatorPlugin({"image_roots": [str(root)], **cfg}, _FakeExecutor())
+        result = plugin.dispatch("locate_by_photo", {"image_path": path, "template_name": "anchor"})
         assert not result["ok"] and result["reason"] == "bad_input"
+        assert "templates" not in result["detail"]
         assert not plugin.dispatch("config", {"image_roots": ["/"]})["ok"]
 
 
@@ -253,25 +223,25 @@ def test_oversize_header_stops_before_opencv_decodes(monkeypatch, extension):
 def test_pillow_bomb_guard_returns_bad_input(card, tmp_path, monkeypatch):
     call, _ = card
     monkeypatch.setattr(locator.Image, "MAX_IMAGE_PIXELS", 100)
-    result = call("locate_by_photo", image_path=_photo(tmp_path, _remote()))
-    assert not result["ok"] and result["reason"] == "bad_input"
+    result = call("locate_by_photo", image_path=_photo(tmp_path, _remote()), template_name="anchor")
+    assert not result["ok"] and "pixel limits" in result["detail"]
 
 
-def test_search_limit_applies_to_cropped_area_in_both_modes(card, tmp_path):
+def test_search_limit_applies_to_cropped_area(card, tmp_path):
     call, _ = card
     name = _enroll(call, tmp_path)
     path = _photo(tmp_path, np.zeros((2000, 2001), np.uint8))
-    for params in ({}, {"template_name": name}):
-        result = call("locate_by_photo", image_path=path, **params)
-        assert not result["ok"] and "max_search_pixels" in result["detail"]
-        assert "roi" in result["detail"]
-        clipped = call("locate_by_photo", image_path=path, roi=[0, 0, 2000 / 2001, 1], **params)
-        assert clipped["ok"] and not clipped["found"]
+    result = call("locate_by_photo", image_path=path, template_name=name)
+    assert not result["ok"] and "max_search_pixels" in result["detail"]
+    assert "roi" in result["detail"]
+    clipped = call("locate_by_photo", image_path=path, template_name=name,
+                   roi=[0, 0, 2000 / 2001, 1])
+    assert clipped["ok"] and not clipped["found"] and clipped["reason"] == "low_confidence"
 
 
 def test_locate_requests_share_one_lock_across_cameras(card, tmp_path, monkeypatch):
     call, _ = card
-    path = _photo(tmp_path, _remote())
+    params = {"image_path": _photo(tmp_path, _remote()), "template_name": "anchor"}
     entered, release, second = Event(), Event(), Event()
 
     def locate(*args):
@@ -284,26 +254,28 @@ def test_locate_requests_share_one_lock_across_cameras(card, tmp_path, monkeypat
 
     monkeypatch.setattr(locator, "_locate", locate)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(call, "locate_by_photo", image_path=path)
+        first = pool.submit(call, "locate_by_photo", **params)
         try:
             assert entered.wait(5)
-            other = pool.submit(call, "locate_by_photo", image_path=path, instance_id="other")
+            other = pool.submit(call, "locate_by_photo", instance_id="other", **params)
             assert not second.wait(0.1)
         finally:
             release.set()
         assert first.result()["ok"] and other.result()["ok"] and second.is_set()
 
 
-@pytest.mark.parametrize("blank", [None, ""])
-def test_blank_canvas_fields_use_defaults(card, tmp_path, blank):
+def test_optional_canvas_fields_and_persisted_target_radius(card, tmp_path):
     call, _ = card
-    path = _photo(tmp_path, _buttons_scene())
-    result = call("locate_by_photo", image_path=path, template_name=blank, roi=None,
-                  button_hint=blank, min_confidence=None, require_unambiguous=None)
-    assert result["found"] and result["method"] == "zeroshot" and result["button_hint"] == "center"
     image, params = _reference()
-    params["button_radius_px"] = None
-    assert call("enroll_by_photo", image_path=_photo(tmp_path, image), **params)["ok"]
+    params["target_radius_px"] = None
+    path = _photo(tmp_path, image)
+    enrolled = call("enroll_by_photo", image_path=path, **params)
+    name = params["template_name"]
+    record = json.loads((tmp_path / "templates" / (name + ".json")).read_bytes())
+    assert record["target_radius_px"] == enrolled["target_radius_px"] == min(_remote().shape) / 8
+    result = call("locate_by_photo", image_path=path, template_name=name, roi=None,
+                  min_confidence=None, require_unambiguous=None)
+    assert result["found"] and result["target_radius_px"] == round(record["target_radius_px"], 2)
 
 
 @pytest.mark.parametrize("topics", [["/wrist", "/other"], ["/other"], [None], "/wrist"])
@@ -354,9 +326,13 @@ def test_camera_enroll_locate_expiry_and_independent_lifecycle(card, monkeypatch
     node, = executor.nodes
     sub, = node.subscriptions
     assert sub.topic == "/wrist" and sub.qos is locator.CAMERA_QOS
-    assert not node.publishers and call("locate_by_stream")["reason"] == "no_frames"
+    reference, args = _reference()
+    name = args["template_name"]
+    assert not node.publishers
+    assert call("locate_by_stream", template_name=name)["reason"] == "no_frames"
     assert call("start", instance_id="photo")["state"] == "running"
-    assert call("locate_by_stream", instance_id="photo")["reason"] == "no_input_topic"
+    other = call("locate_by_stream", template_name=name, instance_id="photo")
+    assert other["reason"] == "no_input_topic"
     assert set(call("info")["instances"]) == {"wrist", "photo"}
     assert call("info")["config"] == {"window_s": 0.75}
 
@@ -365,21 +341,23 @@ def test_camera_enroll_locate_expiry_and_independent_lifecycle(card, monkeypatch
         sub.callback(_FakeCompressedImage(data))
         return data
 
-    reference, args = _reference()
     push(reference)
     assert call("enroll_by_stream", **args)["ok"]
     push(np.zeros((H, W), np.uint8))
+    miss = call("locate_by_stream", template_name=name)
+    assert miss["ok"] and not miss["found"] and miss["reason"] == "low_confidence"
+    assert "pixel" not in miss and "point_norm_pm1" not in miss
     image, target = _scene(_remote(), 215, 1.05)
     newest = push(image)
     assert node._frame == (now, newest)
-    result = call("locate_by_stream", template_name=args["template_name"],
+    result = call("locate_by_stream", template_name=name,
                   window_s=0.5, roi=[0.3, 0.05, 0.98, 0.95])
     assert result["found"] and math.dist(result["pixel"], target) < 2.5
     now += 0.6
-    assert call("locate_by_stream", window_s=0.5)["reason"] == "no_frames"
+    assert call("locate_by_stream", template_name=name, window_s=0.5)["reason"] == "no_frames"
     assert node.latest(0.75) == newest  # A shorter per-call window does not discard a fresh frame.
     now += 0.2
-    assert call("locate_by_stream", window_s=None)["reason"] == "no_frames"
+    assert call("locate_by_stream", template_name=name, window_s=None)["reason"] == "no_frames"
     assert node._frame is None
     push(image)
     assert call("stop")["state"] == call("stop")["state"] == "idle"
@@ -420,7 +398,7 @@ def xcard(tmp_path, monkeypatch):
         return SimpleNamespace(unload=lambda: unloaded.append(key))
 
     monkeypatch.setattr(xf.ort_worker, "get_worker", lambda: SimpleNamespace(load=load))
-    plugin = locator.ButtonLocatorPlugin({"template_dir": str(tmp_path / "templates"),
+    plugin = locator.PointLocatorPlugin({"template_dir": str(tmp_path / "templates"),
                                          "image_roots": [str(tmp_path)],
                                          "xfeat_model_path": str(model)}, _FakeExecutor())
     info = plugin.dispatch("info", {})
@@ -483,7 +461,7 @@ def test_xfeat_rotated_scaled_target_and_roi(xcard, tmp_path, monkeypatch, angle
     assert result["inliers"] == 20 and result["confidence"] == result["ambiguity_margin"] == 0.75
     assert result["pixel"] == [174, 138] and result["scale"] == pytest.approx(scale)
     assert result["angle_deg"] == pytest.approx(angle + 7, abs=1e-4)
-    assert result["radius_px"] == pytest.approx(16 * scale)
+    assert result["target_radius_px"] == pytest.approx(16 * scale)
     assert calls == [512] * 8 + [(4096, (378, 486))]
 
 
@@ -563,7 +541,7 @@ def test_model_unavailable_and_deployment_only_settings(tmp_path, monkeypatch, m
     cfg = {"matcher": mode, "template_dir": str(tmp_path / "templates"),
            "image_roots": [str(tmp_path)], "xfeat_model_path": str(model)}
     for _ in range(2):
-        plugin = locator.ButtonLocatorPlugin(cfg, _FakeExecutor())
+        plugin = locator.PointLocatorPlugin(cfg, _FakeExecutor())
         info = plugin.dispatch("info", {})
         assert info["matcher"] == mode and not info["xfeat_available"]
         assert plugin.dispatch("config", {"matcher": "auto"})["reason"] == "bad_input"

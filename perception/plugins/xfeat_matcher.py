@@ -1,4 +1,4 @@
-"""Sparse XFeat features for button_locator. Only the shared worker loads the ONNX model."""
+"""Sparse XFeat features for point_locator. Only the shared worker loads the ONNX model."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from plugins import ort_worker
 from plugins.image_input import BadInput
 
 
-_MODEL = "/models/button_locator/xfeat_backbone.onnx"
+_MODEL = "/models/point_locator/xfeat_backbone.onnx"
 
 
 def _normalize(vectors, axis):
