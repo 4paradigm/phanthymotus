@@ -209,6 +209,10 @@ plugins:
     # rather than silently ignore it. To change what vop can detect, edit
     # tools/export_vision_engines.py, rebuild, and republish the bundle.
 
+  # 订阅 VOP 目标，仅在区域驻留和离开时发事件。未连线、未启动时不创建节点。
+  zone_watch:
+    enabled: true
+
   # Was `vdp:` for one release; main.py still reads that spelling from a
   # config.yaml already on a machine, and the tool answers to `vdp_*` too.
   visual_depth:
@@ -447,6 +451,26 @@ plugins:
     max_symbols: 16
     # 码里的内容是不可信输入，会直接进 LLM 的上下文 —— 这是对那个暴露面的上限
     max_text_chars: 2048
+
+  # 按需定位遥控器按键。模板目录和读图安全上限仅由部署配置指定。
+  button_locator:
+    enabled: true
+    matcher: auto
+    xfeat_model_path: /models/button_locator/xfeat_backbone.onnx
+    template_dir: /models/button_locator
+    window_s: 1.0
+    max_image_bytes: 67108864
+    max_image_pixels: 60000000
+    max_search_pixels: 4000000
+    image_roots: ["/models", "/tmp", "/work"]
+
+  # 坐标网格：仅按请求返回带原图刻度的 JPEG。
+  visual_grid:
+    enabled: true
+    window_s: 1.0
+    max_image_bytes: 67108864
+    max_image_pixels: 60000000
+    image_roots: ["/models", "/tmp", "/work"]
 
   aruco:
     enabled: true

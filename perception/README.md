@@ -3453,6 +3453,32 @@ and six buckets cannot answer "is the room getting darker".
 trimmed and a card whose detector has stopped working look identical from
 downstream, so the level has to be visible from outside.
 
+### `zone_watch`：区域驻留唤醒
+
+在画布连 `vop → zone_watch → decision_core`，不要把逐帧检测结果也接到决策卡。
+输入是 VOP 的 `data/json`（如 `/head/objects`），输出是 `<input_topic>/zone_events`。
+每张卡监测一路输入的一个区域；多实例用不同输入话题，避免输出重名。`info` 可以在
+启动前推导话题；只有 `start`（必填 `input_topic`）才创建 ROS 节点，不加载模型。
+
+用 `config` 设置实例参数，或在 `start` 时直接覆盖。默认值如下：
+
+- `zone_name="zone"`，`roi=[0,0,1,1]`。以图像左上角为原点，按 `[左,上,右,下]`
+  填写，取值 0–1，宽高至少 0.02。默认把 VOP 的 `position` 从 [-1,1] 换算成
+  [0,1] 后判断中心点。只有帧带有效 `image_size=[宽,高]` 且目标带像素 `bbox` 时，
+  才改用交集占目标框面积的比例（`min_overlap=0.15`）。当前 VOP 流不带 `image_size`。
+- `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
+  不跟踪身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
+  `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
+  从触发时算起，取值 0–600 秒，设 0 可关闭冷却。
+
+只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
+
+- `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
+  `count` 是本帧命中数，`label`、`confidence` 和 `position_norm` 取最高置信目标。
+  `dwell_s` 是实际驻留时间，`crop_bbox` 就是 ROI，可传给 `vision_capture(camera="head", bbox=...)`。
+- `zone_cleared`：`priority: 0`，不唤醒。`held_s` 从首次到最后一次命中，
+  `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
+
 ### visual_depth outputs metres — this file used to say otherwise
 
 Every payload is in **metres**, with `"scale": "metric"` and `"unit": "m"`.
@@ -4550,6 +4576,49 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
 
 `ffmpeg` is already in this image (it is installed for the model decoders), so
 `Dockerfile.jetson` needs no change for this card.
+
+## 遥控器按键定位 (`button_locator`)
+
+按需返回二维坐标，不发布话题、不执行按键动作。连接 `image/jpeg` 相机并 `start` 后，
+仅保留最新一帧压缩图像，超过 `window_s`（默认 1 秒，可按实例 `config`）返回 `no_frames`。
+不接相机可直接传 `image_path` 读白名单目录内的照片；不接受 URL 或 base64。
+解码前检查图像尺寸。各实例的定位请求串行执行，裁剪后的搜索区域默认最多 400 万像素
+（`max_search_pixels`），超限时请用 `roi` 缩小搜索范围。
+
+1. `enroll_by_photo` / `enroll_by_stream`：在固定观察高度框住整个遥控器，包括钥匙环等
+   不对称特征。传 `template_name`、`roi=[左,上,右,下]`、`target_point=[x,y]` 和可选
+   `button_radius_px`。框和点都是**全图** [0,1] 坐标，点须在框内。裁剪宽高各 20–512 px。
+   模板由所有实例共享，默认存放在 `/models/button_locator`，最多 32 个；同名覆盖。
+   `list_templates` 列出名称，`delete_template` 按名称删除。
+2. `locate_by_photo` / `locate_by_stream`：可传 `roi` 缩小搜索区域。传 `template_name` 时
+   返回 `engine`、置信度和方向分差。分数不足（默认 0.55）返回 `low_confidence`，
+   竞争方向分差小于 0.05 默认返回 `ambiguous_orientation`。不传模板则按对比度找紧凑按钮
+   （默认置信度 0.35、半径 6–80 px），按 `button_hint` 选择位置或明暗，返回最多 8 个候选。
+
+`matcher` 和 `xfeat_model_path` 仅可在部署配置中设置。默认 `auto` 用隔离的 `ort_worker`
+在 CPU 上加载 XFeat（Apache-2.0）；权重不随仓库分发，部署到
+`/models/button_locator/xfeat_backbone.onnx` 或指定绝对路径，不接受符号链接。
+模板按名称和 SHA-256 缓存八个方向的特征，覆盖或删除后失效。模型缺失、加载失败或模板所有
+方向都不足 15 个关键点时，`auto` 改用旋转掩码 NCC（约 ±8% 缩放）。选定 XFeat 后，
+实况未匹配不重试 NCC。`xfeat` 强制使用模型，不可用时报错；`ncc` 不加载模型。
+XFeat 要求至少 11 个内点、尺度 0.55–1.85、方向和覆盖范围一致，命中时附 `inliers`。
+`info` 返回 `matcher` 和 `xfeat_available`。
+
+只有 `ok=true` 且 `found=true` 才有可用坐标：`pixel`、`point_norm_01`、`point_norm_pm1`
+（TRON2 的 [-1,1] 全图坐标）、`bbox_norm_01`、`image_size`、`radius_px` 和 `confidence`。
+未找到是正常业务结果，`ok=false` 表示输入或读取失败。反光、遮挡、俯仰变化或多个相同遥控器
+可能导致误识；零样本模式只认外观和方位，不能辨别 A/B 字符。
+
+## 全图坐标网格 (`visual_grid`)
+
+`capture_by_photo` 读取白名单内的 `image_path`；相机接线并 `start` 后，`capture_by_stream`
+取最新一帧（`window_s` 默认 1 秒，过期返回 `no_frames`）。结果是 MCP 内联 JPEG 和坐标说明，
+不识别目标、不执行动作。先看全图，再传全图比例 `roi=[左,上,右,下]` 放大局部，宽高至少 0.02。
+
+顶部 X、左侧 Y 始终是**原图**刻度。默认 `pm1` 可直接读作归一化点坐标 `point_x, point_y`
+（`2*u/W-1, 2*v/H-1`）；也可选 `norm01` 或 `pixel`。`grid_lines` 指定期望密度（默认 8），
+小图按 `upscale_max_px`（默认 768）最多放大 4 倍，大图长边最多保留 1280 像素。
+`crop_pixels` 为原图左闭右开边界，`rendered_size` 包含标尺，勿用渲染图尺寸换算坐标。
 
 ## ArUco 定位 (`aruco`)
 
