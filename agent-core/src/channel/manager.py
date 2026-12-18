@@ -773,10 +773,16 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
-        # Some adapters defer media downloads until the channel and sender have
-        # passed the same admission checks as the message itself.
-        if msg.prepare_attachments is not None:
-            await msg.prepare_attachments()
+        # 只在通过权限检查后读取附件和飞书群聊上文，读取后再核对发令者权限。
+        message_context = {}
+        context_adapter = None
+        if msg.platform == 'feishu' and not is_bot and msg.chat_type == 'group':
+            context_adapter = self._adapters.get(msg.channel_id)
+        if msg.prepare_attachments is not None or context_adapter is not None:
+            if msg.prepare_attachments is not None:
+                await msg.prepare_attachments()
+            if context_adapter is not None:
+                message_context = await context_adapter.get_message_context(msg)
             if not private_chat and not is_bot:
                 user = acl.get_user(msg.platform, msg.user_id)
                 allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role='viewer')
@@ -815,6 +821,8 @@ class ChannelManager:
         }
         if files:
             payload['files'] = files
+        if message_context:
+            payload['message_context'] = message_context
         if private_chat:
             payload['chat_only'] = True
         if trusted_bot_id:
@@ -844,6 +852,7 @@ class ChannelManager:
                 'expect_reply': msg.expect_reply,
                 'trusted_bot_id': trusted_bot_id,
                 'files': files,
+                **({'message_context': message_context} if message_context else {}),
             }
         })
         return True
@@ -1060,6 +1069,9 @@ class ChannelManager:
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
+                **({'context_message_limit': ch_cfg['config'].get('context_message_limit', 15),
+                    'read_all_context_images': ch_cfg['config'].get('read_all_context_images', True)}
+                   if ch_cfg['platform'] == 'feishu' else {}),
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
