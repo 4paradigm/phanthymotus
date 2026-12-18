@@ -455,6 +455,8 @@ plugins:
   # 按需定位遥控器按键。模板目录和读图安全上限仅由部署配置指定。
   button_locator:
     enabled: true
+    matcher: auto
+    xfeat_model_path: /models/button_locator/xfeat_backbone.onnx
     template_dir: /models/button_locator
     window_s: 1.0
     max_image_bytes: 67108864

@@ -1,5 +1,8 @@
 """Exercise on-demand localisation through the same calls the canvas sends."""
 
+import ast
+import hashlib
+import inspect
 import json
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -11,12 +14,14 @@ import numpy as np
 import pytest
 
 from plugins import button_locator as locator
+from plugins import xfeat_matcher as xf
 from vision_stubs import _FakeCompressedImage, _FakeExecutor
 
 
 @pytest.fixture
 def card(tmp_path):
-    cfg = {"template_dir": str(tmp_path / "templates"), "image_roots": [str(tmp_path)]}
+    cfg = {"template_dir": str(tmp_path / "templates"), "image_roots": [str(tmp_path)],
+           "xfeat_model_path": str(tmp_path / "absent")}
     executor = _FakeExecutor()
     plugin = locator.ButtonLocatorPlugin(cfg, executor)
 
@@ -380,3 +385,194 @@ def test_camera_enroll_locate_expiry_and_independent_lifecycle(card, monkeypatch
     assert call("stop")["state"] == call("stop")["state"] == "idle"
     assert node.destroyed and node._frame is None and len(executor.nodes) == 1
     assert call("info", instance_id="photo")["state"] == "running"
+
+
+def test_xfeat_preprocessing_heatmap_nms_and_normalized_descriptors():
+    def run(outputs, feeds):
+        assert outputs == ["feats", "keypoints", "heatmap"]
+        data = feeds["image"]
+        assert data.shape == (1, 3, 32, 64) and data.dtype == np.float32 and np.all(data == 211)
+        feats = np.zeros((1, 64, 4, 8), np.float32)
+        feats[0, :2] = np.array([3, 4])[:, None, None]
+        logits = np.zeros((1, 65, 4, 8), np.float32)
+        logits[0, 19:21, 1, 2] = [12, 11]  # adjacent peaks: keep (19, 10)
+        logits[0, 8, 2, 6] = 15  # stronger, but in a low-reliability cell
+        heat = np.ones((1, 1, 4, 8), np.float32)
+        heat[:, :, :, 5:] = 0
+        return feats, logits, heat
+
+    image = np.full((47, 69), 211, np.uint8)
+    xy, desc = xf._extract(SimpleNamespace(run=run), image, 1)
+    np.testing.assert_allclose(xy, [[19 * 69 / 64, 10 * 47 / 32]])
+    np.testing.assert_allclose(desc[0, :2], [0.6, 0.8], atol=1e-6)
+    assert desc.shape == (1, 64)
+
+
+@pytest.fixture
+def xcard(tmp_path, monkeypatch):
+    model = tmp_path.resolve() / "mock-model"
+    model.touch()
+    unloaded = []
+
+    def load(key, path, providers, options):
+        assert path == str(model) and providers == ["CPUExecutionProvider"]
+        assert options["intra_op_num_threads"] == 4
+        return SimpleNamespace(unload=lambda: unloaded.append(key))
+
+    monkeypatch.setattr(xf.ort_worker, "get_worker", lambda: SimpleNamespace(load=load))
+    plugin = locator.ButtonLocatorPlugin({"template_dir": str(tmp_path / "templates"),
+                                         "image_roots": [str(tmp_path)],
+                                         "xfeat_model_path": str(model)}, _FakeExecutor())
+    info = plugin.dispatch("info", {})
+    assert info["matcher"] == "auto" and info["xfeat_available"]
+
+    def call(action, **params):
+        return plugin.dispatch(action, params)
+
+    yield call, _enroll(call, tmp_path)
+    plugin.shutdown()
+    assert len(unloaded) == 1
+
+
+def _fake_features(monkeypatch, poses, *, n=20, small=False, blank=False, centre=(138, 110)):
+    # Landmarks in the 79x129 reference; project each into its padded 2x view independently.
+    points = np.array([(x, y) for y in (8, 45, 80, 120) for x in (6, 20, 39, 58, 73)],
+                      dtype=np.float32)[:n]
+    if small:
+        points = points * 0.1 + 30
+    descriptors = np.eye(64, dtype=np.float32)
+    empty = (points[:0], descriptors[:0])
+    views, live, calls = {}, [], []
+    for i, (view, rotation, scale) in enumerate(poses):
+        desc = descriptors[i * n:(i + 1) * n]
+        views[view] = desc
+        matrix = cv2.getRotationMatrix2D(KEY, rotation, scale)
+        matrix[:, 2] += np.subtract(centre, KEY)
+        live.append((cv2.transform(points[None], matrix)[0], desc))
+
+    def extract(session, image, top_k):
+        assert image.ndim == 3
+        angle = calls.count(512) % 8 * 45
+        calls.append(top_k)
+        if top_k == 2048:
+            return empty if blank else tuple(np.vstack(a) for a in zip(*live))
+        assert top_k == 512
+        if angle not in views:
+            return empty
+        theta = math.radians(angle)
+        c, s = math.cos(theta), math.sin(theta)
+        rotated = (points * 2 - [79, 129]) @ [[c, -s], [s, c]]
+        return rotated + np.array(image.shape[1::-1]) / 2, views[angle]
+
+    monkeypatch.setattr(xf, "_extract", extract)
+    if n >= 15:
+        monkeypatch.setattr(locator, "_match_template", lambda *_: pytest.fail("NCC after XFeat"))
+    return calls
+
+
+@pytest.mark.parametrize("angle,scale", [(0, 1), (45, 0.65), (135, 1.35), (225, 0.9), (315, 1.2)])
+def test_xfeat_rotated_scaled_target_and_roi(xcard, tmp_path, monkeypatch, angle, scale):
+    call, name = xcard
+    calls = _fake_features(monkeypatch, [(angle, angle + 7, scale)])
+    result = call("locate_by_photo", image_path=_photo(tmp_path, _reference()[0]),
+                  template_name=name, roi=[0.1, 0.1, 1, 1])
+    assert result["found"] and result["method"] == "template" and result["engine"] == "xfeat"
+    assert result["inliers"] == 20 and result["confidence"] == result["ambiguity_margin"] == 0.75
+    assert result["pixel"] == [174, 138] and result["scale"] == pytest.approx(scale)
+    assert result["angle_deg"] == pytest.approx(angle + 7, abs=1e-4)
+    assert result["radius_px"] == pytest.approx(16 * scale)
+    assert calls == [512] * 8 + [2048]
+
+
+@pytest.mark.parametrize("rotation,scale,options", [
+    (90, 1, {}), (0, 1, {"small": True}), (0, 1, {"blank": True}),
+    (0, 0.5, {}), (0, 1.9, {}), (0, 1, {"centre": (-5, 30)}),
+])
+def test_xfeat_rejects_bad_geometry_or_empty_frame_without_ncc(
+        xcard, tmp_path, monkeypatch, rotation, scale, options):
+    call, name = xcard
+    _fake_features(monkeypatch, [(0, rotation, scale)], **options)
+    path = _photo(tmp_path, np.zeros((H, W), np.uint8))
+    result = call("locate_by_photo", image_path=path, template_name=name, min_confidence=0.1)
+    assert result["engine"] == "xfeat" and not result["found"] and "pixel" not in result
+
+
+def test_xfeat_ambiguity_and_threshold(xcard, tmp_path, monkeypatch):
+    call, name = xcard
+    _fake_features(monkeypatch, [(0, 0, 1), (180, 180, 1)])
+    params = {"image_path": _photo(tmp_path, _reference()[0]), "template_name": name}
+    result = call("locate_by_photo", **params)
+    assert result["reason"] == "ambiguous_orientation" and result["ambiguity_margin"] == 0
+    assert call("locate_by_photo", **params, require_unambiguous=False)["found"]
+    assert call("locate_by_photo", **params, min_confidence=0.8)["reason"] == "low_confidence"
+
+
+def test_xfeat_cache_observes_digest_reenroll_and_delete(xcard, tmp_path, monkeypatch):
+    call, name = xcard
+    calls = _fake_features(monkeypatch, [(0, 0, 1)])
+    params = {"image_path": _photo(tmp_path, _reference()[0]), "template_name": name}
+    for _ in range(2):
+        assert call("locate_by_photo", **params)["found"]
+    assert calls == [512] * 8 + [2048, 2048]
+    # An older grayscale template from another writer has a different, valid SHA.
+    png = tmp_path / "templates" / (name + ".png")
+    meta = png.with_suffix(".json")
+    original = png.read_bytes(), meta.read_bytes()
+    assert cv2.imwrite(str(png), _remote())
+    assert call("locate_by_photo", **params)["reason"] == "bad_input"
+    record = json.loads(meta.read_bytes())
+    record["sha256"] = hashlib.sha256(png.read_bytes()).hexdigest()
+    meta.write_text(json.dumps(record))
+    assert call("locate_by_photo", **params)["found"] and calls.count(512) == 16
+    _enroll(call, tmp_path)
+    assert call("locate_by_photo", **params)["found"] and calls.count(512) == 24
+    _enroll(call, tmp_path)  # even the same digest is a new enrollment
+    assert call("locate_by_photo", **params)["found"] and calls.count(512) == 32
+    assert call("delete_template", template_name=name)["deleted"]
+    png.write_bytes(original[0])
+    meta.write_bytes(original[1])
+    assert call("locate_by_photo", **params)["found"] and calls.count(512) == 40
+
+
+def test_auto_uses_ncc_for_sparse_template_without_extracting_live(xcard, tmp_path, monkeypatch):
+    call, name = xcard
+    calls = _fake_features(monkeypatch, [(0, 0, 1)], n=14)
+    frame, args = _reference()
+    result = call("locate_by_photo", image_path=_photo(tmp_path, frame),
+                  template_name=name, roi=args["roi"])
+    assert result["engine"] == "ncc" and result["found"] and calls == [512] * 8
+
+
+@pytest.mark.parametrize("mode", ["auto", "xfeat", "ncc"])
+def test_model_unavailable_and_deployment_only_settings(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(xf.ort_worker, "get_worker", lambda: pytest.fail("unexpected model load"))
+    model = tmp_path / "missing"
+    cfg = {"matcher": mode, "template_dir": str(tmp_path / "templates"),
+           "image_roots": [str(tmp_path)], "xfeat_model_path": str(model)}
+    for _ in range(2):
+        plugin = locator.ButtonLocatorPlugin(cfg, _FakeExecutor())
+        info = plugin.dispatch("info", {})
+        assert info["matcher"] == mode and not info["xfeat_available"]
+        assert plugin.dispatch("config", {"matcher": "auto"})["reason"] == "bad_input"
+        frame, args = _reference()
+        path = _photo(tmp_path, frame)
+        assert plugin.dispatch("enroll_by_photo", {"image_path": path, **args})["ok"]
+        result = plugin.dispatch("locate_by_photo", {"image_path": path, "roi": args["roi"],
+                                                     "template_name": args["template_name"]})
+        if mode == "xfeat":
+            assert not result["ok"] and "XFeat" in result["detail"]
+        else:
+            assert result["engine"] == "ncc" and result["found"]
+        plugin.shutdown()
+        if not model.is_symlink():
+            model.symlink_to(path)
+
+
+def test_no_onnxruntime_import_in_perception_process():
+    for module in (locator, xf):
+        tree = ast.parse(inspect.getsource(module))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(not alias.name.startswith("onnxruntime") for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith("onnxruntime")

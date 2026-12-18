@@ -4577,9 +4577,18 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
    模板由所有实例共享，默认存放在 `/models/button_locator`，最多 32 个；同名覆盖。
    `list_templates` 列出名称，`delete_template` 按名称删除。
 2. `locate_by_photo` / `locate_by_stream`：可传 `roi` 缩小搜索区域。传 `template_name` 时
-   匹配任意面内角度和约 ±8% 的尺度变化；分数不足（默认 0.55）返回 `low_confidence`，
+   返回 `engine`、置信度和方向分差。分数不足（默认 0.55）返回 `low_confidence`，
    竞争方向分差小于 0.05 默认返回 `ambiguous_orientation`。不传模板则按对比度找紧凑按钮
    （默认置信度 0.35、半径 6–80 px），按 `button_hint` 选择位置或明暗，返回最多 8 个候选。
+
+`matcher` 和 `xfeat_model_path` 仅可在部署配置中设置。默认 `auto` 用隔离的 `ort_worker`
+在 CPU 上加载 XFeat（Apache-2.0）；权重不随仓库分发，部署到
+`/models/button_locator/xfeat_backbone.onnx` 或指定绝对路径，不接受符号链接。
+模板按名称和 SHA-256 缓存八个方向的特征，覆盖或删除后失效。模型缺失、加载失败或模板所有
+方向都不足 15 个关键点时，`auto` 改用旋转掩码 NCC（约 ±8% 缩放）。选定 XFeat 后，
+实况未匹配不重试 NCC。`xfeat` 强制使用模型，不可用时报错；`ncc` 不加载模型。
+XFeat 要求至少 11 个内点、尺度 0.55–1.85、方向和覆盖范围一致，命中时附 `inliers`。
+`info` 返回 `matcher` 和 `xfeat_available`。
 
 只有 `ok=true` 且 `found=true` 才有可用坐标：`pixel`、`point_norm_01`、`point_norm_pm1`
 （TRON2 的 [-1,1] 全图坐标）、`bbox_norm_01`、`image_size`、`radius_px` 和 `confidence`。
@@ -4592,7 +4601,7 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
 取最新一帧（`window_s` 默认 1 秒，过期返回 `no_frames`）。结果是 MCP 内联 JPEG 和坐标说明，
 不识别目标、不执行动作。先看全图，再传全图比例 `roi=[左,上,右,下]` 放大局部，宽高至少 0.02。
 
-顶部 X、左侧 Y 始终是**原图**刻度。默认 `pm1` 可直接读作 TRON2 的 `point_x, point_y`
+顶部 X、左侧 Y 始终是**原图**刻度。默认 `pm1` 可直接读作归一化点坐标 `point_x, point_y`
 （`2*u/W-1, 2*v/H-1`）；也可选 `norm01` 或 `pixel`。`grid_lines` 指定期望密度（默认 8），
 小图按 `upscale_max_px`（默认 768）最多放大 4 倍，大图长边最多保留 1280 像素。
 `crop_pixels` 为原图左闭右开边界，`rendered_size` 包含标尺，勿用渲染图尺寸换算坐标。

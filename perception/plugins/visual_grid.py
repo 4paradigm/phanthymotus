@@ -27,14 +27,14 @@ _ACTIONS = {
     "capture_by_stream": ["window_s", *_CAPTURE], "capture_by_photo": ["image_path", *_CAPTURE],
 }
 _HINTS = {
-    "pm1": "直接读顶部 X、左侧 Y 作为 TRON2 的 point_x、point_y，不要再按裁剪框归一化。",
-    "norm01": "顶部 X、左侧 Y 是全图比例。TRON2 用 point_x=2*X-1，point_y=2*Y-1。",
-    "pixel": "顶部 X、左侧 Y 是原图像素。TRON2 用 point_x=2*X/W-1，point_y=2*Y/H-1。",
+    "pm1": "直接读顶部 X、左侧 Y 作为 归一化点坐标 point_x、point_y，不要再按裁剪框归一化。",
+    "norm01": "顶部 X、左侧 Y 是全图比例。归一化点坐标为 point_x=2*X-1，point_y=2*Y-1。",
+    "pixel": "顶部 X、左侧 Y 是原图像素。归一化点坐标为 point_x=2*X/W-1，point_y=2*Y/H-1。",
 }
 TOOLS = [{
     "name": "visual_grid", "type": "actuator", "multiInstance": True,
     "description": ("返回带原图坐标刻度的 JPEG，不执行动作。可先看全图，再传 roi 放大局部。"
-                    "默认 pm1 刻度可直接用于 TRON2 的 point_x、point_y。"),
+                    "默认 pm1 刻度可直接用于 归一化点坐标 point_x、point_y。"),
     "topic_in": [{"format": "image/jpeg", "desc": "camera image input (optional)"}],
     "inputSchema": {
         "type": "object", "required": ["action"],
