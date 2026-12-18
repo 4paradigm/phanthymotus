@@ -5,6 +5,7 @@ utils/model_downloader.py — Auto-download sherpa-onnx models from COS if missi
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import tarfile
@@ -442,6 +443,48 @@ def _verify_pinned_file(path: str, metadata: dict) -> None:
             f"SHA256 mismatch for {os.path.basename(path)}: "
             f"expected {metadata['sha256']}, got {actual_sha256}"
         )
+
+
+def _vop_onnx_files(model_path: str) -> dict:
+    model_dir, model_name = os.path.split(model_path)
+    manifest_path = os.path.join(model_dir, "manifest.json")
+    with open(manifest_path, encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or set(files) != {model_name, "vocab.json"}:
+        raise ValueError(f"{manifest_path} must describe {model_name} and vocab.json")
+    for name, metadata in files.items():
+        if (not isinstance(metadata, dict) or type(metadata.get("size")) is not int
+                or metadata["size"] <= 0 or not _valid_sha256(metadata.get("sha256"))):
+            raise ValueError(f"{manifest_path} has invalid size or SHA256 for {name}")
+    return files
+
+
+def _valid_sha256(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def fetch_a3_vop_onnx(model_dir, manifest_size, manifest_sha256, progress_cb=None):
+    """Build-only COS fetch. Authenticate the release before trusting its file pins."""
+    if (type(manifest_size) is not int or not 0 < manifest_size <= 65536
+            or not _valid_sha256(manifest_sha256)):
+        raise ValueError("A3 ONNX build requires a pinned manifest size and SHA256")
+    base = f"{COS_BASE}/vision/yoloe-26s-seg/onnx/{manifest_sha256}"
+    ensure_verified_bundle("a3-vop-manifest", model_dir, base, {
+        "manifest.json": {"size": manifest_size, "sha256": manifest_sha256},
+    }, progress_cb=progress_cb)
+    model = os.path.join(model_dir, "yoloe-26s-seg.onnx")
+    ensure_verified_bundle("a3-vop-onnx", model_dir, base, _vop_onnx_files(model),
+                           progress_cb=progress_cb)
+    verify_vop_onnx_bundle(model)
+
+
+def verify_vop_onnx_bundle(model_path: str) -> None:
+    """Recheck the exported ONNX and vocabulary before loading the engine."""
+    model_dir = os.path.dirname(model_path)
+    for name, metadata in _vop_onnx_files(model_path).items():
+        _verify_pinned_file(os.path.join(model_dir, name), metadata)
 
 
 def _fetch_pinned_file(

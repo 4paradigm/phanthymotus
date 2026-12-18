@@ -348,6 +348,35 @@ def canonical_model_name(name: str) -> str:
     return _MODEL_ALIASES.get(base, base or DEFAULT_MODEL)
 
 
+def _object_boxes(x1, y1, x2, y2, width, height) -> dict:
+    return {
+        "bbox": [round(float(value), 1) for value in (x1, y1, x2, y2)],
+        "bbox_norm": [round(float(value / size), 6) for value, size in
+                      zip((x1, y1, x2, y2), (width, height, width, height))],
+    }
+
+
+def configured_backend(cfg: dict) -> str:
+    """Pick the inference backend from config/environment.
+
+    ``auto`` keeps TensorRT as the default and switches to ONNX only when the
+    configured model names an ``.onnx`` file. ``backend: onnx`` forces the CPU
+    path on a machine without a usable TensorRT engine.
+    """
+    configured = str(
+        cfg.get("backend") or os.environ.get("VOP_BACKEND") or "auto"
+    ).strip().lower()
+    if configured in ("onnx", "onnxruntime", "cpu"):
+        return "onnx"
+    if configured in ("tensorrt", "trt", "engine"):
+        return "tensorrt"
+    model = str(cfg.get("model") or "").strip()
+    onnx_model = str(
+        cfg.get("onnx_model") or os.environ.get("VOP_ONNX_MODEL") or ""
+    ).strip()
+    return "onnx" if (model.endswith(".onnx") or onnx_model) else "tensorrt"
+
+
 def _label(vocabulary: list, cls_id: int) -> str:
     """A class id through the engine's frozen vocabulary.
 
@@ -464,6 +493,8 @@ class _VOPNode(Node):
         self._publish_bbox = bool(publish_bbox)
         self._publish_color = publish_color if publish_color in COLOR_LEVELS else "name"
         self._frame_interval = 1.0 / max(fps, 0.1)
+        from plugins.frame_pacing import LatestFrame, paced_rgb
+        self._paced = LatestFrame(self._frame_interval) if paced_rgb(self._input_topic, fps) else None
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
         # Only for a camera stream, and only when asked for: an idle publisher
@@ -546,12 +577,15 @@ class _VOPNode(Node):
 
     def _image_cb(self, msg: CompressedImage):
         now = time.monotonic()
-        if now - self._last_inference_time < self._frame_interval:
+        if self._paced is None and now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
         # The header travels with its frame, so the result and the overlay
         # name the picture they came from even when the queue overwrites.
         frame = (msg.data, msg.header)
+        if self._paced is not None:
+            self._paced.offer(frame, now)
+            return
         # Drop old frame if queue full (no backpressure)
         try:
             self._frame_queue.put_nowait(frame)
@@ -569,9 +603,11 @@ class _VOPNode(Node):
         import cv2
         from plugins.vision_runtime import decode_detections
 
+        consecutive_errors = 0
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes, header = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, header = (self._paced.take(self._stop_event) if self._paced is not None
+                                      else self._frame_queue.get(timeout=1.0))
             except queue.Empty:
                 continue
             started = time.time()
@@ -590,10 +626,14 @@ class _VOPNode(Node):
                 # Zero means the camera driver left the header unstamped; several do.
                 image_stamp = stamp.sec + stamp.nanosec / 1_000_000_000 or None
                 self._publish_objects(objects, started, image_stamp=image_stamp)
+                consecutive_errors = 0
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes, scores, classes, header)
             except Exception as e:
-                log.error(f"[vop] inference error: {e}", exc_info=True)
+                consecutive_errors += 1
+                if consecutive_errors == 1 or consecutive_errors % 100 == 0:
+                    log.error("[vop] inference error (%d consecutive): %s",
+                              consecutive_errors, e, exc_info=True)
 
     def _class_name(self, cls_id: int) -> str:
         return _label(self._vocabulary, cls_id)
@@ -639,7 +679,7 @@ class _VOPNode(Node):
                 # wants to sample another aligned map (a depth frame, say) over
                 # the object can only do it properly with the box: a centre point
                 # gives it one small patch and no idea how big the thing is.
-                obj["bbox"] = [round(float(v), 1) for v in (x1, y1, x2, y2)]
+                obj.update(_object_boxes(x1, y1, x2, y2, W, H))
             if pixels is not None:
                 # Colour of the box, so "the red ball" is answerable without
                 # the model ever seeing pixels. Level-dependent — see color_block.
@@ -696,6 +736,11 @@ class VideoObjectPerceptionPlugin:
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
+        self._backend = configured_backend(plugin_cfg)
+        self._onnx_model = str(
+            plugin_cfg.get("onnx_model") or os.environ.get("VOP_ONNX_MODEL") or ""
+        ).strip()
+        self._verify_onnx_bundle = bool(plugin_cfg.get("verify_onnx_bundle", False))
         self._publish_overlay = bool(plugin_cfg.get("publish_overlay", False))
         self._configured_model = (plugin_cfg.get("model") or DEFAULT_MODEL).strip()
         self._model_name = canonical_model_name(self._configured_model)
@@ -729,8 +774,9 @@ class VideoObjectPerceptionPlugin:
         if self._rejected_classes:
             log.warning(
                 "[vop] ignoring configured classes %s — this build runs a "
-                "TensorRT engine with a frozen vocabulary; see info action",
+                "%s with a frozen vocabulary; see info action",
                 self._rejected_classes,
+                "ONNX model" if self._backend == "onnx" else "TensorRT engine",
             )
         # The engine is loaded lazily on the first start, but the card has to be
         # able to say what this build can detect before anyone starts it —
@@ -748,6 +794,16 @@ class VideoObjectPerceptionPlugin:
         engine download at start has its own error path) and simply reports an
         unknown vocabulary until then.
         """
+        if self._backend == "onnx":
+            try:
+                _, vocab = self._resolve_engine()
+                if vocab and not self._vocabulary:
+                    self._vocabulary = vocab
+                    log.info("[vop] vocabulary available before load: %d classes",
+                             len(vocab))
+            except Exception as exc:                            # noqa: BLE001
+                log.warning("[vop] could not read ONNX vocabulary (%s)", exc)
+            return
         try:
             engine_path = self._configured_engine_path()
             if engine_path is not None:
@@ -793,13 +849,16 @@ class VideoObjectPerceptionPlugin:
             # is wrong and alarming. The list simply is not known yet.
             covers = ("The engine's class list is not loaded yet, so it cannot be "
                       "listed here; start the card, or check the vop card's info. ")
+        source = "ONNX model" if self._backend == "onnx" else "TensorRT engine"
+        rebuild = ("tools/export_vop_onnx.py" if self._backend == "onnx"
+                   else "tools/export_vision_engines.py")
         return (
-            f"This build runs a prebuilt TensorRT engine whose open-vocabulary "
-            f"class list was frozen when the engine was exported, so classes "
+            f"This build runs a prebuilt {source} whose open-vocabulary "
+            f"class list was frozen when it was exported, so classes "
             f"cannot be changed at runtime. Requested: {list(requested)}. "
             f"{covers}"
-            f"To detect something outside that list, rebuild the engine with "
-            f"tools/export_vision_engines.py and republish the bundle."
+            f"To detect something outside that list, rebuild the model with "
+            f"{rebuild} and republish the bundle."
         )
 
     def _ensure_model(self):
@@ -839,6 +898,18 @@ class VideoObjectPerceptionPlugin:
                 cv2.waitKey = lambda *a, **k: 0
                 cv2.destroyAllWindows = lambda *a, **k: None
 
+            if self._backend == "onnx":
+                from plugins.vision_onnx import OnnxDetectionSession
+
+                model_path, vocab = self._resolve_engine()
+                log.info("[vop] loading ONNX model: %s", model_path)
+                self._model = OnnxDetectionSession(model_path, class_names=vocab)
+                self._vocabulary = self._model.class_names or vocab
+                log.info("[vop] ONNX model loaded: %s input=%s %d classes",
+                         self._model_name, self._model.input_size,
+                         len(self._vocabulary))
+                return
+
             from plugins.vision_runtime import VisionEngineSession
 
             engine_path, vocab = self._resolve_engine()
@@ -858,18 +929,31 @@ class VideoObjectPerceptionPlugin:
 
     def _configured_engine_path(self) -> str | None:
         configured = self._configured_model
-        if configured.endswith(".engine") and os.path.isfile(configured):
+        if (configured == self._model_name and configured.endswith(".engine")
+                and os.path.isfile(configured)):
             return configured
         return None
 
     def _resolve_engine(self) -> tuple[str, list[str]]:
-        """Return (engine path, frozen vocabulary) for the configured model.
+        """Return (model path, frozen vocabulary) for the configured model.
 
         A path given in config wins, so a dev box can point at a locally built
         engine; otherwise the pinned bundle for this machine's TensorRT is
         fetched. There is no `.pt` fallback: silently dropping back to PyTorch
         would cost 8x per frame and look like nothing was wrong.
         """
+        if self._backend == "onnx":
+            path = self._onnx_model_path()
+            vocab_path = os.path.join(os.path.dirname(path), "vocab.json")
+            if self._verify_onnx_bundle:
+                from utils.model_downloader import verify_vop_onnx_bundle
+
+                verify_vop_onnx_bundle(path)
+            vocab = self._read_vocab(vocab_path)
+            if self._verify_onnx_bundle and not vocab:
+                raise ValueError(f"No class names in verified vocabulary: {vocab_path}")
+            return path, vocab
+
         configured = self._configured_engine_path()
         if configured is not None:
             return configured, self._read_vocab(str(Path(configured).with_name("vocab.json")))
@@ -885,6 +969,27 @@ class VideoObjectPerceptionPlugin:
         paths = ensure_vop_model(model_dir, model=self._model_name, progress_cb=progress_cb)
         engine = next(p for name, p in paths.items() if name.endswith(".engine"))
         return engine, self._read_vocab(paths.get("vocab.json"))
+
+    def _onnx_model_path(self) -> str:
+        """Locate the ONNX model named by config or VOP_ONNX_MODEL."""
+        configured = self._onnx_model
+        if not configured and (self._model_name or "").strip().endswith(".onnx"):
+            configured = self._model_name.strip()
+        if not configured:
+            raise RuntimeError(
+                "vop backend=onnx needs model: /models/vop/<name>.onnx "
+                "or onnx_model: <path>"
+            )
+        path = os.path.expanduser(configured)
+        if not os.path.isabs(path):
+            path = os.path.join(
+                os.environ.get("VOP_MODEL_DIR", "/models/vop"), path
+            )
+        if not path.endswith(".onnx"):
+            path += ".onnx"
+        if not os.path.isfile(path):
+            raise RuntimeError(f"vop ONNX model not found: {path}")
+        return path
 
     @staticmethod
     def _read_vocab(path: Optional[str]) -> list[str]:
@@ -920,7 +1025,12 @@ class VideoObjectPerceptionPlugin:
         name = canonical_model_name(str(requested))
         if name == self._model_name:
             return None
-        if name not in VOP_MODELS and not name.endswith(".engine"):
+        if self._backend == "onnx":
+            return {"status": "error",
+                    "message": "The ONNX model is fixed by the deployment configuration"}
+        # Only the deployment may supply a local engine path. Runtime
+        # switches select named bundles or the original configured engine.
+        if name not in VOP_MODELS and name != self._configured_model:
             return {"status": "error",
                     "message": f"unknown vop model {requested!r}; "
                                f"available: {', '.join(VOP_MODELS)}"}
@@ -1014,7 +1124,7 @@ class VideoObjectPerceptionPlugin:
                     round(float((cy - half_h) / half_h), 3),
                 ],
                 "confidence": round(float(score), 2),
-                "bbox": [round(float(v), 1) for v in (x1, y1, x2, y2)],
+                **_object_boxes(x1, y1, x2, y2, width, height),
                 "color": color_stats(frame, (x1, y1, x2, y2)),
             })
 
@@ -1151,11 +1261,12 @@ class VideoObjectPerceptionPlugin:
         if not self._vocabulary:
             return TOOLS
         sample = ", ".join(self._vocabulary[:8])
+        backend = "ONNX model" if self._backend == "onnx" else "TensorRT engine"
         tools = [dict(t) for t in TOOLS]
         tools[0]["description"] = (
             f"Video Object Perception — detects a FIXED set of "
             f"{len(self._vocabulary)} classes ({sample}, ...). The class list is "
-            f"frozen into the TensorRT engine and cannot be changed at runtime; "
+            f"frozen into the {backend} and cannot be changed at runtime; "
             f"call info for the full list."
         )
         return tools
@@ -1238,7 +1349,8 @@ class VideoObjectPerceptionPlugin:
                 "instances": instances,
                 "topic_in": topics_in,
                 "topic_out": topics_out,
-                "desc": "Open-vocabulary object detection (TensorRT, fixed class list)",
+                "desc": "Open-vocabulary object detection "
+                        f"({self._backend}, fixed class list)",
             }
             # Surface a `classes` that yaml asked for and this build cannot
             # honour. Without this the card looks perfectly healthy while
@@ -1357,16 +1469,17 @@ class VideoObjectPerceptionPlugin:
                     "reason": "vocabulary_unavailable",
                     "detail": "the class list has not been fetched yet — it is "
                               "loaded in the background at startup, and comes "
-                              "with the engine bundle. Retry shortly, or start "
+                              "with the model bundle. Retry shortly, or start "
                               "the card to force the download.",
                 }
+            backend = "ONNX model" if self._backend == "onnx" else "TensorRT engine"
             return {
                 "ok": True,
                 "model": self._model_name,
                 "frozen": True,
                 "count": len(self._vocabulary),
                 "objects": list(self._vocabulary),
-                "note": "This list is baked into the TensorRT engine at export "
+                "note": f"This list is baked into the {backend} at export "
                         "time and cannot be changed at runtime. Anything not "
                         "listed here will never be detected, however it is "
                         "phrased.",
