@@ -11,8 +11,11 @@ Run: python -m pytest perception/tests -q
 
 from __future__ import annotations
 
+import json
+import logging
 import threading
 import time
+import urllib.request
 
 import pytest
 
@@ -429,6 +432,33 @@ def test_scan_by_photo_without_an_argument(card):
     assert result["ok"] is False and result["reason"] == "bad_input"
 
 
+def test_hit_log_redacts_payload_and_source(monkeypatch, caplog):
+    url = "https://internal.example/private-path-7788/label.png?sig=QUERY_SECRET_4455"
+    codes = [
+        {"format": "QRCode", "text": "PAYLOAD_1234 中文凭证 TOKEN_SECRET_9912", "valid": True},
+        {"format": "Code128", "text": "https://code.example/?key=VALUE_8844", "valid": True},
+    ]
+    plugin, _, _ = _make_plugin(monkeypatch, decoder=_DecoderProbe(codes=codes))
+    monkeypatch.setattr(barcode_plugin, "load_image_bytes", lambda *a, **kw: (b"image", url))
+
+    with caplog.at_level(logging.INFO, logger=barcode_plugin.log.name):
+        result = plugin.dispatch("barcode", {"action": "scan_by_url", "url": url})
+
+    assert "[barcode] count=2 formats=QRCode,Code128 elapsed_ms=1" in caplog.messages
+    for marker in ("PAYLOAD_1234", "中文凭证", "TOKEN_SECRET_9912", "code.example",
+                   "VALUE_8844", "internal.example", "private-path-7788", "QUERY_SECRET_4455"):
+        assert marker not in caplog.text
+    assert result == {
+        "ok": True,
+        "count": 2,
+        "codes": codes,
+        "source": url,
+        "image": {"width": 200, "height": 100},
+        "elapsed_ms": 1,
+        "note": barcode_plugin._UNTRUSTED_NOTE,
+    }
+
+
 def test_scan_by_url_rejects_a_non_http_scheme(card):
     plugin, _, _ = card
     result = plugin.dispatch("barcode", {
@@ -616,3 +646,127 @@ def test_every_config_field_has_a_short_title():
     for key, field in props.items():
         assert field.get("title"), key
         assert len(field["title"]) <= 40, key
+
+
+_CALL = "[mcp] tools/call: barcode (payload omitted)"
+_RESULT = "[mcp] barcode result received (payload omitted)"
+_DECLINED = "[mcp] barcode declined action (payload omitted)"
+_URL = "https://private.example/SECRET_PATH?token=SECRET_TOKEN"
+
+
+@pytest.fixture
+def barcode_http(monkeypatch, tmp_path, caplog, capsys):
+    import main
+
+    decoder = _DecoderProbe(codes=[{"format": "QRCode", "text": "SECRET_CODE", "valid": True}])
+    monkeypatch.setattr(barcode_plugin, "decode_codes", decoder)
+    monkeypatch.setattr(barcode_plugin, "decoder_status", lambda: {"available": True})
+    monkeypatch.setattr("plugins.image_input.fetch_url", lambda url, max_bytes: b"image")
+    executor = _FakeExecutor()
+    bundle = main.PerceptionBundle({"plugins": {
+        "barcode": {"enabled": True, "image_roots": [str(tmp_path)]},
+        "echo_cancellation": {"enabled": False},
+        "audio_mixer": {"enabled": False},
+    }}, executor)
+    monkeypatch.setattr(main, "_bundle", bundle)
+    plugin = next(p for p in bundle._plugins if isinstance(p, barcode_plugin.BarcodeScanPlugin))
+    caplog.set_level(logging.INFO)
+    server = main.ThreadingHTTPServer(("127.0.0.1", 0), main.make_handler())
+    worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    worker.start()
+
+    def call(name, args, expected=(_CALL, _RESULT)):
+        caplog.clear()
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                           "params": {"name": name, "arguments": args}}).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp", body,
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            assert response.status == 200
+            reply = json.load(response)
+        assert reply["jsonrpc"] == "2.0" and reply["id"] == 7
+        out, err = capsys.readouterr()
+        output = caplog.text + out + err
+        for marker in ("SECRET_", "private.example", "Traceback (most recent call last)"):
+            assert marker not in output
+        # ROS lifecycle logs may include the topic. Only MCP logs must omit it.
+        records = [r for r in caplog.records if r.name == main.log.name]
+        assert [r.getMessage() for r in records] == list(expected)
+        assert all(r.exc_info is None for r in records)
+        if "error" in reply:
+            return reply["error"]
+        content, = reply["result"]["content"]
+        assert content["type"] == "text"
+        return json.loads(content["text"])
+
+    try:
+        yield call, plugin, executor, decoder
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(2)
+        plugin.dispatch("barcode", {"action": "stop"})
+        bundle.shutdown()
+
+
+def test_barcode_http_url_hit(barcode_http, caplog):
+    call, _, _, decoder = barcode_http
+    result = call("barcode", {"url": _URL, "action": "scan_by_url"})
+    assert result["ok"] and result["source"] == _URL and result["codes"] == decoder.codes
+    assert "[barcode] count=1 formats=QRCode elapsed_ms=1" in caplog.messages
+
+
+def test_barcode_http_decode_error(barcode_http):
+    call, _, _, decoder = barcode_http
+    decoder.error = DecodeError("SECRET_DECODE")
+    assert call("barcode_scan_by_url", {"url": _URL}) == {
+        **decoder.error.as_result(), "source": _URL,
+    }
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_barcode_http_photo(barcode_http, tmp_path, missing):
+    call, _, _, decoder = barcode_http
+    decoder.codes = []
+    path = "SECRET_MISSING.jpg" if missing else _photo(tmp_path, "SECRET_PHOTO.jpg")
+    result = call("barcode", {"image_path": path, "action": "scan_by_photo"})
+    assert result["source"] == path
+    if missing:
+        assert not result["ok"] and result["reason"] == "bad_input"
+        assert path in result["detail"]
+    else:
+        assert result["ok"] and result["count"] == 0 and result["codes"] == []
+
+
+def test_barcode_http_stream_and_info(barcode_http):
+    call, plugin, executor, decoder = barcode_http
+    topic = "/private_camera"
+    _start(plugin, executor, topic)
+    _feed(executor.nodes[0], [frame_bytes()])
+    result = call("barcode", {"action": "scan_by_stream", "input_topic": topic})
+    assert result["source"] == "stream:" + topic and result["codes"] == decoder.codes
+    info = call("barcode_info", {})
+    assert info["topic_in"][0]["topic"] == topic
+    assert call("barcode", {"action": "info"}, expected=()) == info
+
+
+@pytest.mark.parametrize("name", ["barcode", "barcode_SECRET_TOOL"])
+def test_barcode_http_declined(barcode_http, name):
+    call, _, _, _ = barcode_http
+    error = call(name, {"action": "SECRET_ACTION"}, (_CALL, _DECLINED))
+    assert error == {"code": -32603,
+                     "message": f"Tool {name} does not handle action 'SECRET_ACTION'"}
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_barcode_http_rpc_error(barcode_http, early, caplog):
+    call, _, _, decoder = barcode_http
+    decoder.error = RuntimeError("SECRET_EXCEPTION")
+    args = "SECRET_BAD_ARG" if early else {"action": "scan_by_url", "url": _URL}
+    kind = "AttributeError" if early else "RuntimeError"
+    message = f"[mcp] barcode RPC error ({kind}; details omitted)"
+    error = call("barcode", args, (message,) if early else (_CALL, message))
+    assert any(r.levelno == logging.ERROR and r.getMessage() == message for r in caplog.records)
+    assert error == {"code": -32603, "message": (
+        "'str' object has no attribute 'get'" if early else "SECRET_EXCEPTION"
+    )}

@@ -573,6 +573,7 @@ def make_handler():
             def err(code, msg):
                 self._send(200, json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}}))
 
+            barcode_call = False
             try:
                 if method == "initialize":
                     log.debug(f"[mcp] initialize request from client")
@@ -581,8 +582,11 @@ def make_handler():
                 elif method == "tools/list":
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
-                    name   = params.get("name", "")
-                    args   = params.get("arguments") or {}
+                    name = params.get("name", "")
+                    barcode_call = isinstance(name, str) and (
+                        name == "barcode" or name.startswith("barcode_")
+                    )
+                    args = params.get("arguments") or {}
                     # info action is heartbeat probe — log at DEBUG to reduce noise
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
@@ -595,6 +599,8 @@ def make_handler():
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")
                         elif stream_call:
                             log.info("[mcp] tools/call: stream (payload omitted)")
+                        elif barcode_call:
+                            log.info("[mcp] tools/call: barcode (payload omitted)")
                         else:
                             log.info(f"[mcp] tools/call: {name}({_brief(args)})")
                     result = _bundle.dispatch(name, args)
@@ -606,9 +612,12 @@ def make_handler():
                         # hunting a tool-registration race that did not exist,
                         # when the tool was registered the whole time.
                         if _bundle.owns(name):
-                            log.warning(
-                                "[mcp] %s declined action %r", name, args.get("action")
-                            )
+                            if barcode_call:
+                                log.warning("[mcp] barcode declined action (payload omitted)")
+                            else:
+                                log.warning(
+                                    "[mcp] %s declined action %r", name, args.get("action")
+                                )
                             err(-32603, f"Tool {name} does not handle action "
                                         f"{args.get('action')!r}")
                         else:
@@ -617,6 +626,8 @@ def make_handler():
                         if not is_info:
                             if music_call:
                                 log.info("[mcp] phanthy_music result received (payload omitted)")
+                            elif barcode_call:
+                                log.info("[mcp] barcode result received (payload omitted)")
                             else:
                                 log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
@@ -625,7 +636,10 @@ def make_handler():
             except BrokenPipeError:
                 log.debug(f"Client disconnected before response")
             except Exception as e:
-                log.error(f"RPC error: {e}", exc_info=True)
+                if barcode_call:
+                    log.error("[mcp] barcode RPC error (%s; details omitted)", type(e).__name__)
+                else:
+                    log.error(f"RPC error: {e}", exc_info=True)
                 try:
                     err(-32603, str(e))
                 except BrokenPipeError:
