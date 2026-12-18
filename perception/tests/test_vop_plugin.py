@@ -9,6 +9,7 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests -q
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 import numpy as np
@@ -580,6 +581,8 @@ def test_a_one_shot_result_is_echoed_onto_a_running_cards_topic(tmp_path):
     assert "published_to" not in result
     published = json.loads(node.publishers[0].messages[-1])
     assert published["objects"] == result["objects"]
+    assert published["timestamp"] > 1e9
+    assert not {"source", "source_size", "image_stamp"} & published.keys()
     assert node.publishers[0].topic == vop_plugin.DEFAULT_OUTPUT_TOPIC
 
 
@@ -656,6 +659,7 @@ def test_retire_leaves_the_executor_before_destroying_anything():
 def _stamped(width, sec, nanosec=0):
     msg = _FakeCompressedImage(frame_bytes(width, 100))
     msg.header.stamp.sec, msg.header.stamp.nanosec = sec, nanosec
+    msg.header.frame_id = f"camera_{width}@capture"
     return msg
 
 
@@ -680,6 +684,11 @@ def test_published_payload_carries_count_latency_and_the_frame_stamp(sec, nanose
     # rides beside it, and only when the camera set one.
     assert payload["timestamp"] > 1e9
     assert payload.get("image_stamp") == image_stamp
+    if image_stamp is None:
+        assert "image_stamp" not in payload
+    assert payload["source"] == {
+        "frame_id": "camera_200@capture", "stamp_ns": sec * 1_000_000_000 + nanosec}
+    assert payload["source_size"] == [200, 100]
     plugin.dispatch("vop", {"action": "stop"})
 
 
@@ -707,8 +716,12 @@ def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
     pub = node.publishers[0]
     assert _wait_until(lambda: len(pub.messages) >= 2)
     # Each result carries its own frame's stamp: the 400 px frame is stamped 3.
-    assert [(m["image_stamp"], m["objects"][0]["position"][0])
-            for m in map(json.loads, pub.messages)] == [(1.0, -0.5), (3.0, -0.875)]
+    assert [(m["image_stamp"], m["objects"][0]["position"][0],
+             m["source"], m["source_size"])
+            for m in map(json.loads, pub.messages)] == [
+        (1.0, -0.5, {"frame_id": "camera_100@capture", "stamp_ns": 1_000_000_000}, [100, 100]),
+        (3.0, -0.875, {"frame_id": "camera_400@capture", "stamp_ns": 3_000_000_000}, [400, 100]),
+    ]
     plugin.dispatch("vop", {"action": "stop"})
 
 
@@ -771,7 +784,7 @@ def test_each_model_downloads_into_its_own_directory(monkeypatch):
                         seen.append((name, model_dir)) or {})
     for model in model_downloader.VOP_MODEL_BUNDLES:
         model_downloader.ensure_vop_model("/models/vop", model=model)
-    assert seen == [(f"vop/{m}", f"/models/vop/{m}")
+    assert seen == [(f"vop/{m}", os.path.join("/models/vop", m))
                     for m in model_downloader.VOP_MODEL_BUNDLES]
     with pytest.raises(ValueError, match="Unknown vop model"):
         model_downloader.ensure_vop_model("/models/vop", model="nope")
@@ -890,3 +903,63 @@ def test_a_topic_less_card_never_publishes_an_overlay():
     plugin, executor = _plugin(cfg={"publish_overlay": True}, model=_FakeModel())
     plugin.dispatch("vop", {"action": "start"})
     assert executor.nodes[0]._pub_overlay is None
+
+
+@pytest.mark.parametrize("frame_id,accepted", [
+    ("motus.capture/1|broken", False),
+    ("motus.capture/1|cam|rgb|" + "a" * 32 + "|0|host_read|" + "b" * 32, False),
+    ("motus.capture/1|cam|rgb|" + "a" * 32 + "|1|host_read|" + "b" * 32, True),
+    ("legacy_camera", True),
+])
+def test_invalid_capture_is_filtered_before_queueing(frame_id, accepted):
+    plugin, executor = _plugin(model=_FakeModel())
+    node = _node_with(plugin, executor)
+    plugin.dispatch("vop", {"action": "stop"})
+    message = _stamped(200, 7)
+    message.header.frame_id = frame_id
+    node._image_cb(message)
+    assert (not node._frame_queue.empty()) is accepted
+    if accepted:
+        data, header = node._frame_queue.get_nowait()
+        assert data is message.data
+        assert header is message.header
+    else:
+        assert node._last_inference_time == 0
+
+
+def test_publish_objects_accepts_image_stamp_header_and_optional_size():
+    plugin, executor = _plugin(model=_FakeModel())
+    node = _node_with(plugin, executor)
+    header = _stamped(200, 7).header
+    node._publish_objects([], image_stamp=7.0, header=header, size=(200, 100))
+    payload = json.loads(node.publishers[0].messages[-1])
+    assert payload["image_stamp"] == 7.0
+    assert payload["source"] == {"frame_id": "camera_200@capture", "stamp_ns": 7_000_000_000}
+    assert payload["source_size"] == [200, 100]
+    node._publish_objects([], header=header)
+    payload = json.loads(node.publishers[0].messages[-1])
+    assert payload["source"]["frame_id"] == header.frame_id
+    assert "source_size" not in payload
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+
+def test_one_shot_without_header_publishes_with_an_in_memory_image(monkeypatch):
+    # Stub only image loading; exercise recognition and the real publish path.
+    monkeypatch.setattr(vop_plugin, "load_image_bytes",
+                        lambda args, cfg, url_action:
+                        (frame_bytes(200, 100), "memory.jpg"))
+    plugin, executor = _plugin(model=_FakeModel(
+        rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 0]]))
+    plugin.dispatch("vop", {"action": "start"})
+    try:
+        result = plugin.dispatch("vop", {"action": "recognize_by_photo",
+                                         "image_path": "memory.jpg"})
+        assert result["ok"] is True
+        payload = json.loads(executor.nodes[0].publishers[0].messages[-1])
+        assert payload["objects"] == result["objects"]
+        assert payload["count"] == 1
+        assert payload["timestamp"] > 1e9
+        assert not {"source", "source_size", "image_stamp"} & payload.keys()
+    finally:
+        plugin.dispatch("vop", {"action": "stop"})
