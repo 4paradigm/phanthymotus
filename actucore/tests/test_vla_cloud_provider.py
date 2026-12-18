@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import pathlib
 import shutil
@@ -109,6 +110,14 @@ def test_configuration_is_just_address_key_model():
     assert provider._model == "pi05"
 
 
+@pytest.mark.parametrize("name, limit", [("upload_max_width", 4096), ("upload_jpeg_quality", 95)])
+def test_upload_options_require_bounded_integers(name, limit):
+    make_provider(**{name: limit})
+    for invalid in (-1, limit + 1, True, False, 1.0, float("inf"), float("nan"), "1", None):
+        with pytest.raises(ValueError, match=name):
+            make_provider(**{name: invalid})
+
+
 # ── the handshake ────────────────────────────────────────────────────────────
 
 def test_capabilities_come_from_the_endpoint(http):
@@ -171,6 +180,44 @@ def test_already_encoded_frames_are_not_re_encoded(http):
     assert base64.b64decode(http.payload()["images"]["main"]) == b"jpegbytes"
 
 
+@pytest.mark.parametrize("fmt, width, quality, size", [
+    ("JPEG", 0, 0, None), ("JPEG", 200, 0, None), ("JPEG", 157, 0, None),
+    ("JPEG", 0, 44, (157, 67)), ("JPEG", 63, 0, (63, 27)), ("JPEG", 1, 95, (1, 1)),
+    ("PNG", 63, 44, (63, 27)),
+])
+def test_rgb_upload_preserves_depth_and_only_encodes_when_needed(http, fmt, width, quality, size):
+    from PIL import Image
+
+    source = BytesIO()
+    Image.linear_gradient("L").resize((157, 67)).convert("RGB").save(source, fmt, quality=93)
+    depth = zlib.compress(b"\x10\x00" * 4)
+    formats = {"rgb": "image/jpeg", "d": "image/depth-zlib"}
+    http._responses["/capabilities"] = dict(CAPABILITIES, camera_formats=formats)
+    http._responses["/infer"] = {"actions": [[0.0] * 14]}
+    provider = make_provider(upload_max_width=width, upload_jpeg_quality=quality)
+    provider.capabilities()
+    provider.infer(_observation(images={"rgb": source.getvalue(), "d": depth}, depth_bytes={"d": 8}))
+    images = http.payload()["images"]
+    assert base64.b64decode(images["d"]) == depth
+    expected = source
+    if size:
+        expected = BytesIO()
+        with Image.open(source) as frame:
+            frame.resize(size, Image.Resampling.BILINEAR).save(expected, "JPEG", quality=quality or 75)
+    assert base64.b64decode(images["rgb"]) == expected.getvalue()
+
+
+def test_rgb_upload_keeps_opencv_array_colors(http):
+    import numpy as np
+    from PIL import Image
+
+    http._responses["/infer"] = {"actions": [[0.0] * 14]}
+    bgr = np.full((8, 16, 3), (0, 0, 255), dtype=np.uint8)
+    make_provider(upload_max_width=8).infer(_observation(images={"main": bgr}))
+    with Image.open(BytesIO(base64.b64decode(http.payload()["images"]["main"]))) as frame:
+        assert frame.size == (8, 4) and frame.getpixel((0, 0)) == pytest.approx((255, 0, 0), abs=2)
+
+
 def test_depth_sizes_follow_bound_ports_not_camera_order_or_rgb_size(http):
     from test_vla_card import _Graph, make_card
 
@@ -226,9 +273,29 @@ def test_sequence_numbers_increase(http):
 
 
 def test_inference_delay_is_forwarded(http):
+    http._responses["/capabilities"] = CAPABILITIES
     http._responses["/infer"] = lambda req: {"actions": [[0.0] * 14]}
-    make_provider().infer(_observation(), inference_delay=3)
+    provider = make_provider()
+    provider.capabilities()
+    provider.infer(_observation(), inference_delay=3)
     assert http.payload()["inference_delay"] == 3
+    assert "prev_chunk" not in http.payload()
+    provider.infer(_observation(), inference_delay=2, prev_chunk=((1, 2), (3, 4)))
+    assert http.payload()["inference_delay"] == 2
+    assert http.payload()["prev_chunk"] == [[1.0, 2.0], [3.0, 4.0]]
+    assert all(type(v) is float for step in http.payload()["prev_chunk"] for v in step)
+    provider.infer(_observation(), inference_delay=-1, prev_chunk=[])
+    assert http.payload()["inference_delay"] == 0 and "prev_chunk" not in http.payload()
+
+
+@pytest.mark.parametrize("rtc", [{}, {"supports_rtc": False}])
+def test_inference_hints_require_rtc_opt_in(http, rtc):
+    http._responses["/capabilities"] = dict(schema=SCHEMA, **rtc)
+    http._responses["/infer"] = {"actions": [[0.0] * 14]}
+    provider = make_provider()
+    provider.capabilities()
+    provider.infer(_observation(), inference_delay=3, prev_chunk=[[1, 2]])
+    assert http.payload()["inference_delay"] == 0 and "prev_chunk" not in http.payload()
 
 
 def test_a_state_free_observation_omits_state(http):

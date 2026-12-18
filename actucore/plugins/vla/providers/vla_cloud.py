@@ -94,6 +94,8 @@ class VLACloudProvider:
         api_key    bearer token; issued and checked by the server
         cloud_model_name  overrides the model advertised by the endpoint.
         timeout_ms absolute HTTP exchange budget, default 500 ms.
+        upload_max_width  RGB width cap in pixels; 0 keeps the original size.
+        upload_jpeg_quality  RGB JPEG quality; 0 preserves JPEG or uses 75 on resize.
 
     Direct HTTP(S) only; HTTPS verifies the endpoint hostname. No environment
     proxy or redirect forwards the bearer. The card calls start_health_probe()
@@ -128,6 +130,12 @@ class VLACloudProvider:
         self._timeout = float(config.get("timeout_ms", 500)) / 1000.0
         if not math.isfinite(self._timeout) or not 0 < self._timeout < threading.TIMEOUT_MAX:
             raise ValueError("vla_cloud timeout_ms must be positive and finite")
+        self._upload_max_width = config.get("upload_max_width", 0)
+        self._upload_jpeg_quality = config.get("upload_jpeg_quality", 0)
+        if type(self._upload_max_width) is not int or not 0 <= self._upload_max_width <= 4096:
+            raise ValueError("upload_max_width must be an integer in [0, 4096]")
+        if type(self._upload_jpeg_quality) is not int or not 0 <= self._upload_jpeg_quality <= 95:
+            raise ValueError("upload_jpeg_quality must be an integer in [0, 95]")
         self._infer_timeout = self._timeout
         self._session = uuid4().hex
         self._seq = 0
@@ -168,7 +176,7 @@ class VLACloudProvider:
             raise ValueError("max_infer_wait_ms must be a positive supported integer")
         self._infer_timeout = max_infer_wait_ms / 1000
 
-    def infer(self, observation=None, inference_delay: int = 0) -> list:
+    def infer(self, observation=None, inference_delay: int = 0, prev_chunk=None) -> list:
         if observation is None:
             raise ValueError("vla_cloud needs an observation")
         with self._lock:
@@ -177,6 +185,7 @@ class VLACloudProvider:
             self._seq += 1
             seq = self._seq
             capabilities = self._capabilities or {}
+            rtc = capabilities.get("supports_rtc") is True
             formats = capabilities.get("camera_formats")
             model = self._model or capabilities.get("model")
         depth_bytes = getattr(observation, "depth_bytes", None) or {}
@@ -192,11 +201,13 @@ class VLACloudProvider:
                 name: base64.b64encode(
                     _checked_depth(image, depth_bytes.get(name, _LEGACY_DEPTH_BYTES))
                     if isinstance(formats, dict) and formats.get(name) == "image/depth-zlib"
-                    else _jpeg(image)).decode()
+                    else _jpeg(image, self._upload_max_width, self._upload_jpeg_quality)).decode()
                 for name, image in (getattr(observation, "images", None) or {}).items()
             },
-            "inference_delay": int(inference_delay),
+            "inference_delay": max(0, int(inference_delay)) if rtc else 0,
         }
+        if rtc and prev_chunk:
+            payload["prev_chunk"] = [[float(v) for v in step] for step in prev_chunk]
         state = getattr(observation, "state", None)
         if state is not None:
             payload["state"] = [float(v) for v in state]
@@ -407,28 +418,39 @@ def _checked_depth(image, expected_bytes: int = _LEGACY_DEPTH_BYTES) -> bytes:
     raise ValueError("expected a complete image/depth-zlib frame")
 
 
-def _jpeg(image) -> bytes:
-    """Prepare one frame for /infer without re-encoding compressed JPEG.
+def _jpeg(image, max_width=0, quality=0) -> bytes:
+    """Keep JPEG bytes unless the RGB upload actually needs a new encoding."""
+    compressed = isinstance(image, (bytes, bytearray))
+    if not max_width and not quality:
+        if not compressed:
+            import cv2  # Keep the legacy array encoder and its defaults.
+            ok, buffer = cv2.imencode(".jpg", image)
+            if not ok:
+                raise RuntimeError("could not encode frame")
+            return buffer.tobytes()
+        if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+            return bytes(image)
 
-    PNG and array inputs keep the legacy JPEG conversion. Depth-aware endpoints
-    can opt into unchanged zlib bytes via the camera_formats capability extension
-    (HTTP format by cam_key); the baseline protocol only promises JPEG.
-    """
-    if isinstance(image, (bytes, bytearray)):
-        if image.startswith(b"\x89PNG\r\n\x1a\n"):
-            from io import BytesIO
-            from PIL import Image
-            encoded = BytesIO()
-            with Image.open(BytesIO(image)) as frame:
-                frame.convert('RGB').save(encoded, format='JPEG')
-            return encoded.getvalue()
-        return bytes(image)  # legacy compressed JPEG: no lossy second encode
-    import cv2                       # lazy: a bytes-in deployment never needs it
+    from io import BytesIO
+    from PIL import Image
 
-    ok, buffer = cv2.imencode(".jpg", image)
-    if not ok:
-        raise RuntimeError("could not encode frame")
-    return buffer.tobytes()
+    if compressed:
+        frame = Image.open(BytesIO(image))
+    else:  # OpenCV arrays are BGR, not RGB.
+        if image.ndim == 3:
+            image = image[..., 0] if image.shape[2] == 1 else image[..., 2::-1]
+        frame = Image.fromarray(image)
+    with frame:
+        resize = 0 < max_width < frame.width
+        if not resize and not quality and frame.format == "JPEG":
+            return bytes(image)
+        rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
+        if resize:
+            height = max(1, round(frame.height * max_width / frame.width))
+            rgb = rgb.resize((max_width, height), Image.Resampling.BILINEAR)
+        encoded = BytesIO()
+        rgb.save(encoded, format="JPEG", quality=quality or 75)
+        return encoded.getvalue()
 
 
 def PROVIDER(descriptor: dict, config: dict | None = None,

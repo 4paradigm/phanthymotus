@@ -26,6 +26,7 @@ Design: phanthymotus/docs/vla-integration.md
 from __future__ import annotations
 
 from copy import deepcopy
+import inspect
 import json
 import logging
 import math
@@ -210,6 +211,8 @@ class VLAPlugin:
         self._inflight_provider = None
         self._provider_ready = True
         self._job = None
+        self._infer_ewma_s = None
+        self._prefetches = 0
         self._wire_token = None
         self._request_timeout_ms = 5000
         self._generation = 0
@@ -450,6 +453,14 @@ class VLAPlugin:
                                                   "同步推理使用协商后的 max_infer_wait_ms，健康探测最多等待 500 毫秒。",
                                    "scope": "shared",
                                    "x-show-when": {"provider": remote_providers}},
+                    "upload_max_width": {"type": "integer", "scope": "shared", "default": 0,
+                                         "minimum": 0, "maximum": 4096,
+                                         "description": "RGB 上传最大宽度（像素），0 不缩放。",
+                                         "x-show-when": {"provider": remote_providers}},
+                    "upload_jpeg_quality": {"type": "integer", "scope": "shared", "default": 0,
+                                            "minimum": 0, "maximum": 95,
+                                            "description": "RGB 上传 JPEG 质量，0 不主动重编码，缩放时默认 75。",
+                                            "x-show-when": {"provider": remote_providers}},
                     "topic": {"type": "string", "default": DEFAULT_TOPIC,
                               "scope": "instance"},
                     "rate_hz": {"type": "number", "scope": "instance"},
@@ -658,6 +669,8 @@ class VLAPlugin:
                 self._execution_armed = False
                 self._paused = True
                 self._published = 0
+                self._infer_ewma_s = None
+                self._prefetches = 0
                 self._last_error = ""
                 self._starved_since = 0.0
                 self._provider = provider
@@ -803,6 +816,8 @@ class VLAPlugin:
         # Only the unsent tail of an already consumed continuous plan survives pause.
         if drop_chunk or self._sync is not None or self._chunk_index == 0:
             self._clear_chunk()
+        else:
+            self._chunk_observation = None  # Resume must finish the retained tail without replacing it.
 
     def _stop(self):
         with self._lock:
@@ -810,6 +825,8 @@ class VLAPlugin:
                 return {"state": "idle"}
             self._execution_armed = False
             self._invalidate(drop_chunk=True)
+            self._infer_ewma_s = None
+            self._prefetches = 0
             self._wire_token = None
             if self._starting and not self._running:
                 return {"state": "idle"}  # the start owner tears down its unregistered node
@@ -875,6 +892,8 @@ class VLAPlugin:
                 "session_id": self._session_id,
                 "generation": self._generation,
                 "inference_in_flight": self._worker.busy or self._inflight_provider is not None,
+                "infer_ewma_ms": None if self._infer_ewma_s is None else self._infer_ewma_s * 1000,
+                "prefetches": self._prefetches,
                 "cameras": (self._binding or {}).get("cameras", {}),
                 "control_interface": dict(self._descriptor),
                 "error": self._last_error,
@@ -1279,9 +1298,7 @@ class VLAPlugin:
     def observation(self):
         """当前观测，或 None —— provider 要而没有的东西缺一样就返回 None。
 
-        `t_capture_ms` 取参与这一帧的各路里**最旧**的那个。RTC 的
-        inference_delay 是按观测年龄算的，报现在等于宣称所有通道刚刚更新过，
-        而实际最旧的那路可能已经很陈旧 —— 那会让补偿按错误的时间做。
+        `t_capture_ms` 取各路里最旧的时间戳，检查整帧是否仍然有效。
         """
         with self._obs_lock:
             images = dict(self._images)
@@ -1431,32 +1448,49 @@ class VLAPlugin:
                      (min(receipts) + budget / 1000) if receipts else math.inf)
         return (stamp, expiry) if mono < expiry else None
 
-    def _submit(self, obs, wall, mono):
+    def _submit(self, obs, wall, mono) -> bool:
         provider = self._provider
         if provider is None or self._inflight_provider is not None or self._worker.busy:
-            return
+            return False
         timing = self._admit_observation(obs, wall, mono) if obs is not None else (None, math.inf)
         if timing is None:
-            return
+            return False
         stamp, obs_expiry = timing
         expiry = min(obs_expiry, mono + self._request_timeout_ms / 1000)
         token = object()
-        self._job = (token, obs, stamp, expiry, obs_expiry)
+        self._job = (token, obs, stamp, expiry, obs_expiry, mono)
         self._inflight_provider = provider
         width = self._descriptor.get("dof") or self._capabilities.get("action_dim")
         horizon = self._capabilities.get("chunk_size")
         steps = self._sync.options["exec_steps"] if self._sync else 1
+        rtc = self._sync is None and obs is not None and self._capabilities.get("supports_rtc") is True
+        if rtc:
+            delay = round((self._infer_ewma_s or 0) * self._rate_hz)
+            delay = max(0, min(horizon - 2, delay)) if type(horizon) is int else 0
+            previous, start = self._chunk, self._chunk_index
 
         def work():
             try:
                 healthy = bool(provider.health())
+                hints = {}
+                if healthy and rtc:
+                    # Inspect in the worker; never retry a provider that raised TypeError inside infer.
+                    try:
+                        params = inspect.signature(provider.infer).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    accepts_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
+                    if accepts_kwargs or "inference_delay" in params:
+                        hints["inference_delay"] = delay
+                    if start < len(previous) and (accepts_kwargs or "prev_chunk" in params):
+                        hints["prev_chunk"] = [step[:] for step in previous[start:]]
                 with self._lock:
                     still_wanted = (self._job is not None and self._job[0] is token and
                                     (self._sync is None or obs is None or
                                      self._sync.can_infer(obs, self._wall_ms(), time.monotonic())))
                 if not still_wanted or not healthy or obs is None or time.monotonic() >= expiry:
                     return healthy, None
-                actions = self._actions(provider.infer(deepcopy(obs)), width, horizon, steps)
+                actions = self._actions(provider.infer(deepcopy(obs), **hints), width, horizon, steps)
                 return healthy, actions
             finally:
                 self._release_provider(provider)
@@ -1464,6 +1498,8 @@ class VLAPlugin:
         if not self._worker.submit(token, work):
             self._job = self._inflight_provider = None
             self._last_error = "could not start the single inference worker"
+            return False
+        return True
 
     def _release_provider(self, provider):
         with self._lock:
@@ -1477,7 +1513,7 @@ class VLAPlugin:
         job = self._job
         if job is None:
             return
-        token, obs, stamp, expires, obs_expiry = job
+        token, obs, stamp, expires, obs_expiry, submit_mono = job
         if mono >= expires or (stamp is not None and not self._fresh_stamp(stamp, wall)):
             self._job = None  # timeout invalidates the result, not the occupied thread
             self._last_error = "inference exceeded its observation/time budget"
@@ -1495,6 +1531,32 @@ class VLAPlugin:
         gate = self._sync
         if gate is not None:
             actions = actions[:gate.options["exec_steps"]]
+        else:
+            latency = max(0.0, mono - submit_mono)
+            previous = self._infer_ewma_s
+            self._infer_ewma_s = latency if previous is None else .7 * previous + .3 * latency
+            if (self._chunk_index < len(self._chunk) and mono < self._chunk_expiry
+                    and self._fresh_stamp(self._chunk_obs_ms, wall)):
+                # Only align across a live overlap, never on first playback or after a gap.
+                skip = min(round(latency * self._rate_hz), max(0, len(actions) - 3))
+                actions = actions[skip:]
+                n = min(4, len(self._chunk) - self._chunk_index, len(actions))
+                # Each pose is xyz + quaternion. Keep the new quaternion at unit length.
+                quaternions = set()
+                width = len(actions[0])
+                for group in self._descriptor.get("groups") or [self._descriptor]:
+                    mode = str(group.get("mode") or "").strip() or self._descriptor.get("mode")
+                    if mode == "eef_pose":
+                        offset = int(group.get("offset", 0))
+                        end = min(width, offset + int(group.get("count", width)))
+                        for start in range(max(0, offset), end - 6, 7):
+                            quaternions.update(range(start + 3, start + 7))
+                for k in range(n):
+                    w = .5 * (1 - math.cos(math.pi * (k + 1) / (n + 1)))
+                    old = self._chunk[self._chunk_index + k]
+                    for i, value in enumerate(actions[k]):
+                        if i not in quaternions:
+                            actions[k][i] = (1 - w) * old[i] + w * value
         self._set_chunk(actions, obs, stamp, obs_expiry)
         self._last_error = ""
 
@@ -1541,6 +1603,17 @@ class VLAPlugin:
             self._last_error = "observation expired before command dispatch"
             self._clear_chunk()
             return
+        if (gate is None and self._chunk_index > 0 and self._chunk_observation is not None
+                and self._job is None and not self._worker.busy and self._inflight_provider is None):
+            size = len(self._chunk)  # Already sent one step and still playing: size >= 2.
+            lead = (max(1, size // 2) if self._infer_ewma_s is None else
+                    max(3, min(size - 1, math.ceil(self._infer_ewma_s * self._rate_hz) + 2)))
+            if size - self._chunk_index <= lead:
+                obs = self.observation()
+                # Don't replace a playing plan from the same sensor sample. Open-loop has no stamp.
+                if (obs is not None and (not obs.t_capture_ms or obs.t_capture_ms > self._chunk_obs_ms)
+                        and self._submit(obs, wall, mono)):
+                    self._prefetches += 1
         if gate is not None and gate.active is None:
             self._chunk_id += 1
             # State ingestion and this tick both hold _lock.

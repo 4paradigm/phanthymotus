@@ -719,6 +719,15 @@ def test_remote_only_fields_are_hidden_for_a_local_provider():
         assert props[field]["x-show-when"] == {"provider": ["vla_cloud"]}, field
 
 
+def test_rgb_upload_settings_are_opt_in_and_shared_by_remote_instances():
+    props = _properties()
+    for name, limit in (("upload_max_width", 4096), ("upload_jpeg_quality", 95)):
+        field = props[name]
+        assert field["type"] == "integer" and field["scope"] == "shared"
+        assert field["minimum"] == field["default"] == 0 and field["maximum"] == limit
+        assert field["x-show-when"] == props["endpoint"]["x-show-when"]
+
+
 def test_the_cloud_fields_are_ordered_the_way_they_are_filled_in():
     """表单顺序就是 schema 顺序（sidebar.js 遍历 Object.entries）。
 
@@ -2131,6 +2140,149 @@ def test_continuous_tick_keeps_the_frozen_observation_across_pause(monkeypatch):
     assert second["values"] == [-0.125] * 7
     assert second["obs_stamp_ms"] == first["obs_stamp_ms"] and "obs_stamps_ns" not in second
     assert provider.inferences.empty(), "resume must not replace a retained chunk"
+
+
+def _start_playback(monkeypatch, provider, descriptor=DESCRIPTOR, *, rtc=True):
+    """First inference takes five 16 Hz periods; thereafter advance one tick at a time."""
+    now = 10.0
+    monkeypatch.setattr("plugins.vla.plugin.time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    caps = dict(provider.capabilities(), supports_rtc=rtc, chunk_size=len(provider.chunk),
+                action_dim=descriptor["dof"], control_mode=descriptor["mode"])
+    monkeypatch.setattr(provider, "capabilities", lambda: caps)
+    card = _offline_card(monkeypatch, provider, rate_hz=16)
+    pub = _start_offline(card, "play", descriptor, stamp=10000, received_mono=now)
+    card._tick()
+    _, worker = provider.inferences.get(timeout=2)
+    _join_worker(worker)
+    assert not pub.messages
+    now += 5 / 16
+
+    def tick(*, skipped=0):
+        nonlocal now
+        now += skipped / 16
+        _feed_observation(card, int(now * 1000), received_mono=now)
+        card._tick()
+        now += 1 / 16
+
+    return card, pub.messages, tick
+
+
+@pytest.mark.parametrize("descriptor,quaternions,rtc", [
+    (DESCRIPTOR, (), True),
+    (DESCRIPTOR, (), "false"),
+    (dict(DESCRIPTOR, mode="eef_pose"), (3,), False),
+    (dict(EEF_DESC, groups=[dict(EEF_DESC["groups"][0], mode=""), *EEF_DESC["groups"][1:]]), (3, 10), True),
+], ids=["joint", "malformed-rtc", "ungrouped-eef-no-rtc", "two-poses-and-waist"])
+def test_continuous_prefetch_keeps_publishing_then_aligns_and_blends(monkeypatch, descriptor, quaternions, rtc):
+    import math
+
+    class Provider(_OfflineProvider):
+        def infer(self, observation, inference_delay=0, prev_chunk=None):
+            self.delay = inference_delay
+            self.tail = [list(row) for row in prev_chunk or []]
+            if prev_chunk:
+                prev_chunk[1][0] = 99  # a provider must not be able to corrupt the playing chunk
+            return super().infer(observation)
+
+    old = [[-i / 100] * descriptor["dof"] for i in range(16)]
+    new = [[(i + 1) / 100] * descriptor["dof"] for i in range(16)]
+    for offset in quaternions:
+        for a, b in zip(old, new):
+            a[offset:offset + 4], b[offset:offset + 4] = [0, 0, 0, 1], [1, 0, 0, 0]
+    provider = Provider(chunk=old)
+    card, messages, tick = _start_playback(monkeypatch, provider, descriptor, rtc=rtc)
+    assert (provider.delay, provider.tail) == (0, [])
+    for _ in range(9):
+        tick()
+    info = card.dispatch("info", {})
+    assert info["infer_ewma_ms"] == pytest.approx(312.5) and info["prefetches"] == 0
+    provider.chunk, provider.block = new, "infer"
+    try:
+        tick()  # seven remaining: five periods of latency plus two of headroom
+        obs, worker = provider.inferences.get(timeout=2)
+        assert obs.t_capture_ms == messages[-1]["stamp_ms"] > messages[-1]["obs_stamp_ms"]
+        assert (provider.delay, provider.tail) == ((5, old[9:]) if rtc is True else (0, []))
+        tick()
+        assert worker.is_alive() and provider.inferences.empty()
+        assert [m["values"] for m in messages] == old[:11]
+    finally:
+        provider.release.set()
+    _join_worker(worker)
+    for i in range(5):  # first four blended; the fifth must already be entirely new
+        tick()
+        step = messages[11 + i]
+        assert step["chunk"] == {"index": i, "size": 14} and step["obs_stamp_ms"] == obs.t_capture_ms
+        w = .5 * (1 - math.cos(math.pi * (i + 1) / 5))
+        expected = [(1 - w) * a + w * b for a, b in zip(old[11 + i], new[2 + i])]
+        for offset in quaternions:
+            expected[offset:offset + 4] = new[2 + i][offset:offset + 4]
+        assert step["values"] == pytest.approx(expected)
+    info = card.dispatch("info", {})
+    assert info["prefetches"] == 1 and info["infer_ewma_ms"] == pytest.approx(.7 * 312.5 + .3 * 125)
+    card.dispatch("stop", {})
+    info = card.dispatch("info", {})
+    assert info["prefetches"] == 0 and info["infer_ewma_ms"] is None
+
+
+@pytest.mark.parametrize("case", ["pause", "expired-tail", "expired-reply", "gap", "short-reply"])
+def test_continuous_prefetch_handoff_with_legacy_infer(monkeypatch, case):
+    class Legacy(_OfflineProvider):
+        def infer(self, observation, inference_delay=0):  # no prev_chunk
+            self.delay = inference_delay
+            return super().infer(observation)
+
+    old = [[-i / 10] * 7 for i in range(5)]
+    new = [[(i + 1) / 10] * 7 for i in range(4)]
+    provider = Legacy(chunk=old)
+    desc = DESCRIPTOR
+    if case in ("expired-tail", "expired-reply"):
+        desc = dict(desc, rate=dict(desc["rate"], max_obs_age_ms=400))
+    card, messages, tick = _start_playback(monkeypatch, provider, desc)
+    tick()
+    provider.chunk, provider.block = new, "infer"
+    try:
+        tick()
+        assert card.dispatch("info", {})["inference_in_flight"]
+        _, worker = provider.inferences.get(timeout=2)
+        assert provider.delay == 3  # five-period estimate capped at chunk_size - 2
+        if case == "pause":
+            assert card.dispatch("pause", {})["chunk_pending"] == 3
+        elif case == "gap":
+            for _ in range(4):
+                tick()
+            assert [m["values"] for m in messages] == old
+        elif case == "short-reply":
+            tick()
+    finally:
+        provider.release.set()
+    _join_worker(worker)
+    if case == "pause":
+        card.dispatch("resume", {})
+    tick(skipped=6 if case == "expired-reply" else 0)
+    if case == "expired-reply":
+        assert [m["values"] for m in messages] == old[:2]
+        assert card.dispatch("info", {})["infer_ewma_ms"] == pytest.approx(312.5)
+    elif case == "pause":
+        assert messages[-1]["values"] == old[2]
+    elif case == "short-reply":
+        # Two periods elapsed, but keep three new actions; just two old actions remain.
+        assert messages[-1]["chunk"] == {"index": 0, "size": 3}
+        assert messages[-1]["values"] == pytest.approx([.75 * old[3][0] + .25 * new[1][0]] * 7)
+    else:
+        assert messages[-1]["values"] == new[0]  # no skipping or blending after expiry or starvation
+
+
+@pytest.mark.parametrize("steps", [1, 2], ids=["single-step", "submission-failed"])
+def test_only_successful_early_submissions_count_as_prefetches(monkeypatch, steps):
+    provider = _OfflineProvider(chunk=[[.1] * 7] * steps)
+    card, messages, tick = _start_playback(monkeypatch, provider)
+    if steps == 2:
+        monkeypatch.setattr(card._worker, "submit", lambda token, work: False)
+    for _ in range(steps):
+        tick()
+    info = card.dispatch("info", {})
+    assert len(messages) == steps and info["prefetches"] == 0 and not info["inference_in_flight"]
+    assert bool(info["error"]) == (steps == 2)
 
 
 @pytest.mark.parametrize("phase", ["health", "infer"])
