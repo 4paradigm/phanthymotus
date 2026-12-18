@@ -17,12 +17,14 @@ Spec: phanthymotus-driver/README_dev.md § "Continuous Control".
 
 from __future__ import annotations
 
+import math
+
 SCHEMA = "motus.control/1"
 
 
 def build(*, seq: int, values, mode: str, dof: int, source: str,
           stamp_ms: int, obs_stamp_ms: int, ttl_ms: int, priority: int = 50,
-          gripper=None, chunk_index=None, chunk_size=None) -> dict:
+          gripper=None, chunk_index=None, chunk_size=None, sync_chunk=None) -> dict:
     """One command. Every field the receiver checks is required here.
 
     Nothing is defaulted that the receiver treats as safety-relevant: a missing
@@ -46,4 +48,19 @@ def build(*, seq: int, values, mode: str, dof: int, source: str,
     if chunk_index is not None:
         message["chunk"] = {"index": int(chunk_index),
                             "size": int(chunk_size) if chunk_size is not None else None}
+    if sync_chunk is not None:
+        keys = {"execution_mode", "session_id", "generation", "chunk_id", "chunk_deadline_ms", "obs_state"}
+        if (not isinstance(sync_chunk, dict) or sync_chunk.keys() != keys or
+                sync_chunk["execution_mode"] != "sync_chunk" or mode != "joint_position" or gripper is not None or
+                not isinstance(sync_chunk["session_id"], str) or not sync_chunk["session_id"].strip() or
+                any(type(sync_chunk[k]) is not int or sync_chunk[k] < 1
+                    for k in ("generation", "chunk_id", "chunk_deadline_ms")) or
+                not 0 < obs_stamp_ms <= stamp_ms < sync_chunk["chunk_deadline_ms"] or
+                type(chunk_index) is not int or type(chunk_size) is not int or not 0 <= chunk_index < chunk_size):
+            raise ValueError("invalid sync_chunk command identity or deadline")
+        state = sync_chunk["obs_state"]
+        if not isinstance(state, (list, tuple)) or len(state) != dof or not all(
+                type(v) in (int, float) and math.isfinite(v) for v in state):
+            raise ValueError("invalid sync_chunk measured state")
+        message.update(sync_chunk, obs_state=list(state))
     return message

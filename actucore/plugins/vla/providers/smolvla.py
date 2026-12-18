@@ -94,11 +94,7 @@ class SmolVLAProvider:
         # fine-tuned for a robot is registered beside it under a name that says
         # which robot (`smolvla_tianyi`), because the action space it fits is the
         # thing that has to match the arm.
-        self._model = str(config.get("model_name") or "").strip()
-        entry = self._model_entry(config)
-        self._model_dir = (entry.get("model_dir")
-                           or config.get("model_dir")
-                           or f"/models/vla/{self._model or 'smolvla'}")
+        self._model, self._model_dir, entry = self._checkpoint(config)
         self._device = str(config.get("device") or "cuda")
         self._feature_map = dict(entry.get("feature_map")
                                  or config.get("feature_map") or {})
@@ -131,7 +127,7 @@ class SmolVLAProvider:
         self._require_lerobot()
         self._ensure_checkpoint()
         self._ensure_backbone()
-        self._config = self._read_config()
+        self._config = self._read_config(self._model_dir)
         # Weights in the background: `capabilities()` is answerable from the
         # config alone, so negotiation can fail fast on a mismatched action
         # space without having waited for several gigabytes to load.
@@ -142,13 +138,25 @@ class SmolVLAProvider:
     # ── provider protocol ────────────────────────────────────────────────────
 
     def capabilities(self) -> dict:
-        features = self._config.get("input_features") or {}
+        return {**self._metadata(self._model, self._config),
+                "ready": self._policy is not None, "error": self._error}
+
+    @classmethod
+    def probe_capabilities(cls, config: dict) -> dict:
+        """Read the selected checkpoint's metadata without fetching or loading a policy."""
+        model, directory, _ = cls._checkpoint(config)
+        return cls._metadata(model, cls._read_config(directory))
+
+    @classmethod
+    def _metadata(cls, model, config):
+        features = config.get("input_features") or {}
         image_keys = [k for k in features if "image" in k]
+        image_prefix = "observation.images."
         return {
             # The configured checkpoint name, not the architecture family:
             # `smolvla` is true of every one of them and tells an operator
             # reading `info()` nothing about which weights are loaded.
-            "model": self._model or self._config.get("type") or "smolvla",
+            "model": model or config.get("type") or "smolvla",
             # SmolVLA 的动作是绝对关节角，反归一化之后就是弧度。声明它不是形式：
             # negotiate 现在会拒绝一个不声明动作空间的模型，因为维度相同不代表空间
             # 相同（一个 23 维的末端位姿模型和一张 23 维的关节卡片，数字完全吻合）。
@@ -157,19 +165,19 @@ class SmolVLAProvider:
             # 概念 —— 它由**微调数据集**决定，而不是由架构决定。将来出现一个用速度
             # 或末端位姿微调的 SmolVLA，这里必须跟着改，而那时 negotiate 会先拦住它。
             "control_mode": "joint_position",
-            "action_dim": self._action_dim(),
-            "chunk_size": self._chunk_size(),
-            "control_hz": float(self._config.get("fps") or 30.0),
+            "action_dim": cls._action_dim(config),
+            "chunk_size": cls._chunk_size(config),
+            "control_hz": float(config.get("fps") or 30.0),
             "needs_state": any("state" in k for k in features),
             "n_cameras": len(image_keys),
-            "image_size": self._image_size(features, image_keys),
+            "camera_keys": [key[len(image_prefix):] if key.startswith(image_prefix) else key
+                            for key in image_keys],
+            "image_size": cls._image_size(features, image_keys),
             # LeRobot ships RTC for the flow-matching policies, but this
             # provider does not implement the prefix conditioning it needs, so
             # it must not claim it — a card that believed this would hand it an
             # inference_delay nothing acts on.
             "supports_rtc": False,
-            "ready": self._policy is not None,
-            "error": self._error,
         }
 
     def infer(self, observation=None, inference_delay: int = 0) -> list:
@@ -220,8 +228,9 @@ class SmolVLAProvider:
 
     # ── loading ──────────────────────────────────────────────────────────────
 
-    def _model_entry(self, config: dict) -> dict:
-        """The `models:` entry for the selected checkpoint.
+    @staticmethod
+    def _checkpoint(config: dict):
+        """Resolve the selected checkpoint name, directory and `models:` entry.
 
         Refuses an unknown name rather than falling back to a default: silently
         loading a different checkpoint than the operator picked would produce a
@@ -231,22 +240,23 @@ class SmolVLAProvider:
         An empty `models:` is allowed, for a single-checkpoint deployment that
         configures `model_dir`/`weights` directly.
         """
+        model = str(config.get("model_name") or "").strip()
         models = config.get("models") or {}
-        if not models:
-            return {}
-        if not self._model:
+        if models and not model:
             raise ValueError(
                 f"`model_name` is not set. This deployment stages "
                 f"{sorted(models)}; pick one."
             )
-        entry = models.get(self._model)
+        entry = models.get(model) if models else {}
         if entry is None:
             raise ValueError(
-                f"unknown model {self._model!r}. Staged here: {sorted(models)}. "
+                f"unknown model {model!r}. Staged here: {sorted(models)}. "
                 f"A checkpoint has to be registered under `models:` with its own "
                 f"weights manifest before it can be selected."
             )
-        return dict(entry)
+        entry = dict(entry)
+        directory = entry.get("model_dir") or config.get("model_dir") or f"/models/vla/{model or 'smolvla'}"
+        return model, directory, entry
 
     @staticmethod
     def _require_lerobot():
@@ -324,7 +334,7 @@ class SmolVLAProvider:
         in a sidecar directory and the originals keep matching their SHA256 —
         otherwise the first load would invalidate the manifest that verifies it.
         """
-        config = self._read_config()
+        config = self._read_config(self._model_dir)
         backbone = config.get("vlm_model_name") or ""
         if backbone and os.path.isdir(backbone):
             # Already a local path, so there is nothing to stage — but do not
@@ -463,8 +473,9 @@ class SmolVLAProvider:
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(document, handle)
 
-    def _read_config(self) -> dict:
-        path = os.path.join(self._model_dir, CONFIG_FILE)
+    @staticmethod
+    def _read_config(model_dir) -> dict:
+        path = os.path.join(model_dir, CONFIG_FILE)
         try:
             with open(path, encoding="utf-8") as handle:
                 return json.load(handle)
@@ -636,10 +647,23 @@ class SmolVLAProvider:
         batch, missing = {}, []
         device = self._resolved_device()
 
+        named = getattr(observation, 'named_cameras', False)
         for name, image in (getattr(observation, "images", None) or {}).items():
-            key = self._feature_map.get(name)
+            if named:
+                key = 'observation.images.' + name
+                if key not in expected or self._feature_map.get(name, key) != key:
+                    raise ValueError(f'{name}: camera key conflicts with checkpoint or feature_map')
+            else:
+                key = self._feature_map.get(name)
             if not key:
                 continue
+            if named and isinstance(image, (bytes, bytearray)):
+                from io import BytesIO
+                import numpy as np
+                from PIL import Image
+                with Image.open(BytesIO(image)) as frame:
+                    # LeRobot visual inputs are CHW, RGB float in [0, 1].
+                    image = np.asarray(frame.convert('RGB'), dtype=np.float32).transpose(2, 0, 1) / 255
             batch[key] = torch.as_tensor(image).to(device)
 
         state = getattr(observation, "state", None)
@@ -691,7 +715,8 @@ class SmolVLAProvider:
 
     # ── capabilities, from the checkpoint's own config ───────────────────────
 
-    def _action_dim(self):
+    @staticmethod
+    def _action_dim(config):
         """The checkpoint's action width, not the network's.
 
         SmolVLA pads its action tensor to a fixed internal maximum, so the
@@ -700,14 +725,15 @@ class SmolVLAProvider:
         dataset's real dimension — and that is the number negotiation must
         compare against the arm.
         """
-        features = self._config.get("output_features") or {}
+        features = config.get("output_features") or {}
         action = features.get("action") or {}
         shape = action.get("shape")
         if isinstance(shape, (list, tuple)) and shape:
             return int(shape[-1])
         return None
 
-    def _chunk_size(self):
+    @staticmethod
+    def _chunk_size(config):
         """The checkpoint's action horizon, and only ever the checkpoint's.
 
         Deliberately not overridable from config. `chunk_size` is also the
@@ -717,7 +743,7 @@ class SmolVLAProvider:
         real horizon: smolvla_base returns chunks of 50 and advertised 10.
         """
         for key in ("n_action_steps", "chunk_size", "horizon"):
-            value = self._config.get(key)
+            value = config.get(key)
             if isinstance(value, int) and value > 0:
                 return value
         return 1

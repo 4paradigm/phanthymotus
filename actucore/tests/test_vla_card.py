@@ -1,9 +1,8 @@
 """The VLA card, its provider discovery, and the wire format it produces.
 
-No ROS, no model, no robot: `next_command` is deliberately separate from the
-timer that publishes it, so the whole of the message construction — sequence
-numbers, the two timestamps, chunk indices — is testable here, and `_tick` is
-only this plus a publish.
+No ROS, no model, no robot. `next_command` tests the synchronous wire-format
+contract. The timer tests run real worker threads against a fake provider and
+publisher; events separate submitting a request from consuming its result.
 
 What these cover, in the order the card does them:
 
@@ -24,6 +23,10 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import threading
+import time
+from queue import Empty, Queue
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +34,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from plugins.vla import VLAPlugin  # noqa: E402
+from plugins.vla.inference_worker import SingleFlight  # noqa: E402
 from plugins.vla.plugin import FORMATS, Observation  # noqa: E402
 from plugins.vla import negotiate  # noqa: E402
 from plugins.vla.message import build as build_message  # noqa: E402
@@ -58,7 +62,7 @@ def make_card(**cfg):
 
 
 def _started_card(**cfg):
-    """A card in the state `start` leaves it in, without a ROS node.
+    """An already executing card, without a ROS node.
 
     `_start` would build a publisher and a timer; these tests are about what is
     emitted and when, which `next_command` and `_tick` answer on their own.
@@ -68,6 +72,7 @@ def _started_card(**cfg):
     card._provider = MOCK(DESCRIPTOR, {"chunk_size": 5})
     card._ttl_ms = 100
     card._running = True
+    assert card.dispatch("execute", {"task": "fixture task"})["state"] == "running"
     return card
 
 
@@ -97,16 +102,12 @@ def test_a_broken_provider_is_reported_not_raised(tmp_path, monkeypatch):
     # A real module whose import genuinely fails, the way one missing torch
     # would. Not underscore-prefixed: discovery skips those, which would make
     # this pass for the wrong reason.
-    pkg_dir = pathlib.Path(providers.__path__[0])
-    broken = pkg_dir / "tmpbroken.py"
-    broken.write_text("import definitely_not_a_real_module\n")
-    try:
-        found = discover()
-        assert "tmpbroken" not in found
-        assert "mock" in found                       # unaffected
-        assert "tmpbroken" in discover.errors
-    finally:
-        broken.unlink()
+    monkeypatch.setattr(providers, "__path__", [*providers.__path__, str(tmp_path)])
+    (tmp_path / "tmpbroken.py").write_text("import definitely_not_a_real_module\n")
+    found = discover()
+    assert "tmpbroken" not in found
+    assert "mock" in found                       # unaffected
+    assert "tmpbroken" in discover.errors
 
 
 # ── negotiation ──────────────────────────────────────────────────────────────
@@ -314,9 +315,214 @@ def test_info_answers_before_anything_has_started():
     assert "mock" in info["providers_available"]
 
 
+def test_smolvla_probe_reads_only_the_saved_checkpoint_metadata(tmp_path, monkeypatch, caplog):
+    from plugins.vla.providers.smolvla import SmolVLAProvider
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("metadata probe must not construct a provider, load weights or query the cloud")
+
+    monkeypatch.setattr(SmolVLAProvider, "__init__", unexpected)
+    monkeypatch.setattr(VLAPlugin, "_probe_cloud_capabilities", unexpected)
+    models = {"local": {"model_dir": str(tmp_path)}, "missing": {"model_dir": str(tmp_path / "absent")}}
+    (tmp_path / "config.json").write_text(json.dumps({
+        "input_features": {"observation.images.front": {"shape": [3, 224, 224]}, "observation.state": {}},
+        "output_features": {"action": {"shape": [6]}}, "fps": 20, "n_action_steps": 12,
+    }))
+    card = make_card(provider="smolvla", models=models, model_name="local")
+    result = card.dispatch("info", {"probe": True, "model_name": "missing"})
+    caps = result["capabilities"]
+    assert result["state"] == "idle" and caps["model"] == "local"
+    assert caps["camera_keys"] == ["front"] and caps["needs_state"] and caps["image_size"] == 224
+    assert (caps["action_dim"], caps["chunk_size"], caps["control_hz"]) == (6, 12, 20)
+    assert not card.dispatch("info", {})["capabilities"]
+    card.dispatch("config", {"model_name": "missing"})
+    failed = card.dispatch("info", {"probe": True})
+    assert failed["capabilities"] == {} and failed["probe_error"]
+    assert str(tmp_path) not in json.dumps([result, failed]) + caplog.text
+
+
+@pytest.mark.parametrize(("timeout", "budget"), [(None, 500), (75, 75), (9000, 1500)])
+def test_capability_probe_uses_saved_endpoint_and_monotonic_cache(monkeypatch, timeout, budget):
+    from plugins.vla.providers import vla_cloud
+
+    calls, closed = [], []
+    mono, wall = 4.0, 1000.0
+    monkeypatch.setattr("plugins.vla.plugin.time", SimpleNamespace(time=lambda: wall, monotonic=lambda: mono))
+
+    class Provider:
+        def __init__(self, descriptor, cfg):
+            assert descriptor == {}
+            calls.append(cfg)
+
+        def capabilities(self):
+            return {"camera_keys": ["top_rgb"], "model": f"model-{len(calls)}"}
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(vla_cloud, "VLACloudProvider", Provider)
+    saved = dict(provider="vla_cloud", endpoint="http://saved.invalid", api_key="saved-key", cloud_model_name="saved-model")
+    card = make_card(**saved, **({"timeout_ms": timeout} if timeout is not None else {}))
+    info = lambda **args: card.dispatch("vla", {"action": "info", **args})
+    assert info()["capabilities"] == info(refresh=True)["capabilities"] == {}
+    assert not calls
+    first = info(probe=True, endpoint="http://payload.invalid", api_key="payload-key", timeout_ms=1)
+    assert len(calls) == len(closed) == 1
+    assert all(calls[0][k] == v for k, v in saved.items()) and calls[0]["timeout_ms"] == budget
+    assert first["capabilities"] == {"camera_keys": ["top_rgb"], "model": "model-1"}
+    assert card._capabilities == {} and info()["capabilities"] == {}
+    first["capabilities"]["camera_keys"].append("should-not-mutate-cache")
+    wall -= 500  # Wall clock corrections do not change cache lifetime.
+    mono += 29.9
+    assert info(probe=True)["capabilities"] == {"camera_keys": ["top_rgb"], "model": "model-1"}
+    mono = 34.0
+    assert info(probe=True)["capabilities"]["model"] == "model-2"
+    assert info(probe=True, refresh=True)["capabilities"]["model"] == "model-3"
+    card.dispatch("config", {"api_key": "rotated"})
+    assert info(probe=True)["capabilities"]["model"] == "model-4"
+    assert calls[-1]["api_key"] == "rotated" and len(closed) == 4
+    card.dispatch("config", {"provider": "mock"})
+    assert info(probe=True, refresh=True)["capabilities"] == {}
+    card.dispatch("config", {"provider": "vla_cloud", "endpoint": ""})
+    assert info(probe=True, endpoint="http://payload.invalid")["capabilities"] == {}
+    assert len(calls) == 4
+
+
+def test_capability_probe_preserves_live_caps_and_hides_provider_failure(monkeypatch, caplog):
+    from plugins.vla.providers import vla_cloud
+
+    card = make_card(provider="vla_cloud", endpoint="http://private.invalid", api_key="secret-token")
+    live = {"camera_keys": ["old-view"]}
+    card._running, card._capabilities = True, live
+    closed = []
+
+    class Provider:
+        def __init__(self, descriptor, cfg):
+            assert not card._running
+
+        def capabilities(self):
+            raise RuntimeError("http://private.invalid leaked secret-token")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(vla_cloud, "VLACloudProvider", Provider)
+    assert card.dispatch("info", {"probe": True, "refresh": True})["capabilities"] == live
+    assert closed == []
+    card.dispatch("stop", {})
+    assert card.dispatch("info", {})["capabilities"] == live
+    result = card.dispatch("info", {"probe": True})
+    assert result["state"] == "idle" and result["capabilities"] == {} and result["probe_error"]
+    assert result["error"] == "" and closed == [True]
+    for private in ("http://private.invalid", "secret-token", "RuntimeError"):
+        assert private not in json.dumps(result) and private not in caplog.text
+    assert card._capabilities == live
+
+
+def test_inflight_capability_probe_does_not_block_info_or_restore_stale_config(monkeypatch):
+    from plugins.vla.providers import vla_cloud
+
+    entered, release = threading.Event(), threading.Event()
+    card = make_card(provider="vla_cloud", endpoint="http://saved.invalid", cloud_model_name="old")
+    calls, results = [], Queue()
+
+    class Provider:
+        def __init__(self, descriptor, cfg):
+            self.model = cfg["cloud_model_name"]
+            calls.append(self.model)
+
+        def capabilities(self):
+            if self.model == "old":
+                entered.set()
+                assert release.wait(2), "info/config was held behind network I/O"
+            return {"model": self.model}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vla_cloud, "VLACloudProvider", Provider)
+    thread = threading.Thread(target=lambda: results.put(card.dispatch("info", {"probe": True})), daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert card.dispatch("info", {})["capabilities"] == {}
+        # Reject the in-flight response even after an A→B→A configuration cycle.
+        card.dispatch("config", {"cloud_model_name": "new"})
+        card.dispatch("config", {"cloud_model_name": "old"})
+        assert results.empty(), "a lifecycle call waited for the running probe"
+    finally:
+        release.set()
+        thread.join(2)
+    assert not thread.is_alive()
+    stale = results.get_nowait()
+    assert stale["capabilities"] == {} and stale["probe_error"]
+    card.dispatch("config", {"cloud_model_name": "new"})
+    assert card.dispatch("info", {"probe": True})["capabilities"] == {"model": "new"}
+    assert calls == ["old", "new"]
+
+
 def test_action_enum_contains_info():
     enum = make_card().get_tools()[0]["inputSchema"]["properties"]["action"]["enum"]
     assert "info" in enum
+
+
+@pytest.mark.parametrize(("tool", "action"), [("vla", "config"), ("vla_config", None)])
+def test_vla_config_rpc_does_not_log_credentials(monkeypatch, caplog, tool, action):
+    from io import BytesIO
+    import logging
+    from types import ModuleType
+
+    for name in ("rclpy", "rclpy.executors"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    import main
+
+    caplog.set_level(logging.INFO)
+    cfg = {"api_key": "private-bearer-密钥\n'\"\\suffix", "endpoint": "http://private.invalid",
+           "cloud_model_name": "payload-only-model"}
+    arguments = {**cfg, **({"action": action} if action else {})}
+    bundle = object.__new__(main.ActuCoreBundle)
+    bundle._plugins = [make_card()]
+    monkeypatch.setattr(main, "_bundle", bundle)
+
+    def call(args=arguments, name=tool):
+        payload = json.dumps({"method": "tools/call", "id": 1,
+                              "params": {"name": name, "arguments": args}}).encode()
+        handler = object.__new__(main.make_handler())
+        handler.headers = {"Content-Length": len(payload)}
+        handler.rfile = BytesIO(payload)
+        responses = []
+        handler._send = lambda status, body: responses.append((status, json.loads(body)))
+        handler.do_POST()
+        (status, response), = responses
+        assert status == 200
+        return response
+
+    result = json.loads(call()["result"]["content"][0]["text"])
+    assert all(result["config"][k] == v for k, v in cfg.items())  # Keep the RPC reply unchanged.
+    assert "tools/call" not in caplog.text
+
+    def fail(_, args):
+        key, endpoint = args["api_key"], args["endpoint"]
+        error = RuntimeError(f"could not apply config {key} at {endpoint}: {key!r} "
+                             f"{json.dumps(key)} {json.dumps(key, ensure_ascii=False)} {arguments!r}")
+        error.__notes__ = [str(key)]
+        raise error from ValueError(endpoint)
+
+    monkeypatch.setattr(bundle, "dispatch", fail)
+    error = call()["error"]
+    assert error["code"] == -32603 and "could not apply config" in error["message"]
+    record, = [r for r in caplog.records if "VLA config RPC failed" in r.getMessage()]
+    assert "RuntimeError: could not apply config" in record.getMessage()
+    trace = logging.Formatter().formatException(record.exc_info)
+    assert "Traceback" in trace and "in fail" in trace
+    for text in (caplog.text, trace, error["message"]):
+        assert not any(value in text for value in ("private-bearer-", cfg["endpoint"], cfg["cloud_model_name"]))
+
+    for field, invalid in (("api_key", 871342655), ("endpoint", ["invalid-secret"])):
+        error = call({**arguments, field: invalid})["error"]
+        assert error["message"] == f"{field} must be a string"
+        assert caplog.records[-1].exc_info and error["message"] in caplog.records[-1].getMessage()
+    assert "871342655" not in caplog.text and "invalid-secret" not in caplog.text
 
 
 def test_prefix_has_no_underscore():
@@ -513,6 +719,15 @@ def test_remote_only_fields_are_hidden_for_a_local_provider():
         assert props[field]["x-show-when"] == {"provider": ["vla_cloud"]}, field
 
 
+def test_rgb_upload_settings_are_opt_in_and_shared_by_remote_instances():
+    props = _properties()
+    for name, limit in (("upload_max_width", 4096), ("upload_jpeg_quality", 95)):
+        field = props[name]
+        assert field["type"] == "integer" and field["scope"] == "shared"
+        assert field["minimum"] == field["default"] == 0 and field["maximum"] == limit
+        assert field["x-show-when"] == props["endpoint"]["x-show-when"]
+
+
 def test_the_cloud_fields_are_ordered_the_way_they_are_filled_in():
     """表单顺序就是 schema 顺序（sidebar.js 遍历 Object.entries）。
 
@@ -523,6 +738,17 @@ def test_the_cloud_fields_are_ordered_the_way_they_are_filled_in():
     keys = list(_properties())
     order = [keys.index(f) for f in ("endpoint", "api_key", "cloud_model_name")]
     assert order == sorted(order), f"云端三项的顺序不对：{keys}"
+
+
+def test_cloud_credentials_and_private_endpoint_are_marked_in_generated_schema():
+    endpoint = "https://private-vla.invalid:8443"
+    key = "synthetic-key-never-in-schema"
+    schema = make_card(provider="vla_cloud", endpoint=endpoint, api_key=key).get_tools()[0]["configSchema"]
+    props = schema["properties"]
+    assert props["api_key"]["format"] == "password"
+    assert props["api_key"]["x-sensitive"] is True
+    assert props["endpoint"]["x-sensitive"] is True
+    assert endpoint not in json.dumps(schema) and key not in json.dumps(schema)
 
 
 def test_unnorm_key_is_settable_from_the_form():
@@ -642,7 +868,49 @@ def test_the_model_gets_the_levers_and_not_start_or_stop():
     assert set(schema["x-action-params"]) == {"execute", "pause", "interrupt",
                                               "resume"}
     # Still dispatchable by the canvas, just not offered to the model.
-    assert {"start", "stop"} <= set(schema["properties"]["action"]["enum"])
+    assert {"start", "stop", "reset_sync"} <= set(schema["properties"]["action"]["enum"])
+    confirm = schema["properties"]["confirm_stopped"]
+    assert confirm["type"] == "boolean" and "操作员" in confirm["description"]
+    assert "confirm_stopped" not in schema["required"]
+
+
+def test_sync_config_fields_are_scoped_and_keep_the_cloud_timeout_default():
+    schema = make_card().get_tools()[0]["configSchema"]
+    props = schema["properties"]
+    assert props["execution_mode"]["default"] == "continuous"
+    assert props["sync_chunk"]["x-show-when"] == {"execution_mode": ["sync_chunk"]}
+    assert props["task"]["type"] == "string" and props["task"]["scope"] == "instance"
+    assert props["task"]["default"] == "" and props["task"]["title"] == "默认任务指令"
+    assert "task" not in schema["required"]
+    assert props["timeout_ms"]["default"] == 500
+    assert all(text in props["timeout_ms"]["description"]
+               for text in (">=5000 毫秒", "max_infer_wait_ms", "健康探测"))
+
+
+def test_default_config_replay_before_actions_does_not_report_an_error():
+    card = _started_card()
+    for action in ("pause", "resume", "interrupt", "execute"):
+        result = card.dispatch("config", {"execution_mode": "continuous", "sync_chunk": {}})
+        assert result["state"] == "running"
+        assert card.dispatch(action, {"task": "fixture task"})["state"] != "error"
+        assert card.dispatch("info", {})["error"] == ""
+
+
+@pytest.mark.parametrize("starting", [False, True])
+def test_sync_config_replay_preserves_errors_but_changes_are_rejected(starting):
+    budget = dict(max_infer_wait_ms=500, chunk_deadline_ms=750, max_exec_steps=2, max_state_drift=[.01] * 7)
+    saved = dict(execution_mode="sync_chunk", sync_chunk=budget)
+    card = make_card(**saved) if starting else _started_card(**saved)
+    card._starting = starting
+    card._last_error = "provider unavailable"
+    replay = json.loads(json.dumps(saved))
+    assert "config" in card.dispatch("config", replay)
+    assert card.dispatch("info", {})["error"] == "provider unavailable"
+    before = dict(card._cfg)
+    for change in ({"execution_mode": "continuous"}, {"sync_chunk": dict(budget, max_state_drift=[.02] * 7)},
+                   {"sync_chunk": None}):
+        assert card.dispatch("config", {**change, "topic": "/changed"})["state"] == "error"
+        assert card._cfg == before
 
 
 def test_pause_keeps_the_planned_chunk_and_interrupt_throws_it_away():
@@ -708,10 +976,14 @@ def test_halting_a_card_that_is_not_running_is_not_an_error():
 
 class _CountingPublisher:
     def __init__(self):
-        self.published = 0
+        self.messages = []
 
-    def publish(self, _message):
-        self.published += 1
+    @property
+    def published(self):
+        return len(self.messages)
+
+    def publish(self, message):
+        self.messages.append(json.loads(message.data))
 
 
 def test_the_output_topic_is_declared_not_only_discovered():
@@ -802,6 +1074,9 @@ class _Graph:
         # 用例抓到的原因：这个假件把除了出问题的那一项之外的一切都记了下来。
         self.subscribed.append((message_type.__name__, topic, callback, qos))
 
+    def destroy_node(self):
+        pass
+
 
 def _caps(**over):
     """一份能通过协商的 capabilities。
@@ -837,6 +1112,24 @@ def test_roles_come_from_the_message_type_not_the_topic_name():
     assert problem == ""
     assert binding["state"] == "/st"
     assert list(binding["images"].values()) == ["/cam"]
+
+
+@pytest.mark.parametrize("mode,count,accepted", [
+    ("sync_chunk", 2, False), ("sync_chunk", 1, True), ("continuous", 2, True),
+])
+def test_only_sync_multiple_cameras_require_the_model_to_name_each_view(mode, count, accepted):
+    _stub_ros_messages()
+    camera_map = {f"/{view}": dict(camera_id=view, role=view, cam_key=f"{view}_rgb")
+                  for view in ("top", "wrist")[:count]}
+    card = make_card(execution_mode=mode, camera_map=camera_map)
+    node = _Graph({topic: ["sensor_msgs/msg/CompressedImage"] for topic in camera_map})
+    binding, problem = card._bind_inputs(node, list(camera_map), _caps(n_cameras=count))
+    if accepted:
+        assert problem == ""
+        assert set(binding["images"]) == {v["cam_key"] for v in camera_map.values()}
+    else:
+        assert binding is None and "requires explicit model camera_keys" in problem
+        assert node.subscribed == []
 
 
 def test_observations_are_subscribed_best_effort():
@@ -993,9 +1286,9 @@ def test_the_observation_carries_the_task_as_the_prompt():
     assert card.observation().prompt == "把杯子递给我"
 
 
-def test_the_card_declares_both_input_ports():
-    ports = make_card().get_tools()[0]["topic_in"]
-    assert [p["format"] for p in ports] == ["image/jpeg", "state/joint"]
+def test_the_card_declares_four_input_ports_with_an_empty_camera_map():
+    ports = make_card(camera_map={}).get_tools()[0]["topic_in"]
+    assert [p["format"] for p in ports] == ["image/jpeg", "state/joint", "image/png", "image/depth-zlib"]
 
 
 # ── execute ──────────────────────────────────────────────────────────────────
@@ -1007,6 +1300,21 @@ def test_execute_is_how_a_model_tells_the_policy_what_to_do():
 
     assert result["task"] == "把杯子递给我"
     assert card.observation().prompt == "把杯子递给我"
+
+
+def test_execute_logs_a_bounded_ascii_preview_without_changing_the_task(caplog):
+    card = _started_card()
+    task = "start\r\n\x1b把" + "x" * 320 + "END"
+
+    with caplog.at_level("INFO", logger="plugins.vla.plugin"):
+        result = card.dispatch("vla", {"action": "execute", "task": task})
+
+    assert result["task"] == card.observation().prompt == task
+    message, = [r.getMessage() for r in caplog.records if r.name == "plugins.vla.plugin"]
+    prefix = r"start\r\n\x1b\u628a"
+    preview = prefix + "x" * (200 - len(prefix)) + "..."
+    assert message == f"vla execute: task_len={len(task)} task={preview}"
+    assert message.isascii() and message.isprintable() and message.splitlines() == [message]
 
 
 def test_changing_the_task_throws_away_the_plan_made_for_the_old_one():
@@ -1050,10 +1358,15 @@ def test_the_model_can_reach_execute():
     """`x-action-params` is the model's entire reach (mcp_client.py
     `_to_openai_schema`). Without execute listed there, a policy could be
     paused and resumed but never told what to do."""
-    schema = make_card().get_tools()[0]["inputSchema"]
+    tool = make_card().get_tools()[0]
+    schema = tool["inputSchema"]
 
     assert set(schema["x-action-params"]) == {"execute", "pause", "interrupt", "resume"}
-    assert schema["x-action-params"]["execute"]["params"] == ["task"]
+    execute = schema["x-action-params"]["execute"]
+    assert execute["params"] == execute["required"] == ["task"]
+    assert schema["required"] == ["action"]
+    assert all(word in tool["description"] for word in ("视觉", "抓取", "放置"))
+    assert "execute(task=" in execute["description"]
     assert {"start", "stop"} <= set(schema["properties"]["action"]["enum"])
 
 
@@ -1569,3 +1882,640 @@ def test_mock_leaves_non_eef_segments_alone():
     """腰那三维是关节角，照旧走逐分量的正弦。"""
     step = _mock_on(EEF_DESC).infer(None)[-1]
     assert any(abs(v) > 1e-9 for v in step[14:17]), "腰应当在动"
+
+
+# ── the real worker, without a timer, socket or device ──────────────────────
+
+def _join_worker(thread):
+    assert thread is not threading.current_thread(), "provider ran on the tick thread"
+    thread.join(timeout=2)
+    assert not thread.is_alive(), "released provider thread did not exit"
+
+
+def test_single_flight_refuses_instead_of_queueing_or_overwriting_a_result():
+    flight = SingleFlight()
+    token, result = object(), object()
+    release, rejected = threading.Event(), threading.Event()
+    workers = Queue()
+
+    def work():
+        workers.put(threading.current_thread())
+        assert release.wait(5)
+        return result
+
+    assert not flight.busy and flight.poll() is None
+    assert flight.submit(token, work)
+    try:
+        worker = workers.get(timeout=2)
+        assert worker.daemon
+        assert flight.busy and flight.poll() is None
+        for generation in range(16):
+            assert not flight.submit(generation, rejected.set)
+    finally:
+        release.set()
+    _join_worker(worker)
+    assert not flight.submit("overwrite", rejected.set)
+    assert flight.poll() == (token, result, None)
+    assert not flight.busy and flight.poll() is None
+    assert not rejected.is_set()
+
+    failure = RuntimeError("offline failure")
+
+    def fail():
+        workers.put(threading.current_thread())
+        raise failure
+
+    assert flight.submit("retry", fail)
+    _join_worker(workers.get(timeout=2))
+    assert flight.poll() == ("retry", None, failure)
+    assert not flight.busy and flight.poll() is None
+
+
+def test_single_flight_does_not_reuse_a_thread_still_unwinding(monkeypatch):
+    import plugins.vla.inference_worker as module
+
+    unwinding, exit_thread = threading.Event(), threading.Event()
+
+    class SlowExit(threading.Thread):
+        def run(self):
+            super().run()  # The provider returned and the worker stored its result.
+            unwinding.set()
+            assert exit_thread.wait(5)
+
+    monkeypatch.setattr(module, "Thread", SlowExit)
+    flight = SingleFlight()
+    worker = Queue()
+    assert flight.submit("old", lambda: worker.put(threading.current_thread()))
+    try:
+        assert unwinding.wait(2)
+        assert flight.busy and flight.poll() is None
+        assert not flight.submit("new", lambda: None)
+    finally:
+        exit_thread.set()
+    _join_worker(worker.get(timeout=2))
+    assert flight.poll() == ("old", None, None)
+
+
+def test_thread_start_failure_does_not_reserve_a_slot(monkeypatch):
+    def unavailable(thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr("plugins.vla.inference_worker.Thread.start", unavailable)
+    flight = SingleFlight()
+    assert not flight.submit("old", lambda: None)
+    assert not flight.busy and flight.poll() is None
+
+
+class _OfflineProvider:
+    def __init__(self, *, block=None, chunk=None):
+        self.block = block
+        self.chunk = chunk
+        self.release = threading.Event()
+        self.health_calls = Queue()
+        self.inferences = Queue()
+
+    def capabilities(self):
+        names = DESCRIPTOR["joint_names"]
+        return _caps(n_cameras=1, needs_state=True, chunk_size=2,
+                     action_names=names, state_names=names)
+
+    def health(self):
+        self.health_calls.put(threading.current_thread())
+        if self.block == "health":
+            assert self.release.wait(5), "card waited for provider.health"
+        return True
+
+    def infer(self, observation, inference_delay=0):
+        self.inferences.put((observation, threading.current_thread()))
+        if self.block == "infer":
+            assert self.release.wait(5), "card waited for provider.infer"
+        if isinstance(self.chunk, Exception):
+            raise self.chunk
+        if self.chunk is not None:
+            return self.chunk
+        value = -0.25 if observation.prompt == "old" else 0.25
+        return [[value] * 7, [value / 2] * 7]
+
+    def close(self):
+        pass
+
+
+def _offline_card(monkeypatch, *providers, **cfg):
+    """Replace only provider discovery and node creation; start and bind for real."""
+    card = make_card(provider="offline", **cfg)
+    instances = iter(providers)
+
+    def discover_offline():
+        return {"offline": lambda *a, **k: next(instances)}
+
+    discover_offline.errors = {}
+    monkeypatch.setattr("plugins.vla.plugin.discover", discover_offline)
+
+    def open_publisher(mode):
+        card._node = _Graph({"/camera": ["sensor_msgs/msg/CompressedImage"],
+                             **{k: ["std_msgs/msg/String"] for k in ("/state", "/ready", "/receipt")}})
+        card._publisher = _CountingPublisher()
+
+    monkeypatch.setattr(card, "_open_publisher", open_publisher)
+    return card
+
+
+def _start_offline(card, task, descriptor=DESCRIPTOR, *, stamp=None, received_mono=None, execute=True):
+    reply = card.dispatch("start", {"task": task, "control_interface": descriptor,
+                                    "input_topics": ["/camera", "/state"]})
+    assert reply["state"] in ("paused", "loading"), reply
+    if execute:
+        reply = card.dispatch("execute", {"task": task})
+        assert reply["state"] in ("running", "loading"), reply
+    _feed_observation(card, int(time.time() * 1000) if stamp is None else stamp,
+                      received_mono=received_mono)
+    return card._publisher
+
+
+def _feed_observation(card, stamp, value=0.0, *, received_mono=None):
+    assert card.ingest_image("cam0", b"offline frame", stamp_ms=stamp,
+                             stamp_ns=stamp * 10**6 + 10,
+                             received_mono=time.monotonic() if received_mono is None else received_mono)
+    assert card.ingest_state_payload({"schema": "motus.control/1", "kind": "joint_state",
+                                      "stamp_ms": stamp, "stamp_ns": stamp * 10**6 + 20,
+                                      "names": DESCRIPTOR["joint_names"], "values": [value] * 7})
+
+
+@pytest.mark.parametrize("mode", ["continuous", "sync_chunk"])
+@pytest.mark.parametrize("default, start_task", [("", None), ("  default task  ", None),
+                                                 ("  default task  ", "  ")])
+def test_loading_card_becomes_paused_and_needs_explicit_task_control(monkeypatch, mode, default, start_task):
+    wall, mono = 1_800_000_000_000, 10.0
+    monkeypatch.setattr("plugins.vla.plugin.time",
+                        SimpleNamespace(time=lambda: wall / 1000, monotonic=lambda: mono))
+
+    class LoadingProvider(_OfflineProvider):
+        def capabilities(self):
+            return dict(super().capabilities(), ready=False)
+
+    provider = LoadingProvider()
+    budget = dict(max_infer_wait_ms=500, chunk_deadline_ms=750, max_exec_steps=2, max_state_drift=[.01] * 7)
+    descriptor = DESCRIPTOR
+    if mode == "sync_chunk":
+        descriptor = dict(DESCRIPTOR, sync_chunk=dict(schema="motus.sync_chunk/1", ready_topic="/ready",
+                                                      receipt_topic="/receipt", **budget))
+    card = _offline_card(monkeypatch, provider, execution_mode=mode, sync_chunk=budget, task=default)
+    try:
+        publisher = _start_offline(card, start_task, descriptor, stamp=wall, received_mono=mono, execute=False)
+        assert card.dispatch("info", {})["state"] == "loading"
+        staged_task = default.strip() if start_task is None else ""
+        assert card.dispatch("info", {})["task"] == staged_task
+
+        def ready():
+            if mode == "sync_chunk":
+                assert card.ingest_feedback(dict(schema="motus.sync_chunk/1", kind="state", ready=True,
+                                                 stationary=True, holder=None, stamp_ms=wall, values=[0.] * 7))
+
+        ready()
+        card._tick()
+        _join_worker(provider.health_calls.get(timeout=2))
+        for _ in range(3):
+            card._tick()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert provider.inferences.empty() and publisher.messages == []
+
+        for invalid in ("", "  ", 3):
+            assert card.dispatch("execute", {"task": invalid})["state"] == "error"
+        if not default:
+            assert card.dispatch("execute", {})["state"] == "error"
+            assert card.dispatch("execute", {"task": None})["state"] == "error"
+        assert card.dispatch("resume", {}) == {
+            "state": "error", "message": "resume 需要先通过 execute 下达非空 task 指令",
+        }
+        card._tick()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert provider.inferences.empty() and publisher.messages == []
+
+        if default:
+            assert card.dispatch("execute", {})["task"] == default.strip()
+            assert card.dispatch("pause", {})["state"] == "paused"
+            assert card.dispatch("resume", {})["state"] == "running"
+            assert card.dispatch("execute", {"task": None})["task"] == default.strip()
+        assert card.dispatch("execute", {"task": "  new task  "})["task"] == "new task"
+        # A task change clears the old sync authority sample; feed a fresh sample normally.
+        wall, mono = wall + 1, mono + .001
+        _feed_observation(card, wall, received_mono=mono)
+        ready()
+        card._tick()
+        obs, worker = provider.inferences.get(timeout=2)
+        _join_worker(worker)
+        assert obs.prompt == "new task"
+        assert publisher.messages == []
+        card._tick()
+        assert len(publisher.messages) == 1
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_continuous_tick_keeps_the_frozen_observation_across_pause(monkeypatch):
+    provider = _OfflineProvider()
+    card = _offline_card(monkeypatch, provider)
+    publisher = _start_offline(card, "old")
+    card._tick()
+    obs, worker = provider.inferences.get(timeout=2)
+    _join_worker(worker)
+    assert provider.health_calls.get(timeout=2) is worker
+    assert publisher.messages == [], "the worker must not publish"
+    card._tick()
+    first, = publisher.messages
+    assert first["chunk"] == {"index": 0, "size": 2}
+    assert first["values"] == [-0.25] * 7
+    assert first["obs_stamp_ms"] == obs.t_capture_ms and "obs_stamps_ns" not in first
+    assert obs.obs_stamps_ns["images"]["cam0"] == obs.t_capture_ms * 10**6 + 10
+
+    assert card.dispatch("pause", {})["chunk_pending"] == 1
+    _feed_observation(card, obs.t_capture_ms + 1, 0.5)
+    card._tick()
+    assert publisher.messages == [first]
+    card.dispatch("resume", {})
+    card._tick()
+    _, second = publisher.messages
+    assert second["seq"] == first["seq"] + 1
+    assert second["chunk"] == {"index": 1, "size": 2}
+    assert second["values"] == [-0.125] * 7
+    assert second["obs_stamp_ms"] == first["obs_stamp_ms"] and "obs_stamps_ns" not in second
+    assert provider.inferences.empty(), "resume must not replace a retained chunk"
+
+
+def _start_playback(monkeypatch, provider, descriptor=DESCRIPTOR, *, rtc=True):
+    """First inference takes five 16 Hz periods; thereafter advance one tick at a time."""
+    now = 10.0
+    monkeypatch.setattr("plugins.vla.plugin.time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    caps = dict(provider.capabilities(), supports_rtc=rtc, chunk_size=len(provider.chunk),
+                action_dim=descriptor["dof"], control_mode=descriptor["mode"])
+    monkeypatch.setattr(provider, "capabilities", lambda: caps)
+    card = _offline_card(monkeypatch, provider, rate_hz=16)
+    pub = _start_offline(card, "play", descriptor, stamp=10000, received_mono=now)
+    card._tick()
+    _, worker = provider.inferences.get(timeout=2)
+    _join_worker(worker)
+    assert not pub.messages
+    now += 5 / 16
+
+    def tick(*, skipped=0):
+        nonlocal now
+        now += skipped / 16
+        _feed_observation(card, int(now * 1000), received_mono=now)
+        card._tick()
+        now += 1 / 16
+
+    return card, pub.messages, tick
+
+
+@pytest.mark.parametrize("descriptor,quaternions,rtc", [
+    (DESCRIPTOR, (), True),
+    (DESCRIPTOR, (), "false"),
+    (dict(DESCRIPTOR, mode="eef_pose"), (3,), False),
+    (dict(EEF_DESC, groups=[dict(EEF_DESC["groups"][0], mode=""), *EEF_DESC["groups"][1:]]), (3, 10), True),
+], ids=["joint", "malformed-rtc", "ungrouped-eef-no-rtc", "two-poses-and-waist"])
+def test_continuous_prefetch_keeps_publishing_then_aligns_and_blends(monkeypatch, descriptor, quaternions, rtc):
+    import math
+
+    class Provider(_OfflineProvider):
+        def infer(self, observation, inference_delay=0, prev_chunk=None):
+            self.delay = inference_delay
+            self.tail = [list(row) for row in prev_chunk or []]
+            if prev_chunk:
+                prev_chunk[1][0] = 99  # a provider must not be able to corrupt the playing chunk
+            return super().infer(observation)
+
+    old = [[-i / 100] * descriptor["dof"] for i in range(16)]
+    new = [[(i + 1) / 100] * descriptor["dof"] for i in range(16)]
+    for offset in quaternions:
+        for a, b in zip(old, new):
+            a[offset:offset + 4], b[offset:offset + 4] = [0, 0, 0, 1], [1, 0, 0, 0]
+    provider = Provider(chunk=old)
+    card, messages, tick = _start_playback(monkeypatch, provider, descriptor, rtc=rtc)
+    assert (provider.delay, provider.tail) == (0, [])
+    for _ in range(9):
+        tick()
+    info = card.dispatch("info", {})
+    assert info["infer_ewma_ms"] == pytest.approx(312.5) and info["prefetches"] == 0
+    provider.chunk, provider.block = new, "infer"
+    try:
+        tick()  # seven remaining: five periods of latency plus two of headroom
+        obs, worker = provider.inferences.get(timeout=2)
+        assert obs.t_capture_ms == messages[-1]["stamp_ms"] > messages[-1]["obs_stamp_ms"]
+        assert (provider.delay, provider.tail) == ((5, old[9:]) if rtc is True else (0, []))
+        tick()
+        assert worker.is_alive() and provider.inferences.empty()
+        assert [m["values"] for m in messages] == old[:11]
+    finally:
+        provider.release.set()
+    _join_worker(worker)
+    for i in range(5):  # first four blended; the fifth must already be entirely new
+        tick()
+        step = messages[11 + i]
+        assert step["chunk"] == {"index": i, "size": 14} and step["obs_stamp_ms"] == obs.t_capture_ms
+        w = .5 * (1 - math.cos(math.pi * (i + 1) / 5))
+        expected = [(1 - w) * a + w * b for a, b in zip(old[11 + i], new[2 + i])]
+        for offset in quaternions:
+            expected[offset:offset + 4] = new[2 + i][offset:offset + 4]
+        assert step["values"] == pytest.approx(expected)
+    info = card.dispatch("info", {})
+    assert info["prefetches"] == 1 and info["infer_ewma_ms"] == pytest.approx(.7 * 312.5 + .3 * 125)
+    card.dispatch("stop", {})
+    info = card.dispatch("info", {})
+    assert info["prefetches"] == 0 and info["infer_ewma_ms"] is None
+
+
+@pytest.mark.parametrize("case", ["pause", "expired-tail", "expired-reply", "gap", "short-reply"])
+def test_continuous_prefetch_handoff_with_legacy_infer(monkeypatch, case):
+    class Legacy(_OfflineProvider):
+        def infer(self, observation, inference_delay=0):  # no prev_chunk
+            self.delay = inference_delay
+            return super().infer(observation)
+
+    old = [[-i / 10] * 7 for i in range(5)]
+    new = [[(i + 1) / 10] * 7 for i in range(4)]
+    provider = Legacy(chunk=old)
+    desc = DESCRIPTOR
+    if case in ("expired-tail", "expired-reply"):
+        desc = dict(desc, rate=dict(desc["rate"], max_obs_age_ms=400))
+    card, messages, tick = _start_playback(monkeypatch, provider, desc)
+    tick()
+    provider.chunk, provider.block = new, "infer"
+    try:
+        tick()
+        assert card.dispatch("info", {})["inference_in_flight"]
+        _, worker = provider.inferences.get(timeout=2)
+        assert provider.delay == 3  # five-period estimate capped at chunk_size - 2
+        if case == "pause":
+            assert card.dispatch("pause", {})["chunk_pending"] == 3
+        elif case == "gap":
+            for _ in range(4):
+                tick()
+            assert [m["values"] for m in messages] == old
+        elif case == "short-reply":
+            tick()
+    finally:
+        provider.release.set()
+    _join_worker(worker)
+    if case == "pause":
+        card.dispatch("resume", {})
+    tick(skipped=6 if case == "expired-reply" else 0)
+    if case == "expired-reply":
+        assert [m["values"] for m in messages] == old[:2]
+        assert card.dispatch("info", {})["infer_ewma_ms"] == pytest.approx(312.5)
+    elif case == "pause":
+        assert messages[-1]["values"] == old[2]
+    elif case == "short-reply":
+        # Two periods elapsed, but keep three new actions; just two old actions remain.
+        assert messages[-1]["chunk"] == {"index": 0, "size": 3}
+        assert messages[-1]["values"] == pytest.approx([.75 * old[3][0] + .25 * new[1][0]] * 7)
+    else:
+        assert messages[-1]["values"] == new[0]  # no skipping or blending after expiry or starvation
+
+
+@pytest.mark.parametrize("steps", [1, 2], ids=["single-step", "submission-failed"])
+def test_only_successful_early_submissions_count_as_prefetches(monkeypatch, steps):
+    provider = _OfflineProvider(chunk=[[.1] * 7] * steps)
+    card, messages, tick = _start_playback(monkeypatch, provider)
+    if steps == 2:
+        monkeypatch.setattr(card._worker, "submit", lambda token, work: False)
+    for _ in range(steps):
+        tick()
+    info = card.dispatch("info", {})
+    assert len(messages) == steps and info["prefetches"] == 0 and not info["inference_in_flight"]
+    assert bool(info["error"]) == (steps == 2)
+
+
+@pytest.mark.parametrize("phase", ["health", "infer"])
+@pytest.mark.parametrize("restart", [False, True], ids=["change-task", "stop-and-restart"])
+def test_blocked_provider_cannot_hold_or_overtake_a_new_generation(monkeypatch, phase, restart):
+    old = _OfflineProvider(block=phase)
+    new = _OfflineProvider() if restart else old
+    card = _offline_card(monkeypatch, old, new)
+    before = _start_offline(card, "old")
+    tick_thread = threading.current_thread()
+    try:
+        start = time.monotonic()
+        card._tick()
+        assert time.monotonic() - start < 1, "tick blocked behind the provider"
+        worker = old.health_calls.get(timeout=2)
+        assert worker is not tick_thread and worker.daemon
+        if phase == "infer":
+            obs, infer_thread = old.inferences.get(timeout=2)
+            assert obs.prompt == "old" and infer_thread is worker
+
+        start = time.monotonic()
+        if restart:
+            assert card.dispatch("stop", {})["state"] == "idle"
+            card._tick()
+            after = _start_offline(card, "new")
+        else:
+            assert card.dispatch("execute", {"task": "new"})["task"] == "new"
+            after = before
+        assert time.monotonic() - start < 1, "task control blocked behind the provider"
+        for _ in range(12):
+            card._tick()
+        assert new.health_calls.empty() and new.inferences.empty()
+        assert before.messages == after.messages == []
+    finally:
+        old.release.set()
+    _join_worker(worker)
+
+    # Poll the old result. A card may submit the new job on this tick or the next.
+    # If the old health check completed after invalidation, it need not have inferred.
+    if phase == "health" and not old.inferences.empty():
+        obs, stale_worker = old.inferences.get_nowait()
+        assert obs.prompt == "old" and stale_worker is worker
+    for _ in range(2):
+        card._tick()
+        try:
+            obs, fresh_worker = new.inferences.get(timeout=0.5)
+            break
+        except Empty:
+            pass
+    else:
+        pytest.fail("no fresh inference after draining the stale flight")
+    assert obs.prompt == "new" and fresh_worker not in (worker, tick_thread)
+    _join_worker(fresh_worker)
+    assert before.messages == after.messages == [], "late result reached a publisher"
+    card._tick()
+    first, = after.messages
+    assert first["values"] == [0.25] * 7
+    assert first["chunk"]["index"] == 0
+    if restart:
+        assert before.messages == []
+
+
+@pytest.mark.parametrize("bad", [RuntimeError("offline failure"), [], [[0.0] * 7, [1.0]],
+                                 [[0.0] * 7, [float("nan")] * 7]],
+                         ids=["provider-error", "empty", "bad-final-width", "bad-final-number"])
+def test_failed_or_malformed_chunk_never_publishes_even_its_valid_prefix(monkeypatch, bad):
+    provider = _OfflineProvider(chunk=bad)
+    card = _offline_card(monkeypatch, provider)
+    publisher = _start_offline(card, "test")
+    card._tick()
+    _, worker = provider.inferences.get(timeout=2)
+    _join_worker(worker)
+    card._tick()
+    info = card.dispatch("info", {})
+    assert publisher.messages == []
+    assert info["published"] == info["chunk_pending"] == 0
+    assert info["error"], "failure must be observable, not just silence"
+
+
+def test_sync_timeout_rejects_a_late_success_without_freeing_the_running_thread(monkeypatch):
+    budget = dict(max_infer_wait_ms=100, chunk_deadline_ms=500, max_exec_steps=2,
+                  max_state_drift=[0.01] * 7)
+    descriptor = {**DESCRIPTOR, "rate": {**DESCRIPTOR["rate"], "max_obs_age_ms": 500},
+                  "sync_chunk": dict(schema="motus.sync_chunk/1", ready_topic="/ready",
+                                     receipt_topic="/receipt", **budget)}
+    provider = _OfflineProvider(block="infer")
+    card = _offline_card(monkeypatch, provider, execution_mode="sync_chunk", sync_chunk=budget)
+    # Keep the live inputs fresh; only the request in flight should time out.
+    wall, mono = 1_800_000_000.0, 10.0
+    clock = SimpleNamespace(time=lambda: wall, monotonic=lambda: mono)
+    monkeypatch.setattr("plugins.vla.plugin.time", clock)
+    publisher = _start_offline(card, "old", descriptor, stamp=int(wall * 1000), received_mono=mono)
+    ready = {"schema": "motus.sync_chunk/1", "kind": "state", "stamp_ms": int(wall * 1000),
+             "ready": True, "stationary": True, "holder": None, "values": [0.0] * 7}
+    assert card.ingest_feedback(ready, "state")
+    try:
+        card._tick()
+        _, worker = provider.inferences.get(timeout=2)
+        mono += 0.101
+        wall += 0.101
+        stamp = int(wall * 1000)
+        _feed_observation(card, stamp, received_mono=mono)
+        assert card.ingest_feedback({**ready, "stamp_ms": stamp}, "state")
+        card._tick()
+        assert card.dispatch("info", {})["inference_in_flight"]
+        assert provider.inferences.empty() and publisher.messages == []
+    finally:
+        provider.release.set()
+    _join_worker(worker)
+    card._tick()
+    assert not publisher.messages, "fresh live inputs cannot extend the frozen request's budget"
+
+
+@pytest.mark.parametrize("age_cap", [None, 300])
+def test_continuous_keeps_only_the_driver_declared_observation_age_cap(monkeypatch, age_cap):
+    wall, mono = 1_800_000_000_000, 10.0
+    monkeypatch.setattr("plugins.vla.plugin.time",
+                        SimpleNamespace(time=lambda: wall / 1000, monotonic=lambda: mono))
+    provider = _OfflineProvider()
+    card = _offline_card(monkeypatch, provider)
+    rate = dict(DESCRIPTOR["rate"])
+    if age_cap is not None:
+        rate["max_obs_age_ms"] = age_cap
+    publisher = _start_offline(card, "old", {**DESCRIPTOR, "rate": rate}, stamp=wall - 600, received_mono=mono)
+    card._tick()
+    if age_cap is None:
+        _, worker = provider.inferences.get(timeout=2)
+        _join_worker(worker)
+        card._tick()
+        first, = publisher.messages
+        assert first["obs_stamp_ms"] == wall - 600 and "execution_mode" not in first
+    else:
+        assert not card.dispatch("info", {})["inference_in_flight"]
+        assert not publisher.messages
+
+
+@pytest.mark.parametrize("modality", ["ready", "state", "camera"])
+@pytest.mark.parametrize("boundary", ["wire-ms", "receipt-mono"])
+def test_sync_rejects_each_channel_on_either_completion_boundary(modality, boundary):
+    from plugins.vla.sync_chunk import SyncGate
+
+    gate = SyncGate(dict(dof=1, watchdog_ms=200, max_infer_wait_ms=500, exec_steps=1,
+                         max_state_drift=[0.01], chunk_deadline_ms=600), VLAPlugin.SOURCE)
+    q = [0.125]
+
+    def ready(stamp, mono):
+        assert gate.feedback(dict(schema="motus.sync_chunk/1", kind="state", values=q, ready=True,
+                                  stationary=True, holder=VLAPlugin.SOURCE, stamp_ms=stamp), 10003, mono)
+
+    def obs(state, camera, sm, cm):
+        return Observation(images={"top": b"frame"}, state=q, t_capture_ms=min(state, camera),
+                           obs_stamps_ns={"state": state * 10**6 + 900_000,
+                                          "images": {"top": camera * 10**6 + 900_000}},
+                           received_mono={"state": sm, "images": {"top": cm}})
+
+    ready(10000, 10.)
+    assert gate.can_infer(obs(10000, 10000, 10., 10.), 10000, 10.)
+    assert gate.begin("s", 1, 1, obs(10000, 10000, 10., 10.), 10000, 10., 1,
+                      measured=(q, 10000, 10.))
+    gate.sent(0, 10000, 10.)
+    assert gate.feedback(dict(schema="motus.sync_chunk/1", kind="terminal", status="completed",
+                              source=VLAPlugin.SOURCE, session_id="s", generation=1, chunk_id=1,
+                              stationary=True, stamp_ms=10001), 10001, 10.001)
+    stamps = {k: 10002 for k in ("ready", "state", "camera")}
+    received = {k: 10.002 for k in stamps}
+    if boundary == "wire-ms":
+        stamps[modality] = 10001  # Even a later nanosecond within this millisecond is insufficient.
+    else:
+        received[modality] = 10.001
+    ready(stamps["ready"], received["ready"])
+    sample = obs(stamps["state"], stamps["camera"], received["state"], received["camera"])
+    assert not gate.can_infer(sample, 10002, 10.002)
+    ready(10003, 10.003)
+    assert gate.can_infer(obs(10003, 10003, 10.003, 10.003), 10003, 10.003)
+
+
+def test_restarted_subscription_can_confirm_expired_abort_but_cannot_rearm_it(monkeypatch):
+    budget = dict(max_infer_wait_ms=200, chunk_deadline_ms=300, max_exec_steps=2, max_state_drift=[.01] * 7)
+    desc = {**DESCRIPTOR, "sync_chunk": dict(schema="motus.sync_chunk/1", ready_topic="/ready",
+                                              receipt_topic="/receipt", **budget)}
+    p1, p2, p3 = (_OfflineProvider() for _ in range(3))
+    card = _offline_card(monkeypatch, p1, p2, p3, execution_mode="sync_chunk", sync_chunk=budget)
+    wall, mono = 1_800_000_000_000, 10.
+    monkeypatch.setattr("plugins.vla.plugin.time",
+                        SimpleNamespace(time=lambda: wall / 1000, monotonic=lambda: mono))
+
+    def route(kind, node=None):
+        return next(cb for _, path, cb, _ in (node or card._node).subscribed if path == kind)
+
+    def ready():
+        assert card.ingest_feedback(dict(schema="motus.sync_chunk/1", kind="state", ready=True,
+                                         stationary=True, holder=None, stamp_ms=wall, values=[0.] * 7))
+
+    old_out = _start_offline(card, "old", desc, stamp=wall, received_mono=mono)
+    old_route = route("/receipt")
+    ready()
+    card._tick()
+    _, worker = p1.inferences.get(timeout=2)
+    _join_worker(worker)
+    card._tick()
+    first, = old_out.messages
+    wall, mono = wall + 50, mono + .05
+    card._tick()
+    assert len(old_out.messages) == 2
+
+    assert card.dispatch("stop", {})["state"] == "idle"
+    wall, mono = wall + 300, mono + .30
+    assert card.dispatch("info", {})["sync_phase"] == "blocked"
+    new_out = _start_offline(card, "new", desc, stamp=wall, received_mono=mono, execute=False)
+    terminal = dict(schema="motus.sync_chunk/1", kind="terminal", stationary=True, stamp_ms=wall,
+                    **{k: first[k] for k in ("source", "session_id", "generation", "chunk_id")})
+    assert not route("/receipt")(_Message(json.dumps(dict(terminal, status="completed"))))
+    abort = _Message(json.dumps(dict(terminal, status="aborted")))
+    assert not old_route(abort), "detached callback cannot consume a live terminal"
+    assert card.dispatch("info", {})["sync_lease_pending"]
+    assert route("/receipt")(abort)
+    info = card.dispatch("info", {})
+    assert not info["sync_lease_pending"] and info["sync_phase"] == "blocked" and info["error"]
+    assert card.dispatch("resume", {})["state"] == "error"
+    wall, mono = wall + 10, mono + .01
+    _feed_observation(card, wall, received_mono=mono)
+    ready()
+    card.dispatch("execute", {"task": "do not rearm"})
+    card._tick()
+    assert new_out.messages == [] and p2.inferences.empty()
+
+    card.dispatch("stop", {})
+    wall, mono = wall + 10, mono + .01
+    latest = _start_offline(card, "rearmed", desc, stamp=wall, received_mono=mono)
+    ready()
+    card._tick()
+    _, worker = p3.inferences.get(timeout=2)
+    _join_worker(worker)
+    card._tick()
+    command, = latest.messages
+    assert command["session_id"] != first["session_id"] and command["generation"] > first["generation"]

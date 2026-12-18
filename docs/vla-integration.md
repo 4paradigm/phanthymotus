@@ -81,6 +81,30 @@
 看到的是一台停住的机器人和没有原因。所有问题**一次性收齐**返回，而不是修一个重启一次再
 发现下一个。
 
+### 从接线到执行
+
+`info()` 默认不发起能力探测。启动前调用 `info(probe=true)`，`vla_cloud` 按已保存的端点查询
+`/capabilities`（缓存 30 秒，附加 `refresh=true` 可跳过缓存），`smolvla` 只读所选 checkpoint 的
+`config.json`，不下载或加载权重。卡片运行中已有协商结果时直接返回该结果。探测不能替代启动协商。
+
+图像接入 VLA 后按 `camera_info.id` 绑定，不按连线顺序猜视角。若另行指定模型键，实例配置 `camera_map`
+须列全实际接入的图像话题，例如 `{"/cam/top":{"camera_id":"rig/top","role":"top","cam_key":"top_rgb"}}`。
+`camera_id` 要与端口声明的完整 ID 一致，三类标识各自唯一。同步多相机的 `cam_key` 集合必须与模型的 `camera_keys` 一致。
+
+`execution_mode` 默认 `continuous`，按协商频率逐步发布，不等块完成回执。选择 `sync_chunk` 时，
+将 Servo 的 `state/joint` 接入 VLA，`control/joint` 接回同一 Servo；卡片和 Driver 必须协商同步预算与反馈通道。
+只有收到匹配的完成、静止回执并取得新观测，才能推理下一块；协商失败不降级。详见[同步块契约](vla-sync-chunk.md)。
+
+两种模式的 `start` 都只让卡片待命：加载时可先报 `loading`，就绪后为 `paused`（`_execution_armed=False`）。
+启动参数或配置中的 `task` 不会触发推理或发布。Agent 开始或切换任务须显式调用 `execute(task=...)`，
+传入非空自然语言指令。直接调用卡片时，只有省略 `task` 或传 `null` 才会依次尝试当前任务和配置默认值；
+显式空白或最终没有非空任务都报错。本次启动后首次成功 `execute` 前，`resume` 不能解锁执行。
+
+同步租约超时（`sync_phase: blocked`）后，`execute` 和 `resume` 都不能解锁。若终态回执丢失，操作员须先确认
+下游已停稳；仅当卡片已协商 `sync_chunk`、处于暂停或停止状态、不在启停中且推理线程已退出时，
+才可调用 `reset_sync(confirm_stopped=true)`（布尔值）。复位只清除本地租约、旧计划和观测，保留暂停或停止状态；
+恢复执行仍须显式操作和新的有效测量。
+
 ### 频率与 ttl 的由来
 
 `effective_rate()` 取三者最小：卡片配置的偏好、模型的 `control_hz`、驱动的
@@ -165,9 +189,8 @@ def PROVIDER(descriptor: dict, config: dict | None = None, on_status=None):
 - **真实的观测时刻。** `obs_stamp_ms` 的保护只有在它是**传感器采集时刻**而不是「驱动读到
   的时刻」时才成立。现在没有任何机制强制这一点，也没有跨机器的时间同步——远端推理一旦上
   线，这会是第一个暴露的问题。
-- **动作块级的接受/拒绝回执。** 现在的拒绝是逐条的（sink 的 `Verdict`），卡片按 rate 把
-  块拆开下发，驱动不知道这一批属于同一个块。要做碰撞再校验或块级回滚，需要驱动能对**一
-  个块**表态。
+- **动作块级的接受/拒绝回执。** `continuous` 仍按单步检查（sink 的 `Verdict`）。`sync_chunk`
+  的终态回执报告执行结果，不等同于执行前对整块做碰撞再校验或支持块级回滚。
 - **e-stop 与 `pause` 的语义差别要落到硬件。** 当前实现里暂停是「停止发送」，机器人保持
   位置并在下一条有效命令到达时**无预警恢复**。`ttl_ms` 是唯一拦住它拿旧命令恢复的东西。
   真正的 e-stop 应该是驱动侧的、需要人工复位的状态，而不是上游停止发送。

@@ -12,6 +12,7 @@ identical bad call because nothing said it had failed.
 Run: cd agent-core && python3 -m pytest tests/test_mcp_call_errors.py
 """
 import asyncio
+import json
 import os
 import pathlib
 import sys
@@ -173,6 +174,160 @@ def test_a_stale_name_for_an_unknown_tool_is_still_refused(monkeypatch):
     # resolve and the driver's own "Unknown tool" is the honest answer.
     assert seen[0]['name'] == 'no_such_card__play'
     assert '-32601' in out
+
+
+@pytest.mark.parametrize('suffix, args', [
+    ('vla', {'action': 'reset_sync'}),
+    ('vla__reset_sync', {}),
+    ('vla_reset_sync', {}),
+    ('vla_info', {'action': 'reset_sync'}),
+])
+@pytest.mark.parametrize('transport', ['http', 'peer'])
+def test_model_cannot_send_operator_reset(monkeypatch, suffix, args, transport):
+    from peer import mcp_bridge
+
+    monkeypatch.setattr(mcp_client, 'registry', {
+        MCP_ID: {'url': 'http://127.0.0.1:1/mcp', 'tools': ['vla'], 'transport': transport},
+    })
+    seen = []
+    _stub_jrpc(monkeypatch, {'content': []}, seen)
+
+    async def relay(*params):
+        seen.append(params)
+        return 'relayed'
+
+    monkeypatch.setattr(mcp_bridge, 'call', relay)
+    result = asyncio.run(mcp_client.call_tool(f'mcp__{MCP_ID}__{suffix}', args))
+    assert seen == []
+    assert '操作员' in result
+
+
+@pytest.mark.parametrize('tool, action', [('vla', 'reset_sync'), ('vla', 'start'), ('other', 'reset_sync')])
+def test_dashboard_skips_config_replay_only_for_vla_reset(monkeypatch, tool, action):
+    from api import mcp_manage
+
+    calls = []
+
+    class Response:
+        def __await__(self):
+            async def response():
+                return self
+            return response().__await__()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def json(self, **kwargs):
+            return {'result': {'content': [{'type': 'text', 'text': json.dumps({'state': 'paused'})}]}}
+
+    class Session(Response):
+        def post(self, url, *, json, headers):
+            if json['method'] == 'tools/call':
+                calls.append(json['params'])
+            return Response()
+
+    monkeypatch.setattr(mcp_manage.aiohttp, 'ClientSession', lambda **kwargs: Session())
+    monkeypatch.setattr(mcp_manage.config, 'main', {
+        'services': {'mcp': [{'id': MCP_ID, 'url': 'http://127.0.0.1:1/mcp', 'tools': [
+            {'name': tool, 'configSchema': {'properties': {'topic': {'scope': 'instance'}}}},
+        ]}]},
+        f'tool_config:{MCP_ID}:{tool}:card-id': {'topic': '/saved/topic'},
+    })
+    args = {'action': action, 'instance_id': 'card-id', **({'confirm_stopped': True} if action == 'reset_sync' else {})}
+    result = asyncio.run(mcp_manage.mcp_call_tool(MCP_ID, mcp_manage.MCPCallRequest(tool=tool, arguments=args)))
+    assert result['code'] == 200
+    assert calls[-1] == {'name': tool, 'arguments': args}
+    if (tool, action) == ('vla', 'reset_sync'):
+        assert len(calls) == 1
+    else:
+        assert calls[:-1] == [{'name': tool, 'arguments': {
+            'action': 'config', 'instance_id': 'card-id', 'topic': '/saved/topic',
+        }}]
+
+
+@pytest.mark.parametrize('mode', ['replay', 'default', 'running', 'non-info', 'rpc-error', 'timeout', 'starts'])
+def test_dashboard_info_replays_only_persisted_config_while_stopped(monkeypatch, tmp_path, caplog, capsys, mode):
+    from api import mcp_manage
+
+    cfg = mcp_manage.config
+    monkeypatch.setattr(cfg, 'DB_PATH', str(tmp_path / 'replay.sqlite'))
+    url = 'http://fixture.invalid/mcp'
+    cfg.main['core'] = {'project_running': mode == 'running'}
+    cfg.main['services'] = {'mcp': [{'id': MCP_ID, 'url': url, 'tools': [{
+        'name': 'preview', 'configSchema': {'required': ['unsaved'], 'properties': {
+            'api_key': {}, 'device_path': {}, 'unsaved': {}, 'channel': {'scope': 'instance'},
+        }},
+    }]}]}
+    key = f'tool_config:{MCP_ID}:preview'
+    saved = {'api_key': 'fixture-saved-key', 'device_path': '/dev/fixture-saved'}
+    cfg.main[key] = {**saved, 'retired': 'ignore unknown schema key'}
+    cfg.main[key + ':card-id'] = {'channel': 'fixture-saved-channel'}
+    cfg.main[key + ':different-card'] = {'channel': 'different-channel'}
+    cfg.main[f'tool_config:{MCP_ID}:other'] = {'api_key': 'different-tool-key'}
+    cfg.main['tool_config:other:preview'] = {'api_key': 'different-target-key'}
+    calls = []
+    info_content = [{'type': 'text', 'text': '{"state":"idle"}'}]
+    echo = {'error': {'message': 'remote replay failed: ' + saved['api_key']}}
+
+    class Response:
+        def __init__(self, data=None, error=None):
+            self.data, self.error = data, error
+
+        def __await__(self):
+            return self.__aenter__().__await__()
+
+        async def __aenter__(self):
+            if self.error:
+                raise self.error
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def json(self, **kwargs):
+            return self.data
+
+    class Session(Response):
+        def post(self, target_url, *, json, headers, **kwargs):
+            assert target_url == url
+            assert headers['Content-Type'] == 'application/json'
+            if json['method'] == 'initialize':
+                return Response()
+            params = json['params']
+            assert params['name'] == 'preview'
+            args = params['arguments']
+            calls.append(args)
+            if args['action'] != 'config':
+                return Response({'result': {'content': info_content}})
+            assert kwargs.get('allow_redirects') is False
+            assert 0 < kwargs['timeout'].total <= 2
+            if 'instance_id' not in args:
+                if mode == 'timeout':
+                    return Response(error=TimeoutError(saved['api_key']))
+                if mode == 'rpc-error':
+                    return Response(echo)
+                if mode == 'starts':
+                    cfg.main['core'] = {'project_running': True}
+            return Response({'result': {'content': [{'type': 'text', 'text': str(args)}]}})
+
+    monkeypatch.setattr(mcp_manage.aiohttp, 'ClientSession', lambda **kwargs: Session())
+    args = {'action': 'stop' if mode == 'non-info' else 'info', 'instance_id': 'card-id',
+            'api_key': 'fixture-browser-key', 'device_path': '/dev/fixture-browser', 'channel': 'fixture-browser'}
+    request = mcp_manage.MCPCallRequest(tool='preview', arguments=args,
+                                        **({} if mode == 'default' else {'replay_config': True}))
+    reply = asyncio.run(mcp_manage.mcp_call_tool(MCP_ID, request))
+    assert reply == {'code': 200, 'data': info_content}
+    expected = []
+    if mode in ('replay', 'rpc-error', 'timeout', 'starts'):
+        expected.append({'action': 'config', **saved})
+        if mode != 'starts':
+            expected.append({'action': 'config', 'instance_id': 'card-id', 'channel': 'fixture-saved-channel'})
+    assert calls == [*expected, args]
+    out = capsys.readouterr()
+    assert saved['api_key'] not in str(reply) + caplog.text + out.out + out.err
 
 
 def test_successful_call_is_unchanged(r1_registry, monkeypatch):
