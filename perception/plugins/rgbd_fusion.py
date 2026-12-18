@@ -180,7 +180,7 @@ class InertialFilter:
         h[:3, :3], h[:3, 6:9], h[3:, 6:9] = np.eye(3), self.R@skew(self.lever), np.eye(3)
         return h
 
-    def correct(self, pose, covariance, *, correlated=False, projection=None, observable_lift=None):
+    def correct(self, pose, covariance, *, correlated=False, ci_weight=0.1, projection=None, observable_lift=None):
         position, rotation = pose_values(pose)
         residual = np.r_[position-(self.p-self.R@self.lever), log_rotation(self.R.T@rotation)]
         h = self.measurement_matrix()
@@ -220,7 +220,7 @@ class InertialFilter:
             self.rejection = 'innovation_gate'
             return False
         self.rejection = None
-        self._update(h, residual, covariance, correlated=correlated)
+        self._update(h, residual, covariance, correlated=correlated, ci_weight=ci_weight)
         return True
 
     def zero_velocity(self):
@@ -228,11 +228,16 @@ class InertialFilter:
         h[:, 3:6] = np.eye(3)
         self._update(h, -self.v, np.eye(3)*.015**2)
 
-    def _update(self, h, residual, covariance, *, correlated=False):
-        # Covariance intersection for depth corrections sharing a reference:
-        # do not repeatedly average down a common reference/calibration error.
-        prior = self.P/.9 if correlated else self.P
-        covariance = covariance/.1 if correlated else covariance
+    def _update(self, h, residual, covariance, *, correlated=False, ci_weight=0.1):
+        # Covariance intersection: depth-ICP sharing a frozen reference keeps
+        # ci_weight=0.1 (0.9/0.1), while RTAB-Map visual updates with only a
+        # rotation initial guess use a balanced ci_weight (e.g. 0.5).
+        if correlated:
+            w = float(ci_weight)
+            prior = self.P / (1. - w)
+            covariance = covariance / w
+        else:
+            prior = self.P
         innovation = h@prior@h.T+covariance
         # A matrix RHS dispatches threaded BLAS even for this 6x6 system on
         # Jetson, blocking IMU callbacks for tens of milliseconds. Solve the
@@ -311,6 +316,8 @@ class ShortTermFusion:
         self.revision = 0
         self.zero_velocity_updates = 0
         self.warm_reinits = 0
+        self.soft_reanchors = 0
+        self._gate_reject_prev = None
 
     def _start_pause(self):
         if self.pause_context is None and self.last_tracking is not None and self.recovery_policy is not None:
@@ -608,12 +615,15 @@ class ShortTermFusion:
             diagnostic['predicted_sigma_m'] = self.position_sigma()
             # A legal visual correction is attempted before predicted
             # covariance can end the segment; gates and time bounds still apply.
+            # RTAB-Map visual updates only receive a rotation initial guess from
+            # IMU, so use balanced CI (0.5/0.5) instead of depth-ICP's 0.9/0.1.
             accepted = visual_pose is not None and self.filter.correct(
-                visual_pose, covariance, correlated=self.inertial_association)
+                visual_pose, covariance, correlated=self.inertial_association, ci_weight=0.5)
             if visual_pose is not None and not accepted:
                 diagnostic.update(visual='rejected', visual_reject_reason=self.filter.rejection)
             self.aid = 'visual' if accepted else 'inertial'
             if accepted:
+                self._gate_reject_prev = None
                 self.revision += 1
                 diagnostic['visual'] = 'accepted'
                 if self.reference is not None:
@@ -622,7 +632,15 @@ class ShortTermFusion:
                 self.last_visual, self.last_visual_wall = stamp, now_ns
                 diagnostic['corrected_sigma_m'] = self.position_sigma()
                 self._accept_correction(stamp, visual_pose, depth)
+            elif (visual_pose is not None and
+                  self.filter.rejection in ('absolute_residual_gate', 'innovation_gate') and
+                  self._try_soft_reanchor(stamp, visual_pose, depth, now_ns)):
+                diagnostic['visual'] = 'soft_reanchor'
+                diagnostic['corrected_sigma_m'] = self.position_sigma()
             else:
+                if (visual_pose is None or
+                        self.filter.rejection not in ('absolute_residual_gate', 'innovation_gate')):
+                    self._gate_reject_prev = None
                 self.state, self.reason = 'coasting', reason or 'visual observation rejected'
                 self._start_pause()
                 if age <= MAX_FRAME_AGE_NS:
@@ -668,6 +686,59 @@ class ShortTermFusion:
                 self.last_tracking = (stamp, self.filter.camera_pose(), deepcopy(visual_pose))
         else:
             self.state, self.reason = 'recovering', 'waiting for three consistent observations'
+
+    def _try_soft_reanchor(self, stamp, visual_pose, depth, now_ns):
+        """Break IMU-impact gate lockouts when consecutive visual poses stay smooth and anchored."""
+        if self.filter is None or self.reference is None or self.lever is None:
+            self._gate_reject_prev = None
+            return False
+        cov = np.asarray(visual_pose['covariance'], dtype=float).reshape(6, 6)
+        if np.max(np.diag(cov)[:3]) > .025**2 or np.max(np.diag(cov)[3:]) > .05**2:
+            self._gate_reject_prev = None
+            return False
+        ref_stamp, _, ref_pose = self.reference
+        dt_ref = (stamp - ref_stamp) / 1e9
+        if not 0.05 <= dt_ref <= 1.5:
+            self._gate_reject_prev = None
+            return False
+        p, r = pose_values(visual_pose)
+        ref_p, ref_r = pose_values(ref_pose)
+        # Visual pose must stay continuous with the last accepted visual anchor
+        # so single-frame or persistent jumped visual outliers are never accepted.
+        if (np.linalg.norm(p - ref_p) > 0.05 + 1.5 * dt_ref or
+                np.linalg.norm(log_rotation(ref_r.T @ r)) > np.deg2rad(5.) + 1.5 * dt_ref):
+            self._gate_reject_prev = None
+            return False
+        prev = self._gate_reject_prev
+        if prev is None:
+            self._gate_reject_prev = (stamp, deepcopy(visual_pose))
+            return False
+        prev_stamp, prev_pose = prev
+        dt_prev = (stamp - prev_stamp) / 1e9
+        if not 0.05 <= dt_prev <= 1.0:
+            self._gate_reject_prev = (stamp, deepcopy(visual_pose))
+            return False
+        prev_p, prev_r = pose_values(prev_pose)
+        vel = (p - prev_p) / dt_prev
+        rot_rate = np.linalg.norm(log_rotation(prev_r.T @ r)) / dt_prev
+        if np.linalg.norm(vel) > 1.5 or rot_rate > 1.5:
+            self._gate_reject_prev = (stamp, deepcopy(visual_pose))
+            return False
+        # Two consecutive high-quality visual poses agree smoothly with each
+        # other and with self.reference -> IMU shock diverged; soft re-anchor.
+        self.filter = InertialFilter.from_prior(
+            stamp, visual_pose, vel, self.filter.g, self.filter.bg, self.filter.ba, self.lever)
+        self._gate_reject_prev = None
+        self.soft_reanchors += 1
+        self.aid = 'visual'
+        self.revision += 1
+        self.last_visual = self.last_confident = stamp
+        self.last_visual_wall = now_ns
+        self.good = 1
+        self.visual_good = 1
+        self.state, self.reason = 'recovering', 'waiting for three consistent observations'
+        self.reference = (stamp, depth.copy() if depth is not None else None, deepcopy(visual_pose))
+        return True
 
     def _reinitialize_after_pause(self, stamp, visual_pose, pause_budget_ns):
         """Degrade cleanly to warm ESKF re-initialization instead of terminal loss."""

@@ -519,3 +519,49 @@ def test_expire_refreshes_bridge_budget_before_faulting():
     c._expire(anchor + 1_500_000_000)
     assert c.state != 'lost'
     assert c.bridge_budget_ns == 1_700_000_000
+
+
+def test_visual_ci_weight_pulls_harder_than_depth_ci_while_staying_conservative():
+    from copy import deepcopy
+    f_uncorr = InertialFilter(0, pose(), [0, 0, 0], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    for _ in range(40):
+        f_uncorr.propagate(.005, [0, 0, 0], [0, 0, G])
+    f_vis_ci = deepcopy(f_uncorr)
+    f_depth_ci = deepcopy(f_uncorr)
+    obs = pose(x=.03)
+    cov = np.eye(6) * .0004
+    assert f_uncorr.correct(obs, cov, correlated=False)
+    assert f_vis_ci.correct(obs, cov, correlated=True, ci_weight=0.5)
+    assert f_depth_ci.correct(obs, cov, correlated=True, ci_weight=0.1)
+    # Visual CI (0.5) pulls position closer to visual than depth CI (0.1), while
+    # keeping covariance conservatively larger than uncorrelated Kalman update.
+    assert f_vis_ci.p[0] > f_depth_ci.p[0] * 1.5
+    assert np.trace(f_vis_ci.P[:3, :3]) > np.trace(f_uncorr.P[:3, :3])
+
+
+def test_soft_reanchor_recovers_from_imu_shock_but_rejects_visual_outlier():
+    c, anchor = warmed()
+    color, depth = images()
+    # 1. Single jumped visual outlier (>0.5 m) must NOT trigger soft re-anchor.
+    for i in range(1, 21):
+        t = anchor + i * 5_000_000
+        c.observe_imu(source(t), t)
+    t1 = anchor + 100_000_000
+    c.observe_frame(t1, color, depth, pose(x=0.8), t1)
+    assert c.soft_reanchors == 0
+    assert c.state == 'coasting'
+
+    # 2. Simulate an IMU shock that pushed filter.p 0.25 m off while visual stays
+    # smooth and continuous with self.reference -> 2 consecutive visual frames
+    # soft re-anchor instead of permanently locking out visual updates.
+    c2, anchor2 = warmed()
+    c2.filter.p = c2.filter.p + np.array([0.25, 0., 0.])
+    for step in (1, 2):
+        for i in range((step - 1) * 20 + 1, step * 20 + 1):
+            t = anchor2 + i * 5_000_000
+            c2.observe_imu(source(t), t)
+        ts = anchor2 + step * 100_000_000
+        c2.observe_frame(ts, color, depth, pose(x=0.02 * step), ts)
+    assert c2.soft_reanchors == 1
+    assert c2.state == 'recovering' and c2.good == 1
+    assert abs(c2.filter.camera_pose()['position'][0] - 0.04) < 1e-6

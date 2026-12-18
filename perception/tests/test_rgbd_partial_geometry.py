@@ -422,6 +422,6 @@ def test_native_visual_updates_keep_segment_association_correlation(associated):
         reference.propagate(.005, [0, 0, 0], [0, 0, G])
     from plugins.rgbd_fusion import observation_covariance
     expected_covariance = observation_covariance(pose())*fusion.quality['weight']
-    assert reference.correct(pose(), expected_covariance, correlated=associated)
+    assert reference.correct(pose(), expected_covariance, correlated=associated, ci_weight=0.5)
     fusion.observe_frame(end, color, depth, pose(), end)
     np.testing.assert_allclose(fusion.filter.P, reference.P, atol=1e-12)
