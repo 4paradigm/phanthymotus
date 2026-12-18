@@ -9,7 +9,7 @@ export const KvLatestRenderer = {
   canRender: (hint) => hint && (hint.startsWith('text/') || hint === 'data/json'),
 
   _el: null,
-  _cells: {},  // { key: { el, valueEl, lastValue } }
+  _cells: {},  // { cellKey: { el, valueEl, rootKey, lastValue } }
 
   mount(container) {
     this._el = document.createElement('div');
@@ -28,14 +28,24 @@ export const KvLatestRenderer = {
       // Same second-layer decode the log view does: a field holding a JSON
       // string becomes the object it encodes, so its fields get their own
       // cells instead of one cell full of escaped source text.
-      const flat = _flatten(decodeNestedJson(json));
-      for (const [key, value] of Object.entries(flat)) {
-        this._updateCell(key, value);
+      const decoded = decodeNestedJson(json);
+      const flat = _flatten(decoded);
+      for (const key of Object.keys(this._cells)) {
+        // An explicitly replaced parent also replaces its flattened children.
+        const { rootKey } = this._cells[key];
+        if (Object.prototype.hasOwnProperty.call(decoded, rootKey)
+            && !flat.has(key)) {
+          this._cells[key].el.remove();
+          delete this._cells[key];
+        }
+      }
+      for (const [cellKey, { value, label, rootKey }] of flat) {
+        this._updateCell(cellKey, value, label, rootKey);
       }
     } catch { /* non-JSON, ignore */ }
   },
 
-  _updateCell(key, value) {
+  _updateCell(key, value, label, rootKey) {
     let cell = this._cells[key];
     if (!cell) {
       const el = document.createElement('div');
@@ -43,7 +53,7 @@ export const KvLatestRenderer = {
 
       const keyEl = document.createElement('div');
       keyEl.className = 'kv-key';
-      keyEl.textContent = key;
+      keyEl.textContent = label;
       el.appendChild(keyEl);
 
       const valueEl = document.createElement('div');
@@ -51,7 +61,7 @@ export const KvLatestRenderer = {
       el.appendChild(valueEl);
 
       this._el.appendChild(el);
-      cell = { el, valueEl, lastValue: undefined };
+      cell = { el, valueEl, rootKey, lastValue: undefined };
       this._cells[key] = cell;
     }
 
@@ -75,16 +85,17 @@ export const KvLatestRenderer = {
   },
 };
 
-/** Flatten object 1 level deep using dot notation */
+/** Flatten one level, keeping path identity separate from the display label. */
 function _flatten(obj) {
-  const result = {};
+  const result = new Map();
   for (const [k, v] of Object.entries(obj)) {
-    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)
+        && Object.keys(v).length > 0) {
       for (const [sk, sv] of Object.entries(v)) {
-        result[`${k}.${sk}`] = sv;
+        result.set(JSON.stringify([k, sk]), { label: `${k}.${sk}`, rootKey: k, value: sv });
       }
     } else {
-      result[k] = v;
+      result.set(JSON.stringify([k]), { label: k, rootKey: k, value: v });
     }
   }
   return result;
