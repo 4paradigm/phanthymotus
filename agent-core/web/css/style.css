@@ -939,7 +939,135 @@ html, body {
   gap: 6px;
 }
 .vla-config-head :is(h3, h4, strong) { font-size: 13px; }
-.vla-config-head .vla-probe-btn { height: 30px; margin-left: auto; }
+.vla-config-head .vla-probe-btn,
+.vla-config-head .vla-preview-btn,
+.vla-config-head .cam-preview-toggle-btn { height: 30px; }
+.vla-config-head > .vla-probe-btn,
+.vla-config-head > .cam-preview-toggle-btn,
+.vla-head-actions { margin-left: auto; }
+.vla-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.vla-cam-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: none;
+}
+.vla-role-pill {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  background: var(--green-bg);
+  color: var(--green);
+}
+.vla-cam-thumb {
+  position: relative;
+  margin-bottom: 8px;
+  aspect-ratio: 16 / 9;
+  max-height: 156px;
+  width: 100%;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: #111;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.vla-cam-thumb[hidden] { display: none; }
+.vla-cam-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.vla-cam-thumb img[hidden] { display: none; }
+.vla-cam-thumb-status {
+  position: absolute;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.88);
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+.vla-cam-thumb-status:empty { display: none; }
+
+/* Camera card live preview + visual role pills */
+.cam-preview-card {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+}
+.cam-preview-stage {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: #111;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cam-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.cam-preview-img[hidden] { display: none; }
+.cam-preview-hint {
+  position: absolute;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.82);
+  background: rgba(0, 0, 0, 0.55);
+  border-radius: var(--radius-sm);
+  pointer-events: none;
+  max-width: 90%;
+}
+.cam-preview-hint:empty { display: none; }
+.cam-role-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.cam-role-pill-btn {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.cam-role-pill-btn:hover {
+  border-color: var(--accent);
+}
+.cam-role-pill-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-weight: 600;
+}
 .vla-status-pill,
 .vla-fmt-pill {
   display: inline-block;

@@ -433,3 +433,274 @@ for (const [, args, replay] of reads) {
   for (const key of [...Object.keys(shared), 'replay_config']) assert(!(key in args));
 }
 """
+
+
+@pytest.mark.skipif(NODE is None, reason='Node is not installed')
+@pytest.mark.parametrize('scenario', [
+    'camera-idle-preview-and-role',
+    'camera-running-no-stop',
+    'camera-non-readonly-refused',
+    'vla-tron2-exact-automatch',
+    'vla-role-semantic-automatch-and-preview',
+])
+def test_camera_info_visual_ui(scenario):
+    result = subprocess.run(
+        [NODE, '--input-type=module', '-', scenario, str(WEB_JS)],
+        input=CAMERA_VISUAL_SCRIPT, text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+CAMERA_VISUAL_SCRIPT = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const [scenario, dir] = process.argv.slice(2);
+
+class Element {
+  constructor(tag) {
+    this.tag = tag; this.tagName = tag.toUpperCase();
+    this.children = []; this.events = {}; this.dataset = {}; this.style = {};
+    this.value = ''; this.textContent = ''; this.classes = new Set();
+    this.classList = {
+      add: k => this.classes.add(k),
+      remove: k => this.classes.delete(k),
+      contains: k => this.classes.has(k),
+    };
+  }
+  get firstChild() { return this.children[0]; }
+  get className() { return [...this.classes].join(' '); }
+  set className(value) { this.classes = new Set(value.split(/\s+/).filter(Boolean)); }
+  get value() { return this._value; }
+  set value(value) { this._value = String(value); }
+  set innerHTML(value) { this.replaceChildren(); }
+  append(...nodes) { for (const node of nodes) this.appendChild(node); }
+  appendChild(node) { this.children.push(node); node.parentNode = this; }
+  replaceChildren() { this.children = []; }
+  replaceChild(node, old) {
+    this.children[this.children.indexOf(old)] = node; node.parentNode = this;
+    if (old.id) { node.id = old.id; ids[old.id] = node; }
+  }
+  cloneNode() { return new Element(this.tag); }
+  contains(node) { return node === this || this.children.some(c => c.contains(node)); }
+  matches(selector) {
+    if (selector === '[data-key]') return !!this.dataset.key;
+    if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
+    return this.tag === selector;
+  }
+  closest(selector) { return this.matches(selector) ? this : this.parentNode?.closest(selector) || null; }
+  querySelectorAll(selector) { return this.children.flatMap(c => c.all()).filter(e => e.matches(selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  all() { return [this, ...this.children.flatMap(c => c.all())]; }
+  addEventListener(type, fn) { (this.events[type] ||= []).push(fn); }
+  removeEventListener(type, fn) { this.events[type] = (this.events[type] || []).filter(h => h !== fn); }
+  async fire(type) {
+    if (type === 'click' && this.disabled) return;
+    for (const fn of this.events[type] || []) await fn({type, target: this, preventDefault() {}});
+  }
+  dispatchEvent(event) { for (const fn of this.events[event.type] || []) fn(event); }
+  setAttribute(k, v) { this[k] = v; }
+  setCustomValidity(text) { this.error = text; }
+  reportValidity() { return !this.error; }
+}
+
+const ids = {};
+for (const id of ['overlay', 'title', 'body', 'save', 'close', 'cancel']) {
+  const key = 'tool-config-' + id;
+  const el = ids[key] = new Element('div'); el.id = key;
+  new Element('div').append(el);
+}
+globalThis.document = {createElement: tag => new Element(tag), getElementById: id => ids[id]};
+globalThis.location = {protocol: 'https:', host: 'robot.local:15678'};
+const createdSockets = [], revokedUrls = [];
+let blobSeq = 0;
+globalThis.URL.createObjectURL = () => `blob:test-${++blobSeq}`;
+globalThis.URL.revokeObjectURL = url => revokedUrls.push(url);
+globalThis.WebSocket = class FakeWS {
+  constructor(url) { this.url = url; this.closed = false; createdSockets.push(this); }
+  close() { this.closed = true; this.onclose?.(); }
+};
+const flush = () => new Promise(r => setImmediate(r));
+const rpc = payload => ({ok: true, json: async () => payload});
+const reply = data => rpc({code: 200, data: [{type: 'text', text: JSON.stringify(data)}]});
+
+const source = readFileSync(dir + '/sidebar.js', 'utf8').replace(/^import .*;$/gm, '');
+const options = readFileSync(dir + '/config-options.js', 'utf8');
+const configScope = readFileSync(dir + '/config-scope.js', 'utf8');
+const src = [options, configScope, source].join('\n')
+  + '\nexport function seed(configs, mcps) {_toolConfigs = configs; _sidebarMcps = mcps;}'
+  + '\nconst isProjectRunning = () => false, ensureEdit = async () => true, isDisplayOnly = () => false;';
+const modal = await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
+
+const calls = [], registers = [], writes = [];
+globalThis.alert = msg => { throw new Error('unexpected alert: ' + msg); };
+
+if (scenario.startsWith('camera-')) {
+  const camSchema = {
+    properties: {
+      camera_role: {
+        type: 'string', scope: 'instance', title: '相机视角', default: 'head',
+        oneOf: [
+          {const: 'head', title: '头部 (head)'},
+          {const: 'left_wrist', title: '左手腕 (left_wrist)'},
+          {const: 'right_wrist', title: '右手腕 (right_wrist)'},
+          {const: 'external', title: '外装 (external)'},
+        ],
+      },
+      camera_id: {type: 'string', scope: 'instance', title: '相机标识', default: 'camera'},
+    },
+  };
+  const camActive = scenario === 'camera-running-no-stop';
+  const camReadOnly = scenario !== 'camera-non-readonly-refused';
+  globalThis.fetch = async (url, opt) => {
+    if (opt?.method === 'PUT') { writes.push([url, JSON.parse(opt.body)]); return rpc({code: 200}); }
+    if (url === '/api/topics/register') { registers.push(JSON.parse(opt.body)); return rpc({code: 200}); }
+    const {tool, arguments: args} = JSON.parse(opt.body);
+    calls.push([tool, args.action]);
+    if (args.action === 'info') {
+      return reply({
+        state: camActive ? 'running' : 'idle', active: camActive, read_only: camReadOnly,
+        topic_out: [{topic: '/limx_tron2/camera', format: 'image/jpeg'}],
+      });
+    }
+    if (args.action === 'start') {
+      return reply({state: 'running', active: true, read_only: true,
+        topic_out: [{topic: '/limx_tron2/camera', format: 'image/jpeg'}]});
+    }
+    if (args.action === 'stop') return reply({state: 'idle', active: false, read_only: true});
+    assert.fail('unexpected call ' + args.action);
+  };
+  modal.seed(
+    {'tron2:camera:c1': {camera_role: 'head', camera_id: 'old_custom'}},
+    [{id: 'tron2', tools: [{name: 'camera', type: 'sensor', topic_out: [{topic: '/limx_tron2/camera', format: 'image/jpeg'}]}]}],
+  );
+  await modal.openInstanceConfigModal('tron2', 'camera', 'c1', camSchema, 'TRON2 head camera');
+  const body = ids['tool-config-body'];
+  const pills = body.querySelectorAll('.cam-role-pill-btn');
+  assert.equal(pills.length, 4);
+  assert(pills[0].classList.contains('active'));
+  await pills[1].fire('click');
+  assert.equal(body.all().find(e => e.dataset.key === 'camera_role').value, 'left_wrist');
+  assert(pills[1].classList.contains('active'));
+
+  const previewBtn = body.querySelector('.cam-preview-toggle-btn');
+  assert.equal(previewBtn.textContent, '开启画面预览');
+  await previewBtn.fire('click');
+  await flush();
+
+  if (scenario === 'camera-non-readonly-refused') {
+    assert.deepEqual(calls, [['camera', 'info']]);
+    assert.equal(createdSockets.length, 0);
+  } else {
+    assert.equal(createdSockets.length, 1);
+    assert.equal(createdSockets[0].url, 'wss://robot.local:15678/ws/bus/limx_tron2/camera');
+    assert.equal(registers.length, 1);
+    createdSockets[0].onmessage({data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer});
+    const img = body.querySelector('.cam-preview-img');
+    assert.equal(img.src, 'blob:test-1');
+    assert.equal(img.hidden, false);
+
+    // Clear camera_id to restore default and save -> must persist explicit empty string and stop preview camera.
+    const idInput = body.all().find(e => e.dataset.key === 'camera_id');
+    idInput.value = '';
+    await ids['tool-config-save'].fire('click');
+    await flush();
+    assert.deepEqual(writes, [['/api/canvas/tool-config/tron2/camera/c1', {camera_role: 'left_wrist', camera_id: ''}]]);
+    assert.equal(createdSockets[0].closed, true);
+    assert.deepEqual(revokedUrls, ['blob:test-1']);
+    if (scenario === 'camera-idle-preview-and-role') {
+      assert.deepEqual(calls, [['camera', 'info'], ['camera', 'start'], ['camera', 'stop']]);
+    } else {
+      assert.deepEqual(calls, [['camera', 'info']]);
+    }
+  }
+} else {
+  const semantic = scenario === 'vla-role-semantic-automatch-and-preview';
+  const modelKeys = semantic
+    ? ['head_rgb', 'left_wrist_rgb', 'right_wrist_rgb']
+    : ['camera', 'camera_left', 'camera_right'];
+  const layout = {
+    cards: [
+      {id: 'v', mcpId: 'actu', toolName: 'vla'},
+      {id: 'c_head', mcpId: 'tron2', toolName: 'camera'},
+      {id: 'c_left', mcpId: 'tron2', toolName: 'camera_left'},
+      {id: 'c_right', mcpId: 'tron2', toolName: 'camera_right'},
+    ],
+    connections: [
+      {fromCardId: 'c_head', toCardId: 'v', fromPortIdx: 0, toPortIdx: 0, format: 'image/jpeg'},
+      {fromCardId: 'c_left', toCardId: 'v', fromPortIdx: 0, toPortIdx: 0, format: 'image/jpeg'},
+      {fromCardId: 'c_right', toCardId: 'v', fromPortIdx: 0, toPortIdx: 0, format: 'image/jpeg'},
+    ],
+  };
+  const camPayloads = {
+    camera: {
+      state: 'idle', active: false, read_only: true,
+      topic_out: [{topic: '/limx_tron2/camera', format: 'image/jpeg', camera_info: {
+        schema: 'motus.camera/1', topic: '/limx_tron2/camera', format: 'image/jpeg',
+        id: semantic ? 'limx/tron2/cam_a' : 'camera', vendor: {role: 'head'},
+      }}],
+    },
+    camera_left: {
+      state: 'idle', active: false, read_only: true,
+      topic_out: [{topic: '/limx_tron2/camera_left', format: 'image/jpeg', camera_info: {
+        schema: 'motus.camera/1', topic: '/limx_tron2/camera_left', format: 'image/jpeg',
+        id: semantic ? 'limx/tron2/cam_b' : 'camera_left', vendor: {role: 'left_wrist'},
+      }}],
+    },
+    camera_right: {
+      state: 'idle', active: false, read_only: true,
+      topic_out: [{topic: '/limx_tron2/camera_right', format: 'image/jpeg', camera_info: {
+        schema: 'motus.camera/1', topic: '/limx_tron2/camera_right', format: 'image/jpeg',
+        id: semantic ? 'limx/tron2/cam_c' : 'camera_right', vendor: {role: 'right_wrist'},
+      }}],
+    },
+  };
+  globalThis.fetch = async (url, opt) => {
+    if (url === '/api/canvas/layout') return rpc({code: 200, data: layout});
+    if (url === '/api/topics/register') { registers.push(JSON.parse(opt.body)); return rpc({code: 200}); }
+    const {tool, arguments: args} = JSON.parse(opt.body);
+    calls.push([tool, args.action]);
+    if (tool === 'vla') {
+      return reply({capabilities: {
+        camera_keys: modelKeys,
+        camera_formats: Object.fromEntries(modelKeys.map(k => [k, 'image/jpeg'])),
+        control_hz: 15,
+      }});
+    }
+    if (args.action === 'start') return reply({...camPayloads[tool], state: 'running', active: true});
+    if (args.action === 'stop') return reply({...camPayloads[tool], state: 'idle', active: false});
+    return reply(camPayloads[tool]);
+  };
+  const vlaSchema = {properties: {
+    execution_mode: {type: 'string', scope: 'instance', enum: ['continuous', 'sync_chunk'], default: 'continuous'},
+    camera_map: {type: 'object', scope: 'instance', default: {}},
+  }};
+  modal.seed({'actu:vla:v': {execution_mode: 'continuous', camera_map: {}}}, []);
+  await modal.openInstanceConfigModal('actu', 'vla', 'v', vlaSchema, '');
+  await flush();
+  const body = ids['tool-config-body'];
+  const mapVal = JSON.parse(body.all().find(e => e.dataset.key === 'camera_map').value);
+  assert.deepEqual(mapVal, {
+    '/limx_tron2/camera': {camera_id: semantic ? 'limx/tron2/cam_a' : 'camera', role: 'head', cam_key: modelKeys[0]},
+    '/limx_tron2/camera_left': {camera_id: semantic ? 'limx/tron2/cam_b' : 'camera_left', role: 'left_wrist', cam_key: modelKeys[1]},
+    '/limx_tron2/camera_right': {camera_id: semantic ? 'limx/tron2/cam_c' : 'camera_right', role: 'right_wrist', cam_key: modelKeys[2]},
+  });
+  const rolePills = body.querySelectorAll('.vla-role-pill').map(e => e.textContent);
+  assert.deepEqual(rolePills, ['头部 (head)', '左手腕 (left_wrist)', '右手腕 (right_wrist)']);
+  for (const row of body.querySelectorAll('.vla-cam-row')) {
+    assert.equal(row.querySelectorAll('button').length, 0);
+  }
+  if (semantic) {
+    const previewBtn = body.querySelector('.vla-preview-btn');
+    assert.equal(previewBtn.hidden, false);
+    await previewBtn.fire('click');
+    await flush();
+    assert.equal(createdSockets.length, 3);
+    await ids['tool-config-close'].fire('click');
+    await flush();
+    assert(createdSockets.every(ws => ws.closed));
+    assert.equal(calls.filter(([, act]) => act === 'start').length, 3);
+    assert.equal(calls.filter(([, act]) => act === 'stop').length, 3);
+  }
+}
+"""
+

@@ -1363,9 +1363,180 @@ function _hideDetail() {
 const _vlaBudgetKeys = ['max_infer_wait_ms', 'max_state_drift', 'max_exec_steps', 'chunk_deadline_ms'];
 const _vlaTopic = value => typeof value === 'string' && /^(?:\/[A-Za-z_][A-Za-z_0-9]*)+$/.test(value);
 const _vlaImage = value => value === 'image/jpeg' || value === 'image/png' || value === 'image/depth-zlib';
+const _vlaPreviewableImage = value => value === 'image/jpeg' || value === 'image/png';
 const _vlaObject = value => value && typeof value === 'object' && !Array.isArray(value);
 const _vlaPositive = value => Number.isSafeInteger(value) && value > 0;
 const _vlaDefaultSteps = maxExec => Math.min(8, maxExec);
+const _CAM_ROLE_LABELS = {
+  head: '头部 (head)',
+  left_wrist: '左手腕 (left_wrist)',
+  right_wrist: '右手腕 (right_wrist)',
+  external: '外装 (external)',
+};
+const _CAM_ROLE_KEY_PATTERNS = {
+  head: /^(?:camera|head|top)(?:_rgb)?$/i,
+  left_wrist: /^(?:camera_left|left_wrist|wrist_left|left)(?:_rgb)?$/i,
+  right_wrist: /^(?:camera_right|right_wrist|wrist_right|right)(?:_rgb)?$/i,
+};
+
+function _cameraRoleLabel(role) {
+  return typeof role === 'string' && role ? (_CAM_ROLE_LABELS[role] || role) : '';
+}
+
+function _cameraRoleFromMeta(meta, fallback) {
+  const role = meta?.vendor?.role ?? fallback?.vendor?.role;
+  return typeof role === 'string' && role.trim() === role && role.length > 0 && role.length <= 64 ? role : '';
+}
+
+function _matchCameraKey(row, available) {
+  if (!available.length) return '';
+  if (row.id) {
+    if (available.includes(row.id)) return row.id;
+    const tail = row.id.split('/').pop();
+    if (tail && available.includes(tail)) return tail;
+  }
+  const pattern = row.role && _CAM_ROLE_KEY_PATTERNS[row.role];
+  if (pattern) {
+    const matches = available.filter(key => pattern.test(key));
+    if (matches.length === 1) return matches[0];
+  }
+  return '';
+}
+
+function _createCameraPreviewSession() {
+  const sockets = new Set();
+  const blobUrls = new Set();
+  const started = new Map();
+  let disposed = false;
+
+  const callTool = async (mcpId, toolName, args, replayConfig = false) => {
+    const resp = await fetch('/api/mcp/' + encodeURIComponent(mcpId) + '/call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: toolName,
+        ...(replayConfig && !isProjectRunning() ? { replay_config: true } : {}),
+        arguments: args,
+      }),
+    });
+    const body = await resp.json();
+    if (!resp.ok || body?.code !== 200) throw new Error(body?.message || '调用相机接口失败');
+    return parseToolReply(body.data);
+  };
+
+  const stopAll = async () => {
+    disposed = true;
+    for (const ws of sockets) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    sockets.clear();
+    for (const url of blobUrls) {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }
+    blobUrls.clear();
+    const toStop = [...started.values()];
+    started.clear();
+    await Promise.allSettled(toStop.map(({ mcpId, toolName, instanceId }) =>
+      callTool(mcpId, toolName, { action: 'stop', ...(instanceId ? { instance_id: instanceId } : {}) })));
+  };
+
+  const attach = async (target, imgEl, statusEl) => {
+    if (disposed) return false;
+    const setMsg = text => { if (statusEl) statusEl.textContent = text; };
+    const { mcpId, toolName, instanceId } = target;
+    let { topic, format } = target;
+    setMsg('正在读取相机状态…');
+    let info;
+    try {
+      info = await callTool(mcpId, toolName, {
+        action: 'info',
+        ...(instanceId ? { instance_id: instanceId } : {}),
+      }, true);
+    } catch {
+      if (!disposed) setMsg('读取相机状态失败');
+      return false;
+    }
+    if (disposed) return false;
+    if (info?.read_only === false) {
+      setMsg('非只读传感器，跳过自动预览');
+      return false;
+    }
+    const livePort = (info?.topic_out || []).find(p => _vlaPreviewableImage(p?.format));
+    if (!topic && livePort?.topic) topic = livePort.topic;
+    if (!format && livePort?.format) format = livePort.format;
+    if (!topic || !_vlaPreviewableImage(format)) {
+      setMsg('当前相机未提供可预览的 RGB 画面');
+      return false;
+    }
+    const alreadyActive = info?.active === true || info?.state === 'running';
+    if (!alreadyActive) {
+      setMsg('正在启动相机画面…');
+      try {
+        const startedInfo = await callTool(mcpId, toolName, {
+          action: 'start',
+          ...(instanceId ? { instance_id: instanceId } : {}),
+        });
+        const key = `${mcpId}:${toolName}:${instanceId || ''}`;
+        if (disposed) {
+          callTool(mcpId, toolName, { action: 'stop', ...(instanceId ? { instance_id: instanceId } : {}) }).catch(() => {});
+          return false;
+        }
+        started.set(key, { mcpId, toolName, instanceId });
+        const startedPort = (startedInfo?.topic_out || []).find(p => _vlaPreviewableImage(p?.format));
+        if (startedPort?.topic) topic = startedPort.topic;
+        if (startedPort?.format) format = startedPort.format;
+      } catch {
+        if (!disposed) setMsg('启动相机预览失败');
+        return false;
+      }
+    }
+    if (disposed) return false;
+    try {
+      await fetch('/api/topics/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic, format, mcp_id: mcpId }),
+      });
+    } catch { /* best-effort; mcp_manage also registers asynchronously */ }
+    if (disposed || typeof WebSocket !== 'function' || typeof location === 'undefined') {
+      if (!disposed) setMsg('画面已就绪');
+      return !disposed;
+    }
+    setMsg('等待相机出图…');
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws/bus${topic}`);
+    ws.binaryType = 'arraybuffer';
+    sockets.add(ws);
+    let currentBlob = null;
+    ws.onmessage = ev => {
+      if (disposed) return;
+      if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 0) {
+        const nextUrl = URL.createObjectURL(new Blob([ev.data], { type: format }));
+        blobUrls.add(nextUrl);
+        if (imgEl) {
+          imgEl.src = nextUrl;
+          imgEl.hidden = false;
+        }
+        if (currentBlob) {
+          URL.revokeObjectURL(currentBlob);
+          blobUrls.delete(currentBlob);
+        }
+        currentBlob = nextUrl;
+        setMsg('');
+      } else if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg?.type === 'error' && !currentBlob) setMsg(msg.message || '预览订阅失败');
+        } catch { /* ignore */ }
+      }
+    };
+    ws.onerror = () => { if (!disposed && !currentBlob) setMsg('画面连接异常'); };
+    ws.onclose = () => { sockets.delete(ws); };
+    return true;
+  };
+
+  return { attach, stopAll, isDisposed: () => disposed };
+}
 
 function _vlaPort(info, index, side = 'out') {
   const ports = info?.['topic_' + side];
@@ -1466,11 +1637,19 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
     // The live port identifies the model view. Its calibration may have a different ID.
     const meta = Object.hasOwn(port, 'camera_info') ? port.camera_info : matches[0];
     const id = matches.length <= 1 && matches.every(valid) && valid(meta) ? meta.id : '';
+    const role = id ? _cameraRoleFromMeta(meta, matches[0]) : '';
+    const fromCard = byId.get(e.fromCardId);
+    const sourceCard = fromCard ? { mcpId: fromCard.mcpId, toolName: fromCard.toolName, instanceId: fromCard.id } : null;
     const previous = views.get(port.topic);
-    views.set(port.topic, [previous && (previous[0] !== id || previous[1] !== port.format) ? '' : id, port.format]);
+    views.set(port.topic, [
+      previous && (previous[0] !== id || previous[1] !== port.format) ? '' : id,
+      port.format,
+      previous && previous[2] && previous[2] !== role ? '' : role,
+      sourceCard || previous?.[3] || null,
+    ]);
   });
   const keys = vla?.capabilities?.camera_keys;
-  return { views: [...views].map(([topic, [id, format]]) => [topic, id, format]), keys: Array.isArray(keys)
+  return { views: [...views].map(([topic, [id, format, role, sourceCard]]) => [topic, id, format, role, sourceCard]), keys: Array.isArray(keys)
       ? [...new Set(keys.filter(_vlaKey))] : [],
     formats: vla?.capabilities?.camera_formats, controlHz: vla?.capabilities?.control_hz,
     probeError: !vla || Boolean(vla.probe_error) || vla.state === 'error' || (!vla.state && Boolean(vla.error)),
@@ -1516,11 +1695,11 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
       return _vlaObject(value) ? value : null;
     } catch { return null; }
   };
-  const setKey = (data, topic, id, cam_key) => {
+  const setKey = (data, topic, id, cam_key, declaredRole = '') => {
     if (!cam_key) { delete data[topic]; return; }
-    const baseRole = cam_key.replace(/_rgb$/, '') || cam_key;
-    const role = Object.entries(data).some(([other, value]) => other !== topic && value?.role === baseRole)
-      ? cam_key : baseRole;
+    const preferredRole = declaredRole || cam_key.replace(/_rgb$/, '') || cam_key;
+    const role = Object.entries(data).some(([other, value]) => other !== topic && value?.role === preferredRole)
+      ? cam_key : preferredRole;
     data[topic] = { ...data[topic], camera_id: id, role, cam_key };
   };
   const render = () => {
@@ -1547,7 +1726,7 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
     input.value = JSON.stringify(data, null, 2);
     input.dispatchEvent(new Event('input'));
   };
-  const rows = preview.views.map(([topic, id, format], index) => {
+  const rows = preview.views.map(([topic, id, format, role = '', sourceCard = null], index) => {
     const row = document.createElement('div');
     row.className = 'vla-cam-row';
     const head = document.createElement('div');
@@ -1558,22 +1737,44 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
     identity.className = 'vla-cam-id';
     const path = _vlaPreviewElement('div', topic);
     path.className = 'vla-cam-topic';
+    const badges = document.createElement('div');
+    badges.className = 'vla-cam-badges';
+    if (role) {
+      const rolePill = _vlaPreviewElement('span', _cameraRoleLabel(role));
+      rolePill.className = 'vla-role-pill';
+      rolePill.dataset.role = role;
+      badges.append(rolePill);
+    }
     const pill = _vlaPreviewElement('span', format === _vlaDepth ? 'Depth' : 'RGB');
     pill.className = 'vla-fmt-pill';
     pill.dataset.format = format;
+    badges.append(pill);
     meta.append(identity, path);
-    head.append(meta, pill);
+    head.append(meta, badges);
     row.append(head);
+    let thumbBox = null, thumbImg = null, thumbStatus = null;
+    if (_vlaPreviewableImage(format) && sourceCard) {
+      thumbBox = document.createElement('div');
+      thumbBox.className = 'vla-cam-thumb';
+      thumbBox.hidden = true;
+      thumbImg = document.createElement('img');
+      thumbImg.alt = topic;
+      thumbImg.hidden = true;
+      thumbStatus = _vlaPreviewElement('span', '');
+      thumbStatus.className = 'vla-cam-thumb-status';
+      thumbBox.append(thumbImg, thumbStatus);
+      row.append(thumbBox);
+    }
     host.append(row);
     const error = _vlaPreviewElement('p', '');
     error.className = 'vla-cam-err';
     error.id = 'vla-instance-camera-error-' + index;
     error.setAttribute('role', 'status');
-    const diagnostic = !id ? '请检查上游声明或使用高级 JSON。'
+    const diagnostic = !id ? '请先在对应相机卡片配置 camera_info（视角与标识），或使用高级 JSON。'
       : preview.views.filter(([, candidate]) => candidate === id).length > 1 ? '此 ID 重复，请先修正上游声明。' : '';
     if (diagnostic) {
       row.append(error);
-      return { topic, id, format, error, diagnostic };
+      return { topic, id, format, role, sourceCard, thumbBox, thumbImg, thumbStatus, error, diagnostic };
     }
     const label = _vlaPreviewElement('label', '模型键 cam_key');
     label.className = 'tool-config-label';
@@ -1595,7 +1796,10 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
     }
     label.append(control);
     row.append(label, error);
-    return { topic, id, format, options, control, useSelect, error, diagnostic: useSelect ? '' : '可点击「探测模型」获取候选键。' };
+    return {
+      topic, id, format, role, sourceCard, thumbBox, thumbImg, thumbStatus,
+      options, control, useSelect, error, diagnostic: useSelect ? '' : '可点击「探测模型」获取候选键。',
+    };
   });
   const occupied = (data, key) => Object.values(data).some(value => value?.cam_key === key);
   for (const row of rows) {
@@ -1612,7 +1816,7 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
         row.error.textContent = '请输入有效的模型相机键。';
         return;
       }
-      setKey(data, row.topic, row.id, key);
+      setKey(data, row.topic, row.id, key, row.role);
       const depth = row.format === _vlaDepth;
       const idSuffix = depth ? '/depth' : '/rgb';
       const ownSuffix = depth ? '_depth' : '_rgb';
@@ -1621,7 +1825,7 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
         const pairKey = key.slice(0, -ownSuffix.length) + (depth ? '_rgb' : '_depth');
         const peer = rows.find(other => other.id === pairId && (other.format === _vlaDepth) !== depth && other.control);
         if (peer?.options.includes(pairKey) && !Object.hasOwn(data, peer.topic) && !occupied(data, pairKey)) {
-          setKey(data, peer.topic, peer.id, pairKey);
+          setKey(data, peer.topic, peer.id, pairKey, peer.role);
         }
       }
       write(data);
@@ -1631,18 +1835,29 @@ function _vlaCameraRows(host, input, preview, isCurrent, autoFill) {
   let changed = false;
   if (data && autoFill) {
     for (const row of rows) {
+      if (!row.control || Object.hasOwn(data, row.topic)) continue;
+      const available = row.options.filter(key => !occupied(data, key));
+      const matched = _matchCameraKey(row, available);
+      if (matched) {
+        setKey(data, row.topic, row.id, matched, row.role);
+        changed = true;
+      }
+    }
+    for (const row of rows) {
       if (!row.control || Object.hasOwn(data, row.topic)
           || rows.filter(other => (other.format === _vlaDepth) === (row.format === _vlaDepth)).length !== 1) continue;
       const available = row.options.filter(key => !occupied(data, key));
       if (available.length !== 1) continue;
-      setKey(data, row.topic, row.id, available[0]);
+      setKey(data, row.topic, row.id, available[0], row.role);
       changed = true;
     }
   }
   input.addEventListener('input', render);
   if (changed) write(data);
   else render();
-  return () => input.removeEventListener('input', render);
+  const detach = () => input.removeEventListener('input', render);
+  detach.rows = rows;
+  return detach;
 }
 
 function _vlaSyncEditor(host, input) {
@@ -1765,7 +1980,80 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   };
 
   const isVla = toolName === 'vla';
-  const controller = isVla ? new AbortController() : null;
+  const controller = new AbortController();
+  let previewSession = null;
+  const stopLivePreview = () => {
+    const active = previewSession;
+    previewSession = null;
+    if (active) active.stopAll().catch(() => {});
+  };
+  const liveToolDef = _sidebarMcps.find(m => m.id === mcpId)?.tools?.find(t => (typeof t === 'string' ? t : t?.name) === toolName);
+  const toolImagePort = (liveToolDef?.topic_out || []).find(p => _vlaPreviewableImage(p?.format));
+  const isCameraCard = !isVla && (
+    Object.hasOwn(props, 'camera_role')
+    || (liveToolDef?.type === 'sensor' && (Boolean(toolImagePort) || toolName === 'ext_camera'))
+  );
+  if (isCameraCard) {
+    const previewCard = document.createElement('div');
+    previewCard.className = 'cam-preview-card';
+    const previewHead = document.createElement('div');
+    previewHead.className = 'vla-config-head';
+    const previewTitle = document.createElement('div');
+    previewTitle.className = 'vla-config-title';
+    const previewPill = _vlaPreviewElement('span', '未开启');
+    previewPill.className = 'vla-status-pill';
+    previewTitle.append(_vlaPreviewElement('h3', '相机实时画面'), previewPill);
+    const previewBtn = _vlaPreviewElement('button', '开启画面预览');
+    previewBtn.type = 'button';
+    previewBtn.className = 'tool-config-options-btn cam-preview-toggle-btn';
+    previewHead.append(previewTitle, previewBtn);
+    const stage = document.createElement('div');
+    stage.className = 'cam-preview-stage';
+    const img = document.createElement('img');
+    img.className = 'cam-preview-img';
+    img.alt = toolName;
+    img.hidden = true;
+    const hint = _vlaPreviewElement('span', '点击「开启画面预览」查看实时画面，确认后再点选下方视角');
+    hint.className = 'cam-preview-hint';
+    stage.append(img, hint);
+    previewCard.append(previewHead, stage);
+    bodyEl.appendChild(previewCard);
+
+    let previewActive = false;
+    previewBtn.addEventListener('click', async () => {
+      if (previewActive) {
+        previewActive = false;
+        stopLivePreview();
+        img.hidden = true;
+        img.src = '';
+        hint.textContent = '已停止画面预览';
+        _vlaStatus(previewPill, 'empty', '未开启');
+        previewBtn.textContent = '开启画面预览';
+        return;
+      }
+      previewActive = true;
+      previewBtn.textContent = '停止预览';
+      _vlaStatus(previewPill, 'loading', '连接中…');
+      stopLivePreview();
+      const session = _createCameraPreviewSession();
+      previewSession = session;
+      const ok = await session.attach({
+        mcpId,
+        toolName,
+        instanceId,
+        topic: toolImagePort?.topic || '',
+        format: toolImagePort?.format || '',
+      }, img, hint);
+      if (session.isDisposed()) return;
+      if (ok) {
+        _vlaStatus(previewPill, 'ready', '预览中');
+      } else {
+        previewActive = false;
+        previewBtn.textContent = '开启画面预览';
+        _vlaStatus(previewPill, 'error', '预览失败');
+      }
+    });
+  }
   let camera, sync, mode, rate, saving = false, probing = false, cloudRevision = 0;
   let cloudDirty = false;
   const cloudInputs = new Map();
@@ -1923,13 +2211,21 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       field.button = _vlaPreviewElement('button', key === 'camera_map' ? '探测模型' : '同步驱动预算');
       field.button.type = 'button';
       field.button.className = 'tool-config-options-btn vla-probe-btn';
-      head.append(field.button);
       if (key === 'camera_map') {
+        const actions = document.createElement('div');
+        actions.className = 'vla-head-actions';
+        field.previewBtn = _vlaPreviewElement('button', '预览画面');
+        field.previewBtn.type = 'button';
+        field.previewBtn.className = 'tool-config-options-btn vla-preview-btn';
+        field.previewBtn.hidden = true;
+        actions.append(field.previewBtn, field.button);
+        head.append(actions);
         camera = field;
         camera.list = document.createElement('div');
         camera.list.className = 'vla-cam-list';
         wrapper.append(camera.list);
       } else {
+        head.append(field.button);
         sync = field;
         sync.button.hidden = true;
         sync.steps = _vlaSyncEditor(wrapper, input);
@@ -1940,6 +2236,33 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
     } else {
       if (isVla && !isShared && key === 'execution_mode') mode = input;
       host.appendChild(label);
+      if (isCameraCard && key === 'camera_role' && Array.isArray(def.oneOf) && def.oneOf.length) {
+        const pills = document.createElement('div');
+        pills.className = 'cam-role-pills';
+        const pillButtons = def.oneOf.map(item => {
+          const btn = _vlaPreviewElement('button', item.title || String(item.const));
+          btn.type = 'button';
+          btn.className = 'cam-role-pill-btn';
+          btn.dataset.roleValue = String(item.const ?? '');
+          btn.addEventListener('click', () => {
+            input.value = btn.dataset.roleValue;
+            input.dispatchEvent(new Event('change'));
+          });
+          pills.append(btn);
+          return btn;
+        });
+        const syncPills = () => {
+          for (const btn of pillButtons) {
+            const active = btn.dataset.roleValue === input.value;
+            if (active) btn.classList.add('active');
+            else btn.classList.remove('active');
+            btn.setAttribute('aria-pressed', String(active));
+          }
+        };
+        input.addEventListener('change', syncPills);
+        syncPills();
+        host.appendChild(pills);
+      }
       host.appendChild(input);
       if (help) host.appendChild(help);
     }
@@ -1958,6 +2281,7 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   const stillOpen = () => !controller.signal.aborted && !overlay.classList.contains('hidden')
     && !!marker && bodyEl.contains(marker);
   const close = () => {
+    stopLivePreview();
     controller?.abort();
     overlay.classList.add('hidden');
   };
@@ -1986,7 +2310,9 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       const fieldWrapper = input.closest('.tool-config-field');
       if (fieldWrapper?.style.display === 'none' && !props[key]?.['x-keep-when-hidden']) continue;
       if (!input.value.trim()) {
-        if (cloudInputs.has(key) && props[key].type === 'string') values[key] = '';
+        if ((cloudInputs.has(key) || (isCameraCard && key === 'camera_id')) && props[key].type === 'string') {
+          values[key] = '';
+        }
         continue;
       }
       values[key] = _readConfigValue(input, props[key]);
@@ -2124,10 +2450,17 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       if (!stillOpen() || request !== previewRevision) return;
       const stale = revision !== cloudRevision || cloudDirty;
       if (camera) {
+        stopLivePreview();
+        camera.previewActive = false;
+        if (camera.previewBtn) camera.previewBtn.textContent = '预览画面';
         camera.detachRows?.();
         const keys = stale || preview?.probeError ? [] : (preview?.keys || []);
         camera.detachRows = _vlaCameraRows(camera.list, camera.input,
           { ...preview, views: preview?.views || [], keys }, stillOpen, !camera.dirty && !saving);
+        if (camera.previewBtn) {
+          const hasPreviewable = (camera.detachRows.rows || []).some(r => r.thumbBox);
+          camera.previewBtn.hidden = !hasPreviewable;
+        }
         if (stale) showCloudDirty();
         else if (!preview || preview.probeError) _vlaStatus(camera.status, 'error', '探测模型失败');
         else if (keys.length) _vlaStatus(camera.status, 'ready', '已探测 ' + keys.length + ' 路模型键');
@@ -2148,6 +2481,34 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
         if (!sync.dirty) sync.advanced.open = true;
       }
     };
+    camera?.previewBtn?.addEventListener('click', async () => {
+      if (!stillOpen() || saving) return;
+      const rows = (camera.detachRows?.rows || []).filter(r => r.thumbBox && r.sourceCard);
+      if (!rows.length) return;
+      if (camera.previewActive) {
+        camera.previewActive = false;
+        stopLivePreview();
+        camera.previewBtn.textContent = '预览画面';
+        for (const r of rows) {
+          r.thumbBox.hidden = true;
+          r.thumbImg.hidden = true;
+          r.thumbImg.src = '';
+          r.thumbStatus.textContent = '';
+        }
+        return;
+      }
+      camera.previewActive = true;
+      camera.previewBtn.textContent = '停止预览';
+      stopLivePreview();
+      const session = _createCameraPreviewSession();
+      previewSession = session;
+      for (const r of rows) r.thumbBox.hidden = false;
+      await Promise.all(rows.map(r => session.attach({
+        ...r.sourceCard,
+        topic: r.topic,
+        format: r.format,
+      }, r.thumbImg, r.thumbStatus)));
+    });
     camera?.button.addEventListener('click', async () => {
       if (saving || probing || _vlaSharedWrites.has(sharedKey) || !stillOpen()) return;
       probing = true;
