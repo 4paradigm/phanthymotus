@@ -64,9 +64,6 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     BUILD_ARGS="BASE_IMAGE=${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:${DOS_BASE_TAG}"
 else
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
-    # perception/Dockerfile.jetson uses BuildKit cache/bind mounts; scope the
-    # flag here so other components sourcing build_common.sh stay unchanged.
-    export DOCKER_BUILDKIT=1
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
     LINE="JetPack ${JP_VERSION}"
     # ── 根据 jp_version 选择 base image  ────────────────────────
@@ -99,7 +96,13 @@ select_mirror
 BUILD_ARGS="${BUILD_ARGS#${BUILD_ARGS%%[![:space:]]*}}"
 BUILD_ARGS="${BUILD_ARGS%${BUILD_ARGS##*[![:space:]]}}"
 
-do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS}"
+if [ -z "${DRIVEOS_VERSION}" ]; then
+    # perception/Dockerfile.jetson uses BuildKit cache/bind mounts; scope
+    # DOCKER_BUILDKIT=1 to this command so it does not leak into the shell.
+    DOCKER_BUILDKIT=1 do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS}"
+else
+    do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS}"
+fi
 
 if ${PUSH_ENABLED}; then
     do_push "${FULL_IMAGE}"

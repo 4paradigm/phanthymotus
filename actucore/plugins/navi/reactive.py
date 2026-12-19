@@ -546,7 +546,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             w_floor=yaw_floor,
             half_width=half_width, rear=rear, margin=margin,
             braking=braking, hold=hold,
-            stop_line=stop_line, dt=dt,
+            stop_line=stop_line,
             nominal_v=nom_v, nominal_w=nom_w,
             side_coverage=side_coverage,
         )

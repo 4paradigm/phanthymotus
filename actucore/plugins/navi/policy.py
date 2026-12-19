@@ -1676,8 +1676,6 @@ def _rotate_turn_blocked(depth, config: Config, state: State) -> bool:
         return False
     forward, right = points.T
     in_front = (forward >= 0.) & (np.abs(right) <= _keepout_m(config))
-    lidar_front = lidar_mod.covers_forward(
-        depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
     floor_m = _pivot_floor(stop_line)
     return (np.any(forward[in_front] < floor_m)
             or not reactive.turning_clear(points, state.reactive.near_front,
@@ -2237,10 +2235,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         # The global target has no camera standoff. Keep the approach executable
         # on a base with a gait floor; reactive.command still caps it by clearance.
         gain = config.k_fwd
-        speed = max(forward_floor, gain * room)
     else:
         gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
-        speed = gain * room
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
     # Only steering uses the associated surface. Braking and turn clearance
     # continue to see all measured points, including the person.

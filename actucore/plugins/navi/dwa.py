@@ -1,7 +1,7 @@
 """Vectorized Dynamic Window Approach (DWA) local trajectory planner.
 
-Shared single local planner for both `navigate_to` (visual target following)
-and `navigate_to_place` (saved-map waypoint tracking).
+Local trajectory planner for `navigate_to_place` (saved-map waypoint tracking).
+Visual-target mode (`navigate_to`) keeps its calibrated gap-heading controller.
 
 Coordinate convention matches `reactive.py` (robot nose frame):
   - `f` (axis 0): forward from robot nose (m), nose at f=0, tail at f=-rear.
@@ -62,7 +62,6 @@ def solve(
     braking: float = 0.45,
     hold: float = 0.25,
     stop_line: float = 0.60,
-    dt: float = 0.1,
     horizon_s: float = 1.2,
     steps: int = 8,
     nominal_v: float | None = None,
@@ -89,7 +88,6 @@ def solve(
     half_rear = 0.5 * float(rear)
 
     # Dynamic window around current measured/previous velocity.
-    step_dt = max(0.05, min(0.3, float(dt)))
     max_dv = float(dv_max) if dv_max is not None else max(0.35, v_max)
     max_dw = float(dw_max) if dw_max is not None else max(0.85, w_max)
 
@@ -137,7 +135,6 @@ def solve(
     u = np.linspace(1.0 / n_steps, 1.0, n_steps, dtype=np.float32)  # (S,)
 
     # Arc travel over eff_horizon + straight tangent extension up to min_probe_m.
-    t_arc = eff_horizon * u[None, :]  # (1, S)
     arc_dist = v_cand * np.float32(eff_horizon)  # (M,)
     extra = np.maximum(np.float32(0.0), np.float32(min_probe_m) - arc_dist)  # (M,)
     total_dist = arc_dist + extra  # (M,)
@@ -151,10 +148,14 @@ def solve(
     straight = np.abs(w_cand)[:, None] < 1e-4
     safe_w = np.where(straight, np.float32(1.0), w_cand[:, None])
     ratio = v_cand[:, None] / safe_w
-    f_ctr = np.float32(-half_rear) + np.where(straight, v_cand[:, None] * t_cur, ratio * np.sin(wt)) + s_ext * np.cos(wt)
-    r_ctr = np.where(straight, np.float32(0.0), -ratio * (np.float32(1.0) - np.cos(wt))) - s_ext * np.sin(wt)
-    f_nose = f_ctr + np.float32(half_rear) * np.cos(wt)
-    r_nose = r_ctr - np.float32(half_rear) * np.sin(wt)
+    cos_wt = np.cos(wt)
+    sin_wt = np.sin(wt)
+    f_ctr = np.float32(-half_rear) + np.where(straight, v_cand[:, None] * t_cur, ratio * sin_wt) + s_ext * cos_wt
+    r_ctr = np.where(straight, np.float32(0.0), -ratio * (np.float32(1.0) - cos_wt)) - s_ext * sin_wt
+    f_nose = f_ctr + np.float32(half_rear) * cos_wt
+    r_nose = r_ctr - np.float32(half_rear) * sin_wt
+    f_tail = f_ctr - np.float32(half_rear) * cos_wt
+    r_tail = r_ctr + np.float32(half_rear) * sin_wt
 
     # Nominal short-horizon endpoint at true (v_cand, w_cand) for goal scoring
     t_eval = np.float32(min(float(horizon_s), max(0.45, float(goal_dist) / max(0.15, v_max))))
@@ -173,25 +174,30 @@ def solve(
         obs_t = np.ascontiguousarray(obs.T, dtype=np.float32)  # (2, N)
         obs_norm2 = obs[:, 0] * obs[:, 0] + obs[:, 1] * obs[:, 1]  # (N,)
 
-        # Evaluate nose and base-center distances via a single 2D BLAS matmul:
-        # ||p - o||^2 = ||p||^2 + ||o||^2 - 2 p·o, avoiding 3D broadcast temporaries.
-        half = m_cand * n_s
-        pts = np.empty((2 * half, 2), dtype=np.float32)
-        pts[:half, 0] = f_nose.ravel()
-        pts[:half, 1] = r_nose.ravel()
-        pts[half:, 0] = f_ctr.ravel()
-        pts[half:, 1] = r_ctr.ravel()
+        # Evaluate nose, base-center, and rear-tail distances via a single 2D BLAS
+        # matmul: ||p - o||^2 = ||p||^2 + ||o||^2 - 2 p·o, avoiding 3D temporaries.
+        stride = m_cand * n_s
+        pts = np.empty((3 * stride, 2), dtype=np.float32)
+        pts[:stride, 0] = f_nose.ravel()
+        pts[:stride, 1] = r_nose.ravel()
+        pts[stride:2 * stride, 0] = f_ctr.ravel()
+        pts[stride:2 * stride, 1] = r_ctr.ravel()
+        pts[2 * stride:, 0] = f_tail.ravel()
+        pts[2 * stride:, 1] = r_tail.ravel()
 
         pts_norm2 = pts[:, 0] * pts[:, 0] + pts[:, 1] * pts[:, 1]
-        d2 = pts @ obs_t  # (2*M*S, N)
+        d2 = pts @ obs_t  # (3*M*S, N)
         d2 *= np.float32(-2.0)
         d2 += pts_norm2[:, None]
         d2 += obs_norm2[None, :]
         min_d2 = np.min(d2, axis=1)
         np.maximum(min_d2, np.float32(0.0), out=min_d2)
         min_d2_step = np.minimum(
-            min_d2[:half].reshape(m_cand, n_s),
-            min_d2[half:].reshape(m_cand, n_s),
+            np.minimum(
+                min_d2[:stride].reshape(m_cand, n_s),
+                min_d2[stride:2 * stride].reshape(m_cand, n_s),
+            ),
+            min_d2[2 * stride:].reshape(m_cand, n_s),
         )
         min_d_step = np.sqrt(min_d2_step)  # (M, S)
         min_d_arc = np.min(min_d_step, axis=1)  # (M,)
