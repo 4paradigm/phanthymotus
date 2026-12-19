@@ -2516,6 +2516,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         state.failed_reason = stuck
         return Decision(None, FAILED, stuck,
                         distance_m=decision.distance_m, bearing=decision.bearing)
+    state.last_odom_vx = odom.get("vx") if isinstance(odom, dict) else None
     state.commanded_vx = vx
     return decision
 

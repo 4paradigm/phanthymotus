@@ -751,6 +751,16 @@ def test_stationary_micro_creep_with_zero_odom_does_not_defeat_idle_timeout():
     assert out_m.status == policy.APPROACHING
     assert state_moving.idle_for_s == 0.0
 
+    # Verify decide_command populates state.last_odom_vx from odom (and clears when absent).
+    live_state = policy.State(target="person")
+    depth = {"bands": {"left": 3.0, "center": 3.0, "right": 3.0}}
+    policy.decide_command(detections=None, depth=depth, odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+                          config=cfg, state=live_state, dt=0.1)
+    assert live_state.last_odom_vx == 0.0
+    policy.decide_command(detections=None, depth=depth, odom=None,
+                          config=cfg, state=live_state, dt=0.1)
+    assert live_state.last_odom_vx is None
+
 
 def test_swept_footprint_honors_explicit_margin_beyond_passage_width():
     """An obstacle between 1.1 * half_width (0.198 m) and half_width + margin

@@ -1078,9 +1078,11 @@ class NaviPlugin:
                 radius = rect_radius + .10 * half_width
                 nav_half_length, nav_half_width = half_length, half_width
             tracking_margin = self._config.clearance_margin_m
+            cached = getattr(self, "_cached_nav_map", None)
         # Inflate and search outside the control lock. Cancellation and the
         # current action's command/stop timer remain responsive during A*.
         escape_target = None
+        built_new_grid = False
         try:
             origin_d = snapshot.get("origin") if isinstance(snapshot.get("origin"), dict) else {}
             raw_cells = snapshot.get("cells")
@@ -1095,13 +1097,12 @@ class NaviPlugin:
                 cells_digest, radius, tracking_margin, nav_half_length, nav_half_width,
                 json.dumps(snapshot.get("places"), sort_keys=True, ensure_ascii=False),
             )
-            cached = getattr(self, "_cached_nav_map", None)
             if cached is not None and cached[0] == cache_key:
                 grid = cached[1]
             else:
                 grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
                                      half_length_m=nav_half_length, half_width_m=nav_half_width)
-                self._cached_nav_map = (cache_key, grid)
+                built_new_grid = True
             if name not in grid.places:
                 raise ValueError(f"当前地图没有地点标记 {name!r}")
             goal = grid.places[name]
@@ -1124,6 +1125,8 @@ class NaviPlugin:
             if (not self._running or self._state is not previous_state or self._paused != paused
                     or self._navigation_map is not snapshot):
                 return self._error("规划期间地图或导航动作已改变")
+            if built_new_grid:
+                self._cached_nav_map = (cache_key, grid)
             try:
                 current = self._localized_xyyaw(snapshot, int(time.time() * 1000))
             except ValueError as error:
