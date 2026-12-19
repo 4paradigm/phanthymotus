@@ -1,0 +1,204 @@
+"""Per-frame pose geometry for registered, rectified RGB-D pairs.
+
+Depth is optical Z in millimetres. Results are in the RGB optical frame
+(right, down, forward), in metres. No cross-frame identity is retained.
+"""
+
+from collections import deque
+from threading import Lock
+
+import numpy as np
+
+from plugins.camera_info import _rescale_K, camera_id, for_topic
+
+
+DEPTH_FORMAT = "image/depth-zlib"
+MAX_SKEW_NS = 50_000_000
+
+
+def source_ns(message):
+    stamp = getattr(getattr(message, "header", None), "stamp", None)
+    if stamp is None or not hasattr(stamp, "sec") or not hasattr(stamp, "nanosec"):
+        return 0
+    if stamp.sec < 0 or not 0 <= stamp.nanosec < 1_000_000_000:
+        return 0
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def input_pair(args):
+    """Canvas sends both the first edge and the full list, in wiring order."""
+    topics = list(dict.fromkeys(t for t in [args.get("input_topic"),
+                                            *(args.get("input_topics") or [])] if t))
+    rgb, depth = [], []
+    for topic in topics:
+        fmt = for_topic(args.get("camera_info"), topic).get("format")
+        if fmt == DEPTH_FORMAT or (not fmt and topic.endswith(("/depth", "/visual_depth"))):
+            depth.append(topic)
+        else:
+            rgb.append(topic)
+    if len(depth) > 1 or len(rgb) > 1 or (depth and not rgb):
+        raise ValueError("pose expects one RGB image and at most one registered depth stream")
+    return (rgb[0] if rgb else ""), (depth[0] if depth else "")
+
+
+class DepthStream:
+    """Bounded, per-node compressed frame history. Decode only the chosen pair."""
+
+    def __init__(self, topic, rgb, depth, confirmed=False):
+        self.topic = topic
+        self._lock = Lock()
+        self._frames = deque(maxlen=12)
+        self.state = self._calibrate(rgb, depth, confirmed)
+
+    def _calibrate(self, rgb, depth, confirmed):
+        vendor = depth.get("vendor") or {}
+        if not isinstance(vendor, dict):
+            return "invalid_calibration"
+        registration = vendor.get("registration_to_color")
+        if registration != "registered" and not (registration is None and confirmed):
+            return "unregistered"
+        if not camera_id(rgb) or camera_id(rgb) != camera_id(depth):
+            return "camera_mismatch"
+        rgb_vendor = rgb.get("vendor") or {}
+        if not isinstance(rgb_vendor, dict):
+            return "invalid_calibration"
+        if (rgb_vendor.get("clock_id") and vendor.get("clock_id")
+                and rgb_vendor["clock_id"] != vendor["clock_id"]):
+            return "clock_mismatch"
+        self.rgb_size = [rgb.get("width"), rgb.get("height")]
+        self.depth_size = [depth.get("width"), depth.get("height")]
+        if not all(type(v) is int and v > 0 for v in self.rgb_size + self.depth_size):
+            return "invalid_calibration"
+        self.pixel_scale = None
+        k = rgb.get("K")
+        try:
+            if self.rgb_size != self.depth_size:
+                # A pure resize preserves rays only if both K matrices agree after scaling.
+                if registration != "registered":
+                    return "size_mismatch"
+                k = _rescale_K(k, self.rgb_size, self.depth_size)
+                if k is None or depth.get("K") is None:
+                    return "invalid_calibration"
+                rw, rh = self.rgb_size
+                dw, dh = self.depth_size
+                self.pixel_scale = (dw / rw, dh / rh, 1.0)
+            k = np.asarray(k if k is not None else depth.get("K"), dtype=float)
+            if k.shape != (9,) or not np.isfinite(k).all() or min(k[0], k[4]) <= 0:
+                return "invalid_calibration"
+            if not np.allclose(k[[1, 3, 6, 7, 8]], [0, 0, 0, 0, 1]):
+                return "invalid_calibration"
+            if any(np.any(np.asarray(cam.get("D"), dtype=float))
+                   for cam in (rgb, depth) if cam.get("D") is not None):
+                return "distorted_image"
+            if depth.get("K") is not None and (
+                    np.shape(depth["K"]) != (9,) or not np.allclose(k, depth["K"], atol=.01)):
+                return "calibration_mismatch"
+            self.intrinsics = k[[0, 4, 2, 5]]
+        except (TypeError, ValueError, OverflowError):
+            return "invalid_calibration"
+        return "ready"
+
+    def push(self, message):
+        stamp = source_ns(message)
+        if stamp > 0 and self.state == "ready":
+            with self._lock:
+                self._frames.append((stamp, message))
+
+    def enrich(self, skeleton, rgb_ns, threshold):
+        """Add XYZ next to each person's 2D joints, never to the lean topic."""
+        meta = skeleton["depth"] = {"state": self.state, "frame": "rgb_optical"}
+        if self.state != "ready":
+            return
+        if not rgb_ns:
+            meta["state"] = "missing_source_time"
+            return
+        meta["rgb_stamp_ns"] = str(rgb_ns)
+        if self.rgb_size != skeleton["image_size"]:
+            meta["state"] = "size_mismatch"
+            return
+        with self._lock:
+            pair = min(self._frames, key=lambda item: abs(item[0] - rgb_ns), default=None)
+        if pair is None:
+            meta["state"] = "no_depth"
+            return
+        stamp, message = pair
+        meta["depth_stamp_ns"] = str(stamp)
+        if abs(stamp - rgb_ns) > MAX_SKEW_NS:
+            meta["state"] = "unsynchronized"
+            return
+        from plugins.measure.geometry import DepthError, decode
+
+        try:
+            depth = decode(bytes(message.data), *self.depth_size)
+        except DepthError:
+            meta["state"] = "invalid_depth"
+            return
+        result = observe(skeleton, depth, self.intrinsics, threshold,
+                         pixel_scale=self.pixel_scale)
+        meta["state"] = result["state"]
+        for person, extra in zip(skeleton["persons"], result["persons"]):
+            person.update(extra)
+
+
+def _point(sample, depth, intrinsics, threshold):
+    u, v, score = sample
+    h, w = depth.shape
+    if not np.isfinite(sample).all() or score < threshold or score <= 0 or score > 1:
+        return None
+    if not (0 <= u < w and 0 <= v < h):
+        return None
+    x, y = min(round(float(u)), w - 1), min(round(float(v)), h - 1)
+    patch = depth[max(y - 1, 0):y + 2, max(x - 1, 0):x + 2]
+    valid = patch[(patch > 0) & (patch < 65.535)]
+    if len(valid) <= patch.size // 2 or not 0 < depth[y, x] < 65.535:
+        return None
+    z = float(np.median(valid))
+    # Reject mixed foreground/background depths rather than filling an edge.
+    if np.max(np.abs(valid - z)) > 0.10:
+        return None
+    fx, fy, cx, cy = intrinsics
+    return np.array([(u - cx) * z / fx, (v - cy) * z / fy, z])
+
+
+def _person(samples, depth, intrinsics, threshold):
+    points = [_point(s, depth, intrinsics, threshold) for s in samples[:17]]
+    distances = [(float(np.linalg.norm(p)), i)
+                 for i, p in enumerate(points) if p is not None]
+    distance, index = min(distances, default=(None, None))
+    result = {
+        "keypoints_3d_m": [p.tolist() if p is not None else None for p in points],
+        "nearest_keypoint_index": index,
+        "nearest_keypoint_distance_m": distance,
+        "torso_center_m": None, "torso_distance_m": None, "facing": "unknown",
+        "quality_flags": ["partial_depth_or_pose"] if len(distances) < 17 else [],
+    }
+    ls, rs, lh, rh = (points[i] for i in (5, 6, 11, 12))
+    if any(p is None for p in (ls, rs, lh, rh)):
+        result["quality_flags"].append("incomplete_torso")
+        return result
+    center = (ls + rs + lh + rh) / 4
+    result["torso_center_m"] = center.tolist()
+    result["torso_distance_m"] = float(np.linalg.norm(center))
+    # Anatomical left projects to image right for a front-facing subject.
+    normal = np.cross(ls - rs, (ls + rs - lh - rh) / 2)
+    norm = np.linalg.norm(normal)
+    if norm < 0.01 or np.dot(ls - rs, lh - rh) <= 0:
+        result["quality_flags"].append("ambiguous_orientation")
+        return result
+    cosine = np.dot(normal / norm, -center / result["torso_distance_m"])
+    result["facing"] = "front" if cosine > .5 else "back" if cosine < -.5 else "side"
+    return result
+
+
+def observe(skeleton, depth_m, intrinsics, threshold=.5, *, pixel_scale=None):
+    """Project the COCO-17 prefix, excluding optional hand landmarks."""
+    persons = []
+    for person in skeleton["persons"]:
+        samples = np.asarray(person["keypoints"][:17], dtype=float)
+        if samples.shape != (17, 3):
+            return {"state": "invalid_pose", "persons": []}
+        if pixel_scale is not None:
+            # Work on a copy in depth pixels. Preserve the RGB joints and their scores.
+            samples = samples * pixel_scale
+        persons.append(_person(samples, depth_m, intrinsics, threshold))
+    return {"state": "ok", "persons": persons}

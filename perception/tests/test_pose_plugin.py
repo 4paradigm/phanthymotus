@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import zlib
 
 import numpy as np
 import pytest
@@ -168,7 +169,8 @@ def test_the_card_declares_four_output_ports():
     tool = pose_plugin.TOOLS[0]
     formats = [port["format"] for port in tool["topic_out"]]
     assert formats == ["data/json", "sensor/pose2d", "data/json", "image/jpeg"]
-    assert [port["format"] for port in tool["topic_in"]] == ["image/jpeg"]
+    assert [port["format"] for port in tool["topic_in"]] == ["image/jpeg", "image/depth-zlib"]
+    assert tool["topic_in"][1]["optional"] is True
     assert tool["type"] == "processor" and tool["multiInstance"] is True
 
 
@@ -1563,3 +1565,80 @@ def test_a_global_config_call_keeps_the_fall_thresholds():
     assert merged["fall_settle_s"] == 2.5
     assert merged["fall_drop_ratio"] == 0.4
     assert merged["fall_drop_window_s"] == 1.5
+
+
+@pytest.mark.parametrize("depth_size", [(FRAME_W, FRAME_H), (320, 180)])
+def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(depth_size):
+    rgb = dict(id="head", width=FRAME_W, height=FRAME_H, format="image/jpeg",
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    w, h = depth_size
+    depth = dict(rgb, width=w, height=h, format="image/depth-zlib",
+                 K=[500 * w / FRAME_W, 0, w / 2, 0, 500 * h / FRAME_H, h / 2, 0, 0, 1],
+                 vendor={"registration_to_color": "registered"})
+    plugin, _ = _plugin()
+    args = {"instance_id": "pair", "input_topic": "/d", "input_topics": ["/d", "/rgb"]}
+    plugin.dispatch("pose", dict(args, action="start", camera_info={"/rgb": rgb, "/d": depth}))
+    node = plugin._nodes["pair"]
+    try:
+        info = plugin.dispatch("pose", dict(args, action="info"))
+        assert [port["topic"] for port in info["topic_in"]] == ["/rgb", "/d"]
+        assert info["depth_calibration"] == "ready"
+        image_sub, depth_sub = node.subscriptions
+        skeleton = _publisher(node, node._skeleton_topic)
+        lean = _publisher(node, node._output_topic)
+
+        def send_rgb(seconds):
+            message = _FakeCompressedImage(frame_bytes(FRAME_W, FRAME_H))
+            message.header.stamp.sec = seconds
+            count = len(skeleton.messages)
+            node._last_inference_time -= 1
+            image_sub.callback(message)
+            _wait_until(lambda: len(skeleton.messages) > count, timeout=3)
+            return json.loads(skeleton.messages[-1])
+
+        def send_depth(seconds, millimetres):
+            data = np.full((h, w), millimetres, dtype="<u2")
+            msg = _FakeCompressedImage(zlib.compress(data.tobytes()) if millimetres else b"bad")
+            msg.header.stamp.sec = seconds
+            depth_sub.callback(msg)
+
+        assert send_rgb(1)["depth"]["state"] == "no_depth"
+        send_depth(2, 1800)
+        send_depth(3, 2800)
+        result = send_rgb(2)
+        assert result["depth"]["state"] == "ok"
+        person = result["persons"][0]
+        assert len(person["keypoints_3d_m"]) == 17
+        assert person["keypoints_3d_m"][5][2] == pytest.approx(1.8)
+        assert "keypoints_3d_m" not in json.loads(lean.messages[-1])["persons"][0]
+        assert send_rgb(4)["depth"]["state"] == "unsynchronized"
+        send_depth(5, 0)
+        invalid = send_rgb(5)
+        assert invalid["depth"]["state"] == "invalid_depth"
+        assert "keypoints_3d_m" not in invalid["persons"][0]
+        assert len(invalid["persons"][0]["keypoints"]) == 17
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_depth_rewire_requires_stop_and_does_not_leak_into_another_instance():
+    plugin, _ = _plugin()
+    try:
+        args = dict(action="start", instance_id="a", input_topics=["/a/rgb", "/a/depth"])
+        plugin.dispatch("pose", args)
+        plugin.dispatch("pose", dict(action="start", instance_id="b", input_topic="/b/rgb"))
+        changed = dict(args, input_topics=["/b/rgb", "/b/depth"])
+        assert plugin.dispatch("pose", changed)["state"] == "error"
+        info_a = plugin.dispatch("pose", dict(action="info", instance_id="a"))
+        info_b = plugin.dispatch("pose", dict(action="info", instance_id="b"))
+        assert info_a["depth_calibration"] == "unregistered"
+        assert [t["topic"] for t in info_a["topic_in"]] == ["/a/rgb", "/a/depth"]
+        assert [t["topic"] for t in info_b["topic_in"]] == ["/b/rgb"]
+        assert "depth_calibration" not in info_b
+        node = _feed(plugin, "b")
+        assert "depth" not in json.loads(_publisher(node, node._skeleton_topic).messages[-1])
+        plugin.dispatch("pose", dict(action="stop", instance_id="a"))
+        plugin.dispatch("pose", dict(action="start", instance_id="a", input_topic="/a/rgb"))
+        assert plugin._nodes["a"]._depth_stream is None
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
