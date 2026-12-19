@@ -255,7 +255,6 @@ class NaviPlugin:
         self._view_depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
-        self._last_depth_decode_ms = 0
         self._depth_source_ms = None
         self._depth_header_host_time = False
         self._depth_mount_required = False
@@ -1551,7 +1550,7 @@ class NaviPlugin:
             route.align_s += dt
             if route.align_s >= align_timeout_s:
                 self._state.arrived = True
-                return policy_mod.Decision(stop, policy_mod.ARRIVED, "已到达地图标记地点",
+                return policy_mod.Decision(stop, policy_mod.ARRIVED, "已到达地图标记地点（终点朝向未完全对齐）",
                                            distance_m=distance, bearing=0.)
             return policy_mod.Decision(stop, policy_mod.AVOIDING, "终点朝向对齐受实时障碍限制，等待净空",
                                        distance_m=distance, bearing=0.)

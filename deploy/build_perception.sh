@@ -64,6 +64,9 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     BUILD_ARGS="BASE_IMAGE=${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:${DOS_BASE_TAG}"
 else
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
+    # perception/Dockerfile.jetson uses BuildKit cache/bind mounts; scope the
+    # flag here so other components sourcing build_common.sh stay unchanged.
+    export DOCKER_BUILDKIT=1
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
     LINE="JetPack ${JP_VERSION}"
     # ── 根据 jp_version 选择 base image  ────────────────────────

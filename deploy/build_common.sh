@@ -87,8 +87,8 @@ do_build() {
     [ -n "${BUILD_NETWORK:-}" ] && build_args+=(--network "${BUILD_NETWORK}")
 
     if ${IS_ARM64}; then
-        echo "[native ARM64] DOCKER_BUILDKIT=1 docker build"
-        DOCKER_BUILDKIT=1 docker build \
+        echo "[native ARM64] docker build"
+        docker build \
             --file "${dockerfile}" \
             "${build_args[@]}" \
             --tag "${full_image}" \

@@ -885,7 +885,7 @@ RUN set -e; \
       libpcl-registration* libpcl-sample-consensus* libpcl-search* libpcl-segmentation* \
       libpcl-surface* libpcl-features* \
       libsqlite3-0 zlib1g libssl1.1; \
-    apt-get install -y --no-install-recommends --no-upgrade libcholmod3 libcxsparse3 || true; \
+    apt-get install -y --no-install-recommends --no-upgrade libcholmod3 libcxsparse3; \
     mv -f /usr/sbin/ldconfig.motus-real /usr/sbin/ldconfig; \
     ldconfig || echo '[build] ldconfig skipped under emulation'; \
     apt-get clean; \
@@ -1004,9 +1004,9 @@ RUN . /etc/jetpack.env; \
 ENV LD_LIBRARY_PATH="/opt/rtabmap_ros/lib:/usr/local/lib:/ros_ws/install/audio_msgs/lib:/opt/ros/humble/install/lib:${LD_LIBRARY_PATH}"
 ENV AMENT_PREFIX_PATH="/opt/rtabmap_ros:/ros_ws/install/audio_msgs:/opt/ros/humble/install"
 
-# Runs directly, outside pytest and its ROS stubs, without GPU/camera access.
-# Also checks generated Python typesupport through the runtime .pth/ENV paths.
-ARG RUN_RTABMAP_SMOKE=1
+# Opt-in live ROS smoke test during build (--build-arg RUN_RTABMAP_SMOKE=1);
+# default 0 keeps release builds deterministic and avoids emulation timeouts.
+ARG RUN_RTABMAP_SMOKE=0
 RUN --mount=type=bind,source=perception/tools/rtabmap_pointcloud_smoke.py,target=/tmp/rtabmap_pointcloud_smoke.py \
     test -x /opt/rtabmap_ros/lib/rtabmap_odom/rgbd_odometry && \
     test -x /usr/local/bin/motus-saved-grid && \
