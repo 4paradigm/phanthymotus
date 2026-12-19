@@ -481,6 +481,7 @@ dependencies = [
     { name = "aiofiles" },
     { name = "aiohttp" },
     { name = "bleak" },
+    { name = "defusedxml" },
     { name = "docker" },
     { name = "fastapi", extra = ["all"] },
     { name = "html2text" },
@@ -490,6 +491,7 @@ dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple/" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.0", source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple/" }, marker = "python_full_version >= '3.12'" },
     { name = "openai" },
+    { name = "pypdf" },
     { name = "python-telegram-bot" },
     { name = "pyyaml" },
     { name = "qqbot-agent-sdk" },
@@ -505,6 +507,7 @@ requires-dist = [
     { name = "aiofiles", specifier = ">=25.1.0" },
     { name = "aiohttp", specifier = ">=3.13.5" },
     { name = "bleak", specifier = ">=0.21.0" },
+    { name = "defusedxml", specifier = "==0.7.1" },
     { name = "docker", specifier = ">=7.1.0" },
     { name = "fastapi", extras = ["all"], specifier = ">=0.135.3" },
     { name = "html2text", specifier = ">=2024.2.26" },
@@ -512,6 +515,7 @@ requires-dist = [
     { name = "lark-oapi", specifier = ">=1.4.0" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "openai", specifier = ">=2.31.0" },
+    { name = "pypdf", specifier = "==7.4.0" },
     { name = "python-telegram-bot", specifier = ">=21.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "qqbot-agent-sdk", specifier = "==1.2.2" },
@@ -644,6 +648,15 @@ wheels = [
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/40/e4/a3bb52185b8a8c76bd8aaba3ff4fa8395eea19fbc142122b43dc377b275c/dbus_fast-5.0.22-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:048f34299fbe82d7b87c56f47e8bd83f62339a4517685abc6671d603a55d2c89", size = 1549996, upload-time = "2026-06-05T18:56:44.307Z" },
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/37/2b/6e405ba92e87d78a689a387809d975f97f8c8748b98efccfacd2b4e1d9f5/dbus_fast-5.0.22-cp314-cp314t-musllinux_1_2_riscv64.whl", hash = "sha256:92df9fb6d8adeb17b534621c2ee730295bbe1d0c2584d5c82b1db478e3f04e8f", size = 823004, upload-time = "2026-06-05T18:56:46.023Z" },
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b8/8f/77135ab8d690030cdb0ebeca879640b5945c4cbf5344ecbc507b4628da24/dbus_fast-5.0.22-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:7be4271e38251f1ad726962dec60da887c8ed352d157352e4fc27f56aece5c5d", size = 1629160, upload-time = "2026-06-05T18:56:47.688Z" },
+]
+
+[[package]]
+name = "defusedxml"
+version = "0.7.1"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple/" }
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/0f/d5/c66da9b79e5bdb124974bfe172b4daf3c984ebd9c2a06e2b8a4dc7331c72/defusedxml-0.7.1.tar.gz", hash = "sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl", hash = "sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61" },
 ]
 
 [[package]]
@@ -2223,6 +2236,18 @@ wheels = [
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/95/9a/0bf4c9342949cf64a4781be35bf4cf37416e99b45e88c47604e208e11ba9/pyobjc_framework_libdispatch-12.2.2-cp314-cp314t-macosx_10_15_universal2.whl", hash = "sha256:74cea0ec7803147496c8b7b62e7ad1b9eda525aa692d8856464cec489951aa5d", size = 15987, upload-time = "2026-08-11T19:37:31.115Z" },
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/fc/13/24d9a179b1ecfab1aee6fc6e1090890121c6163f33e16965620a468504bb/pyobjc_framework_libdispatch-12.2.2-cp315-cp315-macosx_10_15_universal2.whl", hash = "sha256:436828e39577ec9a889c59efa1e8a85fa0ba43af5069060a67dfead1df029ea4", size = 15724, upload-time = "2026-08-11T19:37:32.016Z" },
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/f2/5e/b0edf8f0dc908437ff2359655d0cf6749839fb39944137855cbaf882bd9c/pyobjc_framework_libdispatch-12.2.2-cp315-cp315t-macosx_10_15_universal2.whl", hash = "sha256:b64b150207552b67caf1061e013ae6a1989aef34a18f36d9a3a455c51cd210c2", size = 16011, upload-time = "2026-08-11T19:37:32.795Z" },
+]
+
+[[package]]
+name = "pypdf"
+version = "7.4.0"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple/" }
+dependencies = [
+    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
+]
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/5e/89/98266e12558e369c07befa926722c66d96b5316754a96e257229ba05a860/pypdf-7.4.0.tar.gz", hash = "sha256:dc7965d25055a11ede1fc1ea5c2a737505c46eb747f702f45b2c696eeaa524ec", size = 7294846, upload-time = "2026-12-14T15:14:10.134Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/71/66/ee656e10e45e7b452921a1dacf4a76878c89885fea815f96b1b55e07ec1a/pypdf-7.4.0-py3-none-any.whl", hash = "sha256:3a424a03c8eb7fee05a7224b74db97f117b2fadb1627bfdee0cf5b27561492e9", size = 439721, upload-time = "2026-12-14T15:14:08.246Z" },
 ]
 
 [[package]]

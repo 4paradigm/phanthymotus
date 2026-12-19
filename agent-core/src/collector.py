@@ -203,14 +203,20 @@ def _asr_duration_ms(fields: dict) -> float:
     return 0.0
 
 
+def _input_text(ev: dict, fields: dict) -> str:
+    text = fields.get('text')
+    if isinstance(text, str) and text:
+        return text
+    raw = ev.get('text')
+    return raw if isinstance(raw, str) and not raw.startswith('{') else ''
+
+
 def _event_facts(ev: dict) -> 'steer_judge.Facts':
     """把一条事件翻成规则层要的事实（见 steer_judge.Facts）。"""
     source = ev.get('source', '') or ''
     fields = _asr_fields(ev)
     is_asr = 'asr' in source.lower()
-    text = fields.get('text') if isinstance(fields.get('text'), str) else ''
-    if not text and isinstance(ev.get('text'), str) and not ev['text'].startswith('{'):
-        text = ev['text']
+    text = _input_text(ev, fields)
     speaker = ''
     for key in ('speaker_name', 'speaker_id'):
         if fields.get(key):
@@ -575,6 +581,12 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
         '_bot_channel_message_ids': [p['message_id'] for p in bot_payloads
                                      if isinstance(p.get('message_id'), str) and p['message_id']],
     }
+    # Keep local input separate from formatted XML, channel history and status metadata.
+    if all(ev['source'].startswith('dds:/') and '/channel/' not in ev['source'] for ev in batch):
+        trigger['_input_text'] = '\n'.join(_input_text(ev, _asr_fields(ev)) for ev in batch).strip()
+        input_channels = {_infer_channel(ev) for ev in batch}
+        trigger['_web_text'] = input_channels == {'remote_web'}
+        trigger['_voice_text'] = bool(input_channels & {'local_mic', 'remote_mic'})
     if batch[0].get('_chat_only_key'):
         trigger['_chat_only_channel'] = batch[0]['_chat_only_key'][0]
     from channel.manager import manager as channel_manager

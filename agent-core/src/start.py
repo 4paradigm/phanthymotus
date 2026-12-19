@@ -156,6 +156,19 @@ def _register_core_mcp(silent=False):
                 ],
             },
             {
+                'name': 'rag',
+                'type': 'resource',
+                'multiInstance': True,
+                'description': '知识库 · 从决策核心底部连接到此卡片，提问时自动检索所上传的资料。',
+                'inputSchema': {'type': 'object', 'properties': {
+                    'action': {'type': 'string', 'enum': ['start', 'stop', 'info', 'config']},
+                }},
+                'configSchema': {'type': 'object', 'properties': {
+                    'enabled': {'type': 'boolean', 'scope': 'instance', 'default': True,
+                                'title': '启用知识库'},
+                }},
+            },
+            {
                 'name': 'remote_mic',
                 'type': 'sensor',
                 'description': '浏览器麦克风 — 通过 WebSocket 采集本地麦克风 PCM-16k 音频流',
@@ -648,7 +661,10 @@ import api.inspection
 app_api.include_router(api.inspection.router)
 
 import api.canvas
+import api.knowledge
+
 app_api.include_router(api.canvas.router)
+app_api.include_router(api.knowledge.router)
 
 import api.agent_definition
 app_api.include_router(api.agent_definition.router)
