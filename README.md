@@ -64,7 +64,7 @@ Hardware drivers are maintained in a separate repository: **[phanthymotus-driver
 
 ### Multi-Agent Peers
 
-> **Status: partly implemented.** Measured on two Orin test rigs, per granularity:
+> **Status: implemented, cross-machine field verification pending.** Measured on two Orin test rigs, per granularity:
 >
 > | Piece | State |
 > |---|---|
@@ -72,7 +72,7 @@ Hardware drivers are maintained in a separate repository: **[phanthymotus-driver
 > | State sharing (signed HTTPS) | works — each side holds the other's topic list, refreshed every 5s |
 > | Tool proxy, **inbound** (serving a peer) | works — a signed `tools/list` returns exactly the tools bound on the receiver's canvas |
 > | Tool proxy, **outbound** (calling a peer's tools) | **not implemented** — nothing registers a peer as a synthetic MCP entry, so the local LLM cannot see or call them |
-> | Messaging (`lan` ChannelAdapter) | code exists, **not exercised** — no `lan` channel was configured on either rig |
+> | Messaging (`lan` ChannelAdapter) | supports proactive requests, correlated replies, deduplication, wait timeouts, and permission re-checks; awaiting live cross-machine verification |
 > | Task delegation (`peer_delegate`) | code and hop-count limit exist, **not exercised across machines** |
 > | Cloud roster discovery | stub |
 > | More than two peers | never tried |

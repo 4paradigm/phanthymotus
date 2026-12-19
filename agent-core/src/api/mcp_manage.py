@@ -1288,7 +1288,7 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                 expect_reply = req.arguments.get('expect_reply', False)
                 if not text and not files:
                     return {'code': 200, 'data': {'error': 'text or files is required'}}
-                result = await channel_mgr.send_reply(
+                reply_kwargs = dict(
                     instance_id=instance_id,
                     text=text,
                     files=files,
@@ -1297,6 +1297,14 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                     expect_reply=expect_reply,
                     trusted_bot_id=trusted_bot_id,
                 )
+                if any(req.arguments.get(k) for k in ('peer', 'target_channel_id', 'wait_timeout_s')):
+                    reply_kwargs.update(
+                        peer=req.arguments.get('peer', ''),
+                        target_channel_id=req.arguments.get('target_channel_id', ''),
+                        wait_timeout_s=req.arguments.get('wait_timeout_s', 0),
+                        cancel_event=req.arguments.get('_cancel_event'),
+                    )
+                result = await channel_mgr.send_reply(**reply_kwargs)
                 return {'code': 200, 'data': {'result': result}}
             return {'code': 200, 'data': None}
         return {'code': 200, 'data': None}
