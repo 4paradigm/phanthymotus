@@ -316,7 +316,7 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
                     res = await mcp_manage.mcp_call_tool('channel', req)
                     self.assertIn('require a LAN peer target', res['data']['result'])
 
-    async def test_legacy_request_allows_text_reply_and_done_waiter_falls_through(self):
+    async def test_legacy_request_allows_text_reply_and_done_waiter_rejected(self):
         # Legacy request (omits reply_channel_id and expect_reply) defaults expect_reply=True.
         ok, reason = await self.a.accept('robot-a', {'message_id': 'leg1', 'text': 'status?'})
         self.assertTrue(ok, reason)
@@ -329,7 +329,8 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok, reason)
         self.assertFalse(self.inbound.call_args.args[0].expect_reply)
 
-        # If a sync waiter future is already done, accept() must not silently swallow the reply.
+        # If a sync waiter future is already done, accept() rejects explicitly
+        # without silently accepting or triggering an unexpected autonomous turn.
         self.inbound.reset_mock()
         with mock.patch.object(lan.transport, 'post_json',
                                return_value=({'accepted': True}, '')):
@@ -340,9 +341,24 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         ok, reason = await self.a.accept('robot-b', {
             'message_id': 'rep1', 'reply_to_message_id': req['message_id'],
             'text': 'late result', 'expect_reply': False})
-        self.assertTrue(ok, reason)
-        self.inbound.assert_awaited_once()
-        self.assertEqual(self.inbound.call_args.args[0].text, 'late result')
+        self.assertFalse(ok)
+        self.assertIn('waiter', reason)
+        self.assertNotIn(req['message_id'], self.a._requests)
+        self.inbound.assert_not_awaited()
+
+    async def test_async_request_cap_evicts_oldest_and_validates_cancel_event(self):
+        with self.assertRaises(ValueError):
+            await self.a.request('robot-b', 'hi', cancel_event='not-an-event')
+        now = lan.time.monotonic()
+        for i in range(256):
+            self.a._requests[f'old-{i}'] = ('robot-slow', now + 3600)
+        with mock.patch.object(lan.transport, 'post_json',
+                               return_value=({'accepted': True}, '')):
+            res = await self.a.request('robot-b', 'fresh', expect_reply=True)
+        self.assertEqual(res['status'], 'accepted')
+        self.assertNotIn('old-0', self.a._requests)
+        self.assertIn(res['message_id'], self.a._requests)
+        self.assertEqual(len(self.a._requests), 256)
 
 
 class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):

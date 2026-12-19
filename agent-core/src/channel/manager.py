@@ -786,6 +786,12 @@ class ChannelManager:
                       f'on the canvas is configured for this channel')
             return False
         private_chat = chat_only.enabled(get_channel_config(msg.channel_id))
+        if private_chat and msg.platform == 'lan':
+            if msg.channel_id not in self._inactive_logged:
+                self._inactive_logged.add(msg.channel_id)
+                print(f'[channel] {msg.channel_id} message discarded: '
+                      'chat_only mode is not supported for LAN peer channels')
+            return False
         if private_chat:
             from channel.qq_canvas import input_ready
             if not input_ready(msg.channel_id):

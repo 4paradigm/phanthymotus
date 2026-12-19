@@ -76,6 +76,10 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         for role in (None, 'blocked'):
             self.assertIsNone(await self.inbound(role))
 
+    async def test_chat_only_lan_channel_is_refused(self):
+        with mock.patch('channel.chat_only.enabled', return_value=True):
+            self.assertIsNone(await self.inbound('operator'))
+
     async def test_viewer_identity_is_verified_without_granting_motion(self):
         event = await self.inbound('viewer')
         self.assertEqual(json.loads(event['text'])['user_role'], 'viewer')

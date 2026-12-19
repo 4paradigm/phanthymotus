@@ -229,12 +229,13 @@ class LanAdapter(ChannelAdapter):
         # not the main event queue (which is occupied by that same turn).
         if reply_to and reply_to in self._waiters:
             future = self._waiters[reply_to]
+            self._requests.pop(reply_to, None)
             if not future.done():
                 future.set_result({'status': 'replied', 'peer_id': peer_id,
                                    'message_id': reply_to, 'text': text})
-                self._requests.pop(reply_to, None)
                 await asyncio.to_thread(store.touch, peer_id)
                 return True, ''
+            return False, 'waiter already finished'
 
         # Legacy peers (before correlated replies) omit both `reply_channel_id`
         # and `expect_reply`, expecting a single text-only reply to be allowed.
@@ -279,6 +280,8 @@ class LanAdapter(ChannelAdapter):
             raise ValueError(f'wait_timeout_s must be between 0 and {MAX_REPLY_WAIT_S} seconds')
         if wait_timeout_s and not expect_reply:
             raise ValueError('waiting for a result requires expect_reply=true')
+        if cancel_event is not None and not isinstance(cancel_event, asyncio.Event):
+            raise ValueError('cancel_event must be an asyncio.Event')
         if cancel_event is not None and cancel_event.is_set():
             return {'status': 'cancelled', 'peer_id': peer_id,
                     'warning': 'Message was not sent because the local task was cancelled.'}
@@ -367,8 +370,11 @@ class LanAdapter(ChannelAdapter):
         now = time.monotonic()
         self._requests = {key: value for key, value in self._requests.items() if value[1] > now}
         if msg.expect_reply:
-            if len(self._requests) >= 256:
-                raise RuntimeError('too many outstanding LAN requests')
+            while len(self._requests) >= 256:
+                evict = next((k for k in self._requests if k not in self._waiters), None)
+                if evict is None:
+                    raise RuntimeError('too many outstanding LAN requests')
+                self._requests.pop(evict, None)
             self._requests[payload['message_id']] = (peer_id, now + REQUEST_TTL_S)
         try:
             result, err = await transport.post_json(
