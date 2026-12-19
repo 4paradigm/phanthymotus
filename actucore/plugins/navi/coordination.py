@@ -127,10 +127,18 @@ def _search_head_decision(decision, detections, depth, config, state, cam_yaw, c
                           cam_yaw, cam_pitch, 0.0)
 
 
-def _resolve_target_yaw(decision, detections, config, state, cam_yaw, max_avoid_yaw, lidar_covers_front):
+def _resolve_target_yaw(decision, detections, config, state, cam_yaw, max_avoid_yaw, lidar_covers_front,
+                        *, place_mode: bool = False, route_yaw_error_rad: float | None = None):
     """Return `(target_yaw_body, aim_y, live_obj)` for active tracking/avoiding."""
     from . import policy as P
 
+    if place_mode:
+        # In saved-map place navigation, never match a place tag name against VOP
+        # detections (which would chase a roadside object sharing the place name).
+        # Instead, look into the upcoming turn along the planned route.
+        if route_yaw_error_rad is not None and math.isfinite(route_yaw_error_rad):
+            return route_yaw_error_rad, None, None
+        return 0.0, None, None
     objects = (detections or {}).get("objects") or []
     if state.tracker.track is None:
         live_obj = P.select_target(objects, state.target, config)
@@ -157,7 +165,6 @@ def _resolve_target_yaw(decision, detections, config, state, cam_yaw, max_avoid_
                      else -state.last_seen_side)
         return peek_side * min(max_avoid_yaw, 0.38), None, None
     return 0.0, None, None
-
 
 def _compute_yaw_rate(decision, config, odom, cam_yaw, target_yaw_body,
                       desired_yaw, envelope, live_obj, in_arrival_zone, bypassing) -> float:
@@ -256,7 +263,9 @@ def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired
     )
 
 
-def step_head(*, decision, detections, depth, config, state, dt: float, odom=None):
+def step_head(*, decision, detections, depth, config, state, dt: float, odom=None,
+              place_mode: bool = False, goal_distance_m: float | None = None,
+              route_yaw_error_rad: float | None = None):
     """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]`."""
     from . import policy as P
 
@@ -322,17 +331,26 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
                               "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
 
     target_yaw_body, aim_y, live_obj = _resolve_target_yaw(
-        decision, detections, config, state, cam_yaw, max_avoid_yaw, lidar_covers_front)
+        decision, detections, config, state, cam_yaw, max_avoid_yaw, lidar_covers_front,
+        place_mode=place_mode, route_yaw_error_rad=route_yaw_error_rad)
 
-    target_dist = decision.distance_m
-    if target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
+    target_dist = goal_distance_m if place_mode else decision.distance_m
+    if not place_mode and target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
         target_dist = state.tracker.track.range_m
-    in_arrival_zone = (
-        decision.status == P.ALIGNING
-        or (decision.status != P.AVOIDING
-            and target_dist is not None
-            and target_dist <= config.arrival_distance_m + 0.40)
-    )
+    if place_mode:
+        in_arrival_zone = (
+            decision.status == P.ALIGNING
+            or (decision.status != P.AVOIDING
+                and target_dist is not None
+                and target_dist <= 0.45)
+        )
+    else:
+        in_arrival_zone = (
+            decision.status == P.ALIGNING
+            or (decision.status != P.AVOIDING
+                and target_dist is not None
+                and target_dist <= config.arrival_distance_m + 0.40)
+        )
     bypassing = (decision.status == P.AVOIDING and state.reactive.side != 0)
     approach_envelope = (min(max_avoid_yaw, 0.55)
                          if lidar_covers_front else config.head_approach_yaw_rad)

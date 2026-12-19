@@ -129,7 +129,7 @@ def test_navigate_to_declares_completion():
     """Unlike the vla card. A policy runs until stopped; arriving somewhere is
     a finite action with an answer."""
     completion = _tool()["inputSchema"]["x-completion"]
-    assert completion["actions"] == ["navigate_to", "rotate_to"]
+    assert completion["actions"] == ["navigate_to", "navigate_to_place", "rotate_to"]
 
 
 def test_the_interrupt_hooks_stop_navigation():
@@ -149,7 +149,8 @@ def test_the_prefix_has_no_underscore():
 def test_it_declares_every_input_format_it_accepts():
     formats = {entry["format"] for entry in _tool()["topic_in"]}
     assert formats == {"data/json", "image/depth-zlib",
-                       "state/odom",
+                       "state/odom", "state/map-pose",
+                       "data/navigation-map",
                        "sensor/pointcloud",
                        # The raw camera, optional and only for the overlay.
                        "image/jpeg"}
@@ -1693,4 +1694,9 @@ def test_failed_start_unwinds_allocated_node_and_view_worker(monkeypatch, fail_s
     assert card._node is None
     assert card._view_thread is None
     assert events == ["join view", "destroy node"]
+
+
+def test_navi_tool_schema_declares_x_input_bindings_inside_input_schema():
+    tools = _card().get_tools()
+    assert tools[0]["inputSchema"]["x-input-bindings"] is True
 

@@ -12,12 +12,16 @@ import math
 
 import numpy as np
 
+from . import dwa as dwa_mod
+
 
 @dataclass
 class Avoidance:
     near_points: np.ndarray = field(default_factory=lambda: np.empty((0, 4), dtype=float))
     near_still_s: float = 0.
     last_heading: float = 0.
+    last_vx: float = 0.
+    last_wz: float = 0.
     side: int = 0
     remaining: float = 0.
     target_room: float = 0.
@@ -105,21 +109,26 @@ def turning_clear(points, near_front, *, front, rear, half_width, padding,
     return near_front is None or math.hypot(near_front[0] + centre, near_front[1]) > radius
 
 
-def advance_detour(state, measured, dt, rear):
+def advance_detour(state, measured, dt, rear, *, preserve_still=False):
     """Propagate short-lived blind-zone points and target heading by ego motion."""
     vx, vy, wz = measured
     turn = wz * dt
     c, s = math.cos(turn), math.sin(turn)
+    moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
+    # While measured nearly stationary at a place, decay blind-zone points at a
+    # reduced rate (0.05x -> ~30 s stationary ceiling against the 1.5 s still
+    # budget) rather than freezing at 0, preserving unseen jambs through brief
+    # re-localization pauses while preventing permanent corner deadlocks.
+    age = 0.05 * max(0., dt) if preserve_still and not moving else max(0., dt)
     if len(state.near_points):
         pts = state.near_points
         f = pts[:, 0] + rear / 2. - vx * dt
         left = -pts[:, 1] - vy * dt
         nf = c * f + s * left - rear / 2.
         nl = c * left - s * f
-        pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + max(0., dt)))
+        pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + age))
         state.near_points = pts
-    moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
-    state.near_still_s = 0. if moving else state.near_still_s + max(0., dt)
+    state.near_still_s = 0. if moving else state.near_still_s + age
     if state.target_heading is not None:
         state.target_heading = math.remainder(state.target_heading - turn, math.tau)
 
@@ -399,7 +408,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
             front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
-            half_fov_rad=None, turn_radius=None, pivot_floor=None):
+            half_fov_rad=None, turn_radius=None, pivot_floor=None, use_dwa=False):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -508,7 +517,51 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     room = min(best_reach, front_clearance) - stop_line
     obstacle_cap = braking_speed(room, braking, hold)
     non_goal_cap = braking_speed(best_reach - stop_line, braking, hold)
-    cap = min(obstacle_cap, braking_speed(target_room, braking, hold))
+    target_cap = braking_speed(target_room, braking, hold)
+    cap = min(obstacle_cap, target_cap)
+
+    # Controller ownership split (both share the fused obstacle set and
+    # stop_line/cap clearance semantics computed above):
+    # - `use_dwa=True` (saved-map `navigate_to_place`): owns the DWA arc rollout (`dwa.py`).
+    # - `use_dwa=False` (visual `navigate_to`): owns the calibrated gap-heading / P-law / k_yaw path below.
+    def _yaw_at_floor(floor, error):
+        if abs(error) < max(.045, .24 * floor) or floor > yaw_limit:
+            return 0.
+        return math.copysign(min(yaw_limit, max(floor, abs(yaw_gain * error))), error)
+
+    nom_corr = best_heading - .33 * measured[2]
+    if best_heading * measured[2] < 0.:
+        nom_corr = best_heading
+    nom_w = _yaw_at_floor(yaw_floor, nom_corr) if nom_corr * best_heading > 0. else 0.
+    nom_v = min(speed * max(0., math.cos(best_heading)), cap)
+    dwa_v_max = min(speed, target_cap)
+    if (use_dwa and dwa_v_max > 0. and cap > 0. and target_room > .05 and abs(desired_yaw) <= 1.05
+            and (front_clearance is None or front_clearance > stop_line + .02)):
+        dwa_res = dwa_mod.solve(
+            combined, desired_yaw, target_room,
+            v_cur=measured[0] if abs(measured[0]) > 1e-3 else state.last_vx,
+            w_cur=measured[2] if abs(measured[2]) > 1e-3 else state.last_wz,
+            v_max=dwa_v_max, w_max=yaw_limit,
+            v_floor=max(forward_floor, .03) if state.side_limited else forward_floor,
+            w_floor=yaw_floor,
+            half_width=half_width, rear=rear, margin=margin,
+            braking=braking, hold=hold,
+            stop_line=stop_line,
+            nominal_v=nom_v, nominal_w=nom_w,
+            side_coverage=side_coverage,
+        )
+        if dwa_res is not None:
+            vx_out = min(dwa_res.vx, cap)
+            min_fwd = max(forward_floor, .03) if state.side_limited else forward_floor
+            if vx_out >= min_fwd and vx_out > 0.:
+                static_floor = yaw_floor if standstill_floor is None else standstill_floor
+                pivot_err = best_heading if abs(best_heading) >= abs(desired_yaw) else desired_yaw
+                state.standstill_wz = _yaw_at_floor(static_floor, pivot_err) if pivot_err else None
+                state.last_vx = vx_out
+                state.last_wz = dwa_res.wz
+                state.forward_below_floor = False
+                return vx_out, dwa_res.wz
+
     forward = min(speed * max(0., math.cos(best_heading)), cap)
     if (forward_floor > 0. and target_observed and not state.side_limited
             and abs(best_heading) <= .45 and target_room > .10 and room > .05
@@ -568,10 +621,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             return 0., fallback_wz
 
     if correction * best_heading <= 0.:
+        state.last_vx, state.last_wz = forward, 0.
         return forward, 0.
 
     if forward:
-        return forward, yaw_at(yaw_floor, correction)
+        wz_out = yaw_at(yaw_floor, correction)
+        state.last_vx, state.last_wz = forward, wz_out
+        return forward, wz_out
     if front_clearance < pivot_floor - 1e-4:
+        state.last_vx, state.last_wz = 0., 0.
         return 0., 0.
-    return 0., (state.standstill_wz or 0.) if state.turn_clear else 0.
+    wz_out = (state.standstill_wz or 0.) if state.turn_clear else 0.
+    state.last_vx, state.last_wz = 0., wz_out
+    return 0., wz_out
