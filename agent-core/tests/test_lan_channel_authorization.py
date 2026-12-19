@@ -205,21 +205,37 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         names.append('future_background_executor')
         expected = {'finish', 'WebSearch', 'search_history', 'memory_recall', 'raw_input_info',
                     'activate_skill', 'deactivate_skill', 'skill_file'}
-        turn = next(n for n in ast.walk(tree)
-                    if isinstance(n, ast.AsyncFunctionDef) and n.name == '_one_turn')
-        start = next(i for i, n in enumerate(turn.body) if isinstance(n, ast.Assign)
-                     and any(isinstance(t, ast.Name) and t.id == 'lan_permissions' for t in n.targets))
-        wrapper = ast.parse('async def advertise(system_tools, bound_schemas):\n    pass').body[0]
-        wrapper.body = copy.deepcopy(turn.body[start:start + 3])
-        wrapper.body += ast.parse("return [t['schema']['name'] for t in system_tools]").body
-        module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
-        namespace = dict(vars(llm_module))
-        namespace.update(trigger_event={'_lan_peer_ids': ['peer1']}, bound_schemas=[],
-                         system_tools=[{'schema': {'name': n}} for n in names])
+        system_tools = [{'schema': {'name': n}} for n in names]
         with mock.patch('peer.store.get', return_value={'role': 'operator', 'tool_filter': '*'}):
-            exec(compile(module, llm_module.__file__, 'exec'), namespace)
-            self.assertEqual(set(await namespace['advertise'](
-                namespace['system_tools'], namespace['bound_schemas'])), expected)
+            filtered_sys, _ = await llm_module._filter_tools_for_lan(
+                {'_lan_peer_ids': ['peer1']}, system_tools, [])
+            self.assertEqual({t['schema']['name'] for t in filtered_sys}, expected)
+
+    async def test_viewer_cannot_reach_actuator_while_operator_can(self):
+        tool = 'mcp__device__navigate'
+        registry = {'device': {'category': 'driver', 'tool_meta': {tool: {'type': 'actuator'}}}}
+        bound_schemas = [{'name': tool}]
+        peers = {
+            'op1': {'role': 'operator', 'tool_filter': '*'},
+            'vw1': {'role': 'viewer', 'tool_filter': '*'},
+        }
+        with mock.patch.dict(mcp_client.registry, registry, clear=True), \
+             mock.patch('peer.store.get', side_effect=lambda pid: dict(peers[pid])):
+            # Operator sees and can dispatch the bound actuator.
+            _, op_bound = await llm_module._filter_tools_for_lan(
+                {'_lan_peer_ids': ['op1']}, [], bound_schemas)
+            self.assertEqual([s['name'] for s in op_bound], [tool])
+            self.assertTrue(await llm_module._lan_channel_tool_allowed(
+                tool, {'_lan_peer_ids': ['op1']}))
+
+            # Viewer (alone or mixed with an operator) neither sees nor can dispatch it.
+            for peer_ids in (['vw1'], ['op1', 'vw1']):
+                with self.subTest(peer_ids=peer_ids):
+                    _, vw_bound = await llm_module._filter_tools_for_lan(
+                        {'_lan_peer_ids': peer_ids}, [], bound_schemas)
+                    self.assertEqual(vw_bound, [])
+                    self.assertFalse(await llm_module._lan_channel_tool_allowed(
+                        tool, {'_lan_peer_ids': peer_ids}))
 
     async def test_no_scheduled_or_background_work_survives_peer_revocation(self):
         for tool in ('schedule_create', 'subagent_spawn', 'subagent_spawn_sync',
@@ -302,23 +318,10 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
             cancellable.assert_not_called()
 
     async def test_lan_turn_does_not_fire_thinking_hook(self):
-        tree = ast.parse(pathlib.Path(llm_module.__file__).read_text())
-        turn = next(n for n in ast.walk(tree)
-                    if isinstance(n, ast.AsyncFunctionDef) and n.name == '_one_turn')
-        block = copy.deepcopy(next(n for n in turn.body if isinstance(n, ast.If)
-                                   and "'on_thinking'" in ast.unparse(n)))
-        wrapper = ast.parse('async def think():\n    pass').body[0]
-        wrapper.body = [block]
-        module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
-        fire = mock.AsyncMock()
-        namespace = dict(vars(llm_module))
-        namespace.update(trigger_event={'_lan_peer_ids': ['peer1']},
-                         chat_only_turn=False, bot_restricted=False,
-                         hooks=SimpleNamespace(fire=fire))
-        exec(compile(module, llm_module.__file__, 'exec'), namespace)
-        await namespace['think']()
-        await asyncio.sleep(0)
-        fire.assert_not_awaited()
+        self.assertFalse(llm_module._should_fire_thinking_hook(
+            {'_lan_peer_ids': ['peer1']}, chat_only_turn=False, bot_restricted=False))
+        self.assertTrue(llm_module._should_fire_thinking_hook(
+            {}, chat_only_turn=False, bot_restricted=False))
 
     async def test_progress_narration_cannot_bypass_lan_permissions(self):
         for start_lan in (True, False):
@@ -355,38 +358,16 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
                         call.assert_awaited_once()
 
     async def test_lan_arrival_never_auto_interrupts_pending_actions(self):
-        # Execute the production auto-interrupt block with pending navigation
-        # and speech, without running an LLM or touching hardware.
-        tree = ast.parse(pathlib.Path(llm_module.__file__).read_text())
-        turn = next(n for n in ast.walk(tree)
-                    if isinstance(n, ast.AsyncFunctionDef) and n.name == '_one_turn')
-        block = copy.deepcopy(next(n for n in turn.body if isinstance(n, ast.If)
-                                   and 'has_blocking_pendings' in ast.unparse(n.test)))
-        wrapper = ast.parse('async def auto_interrupt():\n    pass').body[0]
-        wrapper.body = [block]
-        module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
         cases = [(True, role, tool_filter) for role, tool_filter in (
             ('viewer', '*'), ('operator', 'camera'), ('operator', '*'), ('blocked', '*'))]
         cases.append((False, 'operator', '*'))
         for lan, role, tool_filter in cases:
             with self.subTest(lan=lan, role=role, tool_filter=tool_filter):
-                interrupt = mock.AsyncMock()
-                peer = {'role': role, 'tool_filter': tool_filter}
-                namespace = dict(vars(llm_module))
-                namespace.update(
-                    self=SimpleNamespace(_interrupt_active_outputs=interrupt),
-                    trigger_event={'_lan_peer_ids': ['peer1']} if lan else {},
-                    chat_only_turn=False, bot_restricted=False,
-                    viewer_restricted=role == 'viewer',
-                )
-                with mock.patch.object(mcp_client, 'has_blocking_pendings', return_value=True), \
-                     mock.patch('peer.store.get', return_value=peer):
-                    exec(compile(module, llm_module.__file__, 'exec'), namespace)
-                    await namespace['auto_interrupt']()
-                if lan:
-                    interrupt.assert_not_awaited()
-                else:
-                    interrupt.assert_awaited_once()
+                trigger = {'_lan_peer_ids': ['peer1']} if lan else {}
+                with mock.patch.object(mcp_client, 'has_blocking_pendings', return_value=True):
+                    should = llm_module._should_auto_interrupt_on_turn(
+                        trigger, chat_only_turn=False, bot_restricted=False)
+                self.assertEqual(should, not lan)
 
     async def test_dispatch_rechecks_after_barrier_for_mcp_and_system_tools(self):
         registry = {'device': {'category': 'driver', 'tool_meta': {

@@ -717,16 +717,24 @@ def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
     Compare the selected output card and persisted routing context as well as
     the message ID: IDs alone need not be unique across channels or peers.
     """
-    if any(args.get(key) for key in ('files', 'trusted_bot_id', 'mention_open_id', 'expect_reply',
-                                     'peer', 'target_channel_id', 'wait_timeout_s')):
-        return False
     from channel.manager import manager
+    if manager.lan_reply_policy_error(
+        None,
+        expect_reply=bool(args.get('expect_reply')),
+        files=args.get('files'),
+        mention_open_id=args.get('mention_open_id', ''),
+        trusted_bot_id=args.get('trusted_bot_id', ''),
+        peer=args.get('peer', ''),
+        target_channel_id=args.get('target_channel_id', ''),
+        wait_timeout_s=args.get('wait_timeout_s', 0),
+    ):
+        return False
     channel_id, error = manager.resolve_target_channel(args.get('instance_id', ''))
     if error:
         return False
     message_id = args.get('source_message_id')
     current = manager.reply_context(channel_id, message_id)
-    if not current or current.get('expect_reply') is False:
+    if not current or manager.lan_reply_policy_error(current):
         return False
     return any(
         context['channel_id'] == channel_id and context['message_id'] == message_id
@@ -734,6 +742,57 @@ def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
         and context['user_id'] == current.get('user_id')
         and context['user_id'] in trigger_event['_lan_peer_ids']
         for context in trigger_event.get('_lan_reply_contexts', [])
+    )
+
+
+def _lan_dispatch_refusal_message(name: str, trigger_event: dict, args: dict) -> str:
+    """Return a specific LAN refusal error reusing ChannelManager's reply policy."""
+    if name == 'mcp__channel__channel_reply':
+        from channel.manager import manager
+        src_id = args.get('source_message_id')
+        ctx = None
+        if src_id:
+            for rc in trigger_event.get('_lan_reply_contexts', []):
+                if rc.get('message_id') == src_id:
+                    ctx = manager.reply_context(rc.get('channel_id', ''), src_id)
+                    break
+        policy_err = manager.lan_reply_policy_error(
+            ctx,
+            expect_reply=bool(args.get('expect_reply')),
+            files=args.get('files'),
+            mention_open_id=args.get('mention_open_id', ''),
+            trusted_bot_id=args.get('trusted_bot_id', ''),
+            peer=args.get('peer', ''),
+            target_channel_id=args.get('target_channel_id', ''),
+            wait_timeout_s=args.get('wait_timeout_s', 0),
+        )
+        if policy_err:
+            return policy_err
+    return 'Error: LAN peer permission or reply scope does not allow dispatch.'
+
+
+async def _filter_tools_for_lan(trigger_event: dict, system_tools: list,
+                                bound_schemas: list) -> tuple[list, list]:
+    """Filter advertised system and MCP tools by the triggering LAN peer's permissions."""
+    lan_permissions = await _lan_channel_permissions(trigger_event)
+    return (
+        [t for t in system_tools if _lan_peer_tool_allowed(t['schema']['name'], lan_permissions)],
+        [s for s in bound_schemas if _lan_peer_tool_allowed(s['name'], lan_permissions)],
+    )
+
+
+def _should_fire_thinking_hook(trigger_event: dict, *, chat_only_turn: bool,
+                               bot_restricted: bool) -> bool:
+    return not (chat_only_turn or bot_restricted or trigger_event.get('_lan_peer_ids'))
+
+
+def _should_auto_interrupt_on_turn(trigger_event: dict, *, chat_only_turn: bool,
+                                   bot_restricted: bool) -> bool:
+    return (
+        mcp_client.has_blocking_pendings()
+        and not (chat_only_turn or bot_restricted)
+        and not trigger_event.get('_lan_peer_ids')
+        and not _trigger_is_self_originated(trigger_event)
     )
 
 
@@ -2775,7 +2834,8 @@ class Event:
 
         # Fire on_thinking hook (non-blocking LED feedback etc.)
         import hooks
-        if not (chat_only_turn or bot_restricted or trigger_event.get('_lan_peer_ids')):
+        if _should_fire_thinking_hook(
+                trigger_event, chat_only_turn=chat_only_turn, bot_restricted=bot_restricted):
             asyncio.create_task(hooks.fire('on_thinking'))
 
         # ── Auto-interrupt: 新用户 turn 开始时清除旧的 pending ACP ──
@@ -2786,9 +2846,8 @@ class Event:
         # A signed LAN message is authenticated, not permission to interrupt
         # every physical resource. LAN peers must request an explicit tool call,
         # which goes through the current role/filter checks at dispatch.
-        if (mcp_client.has_blocking_pendings() and not (chat_only_turn or bot_restricted)
-                and not trigger_event.get('_lan_peer_ids')
-                and not _trigger_is_self_originated(trigger_event)):
+        if _should_auto_interrupt_on_turn(
+                trigger_event, chat_only_turn=chat_only_turn, bot_restricted=bot_restricted):
             # 一处调用，两条路都走。这里原本自己 fire 一次 hook，再在 else 分支调
             # _interrupt_active_outputs —— 那个函数里又 fire 一次，所以没有绑定时
             # hook 被触发两遍；而有绑定时兜底被整个跳过。两个问题同源：把 hook 和
@@ -2833,11 +2892,8 @@ class Event:
                 schema for schema in bound_schemas
                 if _restricted_channel_tool_allowed(schema['name'], bot_restricted=bot_restricted)
             ]
-        lan_permissions = await _lan_channel_permissions(trigger_event)
-        system_tools = [t for t in system_tools
-                        if _lan_peer_tool_allowed(t['schema']['name'], lan_permissions)]
-        bound_schemas = [s for s in bound_schemas
-                         if _lan_peer_tool_allowed(s['name'], lan_permissions)]
+        system_tools, bound_schemas = await _filter_tools_for_lan(
+            trigger_event, system_tools, bound_schemas)
         all_tool_list = (
             [{'type': 'function', 'function': t['schema']} for t in system_tools]
             + [{'type': 'function', 'function': s} for s in bound_schemas]
@@ -3218,28 +3274,7 @@ class Event:
                         if name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
                         if not await _lan_channel_tool_allowed(name, trigger_event, args):
-                            _is_final_lan = False
-                            if name == 'mcp__channel__channel_reply' and args.get('expect_reply'):
-                                result = (
-                                    'Error: LAN peer replies are final; pass expect_reply=false.'
-                                )
-                            else:
-                                if name == 'mcp__channel__channel_reply' and args.get('source_message_id'):
-                                    from channel.manager import manager as _ch_mgr
-                                    _src_id = args.get('source_message_id')
-                                    for _rc in trigger_event.get('_lan_reply_contexts', []):
-                                        if _rc.get('message_id') == _src_id:
-                                            _cur = _ch_mgr.reply_context(_rc.get('channel_id', ''), _src_id)
-                                            if _cur and _cur.get('expect_reply') is False:
-                                                _is_final_lan = True
-                                                break
-                                if _is_final_lan:
-                                    result = (
-                                        'Error: LAN peer message is a final reply (expect_reply=false) '
-                                        'and does not accept another reply.'
-                                    )
-                                else:
-                                    result = 'Error: LAN peer permission or reply scope does not allow dispatch.'
+                            result = _lan_dispatch_refusal_message(name, trigger_event, args)
                         else:
                             if name != 'mcp__channel__channel_reply' and _is_utterance(name):
                                 # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。

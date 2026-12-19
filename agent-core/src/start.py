@@ -275,10 +275,7 @@ def _register_core_mcp(silent=False):
     })
 
     # Register Channel as independent internal MCP (no MCP-level topics)
-    try:
-        from channel.adapters.lan import MAX_REPLY_WAIT_S as _lan_max_reply_wait_s
-    except ImportError:
-        _lan_max_reply_wait_s = 1800
+    from channel.adapters.lan import MAX_REPLY_WAIT_S as _lan_max_reply_wait_s
     existing = [m for m in existing if m.get('id') != 'channel']
     existing.append({
         'id': 'channel',

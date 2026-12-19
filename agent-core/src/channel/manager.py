@@ -285,6 +285,22 @@ class ChannelManager:
                 ctx = last_ctx
         return ctx
 
+    @staticmethod
+    def lan_reply_policy_error(ctx: dict | None, *, expect_reply: bool = False,
+                               files=None, mention_open_id: str = '',
+                               trusted_bot_id: str = '', peer: str = '',
+                               target_channel_id: str = '',
+                               wait_timeout_s: float = 0) -> str:
+        """Single source of truth for LAN reply restrictions (LLM gate + manager)."""
+        if expect_reply:
+            return 'Error: LAN peer replies are final; pass expect_reply=false.'
+        if ctx and ctx.get('expect_reply') is False:
+            return 'Error: LAN message is final; do not reply to it.'
+        if (files or mention_open_id or trusted_bot_id or peer
+                or target_channel_id or wait_timeout_s):
+            return 'Error: LAN replies are text-only and scoped to their source peer.'
+        return ''
+
     def _rate_limit_allowed(self, bucket: dict, key: tuple,
                             window_s: float, max_count: int) -> bool:
         """Generic rolling-window limiter shared by proactive Feishu and LAN paths."""
@@ -308,16 +324,12 @@ class ChannelManager:
             _MENTION_RATE_WINDOW, _MENTION_RATE_MAX,
         )
 
-    def _lan_message_allowed(self, channel_id: str, peer_id: str, *,
-                             window_s: float | None = None,
-                             max_count: int | None = None) -> bool:
+    def _lan_message_allowed(self, channel_id: str, peer_id: str) -> bool:
         """Bound LAN command bursts using the adapter's shared rate-limit constants."""
-        if window_s is None or max_count is None:
-            from channel.adapters.lan import RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S
-            window_s = RATE_LIMIT_WINDOW_S if window_s is None else window_s
-            max_count = RATE_LIMIT_MAX if max_count is None else max_count
+        from channel.adapters.lan import RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S
         return self._rate_limit_allowed(
-            self._lan_message_rate, (channel_id, peer_id), window_s, max_count,
+            self._lan_message_rate, (channel_id, peer_id),
+            RATE_LIMIT_WINDOW_S, RATE_LIMIT_MAX,
         )
 
     # ── Per-chat context recap ───────────────────────────────────────────────
@@ -921,9 +933,7 @@ class ChannelManager:
             if not adapter or adapter.platform != 'lan' or not adapter.is_running:
                 return 'Error: select a running LAN channel on the output card.'
             import math
-            from channel.adapters.lan import (
-                MAX_REPLY_WAIT_S, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S,
-            )
+            from channel.adapters.lan import MAX_REPLY_WAIT_S
             if (isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float))
                     or not math.isfinite(wait_timeout_s)
                     or not 0 <= wait_timeout_s <= MAX_REPLY_WAIT_S):
@@ -939,9 +949,7 @@ class ChannelManager:
             destination, error = naming.resolve(peer, paired)
             if destination is None:
                 return f'Error: {error}'
-            if not self._lan_message_allowed(
-                    channel_id, destination['peer_id'],
-                    window_s=RATE_LIMIT_WINDOW_S, max_count=RATE_LIMIT_MAX):
+            if not self._lan_message_allowed(channel_id, destination['peer_id']):
                 return 'Error: LAN proactive message rate limit reached; wait before retrying.'
             try:
                 result = await adapter.request(
@@ -1040,10 +1048,12 @@ class ChannelManager:
             return 'Error: expect_reply=true requires mention_open_id.'
 
         if adapter.platform == 'lan':
-            if ctx.get('expect_reply') is False:
-                return 'Error: this LAN message is final; do not reply to it.'
-            if mention_open_id or trusted_bot_id or files:
-                return 'Error: LAN replies are text-only and scoped to their source peer.'
+            lan_err = self.lan_reply_policy_error(
+                ctx, expect_reply=expect_reply, files=files,
+                mention_open_id=mention_open_id, trusted_bot_id=trusted_bot_id,
+            )
+            if lan_err:
+                return lan_err
 
         # 出站附件：路径白名单 + 大小/类别校验（失败的逐条回报，不当作发送成功）
         attachments = []

@@ -332,7 +332,7 @@ async def uninstall_skill(body: dict = fastapi.Body(...)):
 @router.get('/active')
 async def list_active():
     """列出当前 LLM 已加载指令的技能 slugs。"""
-    return {'code': 200, 'data': list(_skills_mod._runtime_activated)}
+    return {'code': 200, 'data': list(_skills_mod.runtime_activated())}
 
 
 @router.get('/{slug}')
