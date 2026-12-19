@@ -520,9 +520,10 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     target_cap = braking_speed(target_room, braking, hold)
     cap = min(obstacle_cap, target_cap)
 
-    # DWA local trajectory planner for saved-map place navigation (`use_dwa=True`).
-    # Visual-target mode (`navigate_to`, `use_dwa=False`) keeps its calibrated
-    # gap-heading / P-law / k_yaw controller unchanged.
+    # Controller ownership split (both share the fused obstacle set and
+    # stop_line/cap clearance semantics computed above):
+    # - `use_dwa=True` (saved-map `navigate_to_place`): owns the DWA arc rollout (`dwa.py`).
+    # - `use_dwa=False` (visual `navigate_to`): owns the calibrated gap-heading / P-law / k_yaw path below.
     def _yaw_at_floor(floor, error):
         if abs(error) < max(.045, .24 * floor) or floor > yaw_limit:
             return 0.

@@ -1851,9 +1851,7 @@ def test_adopt_footprint_warns_when_half_length_missing_and_adopts_when_present(
     assert not any("half_length" in n for n in notes_overhangs)
 
 
-def test_pivot_floor_keeps_standard_safety_floor_even_with_lidar_and_turn_radius():
-    cfg = P.Config(half_width_m=0.275, turn_radius_m=0.32)
+def test_pivot_floor_keeps_standard_safety_floor():
     stop_line = 0.60
     expected = P.reactive.pivot_safety_floor(stop_line)
-    assert P._pivot_floor(cfg, stop_line, lidar_front=False) == pytest.approx(expected)
-    assert P._pivot_floor(cfg, stop_line, lidar_front=True) == pytest.approx(expected)
+    assert P._pivot_floor(stop_line) == pytest.approx(expected)

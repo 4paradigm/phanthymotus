@@ -1369,6 +1369,11 @@ class NaviPlugin:
             return (), True
         return reached, uncertain
 
+    def _limiter_transition(self, twist, ref_time, ttl_ms):
+        """Compute reachable limiter states for `twist` at `ref_time` and `ttl_ms`."""
+        short_delivery = self._place_route is not None and ttl_ms < self._ttl_ms
+        return self._next_limiter_steps(twist, ref_time, short_delivery)
+
     def _place_decision(self, depth, odom, now, dt):
         stop = [0.] * ACTION_DIM
 
@@ -1381,7 +1386,7 @@ class NaviPlugin:
         if self._state.arrived:
             return policy_mod.Decision(None, policy_mod.ARRIVED, "已到达地图标记地点")
         if self._state.failed_reason:
-            sent = self._last_decision and self._last_decision.status == policy_mod.FAILED
+            sent = bool(self._last_decision and self._last_decision.status == policy_mod.FAILED)
             return policy_mod.Decision(None if sent else stop, policy_mod.FAILED, self._state.failed_reason)
         try:
             x, y, yaw = self._localized_xyyaw(self._navigation_map, int(now * 1000))
@@ -3002,10 +3007,8 @@ class NaviPlugin:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
                     sent_at = message["stamp_ms"] / 1000. if self._place_route is not None else now
-                    short_delivery = (self._place_route is not None
-                                      and message["ttl_ms"] < self._ttl_ms)
-                    self._limited_twists, self._uncertain_step = self._next_limiter_steps(
-                        self._published_twist, sent_at, short_delivery)
+                    self._limited_twists, self._uncertain_step = self._limiter_transition(
+                        self._published_twist, sent_at, message["ttl_ms"])
                     # A shorter delivery TTL vetoes a late packet at the sink.
                     # An already-applied twist can keep moving until braked.
                     self._published_until_s = (message["stamp_ms"] + self._ttl_ms) / 1000.
@@ -3175,7 +3178,7 @@ class NaviPlugin:
                 deadline = min(match_deadline, safety_ms + int(depth_age), nominal_deadline)
                 remaining_ms = deadline - sent_ms
                 twist = tuple(decision.values[i] for i in (0, 1, 5))
-                steps, _ = self._next_limiter_steps(twist, now, remaining_ms < ttl_ms)
+                steps, _ = self._limiter_transition(twist, now, min(ttl_ms, remaining_ms))
                 limiter_ready = steps and self._step_origins(sent_at) == self._step_origins(now)
                 if remaining_ms > 0 and sent_at >= now and limiter_ready:
                     ttl_ms = min(ttl_ms, remaining_ms)

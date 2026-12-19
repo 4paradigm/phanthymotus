@@ -1362,9 +1362,8 @@ def _lidar_guards_front(depth, config: Config, state: State, dt: float = 0.0) ->
     return False
 
 
-def _pivot_floor(config: Config, stop_line: float, *, lidar_front: bool = False) -> float:
+def _pivot_floor(stop_line: float) -> float:
     """Minimum frontal clearance required for safe in-place pivoting."""
-    del config, lidar_front
     return reactive.pivot_safety_floor(stop_line)
 
 
@@ -1679,7 +1678,7 @@ def _rotate_turn_blocked(depth, config: Config, state: State) -> bool:
     in_front = (forward >= 0.) & (np.abs(right) <= _keepout_m(config))
     lidar_front = lidar_mod.covers_forward(
         depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
-    floor_m = _pivot_floor(config, stop_line, lidar_front=lidar_front)
+    floor_m = _pivot_floor(stop_line)
     return (np.any(forward[in_front] < floor_m)
             or not reactive.turning_clear(points, state.reactive.near_front,
                                           front=0., rear=rear, half_width=config.half_width_m,
@@ -2341,7 +2340,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if cam_yaw_now is not None and abs(cam_yaw_now) > config.head_forward_max_yaw_rad:
             target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
 
-    pivot_floor = _pivot_floor(config, forward_stop, lidar_front=lidar_covers_front)
+    pivot_floor = _pivot_floor(forward_stop)
 
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
