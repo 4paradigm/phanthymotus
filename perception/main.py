@@ -201,6 +201,11 @@ class PerceptionBundle:
         # `stream` sends the wired camera and microphone out of the canvas
         # (rtmp / tcp). It belongs to this layer because it only knows
         # about `image/jpeg` and `audio/pcm-16k`, never about a robot.
+        if plugins_cfg.get("iot_mqtt", {}).get("enabled", False):
+            from plugins.iot_mqtt import IotMqttPlugin
+            self._plugins.append(IotMqttPlugin(plugins_cfg["iot_mqtt"]))
+            log.info("IotMqttPlugin loaded")
+
         if plugins_cfg.get("stream", {}).get("enabled", False):
             try:
                 from plugins.stream import StreamPlugin
@@ -352,6 +357,10 @@ class PerceptionBundle:
         if plugin is None:
             return None
         return plugin.dispatch(name, args)
+
+    def omits_payload_logs(self, full_name: str) -> bool:
+        plugin, _ = self._plugin_for(full_name)
+        return getattr(plugin, "OMIT_PAYLOAD_LOGS", False)
 
     def owns(self, full_name: str) -> bool:
         """True when some loaded plugin claims this tool name.
@@ -590,8 +599,11 @@ def make_handler():
                     # stream carries a stream key in `url`. Omit its arguments
                     # from the MCP log so the key never lands in plain text on disk.
                     stream_call = (name == 'stream' or name.startswith('stream_'))
+                    omit_payload = _bundle.omits_payload_logs(name)
                     if not is_info:
-                        if music_call:
+                        if omit_payload:
+                            log.info("[mcp] tools/call: %s (payload omitted)", name)
+                        elif music_call:
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")
                         elif stream_call:
                             log.info("[mcp] tools/call: stream (payload omitted)")
@@ -615,7 +627,9 @@ def make_handler():
                             err(-32601, f"Unknown tool: {name}")
                     else:
                         if not is_info:
-                            if music_call:
+                            if omit_payload:
+                                log.info("[mcp] %s result received (payload omitted)", name)
+                            elif music_call:
                                 log.info("[mcp] phanthy_music result received (payload omitted)")
                             else:
                                 log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")

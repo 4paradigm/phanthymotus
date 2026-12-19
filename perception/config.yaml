@@ -29,6 +29,13 @@ plugins:
     duck_hold_ms: 300
     background_gain: 100
 
+  iot_mqtt:
+    enabled: true
+    # Configure broker_host and mqtt_topics on the canvas before starting.
+    broker_port: 8883
+    tls: true
+    stale_after_s: 60
+
   # 把连进来的摄像头画面和麦克风推流出去。不接线时它什么也不做，所以默认开着：
   # 哪台机器人要用，画布上把相机和麦克风连过来，填写推流地址即可。
   stream:
