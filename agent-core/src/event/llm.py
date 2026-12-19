@@ -84,13 +84,17 @@ def _decoded_json(value):
 
 
 def _safe_log_text(text: object, limit: int = 200) -> str:
-    """Escape control characters and cap length before printing untrusted text."""
+    """Escape control characters and cap length without splitting escape sequences."""
     raw = text if isinstance(text, str) else str(text or '')
-    escaped = ''.join(
-        ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
-        for ch in raw[:limit]
-    )
-    return escaped[:limit]
+    out = []
+    total = 0
+    for ch in raw[:limit]:
+        piece = ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
+        if total + len(piece) > limit:
+            break
+        out.append(piece)
+        total += len(piece)
+    return ''.join(out)
 
 
 def _tool_content(result):
@@ -742,7 +746,7 @@ def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
     Replies remain available without having to grant the channel tool in
     `tool_filter` (e.g. a peer with `tool_filter: "camera"` should still receive
     the answer to its own request); reply destination and `expect_reply` rules
-    are enforced separately by `_lan_reply_in_scope`.
+    are enforced separately by `_lan_channel_reply_allowed`.
     """
     if not peers or name == 'finish':
         return True

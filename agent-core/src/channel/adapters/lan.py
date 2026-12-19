@@ -31,6 +31,8 @@ from peer import store, transport
 
 INBOX_MESSAGE_PATH = '/api/peer/inbox/message'
 INBOX_PING_PATH = '/api/peer/inbox/ping'
+# Conservative initial guardrails (not measured hardware limits); shared by
+# LanAdapter (inbound) and ChannelManager / tool schema (outbound).
 MAX_REPLY_WAIT_S = 30 * 60
 REQUEST_TTL_S = 24 * 60 * 60
 RATE_LIMIT_WINDOW_S = 60.0
@@ -231,6 +233,7 @@ class LanAdapter(ChannelAdapter):
                 future.set_result({'status': 'replied', 'peer_id': peer_id,
                                    'message_id': reply_to, 'text': text})
                 self._requests.pop(reply_to, None)
+                await asyncio.to_thread(store.touch, peer_id)
                 return True, ''
 
         # Legacy peers (before correlated replies) omit both `reply_channel_id`

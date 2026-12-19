@@ -42,8 +42,6 @@ _CHAT_HISTORY_TEXT_MAX = 500
 # 避免可信 Bot 之间因为逻辑错误互相无限 @ 下去，把 LLM 拖入死循环。
 _MENTION_RATE_WINDOW = 300.0
 _MENTION_RATE_MAX = 5
-_LAN_MESSAGE_RATE_WINDOW = 60.0
-_LAN_MESSAGE_RATE_MAX = 60
 
 
 def _valid_reply_context(value) -> bool:
@@ -287,34 +285,40 @@ class ChannelManager:
                 ctx = last_ctx
         return ctx
 
+    def _rate_limit_allowed(self, bucket: dict, key: tuple,
+                            window_s: float, max_count: int) -> bool:
+        """Generic rolling-window limiter shared by proactive Feishu and LAN paths."""
+        now = time.time()
+        window = [ts for ts in bucket.get(key, []) if now - ts < window_s]
+        if len(window) >= max_count:
+            bucket[key] = window
+            return False
+        window.append(now)
+        bucket[key] = window
+        return True
+
     def _trusted_bot_mention_allowed(self, channel_id: str, chat_id: str, open_id: str) -> bool:
         """Rolling rate limit for proactive A2A @ requests (trusted_bot_id path only).
 
         A reactive reply (source_message_id) is bounded by an actual inbound message and
         doesn't need this; a proactive @ has nothing upstream bounding how often it fires.
         """
-        now = time.time()
-        key = (channel_id, chat_id, open_id)
-        window = [ts for ts in self._mention_rate.get(key, []) if now - ts < _MENTION_RATE_WINDOW]
-        if len(window) >= _MENTION_RATE_MAX:
-            self._mention_rate[key] = window
-            return False
-        window.append(now)
-        self._mention_rate[key] = window
-        return True
+        return self._rate_limit_allowed(
+            self._mention_rate, (channel_id, chat_id, open_id),
+            _MENTION_RATE_WINDOW, _MENTION_RATE_MAX,
+        )
 
-    def _lan_message_allowed(self, channel_id: str, peer_id: str) -> bool:
-        """Bound LAN command bursts without applying Feishu's five-mention limit."""
-        now = time.time()
-        key = (channel_id, peer_id)
-        window = [ts for ts in self._lan_message_rate.get(key, [])
-                  if now - ts < _LAN_MESSAGE_RATE_WINDOW]
-        if len(window) >= _LAN_MESSAGE_RATE_MAX:
-            self._lan_message_rate[key] = window
-            return False
-        window.append(now)
-        self._lan_message_rate[key] = window
-        return True
+    def _lan_message_allowed(self, channel_id: str, peer_id: str, *,
+                             window_s: float | None = None,
+                             max_count: int | None = None) -> bool:
+        """Bound LAN command bursts using the adapter's shared rate-limit constants."""
+        if window_s is None or max_count is None:
+            from channel.adapters.lan import RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S
+            window_s = RATE_LIMIT_WINDOW_S if window_s is None else window_s
+            max_count = RATE_LIMIT_MAX if max_count is None else max_count
+        return self._rate_limit_allowed(
+            self._lan_message_rate, (channel_id, peer_id), window_s, max_count,
+        )
 
     # ── Per-chat context recap ───────────────────────────────────────────────
     #
@@ -917,7 +921,9 @@ class ChannelManager:
             if not adapter or adapter.platform != 'lan' or not adapter.is_running:
                 return 'Error: select a running LAN channel on the output card.'
             import math
-            from channel.adapters.lan import MAX_REPLY_WAIT_S
+            from channel.adapters.lan import (
+                MAX_REPLY_WAIT_S, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S,
+            )
             if (isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float))
                     or not math.isfinite(wait_timeout_s)
                     or not 0 <= wait_timeout_s <= MAX_REPLY_WAIT_S):
@@ -933,7 +939,9 @@ class ChannelManager:
             destination, error = naming.resolve(peer, paired)
             if destination is None:
                 return f'Error: {error}'
-            if not self._lan_message_allowed(channel_id, destination['peer_id']):
+            if not self._lan_message_allowed(
+                    channel_id, destination['peer_id'],
+                    window_s=RATE_LIMIT_WINDOW_S, max_count=RATE_LIMIT_MAX):
                 return 'Error: LAN proactive message rate limit reached; wait before retrying.'
             try:
                 result = await adapter.request(
