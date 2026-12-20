@@ -715,13 +715,13 @@ _CHANNEL_CONTEXT_INSTRUCTIONS = (
 
 def _channel_context_instructions(context: dict) -> str:
     # format_event_text has already selected the triggering Channel payload.
-    if 'read_all_images' not in context:
+    if 'read_context_images' not in context:
         return _CHANNEL_CONTEXT_INSTRUCTIONS + (
             '按本次要求选择相关图片并使用 Read 查看，不要默认读取全部图片。'
         )
     has_images = any(message.get('files') for message in context.get('messages', [])
                      if isinstance(message, dict))
-    if context.get('read_all_images'):
+    if context.get('read_context_images'):
         image_rule = (
             '上文读图已开启：必须使用 Read 查看 message_context 中所有含 files 的图片，'
             '再按本次要求回答，不要遗漏或跳过。'

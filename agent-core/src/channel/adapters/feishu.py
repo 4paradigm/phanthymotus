@@ -8,7 +8,7 @@ channel/adapters/feishu.py — Feishu (Lark) adapter。
 
 Requires: pip install lark-oapi
 Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, context_message_limit?,
-         read_all_context_images?}
+         read_context_images?}
 
 Required Feishu permissions:
 - im:message                — 接收消息
@@ -27,6 +27,7 @@ Event subscription:
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -119,6 +120,8 @@ class FeishuAdapter(ChannelAdapter):
         self._token = ''
         self._token_expire = 0.0
         self._token_lock = asyncio.Lock()
+        self._resource_locks: dict[str, asyncio.Lock] = {}
+        self._resource_locks_guard = asyncio.Lock()
         self._probe_ok = False
         self._probe_err = ''
         self._probe_ts = 0.0
@@ -655,8 +658,8 @@ class FeishuAdapter(ChannelAdapter):
         if msg.sender_type != 'user' or msg.chat_type != 'group':
             return {}
         limit = self.config.get('context_message_limit', 15)
-        read_images = self.config.get('read_all_context_images', True)
-        context = {'limit': limit, 'read_all_images': read_images, 'messages': []}
+        read_images = self.config.get('read_context_images', True)
+        context = {'limit': limit, 'read_context_images': read_images, 'messages': []}
         try:
             if type(limit) is not int or not 1 <= limit <= 50:
                 raise ValueError('上文消息条数必须是 1 到 50 的整数')
@@ -700,11 +703,11 @@ class FeishuAdapter(ChannelAdapter):
                 files = []
                 if item.get('deleted'):
                     text = '[消息已撤回或删除]'
-                elif msg_type in ('text', 'image', 'post'):
+                elif msg_type in ('text', 'image'):
                     text, files = await self._parse_content({
                         'message_id': item['message_id'], 'message_type': msg_type,
                         'content': (item.get('body') or {}).get('content', '{}'),
-                    }, images_only=True, download_images=read_images)
+                    }, download_images=read_images)
                 else:
                     text = f'[{msg_type}]'  # 历史中的文件、音视频和表情不自动下载。
                 context['messages'].append({
@@ -720,16 +723,8 @@ class FeishuAdapter(ChannelAdapter):
             print(f'[feishu] history read failed: {e}')
         return context
 
-    async def _image_attachment(self, message_id: str, image_key: str,
-                                *, enabled: bool = True) -> Attachment | None:
-        if enabled:
-            return await self._download(message_id, image_key, 'image', KIND_IMAGE,
-                                        name='image.jpg', fallback_ext='.jpg')
-        return None
-
     async def _parse_content(self, raw: dict, content: dict | None = None,
-                             *, images_only: bool = False,
-                             download_images: bool = True) -> tuple[str, list[Attachment]]:
+                             *, download_images: bool = True) -> tuple[str, list[Attachment]]:
         msg_type = raw['message_type']
         download_images = download_images and msg_type in ('image', 'post')
         if content is None:
@@ -743,7 +738,9 @@ class FeishuAdapter(ChannelAdapter):
 
         if msg_type in ('image', 'sticker'):
             key = content.get('image_key', '')
-            att = await self._image_attachment(message_id, key, enabled=download_images)
+            att = (await self._download(message_id, key, 'image', KIND_IMAGE,
+                                        name='image.jpg', fallback_ext='.jpg')
+                   if download_images else None)
             if att:
                 attachments.append(att)
             label = '[表情]' if msg_type == 'sticker' else '[图片]'
@@ -774,8 +771,10 @@ class FeishuAdapter(ChannelAdapter):
                     elif tag == 'a':
                         parts.append(f'{el.get("text", "")}({el.get("href", "")})')
                     elif tag == 'img':
-                        att = await self._image_attachment(
-                            message_id, el.get('image_key', ''), enabled=download_images)
+                        att = (await self._download(message_id, el.get('image_key', ''),
+                                                    'image', KIND_IMAGE,
+                                                    name='image.jpg', fallback_ext='.jpg')
+                               if download_images else None)
                         if att:
                             attachments.append(att)
                             parts.append('[图片]')
@@ -783,9 +782,6 @@ class FeishuAdapter(ChannelAdapter):
                             parts.append('[图片]' if not download_images
                                          else '[图片下载失败，未获得图片内容]')
                     elif tag == 'media':
-                        if images_only:
-                            parts.append('[视频]')
-                            continue
                         att = await self._download(message_id, el.get('file_key', ''),
                                                    'file', KIND_VIDEO,
                                                    name='media.mp4', fallback_ext='.mp4')
@@ -802,29 +798,45 @@ class FeishuAdapter(ChannelAdapter):
 
     async def _download(self, message_id: str, key: str, res_type: str,
                         kind: str, *, name: str = '', fallback_ext: str = '') -> Attachment | None:
-        """下载消息资源并落盘。res_type: 'image' 用于图片，'file' 用于文件/视频/语音。"""
+        """下载消息资源；以消息和资源键复用缓存，避免历史图片重复下载。"""
         if not message_id or not key:
             return None
-        try:
-            result = await self._request(
-                'GET', f'/open-apis/im/v1/messages/{message_id}/resources/{key}',
-                params={'type': res_type}, raw=True,
-            )
-        except Exception as e:
-            print(f'[feishu] resource download failed ({key}): {e}\n'
-                  f'  → 确认应用已获得 "im:message:readonly" 权限并发布新版本')
-            return None
-
-        # raw=True 时返回 (bytes, headers)；若平台回了 JSON（code==0 但无二进制体）则放弃
-        if not (isinstance(result, tuple) and isinstance(result[0], (bytes, bytearray))):
-            print(f'[feishu] resource download returned no binary data ({key}): {result!r:.200}')
-            return None
-        payload, headers = result
-
         from channel import store
-        mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
-        return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
-                                name=name, mime=mime, fallback_ext=fallback_ext)
+
+        resource_id = hashlib.sha256(f'{res_type}\0{message_id}\0{key}'.encode()).hexdigest()[:32]
+        path = store.cached_path(self.channel_id, resource_id, name, fallback_ext)
+        cached = store.attachment_from_path(path, kind=kind, name=name)
+        if cached:
+            return cached
+        async with self._resource_locks_guard:
+            lock = self._resource_locks.setdefault(resource_id, asyncio.Lock())
+        try:
+            async with lock:
+                cached = store.attachment_from_path(path, kind=kind, name=name)
+                if cached:
+                    return cached
+                try:
+                    result = await self._request(
+                        'GET', f'/open-apis/im/v1/messages/{message_id}/resources/{key}',
+                        params={'type': res_type}, raw=True,
+                    )
+                except Exception as e:
+                    print(f'[feishu] resource download failed ({key}): {e}\n'
+                          f'  → 确认应用已获得 "im:message:readonly" 权限并发布新版本')
+                    return None
+
+                # raw=True 时返回 (bytes, headers)；若平台回了 JSON（code==0 但无二进制体）则放弃
+                if not (isinstance(result, tuple) and isinstance(result[0], (bytes, bytearray))):
+                    print(f'[feishu] resource download returned no binary data ({key}): {result!r:.200}')
+                    return None
+                payload, headers = result
+                mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
+                return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
+                                        name=name, mime=mime, fallback_ext=fallback_ext, path=path)
+        finally:
+            async with self._resource_locks_guard:
+                if not lock.locked():
+                    self._resource_locks.pop(resource_id, None)
 
 
 def _message_content(raw: dict) -> dict:

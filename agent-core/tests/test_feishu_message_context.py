@@ -1,10 +1,12 @@
 """Feishu group images are context for a later @ request."""
 
 import json
+import asyncio
 import os
 import pathlib
 import sys
 import unittest
+import tempfile
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -15,7 +17,7 @@ with patch.dict(os.environ, DB_PATH=':memory:'):
 import collector  # noqa: E402
 from api import channel as channel_api  # noqa: E402
 from api import inspection, motus_stream  # noqa: E402
-from channel import acl  # noqa: E402
+from channel import acl, store  # noqa: E402
 from channel.adapter import Attachment, InboundMessage, KIND_IMAGE  # noqa: E402
 from channel.adapters.feishu import FeishuAdapter  # noqa: E402
 from channel.manager import ChannelManager  # noqa: E402
@@ -83,12 +85,11 @@ class FeishuMessageContextAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[1]['files'][0]['path'], '/photo.jpg')
         self.assertEqual(self.adapter._download.await_args.args[:2], ('image', 'img_1'))
 
-    async def test_read_all_images_downloads_standalone_and_post_images(self):
+    async def test_read_context_images_downloads_standalone_images_only(self):
         post = _history_item('post', 100)
         post['msg_type'] = 'post'
         post['body']['content'] = json.dumps({'content': [[
-            {'tag': 'text', 'text': '两张图片'},
-            {'tag': 'img', 'image_key': 'img_1'}, {'tag': 'img', 'image_key': 'img_2'},
+            {'tag': 'text', 'text': '富文本'}, {'tag': 'img', 'image_key': 'img_1'},
         ]]})
         self.adapter._request.return_value = {
             'items': [_history_item('image', 200, image_key='img_0'), post],
@@ -96,34 +97,27 @@ class FeishuMessageContextAdapterTest(unittest.IsolatedAsyncioTestCase):
 
         context = await self.adapter.get_message_context(_inbound())
 
-        self.assertTrue(context['read_all_images'])
-        self.assertEqual(sum(len(m['files']) for m in context['messages']), 3)
-        self.assertEqual(
-            [call.args[1] for call in self.adapter._download.await_args_list],
-            ['img_1', 'img_2', 'img_0'],
-        )
+        self.assertTrue(context['read_context_images'])
+        self.assertEqual([m['text'] for m in context['messages']], ['[post]', '[图片]'])
+        self.assertEqual(sum(len(m['files']) for m in context['messages']), 1)
+        self.adapter._download.assert_awaited_once()
+        self.assertEqual(self.adapter._download.await_args.args[:2], ('image', 'img_0'))
 
     async def test_disabled_image_reading_keeps_text_but_downloads_nothing(self):
-        post = _history_item('post', 100)
-        post['msg_type'] = 'post'
-        post['body']['content'] = json.dumps({'content': [[
-            {'tag': 'text', 'text': 'caption'}, {'tag': 'img', 'image_key': 'img_1'},
-        ]]})
-        self.adapter.config['read_all_context_images'] = False
+        self.adapter.config['read_context_images'] = False
         self.adapter._request.return_value = {
-            'items': [_history_item('image', 200, image_key='img_0'), post],
+            'items': [_history_item('image', 200, image_key='img_0')],
         }
 
         context = await self.adapter.get_message_context(_inbound())
 
-        self.assertFalse(context['read_all_images'])
-        self.assertEqual(context['messages'][0]['text'], 'caption[图片]')
-        self.assertEqual(context['messages'][1]['text'], '[图片]')
-        self.assertTrue(all(not m['files'] for m in context['messages']))
+        self.assertFalse(context['read_context_images'])
+        self.assertEqual(context['messages'][0]['text'], '[图片]')
+        self.assertEqual(context['messages'][0]['files'], [])
         self.adapter._download.assert_not_awaited()
 
     async def test_invalid_image_switch_skips_history_request(self):
-        self.adapter.config['read_all_context_images'] = 'true'
+        self.adapter.config['read_context_images'] = 'true'
         context = await self.adapter.get_message_context(_inbound())
         self.assertIn('布尔值', context['error'])
         self.adapter._request.assert_not_awaited()
@@ -135,7 +129,7 @@ class FeishuMessageContextAdapterTest(unittest.IsolatedAsyncioTestCase):
         for enabled, expected in ((True, '所有含 files 的图片'), (False, '上文读图已关闭')):
             with self.subTest(enabled=enabled):
                 payload = {'message_context': {
-                    'read_all_images': enabled,
+                    'read_context_images': enabled,
                     'messages': [{'files': [{'path': '/photo.jpg'}]}] if enabled else [],
                 }}
                 text = collector.format_event_text({'text': json.dumps(payload), 'source': '/channel/request/feishu'})
@@ -143,7 +137,7 @@ class FeishuMessageContextAdapterTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('不要默认读取全部图片', text)
 
         no_images = collector.format_event_text({
-            'text': json.dumps({'message_context': {'read_all_images': True, 'messages': []}}),
+            'text': json.dumps({'message_context': {'read_context_images': True, 'messages': []}}),
             'source': '/channel/request/feishu',
         })
         self.assertIn('没有可用图片', no_images)
@@ -169,6 +163,50 @@ class FeishuMessageContextAdapterTest(unittest.IsolatedAsyncioTestCase):
         for msg in (_inbound(chat_type='p2p'), _inbound(sender_type='bot')):
             self.assertEqual(await self.adapter.get_message_context(msg), {})
         self.adapter._request.assert_not_awaited()
+
+
+class FeishuImageCacheTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        root = patch.object(store, '_ROOT', pathlib.Path(self.tempdir.name))
+        root.start()
+        self.addCleanup(root.stop)
+        self.adapter = FeishuAdapter(_CHANNEL_ID, 'feishu', {}, AsyncMock())
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+        async def download(*args, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            return b'image-data', {'Content-Type': 'image/jpeg'}
+
+        self.adapter._request = AsyncMock(side_effect=download)
+
+    async def test_concurrent_downloads_share_one_file_and_request(self):
+        tasks = [asyncio.create_task(self.adapter._download(
+            'om_image', 'img_1', 'image', KIND_IMAGE, name='image.jpg')) for _ in range(2)]
+        await self.started.wait()
+        self.release.set()
+        first, second = await asyncio.gather(*tasks)
+
+        self.assertEqual(first.path, second.path)
+        self.assertEqual(pathlib.Path(first.path).read_bytes(), b'image-data')
+        self.assertEqual(self.adapter._request.await_count, 1)
+        self.assertEqual(len(list(pathlib.Path(self.tempdir.name).rglob('*.jpg'))), 1)
+        self.assertEqual(self.adapter._resource_locks, {})
+
+    async def test_deleted_cache_is_downloaded_again(self):
+        self.release.set()
+        first = await self.adapter._download('om_image', 'img_1', 'image', KIND_IMAGE, name='image.jpg')
+        second = await self.adapter._download('om_image', 'img_1', 'image', KIND_IMAGE, name='image.jpg')
+        self.assertEqual(first.path, second.path)
+        self.assertEqual(self.adapter._request.await_count, 1)
+
+        pathlib.Path(first.path).unlink()
+        restored = await self.adapter._download('om_image', 'img_1', 'image', KIND_IMAGE, name='image.jpg')
+        self.assertTrue(pathlib.Path(restored.path).is_file())
+        self.assertEqual(self.adapter._request.await_count, 2)
 
 
 class FeishuGroupRequestTest(unittest.IsolatedAsyncioTestCase):
@@ -228,16 +266,16 @@ class FeishuGroupRequestTest(unittest.IsolatedAsyncioTestCase):
             patch.object(channel_api.manager, 'restart_adapter', new=AsyncMock()),
         ):
             await channel_api.update_channel(
-                'feishu_test', channel_api.UpdateChannelReq(read_all_context_images=False))
+                'feishu_test', channel_api.UpdateChannelReq(read_context_images=False))
         self.assertEqual(update.call_args.kwargs['config'], {
-            'app_id': 'app', 'context_message_limit': 20, 'read_all_context_images': False,
+            'app_id': 'app', 'context_message_limit': 20, 'read_context_images': False,
         })
 
     async def test_status_defaults_image_reading_on_for_existing_channels(self):
         channel = {'id': _CHANNEL_ID, 'platform': 'feishu', 'config': {}, 'enabled': True}
         with patch('channel.manager._get_channel_configs', return_value=[channel]):
             status, = self.manager.get_status()
-        self.assertIs(status['read_all_context_images'], True)
+        self.assertIs(status['read_context_images'], True)
         self.assertEqual(status['context_message_limit'], 15)
 
     async def test_permission_revoked_during_history_read_prevents_publication(self):

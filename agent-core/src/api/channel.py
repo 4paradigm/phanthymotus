@@ -47,7 +47,7 @@ class AddChannelReq(BaseModel):
     trusted_bots: list[dict] = Field(default_factory=list)
     chat_only: bool = False  # Channel policy: may only reply to its own chat
     context_message_limit: int = Field(default=15, ge=1, le=50, strict=True)
-    read_all_context_images: bool = True
+    read_context_images: bool = True
 
 
 @router.post('/add')
@@ -57,7 +57,7 @@ async def add_channel(req: AddChannelReq):
     if req.platform == 'feishu':
         req.config.update(
             context_message_limit=req.context_message_limit,
-            read_all_context_images=req.read_all_context_images,
+            read_context_images=req.read_context_images,
         )
     if req.bot_to_bot_enabled and not supports_bot_to_bot(req.platform):
         raise fastapi.HTTPException(
@@ -95,7 +95,7 @@ class UpdateChannelReq(BaseModel):
     trusted_bots: list[dict] | None = None
     chat_only: bool | None = None
     context_message_limit: int | None = Field(default=None, ge=1, le=50, strict=True)
-    read_all_context_images: bool | None = None
+    read_context_images: bool | None = None
 
 
 @router.put('/{channel_id}')
@@ -108,7 +108,7 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
         raise fastapi.HTTPException(404, f'Channel not found: {channel_id}')
     target_platform = updates.get('platform', current['platform'])
     feishu_options = {
-        key: updates.pop(key) for key in ('context_message_limit', 'read_all_context_images')
+        key: updates.pop(key) for key in ('context_message_limit', 'read_context_images')
         if updates.get(key) is not None
     }
     if feishu_options:

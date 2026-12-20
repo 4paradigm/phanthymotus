@@ -83,7 +83,7 @@ function _renderChannels(channels) {
             Trusted Bots: ${(ch.trusted_bots || []).length}
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="read-context-images">
-            上文读图：${ch.read_all_context_images !== false ? '开启' : '关闭'}
+            上文读图：${ch.read_context_images !== false ? '开启' : '关闭'}
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="context-limit">
             上文消息：${Number(ch.context_message_limit) || 15} 条
@@ -306,7 +306,7 @@ async function _submitAdd(formEl) {
         bot_to_bot_enabled: botToBotEnabled,
         ...(platform === 'feishu' ? {
           context_message_limit: contextLimit,
-          read_all_context_images: readAllContextImages,
+          read_context_images: readAllContextImages,
         } : {}),
       }),
     });
@@ -386,7 +386,7 @@ async function _updateFeishuContext(channel, btn, updates, label) {
 
 function _setContextImageReading(channel, btn) {
   return _updateFeishuContext(channel, btn, {
-    read_all_context_images: channel.read_all_context_images === false,
+    read_context_images: channel.read_context_images === false,
   }, '上文读图设置');
 }
 

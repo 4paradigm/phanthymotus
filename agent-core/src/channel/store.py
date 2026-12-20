@@ -67,12 +67,36 @@ def is_inbound_media(path: str | pathlib.Path) -> bool:
         return False
 
 
-def save_bytes(channel_id: str, data: bytes, *, kind: str, name: str = '',
-               mime: str = '', fallback_ext: str = '') -> Attachment:
-    """把入站媒体写入持久化目录，返回带绝对路径的 Attachment。"""
+def cached_path(channel_id: str, resource_key: str, name: str, fallback_ext: str = '') -> pathlib.Path:
+    """平台资源键决定稳定路径；同一图片在多次上文中只保留一份。"""
     d = dir_for(channel_id)
-    fname = f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
-    p = (d / fname).resolve()
+    filename = _safe_name(resource_key) + '_' + _safe_name(name, fallback_ext)
+    if len(filename) > 180:
+        filename = filename[:180]
+    return (d / filename).resolve()
+
+
+def attachment_from_path(path: str | pathlib.Path, *, kind: str, name: str = '',
+                         mime: str = '') -> Attachment | None:
+    """读取已缓存的平台附件；清理任务删除文件后自动回源下载。"""
+    try:
+        p = pathlib.Path(path)
+        size = p.stat().st_size
+        if not p.is_file():
+            return None
+    except OSError:
+        return None
+    return Attachment(kind=kind, path=str(p.resolve()), name=name or p.name, mime=mime, size=size)
+
+
+def save_bytes(channel_id: str, data: bytes, *, kind: str, name: str = '',
+               mime: str = '', fallback_ext: str = '',
+               path: str | pathlib.Path | None = None) -> Attachment:
+    """把入站媒体写入持久化目录，返回带绝对路径的 Attachment。"""
+    p = pathlib.Path(path).resolve() if path is not None else (
+        dir_for(channel_id)
+        / f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
+    ).resolve()
     with open(p, 'wb') as f:
         f.write(data)
     maybe_prune()
