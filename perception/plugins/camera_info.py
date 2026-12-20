@@ -20,7 +20,7 @@ middle: **it must rewrite the parts its own processing changed, and only those.*
 * `K` **must be rescaled**, and forgetting to is a trap. `fx` is in pixels, so
   halving the width without halving `fx` leaves a consumer deriving
   `atan((640/2)/fx_original)` — an angle roughly half the truth, arrived at from
-  two individually plausible fields. See `_rescale_K`.
+  two individually plausible fields. See `rescale_K`.
 * `D` survives unchanged: the radial terms are dimensionless in normalised image
   coordinates.
 * `id` survives, which is what makes "both of my inputs are the same lens" a
@@ -57,7 +57,7 @@ def for_topic(declarations, topic: str) -> dict:
     return {}
 
 
-def _rescale_K(K, from_size, to_size):
+def rescale_K(K, from_size, to_size):
     """The intrinsic matrix after a resize, or None if it cannot be carried.
 
     **The trap this function exists for.** `K` holds focal lengths and a
@@ -117,7 +117,7 @@ def inherit(upstream: dict, *, topic: str, fmt: str, stage: str,
 
     K = upstream.get("K")
     if K is not None and (out_w != src_w or out_h != src_h):
-        K = _rescale_K(K, (src_w, src_h), (out_w, out_h))
+        K = rescale_K(K, (src_w, src_h), (out_w, out_h))
 
     pipeline = list(upstream.get("pipeline") or [])
     if stage and (not pipeline or pipeline[-1] != stage):

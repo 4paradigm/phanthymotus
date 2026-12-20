@@ -170,7 +170,6 @@ def test_the_card_declares_four_output_ports():
     formats = [port["format"] for port in tool["topic_out"]]
     assert formats == ["data/json", "sensor/pose2d", "data/json", "image/jpeg"]
     assert [port["format"] for port in tool["topic_in"]] == ["image/jpeg", "image/depth-zlib"]
-    assert tool["topic_in"][1]["optional"] is True
     assert tool["type"] == "processor" and tool["multiInstance"] is True
 
 
@@ -237,6 +236,7 @@ def test_a_started_card_publishes_lean_json_and_a_skeleton():
     plugin, _ = _plugin()
     plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/rgb"})
     node = _feed(plugin, "/cam/rgb")
+    assert len(node.subscriptions) == 1
 
     lean = json.loads(_publisher(node, "/cam/rgb/poses").messages[-1])
     assert lean["count"] == 1
@@ -247,6 +247,7 @@ def test_a_started_card_publishes_lean_json_and_a_skeleton():
     assert "bbox" in person
 
     skeleton = json.loads(_publisher(node, "/cam/rgb/poses/skeleton").messages[-1])
+    assert "depth" not in skeleton
     assert skeleton["image_size"] == [FRAME_W, FRAME_H]
     assert len(skeleton["keypoint_names"]) == N_KEYPOINTS
     assert len(skeleton["persons"][0]["keypoints"]) == N_KEYPOINTS
@@ -1642,3 +1643,63 @@ def test_depth_rewire_requires_stop_and_does_not_leak_into_another_instance():
         assert plugin._nodes["a"]._depth_stream is None
     finally:
         plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_depth_confirmation_is_per_instance_and_cannot_override_unknown():
+    plugin, _ = _plugin()
+    rgb = dict(id="head", width=640, height=480, format="image/jpeg",
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    depth = dict(rgb, format="image/depth-zlib")
+    try:
+        for key, confirm, vendor, expected in [
+            ("a", True, {}, "ready"),
+            ("b", False, {}, "unregistered"),
+            ("c", True, {"registration_to_color": "unknown"}, "unregistered"),
+        ]:
+            if confirm:
+                plugin.dispatch("pose", dict(action="config", instance_id=key, depth_registered=True))
+            color, z = f"/{key}/color", f"/{key}/z"
+            plugin.dispatch("pose", dict(action="start", instance_id=key, input_topics=[z, color],
+                                        camera_info={color: rgb, z: dict(depth, vendor=vendor)}))
+            info = plugin.dispatch("pose", dict(action="info", instance_id=key))
+            assert info["depth_calibration"] == expected
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_info_without_declarations_uses_live_wiring_or_defers_to_start():
+    plugin, _ = _plugin()
+    args = dict(input_topic="/custom/z", input_topics=["/custom/z", "/custom/color"])
+    cameras = {"/custom/z": {"format": "image/depth-zlib"}, "/custom/color": {"format": "image/jpeg"}}
+    idle = plugin.dispatch("pose", dict(args, action="info"))
+    assert idle["state"] == "idle" and idle["topic_in"] == []
+    try:
+        plugin.dispatch("pose", dict(args, action="start", camera_info=cameras))
+        live = plugin.dispatch("pose", dict(args, action="info"))
+        assert live["state"] == "running"
+        assert [p["topic"] for p in live["topic_in"]] == ["/custom/color", "/custom/z"]
+        assert live["topic_out"][0]["topic"] == "/custom/color/poses"
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_invalid_input_info_still_identifies_the_card():
+    plugin, _ = _plugin()
+    args = dict(input_topics=["/left", "/right"],
+                camera_info={t: {"format": "image/jpeg"} for t in ("/left", "/right")})
+    info = plugin.dispatch("pose", dict(args, action="info"))
+    assert info["state"] == "error"
+    assert info["name"] == "PosePerception" and info["manufacture"] == "Embodied"
+    assert "model" in info
+    assert plugin.dispatch("pose", dict(args, action="start"))["state"] == "error"
+
+
+def test_loading_info_finds_saved_rgb_in_depth_first_wiring():
+    plugin, _ = _plugin()
+    plugin._model_loading = True
+    plugin._upstream_camera["/color"] = {
+        "schema": "motus.camera/1", "topic": "/color", "id": "head", "format": "image/jpeg",
+    }
+    info = plugin.dispatch("pose", dict(action="info", input_topics=["/z", "/color"]))
+    assert info["state"] == "loading"
+    assert info["camera_info"][0]["topic"] == "/color/poses"

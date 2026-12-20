@@ -174,3 +174,55 @@ def test_explicit_metadata_overrides_suffix_and_conflicting_clocks_fail():
     rgb = {"id": "head", "vendor": {"clock_id": "a"}}
     depth = {"id": "head", "vendor": {"clock_id": "b"}}
     assert DepthStream("/d", rgb, depth, True).state == "clock_mismatch"
+
+
+def test_inherited_visual_depth_cannot_enable_metric_pose_even_with_confirmation():
+    from plugins.camera_info import SCHEMA, inherit
+
+    rgb, _ = _scaled_pair()
+    rgb.update(schema=SCHEMA, format="image/jpeg", source="derived-from-K",
+               vendor={"registration_to_color": "registered"})
+    # visual_depth carries the upstream vendor fields even on a renamed topic.
+    depth, = inherit(rgb, topic="/custom/z", fmt="image/depth-zlib",
+                     stage="perception/visual_depth")
+    for confirmed in (False, True):
+        stream = DepthStream("/custom/z", rgb, depth, confirmed)
+        frame = {"image_size": [1920, 1080], "persons": [{"keypoints": []}]}
+        stream.enrich(frame, 1, .5)
+        assert frame["depth"]["state"] == "unverified_depth"
+        assert "keypoints_3d_m" not in frame["persons"][0]
+
+
+def test_whole_pixel_dimensions_are_normalised_before_decode():
+    rgb, depth = _scaled_pair()
+    stream = DepthStream("/d", dict(rgb, height=1080.0), dict(depth, width=640.0))
+    assert stream.state == "ready"
+    assert all(type(v) is int for v in stream.rgb_size + stream.depth_size)
+    for width in (None, True, 640.5, "640", float("inf")):
+        assert DepthStream("/d", rgb, dict(depth, width=width)).state == "invalid_calibration"
+
+
+def test_reused_depth_capture_decodes_once_and_bad_successor_does_not_use_cache(monkeypatch):
+    from plugins.measure import geometry
+
+    decode = geometry.decode
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return decode(*args)
+
+    monkeypatch.setattr(geometry, "decode", counted)
+    stream = DepthStream("/d", *_scaled_pair())
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0))
+    stream.push(SimpleNamespace(header=header, data=zlib.compress(bytes(640 * 480 * 2))))
+    frame = {"image_size": [1920, 1080], "persons": []}
+    for stamp in (1_000_000_000, 1_040_000_000):
+        stream.enrich(frame, stamp, .5)
+        assert frame["depth"]["state"] == "ok"
+    assert len(calls) == 1
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=2, nanosec=0))
+    stream.push(SimpleNamespace(header=header, data=b"bad"))
+    stream.enrich(frame, 2_000_000_000, .5)
+    assert frame["depth"]["state"] == "invalid_depth"
+    assert len(calls) == 2

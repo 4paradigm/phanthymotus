@@ -9,7 +9,7 @@ from threading import Lock
 
 import numpy as np
 
-from plugins.camera_info import _rescale_K, camera_id, for_topic
+from plugins.camera_info import camera_id, for_topic, rescale_K
 
 
 DEPTH_FORMAT = "image/depth-zlib"
@@ -25,17 +25,22 @@ def source_ns(message):
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
 
-def input_pair(args):
+def input_topics(args):
     """Canvas sends both the first edge and the full list, in wiring order."""
-    topics = list(dict.fromkeys(t for t in [args.get("input_topic"),
-                                            *(args.get("input_topics") or [])] if t))
+    topics = [args.get("input_topic"), *(args.get("input_topics") or [])]
+    return list(dict.fromkeys(t for t in topics if t))
+
+
+def input_pair(args):
     rgb, depth = [], []
-    for topic in topics:
+    for topic in input_topics(args):
         fmt = for_topic(args.get("camera_info"), topic).get("format")
         if fmt == DEPTH_FORMAT or (not fmt and topic.endswith(("/depth", "/visual_depth"))):
             depth.append(topic)
-        else:
+        elif not fmt or fmt == "image/jpeg":
             rgb.append(topic)
+        else:
+            raise ValueError(f"Unsupported pose input format: {fmt}")
     if len(depth) > 1 or len(rgb) > 1 or (depth and not rgb):
         raise ValueError("pose expects one RGB image and at most one registered depth stream")
     return (rgb[0] if rgb else ""), (depth[0] if depth else "")
@@ -48,9 +53,15 @@ class DepthStream:
         self.topic = topic
         self._lock = Lock()
         self._frames = deque(maxlen=12)
+        self._decoded = (None, None)
         self.state = self._calibrate(rgb, depth, confirmed)
 
     def _calibrate(self, rgb, depth, confirmed):
+        # A processor may inherit the colour port's vendor flags. Those do
+        # not turn a monocular estimate into a measurement, even by opt-in.
+        if (depth.get("source") == "inherited"
+                or "perception/visual_depth" in (depth.get("pipeline") or [])):
+            return "unverified_depth"
         vendor = depth.get("vendor") or {}
         if not isinstance(vendor, dict):
             return "invalid_calibration"
@@ -65,10 +76,12 @@ class DepthStream:
         if (rgb_vendor.get("clock_id") and vendor.get("clock_id")
                 and rgb_vendor["clock_id"] != vendor["clock_id"]):
             return "clock_mismatch"
-        self.rgb_size = [rgb.get("width"), rgb.get("height")]
-        self.depth_size = [depth.get("width"), depth.get("height")]
-        if not all(type(v) is int and v > 0 for v in self.rgb_size + self.depth_size):
+        sizes = [cam.get(axis) for cam in (rgb, depth) for axis in ("width", "height")]
+        if not all((type(v) is int or isinstance(v, float) and v.is_integer())
+                   and v > 0 for v in sizes):
             return "invalid_calibration"
+        self.rgb_size = [int(v) for v in sizes[:2]]
+        self.depth_size = [int(v) for v in sizes[2:]]
         self.pixel_scale = None
         k = rgb.get("K")
         try:
@@ -76,7 +89,7 @@ class DepthStream:
                 # A pure resize preserves rays only if both K matrices agree after scaling.
                 if registration != "registered":
                     return "size_mismatch"
-                k = _rescale_K(k, self.rgb_size, self.depth_size)
+                k = rescale_K(k, self.rgb_size, self.depth_size)
                 if k is None or depth.get("K") is None:
                     return "invalid_calibration"
                 rw, rh = self.rgb_size
@@ -128,11 +141,16 @@ class DepthStream:
             return
         from plugins.measure.geometry import DepthError, decode
 
-        try:
-            depth = decode(bytes(message.data), *self.depth_size)
-        except DepthError:
-            meta["state"] = "invalid_depth"
-            return
+        # Only the inference worker touches this one-frame cache. Two RGB
+        # frames can select the same depth capture. Stamps alone may repeat.
+        previous, depth = self._decoded
+        if previous is not message:
+            try:
+                depth = decode(bytes(message.data), *self.depth_size)
+            except DepthError:
+                meta["state"] = "invalid_depth"
+                return
+            self._decoded = (message, depth)
         result = observe(skeleton, depth, self.intrinsics, threshold,
                          pixel_scale=self.pixel_scale)
         meta["state"] = result["state"]

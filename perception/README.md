@@ -3655,15 +3655,21 @@ returning a plain dict.
 
 ### Optional registered depth for pose
 
-Wire one JPEG camera and optionally its **registered** `image/depth-zlib` stream
-to the same pose instance, in either order. The depth stream must contain
-little-endian uint16 optical Z in millimetres. Both ports must declare the same
-camera ID in `camera_info`. For equal resolutions, at least one declaration
-must carry the matching 3x3 K. A camera declaring
-`vendor.registration_to_color = registered` enables projection automatically.
-For a producer without this field, set `depth_registered` only after verifying
-pixel registration. This setting cannot override explicit unknown registration,
-mismatched calibration, or nonzero distortion. Restart after rewiring.
+Wire one JPEG camera and optionally its **measured, registered**
+`image/depth-zlib` stream to the same pose instance, in either order.
+Two JPEG streams, two depth streams or depth alone cause a start error.
+Stop the instance before rewiring. Core sends `camera_info` on `start`.
+Before then, `info` leaves a pair of untyped inputs unresolved. Once running
+it reports the actual subscriptions, including custom topic names.
+
+Depth must contain little-endian uint16 optical Z in millimetres. Both
+ports must declare the same camera ID. For equal resolutions, at least
+one declaration must carry the matching 3×3 K. Only the depth port's
+`vendor.registration_to_color = registered` enables automatic projection.
+If the field is absent, set `depth_registered` only after verifying pixel
+alignment on the device. Explicit `unknown`, mismatched calibration and
+nonzero distortion disable projection. Inherited declarations and monocular
+`visual_depth` estimates report `unverified_depth` even with that switch on.
 
 For different resolutions, the depth port must explicitly declare
 `registered` and both ports must provide K. Pose checks that scaling RGB
@@ -3672,12 +3678,24 @@ It maps joints onto the native depth grid without resizing the images or
 changing 2D output. Cropped or offset grids fail this check. Manual
 confirmation alone cannot enable cross-resolution projection.
 
+The [G1 driver](https://github.com/4paradigm/phanthymotus-driver/pull/831)
+provides this pair when colour alignment is enabled and live intrinsics
+are available. Its `camera_rgb` and `camera_depth` ports share an ID and the
+driver scales the colour K to the depth grid. Older drivers without these
+declarations support only the 2D path. See the [camera parameter convention](https://github.com/4paradigm/phanthymotus-driver/blob/main/README_dev.md#camera-parameters-camera_info).
+
 The existing skeleton message gains a `depth` object with `state` and source
 timestamps in nanoseconds (decimal strings when available). Each inference
 uses the closest available depth capture within 50 ms from a 12-frame buffer.
-The two ROS header stamps must use the same clock. Pose never waits for depth.
+The two ROS header stamps must use the same time base. If both ports declare
+`vendor.clock_id`, a mismatch disables projection. If either omits it,
+verify the time base on the device. Pose never waits for depth.
 Check `info.depth_calibration` if no pair is accepted. A missing or corrupt
 pair leaves the 2D result intact and omits all metric fields.
+
+The 50 ms pairing window and the 0.10 m limit on deviation from the
+local median in a 3×3 patch are initial heuristics. Check them against
+motion and foreground edges on the target camera before relying on them.
 
 When `depth.state` is `ok`, each skeleton person gains `keypoints_3d_m`, a
 17-element COCO array of [right, down, forward] metres in the RGB optical

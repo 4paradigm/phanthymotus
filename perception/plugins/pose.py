@@ -8,7 +8,7 @@ through `utils.tensorrt_runtime` (letterbox and decode in
 what each person in frame is doing. Multi-instance, one instance per input
 topic.
 
-**Output topics.** agent-core copies the
+**Three output topics, not one, and that is the design.** agent-core copies the
 *whole* message of a subscribed topic into the event bus as event text
 (`agent-core/src/topic_subscriber.py`), so every byte published on the topic
 wired to `decision_core` is a byte of LLM context on every frame. 17 keypoints x
@@ -53,7 +53,7 @@ from std_msgs.msg import String
 
 from utils.ros_lifecycle import dispose_node
 
-from plugins.pose_depth import DepthStream, input_pair, source_ns
+from plugins.pose_depth import DepthStream, input_pair, input_topics, source_ns
 from plugins.image_input import BadInput, load_image_bytes
 from plugins.pose_action import (
     ACTION_LABELS_ZH,
@@ -356,8 +356,7 @@ TOOLS = [
         },
         "topic_in": [
             {"format": "image/jpeg", "desc": "camera image input"},
-            {"format": "image/depth-zlib", "optional": True,
-             "desc": "optional registered metric depth for COCO-17 XYZ"},
+            {"format": "image/depth-zlib", "desc": "optional registered metric depth for COCO-17 XYZ"},
         ],
         "topic_out": [
             {"format": "data/json", "desc": "per-person action labels and positions"},
@@ -1684,16 +1683,15 @@ class PosePerceptionPlugin:
         """
         from plugins.camera_info import inherit
 
+        # start has already resolved and saved the RGB declaration. info
+        # can arrive with just the topic names, in depth-first order.
         with self._nodes_lock:
-            upstream = self._upstream_camera.get(instance_id) or {}
-        topic = upstream.get("topic")
+            key = instance_id or next((t for t in input_topics(args)
+                                       if t in self._upstream_camera), None)
+            upstream = self._upstream_camera.get(key) or {}
+        topic = upstream.get("topic") or (key if not instance_id else None)
         if not topic:
-            try:
-                topic, _ = input_pair(args)
-            except ValueError:
-                return {}
-            with self._nodes_lock:
-                upstream = self._upstream_camera.get(instance_id or topic) or {}
+            return {}
         declared = inherit(upstream, topic=output_topic_for(topic),
                            fmt="data/json", stage="perception/pose")
         return {"camera_info": declared} if declared else {}
@@ -1850,27 +1848,35 @@ class PosePerceptionPlugin:
             for key, node in nodes.items()
         }
 
-        # Agent Core repeats the topic list on info, without the camera
-        # declarations used to classify non-standard topic names at start.
-        if instance_id in nodes:
-            input_topic = nodes[instance_id]._input_topic
+        # Core sends formats on start only. Reuse the resolved wiring even
+        # when info repeats the topics without their instance ID or formats.
+        topics = input_topics(args)
+        active = nodes.get(instance_id)
+        if not instance_id:
+            for node in nodes.values():
+                depth = node._depth_stream
+                if (not topics or topics == [node._input_topic]
+                        or (depth and set(topics) == {node._input_topic, depth.topic})):
+                    active = node
+                    break
+        if active:
+            input_topic = active._input_topic
+            depth_topic = active._depth_stream.topic if active._depth_stream else ""
+        elif len(topics) == 2 and not args.get("camera_info"):
+            # Before start the ordering of two arbitrary topic names is unknown.
+            input_topic, depth_topic = "", ""
         else:
             try:
-                input_topic, _ = input_pair(args)
+                input_topic, depth_topic = input_pair(args)
             except ValueError as error:
-                return {"state": "error", "message": str(error)}
-            if not input_topic and nodes and not instance_id:
-                input_topic = next(iter(nodes.values()))._input_topic
+                return {**base, "state": "error", "message": str(error)}
 
         topics_in = ([{"topic": input_topic, "format": "image/jpeg"}]
                      if input_topic else [])
-        active = nodes.get(instance_id or input_topic)
-        if active is None and not instance_id:
-            active = next((n for n in nodes.values() if n._input_topic == input_topic), None)
-        if active and active._depth_stream:
-            topics_in.append({"topic": active._depth_stream.topic, "format": "image/depth-zlib"})
+        if depth_topic:
+            topics_in.append({"topic": depth_topic, "format": "image/depth-zlib"})
         topics_out = []
-        if input_topic or nodes:
+        if input_topic or active:
             topics_out = [
                 {"topic": output_topic_for(input_topic), "format": "data/json"},
                 {"topic": skeleton_topic_for(input_topic), "format": "sensor/pose2d"},
@@ -1886,7 +1892,7 @@ class PosePerceptionPlugin:
 
         info = {
             **base,
-            "state": "running" if instances else "idle",
+            "state": "running" if active else "idle",
             "keypoints": N_KEYPOINTS,
             "keypoint_names": list(COCO_KEYPOINTS),
             "action_backend": self._action_backend,
