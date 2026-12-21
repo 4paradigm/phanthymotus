@@ -3060,7 +3060,8 @@ class Event:
                     # Pop `concurrent` before _needs_barrier looks at args and before
                     # the call leaves for the device — it is harness-injected and the
                     # driver's schema does not know it.
-                    _parallel = mcp_client.take_parallel_flag(args)
+                    _parallel = mcp_client.take_parallel_flag(
+                        args, default=mcp_client.declared_parallel_default(name))
                     _bar_needed, _bar_want = _needs_barrier(name, args)
                     _barrier_result = None
                     if _bar_needed:
