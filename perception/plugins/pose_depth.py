@@ -16,6 +16,12 @@ DEPTH_FORMAT = "image/depth-zlib"
 MAX_SKEW_NS = 50_000_000
 
 
+def box_center(box):
+    """The same RGB pixel for normalised position and metric projection."""
+    return ((float(box[0]) + float(box[2])) / 2,
+            (float(box[1]) + float(box[3])) / 2)
+
+
 def source_ns(message):
     stamp = getattr(getattr(message, "header", None), "stamp", None)
     if stamp is None or not hasattr(stamp, "sec") or not hasattr(stamp, "nanosec"):
@@ -66,6 +72,8 @@ class DepthStream:
         if (depth.get("source") == "inherited"
                 or "perception/visual_depth" in (depth.get("pipeline") or [])):
             return "unverified_depth"
+        if not rgb or not depth:
+            return "missing_camera_info"
         vendor = depth.get("vendor") or {}
         if not isinstance(vendor, dict):
             return "invalid_calibration"
@@ -122,7 +130,7 @@ class DepthStream:
                 self._frames.append((stamp, message))
 
     def enrich(self, skeleton, rgb_ns, threshold):
-        """Add XYZ next to each person's 2D joints, never to the lean topic."""
+        """Compute all metric fields from one matched frame for both outputs."""
         meta = skeleton["depth"] = {"state": self.state, "frame": "rgb_optical"}
         if self.state != "ready":
             return
@@ -162,11 +170,8 @@ class DepthStream:
             person.update(extra)
 
 
-def _point(sample, depth, intrinsics, threshold):
-    u, v, score = sample
+def _project(u, v, depth, intrinsics):
     h, w = depth.shape
-    if not np.isfinite(sample).all() or score < threshold or score <= 0 or score > 1:
-        return None
     if not (0 <= u < w and 0 <= v < h):
         return None
     x, y = min(round(float(u)), w - 1), min(round(float(v)), h - 1)
@@ -183,7 +188,9 @@ def _point(sample, depth, intrinsics, threshold):
 
 
 def _person(samples, depth, intrinsics, threshold):
-    points = [_point(s, depth, intrinsics, threshold) for s in samples[:17]]
+    points = [_project(u, v, depth, intrinsics)
+              if 0 < score <= 1 and score >= threshold else None
+              for u, v, score in samples[:17]]
     distances = [(float(np.linalg.norm(p)), i)
                  for i, p in enumerate(points) if p is not None]
     distance, index = min(distances, default=(None, None))
@@ -222,5 +229,12 @@ def observe(skeleton, depth_m, intrinsics, threshold=.5, *, pixel_scale=None):
         if pixel_scale is not None:
             # Work on a copy in depth pixels. Preserve the RGB joints and their scores.
             samples = samples * pixel_scale
-        persons.append(_person(samples, depth_m, intrinsics, threshold))
+        result = _person(samples, depth_m, intrinsics, threshold)
+        if "bbox" in person:
+            u, v = box_center(person["bbox"])
+            if pixel_scale is not None:
+                u, v = u * pixel_scale[0], v * pixel_scale[1]
+            center = _project(u, v, depth_m, intrinsics)
+            result["position_3d_m"] = center.tolist() if center is not None else None
+        persons.append(result)
     return {"state": "ok", "persons": persons}

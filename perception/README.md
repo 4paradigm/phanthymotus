@@ -3688,7 +3688,15 @@ are available. Its `camera_rgb` and `camera_depth` ports share an ID and the
 driver scales the colour K to the depth grid. Older drivers without these
 declarations support only the 2D path. See the [camera parameter convention](https://github.com/4paradigm/phanthymotus-driver/blob/main/README_dev.md#camera-parameters-camera_info).
 
-The existing skeleton message gains a `depth` object with `state` and source
+On the canvas, open **Monitor → poses → Latest**. If `depth.state` is
+`missing_camera_info`, at least one input lacks a camera declaration at
+start. Check both camera cards' `info` and the driver version. If it is
+`unregistered`, the depth declaration does not confirm alignment. Verify
+colour alignment on the driver first. Seeing two pictures alone proves
+neither calibration nor alignment. Once both declarations are complete,
+stop and restart pose so Core supplies the current pair.
+
+Both `poses` and `poses/skeleton` carry the same `depth` object with `state` and source
 timestamps in nanoseconds (decimal strings when available). Each inference
 uses the closest available depth capture within 50 ms from a 12-frame buffer.
 The two ROS header stamps must use the same time base. If both ports declare
@@ -3715,7 +3723,7 @@ hand landmarks remain 2D. `torso_center_m`, `torso_distance_m`, and `facing`
 use shoulders and hips. Facing is an estimate from anatomical left/right,
 not gaze. `nearest_keypoint_index` and `nearest_keypoint_distance_m` describe
 visible samples, not collision clearance. Check `quality_flags` before using
-a joint. RGB-only streams, photo actions and the lean topic stay unchanged.
+a joint. RGB-only streams and photo actions retain their existing fields.
 
 For example, a subscriber to `{input}/poses/skeleton` can measure a reach
 toward the camera. Read the two joints from the same person in the same
@@ -3731,24 +3739,31 @@ if skeleton.get("depth", {}).get("state") == "ok":
             print("Right arm reach (m)", shoulder[2] - wrist[2])
 ```
 
-To see the same measurements in the native monitor, enable **Draw skeleton
-on the video** (`publish_overlay`) on the RGB-D pose instance and open
-`{input}/poses/overlay_img`. The JPEG includes the right shoulder and wrist
-XYZ in **centimetres** and their signed Z difference, labelled with the
-person's track number. The skeleton message keeps its original metre units.
-Only one person with both valid joints may supply the readout. If nobody
-qualifies, several qualify, or depth is unavailable, the new frame shows a
-status in place of the numbers. A stopped stream can leave the last image
-visible, so verify that the video is updating. RGB-only overlays stay 2D.
+Read the measurements directly in `{input}/poses` with or without video.
+Each `persons[i]` keeps its normalised `position` pair (image centre is
+`[0, 0]`, right and down positive). When `depth.state` is `ok`, the following
+fields appear next to it, in **metres**, rounded to three decimals.
+
+| Field | Meaning |
+|---|---|
+| `position_3d_m` | XYZ at the same detection-box centre as `position`, sampled before rounding. This is the visible surface at that pixel and can be an occluder or the background. It differs from the shoulder/hip centre `torso_center_m`. |
+| `right_shoulder_m`, `right_wrist_m` | That person's right shoulder and wrist in the same RGB optical frame (right, down, forward). |
+| `right_reach_m` | Shoulder Z minus wrist Z for that person in that frame. Positive means the wrist is closer along the camera axis. |
+
+An invalid point is `null`. A missing joint makes the difference `null`
+without hiding the other joint. No previous frame or other person fills
+the gap. Set `publish_keypoints` to `full` for all 17 `keypoints_3d_m` on
+`poses` as well. The optional `overlay_img` remains the original 2D video
+with the skeleton and action label. It contains no depth numbers or status.
 
 ### Four output topics, and why it is not one
 
 | topic | format | who consumes it |
 |---|---|---|
-| `{input}/poses` | `data/json` | **lean** per-frame state: action, centre, bbox |
+| `{input}/poses` | `data/json` | per-frame action, centre, bbox and optional metric readings |
 | `{input}/poses/skeleton` | `sensor/pose2d` | the dashboard renderer — **full** keypoints |
 | `{input}/poses/gesture` | `data/json` | wired to `decision_core` — **sparse**, one message per transition |
-| `{input}/poses/overlay_img` | `image/jpeg` | skeleton and optional RGB-D arm readout (`publish_overlay`, off by default) |
+| `{input}/poses/overlay_img` | `image/jpeg` | 2D skeleton and action label (`publish_overlay`, off by default) |
 
 Two of them are `data/json` and that is not an oversight: the format picks the
 renderer, and what separates these two is the **rate**. One publishes every
@@ -3763,7 +3778,7 @@ wired to `decision_core` is a byte of LLM context *on every frame*. 17 keypoints
 useless to a text model anyway, while being exactly what the dashboard wants to
 draw. So the fat payload goes on a topic the LLM does not subscribe to.
 
-Measured on a 640x480 frame, bytes per published message:
+Measured on a 640x480 RGB-only frame, bytes per published message:
 
 | | lean `off` | lean `compact` | lean `full` | skeleton topic |
 |---|---|---|---|---|

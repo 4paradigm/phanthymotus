@@ -1604,6 +1604,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
             depth_sub.callback(msg)
 
         assert send_rgb(1)["depth"]["state"] == "no_depth"
+        assert json.loads(lean.messages[-1])["depth"]["state"] == "no_depth"
         send_depth(2, 1800)
         send_depth(3, 2800)
         result = send_rgb(2)
@@ -1611,44 +1612,28 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         person = result["persons"][0]
         assert len(person["keypoints_3d_m"]) == 17
         assert person["keypoints_3d_m"][5][2] == pytest.approx(1.8)
-        assert "keypoints_3d_m" not in json.loads(lean.messages[-1])["persons"][0]
+        poses = json.loads(lean.messages[-1])
+        assert poses["depth"] == result["depth"]
+        assert poses["timestamp"] == result["timestamp"]
+        first = poses["persons"][0]
+        assert first["position"] == [0, 0]
+        assert first["position_3d_m"] == [0, 0, 1.8]
+        assert "keypoints_3d_m" not in first
         assert send_rgb(4)["depth"]["state"] == "unsynchronized"
         send_depth(5, 0)
         invalid = send_rgb(5)
         assert invalid["depth"]["state"] == "invalid_depth"
+        lean_invalid = json.loads(lean.messages[-1])
+        assert lean_invalid["depth"]["state"] == "invalid_depth"
+        assert "position_3d_m" not in lean_invalid["persons"][0]
         assert "keypoints_3d_m" not in invalid["persons"][0]
         assert len(invalid["persons"][0]["keypoints"]) == 17
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 
 
-def test_arm_readout_requires_one_complete_pair_and_never_joins_two_people():
-    def person(n, shoulder=None, wrist=None):
-        joints = [None] * 17
-        joints[6], joints[10] = shoulder, wrist
-        return {"id": n, "keypoints_3d_m": joints}
-
-    shoulder, wrist = [-.15, -.05, 1.85], [.20, .01, 1.55]
-    frame = {"depth": {"state": "ok"}, "persons": []}
-    readout = pose_plugin.arm_readout
-    assert not readout({"persons": []})  # RGB-only and photos
-    assert readout(frame) == ["3D: no person"]
-    frame["persons"] = [person(1, shoulder), person(2, wrist=wrist)]
-    assert readout(frame) == ["3D: right arm incomplete"]
-    frame["persons"].append(person(3, shoulder, wrist))
-    assert readout(frame) == ["#3  Right arm   XYZ (cm)",
-                              "Shoulder  -15.0  -5.0  185.0",
-                              "Wrist  20.0  1.0  155.0",
-                              "Z shoulder - wrist  +30.0 cm"]
-    frame["persons"] = [person(4, wrist, shoulder)]
-    assert readout(frame)[-1].endswith("-30.0 cm")
-    frame["persons"].append(person(5, wrist, shoulder))
-    assert readout(frame) == ["3D: multiple right arms"]
-    frame["depth"]["state"] = "unsynchronized"
-    assert readout(frame) == ["3D: unsynchronized"]
-
-
-def test_overlay_uses_this_skeleton_and_clears_the_readout_on_a_late_frame(monkeypatch):
+@pytest.mark.parametrize("overlay", [False, True])
+def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkeypatch, overlay):
     import cv2
 
     drawn = []
@@ -1662,29 +1647,98 @@ def test_overlay_uses_this_skeleton_and_clears_the_readout_on_a_late_frame(monke
     rgb = dict(id="head", format="image/jpeg", width=640, height=480,
                K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
     depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
-    plugin, _ = _plugin({"publish_overlay": True})
+    plugin, _ = _plugin({"publish_overlay": overlay, "publish_bbox": False,
+                         "publish_keypoints": "full"})
     plugin.dispatch("pose", dict(action="start", instance_id="demo", input_topics=["/rgb", "/d"],
                                  camera_info={"/rgb": rgb, "/d": depth}))
     try:
         node = plugin._nodes["demo"]
         frame = np.full((480, 640, 3), 128, dtype=np.uint8)
         person = _gesture_person()
-        person["keypoints"][6] = [320, 240, .99]
-        person["keypoints"][10] = [370, 240, .99]
+        person["position"] = [-.5, 0]  # centre of [100, 40, 220, 440]
+        person["keypoints"][6] = [140, 120, .99]
+        person["keypoints"][10] = [200, 240, .99]
         mm = np.full(frame.shape[:2], 1800, dtype="<u2")
-        mm[:, 350:] = 1500
+        mm[:, 190:] = 1500
+        mm[239:242, 159:162] = 1600
         msg = _FakeCompressedImage(zlib.compress(mm.tobytes()))
         msg.header.stamp.sec = 1
         node.subscriptions[1].callback(msg)
         node._publish([person], frame, rgb_ns=1_000_000_000)
-        assert drawn[-4:] == pose_plugin.arm_readout(json.loads(node._pub_skeleton.messages[-1]))
-        assert drawn[-1].endswith("+30.0 cm")
+        record = json.loads(node._pub.messages[-1])["persons"][0]
+        assert list(record)[:3] == ["id", "position", "position_3d_m"]
+        assert record["position"] == [-.5, 0] and "bbox" not in record
+        assert record["position_3d_m"] == [-.512, 0, 1.6]
+        assert record["right_shoulder_m"] == record["keypoints_3d_m"][6] == [-.648, -.432, 1.8]
+        assert record["right_wrist_m"] == record["keypoints_3d_m"][10] == [-.36, 0, 1.5]
+        assert record["right_reach_m"] == .3
         assert np.all(frame == 128)
+        labels = drawn.copy()
         drawn.clear()
         node._publish([person], frame, rgb_ns=2_000_000_000)
-        assert drawn[-1] == "3D: unsynchronized"
-        assert not any("cm" in label for label in drawn)
-        assert len(node._pub_overlay.messages) == 2
+        late = json.loads(node._pub.messages[-1])
+        assert late["depth"]["state"] == "unsynchronized"
+        assert "right_reach_m" not in late["persons"][0]
+        assert "position_3d_m" not in late["persons"][0]
+        if overlay:
+            assert len(node._pub_overlay.messages) == 2
+            assert drawn == labels and labels
+            assert not any("3D" in label or "cm" in label or "XYZ" in label for label in drawn)
+        else:
+            assert not drawn and node._pub_overlay is None
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_poses_keeps_people_separate_and_handles_a_center_hole():
+    rgb = dict(id="head", width=640, height=480, format="image/jpeg",
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
+    plugin, _ = _plugin({"kpt_confidence": .30})
+    plugin.dispatch("pose", dict(action="start", instance_id="pair", input_topics=["/rgb", "/d"],
+                                 camera_info={"/rgb": rgb, "/d": depth}))
+    try:
+        node = plugin._nodes["pair"]
+        people = [_gesture_person(7), _gesture_person(8)]
+        people[0]["position"] = [-.5, 0]
+        people[1].update(box=[420, 40, 540, 440], position=[.5, 0])
+        people[0]["keypoints"][6] = [140, 120, .99]
+        people[0]["keypoints"][10] = [150, 210, .299]  # rounds to .30 on the 2D wire
+        people[1]["keypoints"][10] = [509.49, 220, .99]
+        mm = np.full((480, 640), 1800, dtype="<u2")
+        mm[:, 320:] = 1500
+        mm[240, 160] = 0
+        mm[220, 510] = 0  # 509.49 must sample x=509, not round(509.5)
+        msg = _FakeCompressedImage(zlib.compress(mm.tobytes()))
+        msg.header.stamp.sec = 1
+        node.subscriptions[1].callback(msg)
+        node._publish(people, np.zeros((480, 640, 3), np.uint8), rgb_ns=1_000_000_000)
+        a, b = json.loads(node._pub.messages[-1])["persons"]
+        sk = json.loads(node._pub_skeleton.messages[-1])["persons"]
+        assert sk[0]["keypoints"][10][2] == .30
+        assert sk[1]["keypoints"][10][0] == 509.5
+        assert (a["id"], b["id"]) == (7, 8)
+        assert a["position_3d_m"] is None and b["position_3d_m"] == [.48, 0, 1.5]
+        assert a["right_wrist_m"] is None and b["right_shoulder_m"] is None
+        assert a["right_shoulder_m"][2] == 1.8 and b["right_wrist_m"][2] == 1.5
+        assert a["right_reach_m"] is None and b["right_reach_m"] is None
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_missing_declarations_are_visible_in_poses_and_keep_2d():
+    plugin, _ = _plugin({"depth_registered": True})
+    args = dict(instance_id="head", input_topics=["/camera/rgb", "/camera/depth"])
+    try:
+        plugin.dispatch("pose", dict(args, action="start"))
+        node = _feed(plugin, "head")
+        poses = json.loads(node._pub.messages[-1])
+        assert poses["depth"]["state"] == "missing_camera_info"
+        person = poses["persons"][0]
+        assert person["position"] == [0, 0]
+        assert "position_3d_m" not in person and "right_wrist_m" not in person
+        node.publish_persons([_gesture_person()])
+        assert "depth" not in json.loads(node._pub.messages[-1])
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 
@@ -1699,7 +1753,9 @@ def test_depth_rewire_requires_stop_and_does_not_leak_into_another_instance():
         assert plugin.dispatch("pose", changed)["state"] == "error"
         info_a = plugin.dispatch("pose", dict(action="info", instance_id="a"))
         info_b = plugin.dispatch("pose", dict(action="info", instance_id="b"))
-        assert info_a["depth_calibration"] == "unregistered"
+        assert info_a["depth_calibration"] == "missing_camera_info"
+        assert "camera_info" in info_a["depth_note"]
+        assert "depth_note" not in info_b
         assert [t["topic"] for t in info_a["topic_in"]] == ["/a/rgb", "/a/depth"]
         assert [t["topic"] for t in info_b["topic_in"]] == ["/b/rgb"]
         assert "depth_calibration" not in info_b
@@ -1730,7 +1786,7 @@ def test_repeated_start_cannot_silently_change_calibration_on_the_same_topics():
 
     try:
         plugin.dispatch("pose", args)
-        assert info()["depth_calibration"] == "unregistered"
+        assert info()["depth_calibration"] == "missing_camera_info"
         reject(full)  # the camera was still warming up on the first start
         assert "camera_info" not in info()
         plugin.dispatch("pose", dict(action="stop", instance_id="head"))
@@ -1860,6 +1916,97 @@ def test_loading_info_finds_saved_rgb_in_depth_first_wiring(monkeypatch, during_
     finally:
         release.set()
         plugin.dispatch("pose", {"action": "stop"})
+
+
+@pytest.mark.parametrize("method, topic_index", [("__init__", 0), ("create_subscription", 1)])
+def test_cold_start_failure_is_local_and_retryable(monkeypatch, method, topic_index):
+    plugin, executor = _plugin()
+    plugin._model = None
+    release = threading.Event()
+
+    def load():
+        assert release.wait(timeout=5)
+        plugin._model = _FakeModel()
+
+    def request(action, key):
+        return plugin.dispatch("pose", dict(action=action, instance_id=key,
+                                            input_topic=f"/{key}/rgb"))
+
+    monkeypatch.setattr(plugin, "_ensure_model", load)
+    try:
+        with monkeypatch.context() as patch:
+            node = pose_plugin._PoseNode
+            original = getattr(node, method)
+
+            def unavailable(self, *args, **kwargs):
+                if args[topic_index] == "/bad/rgb":
+                    raise RuntimeError("camera unavailable")
+                return original(self, *args, **kwargs)
+
+            patch.setattr(node, method, unavailable)
+            assert request("start", "bad")["state"] == "loading"
+            assert request("start", "good")["state"] == "loading"
+            release.set()
+            assert _wait_until(lambda: not plugin._model_loading, timeout=3)
+
+        assert plugin._model_load_error is None
+        assert request("info", "good")["state"] == "running"
+        good = plugin._nodes["good"]
+        assert executor.nodes == [good]
+        assert set(plugin._camera_inputs) == {"good"}
+        info = request("info", "bad")
+        assert info["state"] == "error" and "camera unavailable" in info["desc"]
+        assert "Engine" not in info["desc"]
+        assert request("start", "bad")["state"] == "running"
+        assert request("info", "bad")["state"] == "running"
+        assert plugin._nodes["good"] is good and len(executor.nodes) == 2
+    finally:
+        release.set()
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_duplicate_start_during_depth_subscription_cannot_claim_a_partial_node(monkeypatch):
+    plugin, executor = _plugin()
+    args = dict(action="start", instance_id="head", input_topics=["/rgb", "/depth"])
+    node = pose_plugin._PoseNode
+    original = node.create_subscription
+    statuses = []
+
+    def fail_depth(self, message_type, topic, *rest):
+        if topic == "/depth":
+            statuses.append(plugin.dispatch("pose", args)["state"])
+            statuses.append(plugin.dispatch("pose", dict(args, action="info"))["state"])
+            raise RuntimeError("depth unavailable")
+        return original(self, message_type, topic, *rest)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(node, "create_subscription", fail_depth)
+            with pytest.raises(RuntimeError, match="depth unavailable"):
+                plugin.dispatch("pose", args)
+        assert statuses == ["loading", "loading"]
+        assert not executor.nodes and not plugin._camera_inputs
+        assert plugin.dispatch("pose", args)["state"] == "running"
+        assert len(plugin._nodes["head"].subscriptions) == 2
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_cold_start_engine_failure_still_reports_the_shared_error(monkeypatch):
+    plugin, executor = _plugin()
+    plugin._model = None
+
+    def fail_load():
+        raise RuntimeError("incompatible engine")
+
+    monkeypatch.setattr(plugin, "_ensure_model", fail_load)
+    args = dict(action="start", instance_id="head", input_topic="/head/rgb")
+    assert plugin.dispatch("pose", args)["state"] == "loading"
+    assert _wait_until(lambda: not plugin._model_loading, timeout=3)
+    assert not plugin._camera_inputs and not executor.nodes
+    info = plugin.dispatch("pose", dict(action="info", instance_id="head"))
+    assert info["state"] == "error" and "Engine load failed: incompatible engine" in info["desc"]
+    assert plugin.dispatch("pose", args)["state"] == "error"
 
 
 def test_overlay_port_is_local_to_the_selected_pose_instance():
