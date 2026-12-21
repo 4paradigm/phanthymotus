@@ -97,7 +97,7 @@ from plugins.hand_runtime import (
     merged_keypoint_names,
     merged_skeleton,
 )
-from plugins.vision_runtime import COCO_KEYPOINTS, COCO_SKELETON, N_KEYPOINTS
+from plugins.vision_runtime import COCO_INDEX, COCO_KEYPOINTS, COCO_SKELETON, N_KEYPOINTS
 
 log = logging.getLogger(__name__)
 
@@ -315,7 +315,7 @@ TOOLS = [
                 "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "title": "Person detection threshold", "description": "Lower finds more people and more false ones.", "default": 0.4, "scope": "instance"},
                 "fps": {"type": "integer", "minimum": 1, "title": "Frames per second", "description": "How often to look. Below 12 the action model gets too few frames to judge movement, and `info` will say so.", "default": 12, "scope": "instance"},
                 "max_persons": {"type": "integer", "minimum": 1, "title": "Max people per frame", "description": "Most confident first when there are more.", "default": 5, "scope": "instance"},
-                "publish_overlay": {"type": "boolean", "title": "Draw skeleton on the video", "description": "Publishes a second video stream with the skeleton drawn on it. Costs a draw and a JPEG encode per frame, so it is off unless you want to watch or record it.", "default": False, "scope": "instance"},
+                "publish_overlay": {"type": "boolean", "title": "Draw skeleton on the video", "description": "Publishes a second video stream with the skeleton and, for RGB-D, right arm coordinates and Z difference in cm. Costs a draw and a JPEG encode per frame.", "default": False, "scope": "instance"},
 
                 # ── advanced: what gets published ───────────────────────────
                 "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "The agent's stream is text the model reads every frame, and a skeleton means nothing to it. The dashboard gets the full skeleton on its own topic either way.", "default": "off", "scope": "instance", "advanced": True},
@@ -841,7 +841,7 @@ class _PoseNode(Node):
             self._publish_gesture_events_for(persons, payload["timestamp"])
 
         if self._pub_overlay is not None and frame is not None:
-            self._publish_overlay_frame(persons, frame)
+            self._publish_overlay_frame(persons, frame, skeleton)
 
     def _publish_gesture_events_for(self, persons: list, now: float) -> None:
         """Emit whatever transitions this frame caused, if anything.
@@ -870,13 +870,14 @@ class _PoseNode(Node):
                      event.get("track"))
         del self._recent_gestures[:-10]
 
-    def _publish_overlay_frame(self, persons: list, frame) -> None:
+    def _publish_overlay_frame(self, persons: list, frame, skeleton: dict) -> None:
         try:
             import cv2
 
             canvas = frame.copy()
             draw_skeleton(canvas, persons, self._kpt_confidence,
                           with_hands=self._hand_channel is not None)
+            draw_arm_readout(canvas, arm_readout(skeleton))
             ok, buffer = cv2.imencode(".jpg", canvas,
                                       [int(cv2.IMWRITE_JPEG_QUALITY), 80])
             if not ok:
@@ -949,6 +950,50 @@ def overlay_label(verdict: dict, hand_gestures: Optional[dict] = None) -> str:
     # and had done since the separator was introduced. Nothing logged it,
     # because nothing was wrong anywhere except on the picture.
     return " | ".join(parts) if parts else "unknown"
+
+
+def arm_readout(skeleton: dict) -> list[str]:
+    """Use only the metric joints published for this frame. Never guess between people."""
+    depth = skeleton.get("depth")
+    if not depth:
+        return []
+    if depth["state"] != "ok":
+        return [f"3D: {depth['state']}"]
+    if not skeleton["persons"]:
+        return ["3D: no person"]
+    lines = []
+    for person in skeleton["persons"]:
+        xyz = person["keypoints_3d_m"]
+        shoulder, wrist = xyz[COCO_INDEX["right_shoulder"]], xyz[COCO_INDEX["right_wrist"]]
+        if shoulder is None or wrist is None:
+            continue
+        if lines:
+            return ["3D: multiple right arms"]
+        lines = [f"#{person['id']}  Right arm   XYZ (cm)"]
+        for label, point in (("Shoulder", shoulder), ("Wrist", wrist)):
+            lines.append(label + "  " + "  ".join(f"{v * 100:.1f}" for v in point))
+        lines.append(f"Z shoulder - wrist  {(shoulder[2] - wrist[2]) * 100:+.1f} cm")
+    return lines or ["3D: right arm incomplete"]
+
+
+def draw_arm_readout(canvas, lines: list[str]) -> None:
+    """Draw on the existing optional JPEG, leaving the input and 2D-only view intact."""
+    if not lines:
+        return
+    import cv2
+
+    height, width = canvas.shape[:2]
+    # Scale the caption with the picture so it stays legible in the monitor tile.
+    longest = max(map(len, lines))
+    scale = min(height / 670, width / max(950, 25 * longest))
+    step = max(1, round(38 * scale))
+    pad = max(1, step // 3)
+    stroke = max(1, round(2 * scale))
+    canvas[:len(lines) * step + pad, :int(20 * longest * scale) + 2 * pad] //= 4
+    for i, line in enumerate(lines):
+        colour = (150, 245, 180) if i == 3 else (245, 245, 245)
+        cv2.putText(canvas, line, (pad, (i + 1) * step - pad // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, scale, colour, stroke, cv2.LINE_AA)
 
 
 def draw_skeleton(canvas, persons: list, kpt_confidence: float,

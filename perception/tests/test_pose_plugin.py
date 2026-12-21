@@ -1622,6 +1622,73 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         plugin.dispatch("pose", {"action": "stop"})
 
 
+def test_arm_readout_requires_one_complete_pair_and_never_joins_two_people():
+    def person(n, shoulder=None, wrist=None):
+        joints = [None] * 17
+        joints[6], joints[10] = shoulder, wrist
+        return {"id": n, "keypoints_3d_m": joints}
+
+    shoulder, wrist = [-.15, -.05, 1.85], [.20, .01, 1.55]
+    frame = {"depth": {"state": "ok"}, "persons": []}
+    readout = pose_plugin.arm_readout
+    assert not readout({"persons": []})  # RGB-only and photos
+    assert readout(frame) == ["3D: no person"]
+    frame["persons"] = [person(1, shoulder), person(2, wrist=wrist)]
+    assert readout(frame) == ["3D: right arm incomplete"]
+    frame["persons"].append(person(3, shoulder, wrist))
+    assert readout(frame) == ["#3  Right arm   XYZ (cm)",
+                              "Shoulder  -15.0  -5.0  185.0",
+                              "Wrist  20.0  1.0  155.0",
+                              "Z shoulder - wrist  +30.0 cm"]
+    frame["persons"] = [person(4, wrist, shoulder)]
+    assert readout(frame)[-1].endswith("-30.0 cm")
+    frame["persons"].append(person(5, wrist, shoulder))
+    assert readout(frame) == ["3D: multiple right arms"]
+    frame["depth"]["state"] = "unsynchronized"
+    assert readout(frame) == ["3D: unsynchronized"]
+
+
+def test_overlay_uses_this_skeleton_and_clears_the_readout_on_a_late_frame(monkeypatch):
+    import cv2
+
+    drawn = []
+    put_text = cv2.putText
+
+    def capture(canvas, label, *args):
+        drawn.append(label)
+        return put_text(canvas, label, *args)
+
+    monkeypatch.setattr(cv2, "putText", capture)
+    rgb = dict(id="head", format="image/jpeg", width=640, height=480,
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
+    plugin, _ = _plugin({"publish_overlay": True})
+    plugin.dispatch("pose", dict(action="start", instance_id="demo", input_topics=["/rgb", "/d"],
+                                 camera_info={"/rgb": rgb, "/d": depth}))
+    try:
+        node = plugin._nodes["demo"]
+        frame = np.full((480, 640, 3), 128, dtype=np.uint8)
+        person = _gesture_person()
+        person["keypoints"][6] = [320, 240, .99]
+        person["keypoints"][10] = [370, 240, .99]
+        mm = np.full(frame.shape[:2], 1800, dtype="<u2")
+        mm[:, 350:] = 1500
+        msg = _FakeCompressedImage(zlib.compress(mm.tobytes()))
+        msg.header.stamp.sec = 1
+        node.subscriptions[1].callback(msg)
+        node._publish([person], frame, rgb_ns=1_000_000_000)
+        assert drawn[-4:] == pose_plugin.arm_readout(json.loads(node._pub_skeleton.messages[-1]))
+        assert drawn[-1].endswith("+30.0 cm")
+        assert np.all(frame == 128)
+        drawn.clear()
+        node._publish([person], frame, rgb_ns=2_000_000_000)
+        assert drawn[-1] == "3D: unsynchronized"
+        assert not any("cm" in label for label in drawn)
+        assert len(node._pub_overlay.messages) == 2
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
 def test_depth_rewire_requires_stop_and_does_not_leak_into_another_instance():
     plugin, _ = _plugin()
     try:

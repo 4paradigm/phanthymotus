@@ -3725,6 +3725,16 @@ if skeleton.get("depth", {}).get("state") == "ok":
             print("Right arm reach (m)", shoulder[2] - wrist[2])
 ```
 
+To see the same measurements in the native monitor, enable **Draw skeleton
+on the video** (`publish_overlay`) on the RGB-D pose instance and open
+`{input}/poses/overlay_img`. The JPEG includes the right shoulder and wrist
+XYZ in **centimetres** and their signed Z difference, labelled with the
+person's track number. The skeleton message keeps its original metre units.
+Only one person with both valid joints may supply the readout. If nobody
+qualifies, several qualify, or depth is unavailable, the new frame shows a
+status in place of the numbers. A stopped stream can leave the last image
+visible, so verify that the video is updating. RGB-only overlays stay 2D.
+
 ### Four output topics, and why it is not one
 
 | topic | format | who consumes it |
@@ -3732,7 +3742,7 @@ if skeleton.get("depth", {}).get("state") == "ok":
 | `{input}/poses` | `data/json` | **lean** per-frame state: action, centre, bbox |
 | `{input}/poses/skeleton` | `sensor/pose2d` | the dashboard renderer — **full** keypoints |
 | `{input}/poses/gesture` | `data/json` | wired to `decision_core` — **sparse**, one message per transition |
-| `{input}/poses/overlay_img` | `image/jpeg` | skeleton drawn on the frame (`publish_overlay`, off by default) |
+| `{input}/poses/overlay_img` | `image/jpeg` | skeleton and optional RGB-D arm readout (`publish_overlay`, off by default) |
 
 Two of them are `data/json` and that is not an oversight: the format picks the
 renderer, and what separates these two is the **rate**. One publishes every
