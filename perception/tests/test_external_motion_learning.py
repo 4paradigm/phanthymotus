@@ -359,3 +359,70 @@ def test_learned_linear_scale_persists_across_stationary_periods_with_fixed_atti
         learner.add(start, start + 500_000_000, [(np.zeros(6), .5, None, True)], np.eye(4))
     assert learner.info()['scale'][0] == pytest.approx(1.7, abs=0.02)
     assert learner.corrected_velocity(np.array([0.3, 0., 0., 0., 0., 0.]))[0] == pytest.approx(0.51, abs=0.01)
+
+
+@pytest.mark.parametrize("fixed_attitude", [True, False])
+def test_ragged_window_with_visual_gap_converges_and_solves_fast(fixed_attitude):
+    rng = np.random.default_rng(19)
+    true_scale = np.array([1.22, .88, 1.0, 1.0 if fixed_attitude else 1.11,
+                           1.0 if fixed_attitude else .92, 1.0 if fixed_attitude else 1.08])
+    true_bias = np.array([.025, -.018, 0.0, 0.0 if fixed_attitude else -.02,
+                          0.0 if fixed_attitude else .015, 0.0 if fixed_attitude else -.025])
+    learner = ExternalMotionLearner(enabled=True)
+    stamp = 0
+    # 33 intervals in a ~10 s sliding window: one 2.4 s visual gap (48 steps at 20 Hz)
+    # alongside normal 5 Hz visual intervals (4 steps at 20 Hz).
+    for idx in range(33):
+        n_pieces = 48 if idx == 6 else 4
+        dt = .05
+        pieces = []
+        target = np.eye(4)
+        base_vel = rng.uniform([-1.0, -.8, 0., 0., 0., -.9], [1.0, .8, 0., 0., 0., .9])
+        if not fixed_attitude:
+            base_vel[2:5] = rng.uniform(-.8, .8, 3)
+        for _ in range(n_pieces):
+            vel = base_vel + rng.uniform(-.1, .1, 6)
+            if fixed_attitude:
+                vel[2:5] = 0.0
+            pieces.append((vel, dt, None, fixed_attitude))
+            eff = true_scale * vel + true_bias
+            if fixed_attitude:
+                eff[3:] = vel[3:]
+            target = target @ se3_exp(eff * dt)
+        end = stamp + round(n_pieces * dt * 1e9)
+        learner.add(stamp, end, pieces, target)
+        stamp = end
+
+    info = learner.info()
+    assert info['rank'] >= (4 if fixed_attitude else 10)
+    np.testing.assert_allclose(info['scale'][:2], true_scale[:2], atol=.01)
+    np.testing.assert_allclose(info['bias'][:2], true_bias[:2], atol=.01)
+    if fixed_attitude:
+        np.testing.assert_allclose(info['scale'][3:], 1.0, atol=1e-10)
+        np.testing.assert_allclose(info['bias'][3:], 0.0, atol=1e-10)
+    else:
+        np.testing.assert_allclose(info['scale'][3:], true_scale[3:], atol=.01)
+        np.testing.assert_allclose(info['bias'][3:], true_bias[3:], atol=.01)
+    # Compacted active-step + precomputed linear operator must keep solve time low
+    # even with a 48-step visual gap in the sliding window.
+    assert info['solve_ms'] < 50.0
+
+
+def test_info_cache_reflects_in_place_parameter_mutation_and_window_digest_tracks_changes():
+    learner = ExternalMotionLearner(enabled=True)
+    initial_scale = learner.info()['scale']
+    assert initial_scale == [1.0] * 6
+    learner.parameters[0] = np.log(1.5)
+    assert learner.info()['scale'][0] == pytest.approx(1.5)
+    assert learner.corrected_velocity(np.array([2., 0., 0., 0., 0., 0.]))[0] == pytest.approx(3.0)
+
+    digest0 = learner.window_digest()
+    v = np.array([.4, 0., 0., 0., 0., 0.])
+    learner.add(0, 200_000_000, [(v, .2, None, True)], se3_exp(v * .2))
+    digest1 = learner.window_digest()
+    assert digest1 != digest0
+    cp = learner.checkpoint()
+    assert cp.window_digest() == digest1
+    learner.add(200_000_000, 400_000_000, [(v, .2, None, True)], se3_exp(v * .2))
+    assert learner.window_digest() != digest1
+    assert cp.window_digest() == digest1

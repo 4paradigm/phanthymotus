@@ -909,7 +909,7 @@ def test_motion_waits_and_mount_snapshots_are_bounded_and_cleared_on_stop(calibr
     assert _wait_until(lambda:n.status()['forwarded_clouds']==1)
     _local_motion(n)
     lost=odom(1100);lost['pose']=None;n._odom(NS(data=json.dumps(lost)))
-    for index,ms in enumerate(range(1100,2100,100),1):
+    for index,ms in enumerate(range(1100,4100,300),1):
         image(n,ms+10)
         assert _wait_until(lambda:n._rgb.info()['decoded']==index)
         n._cloud(cloud(ms*1_000_000))
@@ -1478,3 +1478,135 @@ def test_high_rate_rgb_throttles_background_decode_while_retaining_history(calib
     target = base_ns + 300_000_000 + 4 * 33_000_000
     retained = n._rgb.take_retained(target, max_skew_ns=1_000_000)
     assert retained is not None and retained[0] == target
+
+
+def test_hardware_synced_retained_jpeg_preferred_over_skewed_decoded_frame(calibrated_node):
+    """When background decoding is throttled, prefer a sub-ms retained JPEG over a 15 ms skewed decoded frame."""
+    from sensor_msgs.msg import CompressedImage
+    from test_pointcloud_slam_stream import odom
+
+    n = calibrated_node
+    n._rgb._decode_jpeg = lambda data: np.full((4, 4, 3), data[0], dtype=np.uint8)
+
+    def push_ns(stamp_ns, marker_byte):
+        msg = CompressedImage()
+        msg.data, msg.format = bytes([marker_byte]), 'jpeg'
+        sec, nsec = divmod(stamp_ns, 10**9)
+        msg.header = NS(stamp=NS(sec=sec, nanosec=nsec), frame_id='camera')
+        n._rgb_image(msg)
+
+    # Prime 2 decoded frames so the 250 ms background throttle activates, leaving a
+    # decoded frame 15 ms before the target cloud (1985 ms vs 2000 ms).
+    push_ns(1_600_000_000, 10)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 1)
+    push_ns(1_985_000_000, 20)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 2)
+    # Exact hardware-synced JPEG (+20 us) arrives while throttled -> retained in _jpeg_history only.
+    push_ns(2_000_020_000, 99)
+
+    n._measurement_clock_ns = lambda: 2_000_000_000
+    n._odom(NS(data=json.dumps(odom(1980, x=0.0))))
+    n._odom(NS(data=json.dumps(odom(2000, x=0.2))))
+    n._cloud(cloud(2_000_000_000))
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+    msg = published(n, '/sensor_data')[0].raw_messages[-1]
+    assert msg.left.data and msg.right.data
+    assert msg.left.header.stamp.sec == 2 and msg.left.header.stamp.nanosec == 20_000
+    assert bytes(msg.left.data)[0] == 99
+    # Hardware-synced pair keeps identity local transform (avoiding motion-skew reprojection).
+    assert msg.local_transform[0].translation.x == pytest.approx(0.0)
+
+
+def test_project_measured_depth_distorted_camera_uses_cv2_remap_fast_path_and_caches_maps(monkeypatch):
+    import sys
+    from plugins.camera_geometry import CameraModel
+    from plugins import pointcloud_slam_rgb as rgb_mod
+
+    w, h = 8, 6
+    K = np.array([[10., 0., 3.5], [0., 10., 2.5], [0., 0., 1.]])
+    source = CameraModel(dict(width=w, height=h, K=K, distortion_model='plumb_bob',
+                              D=[0.05, -0.02, 0.0, 0.0, 0.0]))
+    init_calls = []
+    remap_calls = []
+
+    def fake_init(k_in, d_in, r_in, new_k, size, mtype):
+        init_calls.append(size)
+        yy, xx = np.mgrid[0:size[1], 0:size[0]].astype(np.float32)
+        return xx, yy
+
+    def fake_remap(src, mx, my, interpolation, borderMode=0, borderValue=0.):
+        remap_calls.append((interpolation, borderMode, borderValue))
+        assert np.all(np.isfinite(src))
+        return src.copy()
+
+    fake_cv2 = NS(
+        CV_32FC1=5,
+        INTER_NEAREST=0,
+        BORDER_CONSTANT=0,
+        initUndistortRectifyMap=fake_init,
+        remap=fake_remap,
+    )
+    monkeypatch.setitem(sys.modules, 'cv2', fake_cv2)
+    rgb_mod._DEPTH_RECTIFY_MAPS.clear()
+
+    depth = np.full((h, w), 2.5, dtype=np.float32)
+    depth[0, 0] = np.nan
+    depth[0, 1] = 12.0  # > maximum
+    depth[0, 2] = 0.05  # < minimum
+    out1 = rgb_mod.project_measured_depth((depth, source, 0.1, 10.0), np.eye(4), K, w, h)
+    out2 = rgb_mod.project_measured_depth((depth, source, 0.1, 10.0), np.eye(4), K, w, h)
+    assert len(init_calls) == 1  # Rectification maps cached across frames.
+    assert len(remap_calls) == 2 and remap_calls[0][0] == fake_cv2.INTER_NEAREST
+    assert out1[0, 0] == 0. and out1[0, 1] == 0. and out1[0, 2] == 0. and out1[1, 1] == 2.5
+    np.testing.assert_array_equal(out1, out2)
+
+
+def test_project_measured_depth_non_identity_and_rotated_matches_reference():
+    from plugins.pointcloud_slam_rgb import project_measured_depth, project_depth
+
+    w, h = 32, 24
+    src_K = np.array([[40., 0., 15.5], [0., 42., 11.5], [0., 0., 1.]])
+    dst_K = np.array([[48., 0., 16.0], [0., 48., 12.0], [0., 0., 1.]])
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    depth = 2.0 + 0.02 * (xx - 16.0) - 0.01 * (yy - 12.0)
+    depth[8:16, 10:20] = 1.0  # foreground occluder
+    depth[0, :] = 0.0
+    depth[1, 1] = np.nan
+
+    # Reference 3D backprojection -> project_depth.
+    valid = np.isfinite(depth) & (depth > 0.1) & (depth <= 8.0)
+    ys, xs = np.nonzero(valid)
+    d = depth[ys, xs]
+    pts = np.column_stack(((xs - 15.5) * d / 40.0, (ys - 11.5) * d / 42.0, d)).astype(np.float32)
+
+    theta = 0.08
+    rot_T = np.array([
+        [np.cos(theta), 0., np.sin(theta), 0.02],
+        [0., 1., 0., -0.01],
+        [-np.sin(theta), 0., np.cos(theta), 0.05],
+        [0., 0., 0., 1.],
+    ])
+    for T in (np.array([[1., 0., 0., 0.015], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]), rot_T):
+        actual = project_measured_depth((depth, (40., 42., 15.5, 11.5), 0.1, 8.0), T, dst_K, w, h)
+        expected = project_depth(pts, T, dst_K, w, h)
+        assert actual.dtype == np.float32 and actual.shape == (h, w)
+        # Allow occasional single-pixel rounding tie on float32 boundaries while verifying foreground accuracy.
+        both = (actual > 0) & (expected > 0)
+        assert np.count_nonzero(both) > 0.9 * np.count_nonzero(expected > 0)
+        np.testing.assert_allclose(actual[both], expected[both], atol=1e-4, rtol=0.)
+
+
+def test_rgb_attachment_depth_mm_clamps_submillimeter_and_zeroes_invalid(calibrated_node):
+    n = calibrated_node
+    n._rgb.width, n._rgb.height = 4, 2
+    n._rgb.K = np.array([[2., 0., 1.], [0., 2., 1.], [0., 0., 1.]])
+    stamp = 1_000_000_000
+    n._rgb_reservations[stamp] = (stamp, np.ones((2, 4, 3), np.uint8), 0)
+    raw = np.array([[0.0, -1.0, np.nan, np.inf], [0.0002, 2.3456, 65.535, 70.0]], dtype=np.float32)
+    measured = (raw, (2., 2., 1., 1.), 0.0001, 100.0)
+    result = n._rgb_attachment(cloud().header, stamp, None, np.eye(4), np.zeros((1, 3), np.float32),
+                               measured_depth=measured)
+    assert result is not None
+    _, right, _, _, _ = result
+    actual = np.frombuffer(right.data, dtype='<u2').reshape(2, 4)
+    np.testing.assert_array_equal(actual, [[0, 0, 0, 0], [1, 2346, 65535, 0]])

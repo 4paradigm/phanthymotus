@@ -175,21 +175,23 @@ def test_native_estimator_parameters_only_enable_imu_when_requested():
 
 
 @pytest.mark.parametrize('spawn_error', [False, True])
-def test_session_buffers_imu_bursts_without_expanding_image_queues(monkeypatch, spawn_error):
+@pytest.mark.parametrize('with_mount', [False, True])
+def test_session_buffers_imu_bursts_without_expanding_image_queues(monkeypatch, spawn_error, with_mount):
     import sys
     from types import SimpleNamespace as NS
     from plugins import rgbd_odometry_runtime as runtime
     from vision_stubs import _FakeExecutor, _FakeNode
     monkeypatch.setattr(sys.modules['std_msgs.msg'], 'String', lambda **kw: NS(**kw))
     owned = []
-    def single_executor(*, context):
-        executor = _FakeExecutor(); executor.context = context; executor.closed = False
+    def multi_executor(*, num_threads=None, context=None):
+        executor = _FakeExecutor(); executor.context = context; executor.num_threads = num_threads
+        executor.closed = False
         def shutdown(**kw): executor.closed = True
         executor.shutdown = shutdown
         owned.append(executor)
         return executor
     monkeypatch.setattr(_FakeNode, 'context', object(), raising=False)
-    monkeypatch.setattr(sys.modules['rclpy.executors'], 'SingleThreadedExecutor', single_executor)
+    monkeypatch.setattr(sys.modules['rclpy.executors'], 'MultiThreadedExecutor', multi_executor)
     sensor_qos = object()
     monkeypatch.setattr(sys.modules['rclpy.qos'], 'qos_profile_sensor_data', sensor_qos, raising=False)
     monkeypatch.setattr(sys.modules['sensor_msgs.msg'], 'Imu', object, raising=False)
@@ -210,6 +212,8 @@ def test_session_buffers_imu_bursts_without_expanding_image_queues(monkeypatch, 
     monkeypatch.setattr(runtime.threading, 'Thread', lambda **kw: NS(start=lambda: None, join=lambda **kw: None, is_alive=lambda: False))
     calibration = dict(frame_id='optical', clock_id='capture-clock', K=np.eye(3),
                        color_topic='/rgb', depth_topic='/depth', imu_topic='/motion')
+    if with_mount:
+        calibration['body_mount'] = dict(topic='/body_mount', parent_frame='body', child_frame='optical')
     shared = _FakeExecutor()
     if spawn_error:
         with pytest.raises(RuntimeError, match='spawn failed'):
@@ -219,13 +223,17 @@ def test_session_buffers_imu_bursts_without_expanding_image_queues(monkeypatch, 
     obj = runtime.RgbdSession(calibration, shared, '/out')
     try:
         assert len(owned) == 1 and obj.executor is owned[0]
+        assert obj.executor.num_threads == (3 if with_mount else 2)
         assert obj.executor.context is obj.node.context and not shared.nodes
         qos = {s.topic: s.qos for s in obj.node.subscriptions}
-        assert qos['/motion'].depth == 100
+        assert qos['/motion'].depth == runtime.IMU_QOS_DEPTH == 32
         assert qos['/motion'].reliability == 'best_effort'
         assert qos['/rgb'] is sensor_qos and qos['/depth'] is sensor_qos
         groups = {s.topic: s.callback_group for s in obj.node.subscriptions}
-        assert groups['/motion'] is not None and groups['/rgb'] is None
+        assert groups['/motion'] is obj.imu_callback_group and groups['/rgb'] is None
+        if with_mount:
+            assert groups['/body_mount'] is obj.mount_callback_group
+            assert groups['/body_mount'] is not groups['/motion']
     finally:
         obj.close()
     assert owned[0].closed and not owned[0].nodes
@@ -243,17 +251,20 @@ def test_private_callback_worker_stops_before_node_and_executor_cleanup():
     obj.directory = tempfile.TemporaryDirectory(); obj.segment = 'run'
     entered = threading.Event(); events = []
     def spin_once(timeout_sec): entered.set(); obj.stop_event.wait(.01)
+    def shutdown(**kw):
+        assert not obj.spin_worker.is_alive()
+        events.append('shutdown')
     def destroy():
         assert not obj.spin_worker.is_alive()
         events.append('destroy')
     obj.node = NS(destroy_node=destroy)
     obj.executor = NS(spin_once=spin_once, remove_node=lambda n: events.append('remove'),
-                      shutdown=lambda **kw: events.append('shutdown'))
+                      shutdown=shutdown)
     obj.spin_worker = threading.Thread(target=obj._spin)
     obj.spin_worker.start()
     assert entered.wait(1)
     obj.close()
-    assert events == ['remove', 'destroy', 'shutdown']
+    assert events == ['remove', 'shutdown', 'destroy']
 
 
 def test_private_callback_failure_retires_estimator():

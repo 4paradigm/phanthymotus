@@ -214,8 +214,13 @@ def mapping_parameters(database_path, namespace, settings):
         'DbSqlite3/JournalMode': '0', 'DbSqlite3/Synchronous': '1'}
     if settings.get('rgb_input') is not None or settings.get('scan_origin_recovery'):
         # A native envelope always contains the scan, with optional images.
+        # Bound RTAB-Map's ROS subscription queue to match the gateway's
+        # in-flight pacing so stale scans cannot build a multi-second backlog.
         parameters.update(subscribe_sensor_data=True, subscribe_scan_cloud=False,
-                          qos_sensor_data=1, motus_visual_recovery=True,
+                          qos_sensor_data=1,
+                          topic_queue_size=min(settings['max_pending'], 2),
+                          sync_queue_size=min(settings['max_pending'], 4),
+                          motus_visual_recovery=True,
                           motus_preview_max_points=int(settings.get('preview_max_points', DEFAULT_PREVIEW_POINTS)),
                           motus_preview_interval=float(settings.get('preview_interval_s', 1.)))
     if settings.get('rgb_input') is not None:

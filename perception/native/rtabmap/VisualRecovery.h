@@ -32,7 +32,7 @@ public:
     explicit VisualRecovery(const rtabmap::ParametersMap & parameters, bool rgbdImageRecovery=false):
         neighborIcp_(parameters), state_(External), missing_(false), waiting_(false), aligned_(false),
         localizationMode_(false), relocalizations_(0), visualInliers_(0), imageMode_(false), initialized_(false),
-        recoveryNode_(0), recoveryAnchor_(0), recoveryInliers_(0), rgbdImageRecovery_(rgbdImageRecovery)
+        rgbdImageRecovery_(rgbdImageRecovery), recoveryNode_(0), recoveryAnchor_(0), recoveryInliers_(0)
     {
         auto p=parameters;
         p["Reg/Strategy"]="0"; // OdometryF2M visual geometry, not scan-only ICP.
@@ -218,6 +218,7 @@ public:
                 lastAcceptedExternalRun_=externalRun;
                 previousExternal_=external;
                 previousExternalStamp_=data.stamp();
+                rememberExternalAnchor(map,data.stamp(),external);
                 initialized_=true;
                 externalOrigin_=origin;
                 return true;
@@ -228,6 +229,8 @@ public:
         const double outageAge=data.stamp()-chassisOutageStart_;
         const bool recentOutage=chassisOutageStart_>0. && outageAge>=0. && outageAge<=2.;
         const bool witnessedRun=externalRun && externalRun==externalRun_;
+        const bool resumedChassisRun=!witnessedRun && !chassis.empty() && sameOrigin &&
+            externalRun && lastAcceptedExternalRun_ && externalRun==lastAcceptedExternalRun_;
         // Dense verified poses can keep arriving between sparse native scans.
         // Keep the aligned run across a short scan outage, measured from its
         // last accepted external pose. A declared origin alone is weaker.
@@ -236,15 +239,18 @@ public:
         // pose; allow the sparse native scan cadence on top of that bound.
         const bool witnessedGap=externalRun_ && externalAge>0. && externalAge<=maxWitnessedGap_;
         // A continuously measured stream can outlive slow scan delivery.
-        // Apply the longer scan gap only before any unverified outage.
-        const double scanGap=witnessedRun && !waiting_ && !missing_?
-            (chassis.empty()?maxLiveScanGap_:externalAge):maxExternalScanGap_;
-        const bool continuousExternal=(witnessedRun || (chassis.empty() && sameOrigin)) &&
-            (!waiting_ || recentOutage || (witnessedRun && witnessedGap)) &&
+        // Apply the longer scan gap before any unverified outage or when the
+        // same witnessed run returns promptly after a brief outage.
+        const double scanGap=witnessedRun && ((!waiting_ && !missing_) || recentOutage)?
+            (chassis.empty() || waiting_ || missing_?maxLiveScanGap_:externalAge):
+            resumedChassisRun?maxLiveScanGap_:maxExternalScanGap_;
+        const bool continuousExternal=(witnessedRun || resumedChassisRun || (chassis.empty() && sameOrigin)) &&
+            (!waiting_ || recentOutage || resumedChassisRun || (witnessedRun && witnessedGap)) &&
             !localizationMode_ && continuousMotion(external,data.stamp(),scanGap);
         if(!continuousExternal) walls_.reset();
+        const double waitScanGap=externalRun_?maxLiveScanGap_:maxExternalScanGap_;
         const bool waitForChassis=external.isNull() && (externalRun_ || externalOrigin_) && !localizationMode_ &&
-            externalAge>0. && externalAge<=maxExternalScanGap_ &&
+            externalAge>0. && externalAge<=waitScanGap &&
             (!chassisOutageStart_ || recentOutage || witnessedGap) &&
             !map.getLocalOptimizedPoses().empty();
         if(waitForChassis && !chassisOutageStart_) chassisOutageStart_=data.stamp();
@@ -279,15 +285,19 @@ public:
         {
             // Keep the supplied motion covariance. Scan ICP on a weakly
             // constrained surface can replace it with an overconfident edge.
-            // Visual candidates still require native visual geometry AND ICP.
-            map.parseParameters({{"RGBD/NeighborLinkRefining","false"},
-                                 {"RGBD/LoopCovLimited","true"},
-                                 {"RGBD/ProximityOdomGuess","false"}});
+            // Preserve the configured RGBD/ProximityOdomGuess policy.
+            const auto & params=map.getParameters();
+            const auto ref=params.find("RGBD/NeighborLinkRefining");
+            const auto cov=params.find("RGBD/LoopCovLimited");
+            if(ref==params.end() || ref->second!="false" || cov==params.end() || cov->second!="true")
+                map.parseParameters({{"RGBD/NeighborLinkRefining","false"},
+                                     {"RGBD/LoopCovLimited","true"}});
             imageMode_=images;
         }
         const auto framesBefore=estimator_->framesProcessed();
-        const auto rotation=images?relativeRotation(visualRotation_,data.stamp()):rtabmap::Transform();
-        if(images) visual=processVisual(data,info,rotation);
+        const bool runVisual=images && !localizationMode_;
+        const auto rotation=runVisual?relativeRotation(visualRotation_,data.stamp()):rtabmap::Transform();
+        if(runVisual) visual=processVisual(data,info,rotation);
         visualInliers_=info.reg.inliers;
         const bool tracked=!visual.isNull() && !info.lost &&
             visualInliers_>=minInliers_ && validCovariance(info.reg.covariance);
@@ -442,6 +452,7 @@ public:
                     // A numerical origin jump is tested against independent VO,
                     // never a producer's lost/segment/frame labels.
                     externalToNative_=predicted*external.inverse(); odom_=predicted;
+                    lastAcceptedExternalNode_=0; lastAcceptedExternalAnchor_.setNull();
                 }
             }
             if(!continuousExternal && !verifiedRetry && (!tracked || lastVisual_.isNull()))
@@ -492,6 +503,15 @@ public:
                 if(accepted && continuousExternal) walls_.observe(map,data);
                 // Chassis-only growth preserves any pending visual recovery.
                 if(accepted && tracked) rememberVisualAlignment(data.stamp(),visual,info);
+                // Once no same-gauge visual reacquisition window remains, reset a
+                // lost internal F2M tracker so subsequent frames re-seed cleanly
+                // instead of repeatedly failing against an obsolete local map.
+                if(accepted && runVisual && !tracked && !visualSeed &&
+                   !visualAlignment_ && visualLossStamp_==0. && framesBefore>0)
+                {
+                    estimator_->reset(odom_);
+                    visualRotation_.reset();
+                }
                 // A mature first keyframe establishes a gauge, but doesn't yet measure motion.
                 // Only a later tracked frame may use this measured anchor during external loss.
                 if(accepted && visualSeed) initialVisualToNative_=odom_*visual.inverse();
@@ -501,6 +521,7 @@ public:
                     lastAcceptedExternalRun_=externalRun;
                     previousExternal_=external;
                     previousExternalStamp_=data.stamp();
+                    rememberExternalAnchor(map,data.stamp(),external);
                 }
                 return accepted;
             };
@@ -548,12 +569,16 @@ public:
         // A short absence does not revoke the last independently witnessed
         // chassis run. Only a new measured pose carrying that same run may resume it.
         if(waitForChassis || visualLossStamp_>0.) return false;
+        if(localizationMode_ &&
+           resumeWitnessedChassis(map,data,external,covariance,statistics,chassis,sameOrigin,gravityMeasured,externalRun))
+            return true;
         const auto recoverGeometry=[&]()
         {
-            const bool sameGaugeRunChange=sameOrigin && !chassis.empty() && externalRun &&
-                lastAcceptedExternalRun_ && externalRun!=lastAcceptedExternalRun_ &&
-                continuousMotion(external,data.stamp(),maxLiveScanGap_);
-            const auto guess=sameGaugeRunChange?externalToNative_*external:rtabmap::Transform();
+            const bool sameGauge=sameOrigin && !chassis.empty() && previousExternalStamp_>0. &&
+                data.stamp()>previousExternalStamp_ && !external.isNull() &&
+                cv::checkRange(external.dataMatrix()) &&
+                plausibleMotion(previousExternal_.inverse()*external,data.stamp()-previousExternalStamp_);
+            const auto guess=sameGauge?externalToNative_*external:rtabmap::Transform();
             if(!relocalizeScan(map,data,statistics,false,guess)) return false;
             finishLocalization(map,data,external,visual,info,tracked,images,externalRun);
             return true;
@@ -681,6 +706,10 @@ private:
         proximityBeforeLocalization_=proximity==parameters.end()?
             rtabmap::Parameters::getDefaultParameters().at("RGBD/ProximityBySpace"):proximity->second;
         retryExternalNeighbor_=false;
+        aligned_=false;
+        lastVisual_.setNull();
+        lastNative_.setNull();
+        initialVisualToNative_.setNull();
         visualLossStamp_=0.;
         visualAlignment_.reset();
         scanAnchor_.reset();
@@ -779,7 +808,7 @@ private:
         for(const auto &pose:poses)
         {
             const auto *signature=memory->getSignature(pose.first);
-            if(pose.first==scanMapAnchor_ || !signature || signature->getPose().isNull()) continue;
+            if(!signature || signature->getPose().isNull()) continue;
             const auto delta=signature->getPose().inverse()*guess;
             const double cost=delta.getNorm()+delta.getAngle(identity);
             if(std::isfinite(cost)) candidates.emplace(cost,pose.first);
@@ -787,7 +816,7 @@ private:
         int attempts=0;
         for(const auto &candidate:candidates)
         {
-            if(++attempts>3) break;
+            if(++attempts>4) break;
             const int anchor=candidate.second;
             rtabmap::LaserScan scan;
             memory->getNodeData(anchor,false,true,false,false).uncompressDataConst(nullptr,nullptr,&scan);
@@ -955,8 +984,83 @@ private:
                 lastAcceptedExternalRun_=externalRun;
                 previousExternal_=external;
                 previousExternalStamp_=data.stamp();
+                rememberExternalAnchor(map,data.stamp(),external);
             }
         }
+    }
+
+    void rememberExternalAnchor(rtabmap::Rtabmap & map, double stamp, const rtabmap::Transform & external)
+    {
+        const int node=map.getLastLocationId();
+        const auto *signature=map.getMemory()?map.getMemory()->getSignature(node):nullptr;
+        if(node>0 && signature && map.getLocalOptimizedPoses().count(node) &&
+           signature->getStamp()==stamp && !external.isNull() && cv::checkRange(external.dataMatrix()))
+        {
+            lastAcceptedExternalNode_=node;
+            lastAcceptedExternalAnchor_=external;
+        }
+    }
+
+    bool resumeWitnessedChassis(rtabmap::Rtabmap & map, rtabmap::SensorData & data,
+                                const rtabmap::Transform & external, const cv::Mat & covariance,
+                                const std::map<std::string,float> & statistics,
+                                const cv::Mat & chassis, bool sameOrigin, bool gravityMeasured,
+                                const std::optional<ExternalRun> & externalRun)
+    {
+        if(!localizationMode_ || external.isNull() || chassis.empty() || !sameOrigin ||
+           !externalRun || !lastAcceptedExternalRun_ || externalRun!=lastAcceptedExternalRun_ ||
+           lastAcceptedExternalNode_<=0 || lastAcceptedExternalAnchor_.isNull() ||
+           !continuousMotion(external,data.stamp(),maxLiveScanGap_))
+            return false;
+        auto poses=map.getLocalOptimizedPoses();
+        const auto anchorPose=poses.find(lastAcceptedExternalNode_);
+        if(anchorPose==poses.end()) return false;
+        const auto relative=lastAcceptedExternalAnchor_.inverse()*external;
+        if(relative.isNull() || !cv::checkRange(relative.dataMatrix())) return false;
+        const auto location=anchorPose->second*relative;
+        if(location.isNull() || !cv::checkRange(location.dataMatrix())) return false;
+        const auto candidateExternalToNative=location*external.inverse();
+        if(candidateExternalToNative.isNull() || !cv::checkRange(candidateExternalToNative.dataMatrix()))
+            return false;
+        cv::Mat motionCovariance=validCovariance(covariance)?covariance.clone():cv::Mat::eye(6,6,CV_64F);
+        constexpr double positionVariance=.05*.05, angleVariance=(3.*CV_PI/180.)*(3.*CV_PI/180.);
+        for(int i=0;i<6;++i)
+            motionCovariance.at<double>(i,i)=std::max(motionCovariance.at<double>(i,i),
+                i<3?positionVariance:angleVariance);
+        cv::Mat information;
+        if(!cv::invert(motionCovariance,information,cv::DECOMP_CHOLESKY) || !cv::checkRange(information))
+            return false;
+        const auto previousPoses=poses;
+        const auto links=map.getLocalConstraints();
+        auto stats=statistics;
+        stats["Motus/MeasuredExternalContinuity/"]=1.f;
+        const bool recentGravity=gravityMeasured ||
+            (lastGravityStamp_>0. && data.stamp()>=lastGravityStamp_ &&
+             data.stamp()-lastGravityStamp_<=2.5);
+        if(groundHeight_ && recentGravity && candidateExternalToNative.r31()==0.f &&
+           candidateExternalToNative.r32()==0.f && candidateExternalToNative.r33()>0.f)
+            stats["Motus/GravityAlignedOdometry/"]=1.f;
+        const rtabmap::Link measured(lastAcceptedExternalNode_,0,rtabmap::Link::kGlobalClosure,relative,information);
+        if(!promote(map,data,measured,location,motionCovariance,stats,poses,links,previousPoses,links))
+            return false;
+        recoveryNode_=recoveryAnchor_=recoveryInliers_=0;
+        state_=External;
+        waiting_=false;
+        aligned_=false;
+        lastVisual_.setNull();
+        lastNative_.setNull();
+        initialVisualToNative_.setNull();
+        externalToNative_=candidateExternalToNative;
+        externalRun_=externalRun;
+        lastAcceptedExternalRun_=externalRun;
+        previousExternal_=external;
+        previousExternalStamp_=data.stamp();
+        rememberExternalAnchor(map,data.stamp(),external);
+        estimator_->reset(location);
+        visualRotation_.reset();
+        rememberScan(map,data);
+        walls_.observe(map,data);
+        return true;
     }
     static constexpr double maxExternalScanGap_=6.;
     static constexpr double maxWitnessedGap_=5.5;
@@ -1305,6 +1409,8 @@ private:
     bool sawChassis_=false;
     rtabmap::Transform previousExternal_;
     double previousExternalStamp_=0.;
+    int lastAcceptedExternalNode_=0;
+    rtabmap::Transform lastAcceptedExternalAnchor_;
     double chassisOutageStart_=0.;
     double externalGraceStart_=0.;
     int recoveryNode_, recoveryAnchor_, recoveryInliers_;

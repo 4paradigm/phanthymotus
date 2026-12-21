@@ -955,3 +955,168 @@ def test_late_visual_backward_reversal_rejected_while_wheel_slip_allowed(session
         assert 1_100_000_000 in stream.fuser.raw_vision
     finally:
         stream.close()
+
+
+def test_status_publisher_throttles_steady_batch_while_emitting_state_transitions(sessions, monkeypatch):
+    _, now, _ = sessions
+    tick = [10.0]
+    monkeypatch.setattr(rgbd_external_input.time, 'monotonic', lambda: tick[0])
+    stream = fusion_input()
+    try:
+        # Multi-checkpoint batch emits every odom pose but only one status message.
+        now[0] = 1_250_000_000
+        for at in (0., .05, .10, .15, .20):
+            stream._receive('/external', NS(data=json.dumps(packet(at, at))))
+        stream._apply_ready(stream._take_ready())
+        assert len(stream.publisher.messages) == 4
+        assert len(stream.status_publisher.messages) == 1
+
+        # Rapid 20 Hz updates inside the 200 ms throttle window still publish odom at 20 Hz
+        # without duplicating status JSON payloads.
+        for at in (.25, .30):
+            tick[0] += .05
+            now[0] = 1_000_000_000 + round(at * 1e9) + 20_000_000
+            stream._receive('/external', NS(data=json.dumps(packet(at, at))))
+            stream._apply_ready(stream._take_ready())
+        assert len(stream.publisher.messages) == 6
+        assert len(stream.status_publisher.messages) == 1
+
+        # Crossing 200 ms triggers a fresh periodic status message.
+        tick[0] += .12
+        now[0] = 1_370_000_000
+        stream._receive('/external', NS(data=json.dumps(packet(.35, .35))))
+        stream._apply_ready(stream._take_ready())
+        assert len(stream.status_publisher.messages) == 2
+
+        # A visual_state change publishes immediately even inside the throttle window.
+        stream.visual_state = 'lost'
+        tick[0] += .05
+        now[0] = 1_420_000_000
+        stream._receive('/external', NS(data=json.dumps(packet(.40, .40))))
+        stream._apply_ready(stream._take_ready())
+        assert len(stream.status_publisher.messages) == 3
+        assert json.loads(stream.status_publisher.messages[-1])['visual_status'] == 'lost'
+
+        # Recovering from reported_stale emits immediately even inside the throttle window.
+        stream.reported_stale = True
+        tick[0] += .05
+        now[0] = 1_470_000_000
+        stream._receive('/external', NS(data=json.dumps(packet(.45, .45))))
+        stream._apply_ready(stream._take_ready())
+        assert len(stream.status_publisher.messages) == 4
+        assert stream.reported_stale is False
+    finally:
+        stream.close()
+
+
+def test_burst_exceeding_legacy_64_event_queue_capacity_does_not_drop_events(sessions):
+    _, now, _ = sessions
+    stream = rgbd_external_input.ExternalOdometryInput('/fused/state/odom', dict(
+        frame_id='camera', body_mount=dict(topic='/mount'), external_topic='/external',
+        external_candidates=['/external']), learning=False)
+    try:
+        # 2 seconds of 40 Hz non-static mounts + 20 Hz motion = 120 events in one backlog burst.
+        mount_mat = np.eye(4).tolist()
+        for idx in range(40):
+            stamp = 1_000_000_000 + idx * 50_000_000
+            now[0] = stamp + 10_000_000
+            for offset in (0, 25_000_000):
+                stream._receive_mount(NS(data=json.dumps(dict(
+                    stamp_ns=stamp + offset, matrix=mount_mat, mode='dynamic', status='available'))))
+            stream._receive('/external', NS(data=json.dumps(packet(idx * .05, idx * .02))))
+        assert stream.dropped == 0
+        ready = stream._take_ready()
+        assert len(ready) == 120
+        stream._apply_ready(ready)
+        assert stream.dropped == 0
+        assert stream.info()['status'] == 'tracking'
+    finally:
+        stream.close()
+
+
+def test_20hz_leg_odom_with_5hz_late_visual_stays_fresh_fast_and_zero_drops(sessions, monkeypatch):
+    """Throughput regression: 20 Hz leg_odom + 40 Hz mounts + 5 Hz visual (0.9 s late + 2 s gap)."""
+    _, now, _ = sessions
+    tick = [100.0]
+    monkeypatch.setattr(rgbd_external_input.time, 'monotonic', lambda: tick[0])
+    stream = rgbd_external_input.ExternalOdometryInput('/fused/state/odom', dict(
+        frame_id='camera', body_mount=dict(topic='/mount', parent_frame='body'),
+        external_topic='/external', external_candidates=['/external']), learning=True)
+    # Restore real Thread for the asynchronous learning executor after stubbed ROS setup.
+    monkeypatch.setattr(threading, 'Thread', Thread)
+
+    mount_mat = np.eye(4).tolist()
+    x = y = yaw = 0.0
+    dt = 0.05
+    pending_visuals = []
+    batch_ms = []
+    t_wall_start = time.perf_counter()
+    try:
+        for idx in range(240):  # 12 seconds at 20 Hz
+            t_s = idx * dt
+            stamp = 10_000_000_000 + round(t_s * 1e9)
+            now[0] = stamp + 20_000_000  # 20 ms measurement age
+            tick[0] = 100.0 + t_s
+            vx = 0.35 + 0.15 * np.sin(t_s * 0.7)
+            vy = 0.05 * np.cos(t_s * 0.5)
+            wz = 0.25 * np.sin(t_s * 0.4)
+            x += float(vx * np.cos(yaw) - vy * np.sin(yaw)) * dt
+            y += float(vx * np.sin(yaw) + vy * np.cos(yaw)) * dt
+            yaw += float(wz) * dt
+
+            for m_off in (0, 25_000_000):
+                stream._receive_mount(NS(data=json.dumps(dict(
+                    stamp_ns=stamp + m_off, matrix=mount_mat, mode='static',
+                    status='available', epoch='bumi'))))
+
+            item = attitude_packet(t_s + 9.0, x, yaw, wz)
+            item['pose']['position'] = [x, y, 0.0]
+            item['pose']['process_covariance'] = (np.eye(6) * (0.01 * (t_s + 1.0))).ravel().tolist()
+            item['twist'] = [float(vx), float(vy), 0.0, 0.0, 0.0, float(wz)]
+            stream._receive('/external', NS(data=json.dumps(item)))
+
+            # 5 Hz asynchronous visual poses arriving 0.9 s late, with a 2 s dropout at t=[4, 6]s.
+            if idx % 4 == 0 and not (4.0 <= t_s <= 6.0):
+                vstamp = stamp + 17_000_000
+                vpose = dict(position=[x * 1.25, y * 1.1, 0.0],
+                             quaternion=[0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))])
+                pending_visuals.append((now[0] + 900_000_000, vstamp, vpose))
+
+            while pending_visuals and pending_visuals[0][0] <= now[0]:
+                _, vstamp, vpose = pending_visuals.pop(0)
+                stream.visual(vstamp, 'native', vpose)
+
+            if stream.learning_work is not None and stream.learning_work[2].done():
+                pass
+            elif stream.learning_work is not None and idx % 4 == 0:
+                stream.learning_work[2].result(timeout=5.0)
+
+            s0 = time.perf_counter_ns()
+            stream._apply_ready(stream._take_ready())
+            batch_ms.append((time.perf_counter_ns() - s0) / 1e6)
+
+            if idx >= 1:
+                info = stream.info()
+                assert info['status'] == 'tracking', f'stale at step {idx}: {info}'
+
+        if stream.learning_work is not None:
+            stream.learning_work[2].result(timeout=5.0)
+            stream._apply_ready([])
+
+        total_s = time.perf_counter() - t_wall_start
+        samples = [json.loads(msg) for msg in stream.publisher.messages]
+        stamps = [s['vendor']['motus_slam']['stamp_ns'] for s in samples]
+        assert len(samples) == 239  # full 20 Hz output (all intervals after first pose)
+        assert all(a < b for a, b in zip(stamps, stamps[1:]))
+        assert stream.dropped == 0
+        assert stream.last_error is None
+        # Status topic is throttled (~5 Hz) rather than duplicating every 20 Hz odom message.
+        assert 40 <= len(stream.status_publisher.messages) <= 75
+        learning = stream.info()['learning']
+        assert learning['rank'] > 0
+        assert learning['effective_after_ns'] is not None
+        assert learning['solve_ms'] < 50.0
+        assert np.percentile(batch_ms, 95) < 25.0
+        assert total_s < 3.0
+    finally:
+        stream.close()

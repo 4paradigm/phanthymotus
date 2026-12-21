@@ -10,6 +10,20 @@ MAX_IMU_GAP_NS = 100_000_000
 MAX_ROTATION_HINT_GAP_NS = 200_000_000
 MAX_ORIENTATION_EXTRAPOLATION_NS = 200_000_000
 
+_PROVENANCE_KEYS = (
+    'source_id', 'epoch', 'rotation_source', 'translation_source', 'calibration_id',
+    'stamp_source', 'clock_mapping', 'clock_id', 'camera_frame_id',
+    'gyro_frame_id', 'accel_frame_id', 'units',
+)
+
+
+def _copy_provenance(source):
+    return {
+        key: (value if value is None or type(value) in (str, int, float, bool) else deepcopy(value))
+        for key in _PROVENANCE_KEYS
+        for value in (source.get(key),)
+    }
+
 
 def imu_timestamps(packet, received_ns):
     """Normalize supplied timestamps and apply an optional numeric offset once."""
@@ -191,10 +205,7 @@ class ImuAttitude:
                 dt = delta_ns/1e9
             self.rotation_source = source
             self.last_stamp, self.last_accel = stamp, accel_stamp
-            self.provenance = {key: deepcopy(packet.get(key)) for key in (
-                'source_id', 'epoch', 'rotation_source', 'translation_source', 'calibration_id',
-                'stamp_source', 'clock_mapping', 'clock_id', 'camera_frame_id',
-                'gyro_frame_id', 'accel_frame_id', 'units')}
+            self.provenance = _copy_provenance(packet)
             magnitude = np.linalg.norm(acceleration)
             gravity_valid = matched_acceleration and magnitude > 1e-12
             if self.quaternion is None:
@@ -257,4 +268,4 @@ class ImuAttitude:
         return {'enabled': True, 'status': self.status(now_ns), 'reason': self.reason,
                 'orientation_method': 'gravity_gyro_complementary', 'heading': 'relative',
                 'translation_integrated': False, 'last_measurement_ns': self.last_stamp,
-                'buffered_samples': len(self.history), **deepcopy(self.provenance)}
+                'buffered_samples': len(self.history), **_copy_provenance(self.provenance)}

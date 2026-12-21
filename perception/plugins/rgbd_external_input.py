@@ -1,5 +1,5 @@
 """Keep external fusion alive across changes to the visual tracking session."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import hashlib
 import json
 import queue
@@ -24,7 +24,8 @@ from utils.ros_lifecycle import dispose_node
 _FUTURE_TOLERANCE_NS = 50_000_000
 _OUTPUT_TIMEOUT_S = 1.5
 _OUTPUT_TIMEOUT_NS = int(_OUTPUT_TIMEOUT_S * 1_000_000_000)
-_MAX_PENDING_EVENTS = 64
+_MAX_PENDING_EVENTS = 256
+_STATUS_PUBLISH_INTERVAL_S = 0.2
 
 
 @dataclass
@@ -79,6 +80,8 @@ class ExternalOdometryInput:
         self.visual_state = None
         self.status = dict(active=self.active, topic=self.selected, update=None)
         self.reported_stale = False
+        self._last_status_publish_mono = None
+        self._last_status_key = None
         self.node = Node(self.fuser.segment + '_external')
         # The card executor can be occupied replacing the native visual worker.
         # Keep the independent motion and mount subscriptions running through it.
@@ -232,8 +235,9 @@ class ExternalOdometryInput:
     def _visual_time_valid(self, stamp, now):
         if type(stamp) is not int or stamp <= self.fuser.base.stamp:
             return False
+        vision_times = self.fuser._vision_times
         latest = max(self.latest_motion_stamp, self.fuser.current.stamp,
-                     max(self.fuser.raw_vision, default=0))
+                     vision_times[-1] if vision_times else 0)
         oldest = max(latest, now-_OUTPUT_TIMEOUT_NS) - REPLAY_HISTORY_NS
         return oldest <= stamp <= now+_FUTURE_TOLERANCE_NS
 
@@ -261,7 +265,8 @@ class ExternalOdometryInput:
                 left.model is None or right.model != left.model or right.reset or
                 left.origin != right.origin or not observed.any()):
             return False
-        last_visual = max(self.fuser.raw_vision, default=None)
+        vision_times = self.fuser._vision_times
+        last_visual = vision_times[-1] if vision_times else None
         visual_fresh = last_visual is not None and now-last_visual <= _OUTPUT_TIMEOUT_NS
         if not visual_fresh and not observed[[0, 1, 5]].all():
             return False  # A partial source alone cannot establish the initial body track.
@@ -350,13 +355,13 @@ class ExternalOdometryInput:
                 state.stamp - time.time_ns() > _FUTURE_TOLERANCE_NS):
             return True  # Let the normal publish pass handle this boundary.
         try:
-            self._publish(state)
+            self._publish(state, publish_status=False)
         except (ValueError, TypeError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as error:
             # A publisher failure must not interrupt checkpoint reconstruction.
             self.last_error = str(error)
         return self.status.get('stamp_ns') == state.stamp
 
-    def _publish(self, state=None):
+    def _publish(self, state=None, *, publish_status=True):
         if not self.active and not self.motion_received:
             return
         if state is None:
@@ -395,13 +400,22 @@ class ExternalOdometryInput:
         if not self._publishable_stamp(stamp):
             return
         self.publisher.publish(message)
+        now_mono = time.monotonic()
+        was_stale = self.reported_stale
         self.active = True
-        self.status = dict(active=True, topic=self.selected, stamp_ns=stamp, published_at=time.monotonic(),
+        self.status = dict(active=True, topic=self.selected, stamp_ns=stamp, published_at=now_mono,
                            **sample['vendor']['external_fusion'])
         self.reported_stale = False
-        self.status_publisher.publish(self.message_type(data=json.dumps(dict(
-            status='tracking', pose_reference='body', position_m=sample['pose']['position'],
-            visual_status=self.visual_state, external_fusion=self.info()), allow_nan=False)))
+        if publish_status:
+            status_key = ('tracking', self.visual_state, quality['segment_id'])
+            last_mono = self._last_status_publish_mono
+            if (was_stale or last_mono is None or status_key != self._last_status_key or
+                    now_mono < last_mono or now_mono - last_mono >= _STATUS_PUBLISH_INTERVAL_S):
+                self._last_status_publish_mono = now_mono
+                self._last_status_key = status_key
+                self.status_publisher.publish(self.message_type(data=json.dumps(dict(
+                    status='tracking', pose_reference='body', position_m=sample['pose']['position'],
+                    visual_status=self.visual_state, external_fusion=self.info()), allow_nan=False)))
 
     def _apply_visual(self, stamp, segment, pose):
         if not self._visual_time_valid(stamp, time.time_ns()):
@@ -452,7 +466,8 @@ class ExternalOdometryInput:
             self.fuser.revise_vision(stamp, owner.segment, None)
             self.pending_visual[stamp] = (owner.segment, owner.pose)
             return False
-        body, variance = body_pose_observation(owner.pose, rigid(mount))
+        body, variance = body_pose_observation(
+            owner.pose, mount if self.mounts is not None else rigid(mount))
         self.pending_visual.pop(stamp, None)
         if not self._late_visual_consistent(stamp, owner.segment, body):
             with self.event_lock:
@@ -466,32 +481,51 @@ class ExternalOdometryInput:
         return True
 
     def _replay_visuals(self, changed=None):
+        if not self.native_visual:
+            return
         now = time.time_ns()
+        base_stamp = self.fuser.base.stamp
+        changed_sorted = sorted(changed) if changed is not None else None
+        lo_bound = (changed_sorted[0] - MOUNT_WINDOW_NS) if changed_sorted else None
+        hi_bound = (changed_sorted[-1] + MOUNT_WINDOW_NS) if changed_sorted else None
         for stamp in sorted(self.native_visual):
-            if stamp <= self.fuser.base.stamp or (stamp not in self.accepted_visual and
-                                                not self._visual_time_valid(stamp, now)):
+            if stamp <= base_stamp or (stamp not in self.accepted_visual and
+                                       not self._visual_time_valid(stamp, now)):
                 del self.native_visual[stamp]
                 self.pending_visual.pop(stamp, None)
                 self.accepted_visual.discard(stamp)
-            elif changed is None or any(abs(stamp-value) <= MOUNT_WINDOW_NS for value in changed):
+            elif changed_sorted is None:
                 self._project_visual(stamp)
+            elif changed_sorted and lo_bound <= stamp <= hi_bound:
+                idx = bisect_left(changed_sorted, stamp - MOUNT_WINDOW_NS)
+                if idx < len(changed_sorted) and changed_sorted[idx] <= stamp + MOUNT_WINDOW_NS:
+                    self._project_visual(stamp)
 
     def _prune_visuals(self):
+        if not self.native_visual:
+            if self.mounts is not None and self.mounts._retained:
+                self.mounts.retain(self.native_visual)
+            return
         now = time.time_ns()
-        expired = {stamp for stamp in self.native_visual if stamp <= self.fuser.base.stamp or
+        base_stamp = self.fuser.base.stamp
+        expired = {stamp for stamp in self.native_visual if stamp <= base_stamp or
                    (stamp not in self.accepted_visual and not self._visual_time_valid(stamp, now))}
-        pending = sorted(stamp for stamp in self.native_visual
-                         if stamp not in expired and stamp not in self.fuser.raw_vision)
         # Accepted projections retain their native owner throughout fuser replay.
         # Retraction does not turn an accepted owner into a wall-clock-expiring
         # new pending capture. Capacity can still evict unprojected captures,
         # oldest first, without forgetting any currently accepted projection.
         excess = max(0, len(self.native_visual)-len(expired)-REPLAY_MAX_EVENTS)
-        for stamp in expired | set(pending[:excess]):
+        if excess:
+            pending = sorted(stamp for stamp in self.native_visual
+                             if stamp not in expired and stamp not in self.fuser.raw_vision)
+            to_remove = expired | set(pending[:excess])
+        else:
+            to_remove = expired
+        for stamp in to_remove:
             del self.native_visual[stamp]
             self.pending_visual.pop(stamp, None)
             self.accepted_visual.discard(stamp)
-        if self.mounts is not None:
+        if self.mounts is not None and self.mounts._retained.keys() != self.native_visual.keys():
             self.mounts.retain(self.native_visual)
 
     def _solve_learning(self, learner):
@@ -500,12 +534,7 @@ class ExternalOdometryInput:
         signature = hashlib.blake2b(digest_size=16)
         for value in (learner.parameters, learner.covariance, learner.observable_directions):
             signature.update(value.tobytes())
-        for start, end, pieces, axes, target, noise in learner.window:
-            signature.update(f'{start}:{end}:{len(pieces)};'.encode())
-            for velocity, observed, duration, fixed_attitude in pieces:
-                signature.update(velocity.tobytes() + observed.tobytes() + np.float64(duration).tobytes()
-                                 + bytes((fixed_attitude,)))
-            signature.update(axes.tobytes() + target.tobytes() + noise.tobytes())
+        signature.update(learner.window_digest())
         key = (learner.last_solve_ns, learner.effective_after_ns, signature.digest())
         if key in self.learning_results:
             return self.learning_results[key]
@@ -553,7 +582,8 @@ class ExternalOdometryInput:
             now = time.time_ns()
             captures = {event[1] for event in events if event[0] == 'visual' and
                         self._visual_time_valid(event[1], now)}
-            self.mounts.retain(self.native_visual.keys() | captures)
+            if captures:
+                self.mounts.retain(captures, replace=False)
         observations = []
         mounts_received = False
         changed_mounts = set()
@@ -629,20 +659,32 @@ class ExternalOdometryInput:
                     self.last_error = str(error)
         self._prune_visuals()
         # Keep the measured samples needed to bracket cloud capture timestamps.
-        for state in self.fuser.pending_output_states(time.time_ns()-_OUTPUT_TIMEOUT_NS):
-            self._publish(state)
+        pending_states = self.fuser.pending_output_states(time.time_ns()-_OUTPUT_TIMEOUT_NS)
+        last_index = len(pending_states) - 1
+        for index, state in enumerate(pending_states):
+            self._publish(state, publish_status=(index == last_index))
 
     def _work(self):
         while not self.closed:
             try:
                 self._apply_ready(self._take_ready())
                 if not self.reported_stale:
-                    info = self.info()
-                    if info['status'] == 'lost':
-                        self.status_publisher.publish(self.message_type(data=json.dumps(dict(
-                            status='lost', reason=info['reason'], pose_reference='body',
-                            visual_status=self.visual_state, external_fusion=info), allow_nan=False)))
-                        self.reported_stale = True
+                    stamp = self.status.get('stamp_ns')
+                    published = self.status.get('published_at')
+                    maybe_stale = (
+                        (stamp is not None and time.time_ns() - stamp > _OUTPUT_TIMEOUT_NS) or
+                        (published is not None and time.monotonic() - published > _OUTPUT_TIMEOUT_S) or
+                        (self.active and stamp is None and self.stale_motion_stamp is not None)
+                    )
+                    if maybe_stale:
+                        info = self.info()
+                        if info['status'] == 'lost':
+                            self.status_publisher.publish(self.message_type(data=json.dumps(dict(
+                                status='lost', reason=info['reason'], pose_reference='body',
+                                visual_status=self.visual_state, external_fusion=info), allow_nan=False)))
+                            self.reported_stale = True
+                            self._last_status_publish_mono = time.monotonic()
+                            self._last_status_key = ('lost', info['reason'])
             except (ValueError, TypeError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as error:
                 self.last_error = str(error)
 

@@ -29,8 +29,21 @@ _MEASURED_PLANAR = ('measured_planar_chassis',)
 _MEASURED_SPATIAL = ('measured_spatial_body',)
 _MEASURED_MODELS = (_MEASURED_PLANAR, _MEASURED_SPATIAL)
 _FULL = np.ones(6, dtype=bool)
+_FULL.setflags(write=False)
 _ANGULAR = np.array([False, False, False, True, True, True])
+_ANGULAR.setflags(write=False)
+_PLANAR_MASK = np.array([True, True, False, False, False, True])
+_PLANAR_MASK.setflags(write=False)
+_ZERO_MASK = np.zeros(6, dtype=bool)
+_ZERO_MASK.setflags(write=False)
 _DEFAULT_VARIANCE = np.square([.025, .025, .035, .03, .03, .03])
+_DEFAULT_COVARIANCE = np.diag(_DEFAULT_VARIANCE)
+_DEFAULT_COVARIANCE.setflags(write=False)
+_EYE4 = np.eye(4)
+_EYE4.setflags(write=False)
+_OFF_DIAG_MASK_6 = ~np.eye(6, dtype=bool)
+_STEP_CACHE_MAX = 2048
+_INTERVAL_CACHE_MAX = 1024
 
 
 def _se3_inv(matrix):
@@ -119,6 +132,28 @@ def pose_matrix(pose):
     return matrix
 
 
+def _rot_adjoint(rotation):
+    result = np.zeros((6, 6))
+    result[:3, :3] = result[3:, 3:] = rotation
+    return result
+
+
+def _adjoint_inv(matrix):
+    """Adjoint of matrix^{-1} for SE(3) without allocating the inverse matrix."""
+    rt = matrix[:3, :3].T
+    x = float(matrix[0, 3]); y = float(matrix[1, 3]); z = float(matrix[2, 3])
+    result = np.zeros((6, 6))
+    result[:3, :3] = result[3:, 3:] = rt
+    if x != 0. or y != 0. or z != 0.:
+        # Ad(T^{-1})[:3, 3:] = -R^T [t]_x = [(-R^T t)]_x R^T
+        # Column j of -[t]_x: [0, -z, y], [z, 0, -x], [-y, x, 0]
+        r0 = rt[:, 0]; r1 = rt[:, 1]; r2 = rt[:, 2]
+        result[:3, 3] = y * r2 - z * r1
+        result[:3, 4] = z * r0 - x * r2
+        result[:3, 5] = x * r1 - y * r0
+    return result
+
+
 def _adjoint(matrix):
     rotation = matrix[:3, :3]
     x = float(matrix[0, 3]); y = float(matrix[1, 3]); z = float(matrix[2, 3])
@@ -173,6 +208,14 @@ def _footprint(pose, basis):
         heading,
     ), dtype=float)
     return coords, projection, lift
+
+
+def _footprint_lift(pose, basis):
+    rotation = basis.T @ pose[:3, :3]
+    lift = np.zeros((6, 3))
+    lift[:3, :2] = rotation[:2].T
+    lift[3:, 2] = rotation[2]
+    return lift
 
 
 def _move_footprint(pose, basis, change):
@@ -246,13 +289,26 @@ def body_pose_observation(pose, body_from_camera):
 def _positive_covariance(matrix):
     if not np.isfinite(matrix).all():
         return None
-    scale = np.max(np.abs(matrix))
+    scale = float(np.max(np.abs(matrix)))
     if scale == 0.:
         return matrix
     normalized = matrix / scale
-    if not np.allclose(normalized, normalized.T, rtol=0., atol=1e-10):
+    if float(np.max(np.abs(normalized - normalized.T))) > 1e-10:
         return None
     normalized = .5 * (normalized + normalized.T)
+    if normalized.shape == (6, 6) and not normalized[_OFF_DIAG_MASK_6].any():
+        diag = normalized.diagonal()
+        min_val = float(np.min(diag))
+        if min_val < -1e-10:
+            return None
+        if min_val < 0.:
+            normalized = np.diag(np.maximum(diag, 0.))
+        return normalized * scale
+    try:
+        np.linalg.cholesky(normalized)
+        return normalized * scale
+    except np.linalg.LinAlgError:
+        pass
     values, axes = np.linalg.eigh(normalized)
     if values[0] < -1e-10:
         return None
@@ -337,7 +393,7 @@ def decode_motion(packet, receipt_ns):
             except (TypeError, ValueError, OverflowError):
                 pass  # Attitude continuity is optional evidence.
     if pose is not None and mount is not None:
-        pose = pose @ np.linalg.inv(mount)
+        pose = pose @ _se3_inv(mount)
     measured_body = (pose is not None and declares_measured_body(quality) and
                      (quality.get('planar') is True or quality.get('pose_kind') == 'measured') and
                      quality.get('status') == 'tracking' and quality.get('stamp_source') == 'measurement' and
@@ -345,9 +401,9 @@ def decode_motion(packet, receipt_ns):
                      all(isinstance(v, str) and v for v in (quality.get('segment_id'), record.get('frame_id'),
                                                              record.get('child_frame_id'))))
     planar = quality['planar'] if measured_body else packet.get('motion_model') == 'planar'
-    pose_mask = np.array([True, True, False, False, False, True]) if planar else _FULL
-    twist, mask = None, pose_mask if pose is not None else np.zeros(6, dtype=bool)
-    covariance = np.diag(_DEFAULT_VARIANCE)
+    pose_mask = _PLANAR_MASK if planar else _FULL
+    twist, mask = None, pose_mask if pose is not None else _ZERO_MASK
+    covariance = _DEFAULT_COVARIANCE
     if pose is None and isinstance(packet.get('twist'), (list, tuple)) and len(packet['twist']) == 6:
         mask = np.array([value is not None for value in packet['twist']])
         twist = _vector([0. if value is None else value for value in packet['twist']], (6,))
@@ -394,7 +450,7 @@ def decode_motion(packet, receipt_ns):
             except (TypeError, ValueError, OverflowError):
                 pass  # Invalid optional IMU data cannot interrupt chassis odometry.
     return stamp, Motion(pose, twist, mask, origin, reset, covariance, model,
-                         process_covariance, np.eye(4) if mount is None else mount,
+                         process_covariance, _EYE4 if mount is None else mount,
                          body_angular_velocity, gravity)
 
 
@@ -458,9 +514,8 @@ def _angular_pose_profile(stamps, samples):
             zip(stamps[:-1], poses[:-1], velocities)}
 
 
-def _pose_increment_covariance(left, right, velocity, elapsed_s, fraction, at_measured_end,
-                               step_origin=None):
-    """Map the growth in upstream odometry axes into the step's end body axes."""
+def _pose_endpoint_covariance(left, right):
+    """Map the full interval growth into the measured end body axes once per endpoint pair."""
     start, end = left.process_covariance, right.process_covariance
     mount = right.body_from_sensor
     if (start is None or end is None or not all(left.origin) or
@@ -471,19 +526,30 @@ def _pose_increment_covariance(left, right, velocity, elapsed_s, fraction, at_me
         if growth is None:
             return None
         sensor = right.pose @ mount if mount is not None else right.pose
-        axes = np.eye(4)
-        axes[:3, :3] = sensor[:3, :3].T
-        transport = _adjoint(axes)
-        if mount is not None:
+        transport = _rot_adjoint(sensor[:3, :3].T)
+        if mount is not None and mount is not _EYE4:
             transport = _adjoint(mount) @ transport
+        step = transport @ growth @ transport.T
+    return .5 * step + .5 * step.T if np.isfinite(step).all() else None
+
+
+def _pose_increment_covariance(left, right, velocity, elapsed_s, fraction, at_measured_end,
+                               step_origin=None, endpoint_cov=None):
+    """Map the growth in upstream odometry axes into the step's end body axes."""
+    if endpoint_cov is None:
+        endpoint_cov = _pose_endpoint_covariance(left, right)
+        if endpoint_cov is None:
+            return None
+    with np.errstate(over='ignore', invalid='ignore'):
+        step = endpoint_cov * fraction
         if not at_measured_end:
             # The accumulator describes error at the measured endpoint. Split
             # its growth in that tangent, then carry it back along the remaining
             # motion so later propagation cannot add the same lever arm twice.
             origin = left.pose if step_origin is None else step_origin
             body = origin @ se3_exp(velocity * elapsed_s)
-            transport = _adjoint(np.linalg.inv(body) @ right.pose) @ transport
-        step = transport @ (growth * fraction) @ transport.T
+            transport = _adjoint(_se3_rel(body, right.pose))
+            step = transport @ step @ transport.T
     return .5 * step + .5 * step.T if np.isfinite(step).all() else None
 
 
@@ -524,9 +590,9 @@ class ExternalOdometry:
         self.raw_motion = {}
         self.raw_vision = {}
         self._pose_profiles = {}
-        self._pose_intervals = OrderedDict()
-        self._pose_endpoints = OrderedDict()
-        self._learned_steps = OrderedDict()
+        self._pose_intervals = {}
+        self._pose_endpoints = {}
+        self._learned_steps = {}
         self.checkpoints = {}
         self.base = _State(0, np.eye(4), np.eye(6), np.zeros((6, 12)), ExternalMotionLearner(enabled=learning))
         self.current = self.base
@@ -628,33 +694,35 @@ class ExternalOdometry:
         key = (t0, t1, end, overlap)
         cached = self._pose_intervals.get(key)
         if cached is not None and cached[0] is left and cached[1] is right and cached[2] is knot:
-            self._pose_intervals.move_to_end(key)
             return cached[3], cached[4], cached[5]
+        bounds = (t0, t1)
+        endpoints = self._pose_endpoints.get(bounds)
+        if endpoints is None or endpoints[0] is not left or endpoints[1] is not right:
+            duration = t1 - t0
+            velocity_full = se3_log(_se3_rel(left.pose, right.pose)) / (duration / 1e9)
+            fixed_full = ((left.mask & right.mask)[3:].all() and
+                          _origin_attitude(left, right, duration) is not None)
+            endpoint_cov = _pose_endpoint_covariance(left, right)
+            endpoints = self._pose_endpoints[bounds] = (
+                left, right, velocity_full, fixed_full, endpoint_cov)
+            if len(self._pose_endpoints) > max(_INTERVAL_CACHE_MAX, _MAX_EVENTS):
+                del self._pose_endpoints[next(iter(self._pose_endpoints))]
+        endpoint_cov = endpoints[4]
         if knot is None:
-            # A visual checkpoint clips the interval without changing the
-            # measured endpoints or their angular-rate corroboration.
-            bounds = (t0, t1)
-            endpoints = self._pose_endpoints.get(bounds)
-            if endpoints is None or endpoints[0] is not left or endpoints[1] is not right:
-                duration = t1-t0
-                velocity = se3_log(_se3_rel(left.pose, right.pose)) / (duration / 1e9)
-                fixed_attitude = ((left.mask & right.mask)[3:].all() and
-                                  _origin_attitude(left, right, duration) is not None)
-                endpoints = self._pose_endpoints[bounds] = (left, right, velocity, fixed_attitude)
-                if len(self._pose_endpoints) > _MAX_EVENTS:
-                    self._pose_endpoints.popitem(last=False)
-            self._pose_endpoints.move_to_end(bounds)
             start, origin = t0, left.pose
-            velocity, fixed_attitude = endpoints[2:]
+            velocity, fixed_attitude = endpoints[2], endpoints[3]
         else:
             start, origin, velocity = knot
             fixed_attitude = False
-        covariance = _pose_increment_covariance(left, right, velocity, (end-start)/1e9,
-                                                overlap/(t1-t0), end == t1, origin)
+        if endpoint_cov is None:
+            covariance = None
+        else:
+            covariance = _pose_increment_covariance(
+                left, right, velocity, (end-start)/1e9,
+                overlap/(t1-t0), end == t1, origin, endpoint_cov)
         self._pose_intervals[key] = (left, right, knot, velocity, covariance, fixed_attitude)
-        self._pose_intervals.move_to_end(key)
-        if len(self._pose_intervals) > _MAX_EVENTS:
-            self._pose_intervals.popitem(last=False)
+        if len(self._pose_intervals) > max(_INTERVAL_CACHE_MAX, _MAX_EVENTS):
+            del self._pose_intervals[next(iter(self._pose_intervals))]
         return velocity, covariance, fixed_attitude
 
     def _pose_start(self, times, index):
@@ -692,13 +760,30 @@ class ExternalOdometry:
         """Return ordered clipped raw intervals in the producer's body tangent."""
         first = max(0, bisect_right(times, begin) - 1)
         last = min(len(times)-1, bisect_left(times, end))
-        for t0, t1 in zip(times[first:last], times[first+1:last+1]):
-            left, right = self.raw_motion[t0], self.raw_motion[t1]
+        raw_motion = self.raw_motion
+        for i in range(first, last):
+            t0 = times[i]
+            t1 = times[i + 1]
+            left, right = raw_motion[t0], raw_motion[t1]
             if right.reset or t1-t0 > _MAX_INTERVAL_NS:
                 continue
-            clipped_end = min(t1, end)
-            overlap = clipped_end - max(t0, begin)
+            clipped_end = t1 if t1 < end else end
+            overlap = clipped_end - (t0 if t0 > begin else begin)
             if overlap <= 0:
+                continue
+            if (left.pose is not None and right.pose is not None and
+                    left.model == right.model and left.origin == right.origin):
+                if left.model in _MEASURED_MODELS and not _continuous_chassis(left, right, t1 - t0):
+                    continue
+                velocity, increment_covariance, fixed_attitude = self._pose_interval(
+                    t0, t1, left, right, clipped_end, overlap)
+                mask = left.mask if left.mask is right.mask else (left.mask & right.mask)
+                if mask is _FULL or mask.all():
+                    yield (velocity, overlap/1e9, mask, left.covariance,
+                           increment_covariance, 0., fixed_attitude)
+                elif mask.any():
+                    yield (np.where(mask, velocity, 0.), overlap/1e9, mask, left.covariance,
+                           increment_covariance, 0., fixed_attitude)
                 continue
             increment_covariance = None
             seconds_to_knot = 0.
@@ -715,7 +800,7 @@ class ExternalOdometry:
                 if bounds not in self._pose_profiles:
                     stamps = times[bisect_left(times, p0):bisect_right(times, p1)]
                     self._pose_profiles[bounds] = _angular_pose_profile(
-                        stamps, [self.raw_motion[t] for t in stamps])
+                        stamps, [raw_motion[t] for t in stamps])
                 knot = self._pose_profiles[bounds].get(t0)
                 # Map each shaped piece's covariance into the physical end
                 # tangent before applying any learned scales or clipping.
@@ -757,13 +842,15 @@ class ExternalOdometry:
             else:
                 continue
             if mask.any():
-                yield (np.where(mask, velocity, 0.), overlap/1e9, mask, covariance,
+                yield (velocity if mask is _FULL or mask.all() else np.where(mask, velocity, 0.),
+                       overlap/1e9, mask, covariance,
                        increment_covariance, seconds_to_knot, fixed_attitude)
 
     def _learned_step(self, learner, velocity, dt, observed, fixed_attitude, measured_chassis):
         # Delayed visual measurements often replay the same measured motion.
         # Its increment, noise scaling and parameter sensitivity depend only on this step.
-        key = (learner.parameters.tobytes(), velocity.tobytes(), dt, observed.tobytes(),
+        param_bytes = b'' if (measured_chassis or not learner.enabled) else learner.parameters.tobytes()
+        key = (param_bytes, velocity.tobytes(), dt, observed.tobytes(),
                fixed_attitude, measured_chassis, learner.enabled)
         step = self._learned_steps.get(key)
         if step is None:
@@ -772,7 +859,7 @@ class ExternalOdometry:
                 calibrated = observed.copy()
                 calibrated[3:] = False
             if measured_chassis:
-                calibrated = np.zeros(6, dtype=bool)
+                calibrated = _ZERO_MASK
             twist = velocity.copy() if measured_chassis else learner.corrected_velocity(velocity, calibrated)
             if fixed_attitude:
                 # Independently corroborated angular increments already measure
@@ -784,13 +871,16 @@ class ExternalOdometry:
             if learner.enabled:
                 sensitivity_increment = (
                     se3_right_jacobian(integrated) @ learner.velocity_parameter_jacobian(velocity, calibrated) * dt)
-            scales = np.exp(np.where(calibrated, learner.parameters[:6], 0.)) * observed
-            step = (twist, delta, _adjoint(_se3_inv(delta)), sensitivity_increment, np.outer(scales, scales))
+            if measured_chassis or not learner.enabled:
+                scales = observed.astype(float)
+            elif calibrated is _FULL:
+                scales = learner._exp_scale()
+            else:
+                scales = np.where(calibrated, learner._exp_scale(), 1.) * observed
+            step = (twist, delta, _adjoint_inv(delta), sensitivity_increment, np.outer(scales, scales))
             self._learned_steps[key] = step
-            if len(self._learned_steps) > _MAX_EVENTS:
-                self._learned_steps.popitem(last=False)
-        else:
-            self._learned_steps.move_to_end(key)
+            if len(self._learned_steps) > max(_STEP_CACHE_MAX, _MAX_EVENTS * 4):
+                del self._learned_steps[next(iter(self._learned_steps))]
         return step
 
     def _advance(self, state, stamp, motion_times):
@@ -808,13 +898,15 @@ class ExternalOdometry:
         if state.motion_model is not None and model != state.motion_model:
             noise, sensitivity = state.covariance, np.zeros((6, 12))
             learner = ExternalMotionLearner(enabled=learner.enabled)
-        mask = np.zeros(6, dtype=bool)
+        mask = None
+        mask_owned = False
         twist = None
         corroborated_span = 0.
+        measured_chassis = model in _MEASURED_MODELS
         pieces = self._intervals(motion_times, state.stamp, stamp)
         for velocity, dt, observed, covariance, increment, seconds_to_knot, fixed_attitude in pieces:
             twist, delta, adjoint, sensitivity_increment, noise_scale = self._learned_step(
-                learner, velocity, dt, observed, fixed_attitude, model in _MEASURED_MODELS)
+                learner, velocity, dt, observed, fixed_attitude, measured_chassis)
             planar_step = plane is not None and not (observed[2] or observed[3] or observed[4])
             if planar_step:
                 coords, projection, old_lift = _footprint(transform, plane)
@@ -824,13 +916,11 @@ class ExternalOdometry:
                 sx = cy * dx - sy * dy
                 sy_disp = sy * dx + cy * dy
                 transform = _move_footprint(transform, plane, (sx, sy_disp, yaw))
-                _, _, lift = _footprint(transform, plane)
+                lift = _footprint_lift(transform, plane)
                 # The displacement rotates with heading but is independent of tilt.
                 step_jacobian = np.array(((1., 0., -sy_disp), (0., 1., sx), (0., 0., 1.)), dtype=float)
                 adjoint = np.eye(6) + (lift @ step_jacobian - old_lift) @ projection
-                axes = np.eye(4)
-                axes[:3, :3] = transform[:3, :3].T @ plane @ _yaw_rotation(coords[2] + yaw)
-                to_body = _adjoint(axes)
+                to_body = _rot_adjoint(transform[:3, :3].T @ plane @ _yaw_rotation(coords[2] + yaw))
             else:
                 transform = transform @ delta
             if fixed_attitude:
@@ -848,7 +938,7 @@ class ExternalOdometry:
                     # the knot's share back to the current clip in its tangent.
                     transport = _adjoint(se3_exp(twist * seconds_to_knot))
                     process_noise = transport @ process_noise @ transport.T
-            if not observed.all():
+            if observed is not _FULL and not observed.all():
                 process_noise = process_noise + np.diag(np.where(observed, 0., .25 * dt))
             if planar_step:
                 process_noise = to_body @ process_noise @ to_body.T
@@ -857,7 +947,13 @@ class ExternalOdometry:
             noise = adjoint @ noise @ adjoint.T + process_noise
             if learner.enabled:
                 sensitivity = adjoint @ sensitivity + sensitivity_increment
-            mask |= observed
+            if mask is None:
+                mask = observed
+            else:
+                if not mask_owned:
+                    mask = mask.copy()
+                    mask_owned = True
+                mask |= observed
         attitude_since = state.corroborated_attitude_since
         if stamp > state.stamp:
             if abs(corroborated_span - (stamp-state.stamp)/1e9) > 1e-9:
@@ -869,13 +965,17 @@ class ExternalOdometry:
             if last_chassis is not None and not _continuous_chassis(last_chassis[1], motion, stamp-last_chassis[0]):
                 chassis_break = stamp
             last_chassis = (stamp, motion)
-        interval_update = mask.any()
-        return replace(state, stamp=stamp, transform=transform, noise=noise, sensitivity=sensitivity,
-                       learner=learner, motion_model=model, planar_basis=plane, corroborated_attitude_since=attitude_since,
-                       last_chassis=last_chassis, chassis_break_ns=chassis_break,
-                       mask=mask if interval_update else state.mask, twist=twist,
-                       last_update='external' if interval_update else None,
-                       motion_since_visual=state.motion_since_visual or bool(interval_update))
+        interval_update = mask is not None and bool(mask.any())
+        return _State(
+            stamp=stamp, transform=transform, noise=noise, sensitivity=sensitivity,
+            learner=learner, alignments=state.alignments, visual=state.visual,
+            training=state.training, mask=mask if interval_update else state.mask,
+            twist=twist, last_update='external' if interval_update else None,
+            motion_since_visual=state.motion_since_visual or interval_update,
+            motion_model=model, planar_basis=plane, visual_carry=state.visual_carry,
+            corroborated_attitude_since=attitude_since, last_chassis=last_chassis,
+            chassis_break_ns=chassis_break,
+        )
 
     def _fresh_gravity_at(self, stamp, motion_times):
         idx = bisect_right(motion_times, stamp) - 1
@@ -1049,16 +1149,25 @@ class ExternalOdometry:
                             solve=self.solve_learning)
         elif learner.enabled and same_segment:
             training = state.training
-        return replace(state, transform=transform, noise=noise, sensitivity=sensitivity,
-                       learner=learner, visual=visual, training=training, mask=_FULL, last_update='vision',
-                       visual_carry=(carry_noise, sensitivity),
-                       motion_since_visual=False)
+        return _State(
+            stamp=state.stamp, transform=transform, noise=noise, sensitivity=sensitivity,
+            learner=learner, alignments=state.alignments, visual=visual, training=training,
+            mask=_FULL, twist=state.twist, last_update='vision', motion_since_visual=False,
+            motion_model=state.motion_model, planar_basis=state.planar_basis,
+            visual_carry=(carry_noise, sensitivity),
+            corroborated_attitude_since=state.corroborated_attitude_since,
+            last_chassis=state.last_chassis, chassis_break_ns=state.chassis_break_ns,
+        )
 
     @staticmethod
     def _spatial_visual_update(state, target, variance, same_segment, gate_roll_pitch=False):
         predicted = state.transform
         residual = se3_log(_se3_rel(predicted, target))
-        diag = np.diag(state.covariance)
+        s = state.sensitivity
+        if state.learner.enabled:
+            diag = state.noise.diagonal() + np.sum((s @ state.learner.covariance) * s, axis=1)
+        else:
+            diag = state.noise.diagonal()
         gain = np.clip(diag / (diag + variance), 0., .8)
         if (same_segment and state.corroborated_attitude_since is not None and
                 state.visual[0] >= state.corroborated_attitude_since):
@@ -1079,24 +1188,27 @@ class ExternalOdometry:
         applied = np.clip(correction, -.05, .05)
         increment = se3_exp(applied)
         transform = predicted @ increment
-        damping = np.diag(1.-gain)
-        noise = damping @ state.noise @ damping.T + np.diag(gain**2*variance)
-        axes = np.eye(4)
-        axes[:3, :3] = increment[:3, :3].T
-        reframe = _adjoint(axes)
+        d = 1. - gain
+        d_noise = (d[:, None] * state.noise) * d
+        noise = d_noise.copy()
+        idx6 = np.arange(6)
+        noise[idx6, idx6] += gain * gain * variance
+        reframe = _rot_adjoint(increment[:3, :3].T)
         noise = reframe @ noise @ reframe.T
-        sensitivity = reframe @ damping @ state.sensitivity
+        sensitivity = reframe @ (d[:, None] * state.sensitivity)
         # For a following visual-only interval, posterior-minus-current-visual
         # contains (I-K) of both prior and visual error, not K of visual error.
-        carry_noise = reframe @ damping @ (state.noise + np.diag(variance)) @ damping @ reframe.T
+        d_carry = d_noise.copy()
+        d_carry[idx6, idx6] += d * d * variance
+        carry_noise = reframe @ d_carry @ reframe.T
         if np.any(correction != applied):
             # A finite SE(3) log's linear part is not a pose-origin offset.
             # Keep the actual unresolved mean error in the bounded body axes.
             nominal = predicted @ se3_exp(correction)
-            axes[:3, :3] = transform[:3, :3].T
-            unapplied = _adjoint(axes) @ _world_pose_offset(transform, nominal)
-            noise = noise + np.outer(unapplied, unapplied)
-            carry_noise = carry_noise + np.outer(unapplied, unapplied)
+            unapplied = _rot_adjoint(transform[:3, :3].T) @ _world_pose_offset(transform, nominal)
+            outer_unapplied = np.outer(unapplied, unapplied)
+            noise = noise + outer_unapplied
+            carry_noise = carry_noise + outer_unapplied
         return transform, noise, sensitivity, carry_noise
 
     def _rebuild(self, begin):
@@ -1222,8 +1334,8 @@ class ExternalOdometry:
         # A predicted direction is useful for continuity but is never a new IMU observation.
         motion = self.raw_motion.get(state.stamp)
         if motion is None and state.motion_model == _PLANAR_POSE:
-            stamp = max((s for s in self.raw_motion if s <= state.stamp), default=None)
-            motion = self.raw_motion.get(stamp)
+            idx = bisect_right(self._motion_times, state.stamp) - 1
+            motion = self.raw_motion.get(self._motion_times[idx]) if idx >= 0 else None
         if state.motion_model != _PLANAR_POSE or motion is None or motion.reset:
             self._tilt_reference = None
             return None
@@ -1240,9 +1352,13 @@ class ExternalOdometry:
         if self._tilt_reference is None:
             return None
         start, source, world_up, start_sigma = self._tilt_reference
-        if (source != context or not 0 < state.stamp-start <= _GRAVITY_BRIDGE_NS or
-                any(m.reset or m.origin != motion.origin or m.model != _PLANAR_POSE
-                    for t, m in self.raw_motion.items() if start < t <= state.stamp)):
+        if source != context or not 0 < state.stamp-start <= _GRAVITY_BRIDGE_NS:
+            self._tilt_reference = None
+            return None
+        lo = bisect_right(self._motion_times, start)
+        hi = bisect_right(self._motion_times, state.stamp)
+        if any(m.reset or m.origin != motion.origin or m.model != _PLANAR_POSE
+               for m in (self.raw_motion[t] for t in self._motion_times[lo:hi])):
             self._tilt_reference = None
             return None
         # Unknown cross-time correlation: bound the relative error by the sum of endpoint sigmas.
@@ -1257,9 +1373,7 @@ class ExternalOdometry:
         pose = self._publication_pose(state)
         self._output_stamp, self._output_pose = state.stamp, pose
         self._slewing_output = pose is not state.transform
-        axes = np.eye(4)
-        axes[:3, :3] = state.transform[:3, :3]
-        frame_rotation = _adjoint(axes)
+        frame_rotation = _rot_adjoint(state.transform[:3, :3])
         covariance = frame_rotation @ state.covariance @ frame_rotation.T
         if self._slewing_output:
             unapplied = _world_pose_offset(pose, state.transform)

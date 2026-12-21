@@ -122,6 +122,14 @@ def _quaternion(matrix):
     return values
 
 
+def _uint8_array(values):
+    """Pack a NumPy array into array('B') without an intermediate bytes copy."""
+    buf = np.ascontiguousarray(values)
+    out = array('B')
+    out.frombytes(memoryview(buf).cast('B'))
+    return out
+
+
 class _StorageLimit(RuntimeError):
     pass
 
@@ -215,6 +223,8 @@ class RtabmapNode(Node):
         self._runtime_error = ''
         self._stop_reason = ''
         self._forwarded = self._dropped = 0
+        self._backend_pacing_timeout_s = min(2.0, max(0.5, self._settings['max_update_ms'] / 1000.))
+        self._paced_drops = self._pacing_timeouts = 0
         self._native_rejections = {'graph': 0, 'cloud': 0}
         self._native_rejection_streaks = {'graph': 0, 'cloud': 0}
         self._disk_bytes = 0
@@ -444,7 +454,8 @@ class RtabmapNode(Node):
                 stamp = msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec
                 validate_cloud_clock(context, self.stream.clock_id, stamp, self._settings.get('capture_mount'))
                 if context.time_basis=='receipt_estimated':
-                    msg=deepcopy(msg)
+                    msg = copy(msg)
+                    msg.header = deepcopy(msg.header)
                     msg.header.stamp.sec,msg.header.stamp.nanosec=divmod(context.observation_stamp_ns,10**9)
             stamp, frame, _ = decode_cloud(msg, max_points=self.stream.max_cloud_points)
             received = (context.ingress_monotonic_ns/1e9 if context is not None and
@@ -458,7 +469,7 @@ class RtabmapNode(Node):
                     depth = (self._input_registry.derived_depth(context)
                              if self._rgb is not None and context is not None and self._input_registry is not None
                              else None)
-                    self._cloud_ingress[key] = (received, context, depth)
+                    self._cloud_ingress[key] = (received, context, depth, payload_digest)
                     while len(self._cloud_ingress) > self.stream.max_pending*3:self._cloud_ingress.popitem(last=False)
                     if self._rgb is not None:
                         searching = self._searching_rgbd()
@@ -490,7 +501,7 @@ class RtabmapNode(Node):
         ingress = self._cloud_ingress.pop(key, None)
         if ingress is None:
             raise ValueError('cloud original ingress context expired')
-        received, observation, depth = ingress
+        received, observation, depth, payload_digest = ingress
         predicted = pose is not None and pose.prediction_anchor_ns is not None
         if pose is not None and pose.chassis_origin is not None:
             self._settings['rgbd_image_recovery'] = False
@@ -536,7 +547,8 @@ class RtabmapNode(Node):
         motion_deadline = now + self.stream.max_age_s - (self._receipt_clock() - received)
         self._queue.append((stamp, cloud, pose, matrix, received, self._admission_seq, observation,
                             (rgb_deadline, motion_deadline), depth,
-                            bool(context and context.get('pose_capture_mount'))))
+                            bool(context and context.get('pose_capture_mount')), payload_digest))
+        self._coalesce_queue_locked()
         if pose is not None:
             # A usable newer observation supersedes optional unlocalized work;
             # never replay a delayed frame into an already advanced native map.
@@ -642,6 +654,8 @@ class RtabmapNode(Node):
             native_recovery={'state': 'unavailable'},
             last_info=None, subscriptions=[], last_preview=0., preview_key=None,
             preview_pending=False, forwarded=0,
+            in_flight_stamp=None, in_flight_since=None, in_flight_receipt=None,
+            in_flight_timed_out=False,
             progress=BackendProgress(timeout_s=max(10.,4*self._settings['max_update_ms']/1000)))
         with self._result_lock:
             self._segments.append(segment)
@@ -687,6 +701,71 @@ class RtabmapNode(Node):
         return (self.stream.continuity_token == pose.external_continuity or
                 (suspended is not None and suspended[1].external_continuity == pose.external_continuity))
 
+    def _backend_pacing_active(self):
+        active = self._active
+        if active is None:
+            return False
+        with self._result_lock:
+            return active['progress'].activity_stamp > 0
+
+    def _backend_pacing_remaining(self, segment):
+        """Return seconds to wait before forwarding another frame, or 0.0 if ready."""
+        if segment is None:
+            return 0.0
+        with self._result_lock:
+            # Pace only after RTAB-Map has emitted stamped /info or /mapGraph
+            # activity, so startup and mock/stub backends without /info never stall.
+            if segment['progress'].activity_stamp <= 0:
+                return 0.0
+            in_flight = segment.get('in_flight_stamp')
+            if in_flight is None or segment['progress'].activity_stamp >= in_flight:
+                segment['in_flight_stamp'] = None
+                segment['in_flight_since'] = None
+                segment['in_flight_receipt'] = None
+                segment['in_flight_timed_out'] = False
+                return 0.0
+            since_mono = segment.get('in_flight_since')
+            since_receipt = segment.get('in_flight_receipt')
+        timeout_s = self._backend_pacing_timeout_s
+        elapsed_mono = (time.monotonic() - since_mono) if since_mono is not None else timeout_s
+        elapsed_receipt = (self._receipt_clock() - since_receipt) if since_receipt is not None else 0.0
+        remaining = timeout_s - max(elapsed_mono, elapsed_receipt)
+        if remaining <= 0.0:
+            with self._result_lock:
+                if segment.get('in_flight_stamp') == in_flight and not segment.get('in_flight_timed_out'):
+                    segment['in_flight_timed_out'] = True
+                    self._pacing_timeouts += 1
+            return 0.0
+        return remaining
+
+    def _coalesce_queue_locked(self):
+        """When backend pacing is active, retain only the freshest frame per class."""
+        if len(self._queue) <= 1 or not self._backend_pacing_active():
+            return
+        rgb_owner = self._rgb_task[2] if self._rgb_task is not None else None
+        last_measured = None
+        for i, queued in enumerate(self._queue):
+            pose = queued[2]
+            if pose is not None and pose.prediction_anchor_ns is None:
+                last_measured = i
+        last_recovery = None
+        start = 0 if last_measured is None else last_measured + 1
+        for i in range(start, len(self._queue)):
+            pose = self._queue[i][2]
+            if pose is None or pose.prediction_anchor_ns is not None:
+                last_recovery = i
+        keep = {idx for idx in (last_measured, last_recovery) if idx is not None}
+        retained = deque()
+        for i, queued in enumerate(self._queue):
+            if i in keep or (rgb_owner is not None and queued[1] is rgb_owner):
+                retained.append(queued)
+            else:
+                self._rgb_reservations.pop(queued[0], None)
+                self._motion_mounts.pop(queued[0], None)
+                self._dropped += 1
+                self._paced_drops += 1
+        self._queue = retained
+
     def _retire_overtaken(self, item):
         if len(item) < 6:
             return False
@@ -712,6 +791,7 @@ class RtabmapNode(Node):
         deadlines = item[7] if len(item) > 7 else (0., 0.)
         depth = item[8] if len(item) > 8 else None
         dynamic_mount = self.stream.extrinsic_mode == 'dynamic' or (len(item) > 9 and item[9])
+        payload_digest = item[10] if len(item) > 10 else None
         predicted = pose is not None and pose.prediction_anchor_ns is not None
         measured = pose if not predicted else None
         # Normalize and dynamic-filter on the worker thread (never holding self._lock)
@@ -723,7 +803,8 @@ class RtabmapNode(Node):
                             far_outlier_range_m=min(3.0, float(max_range) * .75))
         try:
             normalized = normalize_cloud(cloud, observation, None,
-                                         max_points=self.stream.max_cloud_points, **range_kw)
+                                         max_points=self.stream.max_cloud_points,
+                                         source_digest=payload_digest, **range_kw)
         except ValueError:
             with self._lock:
                 self._rgb_reservations.pop(stamp, None)
@@ -871,6 +952,16 @@ class RtabmapNode(Node):
                     if len(submitted) > self.stream.max_pending + 32:
                         submitted.popitem(last=False)
                 segment['progress'].forward(stamp,self._receipt_clock())
+                if stamp > segment['progress'].activity_stamp:
+                    segment['in_flight_stamp'] = stamp
+                    segment['in_flight_since'] = time.monotonic()
+                    segment['in_flight_receipt'] = self._receipt_clock()
+                    segment['in_flight_timed_out'] = False
+                else:
+                    segment['in_flight_stamp'] = None
+                    segment['in_flight_since'] = None
+                    segment['in_flight_receipt'] = None
+                    segment['in_flight_timed_out'] = False
             self._covariance_source = ('inertial_guess' if predicted else 'native_visual' if pose is None else
                 'upstream' if pose.covariance is not None else 'backend_default')
             startup_backlog = self._root_deadline and native.left.data and bool(self._queue)
@@ -924,12 +1015,27 @@ class RtabmapNode(Node):
         else:
             data.laser_scan = copy(cloud)
             data.laser_scan.header = deepcopy(cloud.header)
-            data.laser_scan.fields = [PointField(name=name, offset=i*4, datatype=7, count=1)
-                                     for i, name in enumerate(('x', 'y', 'z'))]
-            data.laser_scan.width, data.laser_scan.height = len(points), 1
-            data.laser_scan.point_step, data.laser_scan.row_step = 12, len(points)*12
-            data.laser_scan.is_bigendian, data.laser_scan.is_dense = False, True
-            data.laser_scan.data = array('B', np.ascontiguousarray(points, dtype='<f4').tobytes())
+            xyz_dense = (
+                len(cloud.fields) == 3
+                and [f.name for f in cloud.fields] == ['x', 'y', 'z']
+                and [f.offset for f in cloud.fields] == [0, 4, 8]
+                and all(f.datatype == 7 and f.count == 1 for f in cloud.fields)
+                and cloud.point_step == 12
+                and cloud.row_step == len(points) * 12
+                and not cloud.is_bigendian
+                and cloud.width == len(points)
+                and cloud.height == 1
+                and len(cloud.data) == len(points) * 12
+            )
+            if not xyz_dense:
+                data.laser_scan.fields = [PointField(name=name, offset=i*4, datatype=7, count=1)
+                                         for i, name in enumerate(('x', 'y', 'z'))]
+                data.laser_scan.width, data.laser_scan.height = len(points), 1
+                data.laser_scan.point_step, data.laser_scan.row_step = 12, len(points)*12
+                data.laser_scan.is_bigendian, data.laser_scan.is_dense = False, True
+                data.laser_scan.data = _uint8_array(np.ascontiguousarray(points, dtype='<f4'))
+            elif not isinstance(cloud.data, array):
+                data.laser_scan.data = array('B', cloud.data)
             data.laser_scan_format = 5
         data.laser_scan_max_pts, data.laser_scan_max_range = 0, 0.
         data.laser_scan_local_transform = self._native_transform(matrix)
@@ -990,6 +1096,7 @@ class RtabmapNode(Node):
                 return data, None
             result = self._rgb_task[1].result(timeout=budget_ms / 1000.)
             self._rgb_timeout_streak = 0
+            self._rgb_task = None
             if result is not None:
                 left, right, info, local, generation = result
                 data.left, data.right = left, right
@@ -1023,6 +1130,8 @@ class RtabmapNode(Node):
                 raise MotionPending('optional RGB preparation is pending within the bounded worker')
             self._rgb_reason = f'optional RGB preparation exceeded {budget_ms} ms; scan forwarded without images'
         except Exception as error:
+            if self._rgb_task is not None and self._rgb_task[0] == key:
+                self._rgb_task = None
             self._rgb_reason = str(error)
         return data, None
 
@@ -1035,9 +1144,14 @@ class RtabmapNode(Node):
             rgb = self._rgb_reservations.pop(stamp, None)
             saved_mount = self._motion_mounts.pop(stamp, None)
         if rgb is None:
-            # Decode may still be running after the cloud left ingress/queue.
-            # Wait only for an already received matching JPEG.
-            rgb = self._rgb.take(stamp, now_ns, wait_s=.02, max_skew_ns=_RGB_RESERVATION_SKEW_NS)
+            # Prefer a sub-ms hardware-synced frame (decoded or retained JPEG)
+            # before falling back to a looser-skew decoded frame, so throttled
+            # background decoding never defeats the identity depth fast path.
+            rgb = self._rgb.take(stamp, now_ns, wait_s=.02, max_skew_ns=_RGB_HARDWARE_SYNC_SKEW_NS)
+        if rgb is None:
+            rgb = self._rgb.take_retained(stamp, max_skew_ns=_RGB_HARDWARE_SYNC_SKEW_NS)
+        if rgb is None:
+            rgb = self._rgb.take(stamp, now_ns, max_skew_ns=_RGB_RESERVATION_SKEW_NS)
         if rgb is None:
             rgb = self._rgb.take_retained(stamp, max_skew_ns=_RGB_RESERVATION_SKEW_NS)
         if rgb is None:
@@ -1108,11 +1222,17 @@ class RtabmapNode(Node):
         else:
             depth = project_measured_depth(measured_depth, registration, self._rgb.K,
                                            self._rgb.width, self._rgb.height)
-        valid = np.isfinite(depth) & (depth > 0.) & (depth <= 65.535)
+        depth_f32 = np.asarray(depth, dtype=np.float32)
+        valid = np.isfinite(depth_f32) & (depth_f32 > np.float32(0.)) & (depth_f32 <= np.float32(65.535))
         if not np.any(valid):
             raise ValueError('measured scan has no depth in the RGB field of view')
-        depth_mm = np.zeros(depth.shape, dtype='<u2')
-        depth_mm[valid] = np.clip(np.rint(depth[valid] * 1000.), 1., 65535.).astype('<u2')
+        with np.errstate(invalid='ignore', over='ignore'):
+            scaled = np.where(valid, np.rint(depth_f32 * np.float32(1000.)), np.float32(0.))
+        np.clip(scaled, np.float32(0.), np.float32(65535.), out=scaled)
+        depth_mm = scaled.astype('<u2')
+        zero_valid = valid & (depth_mm == 0)
+        if np.any(zero_valid):
+            depth_mm[zero_valid] = 1
         left, right = Image(), Image()
         left.header = deepcopy(header)
         left.header.stamp.sec, left.header.stamp.nanosec = divmod(rgb_stamp, 10**9)
@@ -1120,13 +1240,13 @@ class RtabmapNode(Node):
         # ROS accepts typed uint8 arrays directly. Assigning bytes instead runs
         # Python validation per byte, which can exhaust the optional budget.
         left.encoding, left.step = 'bgr8', left.width*3
-        left.data = array('B', image.tobytes())
+        left.data = _uint8_array(image)
         right.header = deepcopy(header)
         right.height, right.width = depth_mm.shape
         # 16UC1 millimeters halves DDS payload size, avoids RTAB-Map's
         # Mem/SaveDepth16Format warning, and compresses sharply in SQLite.
         right.encoding, right.step = '16UC1', right.width*2
-        right.data = array('B', depth_mm.tobytes())
+        right.data = _uint8_array(depth_mm)
         info = CameraInfo()
         info.header, info.height, info.width = deepcopy(left.header), left.height, left.width
         info.distortion_model, info.d = 'plumb_bob', [0.]*5
@@ -1144,9 +1264,19 @@ class RtabmapNode(Node):
 
     def _run(self):
         while not self._worker_stop.is_set() and not self._stopped():
-            self._wake.wait(.25)
             self._wake.clear()
+            active = self._active
+            if active is not None:
+                pace_wait = self._backend_pacing_remaining(active)
+                if pace_wait > 0.:
+                    if active['process'].poll() is not None:
+                        self._runtime_error = 'RTAB-Map process exited (exit ' + str(active['process'].poll()) + ')'
+                        self.freeze_capture()
+                        break
+                    self._wake.wait(min(.25, pace_wait))
+                    continue
             with self._lock:
+                self._coalesce_queue_locked()
                 item = None
                 if self._rgb_task is not None and self._rgb_task[1].done() and not self._stopped():
                     # Consume a completed attachment before another pending
@@ -1167,9 +1297,10 @@ class RtabmapNode(Node):
                 if item is not None and self._retire_overtaken(item):
                     item = None
                 generation = self._motion_generation
-                if self._queue and not waiting_for_rgb:
-                    self._wake.set()
+                has_pending = bool(self._queue) and not waiting_for_rgb
             if item is None:
+                if not has_pending:
+                    self._wake.wait(.25)
                 continue
             try:
                 if self._active is None:
@@ -1184,6 +1315,7 @@ class RtabmapNode(Node):
                     raise RuntimeError('RTAB-Map process exited (exit ' + str(segment['process'].poll()) + ')')
                 self._publish_pair(segment, item, generation)
             except MotionPending as error:
+                has_more = False
                 with self._lock:
                     self._rgb_reason=str(error)
                     if not self._stopped() and generation == self._motion_generation:
@@ -1197,6 +1329,9 @@ class RtabmapNode(Node):
                         self._rgb_reservations.pop(item[0],None)
                         self._motion_mounts.pop(item[0],None)
                         self._dropped+=1
+                    has_more = bool(self._queue) and not waiting_for_rgb
+                if not has_more:
+                    self._wake.wait(.25)
             except ValueError as error:
                 with self._lock:
                     self.stream.last_error = str(error)
@@ -1262,6 +1397,7 @@ class RtabmapNode(Node):
             stamp = self._stamp(msg)
             nodes = {msg.poses_id[i] for i in indices}
             links = [(link.from_id, link.to_id, link.type) for link in getattr(msg, 'links', ())]
+            wake_worker = False
             with self._result_lock:
                 segment['graph'] = (stamp, msg.header.frame_id, pose)
                 segment['graph_node'] = msg.poses_id[index]
@@ -1278,6 +1414,15 @@ class RtabmapNode(Node):
                         if anchor is not None:
                             update_place_position(place, _native_pose(anchor))
                 segment['progress'].graph(stamp, self._receipt_clock(), nodes, links)
+                in_flight = segment.get('in_flight_stamp')
+                if in_flight is not None and stamp >= in_flight:
+                    segment['in_flight_stamp'] = None
+                    segment['in_flight_since'] = None
+                    segment['in_flight_receipt'] = None
+                    segment['in_flight_timed_out'] = False
+                    wake_worker = True
+            if wake_worker:
+                self._wake.set()
             self._publish_snapshot(segment)
             self._native_accepted('graph')
         except (AttributeError, TypeError, ValueError, OverflowError) as error:
@@ -1399,6 +1544,7 @@ class RtabmapNode(Node):
             self._map_pub.publish(message)
 
     def _native_info(self, msg, segment):
+        wake_worker = False
         with self._result_lock:
             values = dict(zip(getattr(msg, 'stats_keys', []), getattr(msg, 'stats_values', [])))
             recovery = [values.get(key) for key in
@@ -1435,36 +1581,45 @@ class RtabmapNode(Node):
                                 relocalization_anchor=int(match[1]), relocalization_inliers=int(match[2]))
             if valid_ref or has_recovery_state:
                 try:
-                    segment['current_ref'] = (msg.ref_id, self._stamp(msg))
+                    msg_stamp = self._stamp(msg)
+                    segment['current_ref'] = (msg.ref_id, msg_stamp)
                     if segment['native_recovery']['state'] != 'external':
                         segment['place_anchor'] = None
                     self._confirm_place_anchor(segment)
-                    segment['progress'].activity(self._stamp(msg),self._receipt_clock())
+                    segment['progress'].activity(msg_stamp, self._receipt_clock())
+                    in_flight = segment.get('in_flight_stamp')
+                    if in_flight is not None and msg_stamp >= in_flight:
+                        segment['in_flight_stamp'] = None
+                        segment['in_flight_since'] = None
+                        segment['in_flight_receipt'] = None
+                        segment['in_flight_timed_out'] = False
+                        wake_worker = True
                 except AttributeError:
                     pass  # No stamped activity evidence in this native message.
-            if not valid_ref:
-                return
-            if segment is self._active and segment['native_recovery']['state'] == 'external':
-                self._root_wait_done.set()
-                self._wake.set()
-            identity = (msg.ref_id, msg.loop_closure_id, msg.proximity_detection_id)
-            frame = getattr(getattr(msg, 'header', None), 'frame_id', None)
-            if isinstance(frame, str) and frame.strip():
-                segment['frame_id'] = frame
-            if identity == segment['last_info']:
-                return
-            if segment['last_info'] is None or segment['last_info'][0] != msg.ref_id:
-                segment['native_updates'] += 1
-            if type(msg.loop_closure_id) is int and msg.loop_closure_id > 0:
-                segment['native_loop_closures'] += 1
-            if type(msg.proximity_detection_id) is int and msg.proximity_detection_id > 0:
-                segment['native_proximity_detections'] += 1
-            segment['last_info'] = identity
+            if valid_ref:
+                if segment is self._active and segment['native_recovery']['state'] == 'external':
+                    self._root_wait_done.set()
+                    wake_worker = True
+                identity = (msg.ref_id, msg.loop_closure_id, msg.proximity_detection_id)
+                frame = getattr(getattr(msg, 'header', None), 'frame_id', None)
+                if isinstance(frame, str) and frame.strip():
+                    segment['frame_id'] = frame
+                if identity != segment['last_info']:
+                    if segment['last_info'] is None or segment['last_info'][0] != msg.ref_id:
+                        segment['native_updates'] += 1
+                    if type(msg.loop_closure_id) is int and msg.loop_closure_id > 0:
+                        segment['native_loop_closures'] += 1
+                    if type(msg.proximity_detection_id) is int and msg.proximity_detection_id > 0:
+                        segment['native_proximity_detections'] += 1
+                    segment['last_info'] = identity
+        if wake_worker:
+            self._wake.set()
 
     def status(self):
         with self._lock:
             health = self.stream.status(now=self._receipt_clock(), measurement_now_ns=self._measurement_now())
             queued, stopped, forwarded, dropped = len(self._queue), self._stopped(), self._forwarded, self._dropped
+            paced_drops = self._paced_drops
             motion_pending = len(self._motion_waiting)
             samples = list(self._rgb_preparation_ms)
             rgb_preparation = dict(budget_ms=_RGB_WAIT_MS, measured_budget_ms=_MEASURED_RGB_WAIT_MS,
@@ -1484,6 +1639,14 @@ class RtabmapNode(Node):
             segment = active['segment_id'] if active else None
             now = self._receipt_clock()
             progress = active['progress'].status(now) if active else {'state': 'idle'}
+            pacing = dict(
+                active=bool(active is not None and active['progress'].activity_stamp > 0),
+                in_flight=bool(active is not None and active.get('in_flight_stamp') is not None),
+                in_flight_stamp_ns=active.get('in_flight_stamp') if active else None,
+                timeout_s=self._backend_pacing_timeout_s,
+                paced_drops=paced_drops,
+                pacing_timeouts=self._pacing_timeouts,
+            )
             recovery = deepcopy(active['native_recovery']) if active else {'state': 'unavailable'}
             recovery_received = active.get('native_recovery_received') if active else None
             recovery_fresh = recovery_received is not None and now - recovery_received <= active['progress'].timeout_s
@@ -1504,6 +1667,7 @@ class RtabmapNode(Node):
             upstream_covariance='known' if self._covariance_source=='upstream' else 'unknown',
             covariance_source=self._covariance_source or 'unknown',
             backend_progress=progress,
+            backend_pacing=pacing,
             segment_lifecycle=[dict(segment_id=s['segment_id'],database=str(s['process'].database_path),
                 state='finalized' if s['finalized'] else 'closing' if s['closing'] else 'active',
                 relation_to_previous='unknown_separate_origin') for s in self._segments],

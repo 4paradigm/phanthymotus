@@ -81,6 +81,11 @@ F2M_SHARED_INLIERS = 20  # pinned RTAB-Map Vis/MinInliers
 F2M_STRONG_SHARED_INLIERS = 2 * F2M_SHARED_INLIERS
 F2M_TRACKING_SHARED_INLIERS = 12
 F2M_PROOF_SPREAD_M = .05
+# Allow small RTAB-Map F2M local bundle-adjustment refinements (matching
+# VisualRecovery.h's 0.02 m bound) without accepting a reset/shifted map.
+F2M_LANDMARK_TOLERANCE_M = .02
+# Tighter bound when admitting a single high-variance (> 0.04 m^2) frame.
+F2M_UNCERTAIN_LANDMARK_TOLERANCE_M = .005
 F2F_TRACKING_MIN_INLIERS = 80
 F2F_TRACKING_MIN_INLIER_RATIO = .4
 # Native F2M keeps its local map while reporting lost and can re-register to
@@ -92,6 +97,9 @@ F2M_RELOCALIZATION_MAX_NS = 4_500_000_000
 F2M_RELOCALIZATION_LATENCY_NS = 1_000_000_000
 F2M_BRIDGE_MAX_AGE_NS = 500_000_000
 IMU_STARTUP_GRACE_S = 1.5
+# Bound DDS FIFO history so lower-rate IMUs (e.g. ~15 Hz) cannot accumulate a
+# multi-second delay line while still absorbing ~160 ms bursts at 200 Hz.
+IMU_QOS_DEPTH = 32
 
 
 class EstimateGate:
@@ -223,8 +231,22 @@ class EstimateGate:
                 if i in inliers and math.isfinite(p.x) and math.isfinite(p.y) and math.isfinite(p.z)}
 
     @staticmethod
-    def _shared_landmarks(points, previous, minimum=F2M_SHARED_INLIERS, *, spread=0.):
-        unchanged = {p for i, p in points.items() if previous.get(i) == p}
+    def _landmark_close(point, reference, tolerance=F2M_LANDMARK_TOLERANCE_M):
+        if reference is None:
+            return False
+        dx = point[0] - reference[0]
+        dy = point[1] - reference[1]
+        dz = point[2] - reference[2]
+        limit = tolerance + 1e-9
+        return dx*dx + dy*dy + dz*dz <= limit*limit
+
+    @staticmethod
+    def _shared_landmarks(points, previous, minimum=F2M_SHARED_INLIERS, *, spread=0.,
+                          tolerance=F2M_LANDMARK_TOLERANCE_M):
+        limit_sq = (tolerance + 1e-9) ** 2
+        unchanged = {p for i, p in points.items()
+                     if (ref := previous.get(i)) is not None and
+                     (p[0]-ref[0])**2 + (p[1]-ref[1])**2 + (p[2]-ref[2])**2 <= limit_sq}
         if len(unchanged) < minimum:
             return 0
         xyz = np.array(list(unchanged))
@@ -399,11 +421,13 @@ class EstimateGate:
                         minimum = (F2M_TRACKING_SHARED_INLIERS if self.state == 'tracking' and
                                    variance <= SIGMA_LIMIT_M**2 and info.inliers >= 4*F2M_SHARED_INLIERS
                                    else F2M_SHARED_INLIERS)
-                        support = self._shared_landmarks(points, previous, minimum)
+                        support = self._shared_landmarks(points, previous, minimum,
+                                                         tolerance=F2M_UNCERTAIN_LANDMARK_TOLERANCE_M)
                         if not support and self.state == 'tracking' and info.inliers >= 4*F2M_SHARED_INLIERS:
                             # A turn can exchange the most recent view without
-                            # losing exact, previously accepted world points.
-                            support = self._shared_landmarks(points, self._recent_landmarks(stamp))
+                            # losing previously accepted world points.
+                            support = self._shared_landmarks(points, self._recent_landmarks(stamp),
+                                                             tolerance=F2M_UNCERTAIN_LANDMARK_TOLERANCE_M)
                 if self.last_pose is None:
                     seed = ((stamp, position, rotation), points)
         if not rotation_ok or (uncertain and not (support or flow_ratio)):
@@ -443,7 +467,7 @@ class EstimateGate:
             # expires, before another RGB-D pair reaches input().
             self._start_landmark_verification(now)
             old_points = {key: point for key, point in points.items()
-                          if self.relocalization_points.get(key) == point}
+                          if self._landmark_close(point, self.relocalization_points.get(key))}
             # Short interruptions can occur while the camera is moving. Cap the
             # motion at one second of travel unless many unchanged old 3-D
             # landmarks pin this pose in the same F2M world, in which case the
@@ -1082,8 +1106,12 @@ class RgbdSession:
                 self.geometry_worker = GeometryWorker(self.fusion.geometry)
                 self.fusion.geometry_runner = self.geometry_worker
             if self.imu_topic is not None:
-                from rclpy.executors import SingleThreadedExecutor
-                self.executor = SingleThreadedExecutor(context=self.node.context)
+                from rclpy.executors import MultiThreadedExecutor
+                # Use a private multi-threaded executor so self.imu_callback_group
+                # (lock-free _enqueue_imu) runs concurrently with visual results,
+                # watchdog, and mount callbacks that acquire self.lock.
+                num_threads = 3 if self.mounts is not None else 2
+                self.executor = MultiThreadedExecutor(num_threads=num_threads, context=self.node.context)
                 self.owns_executor = True
             self.publisher = self.node.create_publisher(String, topic, qos_profile_sensor_data)
             self.status_publisher = self.node.create_publisher(
@@ -1120,15 +1148,23 @@ class RgbdSession:
                 if self.imu is not None and self.fusion is None:
                     from sensor_msgs.msg import Imu
                     self.imu_pub = self.node.create_publisher(Imu, '/' + self.segment + '/imu', qos_profile_sensor_data)
-                # Preserve capture intervals while a visual correction occupies
-                # the callback group; admission still rejects samples over 750 ms old.
-                imu_qos = QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT)
+                # Preserve capture intervals across short stalls while keeping
+                # DDS FIFO latency bounded for lower-rate IMUs.
+                imu_qos = QoSProfile(depth=IMU_QOS_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.imu_callback_group = MutuallyExclusiveCallbackGroup()
                 for source in self.requested_calibration.get('imu_candidates', (self.imu_topic,)):
                     self.node.create_subscription(String, source, self._enqueue_imu, imu_qos,
                                                   callback_group=self.imu_callback_group)
             if self.mounts is not None:
-                self.node.create_subscription(String, self.mounts.declaration['topic'], self._mount, qos_profile_sensor_data)
+                if self.owns_executor:
+                    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+                    self.mount_callback_group = MutuallyExclusiveCallbackGroup()
+                    self.node.create_subscription(String, self.mounts.declaration['topic'], self._mount,
+                                                  qos_profile_sensor_data,
+                                                  callback_group=self.mount_callback_group)
+                else:
+                    self.node.create_subscription(String, self.mounts.declaration['topic'], self._mount,
+                                                  qos_profile_sensor_data)
             self.node.create_timer(.05 if self.fusion else .2, self._watchdog)
             self.executor.add_node(self.node)
             params = estimator_parameters(calibration, self.segment)
@@ -1390,11 +1426,22 @@ class RgbdSession:
             return None
 
     def _mount(self, msg):
+        if self.stop_event.is_set():
+            return
+        try:
+            packet = json.loads(msg.data)
+            now = time.time_ns()
+        except (ValueError, TypeError, AttributeError) as error:
+            with self.lock:
+                if not self.stop_event.is_set():
+                    # Body-reference evidence is optional: camera VO remains valid.
+                    self.mounts.fault(error)
+            return
         with self.lock:
             if self.stop_event.is_set():
                 return
             try:
-                self.mounts.observe(json.loads(msg.data), time.time_ns())
+                self.mounts.observe(packet, now)
             except (ValueError, TypeError, AttributeError) as error:
                 # Body-reference evidence is optional: camera VO remains valid.
                 self.mounts.fault(error)
@@ -1409,20 +1456,25 @@ class RgbdSession:
             self.imu_pending.append((msg, time.time_ns()))
 
     def _controller_imu(self, msg):
+        if self.stop_event.is_set():
+            return
+        try:
+            packet = json.loads(msg.data)
+            now = time.time_ns()
+        except (ValueError, TypeError, AttributeError):
+            return
         with self.lock:
             if self.stop_event.is_set():
                 return
-            try:
-                packet = json.loads(msg.data)
-            except (ValueError, TypeError, AttributeError):
-                return
-            self.rotation_hints.observe_controller(packet, time.time_ns())
+            self.rotation_hints.observe_controller(packet, now)
 
     def _drain_imu(self):
         # Caller owns the estimator lock; ingress only touches its own queue.
         if not hasattr(self, 'imu_pending'):
             return
         with self.imu_queue_lock:
+            if not self.imu_pending:
+                return
             pending = list(self.imu_pending)
             self.imu_pending.clear()
             self.imu_overflow = False
@@ -2317,6 +2369,9 @@ class RgbdSession:
         for lease in getattr(self, "input_leases", ()):
             lease.close()
         if self.spin_worker is not None:
+            wake = getattr(self.executor, 'wake', None)
+            if callable(wake):
+                wake()
             self.spin_worker.join(timeout=5)
             if self.spin_worker.is_alive():
                 raise RuntimeError('RGB-D callback worker did not stop')
@@ -2353,9 +2408,29 @@ class RgbdSession:
                 self._publish_status(make_sample('idle', time.time_ns(), self.segment,
                     self.calibration['clock_id'], reason='RGB-D odometry stopped'), time.time_ns())
         finally:
-            dispose_node(self.executor, self.node, label=self.segment)
             if self.owns_executor:
-                self.executor.shutdown(timeout_sec=5)
+                # Remove node and shut down the private multi-threaded executor
+                # (joining any in-flight worker callbacks) before destroying handles.
+                try:
+                    self.executor.remove_node(self.node)
+                    wake = getattr(self.executor, 'wake', None)
+                    if callable(wake):
+                        wake()
+                except Exception as error:
+                    logging.getLogger(__name__).warning(
+                        'failed to remove ROS node %r from executor: %s', self.segment, error)
+                try:
+                    self.executor.shutdown(timeout_sec=5)
+                except Exception as error:
+                    logging.getLogger(__name__).warning(
+                        'failed to shutdown ROS executor for %r: %s', self.segment, error)
+                try:
+                    self.node.destroy_node()
+                except Exception as error:
+                    logging.getLogger(__name__).warning(
+                        'failed to destroy ROS node %r: %s', self.segment, error)
+            else:
+                dispose_node(self.executor, self.node, label=self.segment)
             if self.log is not None:
                 self.log.close()
             self.directory.cleanup()

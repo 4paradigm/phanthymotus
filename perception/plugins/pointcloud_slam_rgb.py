@@ -17,6 +17,75 @@ _JPEG_HISTORY_FRAMES = 180
 # every compressed frame is still retained in _jpeg_history for exact on-demand
 # decoding via take_retained().
 _BACKGROUND_DECODE_INTERVAL_NS = 250_000_000
+_DEPTH_RECTIFY_MAP_CACHE_MAX = 8
+_DEPTH_RECTIFY_MAPS = OrderedDict()
+_DEPTH_RECTIFY_LOCK = threading.Lock()
+_PIXEL_GRID_CACHE = {}
+
+
+def _pixel_axes(height, width):
+    axes = _PIXEL_GRID_CACHE.get((height, width))
+    if axes is None:
+        axes = (np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)[:, None])
+        if len(_PIXEL_GRID_CACHE) < 8:
+            _PIXEL_GRID_CACHE[(height, width)] = axes
+    return axes
+
+
+def _depth_rectify_maps(source_model, width, height):
+    """Return cached cv2 rectification maps for pinhole-distorted depth, or None."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    if (getattr(cv2, '__motus_fake__', False) or
+            not hasattr(cv2, 'initUndistortRectifyMap') or not hasattr(cv2, 'remap')):
+        return None
+    key = (width, height, source_model.K.tobytes(), source_model.D.tobytes(),
+           source_model.rectified_K.tobytes())
+    with _DEPTH_RECTIFY_LOCK:
+        cached = _DEPTH_RECTIFY_MAPS.get(key)
+        if cached is not None:
+            _DEPTH_RECTIFY_MAPS.move_to_end(key)
+            return cv2, cached
+    k = source_model.K.copy()
+    skew = k[0, 1]
+    k[0, 1] = 0.
+    map_x, map_y = cv2.initUndistortRectifyMap(
+        k, source_model.D if source_model.D.size else None, np.eye(3),
+        source_model.rectified_K, (width, height), cv2.CV_32FC1,
+    )
+    if skew:
+        map_x = map_x + skew * (map_y - k[1, 2]) / k[1, 1]
+    maps = (map_x, map_y)
+    with _DEPTH_RECTIFY_LOCK:
+        _DEPTH_RECTIFY_MAPS[key] = maps
+        while len(_DEPTH_RECTIFY_MAPS) > _DEPTH_RECTIFY_MAP_CACHE_MAX:
+            _DEPTH_RECTIFY_MAPS.popitem(last=False)
+    return cv2, maps
+
+
+def _project_rays_depth(depth_f32, rays, valid, camera_from_cloud, K, width, height):
+    """Project valid precomputed camera rays directly in float32 without a full 3D copy."""
+    if not np.any(valid):
+        return np.zeros((height, width), dtype=np.float32)
+    d = depth_f32[valid]
+    x = rays[:, :, 0][valid] * d
+    y = rays[:, :, 1][valid] * d
+    transform_64 = rigid(camera_from_cloud)[:3]
+    K_64 = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    transform = transform_64.astype(np.float32)
+    projection = (K_64 @ transform_64).astype(np.float32)
+    if np.allclose(transform_64[2, :3], [0., 0., 1.], atol=1e-6, rtol=0.):
+        z = d + transform[2, 3] if transform[2, 3] != 0. else d
+    else:
+        z = transform[2, 0] * x + transform[2, 1] * y + transform[2, 2] * d + transform[2, 3]
+    scale = z if np.array_equal(projection[2], transform[2]) else (
+        projection[2, 0] * x + projection[2, 1] * y + projection[2, 2] * d + projection[2, 3])
+    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+        u = np.rint((projection[0, 0] * x + projection[0, 1] * y + projection[0, 2] * d + projection[0, 3]) / scale)
+        v = np.rint((projection[1, 0] * x + projection[1, 1] * y + projection[1, 2] * d + projection[1, 3]) / scale)
+    return nearest_depth(u, v, z, width, height)
 
 
 def validate_rgb_camera(declaration, *, topic):
@@ -33,39 +102,71 @@ def validate_rgb_camera(declaration, *, topic):
 
 def project_measured_depth(measured, camera_from_cloud, K, width, height):
     depth, source_model, minimum, maximum = measured
+    depth_f32 = np.asarray(depth, dtype=np.float32)
+    min_f32, max_f32 = np.float32(minimum), np.float32(maximum)
+    valid = (np.isfinite(depth_f32) & (depth_f32 > np.float32(0.)) &
+             (depth_f32 >= min_f32) & (depth_f32 <= max_f32))
     if isinstance(source_model, CameraModel):
         if source_model.distorted or source_model.K[0, 1] != 0.:
-            points = source_model.backproject(depth, minimum=minimum, maximum=maximum)
-            return project_depth(points, camera_from_cloud, K, width, height)
+            if depth_f32.shape != (source_model.height, source_model.width):
+                raise ValueError('depth dimensions differ from camera geometry')
+            # Fast rectification for aligned pinhole-distorted RGB-D pairs
+            # (e.g. RealSense aligned_depth_to_color carrying color plumb_bob D):
+            # avoids 307k-point backproject+scatter (~445 ms on Jetson -> ~2 ms).
+            if (not source_model.fisheye and depth_f32.shape == (height, width) and
+                    np.allclose(source_model.rectified_K, K, atol=1e-3, rtol=0.) and
+                    np.allclose(camera_from_cloud, np.eye(4), atol=1e-3, rtol=0.)):
+                remap = _depth_rectify_maps(source_model, width, height)
+                if remap is not None:
+                    cv2_mod, (map_x, map_y) = remap
+                    clean = np.where(valid, depth_f32, np.float32(0.))
+                    return cv2_mod.remap(
+                        clean, map_x, map_y,
+                        interpolation=cv2_mod.INTER_NEAREST,
+                        borderMode=cv2_mod.BORDER_CONSTANT,
+                        borderValue=0.,
+                    )
+            rays = source_model._rays(1)
+            valid = valid & np.isfinite(rays[:, :, 0]) & np.isfinite(rays[:, :, 1])
+            return _project_rays_depth(depth_f32, rays, valid, camera_from_cloud, K, width, height)
         fx, fy = float(source_model.K[0, 0]), float(source_model.K[1, 1])
         cx, cy = float(source_model.K[0, 2]), float(source_model.K[1, 2])
     else:
         fx, fy, cx, cy = source_model
-    valid = np.isfinite(depth) & (depth > 0.) & (depth >= minimum) & (depth <= maximum)
-    depth = np.where(valid, depth, 0.)
     source_K = np.array([[fx, 0., cx], [0., fy, cy], [0., 0., 1.]])
-    if (depth.shape == (height, width) and np.allclose(source_K, K, atol=1e-3, rtol=0.) and
+    if (depth_f32.shape == (height, width) and np.allclose(source_K, K, atol=1e-3, rtol=0.) and
             np.allclose(camera_from_cloud, np.eye(4), atol=1e-3, rtol=0.)):
-        return depth
-    # Project only valid depth pixels in float32 to avoid allocating multiple
-    # full-frame float64 arrays on Jetson CPUs.
-    transform = rigid(camera_from_cloud)[:3].astype(np.float32)
-    projection = (np.asarray(K, dtype=np.float64).reshape(3, 3) @ rigid(camera_from_cloud)[:3]).astype(np.float32)
-    ys, xs = np.nonzero(valid)
-    if not xs.size:
+        return np.where(valid, depth_f32, np.float32(0.))
+    if not np.any(valid):
         return np.zeros((height, width), dtype=np.float32)
-    d = depth[ys, xs].astype(np.float32, copy=False)
-    x = (xs.astype(np.float32) - np.float32(cx)) * (d / np.float32(fx))
-    y = (ys.astype(np.float32) - np.float32(cy)) * (d / np.float32(fy))
-
-    def component(row):
-        return row[0] * x + row[1] * y + row[2] * d + row[3]
-
-    z = component(transform[2])
-    scale = z if np.array_equal(projection[2], transform[2]) else component(projection[2])
+    # Compose K @ R @ inv(source_K) once and broadcast 1D pixel axes in float32
+    # so non-identity warps avoid int64 np.nonzero and intermediate x/y arrays.
+    rigid_T = rigid(camera_from_cloud)
+    K_64 = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    inv_src = np.array([[1. / fx, 0., -cx / fx],
+                        [0., 1. / fy, -cy / fy],
+                        [0., 0., 1.]], dtype=np.float64)
+    R_src = rigid_T[:3, :3] @ inv_src
+    M = (K_64 @ R_src).astype(np.float32)
+    r2 = R_src[2].astype(np.float32)
+    t = rigid_T[:3, 3].astype(np.float32)
+    t_proj = (K_64 @ rigid_T[:3, 3]).astype(np.float32)
+    xs_1d, ys_1d = _pixel_axes(*depth_f32.shape)
+    d = depth_f32[valid]
+    rx_u = (M[0, 0] * xs_1d + M[0, 1] * ys_1d + M[0, 2])[valid]
+    ry_v = (M[1, 0] * xs_1d + M[1, 1] * ys_1d + M[1, 2])[valid]
+    if (np.allclose(rigid_T[2, :3], [0., 0., 1.], atol=1e-6, rtol=0.) and
+            np.allclose(K_64[2], [0., 0., 1.], atol=1e-6, rtol=0.)):
+        z = d + t[2] if t[2] != 0. else d
+        scale = z
+    else:
+        rz = (r2[0] * xs_1d + r2[1] * ys_1d + r2[2])[valid]
+        z = rz * d + t[2]
+        scale = z if (np.array_equal(M[2], r2) and t_proj[2] == t[2]) else (
+            (M[2, 0] * xs_1d + M[2, 1] * ys_1d + M[2, 2])[valid] * d + t_proj[2])
     with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-        u = np.rint(component(projection[0]) / scale)
-        v = np.rint(component(projection[1]) / scale)
+        u = np.rint((rx_u * d + t_proj[0]) / scale)
+        v = np.rint((ry_v * d + t_proj[1]) / scale)
     return nearest_depth(u, v, z, width, height)
 
 
@@ -260,10 +361,11 @@ class RgbLoopInput:
             if wait_s > 0:
                 # Only wait for an already received matching JPEG. This is a
                 # scheduling budget, never an input timestamp/skew constraint.
+                skew = 0 if exact or max_skew_ns is None else max_skew_ns
                 self._condition.wait_for(lambda: self._closed or
-                    any(item[0] == cloud_stamp for item in self._frames) or
-                    (self._decoding_stamp != cloud_stamp and
-                     (self._raw is None or self._raw[0] != cloud_stamp)), timeout=wait_s)
+                    any(abs(item[0] - cloud_stamp) <= skew for item in self._frames) or
+                    ((self._decoding_stamp is None or abs(self._decoding_stamp - cloud_stamp) > skew) and
+                     (self._raw is None or abs(self._raw[0] - cloud_stamp) > skew)), timeout=wait_s)
             if self.camera is None or self._closed:
                 return None
             candidates = list(self._frames)

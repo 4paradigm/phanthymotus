@@ -230,11 +230,12 @@ def test_assisted_recovery_retains_policy_and_reinitializes_imu_history(recovery
 
 def assisted_runtime(monkeypatch):
     monkeypatch.setattr(_FakeNode, 'context', object(), raising=False)
-    def executor(**kw):
+    def executor(*args, **kw):
         value = _FakeExecutor()
         value.shutdown = lambda **kw: None
         return value
     monkeypatch.setattr(sys.modules['rclpy.executors'], 'SingleThreadedExecutor', executor)
+    monkeypatch.setattr(sys.modules['rclpy.executors'], 'MultiThreadedExecutor', executor)
     monkeypatch.setitem(sys.modules, 'rclpy.callback_groups', NS(MutuallyExclusiveCallbackGroup=object))
     subscribe = _FakeNode.create_subscription
     monkeypatch.setattr(_FakeNode, 'create_subscription',

@@ -555,3 +555,48 @@ def test_partial_recovery_needs_spread_in_early_matches_and_publishing_matches(n
         assert visual(gate, stamp, ids=[*range(17), *range(200, 270)], narrow_ids=narrow_ids) is None
     assert visual(gate, 3_700_000_000, ids=[*range(20, 60), *range(220, 300)],
                   narrow_ids=narrow_ids) is None
+
+
+@pytest.mark.parametrize('shift,accepted', [
+    (0.001, True), (0.01, True), (0.019, True), (0.02, True),
+    (0.025, False), (0.05, False), (0.10, False), (1.0, False),
+])
+def test_f2m_relocalization_accepts_small_ba_refinement_and_rejects_world_shift(shift, accepted):
+    gate = anchored()
+    assert gate.status(3_000_000_000) == 'recovering'
+    result = None
+    for i in range(15):
+        result = visual(gate, 5_000_000_000 + i * 100_000_000, x=.003, world_shift=shift)
+        if result is not None or gate.state == 'lost':
+            break
+    assert (result is not None) is accepted
+    if accepted:
+        assert gate.state == 'tracking'
+        assert result['vendor']['motus_slam']['segment_id'] == 'run'
+        assert result['vendor']['relocalization']['shared_landmarks'] == 24
+    else:
+        assert gate.state == 'lost'
+        assert 'did not verify the old landmarks' in gate.reason
+
+
+def test_f2m_strong_relocalization_old_points_accepts_ba_refinement():
+    gate = EstimateGate('run', 'camera_optical', 'camera-clock')
+    for stamp in (1_000_000_000, 1_100_000_000, 1_200_000_000):
+        visual(gate, stamp, ids=range(48))
+    gate.status(3_000_000_000)
+    for i in range(9):
+        assert visual(gate, 3_100_000_000 + i * 270_000_000, lost=True) is None
+    # 15 mm local BA refinement on all 48 landmarks still proves the same F2M
+    # world, allowing the 2-frame strong-match relocalization and extended travel.
+    assert visual(gate, 5_600_000_000, x=1.2, ids=range(48), world_shift=0.015) is None
+    result = visual(gate, 5_690_000_000, x=1.25, ids=range(48), world_shift=0.015)
+    assert result is not None
+    assert result['pose']['position'][0] == 1.25
+    assert result['vendor']['relocalization']['shared_landmarks'] == 48
+
+
+@pytest.mark.parametrize('shift,accepted', [(0.004, True), (0.005, True), (0.01, False)])
+def test_uncertain_covariance_accepts_sub_5mm_ba_jitter_and_rejects_10mm_shift(shift, accepted):
+    gate = anchored()
+    result = visual(gate, 1_300_000_000, variance=.20, world_shift=shift)
+    assert (result is not None) is accepted

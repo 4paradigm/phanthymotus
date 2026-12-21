@@ -113,6 +113,8 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['Grid/NoiseFilteringMinNeighbors'] == '4'
     assert params['Mem/BadSignaturesIgnored'] == 'false'
     assert params['Rtabmap/DetectionRate'] == '0'
+    assert params['topic_queue_size'] == 2
+    assert params['sync_queue_size'] == 4
 
 
 def test_pointcloud_only_fused_mount_pairs_scan_and_odometry_at_gateway_rate(tmp_path):

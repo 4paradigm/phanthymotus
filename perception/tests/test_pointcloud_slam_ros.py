@@ -1248,3 +1248,177 @@ def test_queue_overflow_does_not_evict_measured_anchor_for_unlocalized_scans(nod
     assert len(node._queue) == node.stream.max_pending
     measured_stamps = [item[0] for item in node._queue if item[2] is not None]
     assert measured_stamps == [1_000_000_000]
+
+
+def _stamped_info(stamp_ns, *, ref_id=1, recovery_state=0):
+    sec, nanosec = divmod(stamp_ns, 1_000_000_000)
+    return NS(
+        header=NS(frame_id='map', stamp=NS(sec=sec, nanosec=nanosec)),
+        ref_id=ref_id,
+        loop_closure_id=0,
+        proximity_detection_id=0,
+        stats_keys=['Motus/RecoveryState/', 'Motus/Relocalizations/', 'Motus/VisualInliers/'],
+        stats_values=[float(recovery_state), 0., 0.],
+    )
+
+
+def test_backend_pacing_bounds_inflight_and_coalesces_stale_frames_evenly(tmp_path, monkeypatch):
+    import plugins.pointcloud_slam_ros as ros
+    from test_pointcloud_slam_stream import external_fusion
+
+    NativeProcess.instances = []
+    monkeypatch.setattr(ros, 'RtabmapProcess', NativeProcess)
+    normalized_stamps = []
+    real_normalize = ros.normalize_cloud
+
+    def spy_normalize(msg, *args, **kwargs):
+        normalized_stamps.append(msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec)
+        return real_normalize(msg, *args, **kwargs)
+
+    monkeypatch.setattr(ros, 'normalize_cloud', spy_normalize)
+    clock = [1.0]
+    n = ros.RtabmapNode('/o', '/c', settings(max_pending=10, max_update_ms=3000),
+                        session_dir=tmp_path / 'session')
+    n._receipt_clock = lambda: clock[0]
+    n._measurement_clock_ns = lambda: int(clock[0] * 1_000_000_000)
+    n.start()
+    try:
+        # Frame 0 starts RTAB-Map and its /info activates in-flight pacing.
+        n._odom(NS(data=json.dumps(external_fusion(1000, x=0.0))))
+        n._cloud(cloud(1_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+        n._native_info(_stamped_info(1_000_000_000, ref_id=1), n._active)
+        assert n.status()['backend_pacing']['active'] is True
+        assert n.status()['backend_pacing']['in_flight'] is False
+
+        # Frame 1 forwards immediately and marks backend in-flight.
+        clock[0] = 1.5
+        n._odom(NS(data=json.dumps(external_fusion(1500, x=0.1))))
+        n._cloud(cloud(1_500_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+        assert n.status()['backend_pacing']['in_flight'] is True
+        assert n.status()['backend_pacing']['in_flight_stamp_ns'] == 1_500_000_000
+
+        # While RTAB-Map is busy on Frame 1, 3 newer 2 Hz frames arrive.
+        # Pacing must NOT stuff them into RTAB-Map or run normalize_cloud on dropped ones.
+        for ms, x in ((2000, 0.2), (2500, 0.3), (3000, 0.4)):
+            clock[0] = ms / 1000.0
+            n._odom(NS(data=json.dumps(external_fusion(ms, x=x))))
+            n._cloud(cloud(ms * 1_000_000))
+        time.sleep(0.05)
+        status = n.status()
+        assert status['forwarded_clouds'] == 2
+        assert status['runtime_queue'] == 1
+        assert status['backend_pacing']['paced_drops'] == 2
+        assert normalized_stamps == [1_000_000_000, 1_500_000_000]
+
+        # RTAB-Map finishes Frame 1 -> worker immediately wakes and forwards freshest Frame 4 (3000 ms).
+        n._native_info(_stamped_info(1_500_000_000, ref_id=2), n._active)
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
+        frames = published(n, '/sensor_data')[0].raw_messages
+        stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec for m in frames]
+        assert stamps == [1_000_000_000, 1_500_000_000, 3_000_000_000]
+        assert normalized_stamps == [1_000_000_000, 1_500_000_000, 3_000_000_000]
+    finally:
+        n.close()
+        n.destroy_node()
+
+
+def test_backend_pacing_preserves_measured_anchor_over_unlocalized_scans(tmp_path, monkeypatch):
+    import plugins.pointcloud_slam_ros as ros
+    from test_pointcloud_slam_stream import external_fusion
+
+    NativeProcess.instances = []
+    monkeypatch.setattr(ros, 'RtabmapProcess', NativeProcess)
+    clock = [1.0]
+    n = ros.RtabmapNode('/rgbd_odometry/i_6f6e65/state/odom', '/c',
+                        settings(max_pending=6, max_update_ms=3000),
+                        session_dir=tmp_path / 'session')
+    n._receipt_clock = lambda: clock[0]
+    n._measurement_clock_ns = lambda: int(clock[0] * 1_000_000_000)
+    n.start()
+    try:
+        n._odom(NS(data=json.dumps(external_fusion(1000, x=0.0))))
+        n._cloud(cloud(1_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+        n._native_info(_stamped_info(1_000_000_000, ref_id=1), n._active)
+
+        clock[0] = 1.5
+        n._odom(NS(data=json.dumps(external_fusion(1500, x=0.1))))
+        n._cloud(cloud(1_500_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+
+        # Queue one measured anchor (2000 ms), then lose pose and send 3 unlocalized scans
+        # (all within the 2.0 s pacing safety timeout from Frame 1 at t=1.5 s).
+        clock[0] = 2.0
+        n._odom(NS(data=json.dumps(external_fusion(2000, x=0.2))))
+        n._cloud(cloud(2_000_000_000))
+        lost = odom(2100, status='lost'); lost['pose'] = None
+        n._odom(NS(data=json.dumps(lost)))
+        for ms in (2200, 2500, 2800):
+            clock[0] = ms / 1000.0
+            n._cloud(cloud(ms * 1_000_000))
+        time.sleep(0.05)
+        with n._lock:
+            queued_stamps = [(item[0], item[2] is not None) for item in n._queue]
+        assert queued_stamps == [(2_000_000_000, True), (2_800_000_000, False)]
+
+        # Ack Frame 1 (1500) -> forwards measured anchor 2000; ack 2000 -> forwards freshest unlocalized 2800.
+        n._native_info(_stamped_info(1_500_000_000, ref_id=2), n._active)
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
+        n._native_info(_stamped_info(2_000_000_000, ref_id=3), n._active)
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 4)
+        frames = published(n, '/sensor_data')[0].raw_messages
+        stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec for m in frames]
+        assert stamps == [1_000_000_000, 1_500_000_000, 2_000_000_000, 2_800_000_000]
+    finally:
+        n.close()
+        n.destroy_node()
+
+
+def test_backend_pacing_safety_timeout_and_searching_ack_prevent_deadlock(tmp_path, monkeypatch):
+    import plugins.pointcloud_slam_ros as ros
+    from test_pointcloud_slam_stream import external_fusion
+
+    NativeProcess.instances = []
+    monkeypatch.setattr(ros, 'RtabmapProcess', NativeProcess)
+    clock = [1.0]
+    n = ros.RtabmapNode('/o', '/c', settings(max_pending=6, max_update_ms=3000),
+                        session_dir=tmp_path / 'session')
+    n._receipt_clock = lambda: clock[0]
+    n._measurement_clock_ns = lambda: int(clock[0] * 1_000_000_000)
+    n.start()
+    try:
+        n._odom(NS(data=json.dumps(external_fusion(1000, x=0.0))))
+        n._cloud(cloud(1_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+        n._native_info(_stamped_info(1_000_000_000, ref_id=1), n._active)
+
+        # Forward Frame 1 (1500 ms) and withhold its /info -> stays paced.
+        clock[0] = 1.5
+        n._odom(NS(data=json.dumps(external_fusion(1500, x=0.1))))
+        n._cloud(cloud(1_500_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+        clock[0] = 2.0
+        n._odom(NS(data=json.dumps(external_fusion(2000, x=0.2))))
+        n._cloud(cloud(2_000_000_000))
+        time.sleep(0.05)
+        assert n.status()['forwarded_clouds'] == 2
+
+        # Advance receipt clock past safety timeout (2.0 s) -> releases Frame 2 without deadlock.
+        clock[0] = 3.6
+        n._wake.set()
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
+        assert n.status()['backend_pacing']['pacing_timeouts'] == 1
+
+        # Queue Frame 3 (2500 ms) and ack Frame 2 (2000 ms) via searching /info (ref_id=0).
+        clock[0] = 4.0
+        n._odom(NS(data=json.dumps(external_fusion(2500, x=0.3))))
+        n._cloud(cloud(2_500_000_000))
+        time.sleep(0.05)
+        assert n.status()['forwarded_clouds'] == 3
+        n._native_info(_stamped_info(2_000_000_000, ref_id=0, recovery_state=1), n._active)
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 4)
+    finally:
+        n.close()
+        n.destroy_node()

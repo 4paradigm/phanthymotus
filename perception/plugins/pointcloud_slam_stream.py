@@ -1,6 +1,6 @@
 """Bounded numeric cloud/pose association; producers own physical alignment."""
 from collections import deque, OrderedDict
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 import math
 import uuid
@@ -13,6 +13,15 @@ from .pointcloud_slam_contract import declares_measured_body
 from .pointcloud_slam_odom import decode_slam_odom, decode_slam_prediction
 from .pointcloud_slam_transforms import rigid as _rigid, within_measured_motion_bounds
 from .pointcloud_slam_capture_mount import MappingMounts
+
+
+def _clone_cloud(cloud):
+    """Clone PointCloud2 headers without deep-copying immutable point bytes under lock."""
+    if hasattr(cloud, 'header') and hasattr(cloud, 'data') and hasattr(cloud, 'fields'):
+        cloned = copy(cloud)
+        cloned.header = deepcopy(cloud.header)
+        return cloned
+    return deepcopy(cloud)
 
 
 class SlamStream:
@@ -455,12 +464,12 @@ class SlamStream:
             capture_context['child_from_cloud']=self.extrinsic.tolist()
         if capture_context is None and (self.extrinsic_mode == 'dynamic' or
                 (self._pose_capture_mount and self._external_body_frame is not None)):
-            self._unmatched_clouds[stamp_ns] = (frame, deepcopy(cloud), now if received is None else received)
+            self._unmatched_clouds[stamp_ns] = (frame, _clone_cloud(cloud), now if received is None else received)
             while len(self._unmatched_clouds) > self.max_pending:
                 self._unmatched_clouds.popitem(last=False)
                 self._dropped_pending += 1
             return
-        self._accept_cloud(stamp_ns, frame, deepcopy(cloud), now=now, received=received,
+        self._accept_cloud(stamp_ns, frame, _clone_cloud(cloud), now=now, received=received,
                            capture_context=capture_context)
 
     def _accept_cloud(self, stamp_ns, frame, cloud, *, now, measurement_now_ns=None, received=None,
