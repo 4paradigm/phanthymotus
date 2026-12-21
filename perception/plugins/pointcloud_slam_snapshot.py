@@ -154,7 +154,15 @@ def _plan(connection, graph, max_points):
     return sources, stride, optimized
 
 
-def _load(sources, stride):
+def _load(sources, stride, *, max_height_m=None):
+    clip_z = (
+        float(max_height_m)
+        if (max_height_m is not None
+            and not isinstance(max_height_m, bool)
+            and isinstance(max_height_m, (int, float))
+            and math.isfinite(max_height_m) and max_height_m > 0)
+        else None
+    )
     clouds = []
     for node_id, pose, cells, ground, scan, scan_info in sources:
         local = None
@@ -168,6 +176,10 @@ def _load(sources, stride):
             transform = _matrix(scan_info[28:])
             if points is not None and transform is not None:
                 local = _transform(points, transform)   # sensor frame -> node frame
+                if clip_z is not None:
+                    below = local[local[:, 2] <= clip_z]
+                    if len(below):
+                        local = below
         if local is None or not len(local):
             continue
         matrix = _matrix(pose)
@@ -177,13 +189,15 @@ def _load(sources, stride):
     return clouds
 
 
-def rebuild(database_path, *, max_points, fallback=None, places=()):
+def rebuild(database_path, *, max_points, fallback=None, places=(), max_height_m=None):
     """Return a complete ``sensor/mapping`` packet, or ``fallback`` on any problem."""
     started = time.monotonic()
     try:
         if fallback is None or len(fallback) < 17:
             return fallback
         marker = _marker(fallback)
+        flags = fallback[12]
+        reference = 'camera_optical' if flags & 8 else 'body' if flags & 16 else None
         database = Path(database_path).resolve()
         connection = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
         try:
@@ -195,7 +209,8 @@ def rebuild(database_path, *, max_points, fallback=None, places=()):
                 located = [node_id for node_id in graph if node_id in optimized]
                 if located:
                     marker = optimized[max(located)]
-            clouds = _load(sources, stride)
+            clouds = _load(sources, stride,
+                           max_height_m=None if reference == 'camera_optical' else max_height_m)
         finally:
             connection.close()
         if not clouds:
@@ -203,8 +218,6 @@ def rebuild(database_path, *, max_points, fallback=None, places=()):
         points = np.concatenate(clouds)
         if not len(points) or not np.isfinite(points).all():
             raise ValueError('no finite graph points')
-        flags = fallback[12]
-        reference = 'camera_optical' if flags & 8 else 'body' if flags & 16 else None
         packet = encode_mapping(points, marker, max_points=int(max_points), pose_reference=reference)
         # Historical caches without optimized poses retain their original marker.
         if optimized is None:

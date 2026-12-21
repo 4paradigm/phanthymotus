@@ -614,6 +614,22 @@ _clamp = coordination_mod._clamp
 # proportional in.
 _CEILING_HEADROOM = 1.5
 
+_STALE_DEPTH_RAMP_START_MS = 750.0
+_STALE_DEPTH_RAMP_END_MS = 1500.0
+_STALE_DEPTH_MIN_VX = 0.15
+
+
+def _stale_depth_speed_cap(depth_age_ms, vx_max: float) -> float:
+    """Linearly taper the forward speed cap to 0.15 m/s over depth age 750->1500 ms."""
+    floor_vx = min(vx_max, _STALE_DEPTH_MIN_VX)
+    if (isinstance(depth_age_ms, bool)
+            or not isinstance(depth_age_ms, (int, float))
+            or not math.isfinite(depth_age_ms)):
+        return floor_vx
+    span = _STALE_DEPTH_RAMP_END_MS - _STALE_DEPTH_RAMP_START_MS
+    frac = min(1.0, max(0.0, (float(depth_age_ms) - _STALE_DEPTH_RAMP_START_MS) / span))
+    return vx_max - frac * max(0.0, vx_max - floor_vx)
+
 
 def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
     """Take the robot's own width from its descriptor, or stay wide.
@@ -2328,8 +2344,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if depth.get("depth_stale_lidar_guard"):
         if not lidar_covers_front:
             return Decision(stop, BLIND, "反应式避障：等待有效深度")
-        # Conservative cap while visual depth is expired (pending real-robot calibration).
-        target_speed = min(target_speed, 0.15)
+        # Linearly taper forward speed from config.vx_max down to 0.15 m/s over
+        # depth age 750->1500 ms (or hold 0.15 m/s when bridging without a depth
+        # frame or valid age) to avoid ~1 Hz sawtooth braking during depth bursts.
+        target_speed = min(
+            target_speed,
+            _stale_depth_speed_cap(None if lidar_only_bridge else depth_age_ms, config.vx_max),
+        )
 
     if lidar_covers_front:
         cam_yaw_now, _ = _live_camera_yaw_pitch(depth)

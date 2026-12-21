@@ -34,7 +34,7 @@ def _g2o_available():
         return False
 
 
-def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof=False,
+def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3dof=False,
                        voxel_size_m=0.08, max_obstacle_height_m=None):
     """Run an offline global proximity loop-closure & graph optimization pass before saving.
 
@@ -77,17 +77,23 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
             '--Icp/PointToPlane', 'true',
             '--Icp/PointToPlaneK', '10',
             '--Icp/PointToPlaneMinComplexity', '0.02',
+            '--Icp/RangeMax', '4.5',
             '--Grid/CellSize', voxel,
-            '--Grid/NoiseFilteringRadius', '0.10',
-            '--Grid/NoiseFilteringMinNeighbors', '5',
-            '--Grid/RayTracing', 'false',
+            '--Grid/3D', 'false',
+            '--Grid/NoiseFilteringRadius', '0.20',
+            '--Grid/NoiseFilteringMinNeighbors', '4',
+            '--Grid/RayTracing', 'true',
+            '--Grid/RangeMax', '4.0',
+            '--RGBD/CreateOccupancyGrid', 'true',
             '--RGBD/ProximityBySpace', 'true',
             '--RGBD/ProximityOdomGuess', 'true',
             '--RGBD/ProximityAngle', '60',
             '--RGBD/ProximityMaxGraphDepth', '0',
             '--RGBD/ProximityPathMaxNeighbors', '2',
+            '--RGBD/ProximityMergedScanCovFactor', '10',
             '--RGBD/LocalRadius', '3.5',
-            '--RGBD/OptimizeMaxError', '2.0',
+            '--RGBD/OptimizeMaxError', '3.0',
+            '--Rtabmap/DetectionRate', '0',
             '--Optimizer/Strategy', '1' if g2o else '0',
         ]
         if has_rgb:
@@ -117,7 +123,9 @@ def reprocess_database(database_path, *, timeout_s=90., use_g2o=None, force_3dof
                 and max_obstacle_height_m > 0):
             cmd.extend(['--Grid/MaxObstacleHeight', str(float(max_obstacle_height_m))])
         cmd.extend([str(db), str(tmp_db)])
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=float(timeout_s))
+        effective_timeout = (min(300., max(120., 0.3 * orig_nodes))
+                             if timeout_s is None else float(timeout_s))
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=effective_timeout)
         if proc.returncode != 0 or not tmp_db.is_file() or tmp_db.stat().st_size == 0:
             return False
         with sqlite3.connect(f'{tmp_db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
@@ -192,13 +200,15 @@ def mapping_parameters(database_path, namespace, settings):
         'Icp/PointToPlane': 'true', 'Icp/PointToPlaneK': '10',
         'Icp/PointToPlaneMinComplexity': '0.02',
         'Optimizer/Strategy': '1' if _g2o_available() else '0',
-        'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
+        'Icp/VoxelSize': str(settings['voxel_size_m']), 'Icp/RangeMax': '4.5',
+        'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
-        'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
-        'Grid/RayTracing': 'false',
+        'Grid/NoiseFilteringRadius': '0.20', 'Grid/NoiseFilteringMinNeighbors': '4',
+        'Grid/RayTracing': 'false', 'Grid/RangeMax': '4.0',
         'RGBD/ProximityBySpace': 'true', 'RGBD/NeighborLinkRefining': 'true',
         # Scan-only one-to-one registration needs a non-null pose guess.
         'RGBD/ProximityOdomGuess': 'true', 'RGBD/ProximityPathMaxNeighbors': '1',
+        'RGBD/ProximityMergedScanCovFactor': '10',
         'Rtabmap/MemoryThr': str(settings['max_working_nodes']),
         'Rtabmap/TimeThr': str(settings['max_update_ms']),
         'DbSqlite3/JournalMode': '0', 'DbSqlite3/Synchronous': '1'}
@@ -209,8 +219,9 @@ def mapping_parameters(database_path, namespace, settings):
                           motus_preview_max_points=int(settings.get('preview_max_points', DEFAULT_PREVIEW_POINTS)),
                           motus_preview_interval=float(settings.get('preview_interval_s', 1.)))
     if settings.get('rgb_input') is not None:
-        # Follow the default 2 Hz metric cloud stream so that successive
-        # observations can preserve geometric overlap through a turn.
+        # Accept every frame from the upstream rate-limited cloud stream
+        # (Rtabmap/DetectionRate=0 avoids ~1 Hz aliasing with a 2 Hz stream) so
+        # successive observations preserve geometric overlap through a turn.
         # Keep RGBD/NeighborLinkRefining=false so narrow-FOV depth ICP cannot
         # distort accurate visual-IMU odometry along corridors, while enabling
         # unlimited graph-depth proximity loop closure with multi-frame submaps.
@@ -220,10 +231,10 @@ def mapping_parameters(database_path, namespace, settings):
                            'Vis/MaxDepth': '4.5',
                            'GFTT/MinDistance': '10',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
-                           'Rtabmap/DetectionRate': '2',
+                           'Rtabmap/DetectionRate': '0',
                            'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
-                           'RGBD/OptimizeMaxError': '2.0',
+                           'RGBD/OptimizeMaxError': '3.0',
                            'RGBD/ProximityOdomGuess': 'true',
                            'RGBD/ProximityAngle': '60',
                            'RGBD/ProximityMaxGraphDepth': '0',
@@ -233,8 +244,7 @@ def mapping_parameters(database_path, namespace, settings):
                            'Icp/CorrespondenceRatio': '0.2',
                            'Icp/MaxTranslation': '0.5',
                            'Icp/MaxRotation': '0.5',
-                           'Icp/OutlierRatio': '0.7',
-                           'Grid/RangeMax': '0'})
+                           'Icp/OutlierRatio': '0.7'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
                                'Kp/NNStrategy': '4', 'Vis/CorNNType': '4'})
@@ -242,7 +252,7 @@ def mapping_parameters(database_path, namespace, settings):
         parameters['motus_rgbd_image_recovery'] = True
     if paired_sensor_odom(settings):
         parameters.update(subscribe_odom=False, motus_paired_sensor_odom=True)
-        parameters['Rtabmap/DetectionRate'] = '2'
+        parameters['Rtabmap/DetectionRate'] = '0'
         if settings.get('rgb_input') is None:
             parameters['motus_paired_scan'] = True
             # Preserve measured neighbor poses during a turn. Weak scan ICP

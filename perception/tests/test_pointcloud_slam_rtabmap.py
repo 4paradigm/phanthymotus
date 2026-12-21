@@ -67,8 +67,14 @@ def test_runtime_parameters_use_external_odom_exact_sync_and_scan_only(tmp_path)
         assert 'Optimizer/Robust' not in params
         assert params['Rtabmap/MemoryThr'] == '300' and params['Rtabmap/TimeThr'] == '100'
         assert params['Grid/Sensor'] == '0' and params['Icp/VoxelSize'] == '0.08'
+        assert params['Icp/RangeMax'] == '4.5'
         assert params['Grid/3D'] == 'true'
+        assert params['Grid/NoiseFilteringRadius'] == '0.20'
+        assert params['Grid/NoiseFilteringMinNeighbors'] == '4'
+        assert params['Grid/RayTracing'] == 'false'
+        assert params['Grid/RangeMax'] == '4.0'
         assert params['RGBD/ProximityBySpace'] == 'true'
+        assert params['RGBD/ProximityMergedScanCovFactor'] == '10'
     finally:
         process.close(timeout_s=3)
 
@@ -83,12 +89,13 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert all(params[k] is False for k in ('subscribe_rgb', 'subscribe_rgbd', 'subscribe_depth'))
     assert params['Reg/Strategy'] == '2'
     assert params['Vis/MinInliers'] == '20'
-    assert params['RGBD/OptimizeMaxError'] == '2.0'
+    assert params['RGBD/OptimizeMaxError'] == '3.0'
     assert params['RGBD/ProximityOdomGuess'] == 'true'
     assert params['RGBD/ProximityAngle'] == '60'
     assert params['RGBD/ProximityBySpace'] == 'true'
     assert params['RGBD/ProximityMaxGraphDepth'] == '0'
     assert params['RGBD/ProximityPathMaxNeighbors'] == '2'
+    assert params['RGBD/ProximityMergedScanCovFactor'] == '10'
     assert params['RGBD/NeighborLinkRefining'] == 'false'
     assert params['RGBD/LocalRadius'] == '3.5'
     assert 'RGBD/LinearUpdate' not in params
@@ -99,10 +106,13 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['Icp/MaxTranslation'] == '0.5'
     assert params['Icp/MaxRotation'] == '0.5'
     assert params['Icp/OutlierRatio'] == '0.7'
+    assert params['Icp/RangeMax'] == '4.5'
     assert params['RGBD/LoopCovLimited'] == 'true'
-    assert params['Grid/RangeMax'] == '0'
+    assert params['Grid/RangeMax'] == '4.0'
+    assert params['Grid/NoiseFilteringRadius'] == '0.20'
+    assert params['Grid/NoiseFilteringMinNeighbors'] == '4'
     assert params['Mem/BadSignaturesIgnored'] == 'false'
-    assert params['Rtabmap/DetectionRate'] == '2'
+    assert params['Rtabmap/DetectionRate'] == '0'
 
 
 def test_pointcloud_only_fused_mount_pairs_scan_and_odometry_at_gateway_rate(tmp_path):
@@ -114,7 +124,7 @@ def test_pointcloud_only_fused_mount_pairs_scan_and_odometry_at_gateway_rate(tmp
     assert params['subscribe_odom'] is False
     assert params['motus_paired_sensor_odom'] is True
     assert params['motus_paired_scan'] is True
-    assert params['Rtabmap/DetectionRate'] == '2'
+    assert params['Rtabmap/DetectionRate'] == '0'
     assert params['RGBD/NeighborLinkRefining'] == 'false'
     assert params['RGBD/ProximityBySpace'] == 'false'
 
@@ -286,7 +296,7 @@ def test_external_capture_mount_sends_pose_and_scan_on_one_native_input(tmp_path
     assert params['subscribe_sensor_data'] is True
     assert params['subscribe_odom'] is False
     assert params['motus_paired_sensor_odom'] is True
-    assert params['Rtabmap/DetectionRate'] == '2'
+    assert params['Rtabmap/DetectionRate'] == '0'
 
 
 def test_native_overrides_support_gravity_constraints_and_reject_bad_types(tmp_path):
@@ -417,10 +427,17 @@ def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_
     assert _flag(rgb_cmd, '--Icp/MaxTranslation') == '0.5'
     assert _flag(rgb_cmd, '--Icp/MaxRotation') == '0.5'
     assert _flag(rgb_cmd, '--Icp/OutlierRatio') == '0.7'
+    assert _flag(rgb_cmd, '--Icp/RangeMax') == '4.5'
     assert _flag(rgb_cmd, '--Mem/UseOdomGravity') == 'true'
-    assert _flag(rgb_cmd, '--Grid/NoiseFilteringRadius') == '0.10'
-    assert _flag(rgb_cmd, '--Grid/NoiseFilteringMinNeighbors') == '5'
-    assert _flag(rgb_cmd, '--Grid/RayTracing') == 'false'
+    assert _flag(rgb_cmd, '--Rtabmap/DetectionRate') == '0'
+    assert _flag(rgb_cmd, '--RGBD/CreateOccupancyGrid') == 'true'
+    assert _flag(rgb_cmd, '--RGBD/OptimizeMaxError') == '3.0'
+    assert _flag(rgb_cmd, '--RGBD/ProximityMergedScanCovFactor') == '10'
+    assert _flag(rgb_cmd, '--Grid/3D') == 'false'
+    assert _flag(rgb_cmd, '--Grid/NoiseFilteringRadius') == '0.20'
+    assert _flag(rgb_cmd, '--Grid/NoiseFilteringMinNeighbors') == '4'
+    assert _flag(rgb_cmd, '--Grid/RayTracing') == 'true'
+    assert _flag(rgb_cmd, '--Grid/RangeMax') == '4.0'
 
     # DB with empty/NULL Data.image -> stays ICP-only (Reg/Strategy=1)
     scan_db = tmp_path / 'scan_only.db'
@@ -434,7 +451,16 @@ def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_
     assert _flag(scan_cmd, '--Reg/Strategy') == '1'
     assert '--Vis/MinInliers' not in scan_cmd
     assert _flag(scan_cmd, '--Icp/PointToPlane') == 'true'
-    assert _flag(scan_cmd, '--Grid/NoiseFilteringRadius') == '0.10'
+    assert _flag(scan_cmd, '--Icp/RangeMax') == '4.5'
+    assert _flag(scan_cmd, '--Rtabmap/DetectionRate') == '0'
+    assert _flag(scan_cmd, '--RGBD/CreateOccupancyGrid') == 'true'
+    assert _flag(scan_cmd, '--RGBD/OptimizeMaxError') == '3.0'
+    assert _flag(scan_cmd, '--RGBD/ProximityMergedScanCovFactor') == '10'
+    assert _flag(scan_cmd, '--Grid/3D') == 'false'
+    assert _flag(scan_cmd, '--Grid/NoiseFilteringRadius') == '0.20'
+    assert _flag(scan_cmd, '--Grid/NoiseFilteringMinNeighbors') == '4'
+    assert _flag(scan_cmd, '--Grid/RayTracing') == 'true'
+    assert _flag(scan_cmd, '--Grid/RangeMax') == '4.0'
 
 
 def test_mapping_parameters_enable_point_to_plane_icp_and_rgb_depth_bounds(tmp_path):
@@ -450,3 +476,35 @@ def test_mapping_parameters_enable_point_to_plane_icp_and_rgb_depth_bounds(tmp_p
     assert rgb['Vis/MinDepth'] == '0.2'
     assert rgb['Vis/MaxDepth'] == '4.5'
     assert rgb['GFTT/MinDistance'] == '10'
+
+
+def test_reprocess_database_scales_default_timeout_with_node_count_and_honors_explicit_timeout(tmp_path, monkeypatch):
+    from pathlib import Path
+    import subprocess
+    mod = backend()
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
+
+    def _run_for(node_count, *, timeout_s=None):
+        db = tmp_path / f'nodes_{node_count}_{timeout_s}.db'
+        with sqlite3.connect(db) as conn:
+            conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+            conn.executemany('INSERT INTO Node(id) VALUES (?)', [(i,) for i in range(1, node_count + 1)])
+        seen_timeout = []
+
+        def _fake_run(cmd, **kw):
+            seen_timeout.append(kw.get('timeout'))
+            out_path = Path(cmd[-1])
+            with sqlite3.connect(out_path) as conn:
+                conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+                conn.executemany('INSERT INTO Node(id) VALUES (?)', [(i,) for i in range(1, node_count + 1)])
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+        monkeypatch.setattr(mod.subprocess, 'run', _fake_run)
+        kw = {} if timeout_s is None else {'timeout_s': timeout_s}
+        assert mod.reprocess_database(db, use_g2o=True, **kw) is True
+        return seen_timeout[0]
+
+    assert _run_for(10) == pytest.approx(120.0)
+    assert _run_for(700) == pytest.approx(210.0)
+    assert _run_for(1500) == pytest.approx(300.0)
+    assert _run_for(700, timeout_s=45.0) == pytest.approx(45.0)

@@ -866,6 +866,7 @@ class PointCloudSlamPlugin:
                                             'preview_max_points', DEFAULT_PREVIEW_POINTS),
                                         fallback=seg['snapshot'],
                                         places=seg.get('places', ()),
+                                        max_height_m=reprocess_kw['max_obstacle_height_m'],
                                     )
                     map_id, revision, _ = save_rtabmap_revision(_ARCHIVE_DIR, artifacts,
                         self._session_settings, self._map_name, self._bound_map_id, save_request,

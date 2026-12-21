@@ -1855,3 +1855,132 @@ def test_pivot_floor_keeps_standard_safety_floor():
     stop_line = 0.60
     expected = P.reactive.pivot_safety_floor(stop_line)
     assert P._pivot_floor(stop_line) == pytest.approx(expected)
+
+
+def _forward_body_mount():
+    """Body <- optical transform for a level forward-facing RGB-D camera at z=0.6 m."""
+    return np.array([
+        [0., 0., 1., 0.15],
+        [-1., 0., 0., 0.0],
+        [0., -1., 0., 0.60],
+        [0., 0., 0., 1.0],
+    ], dtype=float)
+
+
+def _clear_lidar_ring(radius_m=4.0, n=72):
+    angles = np.linspace(-math.pi, math.pi, n, endpoint=False)
+    return np.column_stack((radius_m * np.cos(angles), radius_m * np.sin(angles)))
+
+
+def test_stale_depth_lidar_guard_linearly_ramps_speed_cap_across_750_to_1500ms():
+    """When depth_stale_lidar_guard is active with verified LiDAR, linearly ramp
+    forward speed cap from config.vx_max down to 0.15 m/s over depth age 750->1500 ms
+    instead of hard-clamping at 750 ms."""
+    cfg = P.Config(
+        vx_max=0.50, floor_vx=0.0, k_fwd=0.5,
+        reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60,
+        reactive_intrinsics=(80, 62., 40.),
+        reactive_vertical_intrinsics=(60, 62., 30.),
+    )
+    dm = np.full((60, 80), 4.0, dtype=np.float32)
+    mount = _forward_body_mount()
+    ring = _clear_lidar_ring(4.0)
+    wp = P.MapWaypoint(distance_m=3.0, yaw_error_rad=0.0, at_goal=False)
+
+    def _vx_at(age_ms):
+        state = P.State(target="place", mode="place", startup_ground_checked=True)
+        depth = {
+            "map": dm, "source_ms": 1000, "age_ms": age_ms,
+            "body_from_optical": mount,
+            "lidar_points": ring, "lidar_verified_mount": True,
+            "depth_stale_lidar_guard": True,
+        }
+        d = P.decide_command(detections=None, depth=depth,
+                             odom={"vx": 0.3, "vy": 0.0, "wz": 0.0},
+                             config=cfg, state=state, dt=0.1, waypoint=wp)
+        assert d.values is not None and d.status == P.APPROACHING
+        return d.values[0]
+
+    vx_750 = _vx_at(750)
+    vx_900 = _vx_at(900)
+    vx_1125 = _vx_at(1125)
+    vx_1350 = _vx_at(1350)
+    vx_1500 = _vx_at(1500)
+    vx_2200 = _vx_at(2200)
+
+    assert vx_750 == pytest.approx(0.50, abs=0.02)
+    assert vx_1125 == pytest.approx(0.325, abs=0.02)
+    assert vx_1500 == pytest.approx(0.15, abs=0.02)
+    assert vx_2200 == pytest.approx(0.15, abs=0.02)
+    assert vx_750 > vx_900 > vx_1125 > vx_1350 > vx_1500
+
+
+def test_stale_depth_lidar_guard_caps_conservatively_without_age_or_depth_map():
+    """Missing/non-finite age_ms, lidar-only bridge (no depth map), and lower vx_max
+    must stay conservatively capped, and unguarded stale depth must still return BLIND."""
+    cfg = P.Config(
+        vx_max=0.50, floor_vx=0.0, k_fwd=0.5,
+        reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60,
+        reactive_intrinsics=(80, 62., 40.),
+        reactive_vertical_intrinsics=(60, 62., 30.),
+    )
+    dm = np.full((60, 80), 4.0, dtype=np.float32)
+    mount = _forward_body_mount()
+    ring = _clear_lidar_ring(4.0)
+    wp = P.MapWaypoint(distance_m=3.0, yaw_error_rad=0.0, at_goal=False)
+
+    # Missing age_ms falls back to 0.15 m/s conservative floor
+    d_no_age = P.decide_command(
+        detections=None,
+        depth={"map": dm, "source_ms": 1000, "body_from_optical": mount,
+               "lidar_points": ring, "lidar_verified_mount": True,
+               "depth_stale_lidar_guard": True},
+        odom={"vx": 0.2, "vy": 0.0, "wz": 0.0},
+        config=cfg, state=P.State(target="place", mode="place", startup_ground_checked=True),
+        dt=0.1, waypoint=wp,
+    )
+    assert d_no_age.values is not None and d_no_age.values[0] == pytest.approx(0.15, abs=0.02)
+
+    # Lidar-only bridge (map=None) holds 0.15 m/s even if age_ms < 1500
+    d_lidar_only = P.decide_command(
+        detections=None,
+        depth={"map": None, "bands": {}, "age_ms": 900,
+               "lidar_points": ring, "lidar_verified_mount": True,
+               "depth_stale_lidar_guard": True},
+        odom={"vx": 0.2, "vy": 0.0, "wz": 0.0},
+        config=cfg, state=P.State(target="place", mode="place", startup_ground_checked=True),
+        dt=0.1, waypoint=wp,
+    )
+    assert d_lidar_only.values is not None and d_lidar_only.values[0] == pytest.approx(0.15, abs=0.02)
+
+    # Lower vx_max (< 0.15) is never exceeded
+    slow_cfg = P.Config(
+        vx_max=0.10, floor_vx=0.0, k_fwd=0.5,
+        reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60,
+        reactive_intrinsics=(80, 62., 40.),
+        reactive_vertical_intrinsics=(60, 62., 30.),
+    )
+    d_slow = P.decide_command(
+        detections=None,
+        depth={"map": dm, "source_ms": 1000, "age_ms": 1125, "body_from_optical": mount,
+               "lidar_points": ring, "lidar_verified_mount": True,
+               "depth_stale_lidar_guard": True},
+        odom={"vx": 0.05, "vy": 0.0, "wz": 0.0},
+        config=slow_cfg, state=P.State(target="place", mode="place", startup_ground_checked=True),
+        dt=0.1, waypoint=wp,
+    )
+    assert d_slow.values is not None and d_slow.values[0] <= 0.10 + 1e-6
+
+    # Without verified LiDAR front guard, stale depth still returns BLIND stop
+    d_blind = P.decide_command(
+        detections=None,
+        depth={"map": dm, "source_ms": 1000, "age_ms": 900, "body_from_optical": mount,
+               "depth_stale_lidar_guard": True},
+        odom={"vx": 0.2, "vy": 0.0, "wz": 0.0},
+        config=cfg, state=P.State(target="place", mode="place", startup_ground_checked=True),
+        dt=0.1, waypoint=wp,
+    )
+    assert d_blind.status == P.BLIND and d_blind.values == [0.0] * 6

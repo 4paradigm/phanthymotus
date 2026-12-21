@@ -187,3 +187,34 @@ def test_optimized_snapshot_updates_last_mapped_position_and_typed_heading(tmp_p
     assert np.allclose([x,y],[.02,.03])
     assert np.isclose(yaw,-np.pi/2)
     assert flags==23
+
+
+def test_rebuild_falls_back_to_3d_scan_when_reprocessed_cells_are_2d(tmp_path):
+    """2D raytraced reprocess writes CV_32FC2 obstacle_cells (type=13) and no
+    ground_cells; snapshot rebuild must ignore 2D cells and preserve 3D preview
+    from Data.scan, clipping ceiling points above max_height_m only in non-optical frames."""
+    cells_2d = np.asarray([[1.0, 2.0], [3.0, 4.0]], dtype='<f4')
+    blob_2d = zlib.compress(cells_2d.tobytes()) + struct.pack('<iii', 1, len(cells_2d), 13)
+    local = np.eye(4)
+    scan_info = np.asarray([0.0] * 7 + list(local[:3, :].ravel()), dtype='<f4').tobytes()
+    database = _database(tmp_path / 'grid2d.db', [
+        (1, _pose_blob(1, 0), blob_2d, None,
+         _cloud_blob([[0.5, 0.0, 0.2], [0.5, 0.0, 1.6], [0.5, 0.0, 2.6]]), scan_info),
+    ], links=[(1, 1)])
+    # Without max_height_m, all 3D scan points are retained.
+    unclipped = _decode(module.rebuild(database, max_points=100, fallback=_fallback()))[4]
+    assert len(unclipped) == 3
+    assert np.allclose(sorted(unclipped[:, 2].tolist()), [0.2, 1.6, 2.6], atol=1e-5)
+
+    # In body frame with max_height_m=2.0, ceiling point (z=2.6) is clipped.
+    body_fallback = struct.pack('<fffBI', 5.0, 6.0, 0.25, 19, 0)  # flags & 16 => body
+    clipped = _decode(module.rebuild(database, max_points=100, fallback=body_fallback, max_height_m=2.0))[4]
+    assert len(clipped) == 2
+    assert np.allclose(sorted(clipped[:, 2].tolist()), [0.2, 1.6], atol=1e-5)
+    assert np.allclose(clipped[:, 0], [1.5, 1.5], atol=1e-5)
+
+    # In camera_optical frame (flags & 8), Z is forward depth and must not be clipped.
+    optical_fallback = struct.pack('<fffBI', 5.0, 6.0, 0.25, 11, 0)  # flags & 8 => camera_optical
+    optical = _decode(module.rebuild(database, max_points=100, fallback=optical_fallback, max_height_m=2.0))[4]
+    assert len(optical) == 3
+    assert np.allclose(sorted(optical[:, 2].tolist()), [0.2, 1.6, 2.6], atol=1e-5)
