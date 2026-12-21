@@ -2,13 +2,12 @@
 """
 plugins/pose.py — PosePerceptionPlugin: COCO-17 human keypoints + action labels.
 
-Subscribes to an `image/jpeg` topic, runs a prebuilt TensorRT pose engine
-through `utils.tensorrt_runtime` (letterbox and decode in
-`plugins/vision_runtime.py`, exactly as vop and visual_depth do), and publishes
-what each person in frame is doing. Multi-instance, one instance per input
-topic.
+Each instance runs the TensorRT pose engine on one `image/jpeg` stream.
+An optional registered `image/depth-zlib` input adds metric COCO-17 joints
+to the skeleton in the RGB optical frame. All outputs derive from the RGB
+topic, regardless of wiring order. Missing depth leaves the 2D pose intact.
 
-**Three output topics, not one, and that is the design.** agent-core copies the
+**Output topics.** agent-core copies the
 *whole* message of a subscribed topic into the event bus as event text
 (`agent-core/src/topic_subscriber.py`), so every byte published on the topic
 wired to `decision_core` is a byte of LLM context on every frame. 17 keypoints x
@@ -17,13 +16,14 @@ useless to a text model anyway — but it is exactly what the dashboard wants to
 draw. So the fat payload goes somewhere the LLM does not subscribe:
 
     {input}/poses                data/json      lean: action + bbox + centre
-    {input}/poses/skeleton       sensor/pose2d   full keypoints, for the renderer
+    {input}/poses/skeleton       sensor/pose2d   2D joints and optional keypoints_3d_m
+    {input}/poses/gesture        data/json      gesture transitions (opt-in)
     {input}/poses/overlay_img    image/jpeg      skeleton drawn on the frame (opt-in)
 
 A dashboard renderer only ever sees one topic — `detail-panel.js` opens a single
 `/ws/bus/{topic}` for the selected port — so an overlay cannot be assembled in
-the browser from two of them. Hence the third topic, which costs a draw and a
-JPEG encode per frame and is therefore off by default.
+the browser from two of them. Drawing and encoding the overlay costs one
+extra JPEG encode per frame, so it is off by default.
 
 The engine loads lazily on the first `start`, like visual_depth: on an 8 GB Orin
 already running vop, depth, OCR, ASR and TTS, memory rather than GPU time is the
@@ -1862,12 +1862,9 @@ class PosePerceptionPlugin:
         if active:
             input_topic = active._input_topic
             depth_topic = active._depth_stream.topic if active._depth_stream else ""
-        elif len(topics) == 2 and not args.get("camera_info"):
-            # Before start the ordering of two arbitrary topic names is unknown.
-            input_topic, depth_topic = "", ""
         else:
             try:
-                input_topic, depth_topic = input_pair(args)
+                input_topic, depth_topic = input_pair(args, defer_untyped=True)
             except ValueError as error:
                 return {**base, "state": "error", "message": str(error)}
 

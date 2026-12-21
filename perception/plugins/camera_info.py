@@ -37,6 +37,8 @@ fitted through, while the depth map reported clear.
 from __future__ import annotations
 
 SCHEMA = "motus.camera/1"
+# Fallback for canvas queries that carry topic names without declarations.
+DEPTH_TOPIC_SUFFIXES = ("/visual_depth", "/camera/head/depth", "/camera/depth", "/depth")
 
 
 def for_topic(declarations, topic: str) -> dict:

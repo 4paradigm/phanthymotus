@@ -9,7 +9,7 @@ from threading import Lock
 
 import numpy as np
 
-from plugins.camera_info import camera_id, for_topic, rescale_K
+from plugins.camera_info import DEPTH_TOPIC_SUFFIXES, camera_id, for_topic, rescale_K
 
 
 DEPTH_FORMAT = "image/depth-zlib"
@@ -31,16 +31,20 @@ def input_topics(args):
     return list(dict.fromkeys(t for t in topics if t))
 
 
-def input_pair(args):
+def input_pair(args, *, defer_untyped=False):
     rgb, depth = [], []
     for topic in input_topics(args):
         fmt = for_topic(args.get("camera_info"), topic).get("format")
-        if fmt == DEPTH_FORMAT or (not fmt and topic.endswith(("/depth", "/visual_depth"))):
+        if fmt == DEPTH_FORMAT or (not fmt and topic.endswith(DEPTH_TOPIC_SUFFIXES)):
             depth.append(topic)
         elif not fmt or fmt == "image/jpeg":
             rgb.append(topic)
         else:
             raise ValueError(f"Unsupported pose input format: {fmt}")
+    # Core may supply only custom names before start. Without a depth
+    # suffix or declarations we cannot choose the RGB base for outputs.
+    if defer_untyped and len(rgb) == 2 and not depth and not args.get("camera_info"):
+        return "", ""
     if len(depth) > 1 or len(rgb) > 1 or (depth and not rgb):
         raise ValueError("pose expects one RGB image and at most one registered depth stream")
     return (rgb[0] if rgb else ""), (depth[0] if depth else "")

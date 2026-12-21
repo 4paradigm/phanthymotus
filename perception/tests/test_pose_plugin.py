@@ -1667,12 +1667,36 @@ def test_depth_confirmation_is_per_instance_and_cannot_override_unknown():
         plugin.dispatch("pose", {"action": "stop"})
 
 
-def test_info_without_declarations_uses_live_wiring_or_defers_to_start():
+@pytest.mark.parametrize("depth", [
+    "/ubuntu/camera/depth", "/camera/head/depth", "/other/depth", "/other/visual_depth",
+])
+@pytest.mark.parametrize("depth_first", [False, True])
+def test_idle_canvas_resolves_pose_outputs_before_start(depth, depth_first):
+    plugin, _ = _plugin()
+    rgb = "/ubuntu/camera/rgb"
+    topics = [depth, rgb] if depth_first else [rgb, depth]
+    # Core's resolveDerivedTopics sends inputArgs(topics) without camera_info.
+    args = dict(instance_id="pose-1", input_topic=topics[0], input_topics=topics)
+    info = plugin.dispatch("pose", dict(args, action="info"))
+    assert info["state"] == "idle"
+    assert info["topic_in"] == [
+        {"topic": rgb, "format": "image/jpeg"},
+        {"topic": depth, "format": "image/depth-zlib"},
+    ]
+    assert info["topic_out"][:2] == [
+        {"topic": rgb + "/poses", "format": "data/json"},
+        {"topic": rgb + "/poses/skeleton", "format": "sensor/pose2d"},
+    ]
+    assert not plugin._nodes
+    assert "depth_calibration" not in info
+
+
+def test_info_defers_ambiguous_custom_names_until_start_then_uses_live_wiring():
     plugin, _ = _plugin()
     args = dict(input_topic="/custom/z", input_topics=["/custom/z", "/custom/color"])
     cameras = {"/custom/z": {"format": "image/depth-zlib"}, "/custom/color": {"format": "image/jpeg"}}
     idle = plugin.dispatch("pose", dict(args, action="info"))
-    assert idle["state"] == "idle" and idle["topic_in"] == []
+    assert idle["state"] == "idle" and idle["topic_in"] == idle["topic_out"] == []
     try:
         plugin.dispatch("pose", dict(args, action="start", camera_info=cameras))
         live = plugin.dispatch("pose", dict(args, action="info"))

@@ -3659,8 +3659,12 @@ Wire one JPEG camera and optionally its **measured, registered**
 `image/depth-zlib` stream to the same pose instance, in either order.
 Two JPEG streams, two depth streams or depth alone cause a start error.
 Stop the instance before rewiring. Core sends `camera_info` on `start`.
-Before then, `info` leaves a pair of untyped inputs unresolved. Once running
-it reports the actual subscriptions, including custom topic names.
+Before start, `info` recognises a depth topic ending in `/depth` or
+`/visual_depth` in either wiring order and derives every output topic from
+the RGB input. The suffix identifies the port only. It cannot establish
+metric depth or registration. Two custom names without a depth suffix
+remain unresolved until their formats arrive. Explicit formats take
+precedence. Running instances report their actual subscriptions.
 
 Depth must contain little-endian uint16 optical Z in millimetres. Both
 ports must declare the same camera ID. For equal resolutions, at least
@@ -3689,7 +3693,8 @@ timestamps in nanoseconds (decimal strings when available). Each inference
 uses the closest available depth capture within 50 ms from a 12-frame buffer.
 The two ROS header stamps must use the same time base. If both ports declare
 `vendor.clock_id`, a mismatch disables projection. If either omits it,
-verify the time base on the device. Pose never waits for depth.
+verify the time base on the device. For example, the G1 declaration in
+driver PR #831 supplies a clock ID on depth alone. Pose never waits for depth.
 Check `info.depth_calibration` if no pair is accepted. A missing or corrupt
 pair leaves the 2D result intact and omits all metric fields.
 
@@ -3705,6 +3710,20 @@ use shoulders and hips. Facing is an estimate from anatomical left/right,
 not gaze. `nearest_keypoint_index` and `nearest_keypoint_distance_m` describe
 visible samples, not collision clearance. Check `quality_flags` before using
 a joint. RGB-only streams, photo actions and the lean topic stay unchanged.
+
+For example, a subscriber to `{input}/poses/skeleton` can measure a reach
+toward the camera. Read the two joints from the same person in the same
+message. A larger positive difference means the wrist is farther in front
+of the shoulder along the camera axis.
+
+```python
+if skeleton.get("depth", {}).get("state") == "ok":
+    for person in skeleton["persons"]:
+        xyz = person["keypoints_3d_m"]
+        shoulder, wrist = xyz[6], xyz[10]  # COCO right shoulder and right wrist
+        if shoulder is not None and wrist is not None:
+            print("Right arm reach (m)", shoulder[2] - wrist[2])
+```
 
 ### Four output topics, and why it is not one
 
