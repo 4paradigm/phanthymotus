@@ -277,7 +277,7 @@ plugins:
   # One depth input. Metric output requires declared pinhole intrinsics,
   # millimetre optical-Z semantics and explicit capture/receipt time context.
   pointcloud:
-    enabled: false
+    enabled: true
     namespace: ""       # auto-detect from hostname if empty
     fps: 2
     # Rendering ceiling is 40000 per frame (pointcloud.js MAX_POINTS); keep the
@@ -294,10 +294,10 @@ plugins:
   # missing mount, enter child_from_cloud (rigid 4x4) in the card instance config.
   # The following deployment settings are generic RTAB-Map/resource overrides.
   rgbd_odometry:
-    enabled: false
+    enabled: true
 
   pointcloud_slam:
-    enabled: false
+    enabled: true
     # Empty preserves the pinned backend defaults. Allowed: RGBD/LinearUpdate
     # (meters), RGBD/AngularUpdate (radians), finite nonnegative values only.
     native_parameters: {}
