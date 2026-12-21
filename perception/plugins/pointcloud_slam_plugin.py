@@ -32,6 +32,8 @@ _DEFAULTS = {'max_gap_ms': 200, 'max_age_s': 2,
              'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS,
              'max_dynamic_mount_skew_ms': None, 'force_3dof': False,
              'filter_dynamic_objects': True,
+             'stationary_linear_m': 0.08, 'stationary_angular_rad': 0.08,
+             'stationary_refresh_interval_s': 2.5,
              'max_mapping_range_m': 5.5, 'native_parameters': {}}
 _RETIRED = {'robot', 'input_policy', 'clock_relation_verified', 'extrinsic_calibrated',
             'preview_enabled', 'preview_backend', 'preview_geometry', 'preview_relocalization',
@@ -410,6 +412,13 @@ class PointCloudSlamPlugin:
         max_range = cfg.get('max_mapping_range_m', 4.0)
         if isinstance(max_range, bool) or not isinstance(max_range, (int, float)) or not math.isfinite(max_range) or max_range < 0:
             raise ValueError('max_mapping_range_m must be a nonnegative number')
+        for key in ('stationary_linear_m', 'stationary_angular_rad'):
+            value = cfg.get(key, 0.08)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(key + ' must be a nonnegative number')
+        refresh = cfg.get('stationary_refresh_interval_s', 2.5)
+        if isinstance(refresh, bool) or not isinstance(refresh, (int, float)) or not math.isfinite(refresh) or refresh <= 0:
+            raise ValueError('stationary_refresh_interval_s has an invalid value')
         native_overrides(cfg.get('native_parameters', {}))
         if cfg.get('extrinsic_mode', 'static') not in ('static', 'dynamic'):
             raise ValueError('extrinsic_mode must be static or dynamic')

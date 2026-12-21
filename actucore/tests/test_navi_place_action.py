@@ -813,7 +813,7 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
         s.pose(last_match_stamp_ms=1_000_000)
         s.depth()
     else:
-        s.now[0] += .45
+        s.now[0] += .40
         s.pose()
         s.card._config.max_depth_age_ms = 475
     s.card._tick()
@@ -872,10 +872,10 @@ def test_rear_sweep_includes_a_short_turn_packet_dropped_at_the_driver(place_car
         s.now[0] += .1
     assert s.card._limited_twists == ((.30, 0., .6),)
     yaw_rate = -.6
-    s.now[0] = (s.card._map_pose["last_match_stamp_ms"] + 499) / 1000.
+    s.now[0] = (s.card._map_pose["last_match_stamp_ms"] + 440) / 1000.
     s.depth()
     s.card._tick()
-    assert s.packets[-1]["ttl_ms"] == 1 and s.packets[-1]["values"][5] == -.6
+    assert s.packets[-1]["ttl_ms"] == 60 and s.packets[-1]["values"][5] == -.6
     s.now[0] += .1
     s.pose()
     s.depth()
@@ -1402,3 +1402,289 @@ def test_place_sweep_fallback_prefers_forward_arc_over_inplace_pivot(place_card,
     pkt = s.packets[-1]
     assert pkt["values"][0] == pytest.approx(0.25)
     assert pkt["values"][5] == pytest.approx(0.0)
+
+
+def test_place_freshness_guard_brakes_smoothly_before_sink_drop_without_lost_churn(place_card):
+    """When monotonic-age map_pose pauses past max_obs_age_ms - 50 ms (but within
+    1500 ms pose_max_age_ms lost hysteresis), navi must emit a clean zero brake
+    with fresh obs_stamp_ms and full ttl_ms instead of sending a stale non-zero
+    command that ControlSink silently drops and trips watchdog."""
+    s = place_card
+    s.grid(places=[{"name": "P0", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0., pose_age_ms=30, match_age_ms=80)
+    assert s.start()["state"] == "error"  # fixture helper requests '前台'
+    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})
+    assert res["state"] == "running"
+    route = s.card._place_route
+
+    # Fresh pose -> normal forward motion with full TTL.
+    s.card._tick()
+    pkt = s.packets[-1]
+    assert pkt["values"][0] > 0.
+    assert pkt["ttl_ms"] == s.card._ttl_ms
+    assert pkt["stamp_ms"] - pkt["obs_stamp_ms"] <= 50
+
+    # 460 ms pause (remaining obs budget 40 ms < 50 ms transport margin): clean
+    # zero brake, fresh obs_stamp_ms, ordinary TTL, NO lost recovery churn.
+    s.now[0] += .46
+    s.depth(distance=2.5)
+    s.card._tick()
+    brake_margin = s.packets[-1]
+    assert brake_margin["values"] == [0.] * 6
+    assert brake_margin["obs_stamp_ms"] == brake_margin["stamp_ms"]
+    assert brake_margin["ttl_ms"] == s.card._ttl_ms
+    assert s.card._last_decision.status == "blind"
+    assert route.recovery == ""
+
+    # 700 ms pause (> 500 ms max_obs_age_ms, < 1500 ms pose_max_age_ms):
+    # still smooth zero brake with NO lost churn.
+    s.now[0] += .24
+    s.depth(distance=2.5)
+    s.card._tick()
+    brake_pause = s.packets[-1]
+    assert brake_pause["values"] == [0.] * 6
+    assert brake_pause["obs_stamp_ms"] == brake_pause["stamp_ms"]
+    assert brake_pause["ttl_ms"] == s.card._ttl_ms
+    assert route.recovery == ""
+
+    # Fresh map_pose arrives -> immediately resumes driving smoothly.
+    s.now[0] += .05
+    s.depth(distance=2.5)
+    s.pose(x=0.1, y=0., yaw=0., pose_age_ms=20, match_age_ms=60)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0.
+    assert route.recovery == ""
+
+    # Pause exceeding 1500 ms monotonic pose_max_age_ms triggers lost recovery.
+    s.now[0] += 1.55
+    s.depth(distance=2.5)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert route.recovery == "reconnect"
+
+
+def test_near_goal_stall_resets_on_loss_replan_exit_and_pauses_when_blind_or_stale(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3.0, "y": 0.}])
+    s.depth(distance=.50)
+    s.pose(x=2.3, y=0., yaw=0., pose_age_ms=20, match_age_ms=50)
+    assert s.start()["state"] == "running"
+    route = s.card._place_route
+
+    # Accumulate near-goal stall inside near_goal_zone_m (~1.05 m).
+    for _ in range(30):
+        s.now[0] += .1
+        s.depth(distance=.50)
+        s.pose(x=2.3, y=0., yaw=0., pose_age_ms=20, match_age_ms=50)
+        s.card._tick()
+    stalled_before_pause = route.near_goal_stall_s
+    assert stalled_before_pause >= 2.5
+
+    # Freshness-guard brake (map_pose paused 600 ms -> BLIND without lost) must
+    # NOT increment near_goal_stall_s.
+    s.now[0] += .55
+    for _ in range(4):
+        s.now[0] += .1
+        s.depth(distance=.50)
+        s.card._tick()
+        assert s.card._last_decision.status == "blind"
+        assert route.recovery == ""
+    assert route.near_goal_stall_s == pytest.approx(stalled_before_pause)
+
+    # Localization loss resets near_goal_stall_s and near_goal_best_m.
+    s.pose(status="lost")
+    assert route.near_goal_stall_s == 0.0
+    assert route.near_goal_best_m is None
+
+    # Re-localize and accumulate stall again, then verify successful replan resets it.
+    for _ in range(25):
+        s.now[0] += .1
+        s.depth(distance=.50)
+        s.pose(x=2.3, y=0., yaw=0., pose_age_ms=20, match_age_ms=50)
+        s.card._tick()
+    assert route.near_goal_stall_s >= 2.0
+    s.card._replan_place(route, (2.3, 0., 0.))
+    assert route.near_goal_stall_s == 0.0
+    assert route.near_goal_best_m is None
+
+    # Accumulate stall again, then move outside near_goal_zone_m + 0.15 (~1.20 m):
+    # tightened hysteresis must clear stale stall time (previously required > 1.55 m).
+    for _ in range(25):
+        s.now[0] += .1
+        s.depth(distance=.50)
+        s.pose(x=2.3, y=0., yaw=0., pose_age_ms=20, match_age_ms=50)
+        s.card._tick()
+    assert route.near_goal_stall_s >= 2.0
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=1.70, y=0., yaw=0., pose_age_ms=20, match_age_ms=50)  # goal_dist = 1.30 m > 1.20 m
+    s.card._tick()
+    assert route.near_goal_stall_s == 0.0
+    assert route.near_goal_best_m is None
+
+
+def test_place_case_insensitive_unique_lookup_and_available_places_error(place_card):
+    s = place_card
+    s.grid(places=[{"name": "P0", "x": 2.0, "y": 0.}, {"name": "P1", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+
+    # Unique case-insensitive match resolves to canonical 'P1'.
+    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "p1"})
+    assert res["state"] == "running", res
+    assert res["tag_name"] == "P1"
+    assert s.card._state.target == "P1"
+
+    # Unrelated place edit on 'P0' must NOT trip the map-change check for 'P1'.
+    s.grid(places=[{"name": "P0", "x": 2.2, "y": 0.1}, {"name": "P1", "x": 3.0, "y": 0.}])
+    assert not s.card._state.failed_reason
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0.
+
+    # Missing tag lists available places in the error message.
+    missing = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "p9"})
+    assert missing["state"] == "error"
+    assert "P0" in missing["message"] and "P1" in missing["message"]
+
+    # Ambiguous case-folding match is rejected with candidates while exact match succeeds.
+    s.grid(places=[{"name": "RoomA", "x": 2.0, "y": 0.}, {"name": "rooma", "x": 3.0, "y": 0.}])
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    ambig = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "ROOMA"})
+    assert ambig["state"] == "error"
+    assert "RoomA" in ambig["message"] and "rooma" in ambig["message"]
+    exact = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "rooma"})
+    assert exact["state"] == "running" and exact["tag_name"] == "rooma"
+
+
+def test_place_deadlock_allows_lateral_sidestep_below_pivot_floor_checked_by_static_map(place_card):
+    """When front+pivot are deadlocked at last_clearance=0.08 m (< pivot_floor)
+    by a blind-zone obstacle, a holonomic base may sidestep laterally if the side
+    corridor is clear, and NavigationMap.clear() still checks static walls."""
+    s = place_card
+    s.card._config.half_width_m = 0.21
+    s.card._config.reactive_rear_m = 0.24
+    s.card._config.obstacle_stop_m = 0.60
+    s.card._config.vx_max = 0.55
+    s.card._config.vx_min = -0.55
+    s.card._config.floor_vx = 0.25
+    s.card._config.vy_max = 0.20
+    s.card._config.floor_vy = 0.12
+    s.card._config.use_lateral = True
+    s.grid(places=[{"name": "P0", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})["state"] == "running"
+
+    # Inject a blind-zone low obstacle at f=0.08 m, r=+0.05 m (right of center):
+    # last_clearance=0.08 < pivot_floor=0.45 and inside turn circle, left is clear.
+    s.card._state.reactive.near_points = np.array([[0.08, 0.05, float("nan"), 0.0]])
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    s.card._tick()
+    vx, vy, *_, wz = s.packets[-1]["values"]
+    assert vx == 0.0 and wz == 0.0 and vy == pytest.approx(0.12)
+
+    # Now place a static wall immediately on the LEFT (y >= 0.30 m) with the low
+    # obstacle dead-center (f=0.08, r=0.0): clear() must veto left sidestep and
+    # fall back to the checked right sidestep (vy == -0.12).
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[33:, :] = 100  # origin y=-3.0, res=0.1 -> row 33 is y=+0.30 m
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "P0", "x": 3.0, "y": 0.}])
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})["state"] == "running"
+    s.card._state.reactive.near_points = np.array([[0.08, 0.0, float("nan"), 0.0]])
+    s.card._state.reactive.side = 1  # prefers left first
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0.)
+    s.card._tick()
+    vx2, vy2, *_, wz2 = s.packets[-1]["values"]
+    assert vx2 == 0.0 and wz2 == 0.0 and vy2 == pytest.approx(-0.12)
+
+
+@pytest.mark.parametrize("place_card", ["door"], indirect=True)
+def test_place_static_map_guarded_reverse_escape_without_lidar_bounded_and_safe(place_card):
+    """In place_route without LiDAR, front+pivot deadlock with no lateral escape
+    allows bounded slow reverse (<= 0.20 m, respecting floor_vx) ONLY when BOTH
+    near_points behind AND static NavigationMap behind are clear."""
+    s = place_card
+    s.card._config.half_width_m = 0.21
+    s.card._config.reactive_rear_m = 0.24
+    s.card._config.obstacle_stop_m = 0.60
+    s.card._config.vx_max = 0.55
+    s.card._config.vx_min = -0.55
+    s.card._config.floor_vx = 0.25
+    s.card._config.use_lateral = False
+    s.card._config.reverse_escape_wait_s = 0.5
+
+    def start_trapped(cells, rear_near=None):
+        s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+               places=[{"name": "P0", "x": 3.0, "y": 0.}])
+        s.now[0] += .1
+        s.depth(distance=2.5)
+        s.odom(0.0)
+        s.pose(x=0., y=0., yaw=0.)
+        assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})["state"] == "running"
+        pts = [[0.08, -0.10, float("nan"), 0.0], [0.08, 0.0, float("nan"), 0.0], [0.08, 0.10, float("nan"), 0.0]]
+        if rear_near is not None:
+            pts.append(rear_near)
+        s.card._state.reactive.near_points = np.array(pts, dtype=float)
+
+    # 1) Open static map behind + no rear near_points -> bounded reverse at -floor_vx (-0.25)
+    #    stops cleanly once <= 0.20 m total backoff is consumed.
+    open_cells = np.zeros((60, 80), dtype=np.int8)
+    start_trapped(open_cells)
+    rev_ticks = 0
+    x = 0.0
+    vx_odom = 0.0
+    for _ in range(25):
+        s.now[0] += .1
+        s.depth(distance=2.5)
+        s.odom(vx_odom)
+        s.pose(x=x, y=0., yaw=0.)
+        # Keep a fixed world-frame front box so we test the 0.20 m cap cleanly.
+        s.card._state.reactive.near_points = np.array(
+            [[0.08, -0.10, float("nan"), 0.0], [0.08, 0.0, float("nan"), 0.0], [0.08, 0.10, float("nan"), 0.0]]
+        )
+        s.card._tick()
+        cmd_vx = s.packets[-1]["values"][0]
+        if cmd_vx < 0.0:
+            assert cmd_vx == pytest.approx(-0.25)
+            rev_ticks += 1
+        vx_odom = cmd_vx
+        x += cmd_vx * 0.1
+    assert 6 <= rev_ticks <= 9  # ~0.15-0.20 m at -0.25 m/s * 0.1 s/tick
+    assert abs(x) <= 0.225
+    assert s.packets[-1]["values"] == [0.] * 6
+
+    # 2) Static wall directly behind robot (x <= -0.20 m, cols <= 18) -> VETOED!
+    rear_wall = np.zeros((60, 80), dtype=np.int8)
+    rear_wall[:, :18] = 100  # origin x=-2.0, res=0.1 -> col 18 is x=-0.20 m
+    start_trapped(rear_wall)
+    for _ in range(12):
+        s.now[0] += .1
+        s.depth(distance=2.5)
+        s.odom(0.0)
+        s.pose(x=0., y=0., yaw=0.)
+        s.card._tick()
+        assert s.packets[-1]["values"][0] == 0.0
+
+    # 3) Remembered near_points obstacle behind tail (f=-0.30, r=0.0) -> VETOED!
+    start_trapped(open_cells, rear_near=[-0.30, 0.0, float("nan"), 0.0])
+    for _ in range(12):
+        s.now[0] += .1
+        s.depth(distance=2.5)
+        s.odom(0.0)
+        s.pose(x=0., y=0., yaw=0.)
+        s.card._tick()
+        assert s.packets[-1]["values"][0] == 0.0

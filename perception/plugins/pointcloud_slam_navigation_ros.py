@@ -344,9 +344,13 @@ class SavedNavigationNode(Node):
         dist = float(np.linalg.norm(delta[:2, 3]))
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
         max_match_age_s = max(self._stream.max_age_s, 4.0)
+        # Normal ~180 deg in-place turn-arounds can exceed 95 deg before the next
+        # scan matches; relax yaw expiry for in-place turns with fresh odometry
+        # while preserving the strict 95 deg bound during translation.
+        max_dyaw_rad = math.radians(160) if (dist < 0.25 and age_odom < 0.3) else math.radians(95)
         if (stamp < matched or stamp - matched > max_match_age_s * 1e9
                 or age_odom > self._stream.max_age_s or age_scan > max_match_age_s
-                or dist > 1.0 or dyaw > math.radians(95)):
+                or dist > 1.0 or dyaw > max_dyaw_rad):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
                      (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))
             self._anchor = None

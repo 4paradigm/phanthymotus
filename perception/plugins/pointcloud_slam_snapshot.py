@@ -26,11 +26,14 @@ from pathlib import Path
 import numpy as np
 
 from .pointcloud_slam_preview import encode_mapping, update_place_position
+from .pointcloud_slam_rtabmap import DYNAMIC_GRID_PARAMETERS
 
 log = logging.getLogger(__name__)
 
-_CV_32FC3 = 21              # OpenCV type of RTAB-Map point blobs (Nx1 CV_32FC3)
+_CV_32FC2 = 13              # OpenCV type of 2D RTAB-Map cell blobs (Nx1 CV_32FC2)
+_CV_32FC3 = 21              # OpenCV type of 3D RTAB-Map point blobs (Nx1 CV_32FC3)
 _MAX_BLOB_POINTS = 2_000_000
+_MAX_PRUNE_GRID_CELLS = 4_000_000
 
 
 def _count(blob):
@@ -54,6 +57,37 @@ def _unpack(blob):
     if len(raw) != rows * cols * 12:
         return None
     return np.frombuffer(raw, dtype='<f4').reshape(-1, 3).astype(np.float64)
+
+
+def _unpack_cells_xy(blob, matrix):
+    """Unpack a 2D (CV_32FC2) or 3D (CV_32FC3) local cell blob and project to map XY."""
+    if not blob or len(blob) < 12:
+        return None
+    rows, cols, kind = struct.unpack('<iii', blob[-12:])
+    if rows < 1 or cols < 1 or rows * cols > _MAX_BLOB_POINTS:
+        return None
+    if kind == _CV_32FC3:
+        raw = zlib.decompress(blob[:-12])
+        if len(raw) != rows * cols * 12:
+            return None
+        pts = np.frombuffer(raw, dtype='<f4').reshape(-1, 3).astype(np.float64)
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        return _transform(pts, matrix)[:, :2] if len(pts) else None
+    if kind == _CV_32FC2:
+        raw = zlib.decompress(blob[:-12])
+        if len(raw) != rows * cols * 8:
+            return None
+        xy = np.frombuffer(raw, dtype='<f4').reshape(-1, 2).astype(np.float64)
+        xy = xy[np.isfinite(xy).all(axis=1)]
+        if not len(xy):
+            return None
+        # 2D local grids are already projected horizontally; rotate by planar yaw
+        # so roll/pitch tilt does not foreshorten cell coordinates.
+        yaw = math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))
+        c, s = math.cos(yaw), math.sin(yaw)
+        rot = np.array([[c, -s], [s, c]], dtype=np.float64)
+        return xy @ rot.T + matrix[:2, 3]
+    return None
 
 
 def _matrix(blob):
@@ -86,14 +120,27 @@ def _marker(packet):
 
 def _graph_nodes(connection):
     """Graph-attached nodes. Ignored (small-movement) frames are saved to the DB
-    without links and were never part of the map, so they are excluded."""
+    without pose-graph links and were never part of the map, so they are excluded."""
     nodes = {int(node_id) for (node_id,) in
              connection.execute('SELECT id FROM Node WHERE id > 0')}
     graph = set()
-    for from_id, to_id in connection.execute('SELECT from_id, to_id FROM Link'):
+    link_cols = {row[1] for row in connection.execute('PRAGMA table_info(Link)')}
+    if 'type' in link_cols:
+        query = ('SELECT from_id, to_id FROM Link '
+                 'WHERE type IN (0, 1, 2, 3, 4, 6) AND from_id != to_id')
+    else:
+        query = 'SELECT from_id, to_id FROM Link'
+    for from_id, to_id in connection.execute(query):
         for node_id in (from_id, to_id):
             if node_id and node_id > 0 and node_id in nodes:
                 graph.add(int(node_id))
+    if not graph and 'type' in link_cols:
+        node_cols = {row[1] for row in connection.execute('PRAGMA table_info(Node)')}
+        if 'weight' in node_cols:
+            weighted = [int(r[0]) for r in connection.execute(
+                'SELECT id FROM Node WHERE id > 0 AND weight >= 0')]
+            if len(weighted) == 1:
+                graph.add(weighted[0])
     return graph
 
 
@@ -154,7 +201,187 @@ def _plan(connection, graph, max_points):
     return sources, stride, optimized
 
 
-def _load(sources, stride, *, max_height_m=None):
+def _logodds(prob):
+    p = min(1.0 - 1e-4, max(1e-4, float(prob)))
+    return math.log(p / (1.0 - p))
+
+
+def _grid_logodds_params(connection):
+    """Read GridGlobal log-odds parameters from Info.parameters with dynamic defaults."""
+    params = dict(DYNAMIC_GRID_PARAMETERS)
+    has_info = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Info'"
+    ).fetchone() is not None
+    if has_info:
+        cols = {row[1] for row in connection.execute('PRAGMA table_info(Info)')}
+        if 'parameters' in cols:
+            order = 'ORDER BY time_enter DESC, rowid DESC' if 'time_enter' in cols else 'ORDER BY rowid DESC'
+            row = connection.execute(f'SELECT parameters FROM Info {order} LIMIT 1').fetchone()
+            if row and isinstance(row[0], str):
+                for item in row[0].split(';'):
+                    if ':' in item:
+                        k, v = item.split(':', 1)
+                        k = k.strip()
+                        if k in params:
+                            params[k] = v.strip()
+    def _parse(key, default):
+        try:
+            val = float(params[key])
+            return val if math.isfinite(val) and 0.0 < val < 1.0 else default
+        except (TypeError, ValueError, KeyError):
+            return default
+    return (
+        _logodds(_parse('GridGlobal/ProbHit', 0.70)),
+        _logodds(_parse('GridGlobal/ProbMiss', 0.35)),
+        _logodds(_parse('GridGlobal/ProbClampingMax', 0.85)),
+        _logodds(_parse('GridGlobal/ProbClampingMin', 0.15)),
+        _logodds(_parse('GridGlobal/OccupancyThr', 0.5)),
+    )
+
+
+def _build_db_occupancy_grid(connection, graph, optimized):
+    """Build a 2D log-odds occupancy grid from Data cells so revisited free space
+    prunes removed obstacles from the saved 3D map preview."""
+    cols = {row[1] for row in connection.execute('PRAGMA table_info(Data)')}
+    if not {'cell_size', 'obstacle_cells'} <= cols:
+        return None
+    ground_col = 'Data.ground_cells' if 'ground_cells' in cols else 'NULL'
+    empty_col = 'Data.empty_cells' if 'empty_cells' in cols else 'NULL'
+    rows = list(connection.execute(
+        f'SELECT Node.id, Node.pose, {ground_col}, Data.obstacle_cells, {empty_col}, Data.cell_size '
+        'FROM Data JOIN Node ON Node.id = Data.id '
+        'WHERE Data.cell_size > 0 ORDER BY Node.id ASC'
+    ))
+    if not rows:
+        return None
+    l_hit, l_miss, l_max, l_min, l_thr = _grid_logodds_params(connection)
+    node_cells = []
+    cell_sizes = []
+    has_empty = False
+    has_ground = False
+    has_obstacle = False
+    for node_id, pose_blob, ground_blob, obs_blob, empty_blob, cell_size in rows:
+        node_id = int(node_id)
+        if node_id not in graph:
+            continue
+        if optimized is not None:
+            if node_id not in optimized:
+                continue
+            matrix = optimized[node_id]
+        else:
+            matrix = _matrix(pose_blob)
+        if matrix is None or not (isinstance(cell_size, (int, float)) and math.isfinite(cell_size) and cell_size > 0):
+            continue
+        obs_xy = _unpack_cells_xy(obs_blob, matrix) if obs_blob else None
+        gnd_xy = _unpack_cells_xy(ground_blob, matrix) if ground_blob else None
+        emp_xy = _unpack_cells_xy(empty_blob, matrix) if empty_blob else None
+        free_parts = []
+        if gnd_xy is not None and len(gnd_xy):
+            free_parts.append(gnd_xy)
+            has_ground = True
+        if emp_xy is not None and len(emp_xy):
+            free_parts.append(emp_xy)
+            has_empty = True
+        free_xy = np.concatenate(free_parts) if free_parts else None
+        if obs_xy is not None:
+            has_obstacle = True
+        if obs_xy is not None or free_xy is not None:
+            node_cells.append((obs_xy, free_xy))
+            cell_sizes.append(float(cell_size))
+    if not node_cells or not has_obstacle or not (has_empty or (has_ground and len(node_cells) >= 2)):
+        return None
+    resolution = float(np.median(cell_sizes))
+    if not math.isfinite(resolution) or resolution <= 0:
+        return None
+    mins, maxs = [], []
+    for obs_xy, free_xy in node_cells:
+        for arr in (obs_xy, free_xy):
+            if arr is not None and len(arr):
+                mins.append(np.floor(arr.min(axis=0) / resolution).astype(np.int64))
+                maxs.append(np.floor(arr.max(axis=0) / resolution).astype(np.int64))
+    if not mins:
+        return None
+    min_gx, min_gy = np.min(mins, axis=0)
+    max_gx, max_gy = np.max(maxs, axis=0)
+    width = int(max_gx - min_gx + 1)
+    height = int(max_gy - min_gy + 1)
+    if width <= 0 or height <= 0 or width * height > _MAX_PRUNE_GRID_CELLS:
+        return None
+    logodds = np.zeros(width * height, dtype=np.float32)
+    observed = np.zeros(width * height, dtype=np.bool_)
+    origin_x = float(min_gx) * resolution
+    origin_y = float(min_gy) * resolution
+    for obs_xy, free_xy in node_cells:
+        obs_flat = None
+        if obs_xy is not None and len(obs_xy):
+            gx = np.floor((obs_xy[:, 0] - origin_x) / resolution).astype(np.int64)
+            gy = np.floor((obs_xy[:, 1] - origin_y) / resolution).astype(np.int64)
+            valid = (gx >= 0) & (gx < width) & (gy >= 0) & (gy < height)
+            if np.any(valid):
+                obs_flat = np.unique(gy[valid] * width + gx[valid])
+        free_flat = None
+        if free_xy is not None and len(free_xy):
+            gx = np.floor((free_xy[:, 0] - origin_x) / resolution).astype(np.int64)
+            gy = np.floor((free_xy[:, 1] - origin_y) / resolution).astype(np.int64)
+            valid = (gx >= 0) & (gx < width) & (gy >= 0) & (gy < height)
+            if np.any(valid):
+                free_flat = np.unique(gy[valid] * width + gx[valid])
+        if obs_flat is not None and free_flat is not None:
+            free_flat = np.setdiff1d(free_flat, obs_flat, assume_unique=True)
+        if free_flat is not None and len(free_flat):
+            logodds[free_flat] = np.clip(logodds[free_flat] + l_miss, l_min, l_max)
+            observed[free_flat] = True
+        if obs_flat is not None and len(obs_flat):
+            logodds[obs_flat] = np.clip(logodds[obs_flat] + l_hit, l_min, l_max)
+            observed[obs_flat] = True
+    grid = np.full((height, width), -1, dtype=np.int8)
+    grid_flat = grid.ravel()
+    grid_flat[observed & (logodds >= l_thr)] = 100
+    grid_flat[observed & (logodds < l_thr)] = 0
+    return dict(origin_x=origin_x, origin_y=origin_y, resolution=resolution,
+                width=width, height=height, data=grid)
+
+
+def _prune_cleared_obstacles(points, local_z, ground_mask, grid, *, ground_clearance_m=0.15):
+    """Drop elevated obstacle points whose XY cell is strictly FREE (0) in the 2D grid,
+    preserving floor/ground points and all occupied/unknown geometry."""
+    if grid is None or not len(points):
+        return points
+    data = grid.get('data')
+    resolution = grid.get('resolution')
+    origin_x = grid.get('origin_x')
+    origin_y = grid.get('origin_y')
+    if (data is None or getattr(data, 'ndim', 0) != 2
+            or not isinstance(resolution, (int, float)) or not math.isfinite(resolution) or resolution <= 0
+            or not isinstance(origin_x, (int, float)) or not math.isfinite(origin_x)
+            or not isinstance(origin_y, (int, float)) or not math.isfinite(origin_y)):
+        return points
+    height, width = data.shape
+    if height <= 0 or width <= 0:
+        return points
+    gx = np.floor((points[:, 0] - float(origin_x)) / float(resolution)).astype(np.int64)
+    gy = np.floor((points[:, 1] - float(origin_y)) / float(resolution)).astype(np.int64)
+    in_bounds = (gx >= 0) & (gx < width) & (gy >= 0) & (gy < height)
+    is_free = np.zeros(len(points), dtype=np.bool_)
+    is_free[in_bounds] = data[gy[in_bounds], gx[in_bounds]] == 0
+    if not np.any(is_free):
+        return points
+    # ground_mask values: 1 = explicit 3D ground_cells, -1 = explicit 3D obstacle_cells, 0 = scan points.
+    keep = (~is_free) | (ground_mask == 1)
+    scan_free = is_free & (ground_mask == 0)
+    if np.any(scan_free):
+        clearance = float(ground_clearance_m)
+        if not math.isfinite(clearance) or clearance < 0:
+            clearance = 0.15
+        floor_z = float(np.percentile(local_z, 5))
+        keep |= scan_free & (local_z <= floor_z + clearance)
+    kept = int(np.count_nonzero(keep))
+    if kept == 0 or kept == len(points):
+        return points
+    return points[keep]
+
+
+def _load(sources, stride, *, max_height_m=None, return_metadata=False):
     clip_z = (
         float(max_height_m)
         if (max_height_m is not None
@@ -164,12 +391,23 @@ def _load(sources, stride, *, max_height_m=None):
         else None
     )
     clouds = []
+    local_zs = []
+    ground_masks = []
     for node_id, pose, cells, ground, scan, scan_info in sources:
         local = None
-        for blob in (cells, ground):
-            points = _unpack(blob) if blob else None
-            if points is not None and len(points):
-                local = points if local is None else np.concatenate((local, points))
+        gmask = None
+        obs_pts = _unpack(cells) if cells else None
+        gnd_pts = _unpack(ground) if ground else None
+        if obs_pts is not None and len(obs_pts):
+            local = obs_pts
+            gmask = np.full(len(obs_pts), -1, dtype=np.int8)
+        if gnd_pts is not None and len(gnd_pts):
+            gnd_mask = np.ones(len(gnd_pts), dtype=np.int8)
+            if local is None:
+                local, gmask = gnd_pts, gnd_mask
+            else:
+                local = np.concatenate((local, gnd_pts))
+                gmask = np.concatenate((gmask, gnd_mask))
         if local is None and scan:
             points = _unpack(scan)
             # Pinned scan_info: seven float32 metadata values, then 3x4 transform.
@@ -180,16 +418,24 @@ def _load(sources, stride, *, max_height_m=None):
                     below = local[local[:, 2] <= clip_z]
                     if len(below):
                         local = below
+                gmask = np.zeros(len(local), dtype=np.int8)
         if local is None or not len(local):
             continue
         matrix = _matrix(pose)
         if matrix is None:
             continue
-        clouds.append(_transform(local[::stride], matrix))  # node frame -> map frame
+        sampled = local[::stride]
+        clouds.append(_transform(sampled, matrix))  # node frame -> map frame
+        if return_metadata:
+            local_zs.append(sampled[:, 2].copy())
+            ground_masks.append(gmask[::stride])
+    if return_metadata:
+        return clouds, local_zs, ground_masks
     return clouds
 
 
-def rebuild(database_path, *, max_points, fallback=None, places=(), max_height_m=None):
+def rebuild(database_path, *, max_points, fallback=None, places=(), max_height_m=None,
+            occupancy_grid=None, ground_clearance_m=0.15):
     """Return a complete ``sensor/mapping`` packet, or ``fallback`` on any problem."""
     started = time.monotonic()
     try:
@@ -209,8 +455,15 @@ def rebuild(database_path, *, max_points, fallback=None, places=(), max_height_m
                 located = [node_id for node_id in graph if node_id in optimized]
                 if located:
                     marker = optimized[max(located)]
-            clouds = _load(sources, stride,
-                           max_height_m=None if reference == 'camera_optical' else max_height_m)
+            clouds, local_zs, ground_masks = _load(
+                sources, stride,
+                max_height_m=None if reference == 'camera_optical' else max_height_m,
+                return_metadata=True,
+            )
+            grid = None
+            if reference != 'camera_optical':
+                grid = (occupancy_grid if occupancy_grid is not None
+                        else _build_db_occupancy_grid(connection, graph, optimized))
         finally:
             connection.close()
         if not clouds:
@@ -218,6 +471,12 @@ def rebuild(database_path, *, max_points, fallback=None, places=(), max_height_m
         points = np.concatenate(clouds)
         if not len(points) or not np.isfinite(points).all():
             raise ValueError('no finite graph points')
+        if grid is not None:
+            local_z = np.concatenate(local_zs)
+            ground_mask = np.concatenate(ground_masks)
+            points = _prune_cleared_obstacles(
+                points, local_z, ground_mask, grid, ground_clearance_m=ground_clearance_m
+            )
         packet = encode_mapping(points, marker, max_points=int(max_points), pose_reference=reference)
         # Historical caches without optimized poses retain their original marker.
         if optimized is None:

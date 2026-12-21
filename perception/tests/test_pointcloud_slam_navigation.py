@@ -366,3 +366,55 @@ def test_gpu_visual_match_counts_ignores_adjacent_same_place_keyframe_runner_ups
     ]
     counts = navigation._gpu_visual_match_counts(pairs, kf_idx, kf_poses)
     assert counts.tolist() == [2, 0, 0]
+
+
+def test_saved_navigation_relaxes_inplace_turn_dyaw_and_keeps_translation_bound():
+    import threading
+    import time
+    from types import SimpleNamespace
+    from plugins import pointcloud_slam_navigation_ros as ros
+
+    node = ros.SavedNavigationNode('', dict(map_id='m', revision=1, segment_id='s'), [], threading.Event())
+    node._stream = SimpleNamespace(max_age_s=2.)
+    try:
+        now = time.monotonic()
+        eye = np.eye(4)
+
+        def pose_with(x, yaw_deg):
+            c, s = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+            m = np.eye(4)
+            m[0, 0], m[0, 1], m[1, 0], m[1, 1] = c, -s, s, c
+            m[0, 3] = x
+            return m
+
+        # In-place ~112 deg turn (Bumi 12:34:02: dist=0.14 m, age_odom=0.0 s) stays localized.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.14, 112.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'localized'
+
+        # Up to 155 deg in-place with fresh odom stays localized.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.10, 155.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'localized'
+
+        # Beyond 160 deg in-place still expires to lost.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.10, 165.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'lost'
+
+        # During translation (dist >= 0.25 m), strict 95 deg yaw bound still applies.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.30, 100.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'lost'
+
+        # Stale odom (age_odom >= 0.3 s) keeps strict 95 deg yaw bound even in-place.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.10, 112.), 'body', now - 0.5)
+        node._publish_current()
+        assert node.status()['state'] == 'lost'
+    finally:
+        node.close()

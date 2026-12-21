@@ -310,6 +310,7 @@ class ShortTermFusion:
         self.recovery_policy = self.pause_context = None
         self.input_period_ns = self.processing_p95_ns = None
         self.result_period_ns = self.native_processing_p95_ns = None
+        self._frame_intervals = deque(maxlen=8)
         self.bridge_budget_ns = INERTIAL_LIMIT_NS
         # Optional off-lock registration (GeometryWorker); None runs inline.
         self.geometry_runner = self.geometry_job = None
@@ -330,8 +331,12 @@ class ShortTermFusion:
             tails = [v for v in (self.processing_p95_ns, self.native_processing_p95_ns) if v is not None]
             self.pause_context = self.recovery_policy.begin(self._frame_period_ns(), max(tails, default=None), started)
 
+    def _observed_frame_period_ns(self):
+        return int(np.median(self._frame_intervals)) if len(self._frame_intervals) >= 2 else None
+
     def _frame_period_ns(self):
-        periods = [v for v in (self.input_period_ns, self.result_period_ns) if v is not None]
+        periods = [v for v in (self.input_period_ns, self.result_period_ns, self._observed_frame_period_ns())
+                   if v is not None]
         return max(periods, default=None)
 
     def fault(self, reason, kind='fusion'):
@@ -370,7 +375,8 @@ class ShortTermFusion:
 
     def _frame_silence_ns(self):
         # The watchdog and capture-order path use the same measured cadence.
-        return max(FRAME_SILENCE_NS, min(INERTIAL_LIMIT_NS, 2*(self._frame_period_ns() or 0)))
+        limit = max(INERTIAL_LIMIT_NS, self.bridge_budget_ns)
+        return max(FRAME_SILENCE_NS, min(limit, 2*(self._frame_period_ns() or 0)))
 
     def status(self, now_ns):
         """Wall-clock health for watchdog/info; never judges covariance or
@@ -592,7 +598,10 @@ class ShortTermFusion:
             if stamp <= self.last_frame or not -50_000_000 <= age <= max_age:
                 self.fault('fusion frame time is stale, repeated or reset', 'clock')
                 return self._finish(stamp, diagnostic)
+            prev_frame = self.last_frame
             self.last_frame, self.last_processed_ns = stamp, now_ns
+            if prev_frame and 0 < stamp - prev_frame <= INERTIAL_LIMIT_NS:
+                self._frame_intervals.append(stamp - prev_frame)
             self.quality = observation_quality(color, depth) if image_quality is None else dict(image_quality)
             covariance = None
             if visual_pose is not None:

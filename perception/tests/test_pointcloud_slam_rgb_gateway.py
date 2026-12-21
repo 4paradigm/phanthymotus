@@ -1610,3 +1610,41 @@ def test_rgb_attachment_depth_mm_clamps_submillimeter_and_zeroes_invalid(calibra
     _, right, _, _, _ = result
     actual = np.frombuffer(right.data, dtype='<u2').reshape(2, 4)
     np.testing.assert_array_equal(actual, [[0, 0, 0, 0], [1, 2346, 65535, 0]])
+
+
+def test_stationary_gating_never_blocks_first_stationary_visual_anchor_then_gates_duplicates(calibrated_node):
+    n = calibrated_node
+    clock = [1.0]
+    n._receipt_clock = lambda: clock[0]
+    n._measurement_clock_ns = lambda: int(clock[0] * 1_000_000_000)
+
+    # Frame 1 forwards WITHOUT RGB (no image yet) and establishes connected Node 1.
+    send(n, 1000)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+    assert not published(n, '/sensor_data')[0].raw_messages[-1].left.data
+    hdr1 = NS(frame_id='map', stamp=NS(sec=1, nanosec=0))
+    pose = NS(position=NS(x=0., y=0., z=0.), orientation=NS(x=0., y=0., z=0., w=1.))
+    n._native_info(NS(header=hdr1, ref_id=1, loop_closure_id=0, proximity_detection_id=0,
+                      stats_keys=['Motus/RecoveryState/', 'Motus/Relocalizations/', 'Motus/VisualInliers/'],
+                      stats_values=[0., 0., 0.]), n._active)
+    n._native_graph(NS(header=hdr1, poses_id=[1], poses=[pose], links=[]), n._active)
+
+    # Now an RGB image arrives while stationary: MUST NOT be gated because prior node lacked RGB!
+    clock[0] = 1.5
+    image(n, 1500)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 1)
+    send(n, 1500)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+    assert published(n, '/sensor_data')[0].raw_messages[-1].left.data
+    hdr2 = NS(frame_id='map', stamp=NS(sec=1, nanosec=500_000_000))
+    n._native_info(NS(header=hdr2, ref_id=2, loop_closure_id=0, proximity_detection_id=0,
+                      stats_keys=['Motus/RecoveryState/', 'Motus/Relocalizations/', 'Motus/VisualInliers/'],
+                      stats_values=[0., 0., 25.]), n._active)
+
+    # Next stationary frame (0.5 s later) ALREADY has a visual anchor -> cleanly gated!
+    clock[0] = 2.0
+    image(n, 2000)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 2)
+    send(n, 2000)
+    assert _wait_until(lambda: n.status()['stationary_gating']['skipped'] == 1)
+    assert n.status()['forwarded_clouds'] == 2

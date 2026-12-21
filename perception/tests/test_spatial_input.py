@@ -239,3 +239,73 @@ def test_ros_subscriptions_isolate_callback_groups_across_one_topic_restart(monk
         assert len({sub.group for sub in created}) == 3
     finally:
         registry.close()
+
+
+def test_acquire_max_pending_one_coalesces_burst_to_latest_frame():
+    backend = Backend()
+    registry = InputAdapterRegistry(subscribe=backend.subscribe, max_pending=5)
+    entered, release = threading.Event(), threading.Event()
+    received = []
+
+    def consume(msg, context):
+        received.append(msg.header.stamp.nanosec)
+        if len(received) == 1:
+            entered.set()
+            release.wait(1)
+
+    lease = registry.acquire('/depth', object, declaration(), consume, max_pending=1)
+    try:
+        backend.callbacks[0](message(0))
+        assert entered.wait(1)
+        for stamp in range(1, 11):
+            backend.callbacks[0](message(stamp))
+        assert lease.status()['pending'] == 1
+        assert lease.status()['dropped'] == 9
+        release.set()
+        wait_for(lambda: len(received) == 2)
+        assert received == [0, 10]
+    finally:
+        release.set()
+        registry.close()
+
+
+def test_readonly_payload_lease_avoids_payload_copy_while_isolating_mutating_sibling():
+    backend = Backend()
+    registry = InputAdapterRegistry(subscribe=backend.subscribe)
+    mutated, readonly = [], []
+
+    def mutate(msg, ctx):
+        msg.header.frame_id = 'changed'
+        msg.data[0] = 0
+        mutated.append((msg, ctx))
+
+    mutating_lease = registry.acquire('/depth', object, declaration(), mutate)
+    readonly_lease = registry.acquire(
+        '/depth', object, declaration(), lambda m, ctx: readonly.append((m, ctx)),
+        max_pending=1, readonly_payload=True)
+    try:
+        original = message(42)
+        backend.callbacks[0](original)
+        wait_for(lambda: mutated and readonly)
+        delivered, ctx = readonly[0]
+        assert ctx is mutated[0][1]
+        assert delivered is not original
+        assert delivered.header is not original.header
+        assert delivered.header.frame_id == 'camera'
+        assert delivered.data is original.data
+        assert delivered.data == b'abc'
+    finally:
+        mutating_lease.close()
+        readonly_lease.close()
+        registry.close()
+
+
+@pytest.mark.parametrize('bad', [0, -1, True, '1'])
+def test_acquire_rejects_invalid_max_pending(bad):
+    backend = Backend()
+    registry = InputAdapterRegistry(subscribe=backend.subscribe)
+    try:
+        with pytest.raises(ValueError):
+            registry.acquire('/depth', object, declaration(), lambda *_: None, max_pending=bad)
+    finally:
+        registry.close()

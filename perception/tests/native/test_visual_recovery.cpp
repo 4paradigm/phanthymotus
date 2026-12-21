@@ -47,6 +47,11 @@ static void testScanRelocalization(const std::string &root, const std::string &o
     const auto depth=cv::imread(root+"/0.png",cv::IMREAD_UNCHANGED);
     if(depth.empty()) throw std::runtime_error("missing scan relocalization fixture");
     parameters["RGBD/LinearUpdate"]="0.03";
+    if(mode=="scan_relocalize_gravity")
+    {
+        parameters["Mem/UseOdomGravity"]="true";
+        parameters["Optimizer/GravitySigma"]="0.3";
+    }
     if(partialReset || earlierAnchor) parameters["RGBD/ProximityBySpace"]="false";
     if(earlierAnchor) parameters["Icp/VoxelSize"]="0.08";
     rtabmap::Rtabmap map;
@@ -354,7 +359,8 @@ static void testScanRelocalization(const std::string &root, const std::string &o
     reopened.init(parameters,output+".db");
     const auto *signature=reopened.getMemory()->getSignature(node);
     if(reopened.getLocalOptimizedPoses()!=grown || !signature ||
-       !signature->hasLink(anchor,rtabmap::Link::kGlobalClosure))
+       !signature->hasLink(anchor,rtabmap::Link::kGlobalClosure) ||
+       (mode=="scan_relocalize_gravity" && !signature->hasLink(node,rtabmap::Link::kGravity)))
         throw std::runtime_error("scan recovery constraint and graph must survive reopening");
     if(secondNode)
     {
@@ -368,13 +374,18 @@ static void testScanRelocalization(const std::string &root, const std::string &o
 }
 
 static void testChassisRgbdResume(const std::string & root, const std::string & output,
-                                  rtabmap::ParametersMap parameters)
+                                  rtabmap::ParametersMap parameters, bool withOdomGravity=false)
 {
     // The last keyframe has no scan overlap with the revisited first view.
     // A new chassis origin is deliberately far from the original map gauge.
     parameters["RGBD/NeighborLinkRefining"]="false";
     parameters["RGBD/LoopCovLimited"]="true";
     parameters["RGBD/ProximityOdomGuess"]="false";
+    if(withOdomGravity)
+    {
+        parameters["Mem/UseOdomGravity"]="true";
+        parameters["Optimizer/GravitySigma"]="0.3";
+    }
     const cv::Mat rgb=cv::imread(root+"/0.jpg");
     const cv::Mat depth=cv::imread(root+"/0.png",cv::IMREAD_UNCHANGED);
     const cv::Mat nextRgb=cv::imread(root+"/1.jpg");
@@ -433,6 +444,9 @@ static void testChassisRgbdResume(const std::string & root, const std::string & 
         throw std::runtime_error("a new chassis origin must query the earlier RGB-D anchor after terminal ICP fails");
     const int closure=recovery.recoveryNode();
     const int inliers=recovery.recoveryInliers();
+    for(const auto & pose:old)
+        if(map.getLocalOptimizedPoses().at(pose.first)!=pose.second)
+            throw std::runtime_error("chassis RGB-D recovery moved a verified map pose");
     if(!chassis(observation(4.5,nextRgb,nextDepth),100.18f) || recovery.state()!=motus::VisualRecovery::External ||
        std::abs(recovery.odom().x()-.18f)>.03f)
         throw std::runtime_error("the new measured run is not aligned to the verified anchor");
@@ -442,7 +456,9 @@ static void testChassisRgbdResume(const std::string & root, const std::string & 
     map.close();
     map.init(parameters,output+".db");
     const auto *signature=map.getMemory()->getSignature(closure);
-    if(map.getLocalOptimizedPoses()!=grown || !signature || !signature->hasLink(anchor,rtabmap::Link::kGlobalClosure))
+    if(map.getLocalOptimizedPoses()!=grown || !signature ||
+       !signature->hasLink(anchor,rtabmap::Link::kGlobalClosure) ||
+       (withOdomGravity && !signature->hasLink(closure,rtabmap::Link::kGravity)))
         throw std::runtime_error("the old root, continuation, and visual closure must survive reopening");
     map.close(false);
     std::cout<<"reopened nodes="<<grown.size()<<" persisted visual edge="<<anchor<<"->"<<closure
@@ -505,12 +521,12 @@ int main(int argc, char **argv)
     p["RGBD/ProximityPathMaxNeighbors"]="1"; p["Kp/MaxFeatures"]="500";
     p["Mem/BadSignaturesIgnored"]="false"; p["Grid/RangeMax"]="0";
     p["Rtabmap/MemoryThr"]=mode=="ltm"?"20":"300"; p["Rtabmap/TimeThr"]="3000";
-    if(mode=="chassis_rgbd_resume")
+    if(mode=="chassis_rgbd_resume" || mode=="chassis_rgbd_resume_gravity")
     {
-        testChassisRgbdResume(root,output,p);
+        testChassisRgbdResume(root,output,p,mode=="chassis_rgbd_resume_gravity");
         return 0;
     }
-    if(mode=="scan_relocalize" || mode=="partial_scan_relocalize" || mode=="scan_rotation_hint" ||
+    if(mode=="scan_relocalize" || mode=="scan_relocalize_gravity" || mode=="partial_scan_relocalize" || mode=="scan_rotation_hint" ||
        mode=="scan_rotation_fallback" || mode=="scan_rotation_new_generation" ||
        mode=="scan_relocalize_after_motion" || mode=="scan_origin_change" || mode=="chassis_origin_change" || mode=="chassis_legacy_transition" ||
        mode=="scan_origin_weak_bridge" || mode=="rejected_prediction_fallback" || mode=="chassis_partial_reset_after_rgb_query" ||

@@ -719,6 +719,21 @@ private:
         localizationMode_=true;
     }
 
+    static bool isSelfGravityLink(const rtabmap::Link & link, int nodeId)
+    {
+        return nodeId>0 && link.isValid() && link.type()==rtabmap::Link::kGravity &&
+            link.from()==nodeId && link.to()==nodeId;
+    }
+
+    static bool hasOnlySelfGravityLinks(const rtabmap::Signature & signature)
+    {
+        const int id=signature.id();
+        const auto & links=signature.getLinks();
+        return std::all_of(links.begin(),links.end(),[id](const auto & entry){
+            return entry.first==id && isSelfGravityLink(entry.second,id);
+        });
+    }
+
     bool promote(rtabmap::Rtabmap & map, rtabmap::SensorData & data, const rtabmap::Link & measured,
                  const rtabmap::Transform & location, const cv::Mat & covariance,
                  const std::map<std::string,float> & statistics, std::map<int,rtabmap::Transform> & poses,
@@ -762,7 +777,7 @@ private:
         const bool inserted=promoted && signature && map.isInSTM(node) && !poses.count(node) &&
             signature->getStamp()==data.stamp();
         bool connected=false;
-        if(inserted && signature->getLinks().empty() && signature->getLandmarks().empty())
+        if(inserted && hasOnlySelfGravityLinks(*signature) && signature->getLandmarks().empty())
         {
             poses.emplace(node,location);
             map.setOptimizedPoses(poses,links);

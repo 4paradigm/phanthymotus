@@ -43,6 +43,14 @@ import os
 import signal
 import threading
 import time
+
+# Default BLAS/OpenMP thread pools to 1 before numpy/OpenBLAS can be imported.
+# On multi-core Jetson hosts running dozens of perception threads, OpenBLAS's
+# default 8-thread spin pool causes heavy pthread contention and 5-10x tail
+# latency spikes in small-matrix ESKF / external motion learning solves.
+# setdefault preserves explicit caller/container overrides.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 

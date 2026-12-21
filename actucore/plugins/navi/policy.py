@@ -519,6 +519,8 @@ class Decision:
     k_yaw_effective: float | None = None
     observed_front_hold: bool = False
     checked_pivot_wz: float = 0.
+    checked_alt_vy: float = 0.
+    static_reverse_candidate: bool = False
     place_body_points: np.ndarray | None = None
     # rotate_to decides both outlets from one observation and one target lock.
     head_values: list | None = None
@@ -1614,6 +1616,22 @@ def advance_avoidance(odom, state, config, dt, *, place=False):
     return ego, measured
 
 
+def _rear_memory_clear(raw_obstacles, near_points, *, rear: float, keepout: float,
+                       back_margin: float = 0.30) -> bool:
+    """Return True when no live or remembered obstacle lies in the rear backup corridor."""
+    chunks = []
+    if raw_obstacles is not None and len(raw_obstacles):
+        chunks.append(raw_obstacles[:, :2])
+    if near_points is not None and len(near_points):
+        chunks.append(near_points[:, :2])
+    if not chunks:
+        return True
+    pts = np.vstack(chunks) if len(chunks) > 1 else chunks[0]
+    rf, rr = pts.T
+    in_rear = (rf >= -rear - back_margin) & (rf <= 0.0) & (np.abs(rr) <= keepout)
+    return not bool(in_rear.any())
+
+
 def _open_escape_side(points, rear: float, fallback_side: float) -> int:
     """Pick the more open lateral side (+1 left, -1 right) for a bounded escape pivot."""
     pf, pr = points.T
@@ -2358,6 +2376,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
 
     pivot_floor = _pivot_floor(forward_stop)
+    side_cov = (1., 1.) if bands_only else depth_mod.side_coverage(depth_map)
 
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
@@ -2369,7 +2388,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         use_dwa=(waypoint is not None),
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
-        side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),
+        side_coverage=side_cov,
         half_fov_rad=config.half_fov_rad, turn_radius=config.turn_radius_m,
         pivot_floor=pivot_floor,
     )
@@ -2389,8 +2408,63 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if not vx and pivot_blocked:
         wz = 0.
     vy = 0.
+    alt_vy = 0.
     can_bypass = (not goal_only_front_block and
                   (waypoint is not None or not live or (distance is not None and distance > config.arrival_distance_m)))
+    # Holonomic lateral sidestep when front is blocked and no forward/pivot
+    # command is available. Pure lateral translation does not sweep the nose
+    # forward into the front obstacle, so it stays admissible even when
+    # last_clearance < pivot_floor as long as nose clearance > 2 cm and the
+    # chosen side corridor is both depth-covered and clear of obstacles.
+    if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
+            and can_bypass
+            and state.last_clearance is not None and state.last_clearance > 0.02):
+        keepout = _keepout_m(config)
+        if len(avoid.near_points):
+            side_obs = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                        if len(raw_obstacles) else avoid.near_points[:, :2])
+        else:
+            side_obs = raw_obstacles
+        cand_dirs = []
+        if abs(avoid.last_heading) >= .20:
+            pref = 1. if avoid.last_heading > 0. else -1.
+            cand_dirs.append(pref)
+            if pivot_blocked:
+                cand_dirs.append(-pref)
+        elif pivot_blocked and len(side_obs):
+            if avoid.side != 0:
+                pref = float(avoid.side)
+            elif abs(angle) >= .10:
+                pref = 1. if angle > 0. else -1.
+            else:
+                pref = float(_open_escape_side(side_obs, rear, state.last_seen_side))
+            cand_dirs = [pref, -pref]
+        clear_dirs = []
+        if cand_dirs and (len(side_obs) or abs(avoid.last_heading) >= .20):
+            for cand_dir in cand_dirs:
+                cov = side_cov[0] if cand_dir > 0. else side_cov[1]
+                if cov < config.coverage_min:
+                    continue
+                if len(side_obs):
+                    rf, rr = side_obs.T
+                    beside_band = (rf >= -rear - .10) & (rf <= forward_stop + .15) & (-cand_dir * rr > 0.)
+                    side_clear = float(np.min(-cand_dir * rr[beside_band], initial=math.inf)) - keepout
+                else:
+                    side_clear = math.inf
+                if side_clear >= .08:
+                    clear_dirs.append(cand_dir)
+        if clear_dirs:
+            lat_speed = min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
+            vy = clear_dirs[0] * lat_speed
+            if len(clear_dirs) > 1:
+                alt_vy = clear_dirs[1] * lat_speed
+    rev_speed = max(config.reverse_escape_speed, config.floor_vx)
+    rev_vx = max(config.vx_min, -rev_speed)
+    can_exec_reverse = (
+        config.allow_reverse_escape
+        and config.vx_min <= -0.05
+        and abs(rev_vx) >= config.floor_vx - 1e-6
+    )
     # LiDAR-guarded short slow reverse escape when trapped with both
     # front_blocked and in-place pivoting blocked (turn_clear=False or
     # clearance < pivot_floor), verified rear corridor is open, and odometry
@@ -2399,8 +2473,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         avoid.front_blocked
         and pivot_blocked
         and not vx and not wz and not vy
-        and config.allow_reverse_escape
-        and config.vx_min <= -0.05
+        and can_exec_reverse
         and odom is not None
         and lidar_mod.rear_clear_for_reverse(
             depth, rear=rear, half_width=_keepout_m(config),
@@ -2412,37 +2485,28 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if ((state.reverse_stuck_s >= config.reverse_escape_wait_s or state.reverse_escaping)
                 and state.reverse_escape_m < config.reverse_escape_max_m):
             state.reverse_escaping = True
-            rev_vx = max(config.vx_min, -config.reverse_escape_speed)
-            step_m = max(abs(min(0.0, float(ego[0]))), abs(rev_vx) * max(0.0, dt) * 0.5)
+            step_m = max(abs(min(0.0, float(ego[0]))), abs(rev_vx) * 0.5) * max(0.0, dt)
             state.reverse_escape_m += step_m
             return Decision(_twist(rev_vx, 0.0, 0.0), AVOIDING,
                             "反应式避障：雷达护航短距后退脱困",
                             distance_m=distance, bearing=bearing,
+                            place_body_points=place_body_points,
                             k_fwd_effective=gain, k_yaw_effective=yaw_gain)
     else:
         if not pivot_blocked or not avoid.front_blocked or vx > 0.0:
             state.reverse_stuck_s = 0.0
             state.reverse_escape_m = 0.0
             state.reverse_escaping = False
-    if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
-            and can_bypass
-            and abs(avoid.last_heading) >= .20
-            and state.last_clearance is not None and state.last_clearance >= pivot_floor - 1e-4):
-        side_dir = 1. if avoid.last_heading > 0. else -1.
-        keepout = _keepout_m(config)
-        if len(avoid.near_points):
-            side_obs = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
-                        if len(raw_obstacles) else avoid.near_points[:, :2])
-        else:
-            side_obs = raw_obstacles
-        if len(side_obs):
-            rf, rr = side_obs.T
-            beside_band = (rf >= -rear - .10) & (rf <= forward_stop + .15) & (-side_dir * rr > 0.)
-            side_clear = float(np.min(-side_dir * rr[beside_band], initial=math.inf)) - keepout
-        else:
-            side_clear = math.inf
-        if side_clear >= .08:
-            vy = side_dir * min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
+    static_reverse_candidate = (
+        waypoint is not None
+        and avoid.front_blocked
+        and pivot_blocked
+        and not vx and not wz
+        and can_bypass
+        and can_exec_reverse
+        and odom is not None
+        and _rear_memory_clear(raw_obstacles, avoid.near_points, rear=rear, keepout=_keepout_m(config))
+    )
     if avoid.front_blocked and not vx and not vy and not wz and can_bypass:
         avoid.front_blocked_s += dt
         esc_wz = _try_front_hold_escape(config, state, raw_obstacles, rear, forward_stop,
@@ -2485,7 +2549,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     return Decision(_twist(vx, vy, wz), status, reason, distance_m=distance, bearing=bearing,
                     k_fwd_effective=gain, k_yaw_effective=yaw_gain,
                     place_body_points=place_body_points,
-                    checked_pivot_wz=(avoid.standstill_wz or 0.) if can_pivot else 0.)
+                    checked_pivot_wz=(avoid.standstill_wz or 0.) if can_pivot else 0.,
+                    checked_alt_vy=alt_vy,
+                    static_reverse_candidate=static_reverse_candidate)
 
 
 def _decide(detections, depth, odom, config: Config, state: State,

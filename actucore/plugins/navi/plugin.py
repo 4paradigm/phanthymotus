@@ -61,6 +61,12 @@ _DEPTH_PAIR_HISTORY = 8
 _MAX_LIMITER_STATES = 8
 _ACP_TIMEOUT_S = 300
 _ACP_CALLBACK_TIMEOUT_S = 10
+# Minimum remaining observation/packet freshness (ms) required before emitting
+# non-zero place-navigation motion, leaving transport margin so downstream
+# ControlSink does not silently drop near-expiry packets and trip watchdog.
+_PLACE_MIN_FRESHNESS_MS = 50
+# Maximum total reverse backoff (m) permitted under static-map-only guard (no LiDAR).
+_PLACE_STATIC_REVERSE_MAX_M = 0.20
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
@@ -1104,7 +1110,18 @@ class NaviPlugin:
                                      half_length_m=nav_half_length, half_width_m=nav_half_width)
                 built_new_grid = True
             if name not in grid.places:
-                raise ValueError(f"当前地图没有地点标记 {name!r}")
+                folded = name.casefold()
+                matches = [place_name for place_name in grid.places if place_name.casefold() == folded]
+                available = ", ".join(repr(k) for k in sorted(grid.places))
+                if len(matches) == 1:
+                    log.info("navi: resolved place tag %r -> %r (case-insensitive)", name, matches[0])
+                    name = matches[0]
+                elif len(matches) > 1:
+                    cand = ", ".join(repr(k) for k in sorted(matches))
+                    raise ValueError(f"地点标记 {name!r} 忽略大小写匹配不唯一（候选：{cand}；可用地点：{available}）")
+                else:
+                    suffix = f"；当前可用地点：{available}" if available else "；当前地图暂无地点标记"
+                    raise ValueError(f"当前地图没有地点标记 {name!r}{suffix}")
             goal = grid.places[name]
             try:
                 path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
@@ -1267,6 +1284,9 @@ class NaviPlugin:
         route = self._place_route
         if route and not route.recovery:
             route.recovery = "reconnect"
+        if route:
+            route.near_goal_best_m = None
+            route.near_goal_stall_s = 0.
 
     def _replan_place(self, route, pose):
         escape_target = None
@@ -1298,6 +1318,8 @@ class NaviPlugin:
                 prev_escape = route.escape_target
                 route.path, route.index, route.replan_failures = path, 1, 0
                 route.escape_target = escape_target
+                route.near_goal_best_m = None
+                route.near_goal_stall_s = 0.
                 if escape_target is None or escape_target != prev_escape:
                     route.escape_s = 0.
                 if escape_target is not None:
@@ -1482,6 +1504,10 @@ class NaviPlugin:
                     threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
                                      daemon=True, name="navi_place_replan").start()
                     return wait_for_route("正在重新规划路径")
+        was_recovering = bool(route.recovery)
+        if was_recovering:
+            route.near_goal_best_m = None
+            route.near_goal_stall_s = 0.
         route.recovery = ""
         dx, dy = target[0] - x, target[1] - y
         distance = math.hypot(dx, dy)
@@ -1493,22 +1519,6 @@ class NaviPlugin:
         route.last_goal_dist_m = goal_dist
         route.last_yaw_err_rad = yaw_err
         near_goal_zone_m = max(1.0, self._config.obstacle_stop_m + .45)
-        if not at_goal:
-            if goal_dist <= near_goal_zone_m:
-                if route.near_goal_best_m is None or goal_dist < route.near_goal_best_m - .08:
-                    route.near_goal_best_m = goal_dist
-                    route.near_goal_stall_s = 0.
-                else:
-                    route.near_goal_stall_s += dt
-                    # Estimated (pending real-robot calibration): 10 s stall limit inside
-                    # the near-goal zone before failing as goal occupied.
-                    if route.near_goal_stall_s >= 10.0:
-                        self._state.failed_reason = "目标点附近被障碍物占据，无法继续接近"
-                        return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason,
-                                                   distance_m=goal_dist, bearing=0.)
-            elif goal_dist > near_goal_zone_m + .50:
-                route.near_goal_best_m = None
-                route.near_goal_stall_s = 0.
         # Estimated (pending real-robot calibration): 12 s cap on final goal_yaw alignment.
         align_timeout_s = 12.0
         need_goal_align = False
@@ -1587,44 +1597,91 @@ class NaviPlugin:
             elif wz != 0.:
                 route.turn_sign = 1 if wz > 0 else -1
             if not clear((vx, vy, wz), onward):
-                pivot = decision.checked_pivot_wz
-                found_forward = False
-                if vx > 0.:
-                    candidates = []
-                    if wz and not vy:
-                        candidates.append((vx, 0., 0.))
-                    if wz:
-                        candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25)])
-                    candidates.extend([(vx * scale, vy * scale, wz * scale) for scale in (.75, .6, .35)])
-                    if wz:
-                        candidates.append((vx * .6, vy * .6, wz * .25))
-                    fvx = self._config.floor_vx
-                    if fvx > 0. and vx > fvx:
-                        ratio = fvx / vx
-                        candidates.append((fvx, vy * ratio, wz * ratio))
+                if (vx == 0. and wz == 0. and vy != 0.
+                        and decision.checked_alt_vy
+                        and clear((0., decision.checked_alt_vy, 0.), onward)):
+                    alt_twist = [0.] * ACTION_DIM
+                    alt_twist[1] = decision.checked_alt_vy
+                    decision = policy_mod.Decision(
+                        alt_twist, policy_mod.AVOIDING, "反应式避障：侧移绕障",
+                        distance_m=decision.distance_m, bearing=decision.bearing,
+                        place_body_points=decision.place_body_points,
+                    )
+                else:
+                    pivot = decision.checked_pivot_wz
+                    found_forward = False
+                    if vx > 0.:
+                        candidates = []
+                        if wz and not vy:
+                            candidates.append((vx, 0., 0.))
                         if wz:
-                            candidates.append((fvx, vy * ratio, wz * .25))
-                        if not vy:
-                            candidates.append((fvx, 0., 0.))
-                    elif wz and not vy:
-                        candidates.append((vx * .5, 0., 0.))
-                    seen = set()
-                    for svx, svy, swz in candidates:
-                        if (svx, svy, swz) in seen:
-                            continue
-                        seen.add((svx, svy, swz))
-                        if (svx < self._config.floor_vx
-                                or (svy and abs(svy) < self._config.floor_vy)
-                                or (swz and abs(swz) < self._config.floor_wz_moving)):
-                            continue
-                        if clear((svx, svy, swz), onward):
-                            stop[0], stop[1], stop[5] = svx, svy, swz
-                            found_forward = True
-                            break
-                if not found_forward and pivot and clear((0., 0., pivot)):
-                    stop[5] = pivot
-                decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
-                                               distance_m=decision.distance_m, bearing=decision.bearing)
+                            candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25)])
+                        candidates.extend([(vx * scale, vy * scale, wz * scale) for scale in (.75, .6, .35)])
+                        if wz:
+                            candidates.append((vx * .6, vy * .6, wz * .25))
+                        fvx = self._config.floor_vx
+                        if fvx > 0. and vx > fvx:
+                            ratio = fvx / vx
+                            candidates.append((fvx, vy * ratio, wz * ratio))
+                            if wz:
+                                candidates.append((fvx, vy * ratio, wz * .25))
+                            if not vy:
+                                candidates.append((fvx, 0., 0.))
+                        elif wz and not vy:
+                            candidates.append((vx * .5, 0., 0.))
+                        seen = set()
+                        for svx, svy, swz in candidates:
+                            if (svx, svy, swz) in seen:
+                                continue
+                            seen.add((svx, svy, swz))
+                            if (svx < self._config.floor_vx
+                                    or (svy and abs(svy) < self._config.floor_vy)
+                                    or (swz and abs(swz) < self._config.floor_wz_moving)):
+                                continue
+                            if clear((svx, svy, swz), onward):
+                                stop[0], stop[1], stop[5] = svx, svy, swz
+                                found_forward = True
+                                break
+                    if not found_forward and pivot and clear((0., 0., pivot)):
+                        stop[5] = pivot
+                    decision = policy_mod.Decision(
+                        stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
+                        distance_m=decision.distance_m, bearing=decision.bearing,
+                        place_body_points=decision.place_body_points,
+                        static_reverse_candidate=decision.static_reverse_candidate,
+                    )
+        if decision.values and abs(decision.values[1]) > 1e-6:
+            self._state.reverse_stuck_s = 0.0
+        # Static-map-guarded bounded short reverse escape for place_route
+        # without LiDAR when trapped in front+pivot deadlock with no lateral
+        # escape: requires both rear blind-zone memory clear (checked in
+        # policy.py) and static NavigationMap + place_body_points clear().
+        if (decision.status == policy_mod.AVOIDING
+                and (not decision.values or not any(decision.values))
+                and decision.static_reverse_candidate):
+            rev_speed = max(self._config.reverse_escape_speed, self._config.floor_vx)
+            rev_vx = max(self._config.vx_min, -rev_speed)
+            max_static_rev_m = min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)
+            if (abs(rev_vx) >= self._config.floor_vx - 1e-6
+                    and clear((rev_vx, 0., 0.), onward)):
+                self._state.reverse_stuck_s += max(0.0, dt)
+                if ((self._state.reverse_stuck_s >= self._config.reverse_escape_wait_s
+                     or self._state.reverse_escaping)
+                        and self._state.reverse_escape_m < max_static_rev_m):
+                    self._state.reverse_escaping = True
+                    odom_vx = odom.get("vx") if isinstance(odom, dict) else None
+                    meas_rev = (abs(min(0.0, float(odom_vx)))
+                                if isinstance(odom_vx, (int, float)) and math.isfinite(odom_vx)
+                                else 0.0)
+                    step_m = max(meas_rev, abs(rev_vx) * 0.5) * max(0.0, dt)
+                    self._state.reverse_escape_m += step_m
+                    rev_twist = [0.] * ACTION_DIM
+                    rev_twist[0] = rev_vx
+                    decision = policy_mod.Decision(
+                        rev_twist, policy_mod.AVOIDING, "反应式避障：地图护航短距后退脱困",
+                        distance_m=decision.distance_m, bearing=decision.bearing,
+                        place_body_points=decision.place_body_points,
+                    )
         # Final-step deadband unsticking when already close (<= 0.45 m) to the goal.
         if (on_final_leg and distance <= .45 and not at_goal
                 and decision.status not in (policy_mod.ARRIVED, policy_mod.BLIND, policy_mod.FAILED)
@@ -1638,6 +1695,26 @@ class NaviPlugin:
                     creep[0] = fvx
                     decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",
                                                    distance_m=distance, bearing=decision.bearing)
+        if not at_goal:
+            if goal_dist > near_goal_zone_m + .15:
+                route.near_goal_best_m = None
+                route.near_goal_stall_s = 0.
+            elif (goal_dist <= near_goal_zone_m
+                  and not was_recovering and not route.recovery
+                  and decision.status not in (policy_mod.BLIND, policy_mod.ARRIVED, policy_mod.FAILED)
+                  and self._place_motion_fresh(depth, int(now * 1000))):
+                if route.near_goal_best_m is None or goal_dist < route.near_goal_best_m - .08:
+                    route.near_goal_best_m = goal_dist
+                    route.near_goal_stall_s = 0.
+                else:
+                    route.near_goal_stall_s += dt
+                    # Estimated (pending real-robot calibration): 10 s stall limit inside
+                    # the near-goal zone before failing as goal occupied.
+                    if route.near_goal_stall_s >= 10.0:
+                        self._state.failed_reason = "目标点附近被障碍物占据，无法继续接近"
+                        return policy_mod.Decision([0.] * ACTION_DIM, policy_mod.FAILED,
+                                                   self._state.failed_reason,
+                                                   distance_m=goal_dist, bearing=0.)
         return decision
 
     def _cancel_acp(self, reason):
@@ -2950,6 +3027,7 @@ class NaviPlugin:
                 inactive_s = min(max(0., dt), max(0., now - self._published_until_s))
             fraction = 1. - inactive_s / dt if dt > 0. else 0.
             self._state.commanded = tuple(v * fraction for v in self._published_twist)
+        prev_near_goal = None
         if override is not None:
             # An explicit brake must work even when the sensor path has failed.
             objects, depth, odom = [], None, None
@@ -2957,6 +3035,8 @@ class NaviPlugin:
         else:
             objects, depth, odom = self.observation()
             if self._place_route:
+                prev_near_goal = (self._place_route.near_goal_best_m,
+                                  self._place_route.near_goal_stall_s)
                 decision = self._place_decision(depth, odom, now, dt)
                 if not live:
                     decision = policy_mod.account_command(decision, self._state, self._config,
@@ -2980,7 +3060,16 @@ class NaviPlugin:
         message = None
         if decision.publishes:
             try:
+                pre_status = decision.status
                 message = self._message_for(decision, depth, now if self._place_route else time.time())
+                if (self._place_route and prev_near_goal is not None
+                        and pre_status != policy_mod.BLIND
+                        and decision.status == policy_mod.BLIND
+                        and not self._place_route.recovery):
+                    # Freshness-guard brake waiting for fresh map_pose/depth:
+                    # do not charge near_goal_stall_s on this tick.
+                    (self._place_route.near_goal_best_m,
+                     self._place_route.near_goal_stall_s) = prev_near_goal
                 if publisher is not None:
                     from std_msgs.msg import String
                     payload = String()
@@ -3123,6 +3212,72 @@ class NaviPlugin:
                 return False
         return True
 
+    def _safety_observation_ms(self, depth, now_ms, fallback_ms, *, place_route=None):
+        lidar_fresh = (
+            bool(depth.get("lidar_verified_mount"))
+            and self._lidar_ms > 0
+            and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
+        )
+        if depth.get("depth_stale_lidar_guard") and self._lidar_ms and (not place_route or depth.get("map") is None):
+            depth_ms = int(self._lidar_ms)
+        else:
+            source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+            recv_ms = depth.get("paired_received_ms", depth.get("received_ms", fallback_ms))
+            if (self._depth_header_host_time
+                    and isinstance(source_ms, (int, float))
+                    and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                depth_ms = int(source_ms)
+            else:
+                depth_ms = recv_ms
+        # Unified multi-sensor freshness contract: when verified 360-deg
+        # LiDAR is actively guarding the chassis, use the freshest
+        # collision-safety timestamp (max of depth and LiDAR) and do not
+        # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
+        # downstream loco_servo's 600 ms hard-brake watchdog.
+        safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
+        return safety_ms, lidar_fresh
+
+    def _place_freshness_deadlines(self, safety_ms, lidar_fresh):
+        match_ms = self._map_pose["last_match_stamp_ms"]
+        pose_ms = self._map_pose.get("stamp_ms") or match_ms
+        obs_ms = min(self._map_pose_received_ms, safety_ms)
+        pose_age = self._map_pose.get("pose_age_ms")
+        match_age = self._map_pose.get("match_age_ms")
+        if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
+            match_deadline = min(
+                self._map_pose_received_ms + (match_max_age_ms - match_age),
+                self._map_pose_received_ms + (pose_max_age_ms - pose_age),
+                self._map_pose_received_ms + pose_max_age_ms,
+            )
+        else:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
+            match_deadline = min(
+                match_ms + match_max_age_ms,
+                pose_ms + pose_max_age_ms,
+                self._map_pose_received_ms + int(self._config.max_obs_age_ms),
+            )
+        depth_age = (self._config.max_depth_age_ms or self._config.max_obs_age_ms) + (500 if lidar_fresh else 0)
+        # Downstream ControlSink drops non-zero motion packets whose
+        # (now_ms - obs_stamp_ms) > max_obs_age_ms. Keep match_deadline at the
+        # 1500 ms pose_max_age_ms hysteresis for [saved_nav] lost, while
+        # bounding non-zero motion admissibility by sink_obs_deadline.
+        sink_obs_deadline = obs_ms + int(self._config.max_obs_age_ms)
+        obs_deadline = min(match_deadline, sink_obs_deadline, safety_ms + int(depth_age))
+        return obs_ms, match_deadline, obs_deadline
+
+    def _place_min_freshness_ms(self):
+        return min(_PLACE_MIN_FRESHNESS_MS, self._ttl_ms, max(1, int(self._config.max_obs_age_ms)))
+
+    def _place_motion_fresh(self, depth, now_ms):
+        if not depth or not self._map_pose:
+            return False
+        safety_ms, lidar_fresh = self._safety_observation_ms(
+            depth, now_ms, now_ms, place_route=self._place_route,
+        )
+        _, _, obs_deadline = self._place_freshness_deadlines(safety_ms, lidar_fresh)
+        return (obs_deadline - now_ms) >= self._place_min_freshness_ms()
+
     def _message_for(self, decision, depth, now):
         place_route = getattr(self, "_place_route", None)
         sent_at = time.time() if place_route else now
@@ -3133,61 +3288,31 @@ class NaviPlugin:
         if not any(decision.values):
             obs_ms = sent_ms
         elif self._state.mode != "rotate" and depth:
-            lidar_fresh = (
-                bool(depth.get("lidar_verified_mount"))
-                and self._lidar_ms > 0
-                and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
+            safety_ms, lidar_fresh = self._safety_observation_ms(
+                depth, now_ms, obs_ms, place_route=place_route,
             )
-            if depth.get("depth_stale_lidar_guard") and self._lidar_ms and (not place_route or depth.get("map") is None):
-                depth_ms = int(self._lidar_ms)
-            else:
-                source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
-                recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
-                if (self._depth_header_host_time
-                        and isinstance(source_ms, (int, float))
-                        and (depth.get("planar_delta") is None or self._depth_mount_required)):
-                    depth_ms = int(source_ms)
-                else:
-                    depth_ms = recv_ms
-            # Unified multi-sensor freshness contract: when verified 360-deg
-            # LiDAR is actively guarding the chassis, use the freshest
-            # collision-safety timestamp (max of depth and LiDAR) and do not
-            # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
-            # downstream loco_servo's 600 ms hard-brake watchdog.
-            safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
             track = self._state.tracker.track
             if place_route:
-                match_ms = self._map_pose["last_match_stamp_ms"]
-                pose_ms = self._map_pose.get("stamp_ms") or match_ms
-                obs_ms = min(self._map_pose_received_ms, safety_ms)
-                pose_age = self._map_pose.get("pose_age_ms")
-                match_age = self._map_pose.get("match_age_ms")
-                if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
-                    pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
-                    match_deadline = min(
-                        self._map_pose_received_ms + (match_max_age_ms - match_age),
-                        self._map_pose_received_ms + (pose_max_age_ms - pose_age),
-                        self._map_pose_received_ms + pose_max_age_ms,
-                    )
-                else:
-                    pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
-                    match_deadline = min(match_ms + match_max_age_ms,
-                                         pose_ms + pose_max_age_ms,
-                                         self._map_pose_received_ms + int(self._config.max_obs_age_ms))
-                depth_age = (self._config.max_depth_age_ms or self._config.max_obs_age_ms) + (500 if lidar_fresh else 0)
+                obs_ms, match_deadline, obs_deadline = self._place_freshness_deadlines(
+                    safety_ms, lidar_fresh,
+                )
                 # Expensive sweep checks must not extend the original command lease
                 # or authorize a turn from a limiter baseline the watchdog has reset.
-                nominal_deadline = int(now * 1000) + ttl_ms
-                deadline = min(match_deadline, safety_ms + int(depth_age), nominal_deadline)
+                nominal_deadline = now_ms + ttl_ms
+                deadline = min(obs_deadline, nominal_deadline)
                 remaining_ms = deadline - sent_ms
+                min_fresh_ms = self._place_min_freshness_ms()
                 twist = tuple(decision.values[i] for i in (0, 1, 5))
                 steps, _ = self._limiter_transition(twist, now, min(ttl_ms, remaining_ms))
                 limiter_ready = steps and self._step_origins(sent_at) == self._step_origins(now)
-                if remaining_ms > 0 and sent_at >= now and limiter_ready:
+                if remaining_ms >= min_fresh_ms and sent_at >= now and limiter_ready:
                     ttl_ms = min(ttl_ms, remaining_ms)
                 else:
-                    # Planning itself may consume the final observation budget.
-                    # A brake has its ordinary delivery TTL and no stale observation.
+                    # Planning itself may consume the final observation budget, or
+                    # map_pose may be in a brief >max_obs_age_ms pause within the
+                    # 1500 ms lost hysteresis. Emit a clean zero brake with
+                    # ordinary TTL and fresh obs_stamp_ms so ControlSink never
+                    # drops a stale non-zero packet and triggers watchdog.
                     if sent_ms >= match_deadline or sent_at < now:
                         self._place_lost()
                     decision.values = [0.] * ACTION_DIM

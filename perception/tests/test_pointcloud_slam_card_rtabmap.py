@@ -1769,9 +1769,20 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # 96 deg drops to lost.
+        # 96 deg during translation (>= 0.25 m) drops to lost (strict 95 deg bound).
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(0., 96.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(.30, 96.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'lost'
+
+        # In-place turn (< 0.25 m, fresh odom) stays localized up to 160 deg and drops beyond.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.14, 140.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'localized'
+
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(0., 165.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
@@ -2113,3 +2124,24 @@ def test_dynamic_point_filter_strips_walking_person_while_tolerating_legged_sway
     ]).astype(np.float32)
     out3 = flt.filter_points(unseen, np.eye(4), 2_000_000_000, origin_key='seg1')
     assert len(out3) == len(unseen)
+
+
+def test_stationary_gating_defaults_and_validation_preserve_canvas_schema():
+    from plugins import pointcloud_slam_plugin as plugin_mod
+
+    assert plugin_mod._DEFAULTS['stationary_linear_m'] == pytest.approx(0.08)
+    assert plugin_mod._DEFAULTS['stationary_angular_rad'] == pytest.approx(0.08)
+    assert plugin_mod._DEFAULTS['stationary_refresh_interval_s'] == pytest.approx(2.5)
+    assert list(plugin_mod._config_properties()) == ['child_from_cloud', 'force_3dof', 'filter_dynamic_objects']
+
+    plugin = plugin_mod.PointCloudSlamPlugin({}, executor=None)
+    plugin._validate(plugin._settings())
+    for bad in (
+        {'stationary_linear_m': -0.1},
+        {'stationary_linear_m': True},
+        {'stationary_angular_rad': float('nan')},
+        {'stationary_refresh_interval_s': 0.0},
+        {'stationary_refresh_interval_s': -1.0},
+    ):
+        with pytest.raises(ValueError):
+            plugin._validate({**plugin._settings(), **bad})

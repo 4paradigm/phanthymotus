@@ -306,6 +306,7 @@ struct Parameters {
             {"RGBD/NeighborLinkRefining", "false"},
             {"RGBD/LoopCovLimited", "false"},
             {"RGBD/ProximityOdomGuess", "false"},
+            {"Mem/UseOdomGravity", "false"},
         };
         return defaults;
     }
@@ -370,6 +371,7 @@ public:
     }
     static Transform getIdentity() { return Transform(0.f, 0.f, 0.f, 0.f, 0.f, 0.f); }
     bool isNull() const { return m_.empty(); }
+    bool isInvertible() const { return !isNull(); }
     void setNull() { m_ = cv::Mat(); }
     const cv::Mat & dataMatrix() const { return m_; }
     float * data() { return m_.ptr<float>(); }
@@ -487,7 +489,16 @@ struct SensorData {
 };
 
 struct Link {
-    enum Type { kNeighbor = 0, kGlobalClosure = 1, kLocalSpaceClosure = 2 };
+    enum Type {
+        kNeighbor = 0,
+        kGlobalClosure = 1,
+        kLocalSpaceClosure = 2,
+        kVirtualClosure = 5,
+        kPosePrior = 7,
+        kLandmark = 8,
+        kGravity = 9,
+        kUndef = 99
+    };
     int from_ = 0, to_ = 0;
     Type type_ = kNeighbor;
     Transform t_;
@@ -500,7 +511,7 @@ struct Link {
     Type type() const { return type_; }
     const Transform & transform() const { return t_; }
     const cv::Mat & infMatrix() const { return info_; }
-    bool isValid() const { return from_ > 0 && to_ > 0 && !t_.isNull(); }
+    bool isValid() const { return from_ != 0 && to_ != 0 && !t_.isNull() && type_ != kUndef; }
     Link inverse() const { return Link(to_, from_, type_, t_.inverse(), info_); }
 };
 
@@ -509,7 +520,7 @@ struct Signature {
     double stamp_ = 0.;
     Transform pose_;
     SensorData data_;
-    std::map<int, Link> links_;
+    std::multimap<int, Link> links_;
     std::map<int, Link> landmarks_;
     std::vector<cv::Point3f> words3_;
 
@@ -520,15 +531,18 @@ struct Signature {
     int id() const { return id_; }
     double getStamp() const { return stamp_; }
     const Transform & getPose() const { return pose_; }
-    const std::map<int, Link> & getLinks() const { return links_; }
+    const std::multimap<int, Link> & getLinks() const { return links_; }
     const std::map<int, Link> & getLandmarks() const { return landmarks_; }
     const std::vector<cv::Point3f> & getWords3() const { return words3_; }
     const SensorData & sensorData() const { return data_; }
-    bool hasLink(int target, Link::Type type) const {
-        auto it = links_.find(target);
-        return it != links_.end() && it->second.type() == type;
+    void addLink(const Link & link) { links_.emplace(link.to(), link); }
+    bool hasLink(int target, Link::Type type = Link::kUndef) const {
+        auto range = links_.equal_range(target);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (type == Link::kUndef || it->second.type() == type) return true;
+        }
+        return false;
     }
-    bool hasLink(int target) const { return links_.count(target) > 0; }
 };
 
 struct Statistics {
@@ -583,6 +597,11 @@ struct MockHooks {
     int loopClosureAnchor = 1;
     Transform loopClosureRelative = Transform::getIdentity();
     int loopClosureInliers = 35;
+
+    std::vector<Link> nextTipExtraLinks;
+    int addLinkCalls = 0;
+    int verifiedLeafFastPathCalls = 0;
+    bool lastAddLinkUsedVerifiedLeaf = false;
 
     static MockHooks & instance() {
         static MockHooks h;
@@ -694,11 +713,18 @@ inline void computeMaxGraphErrors(const std::map<int, Transform> &, const std::m
     linear = angular = linearError = angularError = 0.f;
 }
 inline std::multimap<int, Link>::const_iterator findLink(
-        const std::multimap<int, Link> & links, int from, int to) {
+        const std::multimap<int, Link> & links, int from, int to,
+        bool checkBothWays = true, Link::Type type = Link::kUndef) {
     for (auto it = links.begin(); it != links.end(); ++it)
-        if ((it->second.from() == from && it->second.to() == to) ||
-            (it->second.from() == to && it->second.to() == from))
+        if (it->second.from() == from && it->second.to() == to &&
+            (type == Link::kUndef || it->second.type() == type))
             return it;
+    if (checkBothWays) {
+        for (auto it = links.begin(); it != links.end(); ++it)
+            if (it->second.from() == to && it->second.to() == from &&
+                (type == Link::kUndef || it->second.type() == type))
+                return it;
+    }
     return links.end();
 }
 } // namespace graph
@@ -713,6 +739,7 @@ struct Optimizer {
 class Memory {
 public:
     bool incremental_ = true;
+    bool useOdomGravity_ = false;
     std::map<int, Signature> sigs_;
     int lastId_ = 0;
     std::vector<double> odomMaxInf_{100., 100., 100., 100., 100., 100.};
@@ -729,6 +756,33 @@ public:
     Signature * mutableSignature(int id) {
         auto it = sigs_.find(id);
         return it == sigs_.end() ? nullptr : &it->second;
+    }
+    std::multimap<int, Link> getLinks(int id, bool = false, bool withLandmarks = true) const {
+        auto it = sigs_.find(id);
+        if (it == sigs_.end()) return {};
+        std::multimap<int, Link> out = it->second.getLinks();
+        if (withLandmarks) {
+            for (const auto & lm : it->second.getLandmarks()) out.emplace(lm.first, lm.second);
+        }
+        return out;
+    }
+    std::map<int, int> getNeighborsId(int signatureId, int = 0, int = 0, bool = true) const {
+        std::map<int, int> ids;
+        if (signatureId <= 0 || !sigs_.count(signatureId)) return ids;
+        std::vector<int> frontier{signatureId};
+        ids[signatureId] = 0;
+        for (size_t idx = 0; idx < frontier.size(); ++idx) {
+            int cur = frontier[idx];
+            int margin = ids[cur];
+            for (const auto & entry : sigs_.at(cur).getLinks()) {
+                int nxt = entry.first;
+                if (nxt != cur && sigs_.count(nxt) && !ids.count(nxt)) {
+                    ids[nxt] = margin + 1;
+                    frontier.push_back(nxt);
+                }
+            }
+        }
+        return ids;
     }
     SensorData getNodeData(int id, bool, bool, bool, bool) const {
         auto it = sigs_.find(id);
@@ -750,15 +804,24 @@ class Rtabmap {
 public:
     int parseParametersCalls = 0;
     int processCalls = 0;
+    int deleteLastLocationCalls = 0;
 
     void init(const ParametersMap & p) {
         params_ = p;
         bool inc = true;
         Parameters::parse(params_, "Mem/IncrementalMemory", inc);
         mem_.incremental_ = inc;
+        bool useGravity = false;
+        Parameters::parse(params_, "Mem/UseOdomGravity", useGravity);
+        mem_.useOdomGravity_ = useGravity;
     }
     void seedExistingNode(int id, double stamp, const Transform & pose, const SensorData & data) {
         Signature s(id, 0, 0, stamp, "", pose, Transform(), data);
+        if (mem_.useOdomGravity_ && !pose.isNull()) {
+            Link g(id, id, Link::kGravity, pose.rotation());
+            s.addLink(g);
+            constraints_.emplace(id, g);
+        }
         mem_.sigs_[id] = s;
         mem_.lastId_ = id;
         lastLocId_ = id;
@@ -773,6 +836,7 @@ public:
         bool nowInc = wasInc;
         Parameters::parse(params_, "Mem/IncrementalMemory", nowInc);
         mem_.incremental_ = nowInc;
+        Parameters::parse(params_, "Mem/UseOdomGravity", mem_.useOdomGravity_);
         if (wasInc && !nowInc) {
             // Switching Mapping -> Localization
             mem_.lastId_ = 0;
@@ -811,8 +875,8 @@ public:
                 stats_.locCov_ = cv::Mat::eye(6, 6, CV_64F) * 0.01;
                 lastLocPose_ = poses_.at(h.loopClosureAnchor) * h.loopClosureRelative;
                 Signature q(qid, 0, 0, data.stamp(), "", Transform(), Transform(), data);
-                q.links_[h.loopClosureAnchor] = Link(qid, h.loopClosureAnchor, Link::kGlobalClosure,
-                                                     h.loopClosureRelative.inverse());
+                q.addLink(Link(qid, h.loopClosureAnchor, Link::kGlobalClosure,
+                               h.loopClosureRelative.inverse()));
                 stats_.sigs_[qid] = q;
                 poses_[qid] = lastLocPose_;
                 constraints_.emplace(h.loopClosureAnchor, Link(h.loopClosureAnchor, qid, Link::kGlobalClosure, h.loopClosureRelative));
@@ -826,15 +890,30 @@ public:
         }
         int id = nextId_++;
         Signature sig(id, 0, 0, data.stamp(), "", odom, Transform(), data);
+        if (mem_.useOdomGravity_ && !odom.isNull()) {
+            // Mirrors RTAB-Map Memory::update() attaching Link(id, id, Link::kGravity, pose.rotation()).
+            Link gravity(id, id, Link::kGravity, odom.rotation());
+            sig.addLink(gravity);
+            constraints_.emplace(id, gravity);
+        }
         if (!newSessionPending_ && mem_.lastId_ > 0 && mem_.sigs_.count(mem_.lastId_)) {
             const auto & prev = mem_.sigs_.at(mem_.lastId_);
             Transform rel = prev.getPose().inverse() * odom;
             cv::Mat info = cv::Mat::eye(6, 6, CV_64F);
             if (!cov.empty()) cv::invert(cov, info);
             Link edge(prev.id(), id, Link::kNeighbor, rel, info);
-            sig.links_[prev.id()] = edge.inverse();
-            mem_.sigs_[prev.id()].links_[id] = edge;
+            sig.addLink(edge.inverse());
+            mem_.sigs_[prev.id()].addLink(edge);
             constraints_.emplace(prev.id(), edge);
+        }
+        auto & h = MockHooks::instance();
+        if (!h.nextTipExtraLinks.empty()) {
+            for (const auto & extra : h.nextTipExtraLinks) {
+                int f = extra.from() == 0 ? id : extra.from();
+                int t = extra.to() == 0 ? id : extra.to();
+                sig.addLink(Link(f, t, extra.type(), extra.transform(), extra.infMatrix()));
+            }
+            h.nextTipExtraLinks.clear();
         }
         newSessionPending_ = false;
         mem_.sigs_[id] = sig;
@@ -850,21 +929,104 @@ public:
     int getLastLocationId() const { return lastLocId_; }
     bool isInSTM(int id) const { return mem_.sigs_.count(id) > 0; }
     bool addLink(const Link & link, bool preserveVerifiedLeaf = false) {
+        auto & h = MockHooks::instance();
+        ++h.addLinkCalls;
+        h.lastAddLinkUsedVerifiedLeaf = false;
         auto * fromSig = mem_.mutableSignature(link.from());
         auto * toSig = mem_.mutableSignature(link.to());
         if (!fromSig || !toSig) return false;
-        if (preserveVerifiedLeaf && link.type() == Link::kGlobalClosure) {
-            if (!poses_.count(link.from()) || !poses_.count(link.to())) return false;
-            poses_.at(link.to()) = poses_.at(link.from()) * link.transform();
+        // Mirrors verified_leaf_core.patch in Rtabmap::addLink(..., preserveVerifiedLeaf).
+        std::map<int, Transform> poses = poses_;
+        std::multimap<int, Link> links;
+        const Signature * tip = mem_.getSignature(link.to());
+        const auto isSelfGravity = [](const Link & candidate, int id) {
+            return id > 0 && candidate.isValid() && candidate.type() == Link::kGravity &&
+                   candidate.from() == id && candidate.to() == id &&
+                   cv::checkRange(candidate.transform().dataMatrix()) &&
+                   cv::checkRange(candidate.infMatrix());
+        };
+        const auto tipOnlySelfGravity = [&]() {
+            if (!tip) return false;
+            for (const auto & entry : tip->getLinks()) {
+                if (entry.first != link.to() || !isSelfGravity(entry.second, link.to()))
+                    return false;
+            }
+            return true;
+        };
+        const bool isolated = preserveVerifiedLeaf && link.type() == Link::kGlobalClosure &&
+                              link.to() == getLastLocationId() && isInSTM(link.to()) &&
+                              tipOnlySelfGravity() && tip->getLandmarks().empty();
+        const auto completeHistory = [&]() {
+            const auto history = mem_.getNeighborsId(link.from(), 0, 0, true);
+            if (!poses.count(link.to()) || history.count(link.to()) ||
+                poses.size() != history.size() + 1 || !history.count(link.from()))
+                return false;
+            for (const auto & id : history) {
+                if (!poses.count(id.first) || !cv::checkRange(poses.at(id.first).dataMatrix()) ||
+                    !poses.at(id.first).isInvertible())
+                    return false;
+                for (const auto & entry : mem_.getLinks(id.first, false, true)) {
+                    const Link & edge = entry.second;
+                    if (entry.first == id.first && isSelfGravity(edge, id.first))
+                        continue;
+                    if (!edge.isValid() || !cv::checkRange(edge.transform().dataMatrix()) ||
+                        !cv::checkRange(edge.infMatrix()) || edge.from() != id.first || edge.from() == edge.to() ||
+                        !history.count(edge.to()) || edge.type() == Link::kVirtualClosure)
+                        return false;
+                    links.emplace(edge.from(), edge);
+                }
+            }
+            size_t nonGravityConstraints = 0;
+            for (const auto & entry : constraints_) {
+                const Link & e = entry.second;
+                if (entry.first == e.from() && isSelfGravity(e, e.from())) {
+                    if (!history.count(e.from()))
+                        return false;
+                    continue;
+                }
+                ++nonGravityConstraints;
+                if (graph::findLink(links, e.from(), e.to(), false, e.type()) == links.end() ||
+                    graph::findLink(links, e.to(), e.from(), false, e.type()) == links.end())
+                    return false;
+            }
+            if (links.size() != nonGravityConstraints * 2)
+                return false;
+            return true;
+        };
+        const bool leaf = isolated && completeHistory();
+        if (leaf) {
+            poses.at(link.to()) = poses.at(link.from()) * link.transform();
+            h.lastAddLinkUsedVerifiedLeaf = true;
+            ++h.verifiedLeafFastPathCalls;
         }
-        fromSig->links_[link.to()] = link;
-        toSig->links_[link.from()] = link.inverse();
-        constraints_.emplace(link.from(), link);
+        fromSig->addLink(link);
+        toSig->addLink(link.inverse());
+        poses_ = poses;
+        // Mirrors upstream Rtabmap.cpp:6275 calling Memory::getMetricConstraints(..., _constraints, false)
+        // without clearing _constraints first (which also appends self-links including kGravity).
+        for (const auto & kv : poses_) {
+            for (const auto & entry : mem_.getLinks(kv.first, false, true)) {
+                const Link & e = entry.second;
+                auto existing = graph::findLink(constraints_, kv.first, entry.first);
+                if (e.isValid() &&
+                    (existing == constraints_.end() || existing->second.from() == existing->second.to()) &&
+                    poses_.count(entry.first)) {
+                    constraints_.emplace(kv.first, e);
+                }
+            }
+        }
         return true;
     }
     void deleteLastLocation() {
+        ++deleteLastLocationCalls;
         mem_.sigs_.erase(lastLocId_);
         poses_.erase(lastLocId_);
+        for (auto it = constraints_.begin(); it != constraints_.end();) {
+            if (it->second.from() == lastLocId_ || it->second.to() == lastLocId_)
+                it = constraints_.erase(it);
+            else
+                ++it;
+        }
     }
 };
 
@@ -1353,6 +1515,260 @@ static void testPreservesConfiguredProximityOdomGuessAcrossImageModeToggles() {
     }
 }
 
+static void testGravitySelfLinkAllowsPromoteForScanAndImages() {
+    auto & h = MockHooks::instance();
+    const cv::Mat cov = cv::Mat::eye(6, 6, CV_64F) * 0.01;
+
+    // 1. relocalizeImages() + relocalizeScan() with Mem/UseOdomGravity="true"
+    //    (including a second relocalization after upstream getMetricConstraints duplicates kGravity in _constraints).
+    {
+        h.resetAll();
+        auto p = defaultRgbParams();
+        p["Mem/UseOdomGravity"] = "true";
+        Rtabmap map;
+        map.init(p);
+        motus::VisualRecovery rec(p);
+        h.nextVisualLost = true;
+
+        auto d0 = makeFrame(1.0, true, 10, "MOTUSCH1", 1, 11);
+        assert(rec.process(map, d0, Transform(0.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        auto d1 = makeFrame(1.5, true, 20, "MOTUSCH1", 1, 11);
+        assert(rec.process(map, d1, Transform(0.25f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        assert(map.getMemory()->getSignature(1)->hasLink(1, Link::kGravity));
+        assert(map.getMemory()->getSignature(2)->hasLink(2, Link::kGravity));
+        const auto oldPoses = map.getLocalOptimizedPoses();
+
+        // New chassis origin triggers relocalizeScan() -> promote()!
+        h.icpShouldMatch = true;
+        h.icpMatchAnchorTag = 20;
+        h.icpMatchRelative = Transform(0.15f, 0.f, 0.f, 0.f, 0.f, 0.f);
+        auto dScanReloc = makeFrame(2.5, false, 30, "MOTUSCH1", 2, 21);
+        assert(rec.process(map, dScanReloc, Transform(10.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        assert(rec.state() == motus::VisualRecovery::Localized);
+        assert(rec.recoveryAnchor() == 2);
+        assert(rec.recoveryNode() == 3);
+        assert(map.getMemory()->isIncremental());
+        assert(map.deleteLastLocationCalls == 0);
+        assert(h.lastAddLinkUsedVerifiedLeaf);
+        assert(h.verifiedLeafFastPathCalls == 1);
+        assert(map.getLocalOptimizedPoses().size() == 3);
+        for (const auto & kv : oldPoses) assert(map.getLocalOptimizedPoses().at(kv.first) == kv.second);
+        assert(map.getMemory()->getSignature(3)->hasLink(2, Link::kGlobalClosure));
+        assert(map.getMemory()->getSignature(3)->hasLink(3, Link::kGravity));
+
+        // Second origin change falls through failed scan ICP to relocalizeImages() -> promote()!
+        // Note: map.getLocalConstraints() now holds duplicate kGravity self-links (matching upstream Rtabmap.cpp:6275).
+        const auto posesBeforeSecond = map.getLocalOptimizedPoses();
+        h.icpShouldMatch = true;
+        h.icpMatchAnchorTag = 10; // Scan anchor is node 2 (tag 20), so relocalizeScan fails; image cross-check hits node 1 (tag 10).
+        h.icpMatchRelative = Transform(0.1f, 0.f, 0.f, 0.f, 0.f, 0.f);
+        h.loopClosureShouldSucceed = true;
+        h.loopClosureAnchor = 1;
+        h.loopClosureRelative = Transform(0.1f, 0.f, 0.f, 0.f, 0.f, 0.f);
+        auto dImgReloc = makeFrame(4.0, true, 40, "MOTUSCH1", 3, 31);
+        assert(rec.process(map, dImgReloc, Transform(25.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        assert(rec.state() == motus::VisualRecovery::Localized);
+        assert(rec.recoveryAnchor() == 1);
+        assert(rec.recoveryNode() == 4);
+        assert(map.getMemory()->isIncremental());
+        assert(map.deleteLastLocationCalls == 0);
+        assert(h.lastAddLinkUsedVerifiedLeaf);
+        assert(h.verifiedLeafFastPathCalls == 2);
+        assert(map.getLocalOptimizedPoses().size() == 4);
+        for (const auto & kv : posesBeforeSecond) assert(map.getLocalOptimizedPoses().at(kv.first) == kv.second);
+        assert(map.getMemory()->getSignature(4)->hasLink(1, Link::kGlobalClosure));
+        assert(map.getMemory()->getSignature(4)->hasLink(4, Link::kGravity));
+
+        // Subsequent frame continues mapping normally in incremental mode.
+        auto dNext = makeFrame(4.5, true, 41, "MOTUSCH1", 3, 31);
+        assert(rec.process(map, dNext, Transform(25.2f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        assert(rec.state() == motus::VisualRecovery::External);
+        assert(map.getLocalOptimizedPoses().size() == 5);
+        assert(map.getMemory()->getSignature(5)->hasLink(4, Link::kNeighbor));
+        assert(map.getMemory()->getSignature(5)->hasLink(5, Link::kGravity));
+    }
+
+    // 2. Single-node map (0 binary constraints, 1 kGravity constraint) promotes cleanly via verified leaf.
+    {
+        h.resetAll();
+        auto p = defaultRgbParams();
+        p["Mem/UseOdomGravity"] = "true";
+        Rtabmap map;
+        map.init(p);
+        map.seedExistingNode(1, 1.0, Transform::getIdentity(), makeFrame(1.0, true, 10));
+        assert(map.getMemory()->getSignature(1)->hasLink(1, Link::kGravity));
+        motus::VisualRecovery rec(p);
+        h.nextVisualLost = true;
+        h.loopClosureShouldSucceed = true;
+        h.loopClosureAnchor = 1;
+        h.loopClosureRelative = Transform(0.1f, 0.f, 0.f, 0.f, 0.f, 0.f);
+        h.icpShouldMatch = true;
+        h.icpMatchAnchorTag = 10;
+        h.icpMatchRelative = h.loopClosureRelative;
+
+        auto d = makeFrame(2.0, true, 20);
+        assert(rec.process(map, d, Transform(), cov));
+        assert(rec.state() == motus::VisualRecovery::Localized);
+        assert(rec.recoveryAnchor() == 1 && rec.recoveryNode() == 2);
+        assert(h.lastAddLinkUsedVerifiedLeaf);
+        assert(map.getMemory()->getSignature(2)->hasLink(1, Link::kGlobalClosure));
+        assert(map.getMemory()->getSignature(2)->hasLink(2, Link::kGravity));
+    }
+}
+
+static void testGravitySelfLinkAllowsResumeWitnessedChassis() {
+    auto & h = MockHooks::instance();
+    h.resetAll();
+    auto p = defaultRgbParams();
+    p["Mem/UseOdomGravity"] = "true";
+    Rtabmap map;
+    map.init(p);
+    motus::VisualRecovery rec(p);
+    const cv::Mat cov = cv::Mat::eye(6, 6, CV_64F) * 0.01;
+
+    h.nextVisualLost = true;
+    auto d0 = makeFrame(1.0, true, 1, "MOTUSCH1", 1, 11);
+    assert(rec.process(map, d0, Transform(0.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+    auto d1 = makeFrame(1.5, true, 2, "MOTUSCH1", 1, 11);
+    assert(rec.process(map, d1, Transform(0.2f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+    assert(map.getMemory()->getSignature(1)->hasLink(1, Link::kGravity));
+    assert(map.getMemory()->getSignature(2)->hasLink(2, Link::kGravity));
+    const auto oldPoses = map.getLocalOptimizedPoses();
+
+    // Multi-second outage forces beginLocalization(map) -> localizationMode_=true.
+    auto dNull1 = makeFrame(2.0, true, 3);
+    rec.process(map, dNull1, Transform(), cov);
+    auto dNull2 = makeFrame(7.2, true, 4);
+    rec.process(map, dNull2, Transform(), cov);
+    assert(rec.state() == motus::VisualRecovery::Searching);
+    assert(!map.getMemory()->isIncremental());
+
+    // Same origin + same continuous run returns within 15 s -> resumeWitnessedChassis() -> promote()!
+    auto dBack = makeFrame(8.04, true, 5, "MOTUSCH1", 1, 11);
+    assert(rec.process(map, dBack, Transform(2.2f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+    assert(rec.state() == motus::VisualRecovery::External);
+    assert(map.getMemory()->isIncremental());
+    assert(map.deleteLastLocationCalls == 0);
+    assert(h.lastAddLinkUsedVerifiedLeaf);
+    assert(h.verifiedLeafFastPathCalls == 1);
+    assert(map.getLocalOptimizedPoses().size() == 3);
+    for (const auto & kv : oldPoses) assert(map.getLocalOptimizedPoses().at(kv.first) == kv.second);
+    assert(std::abs(rec.odom().x() - 2.2f) < 1e-5f);
+    assert(map.getMemory()->getSignature(3)->hasLink(2, Link::kGlobalClosure));
+    assert(map.getMemory()->getSignature(3)->hasLink(3, Link::kGravity));
+
+    // Subsequent frame extends normally with kNeighbor + kGravity.
+    auto dNext = makeFrame(8.54, true, 6, "MOTUSCH1", 1, 11);
+    assert(rec.process(map, dNext, Transform(2.4f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+    assert(rec.state() == motus::VisualRecovery::External);
+    assert(map.getLocalOptimizedPoses().size() == 4);
+    assert(map.getMemory()->getSignature(4)->hasLink(3, Link::kNeighbor));
+    assert(map.getMemory()->getSignature(4)->hasLink(4, Link::kGravity));
+}
+
+static void testGravityRejectsNonSelfAndNonGravityLinks() {
+    auto & h = MockHooks::instance();
+    const cv::Mat cov = cv::Mat::eye(6, 6, CV_64F) * 0.01;
+    const Transform idT = Transform::getIdentity();
+
+    struct BadLinkCase {
+        Link extra;
+        const char * name;
+    };
+    const std::vector<BadLinkCase> badCases{
+        {Link(0, 1, Link::kNeighbor, idT), "opportunistic kNeighbor"},
+        {Link(0, 1, Link::kGlobalClosure, idT), "opportunistic kGlobalClosure"},
+        {Link(0, 0, Link::kPosePrior, idT), "self kPosePrior"},
+        {Link(0, 1, Link::kGravity, idT), "non-self kGravity (from==node, to!=node)"},
+        {Link(1, 0, Link::kGravity, idT), "non-self kGravity (from!=node, to==node)"},
+    };
+
+    for (const auto & bc : badCases) {
+        h.resetAll();
+        auto p = defaultRgbParams();
+        p["Mem/UseOdomGravity"] = "true";
+        Rtabmap map;
+        map.init(p);
+        motus::VisualRecovery rec(p);
+        h.nextVisualLost = true;
+
+        auto d0 = makeFrame(1.0, true, 10, "MOTUSCH1", 1, 11);
+        assert(rec.process(map, d0, Transform(0.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        auto d1 = makeFrame(1.5, true, 20, "MOTUSCH1", 1, 11);
+        assert(rec.process(map, d1, Transform(0.2f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        const auto oldPoses = map.getLocalOptimizedPoses();
+
+        // Inject the disallowed link onto the node created during promote() (alongside its normal kGravity self-link).
+        h.icpShouldMatch = true;
+        h.icpMatchAnchorTag = 20;
+        h.icpMatchRelative = Transform(0.1f, 0.f, 0.f, 0.f, 0.f, 0.f);
+        h.nextTipExtraLinks = {bc.extra};
+
+        auto dBad = makeFrame(2.5, false, 30, "MOTUSCH1", 2, 21);
+        assert(!rec.process(map, dBad, Transform(10.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        assert(rec.state() == motus::VisualRecovery::Searching);
+        assert(rec.odom().isNull());
+        assert(!map.getMemory()->isIncremental());
+        assert(map.deleteLastLocationCalls == 1);
+        assert(h.addLinkCalls == 0);
+        assert(map.getLocalOptimizedPoses() == oldPoses);
+        (void)bc.name;
+    }
+
+    // Also verify verified_leaf_core.patch directly:
+    // - history containing a kPosePrior self-link must NOT take the verified-leaf fast path.
+    // - tip containing a non-self kGravity, kPosePrior, or kNeighbor must NOT take the verified-leaf fast path.
+    {
+        h.resetAll();
+        auto p = defaultRgbParams();
+        p["Mem/UseOdomGravity"] = "true";
+        Rtabmap map;
+        map.init(p);
+        auto d0 = makeFrame(1.0, false, 1);
+        assert(map.process(d0, Transform(0.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        auto d1 = makeFrame(1.5, false, 2);
+        assert(map.process(d1, Transform(0.2f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        // Attach a kPosePrior to historical node 1.
+        Link prior(1, 1, Link::kPosePrior, Transform::getIdentity());
+        map.getMemory()->mutableSignature(1)->addLink(prior);
+        auto poses = map.getLocalOptimizedPoses();
+        auto constraints = map.getLocalConstraints();
+        constraints.emplace(1, prior);
+        map.parseParameters({{"Mem/IncrementalMemory", "false"}});
+        map.parseParameters({{"Mem/IncrementalMemory", "true"}});
+        map.setOptimizedPoses(poses, constraints);
+        auto dTip = makeFrame(2.0, false, 3);
+        assert(map.process(dTip, Transform(0.3f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        poses.emplace(3, Transform(0.3f, 0.f, 0.f, 0.f, 0.f, 0.f));
+        map.setOptimizedPoses(poses, constraints);
+        assert(map.addLink(Link(2, 3, Link::kGlobalClosure, Transform(0.1f, 0.f, 0.f, 0.f, 0.f, 0.f)), true));
+        assert(!h.lastAddLinkUsedVerifiedLeaf);
+    }
+    for (const auto & bc : badCases) {
+        h.resetAll();
+        auto p = defaultRgbParams();
+        p["Mem/UseOdomGravity"] = "true";
+        Rtabmap map;
+        map.init(p);
+        auto d0 = makeFrame(1.0, false, 1);
+        assert(map.process(d0, Transform(0.f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        auto d1 = makeFrame(1.5, false, 2);
+        assert(map.process(d1, Transform(0.2f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        auto poses = map.getLocalOptimizedPoses();
+        auto constraints = map.getLocalConstraints();
+        map.parseParameters({{"Mem/IncrementalMemory", "false"}});
+        map.parseParameters({{"Mem/IncrementalMemory", "true"}});
+        map.setOptimizedPoses(poses, constraints);
+        h.nextTipExtraLinks = {bc.extra};
+        auto dTip = makeFrame(2.0, false, 3);
+        assert(map.process(dTip, Transform(0.3f, 0.f, 0.f, 0.f, 0.f, 0.f), cov));
+        poses.emplace(3, Transform(0.3f, 0.f, 0.f, 0.f, 0.f, 0.f));
+        map.setOptimizedPoses(poses, constraints);
+        assert(map.addLink(Link(2, 3, Link::kGlobalClosure, Transform(0.1f, 0.f, 0.f, 0.f, 0.f, 0.f)), true));
+        assert(!h.lastAddLinkUsedVerifiedLeaf);
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) return 2;
     const std::string c = argv[1];
@@ -1364,6 +1780,9 @@ int main(int argc, char ** argv) {
     else if (c == "scan_only_resume_witnessed_run") testScanOnlyResumesSameWitnessedChassisRun();
     else if (c == "safety_invariants") testSafetyInvariantsRejectUnwitnessedRunChangeDifferentOriginAndExpiredVisual();
     else if (c == "preserve_proximity_odom_guess") testPreservesConfiguredProximityOdomGuessAcrossImageModeToggles();
+    else if (c == "gravity_promote_scan_and_images") testGravitySelfLinkAllowsPromoteForScanAndImages();
+    else if (c == "gravity_resume_witnessed_chassis") testGravitySelfLinkAllowsResumeWitnessedChassis();
+    else if (c == "gravity_rejects_non_self_and_non_gravity_links") testGravityRejectsNonSelfAndNonGravityLinks();
     else return 3;
     return 0;
 }
@@ -1419,8 +1838,53 @@ def native_visual_recovery(tmp_path_factory):
     'scan_only_resume_witnessed_run',
     'safety_invariants',
     'preserve_proximity_odom_guess',
+    'gravity_promote_scan_and_images',
+    'gravity_resume_witnessed_chassis',
+    'gravity_rejects_non_self_and_non_gravity_links',
 ])
 def test_visual_recovery_native_behavior(native_visual_recovery, case):
     result = subprocess.run([str(native_visual_recovery), case],
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_verified_leaf_core_patch_format_and_gravity_guards():
+    import re
+
+    patch_path = ROOT / 'native/rtabmap/verified_leaf_core.patch'
+    raw = patch_path.read_bytes()
+    lines = raw.splitlines(True)
+    hunk_re = re.compile(rb'^@@ -(\d+),(\d+) \+(\d+),(\d+) @@\n$')
+
+    i = 0
+    hunks = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith((b'diff --git ', b'--- ', b'+++ ')):
+            assert line.endswith(b'\n') and not line.endswith(b'\r\n'), f'header line {i + 1} must be LF'
+            i += 1
+            continue
+        m = hunk_re.match(line)
+        assert m, f'unexpected line {i + 1} outside hunk: {line!r}'
+        expected_old, expected_new = int(m.group(2)), int(m.group(4))
+        i += 1
+        old_count = new_count = 0
+        while i < len(lines) and not lines[i].startswith((b'diff --git ', b'--- ', b'+++ ', b'@@ ')):
+            body = lines[i]
+            assert body.endswith(b'\r\n'), f'hunk body line {i + 1} must preserve upstream CRLF'
+            prefix = body[:1]
+            assert prefix in (b' ', b'+', b'-'), f'invalid diff prefix at line {i + 1}: {body!r}'
+            if prefix in (b' ', b'-'):
+                old_count += 1
+            if prefix in (b' ', b'+'):
+                new_count += 1
+            i += 1
+        assert old_count == expected_old, f'hunk {hunks + 1}: old_count {old_count} != {expected_old}'
+        assert new_count == expected_new, f'hunk {hunks + 1}: new_count {new_count} != {expected_new}'
+        hunks += 1
+
+    assert hunks == 4
+    text = raw.decode('ascii')
+    assert 'Link::kGravity' in text
+    assert 'tipOnlySelfGravity' in text
+    assert 'nonGravityConstraints' in text

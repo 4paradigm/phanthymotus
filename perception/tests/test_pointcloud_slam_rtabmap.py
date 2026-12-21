@@ -510,3 +510,135 @@ def test_reprocess_database_scales_default_timeout_with_node_count_and_honors_ex
     assert _run_for(700) == pytest.approx(210.0)
     assert _run_for(1500) == pytest.approx(300.0)
     assert _run_for(700, timeout_s=45.0) == pytest.approx(45.0)
+
+
+def test_mapping_and_reprocess_disable_unlinked_node_bloat_and_tune_dynamic_clearing_logodds(tmp_path, monkeypatch):
+    import math
+    from pathlib import Path
+    import subprocess
+
+    mod = backend()
+    base = {'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300, 'max_update_ms': 100}
+    params = mod.mapping_parameters(tmp_path / 'live.db', '/private/dyn', dict(base, rgb_input={'topic': '/rgb'}))
+    assert params['Mem/NotLinkedNodesKept'] == 'false'
+    assert params['Grid/3D'] == 'true'
+    assert params['Grid/RayTracing'] == 'false'
+    for key, expected in mod.DYNAMIC_GRID_PARAMETERS.items():
+        assert params[key] == expected
+
+    # Verify log-odds clearing behavior directly from DYNAMIC_GRID_PARAMETERS:
+    def _lo(key):
+        p = float(mod.DYNAMIC_GRID_PARAMETERS[key])
+        return math.log(p / (1.0 - p))
+
+    l_hit = _lo('GridGlobal/ProbHit')
+    l_miss = _lo('GridGlobal/ProbMiss')
+    l_max = _lo('GridGlobal/ProbClampingMax')
+    l_min = _lo('GridGlobal/ProbClampingMin')
+    l_thr = _lo('GridGlobal/OccupancyThr')
+    assert l_hit + l_miss > 0.0  # Overhanging obstacle over visible floor never cancels out.
+    assert l_max + 2 * l_miss > l_thr  # Static wall resists 2 stray misses.
+    assert l_max + 3 * l_miss < l_thr  # Saturated removed obstacle clears in 3 revisit misses.
+    assert l_min + 2 * l_hit < l_thr   # Empty floor resists 2 stray hits.
+    assert l_min + 3 * l_hit > l_thr   # Newly placed obstacle registers in 3 hits.
+
+    # Mem/NotLinkedNodesKept stays explicitly overridable via native_overrides.
+    overridden = mod.mapping_parameters(
+        tmp_path / 'ov.db', '/private/ov',
+        dict(base, native_parameters={'Mem/NotLinkedNodesKept': True}),
+    )
+    assert overridden['Mem/NotLinkedNodesKept'] == 'true'
+
+    # Reprocess passes --Mem/NotLinkedNodesKept false and all --GridGlobal/* clearing flags.
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
+    db = tmp_path / 'reprocess_dyn.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+        conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
+    seen = []
+
+    def _fake_run(cmd, **kw):
+        seen.extend(cmd)
+        out_path = Path(cmd[-1])
+        with sqlite3.connect(out_path) as conn:
+            conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+            conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
+        return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+    monkeypatch.setattr(mod.subprocess, 'run', _fake_run)
+    assert mod.reprocess_database(db, use_g2o=True) is True
+
+    def _flag(name):
+        return seen[seen.index(name) + 1]
+
+    assert _flag('--Mem/NotLinkedNodesKept') == 'false'
+    assert _flag('--Grid/3D') == 'false'
+    assert _flag('--Grid/RayTracing') == 'true'
+    for key, expected in mod.DYNAMIC_GRID_PARAMETERS.items():
+        assert _flag('--' + key) == expected
+
+
+def test_reprocess_database_accepts_pruned_unlinked_stationary_nodes_and_logs_failures(tmp_path, monkeypatch, caplog):
+    import logging
+    from pathlib import Path
+    import subprocess
+
+    mod = backend()
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
+
+    def _make_bloated_db(path):
+        # 20 total nodes: 8 linked pose-graph nodes (1..8) + 12 unlinked stationary nodes (9..20)
+        # that carry only Link.type=9 self-gravity links, matching Bumi's 0.db structure.
+        with sqlite3.connect(path) as conn:
+            conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY, weight INTEGER)')
+            conn.execute('CREATE TABLE Link(from_id INTEGER, to_id INTEGER, type INTEGER)')
+            conn.executemany('INSERT INTO Node VALUES(?,?)',
+                             [(i, 0 if i <= 8 else -1) for i in range(1, 21)])
+            conn.executemany('INSERT INTO Link VALUES(?,?,?)',
+                             [(i, i + 1, 0) for i in range(1, 8)] +
+                             [(i, i, 9) for i in range(1, 21)])
+
+    # Case 1: Reprocess drops the 12 unlinked stationary rows (20 -> 8 linked nodes) -> succeeds!
+    db_ok = tmp_path / 'bloated_ok.db'
+    _make_bloated_db(db_ok)
+
+    def _run_pruned(cmd, **kw):
+        out_path = Path(cmd[-1])
+        with sqlite3.connect(out_path) as conn:
+            conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+            conn.executemany('INSERT INTO Node VALUES(?)', [(i,) for i in range(1, 9)])
+        return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+    monkeypatch.setattr(mod.subprocess, 'run', _run_pruned)
+    assert mod.reprocess_database(db_ok, use_g2o=True) is True
+    with sqlite3.connect(db_ok) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0] == 8
+
+    # Case 2: Truncated output drops real linked nodes (8 linked -> only 3) -> rejected with warning!
+    db_trunc = tmp_path / 'bloated_trunc.db'
+    _make_bloated_db(db_trunc)
+
+    def _run_truncated(cmd, **kw):
+        out_path = Path(cmd[-1])
+        with sqlite3.connect(out_path) as conn:
+            conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+            conn.executemany('INSERT INTO Node VALUES(?)', [(1,), (2,), (3,)])
+        return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+    monkeypatch.setattr(mod.subprocess, 'run', _run_truncated)
+    with caplog.at_level(logging.WARNING, logger='plugins.pointcloud_slam_rtabmap'):
+        assert mod.reprocess_database(db_trunc, use_g2o=True) is False
+    assert any('node count too low' in rec.getMessage() for rec in caplog.records)
+    with sqlite3.connect(db_trunc) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0] == 20
+
+    # Case 3: Non-zero exit logs stderr detail instead of failing silently.
+    db_err = tmp_path / 'bloated_err.db'
+    _make_bloated_db(db_err)
+    monkeypatch.setattr(mod.subprocess, 'run',
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, b'', b'rtabmap-reprocess boom'))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger='plugins.pointcloud_slam_rtabmap'):
+        assert mod.reprocess_database(db_err, use_g2o=True) is False
+    assert any('rc=2' in rec.getMessage() and 'rtabmap-reprocess boom' in rec.getMessage()
+               for rec in caplog.records)

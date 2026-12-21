@@ -1,7 +1,7 @@
 """One ingress per ROS stream, bounded independent delivery to each consumer."""
 from collections import deque, OrderedDict
 from concurrent.futures import Future
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 import hashlib
 import json
@@ -43,10 +43,19 @@ def latency_summary(samples):
     return result
 
 
+def _shallow_copy_message(message):
+    copied = copy(message)
+    header = getattr(message, 'header', None)
+    if header is not None:
+        copied.header = deepcopy(header)
+    return copied
+
+
 class SubscriptionLease:
-    def __init__(self, registry, stream, consumer, max_pending):
+    def __init__(self, registry, stream, consumer, max_pending, *, readonly_payload=False):
         self.registry, self.stream, self.consumer = registry, stream, consumer
         self._max_pending = max_pending
+        self._readonly_payload = bool(readonly_payload)
         self._condition = threading.Condition()
         self._pending = deque()
         self._bytes = self._dropped = self._errors = 0
@@ -84,8 +93,14 @@ class SubscriptionLease:
             with self._condition:self._queue_times.append(max(0,began-offered))
             try:
                 # Copy when multiple consumers shared the stream at enqueue time;
-                # a single consumer owns this message exclusively.
-                delivered = deepcopy(message) if shared else message
+                # a single consumer owns this message exclusively. Consumers that
+                # never mutate payload bytes only need an isolated shell/header.
+                if not shared:
+                    delivered = message
+                elif self._readonly_payload:
+                    delivered = _shallow_copy_message(message)
+                else:
+                    delivered = deepcopy(message)
                 self.consumer(delivered, context)
             except Exception as error:
                 with self._condition:
@@ -156,9 +171,12 @@ class InputAdapterRegistry:
             callback_group=MutuallyExclusiveCallbackGroup())
         return lambda: self._node.destroy_subscription(subscription)
 
-    def acquire(self, topic, message_type, declaration, consumer):
+    def acquire(self, topic, message_type, declaration, consumer, *,
+                max_pending=None, readonly_payload=False):
         if not isinstance(topic, str) or not topic.strip() or not callable(consumer):
             raise ValueError('topic and consumer required')
+        if max_pending is not None and (type(max_pending) is not int or max_pending <= 0):
+            raise ValueError('positive bounded input capacities required')
         declaration = deepcopy(declaration or {})
         pose_input = declaration.get('format') == 'state/odom'
         key = (self._domain, topic, message_type)
@@ -182,8 +200,10 @@ class InputAdapterRegistry:
                     del self._streams[key]
                     stream['active'] = False
                     raise
-            max_pending = max(self.max_pending, POSE_QUEUE_DEPTH) if pose_input else self.max_pending
-            lease = SubscriptionLease(self, stream, consumer, max_pending)
+            lease_max_pending = (max_pending if max_pending is not None else
+                                 max(self.max_pending, POSE_QUEUE_DEPTH) if pose_input else self.max_pending)
+            lease = SubscriptionLease(self, stream, consumer, lease_max_pending,
+                                      readonly_payload=readonly_payload)
             stream['leases'].add(lease)
             return lease
 

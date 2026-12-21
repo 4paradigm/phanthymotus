@@ -173,20 +173,56 @@ class EstimateGate:
         self.reason = 'waiting for native matches to the last tracked F2M landmarks (extended)'
         return True
 
+    def record_input(self, stamp, *, now_ns=None):
+        """Record input cadence and liveness without advancing visual-gate timers."""
+        if self.state == 'lost':
+            return
+        if self.last_input and stamp > self.last_input:
+            self.input_intervals.append(stamp-self.last_input)
+            self.input_period_ns = int(np.median(self.input_intervals)) if len(self.input_intervals)>=5 else None
+        received = stamp if now_ns is None else now_ns
+        previous = getattr(self, 'last_input_received', 0)
+        if previous and received-previous > 1_500_000_000:
+            self.input_resumed_at = received
+        self.last_input = stamp
+        self.last_input_received = received
+
+    def reset_for_fusion(self):
+        """Disarm visual-gate tracking/relocalization state while ESKF owns tracking.
+
+        Preserves input liveness/cadence and measured native timing so watchdogs
+        and any subsequent fallback retain accurate bounds without stale timers.
+        """
+        self.state, self.reason = 'initializing', None
+        self.last_stamp = self.last_result_stamp = 0
+        self.good = 0
+        self.recover_by = None
+        self.last_pose = None
+        self.last_tracking_received = 0
+        self.loss_kind = None
+        self.rejection = None
+        self.pause_context = None
+        self.last_native_stamp = self.last_result_received = 0
+        self.result_intervals.clear()
+        self.anchor_info = None
+        self.landmark_history.clear()
+        self.uncertain_seed = None
+        self.last_verification_pose = None
+        self.last_verification_points = {}
+        self.relocalization_points = None
+        self.partial_landmark_streak = False
+        self.relocalization_deadline = self.relocalization_deadline_mono = None
+        self.relocalization_grace_used = False
+        self.relocalization_extended = False
+        self.relocalization_failure = None
+        self.relocalization_native_loss_streak = 0
+
     def input(self, stamp, *, now_ns=None):
         self.status(stamp if now_ns is None else now_ns)
         if self.state != 'lost':
             if self.relocalization_points is not None:
                 self._start_landmark_verification(stamp if now_ns is None else now_ns)
-            if self.last_input and stamp > self.last_input:
-                self.input_intervals.append(stamp-self.last_input)
-                self.input_period_ns = int(np.median(self.input_intervals)) if len(self.input_intervals)>=5 else None
-            received = stamp if now_ns is None else now_ns
-            previous = getattr(self, 'last_input_received', 0)
-            if previous and received-previous > 1_500_000_000:
-                self.input_resumed_at = received
-            self.last_input = stamp
-            self.last_input_received = received
+            self.record_input(stamp, now_ns=now_ns)
 
     def fault(self, reason, kind='other'):
         if self.state != 'lost':
@@ -700,6 +736,7 @@ class CaptureObservations:
         self.native_delays = deque(maxlen=16)
         self.native_intervals = deque(maxlen=16)
         self.last_native_received = None
+        self.last_result_received = 0
         self.retry_wait_ns = 0
 
     def has_capacity(self):
@@ -767,10 +804,14 @@ class CaptureObservations:
                 if self.last_native_received is not None and now > self.last_native_received:
                     self.native_intervals.append(now-self.last_native_received)
                 self.last_native_received = now
-                if len(self.native_intervals) >= 5:
+                if len(self.native_intervals) >= 3:
                     self.fusion.result_period_ns = self._native_period_ns()
                     self.fusion.native_processing_p95_ns = int(np.percentile(self.native_delays, 95))
+                    self._sync_external_gate()
             if completes or (kind == 'info' and getattr(msg, 'lost', False)):
+                self.last_result_received = max(self.last_result_received, now)
+                if self.external_gate is not None:
+                    self.external_gate.last_result_received = max(self.external_gate.last_result_received, now)
                 # Native RTAB-Map processes captures strictly FIFO. When a newer
                 # capture finishes, any earlier incomplete capture was almost
                 # certainly dropped in DDS or topic_queue_size; tighten its
@@ -817,14 +858,36 @@ class CaptureObservations:
             return None, 'invalid visual pose or covariance'
         return pose, None
 
+    def _sync_external_gate(self, gate=None):
+        gate = self.external_gate if gate is None else gate
+        if gate is None:
+            return
+        policy = getattr(self.fusion, 'recovery_policy', None)
+        if gate.recovery_policy is None and policy is not None:
+            gate.recovery_policy = policy
+        processing_p95 = getattr(self.fusion, 'processing_p95_ns', None)
+        if processing_p95 is not None:
+            gate.processing_p95_ns = processing_p95
+        native_p95 = getattr(self.fusion, 'native_processing_p95_ns', None)
+        if native_p95 is not None:
+            gate.native_processing_p95_ns = native_p95
+        result_period = getattr(self.fusion, 'result_period_ns', None)
+        if result_period is not None and (gate.result_period_ns is None or len(gate.result_intervals) < 5):
+            gate.result_period_ns = result_period
+        input_period = getattr(self.fusion, 'input_period_ns', None)
+        if input_period is not None and gate.input_period_ns is None:
+            gate.input_period_ns = input_period
+
     def _native_gate(self, now):
         gate = self.external_gate
         if gate is not None and (gate.last_pose is not None or gate.status(now) != 'lost' or
                                  gate.loss_kind in ('frame', 'clock')):
+            self._sync_external_gate(gate)
             return gate
         self.external_previous = None
         gate = EstimateGate(self.fusion.segment, self.fusion.frame, self.fusion.clock)
         gate.recovery_policy = self.fusion.recovery_policy
+        self._sync_external_gate(gate)
         # A newly attached sink can continue from the last capture-matched raw
         # visual pose. Never seed from inertial prediction or a geometry update.
         tracking = self.fusion.last_tracking
@@ -833,8 +896,11 @@ class CaptureObservations:
             gate.last_pose = (tracking[0], *pose_values(tracking[2]))
             gate.state, gate.good, gate.last_stamp = 'tracking', 3, tracking[0]
             gate.last_tracking_received = self.fusion.last_visual_wall
+            gate.last_result_received = max(self.fusion.last_visual_wall, self.last_result_received)
             gate.anchor_info = self.last_tracking_info
             self.external_previous = gate.last_pose
+        elif self.last_result_received:
+            gate.last_result_received = self.last_result_received
         self.external_gate = gate
         return gate
 
@@ -1138,7 +1204,8 @@ class RgbdSession:
                 else:
                     self.input_leases.append(input_registry.acquire(input_topic, CompressedImage,
                         calibration['input_declarations'].get(input_topic, {}),
-                        lambda m, context, k=kind: self._image(k, m, context)))
+                        lambda m, context, k=kind: self._image(k, m, context),
+                        max_pending=1, readonly_payload=True))
             self.node.create_subscription(Odometry, '/' + self.segment + '/visual',
                                           lambda m: self._result('pose', m), qos_profile_sensor_data)
             self.node.create_subscription(OdomInfo, '/' + self.segment + '/diagnostic',
@@ -1229,7 +1296,6 @@ class RgbdSession:
         if self.stop_event.is_set():
             return
         with self.lock:
-            self._drain_imu()
             try:
                 now = time.time_ns()
                 header = getattr(msg, 'header', None)
@@ -1242,7 +1308,11 @@ class RgbdSession:
                         context = self.time_policy.select(source, now, time.monotonic_ns())
                     stamp = context.observation_stamp_ns
                 self.latest_inputs[kind] = now
-                if self.gate.status(now) == 'lost':
+                fusing = self._fusing()
+                if fusing:
+                    if self.gate.state == 'lost':
+                        return
+                elif self.gate.status(now) == 'lost':
                     return
                 try:
                     pair = (self.pairs.push(kind, msg, context) if isinstance(self.pairs, RgbdPairer) else
@@ -1253,10 +1323,14 @@ class RgbdSession:
                     self.input_rejection = f'{kind}: {error}'
                     return
                 if pair:
-                    self.gate.input(pair[1][0], now_ns=time.time_ns())
+                    pair_now = time.time_ns()
+                    if fusing:
+                        self.gate.record_input(pair[1][0], now_ns=pair_now)
+                    else:
+                        self.gate.input(pair[1][0], now_ns=pair_now)
                     # Keep two measured successors during relocalization.
-                    capacity = 2 if self.gate.relocalization_points is not None else 1
-                    if (capacity == 1 and self.gate.state == 'tracking' and not self._fusing() and
+                    capacity = 2 if (not fusing and self.gate.relocalization_points is not None) else 1
+                    if (capacity == 1 and self.gate.state == 'tracking' and not fusing and
                             not self.calibration.get('external_candidates') and
                             self.calibration.get('visual_frontend', 'f2m_feature') == 'f2m_feature'):
                         self.counts['dropped_pairs'] += self.pending.offer_tracking_pair(pair, now)
@@ -1762,7 +1836,8 @@ class RgbdSession:
                         if getattr(self, 'rotation_hints', None) is not None:
                             self.rotation_hints.offer(self.imu, capture_stamp, time.time_ns(),
                                                       capture_clock=capture_clock)
-                        probe_deadline = getattr(self.gate, 'relocalization_deadline_mono', None)
+                        probe_deadline = (None if self._fusing() else
+                                          getattr(self.gate, 'relocalization_deadline_mono', None))
                         if probe_deadline is not None:
                             # A probe may still produce no native result. Use measured
                             # delivery latency before trying the next capture.
@@ -1877,15 +1952,26 @@ class RgbdSession:
             # Something was published: resuming is a bounded recovery.
             stamp, fused, _ = self.fusion.last_tracking
             gate.last_pose = (stamp, *pose_values(fused))
+            visual_wall = self.fusion.last_visual_wall or now
+            gate.last_tracking_received = visual_wall
+            gate.last_result_received = max(
+                gate.last_result_received,
+                visual_wall,
+                getattr(self.observations, 'last_result_received', 0) or 0,
+            )
             info = self.observations.last_tracking_info
             if info is not None and stamp_ns(info) == stamp:
                 gate.anchor_info = info
             self.fusion._start_pause()
             pause = self.fusion.pause_context
-            if pause is not None:
+            mono_now = time.monotonic_ns()
+            if pause is not None and not pause.expired(mono_now):
                 # Reuse the measured cadence and any deadline already promised to mapping.
                 gate.pause_context = pause
-                gate.recover_by = now + max(0, pause.deadline_monotonic_ns - time.monotonic_ns())
+                gate.recover_by = now + max(0, pause.deadline_monotonic_ns - mono_now)
+            else:
+                gate.pause_context = None
+                gate.recover_by = None
             gate.degrade(reason, now)
         gate.reason = mode.replace('_', '-') + ' fallback after ESKF loss: ' + reason
         logging.getLogger(__name__).warning('RGB-D %s: %s', self.segment, gate.reason)
@@ -2014,7 +2100,14 @@ class RgbdSession:
                 new_obs.last_added = pending_stamp
                 new_obs.counts['queued'] += 1
         new_obs.last_tracking_info = info_msg
+        new_obs.last_result_received = now
         self.observations = new_obs
+        self.gate.reset_for_fusion()
+        for pending_results in self.results.values():
+            pending_results.clear()
+        self.probe_stamp = None
+        if hasattr(self, 'probe_ack'):
+            self.probe_ack.set()
         self.fallback = None
         self._warm_relocks = getattr(self, '_warm_relocks', 0) + 1
         self.mode_changed_at = now_s
@@ -2022,7 +2115,6 @@ class RgbdSession:
             action='restore_assistance', previous_segment=self.segment,
             from_mode=previous_mode, to_mode=assistance_mode(self.calibration),
             reason='ESKF warm re-locked after visual/IMU stabilization')
-        self.gate.reason = None
         logging.getLogger(__name__).info(
             'RGB-D %s: ESKF warm re-locked in-segment from %s', self.segment, previous_mode)
 
@@ -2087,6 +2179,8 @@ class RgbdSession:
             if self.fusion is not None:
                 self.fusion.input_period_ns = self.gate.input_period_ns
                 self.fusion.processing_p95_ns = self.gate.processing_p95_ns
+            if getattr(self, 'observations', None) is not None:
+                self.observations._sync_external_gate()
         pause_owner = self.fusion if self._fusing() else self.gate
         pause = getattr(pause_owner, 'pause_context', None)
         if pause is not None and sample['vendor']['motus_slam']['status'] in ('coasting','recovering'):

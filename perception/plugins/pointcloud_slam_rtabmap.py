@@ -17,6 +17,19 @@ from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS
 
 log = logging.getLogger(__name__)
 
+# Tuned Bayesian log-odds parameters for 2D occupancy grids (RTAB-Map 0.22.1).
+# Keeps |logodds(ProbHit)| > |logodds(ProbMiss)| (+0.847 vs -0.619) so overhanging
+# obstacles above visible ground never cancel out in 3D grids, resists 2 stray
+# noisy misses/hits, and clears a saturated removed obstacle in 3 revisit frames
+# (down from 9 frames under RTAB-Map's 0.7/0.4/0.971 defaults).
+DYNAMIC_GRID_PARAMETERS = {
+    'GridGlobal/ProbHit': '0.70',
+    'GridGlobal/ProbMiss': '0.35',
+    'GridGlobal/ProbClampingMax': '0.85',
+    'GridGlobal/ProbClampingMin': '0.15',
+    'GridGlobal/OccupancyThr': '0.5',
+}
+
 
 @lru_cache(maxsize=1)
 def _g2o_available():
@@ -51,11 +64,32 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
     started = time.monotonic()
     try:
         orig_nodes = 0
+        orig_linked = 0
         has_rgb = False
         with sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
             orig_nodes = int(conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0])
             if orig_nodes < 2:
                 return False
+            has_link = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Link'"
+            ).fetchone() is not None
+            if has_link:
+                link_cols = {row[1] for row in conn.execute('PRAGMA table_info(Link)').fetchall()}
+                if 'type' in link_cols:
+                    # Exclude self-gravity priors (type=9) and virtual/prior links when
+                    # counting real pose-graph nodes so unlinked stationary rows can be
+                    # pruned cleanly by --Mem/NotLinkedNodesKept false.
+                    orig_linked = int(conn.execute(
+                        'SELECT COUNT(DISTINCT id) FROM Node WHERE id > 0 AND id IN ('
+                        'SELECT from_id FROM Link WHERE type IN (0, 1, 2, 3, 4, 6) AND from_id != to_id '
+                        'UNION '
+                        'SELECT to_id FROM Link WHERE type IN (0, 1, 2, 3, 4, 6) AND from_id != to_id)'
+                    ).fetchone()[0])
+                else:
+                    orig_linked = int(conn.execute(
+                        'SELECT COUNT(DISTINCT id) FROM Node WHERE id > 0 AND id IN ('
+                        'SELECT from_id FROM Link UNION SELECT to_id FROM Link)'
+                    ).fetchone()[0])
             has_data = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Data'"
             ).fetchone() is not None
@@ -94,8 +128,11 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
             '--RGBD/LocalRadius', '3.5',
             '--RGBD/OptimizeMaxError', '3.0',
             '--Rtabmap/DetectionRate', '0',
+            '--Mem/NotLinkedNodesKept', 'false',
             '--Optimizer/Strategy', '1' if g2o else '0',
         ]
+        for key, value in DYNAMIC_GRID_PARAMETERS.items():
+            cmd.extend(['--' + key, value])
         if has_rgb:
             cmd.extend([
                 '--Vis/MinInliers', '20',
@@ -126,18 +163,26 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
         effective_timeout = (min(300., max(120., 0.3 * orig_nodes))
                              if timeout_s is None else float(timeout_s))
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=effective_timeout)
+        elapsed = time.monotonic() - started
         if proc.returncode != 0 or not tmp_db.is_file() or tmp_db.stat().st_size == 0:
+            detail = (proc.stderr or b'')[-400:].decode('utf-8', 'replace').strip()
+            log.warning('[rtabmap] offline reprocess failed (rc=%s, %.2fs): %s',
+                        proc.returncode, elapsed, detail or 'empty output')
             return False
         with sqlite3.connect(f'{tmp_db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
             if conn.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                log.warning('[rtabmap] offline reprocess skipped after %.2fs: integrity check failed', elapsed)
                 return False
             new_nodes = int(conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0])
-        if new_nodes < orig_nodes:
+        min_expected = max(1, int(math.ceil(0.85 * orig_linked))) if orig_linked > 0 else orig_nodes
+        if new_nodes < min_expected:
+            log.warning('[rtabmap] offline reprocess skipped after %.2fs: '
+                        'node count too low (new=%d < min=%d, orig=%d, linked=%d)',
+                        elapsed, new_nodes, min_expected, orig_nodes, orig_linked)
             return False
         os.replace(tmp_db, db)
-        elapsed = time.monotonic() - started
-        log.info('[rtabmap] offline reprocess succeeded (%d nodes, rgb=%s, g2o=%s, 3dof=%s, %.2fs)',
-                 new_nodes, has_rgb, g2o, bool(force_3dof), elapsed)
+        log.info('[rtabmap] offline reprocess succeeded (%d->%d nodes, linked=%d, rgb=%s, g2o=%s, 3dof=%s, %.2fs)',
+                 orig_nodes, new_nodes, orig_linked, has_rgb, g2o, bool(force_3dof), elapsed)
         return True
     except Exception as exc:
         elapsed = time.monotonic() - started
@@ -205,6 +250,8 @@ def mapping_parameters(database_path, namespace, settings):
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
         'Grid/NoiseFilteringRadius': '0.20', 'Grid/NoiseFilteringMinNeighbors': '4',
         'Grid/RayTracing': 'false', 'Grid/RangeMax': '4.0',
+        **DYNAMIC_GRID_PARAMETERS,
+        'Mem/NotLinkedNodesKept': 'false',
         'RGBD/ProximityBySpace': 'true', 'RGBD/NeighborLinkRefining': 'true',
         # Scan-only one-to-one registration needs a non-null pose guess.
         'RGBD/ProximityOdomGuess': 'true', 'RGBD/ProximityPathMaxNeighbors': '1',
@@ -289,7 +336,7 @@ def native_overrides(values):
     # default: preserve native defaults and the scan-only/ICP/TORO pipeline.
     if not isinstance(values,dict):raise ValueError('native_parameters must be an object')
     numeric_allowed={'RGBD/LinearUpdate','RGBD/AngularUpdate','Rtabmap/DetectionRate','Optimizer/GravitySigma'}
-    bool_allowed={'Mem/UseOdomGravity', 'Reg/Force3DoF'}
+    bool_allowed={'Mem/UseOdomGravity', 'Mem/NotLinkedNodesKept', 'Reg/Force3DoF'}
     result={}
     for key,value in values.items():
         if key in bool_allowed:

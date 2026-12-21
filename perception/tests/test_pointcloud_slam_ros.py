@@ -1422,3 +1422,176 @@ def test_backend_pacing_safety_timeout_and_searching_ack_prevent_deadlock(tmp_pa
     finally:
         n.close()
         n.destroy_node()
+
+
+def _connected_graph(stamp_ns, node_ids=(1,), *, x=0.0):
+    sec, nanosec = divmod(stamp_ns, 1_000_000_000)
+    pose = NS(position=NS(x=float(x), y=0., z=0.), orientation=NS(x=0., y=0., z=0., w=1.))
+    links = [NS(from_id=a, to_id=b, type=0) for a, b in zip(node_ids, node_ids[1:])]
+    return NS(
+        header=NS(frame_id='map', stamp=NS(sec=sec, nanosec=nanosec)),
+        poses_id=list(node_ids),
+        poses=[pose] * len(node_ids),
+        links=links,
+    )
+
+
+def test_stationary_gating_skips_redundant_frames_sends_latest_refresh_and_resumes_on_motion(tmp_path, monkeypatch):
+    import plugins.pointcloud_slam_ros as ros
+    from test_pointcloud_slam_stream import external_fusion
+
+    NativeProcess.instances = []
+    monkeypatch.setattr(ros, 'RtabmapProcess', NativeProcess)
+    normalized_stamps = []
+    real_normalize = ros.normalize_cloud
+
+    def spy_normalize(msg, *args, **kwargs):
+        normalized_stamps.append(msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec)
+        return real_normalize(msg, *args, **kwargs)
+
+    monkeypatch.setattr(ros, 'normalize_cloud', spy_normalize)
+    clock = [1.0]
+    n = ros.RtabmapNode(
+        '/o', '/c',
+        settings(max_pending=10, max_update_ms=3000,
+                 stationary_linear_m=0.08, stationary_angular_rad=0.08,
+                 stationary_refresh_interval_s=2.5),
+        session_dir=tmp_path / 'session',
+    )
+    n._receipt_clock = lambda: clock[0]
+    n._measurement_clock_ns = lambda: int(clock[0] * 1_000_000_000)
+    n.start()
+    try:
+        # Establish connected node 1 at x=0.0, t=1.0 s.
+        n._odom(NS(data=json.dumps(external_fusion(1000, x=0.0))))
+        n._cloud(cloud(1_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+        n._native_info(_stamped_info(1_000_000_000, ref_id=1, recovery_state=0), n._active)
+        n._native_graph(_connected_graph(1_000_000_000, (1,), x=0.0), n._active)
+
+        # Stationary jitter (<0.08 m) over t=1.5..3.0 s -> skipped BEFORE normalize_cloud.
+        for ms, x in ((1500, 0.01), (2000, 0.02), (2500, 0.015), (3000, 0.02)):
+            clock[0] = ms / 1000.0
+            n._odom(NS(data=json.dumps(external_fusion(ms, x=x))))
+            n._cloud(cloud(ms * 1_000_000))
+            assert _wait_until(lambda exp=(ms - 1000) // 500: n.status()['stationary_gating']['skipped'] == exp)
+        status = n.status()
+        assert status['forwarded_clouds'] == 1
+        assert status['dropped_runtime_queue'] == 0
+        assert status['stationary_gating']['skipped'] == 4
+        assert status['stationary_gating']['refreshes'] == 0
+        assert normalized_stamps == [1_000_000_000]
+
+        # At t=3.5 s (elapsed 2.5 s >= refresh_interval_s), the LATEST stationary frame forwards.
+        clock[0] = 3.5
+        n._odom(NS(data=json.dumps(external_fusion(3500, x=0.01))))
+        n._cloud(cloud(3_500_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+        assert n.status()['stationary_gating']['refreshes'] == 1
+        assert normalized_stamps == [1_000_000_000, 3_500_000_000]
+        # Ack heartbeat without adding a new node (ref_id stays 1).
+        n._native_info(_stamped_info(3_500_000_000, ref_id=1, recovery_state=0), n._active)
+
+        # Slow creep: move to 0.09 m (crosses 0.08 m from last_forwarded 0.01 -> forwards!),
+        # then park at 0.09 m -> skipped; then advance to 0.115 m (crosses 0.10 m from Node 1
+        # at 0.00 AND >=0.02 m from 0.09 -> forwards immediately so Node 2 is not delayed!).
+        clock[0] = 4.0
+        n._odom(NS(data=json.dumps(external_fusion(4000, x=0.09))))
+        n._cloud(cloud(4_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
+        n._native_info(_stamped_info(4_000_000_000, ref_id=1, recovery_state=0), n._active)
+
+        clock[0] = 4.5
+        n._odom(NS(data=json.dumps(external_fusion(4500, x=0.09))))
+        n._cloud(cloud(4_500_000_000))
+        assert _wait_until(lambda: n.status()['stationary_gating']['skipped'] == 5)
+        assert n.status()['forwarded_clouds'] == 3
+
+        clock[0] = 5.0
+        n._odom(NS(data=json.dumps(external_fusion(5000, x=0.115))))
+        n._cloud(cloud(5_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 4)
+        n._native_info(_stamped_info(5_000_000_000, ref_id=2, recovery_state=0), n._active)
+        n._native_graph(_connected_graph(5_000_000_000, (1, 2), x=0.115), n._active)
+
+        # Now parked at Node 2 (0.115 m) -> skipped again!
+        clock[0] = 5.5
+        n._odom(NS(data=json.dumps(external_fusion(5500, x=0.12))))
+        n._cloud(cloud(5_500_000_000))
+        assert _wait_until(lambda: n.status()['stationary_gating']['skipped'] == 6)
+        assert n.status()['forwarded_clouds'] == 4
+    finally:
+        n.close()
+        n.destroy_node()
+
+
+def test_stationary_gating_forwards_on_head_turn_recovery_origin_change_and_override(tmp_path, monkeypatch):
+    import math
+    import plugins.pointcloud_slam_ros as ros
+    from test_pointcloud_slam_stream import external_fusion
+
+    NativeProcess.instances = []
+    monkeypatch.setattr(ros, 'RtabmapProcess', NativeProcess)
+    clock = [1.0]
+    n = ros.RtabmapNode(
+        '/o', '/c',
+        settings(max_pending=10, max_update_ms=3000, extrinsic_mode='dynamic', child_from_cloud=None,
+                 pose_capture_mount=True,
+                 stationary_linear_m=0.08, stationary_angular_rad=0.08,
+                 stationary_refresh_interval_s=5.0),
+        session_dir=tmp_path / 'session_dyn',
+    )
+    n._receipt_clock = lambda: clock[0]
+    n._measurement_clock_ns = lambda: int(clock[0] * 1_000_000_000)
+    n.start()
+    try:
+        def _send_with_mount(ms, x, yaw_rad, *, visual_seg='v1', chassis_seg='chassis'):
+            clock[0] = ms / 1000.0
+            sample = external_fusion(ms, x=x, segment=chassis_seg, visual_segment=visual_seg)
+            c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+            mount = [[c, -s, 0., 0.2], [s, c, 0., 0.], [0., 0., 1., 0.3], [0., 0., 0., 1.]]
+            sample['vendor']['camera_mount'] = {'packet': dict(
+                stamp_ns=ms * 1_000_000, parent_frame='body', child_frame='camera', matrix=mount)}
+            n._odom(NS(data=json.dumps(sample)))
+            n._cloud(cloud(ms * 1_000_000, frame='camera'))
+
+        # Establish Node 1 at body x=0, head yaw=0.
+        _send_with_mount(1000, 0.0, 0.0)
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+        n._native_info(_stamped_info(1_000_000_000, ref_id=1, recovery_state=0), n._active)
+        n._native_graph(_connected_graph(1_000_000_000, (1,), x=0.0), n._active)
+
+        # Stationary body + stationary head -> skipped.
+        _send_with_mount(1500, 0.0, 0.01)
+        assert _wait_until(lambda: n.status()['stationary_gating']['skipped'] == 1)
+        assert n.status()['forwarded_clouds'] == 1
+
+        # Stationary body + head turns 15 deg (0.26 rad >= 0.08 rad) -> MUST forward immediately!
+        _send_with_mount(2000, 0.0, math.radians(15.0))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+        n._native_info(_stamped_info(2_000_000_000, ref_id=2, recovery_state=0), n._active)
+
+        # Recovery state == searching (1) -> MUST forward even when stationary!
+        n._native_info(_stamped_info(2_000_000_000, ref_id=0, recovery_state=1), n._active)
+        _send_with_mount(2500, 0.0, math.radians(15.0))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
+        n._native_info(_stamped_info(2_500_000_000, ref_id=2, recovery_state=0), n._active)
+
+        # Odometry origin/segment change while stationary -> MUST forward immediately!
+        _send_with_mount(3000, 0.0, math.radians(15.0), chassis_seg='reset')
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 4)
+
+        # Explicit RGBD/LinearUpdate=0 disables stationary gating cleanly.
+        n2 = ros.RtabmapNode(
+            '/o', '/c',
+            settings(max_pending=10, native_parameters={'RGBD/LinearUpdate': 0.0}),
+            session_dir=tmp_path / 'session_disabled',
+        )
+        try:
+            assert n2.status()['stationary_gating']['enabled'] is False
+        finally:
+            n2.close()
+            n2.destroy_node()
+    finally:
+        n.close()
+        n.destroy_node()

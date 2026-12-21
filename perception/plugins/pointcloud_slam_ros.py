@@ -96,8 +96,24 @@ _FIRST_MAP_RGB_WAIT_MS = 400
 _MAP_ROOT_WINDOW_S = 1.
 # Keep on-demand scan motion active briefly after an async RGB fallback.
 _MOTION_FALLBACK_WINDOW_S = 5.
+# Stationary admission gating defaults (strictly tighter than RTAB-Map's 0.10 m / 0.10 rad
+# LinearUpdate/AngularUpdate so resumed motion forwards immediately, while periodic latest-frame
+# refreshes stay well below VisualRecovery's 5.5 s witnessed gap and DynamicPointFilter's 3.0 s window).
+_DEFAULT_STATIONARY_LINEAR_M = 0.08
+_DEFAULT_STATIONARY_ANGULAR_RAD = 0.08
+_DEFAULT_STATIONARY_REFRESH_S = 2.5
+_STATIONARY_NODE_PROGRESS_LINEAR_M = 0.02
+_STATIONARY_NODE_PROGRESS_ANGULAR_RAD = 0.02
 _NATIVE_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST, depth=2, durability=DurabilityPolicy.VOLATILE)
+
+
+def _pose_delta(pose_a, pose_b):
+    """Return (translation_m, rotation_rad) between two 4x4 rigid transforms."""
+    trans = float(np.linalg.norm(pose_b[:3, 3] - pose_a[:3, 3]))
+    trace = float(np.trace(pose_a[:3, :3].T @ pose_b[:3, :3]))
+    angle = math.acos(max(-1.0, min(1.0, 0.5 * (trace - 1.0))))
+    return trans, angle
 
 
 def _native_pose(pose):
@@ -223,6 +239,27 @@ class RtabmapNode(Node):
         self._runtime_error = ''
         self._stop_reason = ''
         self._forwarded = self._dropped = 0
+        self._stationary_skipped = self._stationary_refreshes = 0
+        native_params = self._settings.get('native_parameters') or {}
+        node_linear = float(native_params.get('RGBD/LinearUpdate', 0.1))
+        node_angular = float(native_params.get('RGBD/AngularUpdate', 0.1))
+        stat_linear = self._settings.get('stationary_linear_m', _DEFAULT_STATIONARY_LINEAR_M)
+        stat_angular = self._settings.get('stationary_angular_rad', _DEFAULT_STATIONARY_ANGULAR_RAD)
+        stat_refresh = self._settings.get('stationary_refresh_interval_s', _DEFAULT_STATIONARY_REFRESH_S)
+        for key, value in (('stationary_linear_m', stat_linear), ('stationary_angular_rad', stat_angular)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(key + ' must be a nonnegative finite number')
+        if isinstance(stat_refresh, bool) or not isinstance(stat_refresh, (int, float)) or not math.isfinite(stat_refresh) or stat_refresh <= 0:
+            raise ValueError('stationary_refresh_interval_s must be positive and finite')
+        self._node_linear_update_m = node_linear
+        self._node_angular_update_rad = node_angular
+        self._stationary_gating_enabled = (
+            node_linear > 0.0 and node_angular > 0.0
+            and float(stat_linear) > 0.0 and float(stat_angular) > 0.0
+        )
+        self._stationary_linear_m = min(float(stat_linear), node_linear) if self._stationary_gating_enabled else 0.0
+        self._stationary_angular_rad = min(float(stat_angular), node_angular) if self._stationary_gating_enabled else 0.0
+        self._stationary_refresh_s = float(stat_refresh)
         self._backend_pacing_timeout_s = min(2.0, max(0.5, self._settings['max_update_ms'] / 1000.))
         self._paced_drops = self._pacing_timeouts = 0
         self._native_rejections = {'graph': 0, 'cloud': 0}
@@ -649,7 +686,11 @@ class RtabmapNode(Node):
             pose_reference=getattr(pose, 'pose_reference', None),
             process=process, gravity_height=height_support, snapshot=restored.get('snapshot') if restored else None,
             places=deepcopy(restored.get('places', [])) if restored else [],
-            submitted_poses=OrderedDict(), last_published_pose=None, place_anchor=None, graph=None, cloud=None, finalized=False, closing=False,
+            submitted_poses=OrderedDict(), submitted_sensor_poses=OrderedDict(),
+            last_published_pose=None, last_forwarded_sensor_pose=None,
+            last_forwarded_stamp_ns=None, last_forwarded_receipt=None,
+            last_forwarded_had_rgb=False, last_node_sensor_pose=None,
+            place_anchor=None, graph=None, cloud=None, finalized=False, closing=False,
             native_loop_closures=0, native_proximity_detections=0, native_updates=0,
             native_recovery={'state': 'unavailable'},
             last_info=None, subscriptions=[], last_preview=0., preview_key=None,
@@ -779,6 +820,63 @@ class RtabmapNode(Node):
         self._dropped += 1
         return True
 
+    def _stationary_gate_decision(self, segment, stamp, pose, matrix, received):
+        """Decide whether a measured frame should forward, refresh, or be skipped while stationary."""
+        if not self._stationary_gating_enabled:
+            return 'forward'
+        if segment is None or pose is None or pose.prediction_anchor_ns is not None or matrix is None:
+            return 'forward'
+        if self._root_deadline and not self._root_wait_done.is_set():
+            return 'forward'
+        with self._result_lock:
+            connected = segment['progress'].connected_nodes
+            activity = segment['progress'].activity_stamp
+            recovery_state = segment['native_recovery'].get('state', 'unavailable')
+            last_node_pose = segment.get('last_node_sensor_pose')
+        # Gate only after RTAB-Map has an established connected map and is not in recovery.
+        if activity <= 0 or connected is None or connected < 1:
+            return 'forward'
+        if self._rgb is not None or self._settings.get('scan_origin_recovery') or self._restored_map is not None:
+            if recovery_state != 'external':
+                return 'forward'
+        elif recovery_state not in ('external', 'unavailable'):
+            return 'forward'
+        with self._lock:
+            prev_pose = segment.get('last_published_pose')
+            prev_sensor = segment.get('last_forwarded_sensor_pose')
+            prev_stamp = segment.get('last_forwarded_stamp_ns')
+            prev_receipt = segment.get('last_forwarded_receipt')
+            had_rgb = segment.get('last_forwarded_had_rgb', False)
+        if prev_pose is None or prev_sensor is None or prev_stamp is None:
+            return 'forward'
+        # Never block a stationary visual anchor when RGB frames are actively arriving.
+        if (self._rgb is not None and not self._rgb_subscription_error and not had_rgb
+                and self._rgb.info().get('received', 0) > 0):
+            return 'forward'
+        # Forward immediately on any odometry origin, segment, continuity, or gravity transition.
+        if (pose.segment_id != prev_pose.segment_id
+                or pose.external_origin != prev_pose.external_origin
+                or pose.chassis_origin != prev_pose.chassis_origin
+                or pose.visual_origin != prev_pose.visual_origin
+                or pose.external_continuity != prev_pose.external_continuity
+                or pose.gravity_aligned != prev_pose.gravity_aligned):
+            return 'forward'
+        sensor_pose = pose_matrix(pose) @ matrix
+        trans_fwd, angle_fwd = _pose_delta(prev_sensor, sensor_pose)
+        if trans_fwd >= self._stationary_linear_m or angle_fwd >= self._stationary_angular_rad:
+            return 'forward'
+        if last_node_pose is not None:
+            trans_node, angle_node = _pose_delta(last_node_pose, sensor_pose)
+            if ((trans_node >= self._node_linear_update_m or angle_node >= self._node_angular_update_rad)
+                    and (trans_fwd >= _STATIONARY_NODE_PROGRESS_LINEAR_M
+                         or angle_fwd >= _STATIONARY_NODE_PROGRESS_ANGULAR_RAD)):
+                return 'forward'
+        elapsed_stamp = (stamp - prev_stamp) / 1e9 if stamp >= prev_stamp else 0.0
+        elapsed_receipt = (received - prev_receipt) if (prev_receipt is not None and received >= prev_receipt) else 0.0
+        if max(elapsed_stamp, elapsed_receipt) >= self._stationary_refresh_s:
+            return 'refresh'
+        return 'skip'
+
     def _publish_pair(self, segment, item, motion_generation=None):
         if motion_generation is None:
             motion_generation = self._motion_generation
@@ -794,6 +892,15 @@ class RtabmapNode(Node):
         payload_digest = item[10] if len(item) > 10 else None
         predicted = pose is not None and pose.prediction_anchor_ns is not None
         measured = pose if not predicted else None
+        gate_decision = self._stationary_gate_decision(segment, stamp, measured, matrix, received)
+        if gate_decision == 'skip':
+            with self._lock:
+                self._rgb_reservations.pop(stamp, None)
+                self._motion_mounts.pop(stamp, None)
+                if len(item) > 5:
+                    self._published_seq = max(self._published_seq, item[5])
+                self._stationary_skipped += 1
+            return
         # Normalize and dynamic-filter on the worker thread (never holding self._lock)
         # so RGB preparation and odometry/cloud ingress are never blocked.
         max_range = self._settings.get('max_mapping_range_m')
@@ -942,15 +1049,28 @@ class RtabmapNode(Node):
             if len(item)>5:
                 self._published_seq = max(self._published_seq,item[5])
             self._forwarded += 1
+            if gate_decision == 'refresh':
+                self._stationary_refreshes += 1
             segment['forwarded'] += 1
+            sensor_pose = (pose_matrix(measured) @ matrix) if (measured is not None and matrix is not None) else None
             if measured is not None:
                 segment['last_published_pose'] = measured
+                if sensor_pose is not None:
+                    segment['last_forwarded_sensor_pose'] = sensor_pose
+                segment['last_forwarded_stamp_ns'] = stamp
+                segment['last_forwarded_receipt'] = received
+                segment['last_forwarded_had_rgb'] = bool(native.left.data)
             with self._result_lock:
                 if measured is not None and measured.external_continuity is not None:
                     submitted = segment['submitted_poses']
                     submitted[stamp] = measured
                     if len(submitted) > self.stream.max_pending + 32:
                         submitted.popitem(last=False)
+                if sensor_pose is not None:
+                    submitted_sensors = segment['submitted_sensor_poses']
+                    submitted_sensors[stamp] = sensor_pose
+                    if len(submitted_sensors) > self.stream.max_pending + 32:
+                        submitted_sensors.popitem(last=False)
                 segment['progress'].forward(stamp,self._receipt_clock())
                 if stamp > segment['progress'].activity_stamp:
                     segment['in_flight_stamp'] = stamp
@@ -1413,7 +1533,12 @@ class RtabmapNode(Node):
                         anchor = positions.get(place.get('node_id'))
                         if anchor is not None:
                             update_place_position(place, _native_pose(anchor))
+                prev_growth = segment['progress'].new_connected_nodes
                 segment['progress'].graph(stamp, self._receipt_clock(), nodes, links)
+                if segment.get('last_node_sensor_pose') is None or segment['progress'].new_connected_nodes > prev_growth:
+                    node_sensor = segment['submitted_sensor_poses'].get(stamp)
+                    if node_sensor is not None:
+                        segment['last_node_sensor_pose'] = node_sensor
                 in_flight = segment.get('in_flight_stamp')
                 if in_flight is not None and stamp >= in_flight:
                     segment['in_flight_stamp'] = None
@@ -1579,6 +1704,7 @@ class RtabmapNode(Node):
                         elif isinstance(match[2], (int, float)) and math.isfinite(match[2]) and match[2] > 0:
                             segment['native_recovery'].update(relocalization_node=int(match[0]),
                                 relocalization_anchor=int(match[1]), relocalization_inliers=int(match[2]))
+            msg_stamp = None
             if valid_ref or has_recovery_state:
                 try:
                     msg_stamp = self._stamp(msg)
@@ -1607,6 +1733,10 @@ class RtabmapNode(Node):
                 if identity != segment['last_info']:
                     if segment['last_info'] is None or segment['last_info'][0] != msg.ref_id:
                         segment['native_updates'] += 1
+                        if msg_stamp is not None:
+                            node_sensor = segment['submitted_sensor_poses'].get(msg_stamp)
+                            if node_sensor is not None:
+                                segment['last_node_sensor_pose'] = node_sensor
                     if type(msg.loop_closure_id) is int and msg.loop_closure_id > 0:
                         segment['native_loop_closures'] += 1
                     if type(msg.proximity_detection_id) is int and msg.proximity_detection_id > 0:
@@ -1620,6 +1750,8 @@ class RtabmapNode(Node):
             health = self.stream.status(now=self._receipt_clock(), measurement_now_ns=self._measurement_now())
             queued, stopped, forwarded, dropped = len(self._queue), self._stopped(), self._forwarded, self._dropped
             paced_drops = self._paced_drops
+            stationary_skipped = self._stationary_skipped
+            stationary_refreshes = self._stationary_refreshes
             motion_pending = len(self._motion_waiting)
             samples = list(self._rgb_preparation_ms)
             rgb_preparation = dict(budget_ms=_RGB_WAIT_MS, measured_budget_ms=_MEASURED_RGB_WAIT_MS,
@@ -1668,6 +1800,14 @@ class RtabmapNode(Node):
             covariance_source=self._covariance_source or 'unknown',
             backend_progress=progress,
             backend_pacing=pacing,
+            stationary_gating=dict(
+                enabled=self._stationary_gating_enabled,
+                linear_m=self._stationary_linear_m,
+                angular_rad=self._stationary_angular_rad,
+                refresh_interval_s=self._stationary_refresh_s,
+                skipped=stationary_skipped,
+                refreshes=stationary_refreshes,
+            ),
             segment_lifecycle=[dict(segment_id=s['segment_id'],database=str(s['process'].database_path),
                 state='finalized' if s['finalized'] else 'closing' if s['closing'] else 'active',
                 relation_to_previous='unknown_separate_origin') for s in self._segments],

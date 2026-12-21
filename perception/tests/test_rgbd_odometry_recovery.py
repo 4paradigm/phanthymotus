@@ -599,3 +599,331 @@ def test_warm_relock_preregisters_inflight_captures_and_reports_diagnostics(sess
         assert inflight_stamp in session.observations.frames
     finally:
         session.close()
+
+
+def test_warm_relock_disarms_visual_gate_and_survives_past_five_seconds(sessions, monkeypatch):
+    import json
+    from test_rgbd_fusion import images as fusion_images
+    from test_rgbd_imu import packet
+    from test_rgbd_odometry_contract import declarations as make_declarations
+
+    _, now, ticks = sessions
+    seconds = [20.]
+    monkeypatch.setattr(time, 'monotonic', lambda: seconds[0])
+    assisted_runtime(monkeypatch)
+    monkeypatch.setattr(runtime, 'require_rotation_hint_runtime', lambda path: None)
+    monkeypatch.setitem(sys.modules, 'geometry_msgs.msg', NS(QuaternionStamped=object))
+
+    from plugins.rgbd_odometry_contract import validate_start_inputs
+    calibration = validate_start_inputs(make_declarations(), ['/rgb', '/depth', '/imu'], True)
+    calibration.update(imu_assisted=True, short_term_compensation=True, depth_geometry=False,
+                       inertial_association=True, _start_with_rotation_only=True)
+    session = runtime.RgbdSession(calibration, _FakeExecutor(), '/rgbd_odometry/i_one/state/odom')
+    color, depth = fusion_images()
+    try:
+        segment = session.segment
+        ms = 1_000_000
+        start = 2_000 * ms
+
+        def make_f2m(stamp, x=0.):
+            header = NS(stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9), frame_id=segment + '_odom')
+            pose_msg = NS(header=header, child_frame_id='camera_optical',
+                          pose=NS(pose=NS(position=NS(x=x, y=0., z=0.),
+                                          orientation=NS(x=0., y=0., z=0., w=1.)),
+                                  covariance=[.001 if i % 7 == 0 else 0. for i in range(36)]))
+            ids = list(range(30))
+            info_msg = NS(header=header, lost=False, inliers=len(ids), type=0,
+                          local_map_keys=ids, word_inliers=ids,
+                          local_map_values=[NS(x=float(i % 5), y=float(i // 5), z=1.) for i in ids])
+            return pose_msg, info_msg
+
+        def push_imu(stamp):
+            for offset in range(95, -1, -5):
+                imu_stamp = stamp - offset * ms
+                now[0] = imu_stamp + 1 * ms
+                ticks[0] = imu_stamp + 1 * ms
+                p = packet(imu_stamp, camera_frame_id='camera_optical', clock_id='camera-global',
+                           translation_source='sdk_factory_extrinsics',
+                           camera_from_gyro_translation=[0., 0., 0.],
+                           camera_from_accel_translation=[0., 0., 0.])
+                session._imu(NS(data=json.dumps(p)))
+
+        relocked_at = None
+        for k in range(20):
+            stamp = start + k * 100 * ms
+            seconds[0] += 0.1
+            push_imu(stamp)
+            now[0] = ticks[0] = stamp + 10 * ms
+            images(session, stamp)
+            pose_msg, info_msg = make_f2m(stamp)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+            if session._fusing():
+                relocked_at = stamp
+                break
+        assert relocked_at is not None
+        assert session.fallback is None
+        # Visual gate must be completely disarmed while retaining input liveness.
+        gate = session.gate
+        assert gate.state == 'initializing'
+        assert gate.reason is None
+        assert gate.last_pose is None
+        assert gate.last_tracking_received == 0
+        assert gate.last_result_received == 0
+        assert gate.anchor_info is None
+        assert gate.relocalization_points is None
+        assert gate.relocalization_deadline is None
+        assert gate.relocalization_deadline_mono is None
+        assert gate.recover_by is None
+        assert gate.pause_context is None
+        assert gate.relocalization_failure is None
+        assert gate.last_input > 0 and getattr(gate, 'last_input_received', 0) > 0
+
+        # Run 8 full seconds after warm re-lock (well past the 4.3 s time bomb and 10 s startup timer).
+        for step in range(1, 81):
+            stamp = relocked_at + step * 100 * ms
+            seconds[0] += 0.1
+            push_imu(stamp)
+            now[0] = ticks[0] = stamp + 10 * ms
+            images(session, stamp)
+            for out in session.observations.add_frame(stamp, color, depth, now[0]):
+                session._publish(out)
+            now[0] = ticks[0] = stamp + 20 * ms
+            pose_msg, info_msg = make_f2m(stamp)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+            session._watchdog()
+            assert session._fusing(), f'lost ESKF at +{(stamp - relocked_at) / 1e9:.2f}s: {session.gate.reason}'
+            assert session.gate.state != 'lost', session.gate.reason
+            assert session.gate.relocalization_points is None
+            assert session.fusion.state == 'tracking'
+            assert session.info()['status'] == 'tracking'
+
+        # Verify hard process faults still terminate ESKF cleanly via _watchdog().
+        session.process.returncode = 1
+        session._watchdog()
+        assert session.gate.state == 'lost' and session.gate.loss_kind == 'process'
+        assert session.fusion.state == 'lost'
+    finally:
+        session.process.returncode = 0
+        session.close()
+
+
+def test_first_fallback_seeds_tracking_receipt_and_verifies_old_landmarks(sessions, monkeypatch):
+    import json
+    from plugins.spatial_recovery import RecoveryPolicy
+    from test_rgbd_fusion import images as fusion_images
+    from test_rgbd_imu import packet
+    from test_rgbd_odometry_contract import declarations as make_declarations
+
+    _, now, ticks = sessions
+    seconds = [30.]
+    monkeypatch.setattr(time, 'monotonic', lambda: seconds[0])
+    assisted_runtime(monkeypatch)
+    from plugins.rgbd_odometry_contract import validate_start_inputs
+    calibration = validate_start_inputs(make_declarations(), ['/rgb', '/depth', '/imu'], True)
+    calibration.update(imu_assisted=True, short_term_compensation=True, depth_geometry=False,
+                       inertial_association=False)
+    session = runtime.RgbdSession(calibration, _FakeExecutor(), '/rgbd_odometry/i_one/state/odom')
+    session.process.returncode = 0
+    session.gate.recovery_policy = session.fusion.recovery_policy = RecoveryPolicy()
+    color, depth = fusion_images()
+    try:
+        segment = session.segment
+        ms = 1_000_000
+
+        def make_f2m(stamp, *, lost=False):
+            header = NS(stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9), frame_id=segment + '_odom')
+            pose_msg = NS(header=header, child_frame_id='camera_optical',
+                          pose=NS(pose=NS(position=NS(x=0., y=0., z=0.),
+                                          orientation=NS(x=0., y=0., z=0., w=1.)),
+                                  covariance=[.001 if i % 7 == 0 else 0. for i in range(36)]))
+            ids = list(range(30))
+            info_msg = NS(header=header, lost=lost, inliers=0 if lost else len(ids), type=0,
+                          local_map_keys=ids, word_inliers=ids,
+                          local_map_values=[NS(x=float(i % 5), y=float(i // 5), z=1.) for i in ids])
+            return pose_msg, info_msg
+
+        # Warm up ESKF directly; self.gate has never tracked yet (first fallback of segment).
+        anchor = 1_000 * ms
+        for k in range(8):
+            stamp = 1_000 * ms + k * 100 * ms
+            seconds[0] += 0.1
+            for offset in range(95, -1, -5):
+                imu_stamp = stamp - offset * ms
+                now[0] = ticks[0] = imu_stamp + 1 * ms
+                p = packet(imu_stamp, camera_frame_id='camera_optical', clock_id='camera-global',
+                           translation_source='sdk_factory_extrinsics',
+                           camera_from_gyro_translation=[0., 0., 0.],
+                           camera_from_accel_translation=[0., 0., 0.])
+                session._imu(NS(data=json.dumps(p)))
+            now[0] = ticks[0] = stamp + 10 * ms
+            images(session, stamp)
+            session.observations.add_frame(stamp, color, depth, now[0])
+            now[0] = ticks[0] = stamp + 20 * ms
+            pose_msg, info_msg = make_f2m(stamp)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+            anchor = stamp
+        assert session.fusion.state == 'tracking'
+        assert session.gate.last_tracking_received == 0
+        last_visual_wall = session.fusion.last_visual_wall
+        assert last_visual_wall > 0
+
+        # Simulate an already-expired fusion pause_context at fallback entry.
+        expired_pause = session.fusion.recovery_policy.begin(100 * ms, 50 * ms, ticks[0])
+        session.fusion.pause_context = expired_pause
+        now[0] = ticks[0] = anchor + 1_300 * ms
+        seconds[0] += 1.3
+        assert expired_pause.expired(ticks[0])
+        session.fusion.fault('visual correction absent beyond the inertial bridge')
+        session._check_fusion(now[0])
+
+        assert session.fallback is not None
+        assert session.gate.last_tracking_received == last_visual_wall
+        assert session.gate.last_result_received >= last_visual_wall
+        assert session.gate.pause_context is not expired_pause
+        assert session.gate.pause_context is not None and not session.gate.pause_context.expired(ticks[0])
+        assert session.gate.anchor_info is not None
+
+        # Native keeps returning lost past the initial relocalization deadline;
+        # _extend_landmark_verification must succeed because last_tracking_received is populated.
+        for offset_ms in (1_500, 1_800, 2_100, 2_400, 2_700, 3_000):
+            stamp = anchor + offset_ms * ms
+            now[0] = ticks[0] = stamp + 20 * ms
+            seconds[0] += 0.3
+            images(session, stamp)
+            pose_msg, info_msg = make_f2m(stamp, lost=True)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+        assert session.gate.state == 'recovering'
+        assert session.gate.relocalization_points is not None
+        assert session.gate.relocalization_extended is True
+
+        # Native re-matches the old F2M landmarks within 4.5 s and resumes in-segment.
+        for offset_ms in (3_300, 3_600, 3_900):
+            stamp = anchor + offset_ms * ms
+            now[0] = ticks[0] = stamp + 20 * ms
+            seconds[0] += 0.3
+            images(session, stamp)
+            pose_msg, info_msg = make_f2m(stamp, lost=False)
+            session._result('pose', pose_msg)
+            session._result('info', info_msg)
+        assert session.gate.state == 'tracking'
+        assert session.segment == segment
+    finally:
+        session.close()
+
+
+def test_external_gate_inherits_measured_cadence_and_p95_for_adaptive_pause():
+    from plugins.rgbd_fusion import ShortTermFusion
+    from plugins.spatial_recovery import RecoveryPolicy
+    from test_rgbd_fusion import K, images as fusion_images
+    from test_rgbd_native_external_evidence import landmark_messages
+
+    fusion = ShortTermFusion('run', 'camera_optical', 'clock', K)
+    fusion.recovery_policy = RecoveryPolicy()
+    captures = runtime.CaptureObservations(fusion)
+    forwarded = []
+    captures.visual_sink = lambda stamp, segment, pose: forwarded.append(stamp)
+    color, depth = fusion_images()
+    ms = 1_000_000
+    period = 500 * ms
+    delay = 350 * ms
+
+    # Deliver 5 frames at 2 Hz with 350 ms native latency so cadence and p95 are measured.
+    for index in range(5):
+        stamp = 1_000 * ms + index * period
+        captures.add_frame(stamp, color, depth, stamp + 10 * ms)
+        pose, info = landmark_messages(stamp, fusion.frame, .001)
+        captures.result('pose', pose, stamp + 10 * ms + delay - 1 * ms)
+        captures.result('info', info, stamp + 10 * ms + delay)
+    gate = captures.external_gate
+    assert gate is not None and gate.state == 'tracking'
+    assert gate.result_period_ns == period
+    assert gate.native_processing_p95_ns == delay
+    assert gate.last_result_received == 1_000 * ms + 4 * period + 10 * ms + delay
+
+    # A single lost frame opens an adaptive recovery window (4*500ms + 350ms = 2.35s),
+    # not the hardcoded 1.0s / 0.8s fallback bound.
+    anchor = 1_000 * ms + 4 * period
+    lost_stamp = anchor + period
+    captures.add_frame(lost_stamp, color, depth, lost_stamp + 10 * ms)
+    pose, info = landmark_messages(lost_stamp, fusion.frame, .001)
+    info.lost = True
+    captures.result('info', info, lost_stamp + 10 * ms + delay)
+    assert gate.state == 'recovering'
+    assert gate.pause_context is not None
+    assert gate.pause_context.budget_ns == 4 * period + delay == 2_350 * ms
+
+    # Three recovery frames at 2 Hz (+1.0 s, +1.5 s, +2.0 s after anchor) all exceed 0.8 s,
+    # yet fit inside the adaptive 2.15 s pause bound and resume tracking seamlessly.
+    for step in (2, 3, 4):
+        stamp = anchor + step * period
+        captures.add_frame(stamp, color, depth, stamp + 10 * ms)
+        pose, info = landmark_messages(stamp, fusion.frame, .001)
+        captures.result('pose', pose, stamp + 10 * ms + delay - 1 * ms)
+        captures.result('info', info, stamp + 10 * ms + delay)
+    assert gate.state == 'tracking'
+    assert forwarded[-1] == anchor + 4 * period
+
+    # Verify processing_p95_ns from fusion (populated by RgbdSession._publish) also propagates.
+    fusion.processing_p95_ns = 700 * ms
+    captures._sync_external_gate()
+    assert gate.processing_p95_ns == 700 * ms
+    window = gate._recovery_window(0)
+    assert window.budget_ns == 4 * period + 700 * ms == 2_700 * ms
+
+
+def test_rgbd_session_acquires_latest_only_readonly_camera_leases(sessions):
+    from plugins.spatial_input import InputAdapterRegistry
+    from plugins.rgbd_odometry_contract import validate_start_inputs
+    from test_rgbd_odometry_contract import declarations as make_declarations
+
+    _, _, _ = sessions
+    acquired = []
+
+    class RecordingBackend:
+        def subscribe(self, topic, kind, callback):
+            acquired.append(topic)
+            return lambda: None
+
+    registry = InputAdapterRegistry(subscribe=RecordingBackend().subscribe, max_pending=5)
+    decls = make_declarations()
+    calibration = validate_start_inputs(decls, ['/rgb', '/depth'])
+    calibration['input_declarations'] = decls
+    session = runtime.RgbdSession(
+        calibration, _FakeExecutor(), '/rgbd_odometry/i_one/state/odom',
+        input_registry=registry)
+    session.process.returncode = 0
+    try:
+        assert len(session.input_leases) == 2
+        assert acquired == ['/rgb', '/depth']
+        for lease in session.input_leases:
+            assert lease._max_pending == 1
+            assert lease._readonly_payload is True
+    finally:
+        session.close()
+        registry.close()
+
+
+def test_fusion_adapts_frame_silence_to_one_point_five_hz_measured_cadence():
+    from plugins.rgbd_fusion import ShortTermFusion
+    from test_rgbd_fusion import K, images as fusion_images, pose, source
+
+    fusion = ShortTermFusion('run', 'optical', 'capture-clock', K)
+    color, depth = fusion_images()
+    ms = 1_000_000
+    step_ms = 650  # ~1.54 Hz real-world visual cadence without explicit input_period_ns
+    tracking = []
+    for frame_idx in range(7):
+        stamp = 1_000 * ms + frame_idx * step_ms * ms
+        start_imu = stamp if frame_idx == 0 else stamp - (step_ms - 5) * ms
+        for imu_stamp in range(start_imu, stamp + 1, 5 * ms):
+            fusion.observe_imu(source(imu_stamp), imu_stamp)
+        sample = fusion.observe_frame(stamp, color, depth, pose(), stamp + 10 * ms)
+        if sample['pose'] is not None:
+            tracking.append(stamp)
+    assert fusion.state == 'tracking'
+    assert len(tracking) >= 3
+    assert fusion._frame_silence_ns() >= 1_000 * ms

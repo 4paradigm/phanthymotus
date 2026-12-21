@@ -888,3 +888,101 @@ def test_an_undeclared_mount_origin_degrades_loudly_instead_of_projecting():
 
     card._depth_vendor = _mount_vendor("base_link", origin="ground_projected")
     assert "ground_projected" not in " ".join(card._degradations())
+
+
+def test_lateral_sidestep_below_pivot_floor_and_no_blind_reverse_without_lidar():
+    """Pure lateral sidestep works below pivot_floor when side corridor is clear,
+    while unknown-rear visual nav (and bare policy without static map) still
+    forbid blind reverse without verified LiDAR."""
+    cfg = policy.Config(
+        reactive_rear_m=0.24, half_width_m=0.21,
+        stop_distance_m=0.80, obstacle_stop_m=0.60,
+        vx_max=0.55, vx_min=-0.55, floor_vx=0.25,
+        vy_max=0.20, floor_vy=0.12, use_lateral=True,
+        reverse_escape_wait_s=0.3,
+        reactive_intrinsics=(80, 62., 40.),
+    )
+    clear = np.full((60, 80), 2.5, dtype=np.float32)
+    person = [{"name": "person", "confidence": 0.95, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85]}]
+
+    # 1) Holonomic lateral sidestep below pivot_floor (0.08 m < 0.45 m) with open left.
+    state = policy.State(target="person")
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        policy.step(detections={"timestamp": t, "objects": person},
+                    depth={"map": clear, "source_ms": int(t * 1000)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    state.reactive.near_points = np.array([[0.08, 0.05, float("nan"), 0.0]])
+    d_lat = policy.step(detections={"timestamp": 2.0, "objects": person},
+                        depth={"map": clear, "source_ms": 2000},
+                        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    assert d_lat.values is not None
+    assert d_lat.values[0] == 0.0 and d_lat.values[1] == pytest.approx(0.12) and d_lat.values[5] == 0.0
+
+    # 2) Non-place visual nav without LiDAR + no lateral escape must NEVER reverse blindly.
+    cfg_no_lat = policy.Config(
+        reactive_rear_m=0.24, half_width_m=0.21,
+        stop_distance_m=0.80, obstacle_stop_m=0.60,
+        vx_max=0.55, vx_min=-0.55, floor_vx=0.25,
+        vy_max=0.0, use_lateral=False,
+        reverse_escape_wait_s=0.2,
+        reactive_intrinsics=(80, 62., 40.),
+    )
+    state_vis = policy.State(target="person")
+    for i in range(cfg_no_lat.confirm_hits):
+        t = 1.0 + i * 0.1
+        policy.step(detections={"timestamp": t, "objects": person},
+                    depth={"map": clear, "source_ms": int(t * 1000)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg_no_lat, state=state_vis, dt=0.1)
+    for i in range(10):
+        t = 2.0 + i * 0.1
+        state_vis.reactive.near_points = np.array([[0.08, -0.10, float("nan"), 0.0],
+                                                   [0.08, 0.10, float("nan"), 0.0]])
+        d_vis = policy.step(detections={"timestamp": t, "objects": person},
+                            depth={"map": clear, "source_ms": int(t * 1000)},
+                            odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg_no_lat, state=state_vis, dt=0.1)
+        assert d_vis.values == [0.0] * 6
+        assert d_vis.static_reverse_candidate is False
+
+    # 3) Bare decide_command with MapWaypoint (no LiDAR) sets static_reverse_candidate=True
+    #    but leaves authorization to plugin.py's NavigationMap clear() check (vx == 0.0).
+    state_wp = policy.State(target="P0")
+    state_wp.reactive.near_points = np.array([[0.08, -0.10, float("nan"), 0.0],
+                                              [0.08, 0.10, float("nan"), 0.0]])
+    d_wp = policy.decide_command(
+        detections=None, depth={"map": clear, "source_ms": 3000},
+        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg_no_lat, state=state_wp, dt=0.1,
+        waypoint=policy.MapWaypoint(2.0, 0.0, False),
+    )
+    assert d_wp.values == [0.0] * 6
+    assert d_wp.static_reverse_candidate is True
+
+    # 4) Remembered obstacle behind tail clears static_reverse_candidate.
+    state_wp.reactive.near_points = np.array([[0.08, -0.10, float("nan"), 0.0],
+                                              [0.08, 0.10, float("nan"), 0.0],
+                                              [-0.30, 0.0, float("nan"), 0.0]])
+    d_rear_blocked = policy.decide_command(
+        detections=None, depth={"map": clear, "source_ms": 3100},
+        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg_no_lat, state=state_wp, dt=0.1,
+        waypoint=policy.MapWaypoint(2.0, 0.0, False),
+    )
+    assert d_rear_blocked.static_reverse_candidate is False
+
+    # 5) LiDAR-guarded reverse escape respects floor_vx and dt-scaled distance accounting.
+    angles = np.linspace(-math.pi, math.pi, 180, endpoint=False)
+    clear_ring = np.column_stack((2.0 * np.cos(angles), 2.0 * np.sin(angles)))
+    state_lidar = policy.State(target="P0")
+    for i in range(4):
+        state_lidar.reactive.near_points = np.array([[0.08, -0.10, float("nan"), 0.0],
+                                                     [0.08, 0.10, float("nan"), 0.0]])
+        d_l = policy.decide_command(
+            detections=None,
+            depth={"map": clear, "source_ms": 4000 + i * 100,
+                   "lidar_verified_mount": True, "lidar_points": clear_ring},
+            odom={"vx": -0.25 if i >= 2 else 0.0, "vy": 0., "wz": 0.},
+            config=cfg_no_lat, state=state_lidar, dt=0.1,
+            waypoint=policy.MapWaypoint(2.0, 0.0, False),
+        )
+    assert d_l.values[0] == pytest.approx(-0.25)
+    assert 0.03 <= state_lidar.reverse_escape_m <= 0.08  # 2 reverse ticks * 0.025 m, not 0.50 m!
