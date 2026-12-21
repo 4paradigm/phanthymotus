@@ -3695,7 +3695,13 @@ The two ROS header stamps must use the same time base. If both ports declare
 `vendor.clock_id`, a mismatch disables projection. If either omits it,
 verify the time base on the device. For example, the G1 declaration in
 driver PR #831 supplies a clock ID on depth alone. Pose never waits for depth.
-Check `info.depth_calibration` if no pair is accepted. A missing or corrupt
+
+Repeat a start with the same camera inputs to keep the current subscriptions.
+If the camera declarations arrive late or change, stop that pose instance
+and start it again with both declarations. A repeated start with different
+inputs returns an error to keep the published camera metadata consistent
+with the calibration used for the running instance. Check
+`info.depth_calibration` for `ready` after restarting. A missing or corrupt
 pair leaves the 2D result intact and omits all metric fields.
 
 The 50 ms pairing window and the 0.10 m limit on deviation from the

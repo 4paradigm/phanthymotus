@@ -43,7 +43,8 @@ import os
 import queue
 import threading
 import time
-from typing import Optional
+from copy import deepcopy
+from typing import NamedTuple, Optional
 
 import numpy as np
 from rclpy.node import Node
@@ -321,7 +322,7 @@ TOOLS = [
                 "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "The agent's stream is text the model reads every frame, and a skeleton means nothing to it. The dashboard gets the full skeleton on its own topic either way.", "default": "off", "scope": "instance", "advanced": True},
                 "publish_hand_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Hand keypoints in the agent stream", "description": "Same trade-off as above, for the 42 hand points.", "default": "off", "scope": "instance", "advanced": True},
                 "depth_registered": {
-                    "type": "boolean", "scope": "instance", "default": False,
+                    "type": "boolean", "scope": "instance", "default": False, "advanced": True,
                     "title": "Confirm depth registered to RGB",
                     "description": "Only enable for verified pixel-aligned RGB-D without a registration declaration. Does not override an explicit unknown or mismatched camera.",
                 },
@@ -1088,6 +1089,14 @@ _THRESHOLD_KEYS = ("kpt_confidence", "fall_drop_ratio", "fall_drop_window_s",
                    "fall_settle_s")
 
 
+class _CameraInputs(NamedTuple):
+    """Resolved wiring and declarations used together for a single start."""
+    rgb_topic: str
+    depth_topic: str
+    rgb: dict
+    depth: dict
+
+
 class PosePerceptionPlugin:
     PREFIX = "pose"
 
@@ -1163,8 +1172,8 @@ class PosePerceptionPlugin:
         # here is a normalised lateral offset, so without a field of view it is
         # dimensionless to everyone downstream; passing the declaration on is
         # what lets a consumer turn it into an angle. Guarded by _nodes_lock.
-        self._upstream_camera: dict[str, dict] = {}
-        # Guards _nodes, _instance_configs and _upstream_camera. Every dispatch()
+        self._camera_inputs: dict[str, _CameraInputs] = {}
+        # Guards _nodes, _instance_configs and _camera_inputs. Every dispatch()
         # runs on its own ThreadingHTTPServer thread, so an unguarded
         # read-modify-write of _nodes can leave a started node unreachable —
         # perception/README.md § "Plugin Concurrency". Never held across
@@ -1660,7 +1669,7 @@ class PosePerceptionPlugin:
 
     # ── node lifecycle ───────────────────────────────────────────────────
 
-    def _start_node(self, node_key: str, input_topic: str, depth_stream=None):
+    def _start_node(self, node_key: str, inputs: _CameraInputs):
         """Create and start a _PoseNode for the given topic.
 
         Registers the node before starting it so a concurrent stop can always
@@ -1669,8 +1678,15 @@ class PosePerceptionPlugin:
         (perception/README.md § "Plugin Concurrency").
         """
         with self._nodes_lock:
-            if node_key in self._nodes:
+            # A stop or a new start may have superseded a cold engine load.
+            if self._camera_inputs.get(node_key) is not inputs or node_key in self._nodes:
                 return
+            input_topic = inputs.rgb_topic
+            depth_stream = None
+            if inputs.depth_topic:
+                cfg = self._instance_configs.get(node_key, {})
+                confirmed = cfg.get("depth_registered", self._plugin_cfg.get("depth_registered"))
+                depth_stream = DepthStream(inputs.depth_topic, inputs.rgb, inputs.depth, confirmed is True)
             merged = self._merged_config(node_key)
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             node = _PoseNode(
@@ -1703,7 +1719,7 @@ class PosePerceptionPlugin:
             # Goes with the node: a re-wired card answering info() with the
             # optics of a camera it is no longer fed by is worse than answering
             # with nothing, because downstream cannot tell the difference.
-            self._upstream_camera.pop(node_key, None)
+            self._camera_inputs.pop(node_key, None)
         if node is None:
             return None
         node.request_stop()
@@ -1732,20 +1748,17 @@ class PosePerceptionPlugin:
         # can arrive with just the topic names, in depth-first order.
         with self._nodes_lock:
             key = instance_id or next((t for t in input_topics(args)
-                                       if t in self._upstream_camera), None)
-            upstream = self._upstream_camera.get(key) or {}
-        topic = upstream.get("topic") or (key if not instance_id else None)
-        if not topic:
+                                       if t in self._camera_inputs), None)
+            inputs = self._camera_inputs.get(key)
+        if not inputs or not inputs.rgb_topic:
             return {}
-        declared = inherit(upstream, topic=output_topic_for(topic),
+        declared = inherit(inputs.rgb, topic=output_topic_for(inputs.rgb_topic),
                            fmt="data/json", stage="perception/pose")
         return {"camera_info": declared} if declared else {}
 
     # ── MCP surface ──────────────────────────────────────────────────────
 
     def get_tools(self) -> list:
-        from copy import deepcopy
-
         tools = deepcopy(TOOLS)
         tools[0]["configSchema"]["properties"]["action_backend"]["default"] = self._action_backend
         return tools
@@ -1765,7 +1778,7 @@ class PosePerceptionPlugin:
                 result = self._retire_node(instance_id)
                 return result if result is not None else {"state": "idle"}
             with self._nodes_lock:
-                keys = list(self._nodes.keys())
+                keys = list(self._camera_inputs)
             stopped = [key for key in keys if self._retire_node(key) is not None]
             return ({"state": "idle", "stopped_instances": stopped} if stopped
                     else {"state": "idle"})
@@ -1850,6 +1863,8 @@ class PosePerceptionPlugin:
 
         with self._nodes_lock:
             nodes = dict(self._nodes)
+            cameras = dict(self._camera_inputs)
+            options = self._instance_configs.get(instance_id, {})
         instances = {
             key: {
                 "input": node._input_topic,
@@ -1923,12 +1938,16 @@ class PosePerceptionPlugin:
                 {"topic": output_topic_for(input_topic), "format": "data/json"},
                 {"topic": skeleton_topic_for(input_topic), "format": "sensor/pose2d"},
             ]
-            if any(node._pub_gesture is not None for node in nodes.values()) or (
-                    not nodes and self._publish_gesture_events):
+            # Monitor ports belong to this instance, even if a sibling has
+            # enabled a different set of optional publishers.
+            gestures = (active._pub_gesture is not None if active else
+                        options.get("publish_gesture_events", self._publish_gesture_events))
+            overlay = (active._publish_overlay if active else
+                       options.get("publish_overlay", self._publish_overlay))
+            if gestures:
                 topics_out.append({"topic": gesture_topic_for(input_topic),
                                    "format": "data/json"})
-            if any(node._publish_overlay for node in nodes.values()) or (
-                    not nodes and self._publish_overlay):
+            if overlay:
                 topics_out.append({"topic": overlay_topic_for(input_topic),
                                    "format": "image/jpeg"})
 
@@ -2026,8 +2045,7 @@ class PosePerceptionPlugin:
             from plugins.camera_info import inherit
             key = next((k for k, n in nodes.items() if n is active),
                        instance_id or input_topic or _DEFAULT_INSTANCE)
-            with self._nodes_lock:
-                upstream = self._upstream_camera.get(key) or {}
+            upstream = cameras[key].rgb if key in cameras else {}
             declared = inherit(upstream, topic=topics_out[0]["topic"],
                                fmt="data/json", stage="perception/pose")
             if declared:
@@ -2074,48 +2092,60 @@ class PosePerceptionPlugin:
         node_key = instance_id or input_topic or _DEFAULT_INSTANCE
         from plugins.camera_info import for_topic as _camera_for_topic
 
-        rgb = _camera_for_topic(args.get("camera_info"), input_topic)
+        declarations = args.get("camera_info")
         with self._nodes_lock:
             running = self._nodes.get(node_key)
-            if running is None and input_topic:
-                self._upstream_camera[node_key] = rgb
-        if running is not None:
-            current = running._depth_stream
-            if input_topic and (running._input_topic != input_topic
-                                or (current.topic if current else "") != depth_topic):
+            previous = self._camera_inputs.get(node_key)
+            # A bare start is idempotent. A start that supplies wiring must
+            # agree with both declarations, even if only the optics changed.
+            if previous and not input_topic and "camera_info" in args:
+                input_topic, depth_topic = previous.rgb_topic, previous.depth_topic
+            inputs = _CameraInputs(input_topic, depth_topic,
+                                   _camera_for_topic(declarations, input_topic),
+                                   _camera_for_topic(declarations, depth_topic))
+            if previous and input_topic and previous != inputs:
                 return {"state": "error", "message": "Stop pose before changing camera inputs"}
+            if running is None:
+                if self._model is None and self._model_load_error:
+                    return {"state": "error",
+                            "message": f"Engine failed to load: {self._model_load_error}"}
+                # Snapshot nested vendor fields and K before starting the worker.
+                if not previous:
+                    inputs = deepcopy(inputs)
+                    self._camera_inputs[node_key] = inputs
+                if previous or self._model_loading:
+                    return {"state": "loading",
+                            "message": self._model_load_status or "Pose is starting, please wait..."}
+                cold = self._model is None
+                if cold:
+                    self._model_loading = True
+        if running is not None:
             return running.start()
 
-        depth_stream = None
-        if depth_topic:
-            with self._nodes_lock:
-                cfg = self._instance_configs.get(node_key, {})
-                confirmed = cfg.get("depth_registered", self._plugin_cfg.get("depth_registered"))
-            depth_stream = DepthStream(
-                depth_topic, rgb,
-                _camera_for_topic(args.get("camera_info"), depth_topic), confirmed is True)
-
-        if self._model is None:
-            if self._model_loading:
-                return {"state": "loading",
-                        "message": (self._model_load_status
-                                    or "Engine is still loading, please wait...")}
-            if self._model_load_error:
-                return {"state": "error",
-                        "message": f"Engine failed to load: {self._model_load_error}"}
-
+        if cold:
             def _bg_start():
-                self._model_loading = True
                 self._model_load_error = None
                 self._model_load_status = None
                 try:
                     self._ensure_model()
-                    self._model_loading = False
-                    self._model_load_status = None
-                    self._start_node(node_key, input_topic, depth_stream)
+                    # A stop followed by another start during the load replaces
+                    # the original request. Only start the current bindings.
+                    while True:
+                        with self._nodes_lock:
+                            pending = [(k, v) for k, v in self._camera_inputs.items()
+                                       if k not in self._nodes]
+                            if not pending:
+                                self._model_load_status = None
+                                self._model_loading = False
+                                return
+                        for key, binding in pending:
+                            self._start_node(key, binding)
                 except Exception as error:  # noqa: BLE001
-                    self._model_loading = False
-                    self._model_load_error = str(error)
+                    with self._nodes_lock:
+                        for key in self._camera_inputs.keys() - self._nodes.keys():
+                            self._camera_inputs.pop(key)
+                        self._model_load_error = str(error)
+                        self._model_loading = False
                     log.error(f"[pose] engine load failed: {error}", exc_info=True)
 
             threading.Thread(target=_bg_start, daemon=True,
@@ -2124,9 +2154,15 @@ class PosePerceptionPlugin:
                     "output": output_topic_for(input_topic),
                     "message": "Engine loading in background, will start automatically"}
 
-        self._start_node(node_key, input_topic, depth_stream)
+        try:
+            self._start_node(node_key, inputs)
+        except Exception:
+            with self._nodes_lock:
+                if self._camera_inputs.get(node_key) is inputs and node_key not in self._nodes:
+                    self._camera_inputs.pop(node_key)
+            raise
         with self._nodes_lock:
-            running = self._nodes.get(node_key)
+            running = self._nodes.get(node_key) if self._camera_inputs.get(node_key) is inputs else None
         if running is None:
             # A concurrent stop retired it between start and lookup.
             return {"state": "idle", "input": input_topic}

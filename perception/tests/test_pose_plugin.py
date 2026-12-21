@@ -1712,6 +1712,45 @@ def test_depth_rewire_requires_stop_and_does_not_leak_into_another_instance():
         plugin.dispatch("pose", {"action": "stop"})
 
 
+def test_repeated_start_cannot_silently_change_calibration_on_the_same_topics():
+    plugin, _ = _plugin()
+    args = dict(instance_id="head", input_topics=["/rgb", "/depth"], action="start")
+    rgb = dict(id="head", schema="motus.camera/1", topic="/rgb", format="image/jpeg",
+               width=640, height=480, K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    depth = dict(rgb, topic="/depth", format="image/depth-zlib", K=list(rgb["K"]),
+                 vendor={"registration_to_color": "registered"})
+    full = dict(args, camera_info={"/rgb": rgb, "/depth": depth})
+
+    def info():
+        return plugin.dispatch("pose", dict(action="info", instance_id="head"))
+
+    def reject(request):
+        result = plugin.dispatch("pose", request)
+        assert result["state"] == "error" and "Stop pose" in result["message"]
+
+    try:
+        plugin.dispatch("pose", args)
+        assert info()["depth_calibration"] == "unregistered"
+        reject(full)  # the camera was still warming up on the first start
+        assert "camera_info" not in info()
+        plugin.dispatch("pose", dict(action="stop", instance_id="head"))
+        plugin.dispatch("pose", full)
+        live = plugin._nodes["head"]
+        assert info()["depth_calibration"] == "ready"
+        plugin.dispatch("pose", dict(full, input_topics=["/depth", "/rgb"]))
+        assert plugin._nodes["head"] is live and len(live.subscriptions) == 2
+        reject(args)
+        depth["vendor"]["registration_to_color"] = "unknown"
+        reject(full)
+        depth["vendor"]["registration_to_color"] = "registered"
+        rgb["K"][0] = 600
+        reject(full)
+        assert info()["camera_info"][0]["K"][0] == 500
+        assert info()["depth_calibration"] == "ready"
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
 def test_depth_confirmation_is_per_instance_and_cannot_override_unknown():
     plugin, _ = _plugin()
     rgb = dict(id="head", width=640, height=480, format="image/jpeg",
@@ -1785,12 +1824,53 @@ def test_invalid_input_info_still_identifies_the_card():
     assert plugin.dispatch("pose", dict(args, action="start"))["state"] == "error"
 
 
-def test_loading_info_finds_saved_rgb_in_depth_first_wiring():
+@pytest.mark.parametrize("during_load", ["keep", "stop", "restart"])
+def test_loading_info_finds_saved_rgb_in_depth_first_wiring(monkeypatch, during_load):
     plugin, _ = _plugin()
-    plugin._model_loading = True
-    plugin._upstream_camera["/color"] = {
-        "schema": "motus.camera/1", "topic": "/color", "id": "head", "format": "image/jpeg",
-    }
-    info = plugin.dispatch("pose", dict(action="info", input_topics=["/z", "/color"]))
-    assert info["state"] == "loading"
-    assert info["camera_info"][0]["topic"] == "/color/poses"
+    plugin._model = None
+    release = threading.Event()
+
+    def load():
+        assert release.wait(timeout=5)
+        plugin._model = _FakeModel()
+
+    monkeypatch.setattr(plugin, "_ensure_model", load)
+    rgb = dict(schema="motus.camera/1", topic="/color", id="head", format="image/jpeg")
+    cameras = {"/color": rgb, "/z": {"format": "image/depth-zlib"}}
+    args = dict(action="start", input_topics=["/z", "/color"], camera_info=cameras)
+    try:
+        assert plugin.dispatch("pose", args)["state"] == "loading"
+        assert plugin.dispatch("pose", args)["state"] == "loading"
+        cameras["/color"] = dict(rgb, id="other")
+        assert plugin.dispatch("pose", args)["state"] == "error"
+        info = plugin.dispatch("pose", dict(action="info", input_topics=["/z", "/color"]))
+        assert info["state"] == "loading"
+        assert info["camera_info"][0]["topic"] == "/color/poses"
+        assert info["camera_info"][0]["id"] == "head"
+        if during_load != "keep":
+            plugin.dispatch("pose", {"action": "stop"})
+        if during_load == "restart":
+            assert plugin.dispatch("pose", args)["state"] == "loading"
+        release.set()
+        assert _wait_until(lambda: not plugin._model_loading, timeout=3)
+        assert plugin._model_load_error is None
+        assert list(plugin._nodes) == ([] if during_load == "stop" else ["/color"])
+        if during_load == "restart":
+            assert plugin.dispatch("pose", {"action": "info"})["camera_info"][0]["id"] == "other"
+    finally:
+        release.set()
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_overlay_port_is_local_to_the_selected_pose_instance():
+    plugin, _ = _plugin()
+    try:
+        plugin.dispatch("pose", dict(action="config", instance_id="a", publish_overlay=True))
+        for key in ("a", "b"):
+            plugin.dispatch("pose", dict(action="start", instance_id=key, input_topic=f"/{key}/rgb"))
+        for key in ("a", "b"):
+            info = plugin.dispatch("pose", dict(action="info", instance_id=key))
+            images = [q["topic"] for q in info["topic_out"] if q["format"] == "image/jpeg"]
+            assert images == (["/a/rgb/poses/overlay_img"] if key == "a" else [])
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
