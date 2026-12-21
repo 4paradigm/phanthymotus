@@ -2801,7 +2801,7 @@ async function _openTopicDetailFor(el, mcpId, cachedTopicOut) {
       // live outputs. Saved wires still address these ports by index.
       const outputs = Array.isArray(parsed?.topic_out) ? parsed.topic_out : [];
       const preferred = parsed?.preview_topic;
-      const preview = typeof preferred === 'string' && preferred.trim()
+      const preview = typeof preferred === 'string' && preferred
         ? outputs.find(t => t?.topic === preferred) : null;
       const liveTopic = preview || outputs.find(t => t && t.topic);
       if (liveTopic) {
