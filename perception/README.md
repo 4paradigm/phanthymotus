@@ -3453,6 +3453,44 @@ and six buckets cannot answer "is the room getting darker".
 trimmed and a card whose detector has stopped working look identical from
 downstream, so the level has to be visible from outside.
 
+### `zone_watch`：区域驻留唤醒
+
+在画布连 `vop → zone_watch → decision_core`，不要把逐帧检测结果也接到决策卡。
+输入是 VOP 的 `data/json`（如 `/head/objects`），输出是 `<input_topic>/zone_events`。
+每张卡监测一路输入的一个区域；多实例用不同输入话题，避免输出重名。`info` 可以在
+启动前推导话题；只有 `start`（必填 `input_topic`）才创建 ROS 节点，不加载模型。
+
+用 `config` 设置实例参数，或在 `start` 时直接覆盖。默认值如下：
+
+- `zone_name="zone"`，`roi=[0,0,1,1]`。以图像左上角为原点，按 `[左,上,右,下]`
+  填写，取值 0–1，宽高至少 0.02。VOP 流式结果带 `image_size=[宽,高]` 和像素 `bbox`，
+  默认 `anchor="center"` 时按交集占目标框面积的比例判断（`min_overlap=0.15`）；
+  缺 `image_size` 或 `bbox` 时退回中心点（`position` 从 [-1,1] 换算成 [0,1]）。
+- `anchor="bottom"`：按框底边中点（人的脚）是否落在 ROI 内判断。相机装在人身高附近时，
+  人框中心几乎都在地平线上，上下位置反映不了远近；脚点越近越靠下。透过玻璃门看到的门外
+  行人，脚点在门槛以上，ROI 的上沿放在门槛处即可排除。
+- `min_height=0`：目标框高度占画面高度的下限，用来排除远处的人，0 不限。
+- `approach=0`：触发前框高须比本次首次看到时至少增长这个比例（如 `0.15`），只认走近的人，
+  走远（如出门）或原地停留的人不触发，0 不限。
+- `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
+  `image_size`，否则不计命中。
+- `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
+  不跟踪身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
+  `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
+  从触发时算起，取值 0–600 秒，设 0 可关闭冷却。
+
+只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
+
+- `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
+  `count` 是本帧命中数，`label`、`confidence` 和 `position_norm` 取最高置信目标。
+  `dwell_s` 是实际驻留时间，`crop_bbox` 就是 ROI，可传给 `vision_capture(camera="head", bbox=...)`。
+  有框高时附 `height_norm`（本帧最大框高）和 `growth`（相对首次看到的增长）。
+- `zone_cleared`：`priority: 0`，不唤醒。`held_s` 从首次到最后一次命中，
+  `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
+
+例：前台机器人看门口，ROI 框住门里一侧的地面，`anchor="bottom"`、`approach=0.15`、
+`dwell_s=0.6`，进门朝前台走来的人触发，门外路过和出门的人不触发。
+
 ### visual_depth outputs metres — this file used to say otherwise
 
 Every payload is in **metres**, with `"scale": "metric"` and `"unit": "m"`.
