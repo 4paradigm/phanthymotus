@@ -367,3 +367,102 @@ def test_start_project_without_control_eef_preserves_original_standalone_order(m
     assert ok is True
     # Wired source CAM appears before standalone TTS (not hoisted globally)
     assert start_order.index(CAM) < start_order.index(TTS)
+
+
+def test_start_project_merges_bimanual_standalone_hand_eef_profiles(monkeypatch):
+    """Two standalone single-arm hand cards (e.g. `hand_l` and `hand_r`) declaring
+    different per-arm profiles merge cleanly into one unified `motus.eef_profile/1`
+    with an `arms` map instead of rolling back the entire canvas."""
+    starts = {}
+    HAND_L, HAND_R = 'card-hand-l', 'card-hand-r'
+    LEFT_PROFILE = {
+        **EEF_PROFILE,
+        'name': 'left_dexterous',
+        'tcp_offset': [0.03, 0.0, -0.095, 0.0, 1.0, 0.0, 0.0],
+        'arm': 'arm_l',
+    }
+    RIGHT_PROFILE = {
+        **EEF_PROFILE,
+        'name': 'right_gripper',
+        'tcp_offset': [0.0, 0.0, 0.14, 0.0, 0.0, 0.0, 1.0],
+        'approach_mode': 'top_down',
+        'arm': 'arm_r',
+    }
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'running', 'topic_out': []}
+            if cid == HAND_L:
+                data['eef_profile'] = LEFT_PROFILE
+            elif cid == HAND_R:
+                data['eef_profile'] = RIGHT_PROFILE
+            elif cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}]
+            elif cid == VOP:
+                data['topic_out'] = [{'topic': '/cam/objects', 'format': 'data/json'}]
+            elif cid == DEPTH:
+                data['topic_out'] = [{'topic': '/cam/depth', 'format': 'image/depth-zlib'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'arm_servo'),
+            _card(VOP, 'vop'),
+            _card(DEPTH, 'camera_depth'),
+            _card(HAND_L, 'hand_l'),
+            _card(HAND_R, 'hand_r'),
+        ],
+        'connections': [
+            _conn(VOP, ARMNAVI, 'data/json', '/cam/objects'),
+            _conn(DEPTH, ARMNAVI, 'image/depth-zlib', '/cam/depth'),
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    merged = starts[ARMNAVI]['eef_profile']
+    assert merged['schema'] == 'motus.eef_profile/1'
+    assert set(merged['arms'].keys()) == {'arm_l', 'arm_r'}
+    assert merged['arms']['arm_l']['tcp_offset'] == LEFT_PROFILE['tcp_offset']
+    assert merged['arms']['arm_r']['approach_mode'] == 'top_down'
+    assert starts[IK]['eef_profile'] == merged

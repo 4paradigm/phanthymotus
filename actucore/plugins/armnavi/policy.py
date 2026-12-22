@@ -107,6 +107,11 @@ class Config:
     arm_workspaces: dict[str, dict] = field(default_factory=dict)
 
     # Observation freshness & timeouts
+    # On Tianyi 2.0 Jetson (`10.100.129.72`), measured live rates are:
+    # VOP ~4.3 Hz (~230 ms period, occasional bursts up to ~800 ms), depth ~8 Hz,
+    # head torso_mount ~11.5 Hz, joint feedback ~27 Hz -> 1500 ms accommodates
+    # 2x-3x missed VOP frames without false blind dropouts while `max_eef_age_ms`
+    # stays tight (500 ms, clamped toward driver rate).
     max_obs_age_ms: int = 1500
     max_eef_age_ms: int = 500
     acquire_timeout_s: float = 8.0
@@ -448,7 +453,7 @@ def stable_objects(frames: list[dict], *, min_frames: int, min_confidence: float
 # ── Safety validation ────────────────────────────────────────────────────────
 
 
-def _arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float], float]:
+def arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float], float]:
     """Return `(shoulder_origin, max_reach_m)` for the selected arm."""
     if arm and config.arm_workspaces:
         entry = config.arm_workspaces.get(arm)
@@ -467,6 +472,10 @@ def _arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float
                 float(entry.get("max_reach_m", config.max_reach_m)),
             )
     return config.shoulder_origin, config.max_reach_m
+
+
+# Backwards-compatible alias
+_arm_reach_spec = arm_reach_spec
 
 
 def _min_clearance_z(tcp_pose: tuple[float, ...], profile: EEFProfile) -> float:
@@ -498,7 +507,7 @@ def _check_pose_safety(
         )
 
     # 2. Spherical reach guard (when IK exposed shoulder_origin & max_reach_m)
-    sh, max_reach = _arm_reach_spec(config, arm)
+    sh, max_reach = arm_reach_spec(config, arm)
     if max_reach > 1e-6:
         dist = math.sqrt((fx - sh[0]) ** 2 + (fy - sh[1]) ** 2 + (fz - sh[2]) ** 2)
         # Allow small margin (5%) because workspace_summary max_reach_m is sampled

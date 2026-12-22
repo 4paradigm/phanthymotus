@@ -461,4 +461,41 @@ def test_adopt_descriptor_keeps_vision_age_budget_and_selects_nearest_arm():
     assert cfg.max_eef_age_ms >= 400
     assert P.select_best_arm((0.40, -0.18, -0.10), cfg) == "arm_r"
     assert P.select_best_arm((0.40, +0.18, -0.10), cfg) == "arm_l"
+    assert P.arm_reach_spec(cfg, "arm_l") == ((0.0, 0.21, 0.02), 0.54)
+    assert P.arm_reach_spec(cfg, "right") == ((0.0, -0.21, 0.02), 0.54)
+
+
+def test_adopt_descriptor_torso_link_table_z_guard_explicit_vs_warning():
+    # 1. Descriptor declares table_z_m -> adopted directly as min_table_z_m
+    cfg_declared = P.Config()
+    notes_declared = P.adopt_descriptor(cfg_declared, {
+        "frame": "torso_link",
+        "table_z_m": -0.22,
+        "limits": {"lower": [0.0, -0.6, -0.55], "upper": [0.7, 0.6, 0.55]},
+    })
+    assert cfg_declared.min_table_z_m == pytest.approx(-0.22)
+    assert any("table_z_m" in n for n in notes_declared)
+
+    # 2. Descriptor omits table_z_m & operator did not set explicit_min_table_z ->
+    # relaxes to workspace floor with an explicit warning note
+    cfg_warn = P.Config()
+    notes_warn = P.adopt_descriptor(cfg_warn, {
+        "frame": "torso_link",
+        "limits": {"lower": [0.0, -0.6, -0.55], "upper": [0.7, 0.6, 0.55]},
+    })
+    assert cfg_warn.min_table_z_m == pytest.approx(-0.55)
+    assert any("警告" in n and "min_table_z_m" in n for n in notes_warn)
+
+    # 3. Operator explicitly configured min_table_z_m -> never overwritten by workspace floor
+    cfg_explicit = P.Config(min_table_z_m=-0.18)
+    notes_explicit = P.adopt_descriptor(
+        cfg_explicit,
+        {
+            "frame": "torso_link",
+            "limits": {"lower": [0.0, -0.6, -0.55], "upper": [0.7, 0.6, 0.55]},
+        },
+        explicit_min_table_z=True,
+    )
+    assert cfg_explicit.min_table_z_m == pytest.approx(-0.18)
+    assert not any("退化" in n for n in notes_explicit)
 

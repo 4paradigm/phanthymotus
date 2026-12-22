@@ -108,6 +108,7 @@ class ArmNaviPlugin:
         # Config + End-effector profile
         self._config = self._build_policy_config()
         self._profile = self._initial_profile()
+        self._active_profile_base: profile_mod.EEFProfile | None = None
         self._state = policy_mod.State(
             profile=self._profile,
             tracker=TargetTracker3D(policy_mod.tracker_config_from(self._config)),
@@ -455,9 +456,11 @@ class ArmNaviPlugin:
         # Adopt end-effector profile: canvas/driver declaration > card config > preset
         profile_notes: list[str] = []
         raw_driver_profile = args.get("eef_profile")
+        adopted_driver_profile: profile_mod.EEFProfile | None = None
         if isinstance(raw_driver_profile, dict) and raw_driver_profile:
             try:
                 active_profile = profile_mod.parse_profile(raw_driver_profile, default_source="driver")
+                adopted_driver_profile = active_profile
             except profile_mod.ProfileError as exc:
                 return self._error(f"末端执行器 eef_profile 声明无效：{exc}")
         else:
@@ -488,6 +491,7 @@ class ArmNaviPlugin:
             self._descriptor = dict(descriptor)
             self._config = cfg
             self._profile = active_profile
+            self._active_profile_base = adopted_driver_profile
             self._limit_notes = limit_notes
             self._profile_notes = profile_notes
             self._expected_frame = expected_frame
@@ -750,7 +754,7 @@ class ArmNaviPlugin:
                             entry["position_base"] = [round(float(v), 4) for v in p_base]
                             entry["frame"] = self._expected_frame
                             best_arm = policy_mod.select_best_arm(p_base, self._config)
-                            sh, reach = policy_mod._arm_reach_spec(self._config, best_arm)
+                            sh, reach = policy_mod.arm_reach_spec(self._config, best_arm)
                             if reach > 1e-6:
                                 d_sh = math.sqrt(
                                     (float(p_base[0]) - sh[0]) ** 2
@@ -780,7 +784,13 @@ class ArmNaviPlugin:
             return self._error(str(exc))
         with self._lock:
             self._profile = new_profile
-            self._state.profile = new_profile
+            self._active_profile_base = new_profile
+            self._state.profile = new_profile.for_arm(self._state.arm)
+            self._state.cmd_tcp_pose = None
+            self._state.goal_tcp_pose = None
+            self._state.pre_lift_flange = None
+            self._state.transit_z_m = None
+            self._approach_profile_base = new_profile
             self._profile_notes = []
         return {"ok": True, "profile": new_profile.to_dict()}
 
@@ -1002,10 +1012,12 @@ class ArmNaviPlugin:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
             prev_handoff = self._state.last_handoff
+            prev_arm = self._state.arm
             self._state_gen += 1
             self._state = policy_mod.State(
+                arm=prev_arm,
                 frame=self._expected_frame,
-                profile=self._profile,
+                profile=self._profile.for_arm(prev_arm),
                 tracker=TargetTracker3D(policy_mod.tracker_config_from(self._config)),
                 last_handoff=prev_handoff,
             )
@@ -1136,8 +1148,28 @@ class ArmNaviPlugin:
             if "min_table_z_m" in pending_cfg:
                 self._explicit_min_table_z = True
             if any(k in pending_cfg for k in ("profile_preset", "standoff_m", "eef_profile")):
-                self._profile = self._initial_profile()
-                self._state.profile = self._profile
+                if "profile_preset" in pending_cfg or "eef_profile" in pending_cfg:
+                    self._active_profile_base = None
+                    self._profile = self._initial_profile()
+                elif self._active_profile_base is not None:
+                    # Preserve the driver/set_profile EEF geometry (including per-arm mirrors)
+                    # when only `standoff_m` is tuned at runtime.
+                    self._profile = profile_mod.parse_profile(
+                        {"standoff_m": pending_cfg["standoff_m"]},
+                        base=self._active_profile_base,
+                        default_source=self._active_profile_base.source,
+                    )
+                    self._active_profile_base = self._profile
+                else:
+                    self._profile = self._initial_profile()
+                self._state.profile = self._profile.for_arm(self._state.arm)
+                self._approach_profile_base = self._profile
+                # Invalidate TCP command/goal anchors so the next tick re-syncs cleanly
+                # in the updated TCP frame instead of stepping from an old TCP offset.
+                self._state.cmd_tcp_pose = None
+                self._state.goal_tcp_pose = None
+                self._state.pre_lift_flange = None
+                self._state.transit_z_m = None
             if "camera_extrinsics" in pending_cfg:
                 cfg_mount = str(self._cfg.get("camera_mount") or "auto").strip().lower()
                 with self._obs_lock:
@@ -1784,15 +1816,20 @@ class ArmNaviPlugin:
         self._ensure_view_thread()
         if self._view_queue is None:
             return
+        with self._lock:
+            state_arm = self._state.arm
+            state_track = self._state.tracker.describe()
+            state_profile_name = self._state.profile.name
+            state_box = self._state.tracker.last_bbox
         with self._obs_lock:
-            flange = self._live_flange_pose_locked(self._state.arm)
+            flange = self._live_flange_pose_locked(state_arm)
             snapshot = {
                 "depth_m": None if self._depth_map is None else self._depth_map.copy(),
                 "rgb_jpeg": self._image_jpeg,
                 "decision": decision,
-                "track": self._state.tracker.describe(),
-                "profile_name": self._state.profile.name,
-                "box": self._state.tracker.last_bbox,
+                "track": state_track,
+                "profile_name": state_profile_name,
+                "box": state_box,
                 "intrinsics": self._intrinsics,
                 "extrinsics": self._extrinsics,
                 "flange_matrix_base": geom_mod.pose_to_matrix(flange) if flange is not None else None,

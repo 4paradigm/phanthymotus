@@ -1009,3 +1009,75 @@ def test_dual_arm_live_flange_fails_closed_on_missing_arm_and_frame_mismatch():
     }, now_ms=ts + 10)
     with card._obs_lock:
         assert card._live_flange_pose_locked("arm_l", now_ms=ts + 10) is None
+
+
+def test_runtime_config_preserves_driver_eef_profile_and_stop_motion_preserves_arm():
+    """Regression tests for PR review findings:
+    1. Tuning `standoff_m` via `config` must preserve the driver-declared `eef_profile`
+       (including mirrored left/right `arms` TCP offsets) instead of reverting to `parallel_gripper`,
+       and must invalidate `cmd_tcp_pose` / `goal_tcp_pose` so the next tick re-anchors cleanly.
+    2. `stop_motion` must preserve the selected `arm` and its mirrored `for_arm(arm)` profile.
+    """
+    dual_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "base_link",
+        "rate": {"expected_hz": 15, "max_hz": 30, "max_obs_age_ms": 300},
+        "limits": {
+            "lower": [-0.8, -0.8, 0.0, -1, -1, -1, -1],
+            "upper": [0.8, 0.8, 1.0, 1, 1, 1, 1],
+        },
+        "arms": {
+            "arm_l": {"workspace": {"shoulder_origin_m": [0.0, 0.20, 0.40], "max_reach_m": 0.54}},
+            "arm_r": {"workspace": {"shoulder_origin_m": [0.0, -0.20, 0.40], "max_reach_m": 0.54}},
+        },
+    }
+    driver_profile = {
+        "schema": Prof.SCHEMA,
+        "name": "inspire_hand_tianyi2",
+        "tcp_offset": [0.03, 0.0, 0.14, 0.0, 0.70710678, 0.0, 0.70710678],
+        "approach_mode": "side",
+        "standoff_m": 0.12,
+        "arms": {
+            "arm_l": {"tcp_offset": [0.03, 0.0, -0.095, 0.0, 1.0, 0.0, 0.0]},
+            "arm_r": {"tcp_offset": [0.03, 0.0, -0.095, 1.0, 0.0, 0.0, 0.0]},
+        },
+    }
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": dual_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(),
+        "eef_profile": driver_profile,
+    })
+    assert res["state"] == "running", res
+    assert card._profile.name == "inspire_hand_tianyi2"
+
+    # Start approach on arm_l and simulate an active command anchor
+    assert card.dispatch("armnavi", {"action": "approach", "target": "cup", "arm": "arm_l"})["state"] == "running"
+    assert card._state.arm == "arm_l"
+    assert card._state.profile.tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+    card._state.cmd_tcp_pose = (0.3, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0)
+    card._state.goal_tcp_pose = (0.4, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0)
+
+    # Tune standoff_m via runtime `config` -> driver profile & mirrored arm_l TCP MUST survive!
+    cfg = card.dispatch("armnavi", {"action": "config", "standoff_m": 0.16})
+    assert cfg["status"] == "configured"
+    assert card._profile.name == "inspire_hand_tianyi2"
+    assert card._profile.approach_mode == "side"
+    assert card._profile.standoff_m == pytest.approx(0.16)
+    assert card._profile.for_arm("arm_l").tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+    assert card._profile.for_arm("arm_l").standoff_m == pytest.approx(0.16)
+    assert card._profile.for_arm("arm_r").tcp_offset[3:] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert card._state.profile.tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+    assert card._state.profile.standoff_m == pytest.approx(0.16)
+    assert card._state.cmd_tcp_pose is None
+    assert card._state.goal_tcp_pose is None
+
+    # `stop_motion` MUST preserve selected arm ("arm_l") and its mirrored TCP offset!
+    stopped = card.dispatch("armnavi", {"action": "stop_motion"})
+    assert stopped["state"] == "running"
+    assert card._state.arm == "arm_l"
+    assert card._state.profile.tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))

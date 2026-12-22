@@ -316,7 +316,32 @@ def parse_profile(
 
     raw_arms = raw.get("arms")
     if raw_arms is None:
-        return base_profile
+        if not parent.arms or preset_name:
+            return base_profile
+        # Preserve per-arm overrides (e.g. mirrored left/right TCP offsets) when applying
+        # top-level scalar updates like `standoff_m` or `approach_mode` to a dual-arm profile.
+        overlay = {k: v for k, v in raw.items() if k not in ("arms", "schema", "preset")}
+        inherited_arms = tuple(
+            (arm_key, parse_profile(overlay, base=arm_prof, default_source=source) if overlay else arm_prof)
+            for arm_key, arm_prof in parent.arms
+        )
+        return EEFProfile(
+            name=name,
+            tcp_offset=tcp_offset,
+            approach_mode=approach_mode,
+            approach_dir=approach_dir,
+            approach_tilt_rad=tilt,
+            standoff_m=standoff_m,
+            insert_depth_m=insert_depth_m,
+            retreat_m=retreat_m,
+            envelope_radius_m=envelope_radius_m,
+            finger_length_m=finger_length_m,
+            orientation_mode=orientation_mode,
+            preferred_orientation=preferred_orientation,
+            roll_rad=roll_rad,
+            source=source,
+            arms=inherited_arms,
+        )
     if not isinstance(raw_arms, dict):
         raise ProfileError("eef_profile.arms 必须是按臂名映射的对象")
     parsed_arms: list[tuple[str, EEFProfile]] = []

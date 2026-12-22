@@ -1153,13 +1153,66 @@ async def _do_start_project_impl():
         first_prof = found[0][1]
         if all(prof == first_prof for _, prof in found[1:]):
             return first_prof, ''
+
+        # Bimanual support: if multiple standalone hand cards each declare a distinct
+        # arm (via `eef_profile.arms`, `eef_profile.arm`/`side`, card info `arm`/`side`,
+        # or `toolName` left/right suffix/prefix), merge them into one unified
+        # `motus.eef_profile/1` with an `arms` map instead of aborting the canvas.
+        def _norm_arm_key(raw_val) -> str:
+            s = str(raw_val or '').strip().lower()
+            if s in ('left', 'l', 'arm_l', 'left_arm', 'hand_l', 'left_hand'):
+                return 'arm_l'
+            if s in ('right', 'r', 'arm_r', 'right_arm', 'hand_r', 'right_hand'):
+                return 'arm_r'
+            return str(raw_val).strip() if s else ''
+
+        def _arm_key_from_tool_name(tool_name: str) -> str:
+            low = str(tool_name or '').strip().lower()
+            if low.endswith(('_l', '_left', '-l', '-left')) or low.startswith(('left_', 'left-')):
+                return 'arm_l'
+            if low.endswith(('_r', '_right', '-r', '-right')) or low.startswith(('right_', 'right-')):
+                return 'arm_r'
+            return ''
+
+        merged_arms: dict[str, dict] = {}
+        bimanual_ok = True
+        for cid, prof in found:
+            card_info = resolved_info.get(cid) or {}
+            tool_name = next((c.get('toolName', '') for c in cards if c.get('id') == cid), '')
+            raw_arms = prof.get('arms') if isinstance(prof.get('arms'), dict) else {}
+            if raw_arms:
+                for ak, a_prof in raw_arms.items():
+                    norm_ak = _norm_arm_key(ak)
+                    if not norm_ak or not isinstance(a_prof, dict) or norm_ak in merged_arms:
+                        bimanual_ok = False
+                        break
+                    base_fields = {k: v for k, v in prof.items() if k not in ('arms', 'arm', 'side')}
+                    merged_arms[norm_ak] = {**base_fields, **a_prof}
+                if not bimanual_ok:
+                    break
+                continue
+            arm_key = (
+                _norm_arm_key(prof.get('arm') or prof.get('side'))
+                or _norm_arm_key(card_info.get('arm') or card_info.get('side'))
+                or _arm_key_from_tool_name(tool_name)
+            )
+            if not arm_key or arm_key in merged_arms:
+                bimanual_ok = False
+                break
+            merged_arms[arm_key] = {k: v for k, v in prof.items() if k not in ('arms', 'arm', 'side')}
+
+        if bimanual_ok and merged_arms:
+            combined = {k: v for k, v in first_prof.items() if k not in ('arms', 'arm', 'side')}
+            combined['arms'] = merged_arms
+            return combined, ''
+
         names = [
             next((c.get('toolName', cid) for c in cards if c.get('id') == cid), cid)
             for cid, _ in found
         ]
         return {}, (
             f'画布上存在多个末端抓取卡（{", ".join(names)}）声明了不同的 eef_profile，'
-            '无法自动确定应分配给哪张控制卡（请仅保留一个或显式指定 profile）'
+            '无法自动确定应分配给哪张控制卡（请仅保留一个、声明各自的 arm/side，或显式指定 profile）'
         )
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
