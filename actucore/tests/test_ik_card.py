@@ -101,7 +101,7 @@ def test_card_schema_contract():
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"] == "interrupt"
     assert tool["topic_out"][0]["format"] == "control/joint"
     assert tool["topic_out"][0]["topic"] == "/actucore/ik/cmd"
-    assert tool["topic_out"][1]["format"] == "data/json"
+    assert tool["topic_out"][1]["format"] == "state/eef"
     assert tool["topic_out"][1]["topic"] == "/actucore/ik/eef_pose"
     assert any(p["format"] == "sensor/skeleton" for p in tool["topic_in"])
     assert not any(p["format"] == "state/joint" for p in tool["topic_in"])

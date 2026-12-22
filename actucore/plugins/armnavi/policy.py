@@ -812,7 +812,7 @@ def step(
         return Decision(
             flange_pose=None,
             status=BLIND,
-            reason="缺少当前机械臂末端位姿反馈（请连接 ik/eef_pose 或 state/joint）",
+            reason="缺少当前机械臂末端位姿反馈（请连接 ik 的 state/eef 端口）",
         )
 
     live_flange = validate_pose7(live_flange_pose)

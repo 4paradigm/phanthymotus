@@ -195,7 +195,10 @@ def test_ik_exposes_upstream_eef_control_interface_both_idle_and_running():
     assert idle_info["control_interface"]["control_interface"] == "motus.control/1"
     assert idle_info["control_interface"]["mode"] == "eef_pose"
     assert idle_info["control_interface"]["dof"] == 7
-    assert any(p["topic"] == "/actucore/ik/eef_pose" for p in idle_info["topic_out"])
+    assert any(
+        p["topic"] == "/actucore/ik/eef_pose" and p["format"] == "state/eef"
+        for p in idle_info["topic_out"]
+    )
 
     ik_run = _make_ik(_single_arm_descriptor())
     run_info = ik_run.dispatch("ik", {"action": "info"})
@@ -805,7 +808,7 @@ def test_armnavi_canvas_schema_pixel_bbox_auto_approach_and_auto_arm():
     card = ArmNaviPlugin({}, executor=None)
     tool = card.get_tools()[0]
     in_formats = [p["format"] for p in tool["topic_in"]]
-    assert in_formats == ["data/json", "image/jpeg", "image/depth-zlib"]
+    assert in_formats == ["data/json", "image/jpeg", "image/depth-zlib", "state/eef"]
     assert tool["inputSchema"]["properties"]["approach_mode"]["enum"][0] == "auto"
     assert tool["inputSchema"]["properties"]["arm"]["default"] == "auto"
 

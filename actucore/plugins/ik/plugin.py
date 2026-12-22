@@ -504,8 +504,8 @@ class IKPlugin:
                 },
                 {
                     "topic": self._pose_topic,
-                    "format": "data/json",
-                    "desc": "当前末端位姿与可达范围摘要（FK）",
+                    "format": "state/eef",
+                    "desc": "当前末端位姿与可达范围摘要（FK，连接 armnavi 的 state/eef 端口）",
                 },
             ],
             "topic_in": [
@@ -1124,7 +1124,7 @@ class IKPlugin:
                 "pose_topic": self._pose_topic,
                 "topic_out": [
                     {"topic": self._topic, "format": "control/joint"},
-                    {"topic": self._pose_topic, "format": "data/json"},
+                    {"topic": self._pose_topic, "format": "state/eef"},
                 ],
                 "control_interface": self._upstream_control_interface(solver, solvers_copy),
                 "rate_hz": self._rate_hz,

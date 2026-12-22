@@ -371,9 +371,10 @@ class ArmNaviPlugin:
                 },
             ],
             "topic_in": [
-                {"format": "data/json", "desc": "vop 检测结果与 ik 末端位姿反馈（eef_pose）"},
+                {"format": "data/json", "desc": "vop 目标检测结果（必需）"},
                 {"format": "image/jpeg", "desc": "原始相机画面（可选，用于 /view 调试叠加图）"},
                 {"format": "image/depth-zlib", "desc": "对齐深度图（uint16 mm zlib，附带内参与动态外参）"},
+                {"format": "state/eef", "desc": "机械臂末端位姿反馈（连接 ik 的 state/eef 输出，实时闭环跟踪）"},
             ],
         }]
 
@@ -1137,7 +1138,7 @@ class ArmNaviPlugin:
         if not self._binding.get("depth_map"):
             out.append("未接深度图输入 —— 无法反投影目标 3D 坐标")
         if not self._binding.get("eef_state"):
-            out.append("未接末端位姿反馈输入（ik/eef_pose 或 state/joint）—— 无法闭环控制机械臂")
+            out.append("未接末端位姿反馈输入（state/eef）—— 无法闭环控制机械臂")
         out.extend(self._limit_notes)
         out.extend(self._camera_notes)
         out.extend(self._profile_notes)
@@ -1171,7 +1172,7 @@ class ArmNaviPlugin:
             return "depth_map"
         if fmt == "image/jpeg" or low.endswith(("/rgb", "/image", "/color", "/camera/main")):
             return "image"
-        if fmt == "state/joint" or low.endswith(("/eef_pose", "/servo_eef/state", "/joint_state", "/joints")):
+        if fmt in ("state/eef", "state/joint") or low.endswith(("/eef_pose", "/servo_eef/state", "/joint_state", "/joints")):
             return "eef_state"
         if low.endswith(("/objects", "/vop")):
             return "objects"

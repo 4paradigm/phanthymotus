@@ -170,7 +170,7 @@ def test_feedback_control_cycle_starts_ik_before_armnavi_and_arm_servo():
         {**conn('depth', 'armnavi', '/cam/depth'), 'format': 'image/depth-zlib'},
         {**conn('joints', 'ik', '/joints'), 'format': 'sensor/skeleton'},
         {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
-        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'data/json'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'state/eef'},
         {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
     ]
     ordered, cyclic = order_cards_by_dependency(cards, conns)

@@ -128,7 +128,7 @@ def test_start_project_forwards_standalone_hand_eef_profile_only_to_control_eef_
 
 def test_start_project_closed_loop_armnavi_ik_receives_live_frame_and_eef_profile(monkeypatch):
     """Even when `armnavi` appears before `ik` in canvas layout, the feedback cycle
-    `armnavi --control/eef--> ik` + `ik --data/json--> armnavi` starts `ik` first
+    `armnavi --control/eef--> ik` + `ik --state/eef--> armnavi` starts `ik` first
     so `armnavi` sees `ik`'s live post-start `torso_link` control_interface."""
     starts = {}
     start_order = []
@@ -143,7 +143,7 @@ def test_start_project_closed_loop_armnavi_ik_receives_live_frame_and_eef_profil
         ARMNAVI: [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}],
         IK: [
             {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
-            {'topic': '/actucore/ik/eef_pose', 'format': 'data/json'},
+            {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
         ],
         SERVO: [],
         HAND: [],
@@ -220,7 +220,7 @@ def test_start_project_closed_loop_armnavi_ik_receives_live_frame_and_eef_profil
             _conn(JOINTS, IK, 'sensor/skeleton', '/robot/joints'),
             _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
             {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
-             'toPortIdx': '0', 'format': 'data/json', 'fromTopic': '/actucore/ik/eef_pose'},
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
             _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
         ],
     }

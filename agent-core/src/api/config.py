@@ -174,7 +174,7 @@ def _order_feedback_cycle(remaining, connections):
     """Order cyclic cards so closed-loop control consumers start before producers.
 
     A visual-servoing feedback loop (`armnavi --control/eef--> ik` paired with
-    `ik --data/json--> armnavi`, or `vla --control/eef--> servo_eef` paired with
+    `ik --state/eef--> armnavi`, or `vla --control/eef--> servo_eef` paired with
     `servo_eef --state/joint--> vla`) has no acyclic topological order, yet the
     control consumer (`ik` / `servo_eef`) must start first: its live `info()`
     publishes both the resolved reference `frame` / workspace `control_interface`
