@@ -444,7 +444,7 @@ class IKPlugin:
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "move_to / move_by / execute_sequence 是否等待轨迹下发完成后再返回（默认 true，防止连续调用中途互相打断；双臂并发或流式控制可传 false）",
+                        "description": "move_to / move_by / move_arc / move_joints / execute_sequence 是否等待轨迹下发完成后再返回（默认 true，防止连续调用中途互相打断；双臂并发或流式控制可传 false）",
                     },
                     "input_topic": {"type": "string"},
                     "input_topics": {
@@ -457,8 +457,8 @@ class IKPlugin:
                 "required": ["action"],
                 "x-action-params": {
                     "get_pose": {
-                        "params": ["arm"],
-                        "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
+                        "params": ["arm", "joints"],
+                        "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）；传入 joints 可离线计算指定关节角的正向运动学",
                     },
                     "move_to": {
                         "params": ["pose", "arm", "arms", "mode", "elbow_pose", "sync_duration", "wait"],

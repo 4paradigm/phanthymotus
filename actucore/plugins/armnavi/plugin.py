@@ -267,10 +267,11 @@ class ArmNaviPlugin:
             "type": "processor",
             "multiInstance": False,
             "description": (
-                "通用机械臂 3D 视觉抵近与对准卡片：消费目标检测（vop）与对齐深度图，"
-                "按当前末端执行器配置（eef_profile 的 TCP 偏移与接近模式）实时求解安全抵近位姿，"
-                "输出标准 control/eef 指令流到 ik 或 servo_eef 卡片；抵近完成后由手/夹爪驱动"
-                "完成抓握与保持，或结合 align_and_insert 做精细推进、retreat 做安全抬升。"
+                "通用机械臂 3D 视觉抵近与抓取编排卡片：消费目标检测（vop）与对齐深度图，"
+                "自动识别桌面高度/桌沿与非目标障碍物，按末端执行器配置（eef_profile 的 TCP 偏移与接近模式）"
+                "实时求解无碰撞抵近位姿并输出 control/eef 到 ik 或 servo_eef；"
+                "直连 eef_grasp 的 control/grasp 与 state/grasp 后可用 pick 一键完成抵近→预张手→推进→抓握→抬升，"
+                "也可分步调用 approach / align_and_insert / retreat。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -296,7 +297,7 @@ class ArmNaviPlugin:
                     "target": {
                         "type": "string",
                         "description": (
-                            "要抵近的目标物体名称或 list_visible_objects 返回的 key（如 cup#white）"
+                            "目标物体名称或 list_visible_objects 返回的 key（如 bottle#bright muted cyan，用于 approach / pick）"
                         ),
                     },
                     "arm": {
@@ -306,7 +307,7 @@ class ArmNaviPlugin:
                     },
                     "standoff_m": {
                         "type": "number",
-                        "description": "本次抵近的 TCP 安全余量（米），不填则沿用当前 eef_profile",
+                        "description": "本次抵近的 TCP 安全余量（米），不填则沿用当前 eef_profile（带手指末端自动保护下限 >= finger_length + 0.015m）",
                     },
                     "approach_mode": {
                         "type": "string",
@@ -345,6 +346,7 @@ class ArmNaviPlugin:
                     "direction": {
                         "type": "string",
                         "enum": ["up", "axial"],
+                        "default": "up",
                         "description": "retreat 方向：up（垂直向上，默认）或 axial（沿 -Z_tcp 轴向退回）",
                     },
                     "retreat_m": {
@@ -353,11 +355,15 @@ class ArmNaviPlugin:
                     },
                     "grasp_type": {
                         "type": "string",
-                        "description": "pick 透传给末端抓取卡的抓取手型提示（如 auto / power / pinch / wide）",
+                        "enum": ["auto", "power", "pinch", "wide", "support"],
+                        "default": "auto",
+                        "description": "pick 透传给末端抓取卡的手型：auto（按目标宽度自动选）/ power / pinch / wide / support",
                     },
                     "force_level": {
                         "type": "string",
-                        "description": "pick 透传给末端抓取卡的力度档位（gentle / medium / firm）",
+                        "enum": ["gentle", "medium", "firm"],
+                        "default": "medium",
+                        "description": "pick 透传给末端抓取卡的力度档位：gentle（轻柔）/ medium（适中）/ firm（紧握）",
                     },
                     "control_interface": {"type": "object"},
                     "camera_info": {"type": "object"},
@@ -403,6 +409,7 @@ class ArmNaviPlugin:
                     "stop_motion": {"params": [], "description": "立即停止当前机械臂抵近/推进运动并保持"},
                     "pause": {"params": [], "description": "暂停当前运动，保留任务"},
                     "resume": {"params": [], "description": "恢复已暂停的运动"},
+                    "info": {"params": [], "description": "查询当前运行状态、跟踪目标、深度桌面/障碍物、eef_profile 与降级告警"},
                 },
                 "x-completion": {
                     "actions": ["approach", "align_and_insert", "retreat", "pick"],
@@ -906,6 +913,11 @@ class ArmNaviPlugin:
         raw = args.get("profile")
         if raw is None:
             return self._error("set_profile 需要 profile 参数（预设名或 motus.eef_profile/1 字典）")
+        if isinstance(raw, str) and raw.strip().startswith("{"):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return self._error(f"profile JSON 解析失败：{exc}")
         try:
             new_profile = profile_mod.parse_profile(raw, base=self._profile, default_source="action_override")
         except profile_mod.ProfileError as exc:
@@ -1050,6 +1062,11 @@ class ArmNaviPlugin:
             return self._error(f"insert_depth_m 必须为非负有限数值，收到 {raw_depth!r}")
 
         raw_off = args.get("offset_tcp")
+        if isinstance(raw_off, str) and raw_off.strip().startswith("["):
+            try:
+                raw_off = json.loads(raw_off)
+            except json.JSONDecodeError:
+                pass
         if raw_off is None:
             offset_tcp = (0.0, 0.0, 0.0)
         elif isinstance(raw_off, (list, tuple)) and len(raw_off) == 3 and geom_mod.is_finite_seq(raw_off):
@@ -1058,6 +1075,11 @@ class ArmNaviPlugin:
             return self._error(f"offset_tcp 必须是 3 维有限数组 [dx, dy, dz]，收到 {raw_off!r}")
 
         raw_rot = args.get("rot_tcp")
+        if isinstance(raw_rot, str) and raw_rot.strip().startswith("["):
+            try:
+                raw_rot = json.loads(raw_rot)
+            except json.JSONDecodeError:
+                pass
         if raw_rot is None:
             rot_tcp = (0.0, 0.0, 0.0)
         elif isinstance(raw_rot, (list, tuple)) and len(raw_rot) == 3 and geom_mod.is_finite_seq(raw_rot):

@@ -1397,7 +1397,9 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
         if (!enumVals.length) return '';  // hide field entirely if no options left
         const titles = Object.fromEntries((def.oneOf || []).map(o => [o.const, o.title || o.const]));
         const opts = enumVals.map(v => `<option value="${_esc(v)}">${_esc(titles[v] || v)}</option>`).join('');
-        inputHtml = `<select class="canvas-field-input" data-key="${_esc(key)}">${opts}</select>`;
+        const desc = key === 'action' ? '' : (def.description || '');
+        inputHtml = `<select class="canvas-field-input" data-key="${_esc(key)}">${opts}</select>`
+          + (desc ? `<div class="canvas-field-help">${_esc(desc)}</div>` : '');
       } else if (def.format === 'file') {
         const accept = def.accept || '*/*';
         const uploadDir = def.uploadDir || '';
@@ -2940,14 +2942,28 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
   btn.disabled = true;
   btn.textContent = '执行中…';
 
+  const _mcp = _allMcps.find(m => m.id === mcpId);
+  const _toolObj = _mcp?.tools?.find(t => (typeof t === 'string' ? t : t.name) === toolName);
+  const _schemaProps = (typeof _toolObj === 'object' ? _toolObj.inputSchema : null)?.properties || {};
+
   const args = {};
   el.querySelectorAll('.canvas-field-input').forEach(input => {
+    const fieldEl = input.closest('.canvas-field');
+    if (fieldEl && fieldEl.style.display === 'none') return;
     const key = input.dataset.key;
     const val = input.value.trim();
     if (val !== '') {
+      const propDef = _schemaProps[key] || {};
+      const propTypes = Array.isArray(propDef.type) ? propDef.type : [propDef.type];
       if (input.type === 'number') args[key] = Number(val);
       else if (val === 'true') args[key] = true;
       else if (val === 'false') args[key] = false;
+      else if (
+        (val.startsWith('[') || val.startsWith('{'))
+        && (!propDef.type || propTypes.includes('array') || propTypes.includes('object'))
+      ) {
+        try { args[key] = JSON.parse(val); } catch { args[key] = val; }
+      }
       else args[key] = val;
     }
   });
@@ -2958,9 +2974,6 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
   // Auto-inject resolved topics from connected ports (based on schema, not DOM fields)
   const inPorts = [...el.querySelectorAll('.canvas-port.in')];
   const outPorts = [...el.querySelectorAll('.canvas-port.out')];
-  const _mcp = _allMcps.find(m => m.id === mcpId);
-  const _toolObj = _mcp?.tools?.find(t => (typeof t === 'string' ? t : t.name) === toolName);
-  const _schemaProps = (typeof _toolObj === 'object' ? _toolObj.inputSchema : null)?.properties || {};
   let inIdx = 0, outIdx = 0;
   for (const key of Object.keys(_schemaProps)) {
     if (args[key]) continue;
