@@ -1,0 +1,306 @@
+"""IK 求解器与连续性轨迹模块的离线单元测试（零 ROS 依赖）。"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from plugins.ik.solver import (
+    IKSolver,
+    KinematicsError,
+    interpolate_se3,
+    pose_distance,
+)
+from plugins.ik.trajectory import (
+    StreamTracker,
+    solve_point_path,
+    solve_sequence,
+)
+
+# 7-DoF 通用冗余机械臂（含 1 个前置 waist 关节，用于测试 extra_joints 与单臂/冗余臂场景）
+SEVEN_DOF_URDF = """<?xml version="1.0"?>
+<robot name="test_arm7">
+  <link name="base_link"/>
+  <link name="torso_link"/>
+  <link name="link1"/>
+  <link name="link2"/>
+  <link name="link3"/>
+  <link name="link4"/>
+  <link name="link5"/>
+  <link name="link6"/>
+  <link name="link7"/>
+  <link name="ee_link"/>
+
+  <joint name="waist_yaw" type="revolute">
+    <parent link="base_link"/>
+    <child link="torso_link"/>
+    <origin xyz="0 0 0.10" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5"/>
+  </joint>
+  <joint name="j1" type="revolute">
+    <parent link="torso_link"/>
+    <child link="link1"/>
+    <origin xyz="0 0 0.20" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="link1"/>
+    <child link="link2"/>
+    <origin xyz="0 0 0.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2"/>
+  </joint>
+  <joint name="j3" type="revolute">
+    <parent link="link2"/>
+    <child link="link3"/>
+    <origin xyz="0 0 0.30" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8"/>
+  </joint>
+  <joint name="j4" type="revolute">
+    <parent link="link3"/>
+    <child link="link4"/>
+    <origin xyz="0 0 0.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.4" upper="2.4"/>
+  </joint>
+  <joint name="j5" type="revolute">
+    <parent link="link4"/>
+    <child link="link5"/>
+    <origin xyz="0 0 0.28" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8"/>
+  </joint>
+  <joint name="j6" type="revolute">
+    <parent link="link5"/>
+    <child link="link6"/>
+    <origin xyz="0 0 0.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2"/>
+  </joint>
+  <joint name="j7" type="revolute">
+    <parent link="link6"/>
+    <child link="link7"/>
+    <origin xyz="0 0 0.12" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14"/>
+  </joint>
+  <joint name="ee_fixed" type="fixed">
+    <parent link="link7"/>
+    <child link="ee_link"/>
+    <origin xyz="0 0 0.08" rpy="0 0 0"/>
+  </joint>
+</robot>
+"""
+
+ARM_JOINTS = ["j1", "j2", "j3", "j4", "j5", "j6", "j7"]
+
+
+def _make_solver(**kwargs) -> IKSolver:
+    return IKSolver(
+        urdf_xml=SEVEN_DOF_URDF,
+        base_link="base_link",
+        tip_link="ee_link",
+        joint_names=ARM_JOINTS,
+        **kwargs,
+    )
+
+
+def test_single_point_fk_ik_roundtrip():
+    solver = _make_solver()
+    q_true = [0.25, 0.45, -0.30, 0.85, 0.20, -0.50, 0.40]
+    target_pose = solver.forward(q_true)
+
+    seed = [v + 0.08 for v in q_true]
+    res = solver.solve(target_pose, seed)
+    assert res.converged
+    assert res.position_error_m < 1e-3
+    assert res.rotation_error_rad < 1e-3
+
+    reached = solver.forward(res.joints)
+    pos_d, rot_d = pose_distance(target_pose, reached)
+    assert pos_d < 1e-3
+    assert rot_d < 1e-3
+
+
+def test_extra_joints_affect_fk_and_ik():
+    solver = _make_solver()
+    q_ref = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.2]
+    pose_zero_waist = solver.forward(q_ref, extra_joints={"waist_yaw": 0.0})
+    pose_turned_waist = solver.forward(q_ref, extra_joints={"waist_yaw": 0.4})
+    pos_diff, rot_diff = pose_distance(pose_zero_waist, pose_turned_waist)
+    assert pos_diff > 0.05 or rot_diff > 0.3
+
+    res = solver.solve(pose_turned_waist, [v + 0.05 for v in q_ref], extra_joints={"waist_yaw": 0.4})
+    assert res.converged
+    assert res.position_error_m < 1e-3
+    assert res.rotation_error_rad < 1e-3
+
+
+def test_invalid_quaternion_and_xxe_rejected():
+    solver = _make_solver()
+    with pytest.raises(KinematicsError):
+        solver.solve([0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], [0.0] * 7)
+    with pytest.raises(KinematicsError):
+        solver.solve([0.3, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0], [0.0] * 7)
+    with pytest.raises(KinematicsError):
+        IKSolver(
+            urdf_xml="<!DOCTYPE foo><robot name='x'><link name='a'/></robot>",
+            tip_link="a",
+        )
+
+
+def test_point_path_interpolates_smoothly_for_large_move():
+    solver = _make_solver()
+    q_start = [0.1, 0.4, -0.2, 0.7, 0.1, -0.3, 0.0]
+    q_goal = [-0.4, 0.6, 0.3, 1.0, -0.2, -0.5, 0.6]
+    target_pose = solver.forward(q_goal)
+
+    seq = solve_point_path(
+        solver,
+        target_pose,
+        q_start,
+        max_pos_step=0.02,
+        max_rot_step=0.08,
+        max_joint_jump=0.25,
+        rate_hz=30.0,
+        max_velocity=[1.2] * 7,
+    )
+    assert seq.ok, seq.reason
+    assert len(seq.trajectory) > 5
+    assert seq.max_position_error_m < 1e-3
+    assert seq.max_rotation_error_rad < 1e-3
+    assert seq.max_joint_step_rad <= 0.25
+
+    # 验证定频轨迹相邻拍满足速度上限
+    max_allowed_tick = 1.2 / 30.0 + 1e-6
+    for a, b in zip(seq.trajectory[:-1], seq.trajectory[1:]):
+        assert max(abs(x - y) for x, y in zip(a, b)) <= max_allowed_tick
+
+    # 验证终点确实到达目标位姿
+    pos_d, rot_d = pose_distance(target_pose, solver.forward(seq.trajectory[-1]))
+    assert pos_d < 1e-3
+    assert rot_d < 1e-3
+
+
+def test_sequence_ik_continuity_with_quaternion_sign_flip():
+    solver = _make_solver()
+    q0 = [0.2, 0.5, -0.2, 0.9, 0.1, -0.4, 0.1]
+    p0 = solver.forward(q0)
+
+    # 在工作空间内构造一条带圆弧平移与姿态翻转符号（-q）的末端序列
+    poses = []
+    for k in range(1, 13):
+        theta = 2.0 * math.pi * k / 12.0
+        px = p0[0] + 0.06 * (math.cos(theta) - 1.0)
+        py = p0[1] + 0.06 * math.sin(theta)
+        pz = p0[2] + 0.03 * math.sin(theta)
+        quat = np.array(p0[3:7], dtype=np.float64)
+        # 故意在奇数帧取反四元数（双覆盖等价姿态），验证不会导致 360° 翻转跳变
+        if k % 2 == 1:
+            quat = -quat
+        poses.append((px, py, pz, float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])))
+
+    seq = solve_sequence(
+        solver,
+        poses,
+        q0,
+        max_pos_step=0.015,
+        max_rot_step=0.08,
+        max_joint_jump=0.25,
+        rate_hz=30.0,
+        max_velocity=[1.5] * 7,
+    )
+    assert seq.ok, seq.reason
+    assert seq.max_position_error_m < 1e-3
+    assert seq.max_rotation_error_rad < 1e-3
+    assert seq.max_joint_step_rad <= 0.25
+
+    # 验证重采样后的每一步关节变化都严格连续
+    for a, b in zip(seq.trajectory[:-1], seq.trajectory[1:]):
+        assert max(abs(x - y) for x, y in zip(a, b)) <= 1.5 / 30.0 + 1e-6
+
+
+def test_sequence_ik_fails_closed_on_unreachable_waypoint():
+    solver = _make_solver()
+    q0 = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
+    p0 = solver.forward(q0)
+    unreachable = (p0[0] + 3.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6])
+
+    seq = solve_sequence(solver, [p0, unreachable], q0)
+    assert not seq.ok
+    assert seq.failed_index == 1
+    assert seq.trajectory == ()
+
+
+def test_stream_tracker_continuity_reanchor_and_fail_closed():
+    solver = _make_solver()
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    p0 = solver.forward(q0)
+    tracker = StreamTracker(
+        solver,
+        max_pos_step=0.02,
+        max_rot_step=0.08,
+        max_joint_jump=0.25,
+        max_delta_per_step=[0.08] * 7,
+        anchor_drift=0.15,
+    )
+
+    # 1. 连续小步跟踪
+    p1 = (p0[0] + 0.03, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6])
+    q1, err1 = tracker.step(p1, q0)
+    assert q1 is not None and err1 == ""
+    assert max(abs(a - b) for a, b in zip(q1, q0)) <= 0.08 + 1e-9
+
+    # 2. 不可达点应返回 None（静默保持）
+    bad_pose = (p0[0] + 4.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6])
+    q_bad, err_bad = tracker.step(bad_pose, q1)
+    assert q_bad is None and err_bad != ""
+
+
+def test_interpolate_se3_respects_step_bounds():
+    p0 = (0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0)
+    # 绕 z 轴转 90°
+    p1 = (0.10, 0.0, 0.5, 0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4))
+    pts = interpolate_se3(p0, p1, max_pos_step=0.02, max_rot_step=0.1, include_start=True)
+    assert len(pts) >= 16
+    for a, b in zip(pts[:-1], pts[1:]):
+        dp, dr = pose_distance(a, b)
+        assert dp <= 0.02 + 1e-6
+        assert dr <= 0.1 + 1e-6
+
+
+def test_realman_rm75_urdf_if_present():
+    """若同级工作区存在 RM75 URDF，额外验证真实机械臂模型的单点与序列连续 IK。"""
+    import os
+    env_path = os.environ.get("RM75_URDF_PATH", "")
+    rm75_urdf = Path(env_path) if env_path else (
+        Path(__file__).resolve().parents[3]
+        / "unified-odom-driver/realman/rm75_6f_v/resource/rm75_6f_v.urdf"
+    )
+    if not rm75_urdf.is_file():
+        pytest.skip("local RM75 URDF not present")
+
+    solver = IKSolver(
+        urdf_path=str(rm75_urdf),
+        base_link="base_link",
+        tip_link="tool0",
+        joint_names=[f"joint_{i}" for i in range(1, 8)],
+    )
+    q0 = [0.0, 0.5, 0.0, 1.0, 0.0, -0.5, 0.0]
+    p0 = solver.forward(q0)
+    poses = [
+        (p0[0] + 0.04 * math.sin(2 * math.pi * k / 10),
+         p0[1] + 0.04 * (1 - math.cos(2 * math.pi * k / 10)),
+         p0[2], p0[3], p0[4], p0[5], p0[6])
+        for k in range(1, 11)
+    ]
+    seq = solve_sequence(solver, poses, q0, rate_hz=30.0, max_velocity=[1.0] * 7)
+    assert seq.ok, seq.reason
+    assert seq.max_position_error_m < 1e-3
+    assert seq.max_rotation_error_rad < 1e-3

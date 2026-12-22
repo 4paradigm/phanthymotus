@@ -1,0 +1,333 @@
+"""单点插值、批量序列连续 IK 与在线流式连续跟踪（纯计算，无 ROS 依赖）。
+
+连续性四道保障：
+1. 四元数双覆盖对齐（保证相邻姿态点积 >= 0，不绕 360° 翻转）
+2. SE(3) 自适应细分（相邻位姿间距大于阈值时按位置线性 + 姿态 SLERP 插入过渡点）
+3. Warm-Start 链式播种 + 在线实测锚定（锁定单一运动学解支，不跳变不漂移）
+4. 关节跳变硬门禁 + 限速定频重采样（任意一点残差超限或发生分支跳变立即 fail-closed）
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from .solver import (
+    IKSolver,
+    KinematicsError,
+    interpolate_se3,
+    validate_pose,
+)
+
+DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm)
+DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg)
+DEFAULT_MAX_JOINT_JUMP = 0.25     # rad / 单步允许的最大关节跳变
+DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定
+
+
+@dataclass(frozen=True)
+class SequenceResult:
+    ok: bool
+    waypoints: tuple[tuple[float, ...], ...]   # 解出的原始/细分关节序列
+    trajectory: tuple[tuple[float, ...], ...]  # 按 rate_hz & max_velocity 重采样后的定频关节轨迹
+    max_position_error_m: float
+    max_rotation_error_rad: float
+    max_joint_step_rad: float
+    failed_index: int | None = None
+    reason: str = ""
+
+
+def _max_abs_diff(a, b) -> float:
+    return max((abs(float(x) - float(y)) for x, y in zip(a, b)), default=0.0)
+
+
+def resample_joint_trajectory(
+    joint_path: list[tuple[float, ...]],
+    *,
+    rate_hz: float,
+    max_velocity: list[float] | tuple[float, ...],
+) -> list[tuple[float, ...]]:
+    """按各关节最大速度和目标控制频率，对连续关节路径做定频线性重采样。
+
+    保证相邻两个下发拍之间，每个关节的增量严格不超过 max_velocity[i] / rate_hz。
+    """
+    if not joint_path:
+        return []
+    if len(joint_path) == 1 or rate_hz <= 0:
+        return list(joint_path)
+
+    dt = 1.0 / float(rate_hz)
+    vel = [max(1e-6, float(v)) for v in max_velocity]
+    out: list[tuple[float, ...]] = [tuple(float(v) for v in joint_path[0])]
+
+    for prev, nxt in zip(joint_path[:-1], joint_path[1:]):
+        seg_time = max(
+            abs(float(b) - float(a)) / v
+            for a, b, v in zip(prev, nxt, vel)
+        )
+        steps = max(1, int(math.ceil(seg_time / dt)))
+        for k in range(1, steps + 1):
+            alpha = k / steps
+            out.append(tuple(
+                float((1.0 - alpha) * a + alpha * b)
+                for a, b in zip(prev, nxt)
+            ))
+    return out
+
+
+def solve_point_path(
+    solver: IKSolver,
+    target_pose,
+    seed_joints,
+    *,
+    max_pos_step: float = DEFAULT_MAX_POS_STEP,
+    max_rot_step: float = DEFAULT_MAX_ROT_STEP,
+    max_joint_jump: float = DEFAULT_MAX_JOINT_JUMP,
+    rate_hz: float = 30.0,
+    max_velocity: list[float] | tuple[float, ...] | None = None,
+    extra_joints: dict[str, float] | None = None,
+) -> SequenceResult:
+    """单点目标：从当前关节角对应的末端位姿出发，SE(3) 细分链式求解到目标位姿。"""
+    start_pose = solver.forward(seed_joints, extra_joints=extra_joints)
+    target = validate_pose(target_pose)
+    return solve_sequence(
+        solver,
+        [start_pose, target],
+        seed_joints,
+        max_pos_step=max_pos_step,
+        max_rot_step=max_rot_step,
+        max_joint_jump=max_joint_jump,
+        rate_hz=rate_hz,
+        max_velocity=max_velocity,
+        extra_joints=extra_joints,
+        connect_from_current=False,
+    )
+
+
+def solve_sequence(
+    solver: IKSolver,
+    poses: list,
+    seed_joints,
+    *,
+    max_pos_step: float = DEFAULT_MAX_POS_STEP,
+    max_rot_step: float = DEFAULT_MAX_ROT_STEP,
+    max_joint_jump: float = DEFAULT_MAX_JOINT_JUMP,
+    rate_hz: float = 30.0,
+    max_velocity: list[float] | tuple[float, ...] | None = None,
+    extra_joints: dict[str, float] | None = None,
+    connect_from_current: bool = True,
+) -> SequenceResult:
+    """批量末端位姿序列的连续 IK 求解（fail-closed）。
+
+    - `connect_from_current=True` 时，先从当前末端位姿平滑过渡到序列第 0 点，
+      避免起点远离当前构型时第一步就发生跳变。
+    - 任意一个 waypoint 不收敛或超过 `max_joint_jump`，立即中止并返回失败索引。
+    """
+    if not isinstance(poses, (list, tuple)) or not poses:
+        return SequenceResult(
+            ok=False, waypoints=(), trajectory=(),
+            max_position_error_m=0.0, max_rotation_error_rad=0.0,
+            max_joint_step_rad=0.0, failed_index=0,
+            reason="位姿序列不能为空",
+        )
+
+    validated = []
+    for idx, pose in enumerate(poses):
+        try:
+            validated.append(validate_pose(pose))
+        except KinematicsError as exc:
+            return SequenceResult(
+                ok=False, waypoints=(), trajectory=(),
+                max_position_error_m=0.0, max_rotation_error_rad=0.0,
+                max_joint_step_rad=0.0, failed_index=idx,
+                reason=f"第 {idx} 个位姿无效：{exc}",
+            )
+
+    prev_q = tuple(float(v) for v in seed_joints)
+    q_nominal = prev_q
+    current_pose = solver.forward(prev_q, extra_joints=extra_joints)
+
+    solved_waypoints: list[tuple[float, ...]] = [prev_q]
+    max_pos_err = 0.0
+    max_rot_err = 0.0
+    max_step = 0.0
+
+    # 构建 (所属原始 waypoint 下标, 起点位姿, 终点位姿) 段列表
+    segments: list[tuple[int, tuple[float, ...], tuple[float, ...]]] = []
+    if connect_from_current:
+        segments.append((0, current_pose, validated[0]))
+    else:
+        # 第 0 点直接从 seed 求解
+        res0 = solver.solve(validated[0], prev_q, extra_joints=extra_joints, q_nominal=q_nominal)
+        if not res0.converged:
+            return SequenceResult(
+                ok=False, waypoints=(), trajectory=(),
+                max_position_error_m=res0.position_error_m,
+                max_rotation_error_rad=res0.rotation_error_rad,
+                max_joint_step_rad=0.0, failed_index=0,
+                reason=(f"第 0 个位姿未收敛（位置残差 {res0.position_error_m * 1000:.2f} mm，"
+                        f"姿态残差 {res0.rotation_error_rad:.4f} rad）"),
+            )
+        jump0 = _max_abs_diff(res0.joints, prev_q)
+        if jump0 > max_joint_jump:
+            return SequenceResult(
+                ok=False, waypoints=(), trajectory=(),
+                max_position_error_m=res0.position_error_m,
+                max_rotation_error_rad=res0.rotation_error_rad,
+                max_joint_step_rad=jump0, failed_index=0,
+                reason=f"第 0 个位姿触发关节跳变门禁（{jump0:.3f} rad > {max_joint_jump:.3f} rad）",
+            )
+        prev_q = res0.joints
+        solved_waypoints = [prev_q]
+        max_pos_err = max(max_pos_err, res0.position_error_m)
+        max_rot_err = max(max_rot_err, res0.rotation_error_rad)
+        max_step = max(max_step, jump0)
+
+    for idx in range(len(validated) - 1):
+        segments.append((idx + 1, validated[idx], validated[idx + 1]))
+
+    for wp_idx, pose_a, pose_b in segments:
+        sub_poses = interpolate_se3(
+            pose_a, pose_b,
+            max_pos_step=max_pos_step,
+            max_rot_step=max_rot_step,
+            include_start=False,
+        )
+        for sub_pose in sub_poses:
+            res = solver.solve(
+                sub_pose, prev_q,
+                extra_joints=extra_joints,
+                q_nominal=q_nominal,
+            )
+            if not res.converged:
+                return SequenceResult(
+                    ok=False, waypoints=(), trajectory=(),
+                    max_position_error_m=max(max_pos_err, res.position_error_m),
+                    max_rotation_error_rad=max(max_rot_err, res.rotation_error_rad),
+                    max_joint_step_rad=max_step,
+                    failed_index=wp_idx,
+                    reason=(f"第 {wp_idx} 个位姿段求解未收敛（位置残差 "
+                            f"{res.position_error_m * 1000:.2f} mm，"
+                            f"姿态残差 {res.rotation_error_rad:.4f} rad）"),
+                )
+            jump = _max_abs_diff(res.joints, prev_q)
+            if jump > max_joint_jump:
+                return SequenceResult(
+                    ok=False, waypoints=(), trajectory=(),
+                    max_position_error_m=max(max_pos_err, res.position_error_m),
+                    max_rotation_error_rad=max(max_rot_err, res.rotation_error_rad),
+                    max_joint_step_rad=jump,
+                    failed_index=wp_idx,
+                    reason=(f"第 {wp_idx} 个位姿段发生关节分支跳变"
+                            f"（{jump:.3f} rad > 上限 {max_joint_jump:.3f} rad）"),
+                )
+            prev_q = res.joints
+            solved_waypoints.append(prev_q)
+            max_pos_err = max(max_pos_err, res.position_error_m)
+            max_rot_err = max(max_rot_err, res.rotation_error_rad)
+            max_step = max(max_step, jump)
+
+    vel = max_velocity if max_velocity is not None else [1.0] * solver.dof
+    traj = resample_joint_trajectory(solved_waypoints, rate_hz=rate_hz, max_velocity=vel)
+    return SequenceResult(
+        ok=True,
+        waypoints=tuple(solved_waypoints),
+        trajectory=tuple(traj),
+        max_position_error_m=max_pos_err,
+        max_rotation_error_rad=max_rot_err,
+        max_joint_step_rad=max_step,
+    )
+
+
+class StreamTracker:
+    """在线流式末端位姿连续 IK 跟踪器（用于 control/eef 实时流）。"""
+
+    def __init__(
+        self,
+        solver: IKSolver,
+        *,
+        max_pos_step: float = DEFAULT_MAX_POS_STEP,
+        max_rot_step: float = DEFAULT_MAX_ROT_STEP,
+        max_joint_jump: float = DEFAULT_MAX_JOINT_JUMP,
+        max_delta_per_step: list[float] | tuple[float, ...] | None = None,
+        anchor_drift: float = DEFAULT_ANCHOR_DRIFT,
+    ):
+        self._solver = solver
+        self._max_pos_step = float(max_pos_step)
+        self._max_rot_step = float(max_rot_step)
+        self._max_joint_jump = float(max_joint_jump)
+        self._max_delta = (
+            np.array([float(v) for v in max_delta_per_step], dtype=np.float64)
+            if max_delta_per_step is not None
+            else None
+        )
+        self._anchor_drift = float(anchor_drift)
+        self._last_q: tuple[float, ...] | None = None
+        self._nominal_q: tuple[float, ...] | None = None
+
+    def reset(self):
+        self._last_q = None
+        self._nominal_q = None
+
+    def step(
+        self,
+        target_pose,
+        measured_joints,
+        *,
+        extra_joints: dict[str, float] | None = None,
+    ) -> tuple[tuple[float, ...] | None, str]:
+        """解一拍实时末端位姿。成功返回 (joints, '')，失败返回 (None, reason)。"""
+        try:
+            target = validate_pose(target_pose)
+        except KinematicsError as exc:
+            return None, str(exc)
+
+        measured = tuple(float(v) for v in measured_joints)
+        if self._last_q is None:
+            seed = measured
+            self._nominal_q = measured
+        else:
+            # 实测与上一拍指令偏差过大时重新锚定回实测，防止开环积分漂移
+            if _max_abs_diff(measured, self._last_q) > self._anchor_drift:
+                seed = measured
+            else:
+                seed = self._last_q
+
+        cur_pose = self._solver.forward(seed, extra_joints=extra_joints)
+        sub_poses = interpolate_se3(
+            cur_pose, target,
+            max_pos_step=self._max_pos_step,
+            max_rot_step=self._max_rot_step,
+            include_start=False,
+        )
+
+        q = seed
+        for sub_pose in sub_poses:
+            res = self._solver.solve(
+                sub_pose, q,
+                extra_joints=extra_joints,
+                q_nominal=self._nominal_q,
+            )
+            if not res.converged:
+                return None, (
+                    f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
+                    f"姿态残差 {res.rotation_error_rad:.4f} rad）"
+                )
+            jump = _max_abs_diff(res.joints, q)
+            if jump > self._max_joint_jump:
+                return None, (
+                    f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
+                )
+            q = res.joints
+
+        # 按单拍最大允许步长做速率平滑限幅，对齐下游 ControlSink
+        if self._max_delta is not None:
+            prev_arr = np.array(seed, dtype=np.float64)
+            target_arr = np.array(q, dtype=np.float64)
+            delta = np.clip(target_arr - prev_arr, -self._max_delta, self._max_delta)
+            q = tuple(float(v) for v in (prev_arr + delta))
+
+        self._last_q = q
+        return q, ""

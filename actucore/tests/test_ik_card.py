@@ -1,0 +1,312 @@
+"""ActuCore IK 卡片契约、协商、多段 group 拼装与流式执行单元测试。"""
+
+from __future__ import annotations
+
+import json
+import types
+
+import pytest
+
+from plugins.ik import IKPlugin
+from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
+
+
+def _single_arm_descriptor(expected_hz: float = 30.0) -> dict:
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 7,
+        "joint_names": list(ARM_JOINTS),
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.8, -2.2, -2.8, -2.4, -2.8, -2.2, -3.14],
+            "upper": [2.8, 2.2, 2.8, 2.4, 2.8, 2.2, 3.14],
+            "max_velocity": [1.5] * 7,
+            "max_delta_per_step": [1.5 / expected_hz] * 7,
+        },
+        "frame": "base_link",
+        "rate": {
+            "max_hz": 50.0,
+            "expected_hz": expected_hz,
+            "watchdog_ms": 200,
+            "max_obs_age_ms": 300,
+        },
+        "force_torque": None,
+        "urdf_ref": "model",
+    }
+
+
+def _dual_arm_with_gripper_descriptor(expected_hz: float = 30.0) -> dict:
+    """模拟 G1 / Tron2 风格的混合向量（arm_l + gripper_l + arm_r + gripper_r）。"""
+    names = (
+        list(ARM_JOINTS)
+        + ["gripper_l"]
+        + [f"r_{n}" for n in ARM_JOINTS]
+        + ["gripper_r"]
+    )
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 16,
+        "joint_names": names,
+        "units": {"angle": "rad", "normalized": "0-1", "time": "s"},
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 7, "unit": "rad", "resource": "arm_l"},
+            {"name": "gripper_l", "offset": 7, "count": 1, "unit": "normalized", "resource": "gripper_l"},
+            {"name": "arm_r", "offset": 8, "count": 7, "unit": "rad", "resource": "arm_r"},
+            {"name": "gripper_r", "offset": 15, "count": 1, "unit": "normalized", "resource": "gripper_r"},
+        ],
+        "limits": {
+            "lower": [-2.8] * 7 + [0.0] + [-2.8] * 7 + [0.0],
+            "upper": [2.8] * 7 + [1.0] + [2.8] * 7 + [1.0],
+            "max_velocity": [1.5] * 7 + [2.0] + [1.5] * 7 + [2.0],
+            "max_delta_per_step": [1.5 / expected_hz] * 7 + [0.1] + [1.5 / expected_hz] * 7 + [0.1],
+        },
+        "frame": "base_link",
+        "rate": {
+            "max_hz": 50.0,
+            "expected_hz": expected_hz,
+            "watchdog_ms": 200,
+            "max_obs_age_ms": 300,
+        },
+        "force_torque": None,
+    }
+
+
+def _make_card(**cfg_overrides) -> IKPlugin:
+    cfg = {
+        "urdf_xml": SEVEN_DOF_URDF,
+        "tip_link": "ee_link",
+        "base_link": "base_link",
+        "topic": "/actucore/ik/cmd",
+    }
+    cfg.update(cfg_overrides)
+    return IKPlugin(cfg, executor=None)
+
+
+def test_card_schema_contract():
+    card = _make_card()
+    assert "_" not in card.PREFIX
+    tools = card.get_tools()
+    assert len(tools) == 1
+    tool = tools[0]
+    assert tool["name"] == "ik"
+    assert tool["type"] == "processor"
+    actions = tool["inputSchema"]["properties"]["action"]["enum"]
+    assert "info" in actions
+    assert "solve" in actions and "solve_sequence" in actions
+    assert "move_to" in actions and "execute_sequence" in actions
+    assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"] == "interrupt"
+    assert tool["topic_out"][0]["format"] == "control/joint"
+    assert tool["topic_out"][0]["topic"] == "/actucore/ik/cmd"
+    assert any(p["format"] == "state/joint" for p in tool["topic_in"])
+    assert any(p["format"] == "control/eef" for p in tool["topic_in"])
+
+
+def test_start_rejects_missing_or_wrong_descriptor_and_relative_topic():
+    card = _make_card()
+    res_no_desc = card.dispatch("ik", {"action": "start"})
+    assert res_no_desc["ok"] is False
+
+    twist_desc = _single_arm_descriptor()
+    twist_desc["mode"] = "twist"
+    res_twist = card.dispatch("ik", {"action": "start", "control_interface": twist_desc})
+    assert res_twist["ok"] is False
+    assert "twist" in res_twist["error"]
+
+    res_rel = card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(),
+        "input_topic": "relative/topic",
+    })
+    assert res_rel["ok"] is False
+    assert "绝对路径" in res_rel["error"]
+
+
+def test_offline_solve_and_solve_sequence_work_without_start():
+    card = _make_card(joint_names=ARM_JOINTS)
+    q_ref = [0.2, 0.5, -0.2, 0.9, 0.1, -0.4, 0.1]
+    solver = card._build_solver()
+    p0 = list(solver.forward(q_ref))
+    p1 = [p0[0] + 0.04, p0[1] - 0.02, p0[2], p0[3], p0[4], p0[5], p0[6]]
+
+    res_single = card.dispatch("ik", {"action": "solve", "pose": p0, "seed": [v + 0.03 for v in q_ref]})
+    assert res_single["ok"] is True
+    assert res_single["converged"] is True
+    assert len(res_single["joints"]) == 7
+
+    res_seq = card.dispatch("ik", {"action": "solve_sequence", "poses": [p0, p1], "seed": q_ref})
+    assert res_seq["ok"] is True
+    assert len(res_seq["trajectory"]) >= 2
+
+
+def test_move_to_and_execute_sequence_emit_motus_control_v1():
+    card = _make_card()
+    started = card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topics": ["/rm75/joint_state"],
+    })
+    assert started["state"] == "running"
+
+    # 没有实时关节状态时拒绝盲目 move_to
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    p0 = list(card._solver.forward(q0))
+    p1 = [p0[0] + 0.05, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    res_blind = card.dispatch("ik", {"action": "move_to", "pose": p1})
+    assert res_blind["ok"] is False
+
+    # 注入 state/joint 观测后再执行 move_to
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": q0,
+        "stamp_ms": 1700000000000,
+    })))
+    res_move = card.dispatch("ik", {"action": "move_to", "pose": p1})
+    assert res_move["ok"] is True
+    assert res_move["steps"] >= 2
+
+    cmds = []
+    while True:
+        cmd = card.next_command()
+        if cmd is None:
+            break
+        cmds.append(cmd)
+    assert len(cmds) == res_move["steps"]
+    assert cmds[0]["schema"] == "motus.control/1"
+    assert cmds[0]["mode"] == "joint_position"
+    assert cmds[0]["dof"] == 7
+    assert cmds[0]["source"] == "actucore:ik"
+    assert cmds[-1]["seq"] == len(cmds)
+
+    # interrupt 清空队列后不再发指令
+    card.dispatch("ik", {"action": "execute_sequence", "poses": [p0, p1]})
+    card.dispatch("ik", {"action": "interrupt"})
+    assert card.next_command() is None
+
+
+def test_multigroup_servo_preserves_non_ik_joints():
+    """复用双臂+夹爪 servo 卡片时，IK 只解选中 arm_group，其余槽位保持实测值。"""
+    card = _make_card(arm_group="arm_l")
+    started = card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _dual_arm_with_gripper_descriptor(30.0),
+    })
+    assert started["state"] == "running"
+    assert started["dof"] == 16
+    assert started["arm_group"] == "arm_l"
+
+    # 16 维实测状态：arm_l(0..6) + gripper_l(0.75) + arm_r(8..14) + gripper_r(0.25)
+    q_arm_l = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    q_arm_r = [0.3, -0.2, 0.4, 0.6, -0.1, 0.2, 0.5]
+    full_state = q_arm_l + [0.75] + q_arm_r + [0.25]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": full_state,
+        "stamp_ms": 1700000000100,
+    })))
+
+    p0 = list(card._solver.forward(q_arm_l))
+    p1 = [p0[0] + 0.03, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    res = card.dispatch("ik", {"action": "move_to", "pose": p1})
+    assert res["ok"] is True
+
+    cmd = card.next_command()
+    assert cmd is not None
+    assert cmd["dof"] == 16
+    # 非 IK 段严格保持实测值
+    assert cmd["values"][7] == pytest.approx(0.75)
+    assert cmd["values"][8:15] == pytest.approx(q_arm_r)
+    assert cmd["values"][15] == pytest.approx(0.25)
+
+
+def test_streaming_eef_input_and_fail_closed_silence():
+    card = _make_card()
+    card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+    })
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    p0 = list(card._solver.forward(q0))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": 1000})))
+
+    # 正常流式 eef_pose
+    p1 = [p0[0] + 0.02, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p1,
+        "obs_stamp_ms": 1020,
+    })))
+    cmd = card.next_command()
+    assert cmd is not None
+    assert cmd["obs_stamp_ms"] == 1020
+
+    # 不可达流式 eef_pose → 静默不发并记入 reject_count
+    bad = [p0[0] + 5.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": bad,
+        "obs_stamp_ms": 1050,
+    })))
+    assert card.next_command() is None
+    info = card.dispatch("ik", {"action": "info"})
+    assert info["reject_count"] >= 1
+    assert info["last_reject_reason"] != ""
+
+
+def test_subscriptions_use_best_effort_qos_and_add_node_last(monkeypatch):
+    """确认订阅与发布都用 BEST_EFFORT，且所有实体建完后再把 node 交给 executor。"""
+    events = []
+    qos_profiles = []
+
+    class FakeNode:
+        def __init__(self, name):
+            events.append(("init", name))
+
+        def create_publisher(self, msg_type, topic, qos):
+            events.append(("pub", topic))
+            qos_profiles.append(qos)
+            return object()
+
+        def create_timer(self, period, cb):
+            events.append(("timer", period))
+            return object()
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            events.append(("sub", topic))
+            qos_profiles.append(qos)
+            return object()
+
+        def destroy_node(self):
+            events.append(("destroy",))
+
+    class FakeExecutor:
+        def add_node(self, node):
+            events.append(("add_node",))
+
+        def remove_node(self, node):
+            events.append(("remove_node",))
+
+    import sys
+    fake_node_mod = types.ModuleType("rclpy.node")
+    fake_node_mod.Node = FakeNode
+    monkeypatch.setitem(sys.modules, "rclpy.node", fake_node_mod)
+
+    card = IKPlugin(
+        {"urdf_xml": SEVEN_DOF_URDF, "tip_link": "ee_link", "base_link": "base_link"},
+        executor=FakeExecutor(),
+    )
+    res = card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topics": ["/rm75/joint_state", "/actucore/vla/cmd"],
+    })
+    assert res["state"] == "running"
+    assert events[-1] == ("add_node",)
+    assert len(qos_profiles) == 3
+    for qos in qos_profiles:
+        assert qos.reliability == "best_effort"
+
+    card.dispatch("ik", {"action": "stop"})
+    assert ("remove_node",) in events
+    assert ("destroy",) in events
