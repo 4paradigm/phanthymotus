@@ -537,3 +537,93 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     mv_col = card.dispatch("ik", {"action": "move_to", "arm": "arm_l", "pose": collide_target})
     assert mv_col["ok"] is False
     assert "自碰撞" in mv_col["error"] or "未收敛" in mv_col["error"]
+
+
+def test_move_to_waits_for_completion_and_wakes_on_interrupt():
+    import threading
+    import time
+
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    q_state = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": q_state,
+        "stamp_ms": 1700000000000,
+    })))
+    p0 = card._solver.forward(q_state)
+    target = [p0[0] + 0.04, p0[1], p0[2]]
+
+    # 模拟在线定时器存在：move_to 默认阻塞直到队列播完
+    card._timer = object()
+    result_box: dict = {}
+
+    def _run_move():
+        result_box["res"] = card.dispatch("ik", {"action": "move_to", "pose": target})
+
+    t = threading.Thread(target=_run_move)
+    t.start()
+    # 等待入队
+    deadline = time.monotonic() + 1.0
+    while not card._queues and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert card._queues, "move_to should have enqueued trajectory"
+    # 消费全部帧后应唤醒返回 completed=True
+    for _ in range(500):
+        if card.next_command() is None:
+            break
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert result_box["res"]["ok"] is True
+    assert result_box["res"]["completed"] is True
+    assert result_box["res"]["status"] == "completed"
+
+    # 测试 interrupt 立即唤醒等待中的 move_to
+    result_box.clear()
+    t2 = threading.Thread(target=_run_move)
+    t2.start()
+    deadline = time.monotonic() + 1.0
+    while not card._queues and time.monotonic() < deadline:
+        time.sleep(0.005)
+    card.dispatch("ik", {"action": "interrupt"})
+    t2.join(timeout=2.0)
+    assert not t2.is_alive()
+    assert result_box["res"]["ok"] is True
+    assert result_box["res"]["interrupted"] is True
+    assert result_box["res"]["status"] == "interrupted"
+    card._timer = None
+
+
+def test_preempting_move_to_uses_active_command_seed():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    q_state = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": q_state,
+        "stamp_ms": 1700000000000,
+    })))
+    p0 = card._solver.forward(q_state)
+
+    # 先发第一条轨迹并消费几帧（不更新实测关节状态，模拟实测滞后）
+    res1 = card.dispatch("ik", {"action": "move_to", "pose": [p0[0] + 0.05, p0[1], p0[2]], "wait": False})
+    assert res1["ok"] is True
+    sent = None
+    for _ in range(5):
+        cmd = card.next_command()
+        assert cmd is not None
+        sent = tuple(cmd["values"])
+    assert sent is not None and sent != tuple(q_state)
+
+    # 中途覆写新目标：新轨迹首帧应无缝衔接当前正在下发的指令帧 sent，而非滞后的 q_state
+    res2 = card.dispatch("ik", {"action": "move_to", "pose": [p0[0] + 0.02, p0[1] + 0.03, p0[2]], "wait": False})
+    assert res2["ok"] is True, res2
+    next_cmd = card.next_command()
+    assert next_cmd is not None
+    assert all(abs(a - b) < 1e-6 for a, b in zip(next_cmd["values"], sent))

@@ -246,6 +246,7 @@ class IKPlugin:
         # 待下发的按臂独立定频关节轨迹队列（支持双臂同步并发执行）
         self._queues: dict[str, list[tuple[float, ...]]] = {}
         self._queue_indices: dict[str, int] = {}
+        self._queue_events: dict[str, tuple[threading.Event, list[str]]] = {}
         self._queue_obs_ms = 0
 
         # 实时观测（由 ROS 订阅回调更新）
@@ -354,6 +355,10 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "solve_sequence 是否返回完整轨迹关节数组（默认 false，只返回摘要以节省上下文）",
                     },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "move_to / move_by / execute_sequence 是否等待轨迹下发完成后再返回（默认 true，防止连续调用中途互相打断；双臂并发或流式控制可传 false）",
+                    },
                     "input_topic": {"type": "string"},
                     "input_topics": {
                         "type": "array",
@@ -377,16 +382,16 @@ class IKPlugin:
                         "description": "连续位姿序列逆解预检（默认返回摘要，不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose", "arm"],
-                        "description": "S 曲线平滑插值一步到位移动到 3 维 [x,y,z] 或 7 维位姿；大范围动作（如平举/前伸/高举/放下）优先直接一次调用（可直接用 get_pose 返回的 recommended_poses_m），勿拆成多次 move_by（双臂可并发）",
+                        "params": ["pose", "arm", "wait"],
+                        "description": "S 曲线平滑插值一步到位移动到 3 维 [x,y,z] 或 7 维位姿（默认等轨迹播完再返回）；大范围动作（如平举/前伸/高举/放下）优先直接一次调用（可直接用 get_pose 返回的 recommended_poses_m），勿拆成多次 move_by（双臂可并发）",
                     },
                     "move_by": {
-                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation"],
-                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上）；大跨度目标请直接一次调用 move_to（双臂可并发）",
+                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
+                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，默认等播完返回）；大跨度目标请直接一次调用 move_to（双臂可并发）",
                     },
                     "execute_sequence": {
-                        "params": ["poses", "arm"],
-                        "description": "单次连续平滑执行指定臂的一组 3 维或 7 维位姿序列（无需拆成多次 move_to/move_by，双臂可并发）",
+                        "params": ["poses", "arm", "wait"],
+                        "description": "单次连续平滑执行指定臂的一组 3 维或 7 维位姿序列（默认等播完返回，无需拆成多次 move_to/move_by，双臂可并发）",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -720,6 +725,10 @@ class IKPlugin:
             self._running = False
             self._queues = {}
             self._queue_indices = {}
+            for ev, box in self._queue_events.values():
+                box[0] = "interrupted"
+                ev.set()
+            self._queue_events = {}
             for tr in self._trackers.values():
                 tr.reset()
 
@@ -750,11 +759,19 @@ class IKPlugin:
             if target_arm and target_arm in self._solvers:
                 self._queues.pop(target_arm, None)
                 self._queue_indices.pop(target_arm, None)
+                item = self._queue_events.pop(target_arm, None)
+                if item is not None:
+                    item[1][0] = "interrupted"
+                    item[0].set()
                 if target_arm in self._trackers:
                     self._trackers[target_arm].reset()
             else:
                 self._queues = {}
                 self._queue_indices = {}
+                for ev, box in self._queue_events.values():
+                    box[0] = "interrupted"
+                    ev.set()
+                self._queue_events = {}
                 for tr in self._trackers.values():
                     tr.reset()
         with self._obs_lock:
@@ -930,11 +947,21 @@ class IKPlugin:
         solver: IKSolver,
         explicit_seed=None,
         arm_slice: dict | None = None,
+        arm_name: str | None = None,
     ) -> tuple[tuple[float, ...] | None, str]:
         if explicit_seed is not None:
             if not isinstance(explicit_seed, (list, tuple)) or len(explicit_seed) != solver.dof:
                 return None, f"seed 长度必须为 {solver.dof}"
             return tuple(float(v) for v in explicit_seed), ""
+        # 若该臂正在下发轨迹，优先以当前正在发出的指令帧作起点，防止中途覆写时回拉跳变
+        if arm_name:
+            with self._lock:
+                active_traj = self._queues.get(arm_name)
+                active_idx = self._queue_indices.get(arm_name, 0)
+                if active_traj:
+                    frame = active_traj[min(max(0, active_idx - 1), len(active_traj) - 1)]
+                    if len(frame) == solver.dof:
+                        return tuple(float(v) for v in frame), ""
         with self._obs_lock:
             state = list(self._joint_state) if self._joint_state is not None else None
         if state is not None:
@@ -947,6 +974,39 @@ class IKPlugin:
             0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
             for lo, hi in zip(solver.lower, solver.upper)
         ), ""
+
+    def _enqueue_and_maybe_wait(
+        self,
+        arm_name: str,
+        trajectory: tuple[tuple[float, ...], ...],
+        *,
+        wait: bool = True,
+    ) -> dict:
+        """入队一条机械臂轨迹；在线定时器运行时默认阻塞等待播完（可被 interrupt 立刻唤醒）。"""
+        now_ms = int(time.time() * 1000)
+        ev = threading.Event()
+        box = ["completed"]
+        with self._lock:
+            prev = self._queue_events.pop(arm_name, None)
+            if prev is not None:
+                prev[1][0] = "preempted"
+                prev[0].set()
+            self._queues[arm_name] = list(trajectory)
+            self._queue_indices[arm_name] = 0
+            self._queue_events[arm_name] = (ev, box)
+            self._queue_obs_ms = self._joint_state_ms or now_ms
+            has_live_timer = self._timer is not None
+
+        if wait and has_live_timer and trajectory:
+            duration_s = len(trajectory) / max(1.0, self._rate_hz)
+            finished = ev.wait(timeout=duration_s + 2.0)
+            status = box[0] if finished else "timeout"
+            return {
+                "completed": status == "completed",
+                "interrupted": status in ("interrupted", "preempted"),
+                "status": status,
+            }
+        return {}
 
     def _has_live_joint_state(self) -> bool:
         with self._obs_lock:
@@ -1125,7 +1185,7 @@ class IKPlugin:
             return self._error("缺少必填参数 pose")
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划 move_to")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
@@ -1148,16 +1208,15 @@ class IKPlugin:
         if not col_ok:
             return self._error(col_reason)
 
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            self._queues[arm_name] = list(seq.trajectory)
-            self._queue_indices[arm_name] = 0
-            self._queue_obs_ms = self._joint_state_ms or now_ms
+        wait_meta = self._enqueue_and_maybe_wait(
+            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
+        )
         return {
             "ok": True,
             "arm": arm_name,
             "accepted": True,
             "self_collision": False,
+            **wait_meta,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
@@ -1173,7 +1232,7 @@ class IKPlugin:
             return self._error(err or "求解器未初始化")
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划 move_by")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
@@ -1233,16 +1292,15 @@ class IKPlugin:
         if not col_ok:
             return self._error(col_reason)
 
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            self._queues[arm_name] = list(seq.trajectory)
-            self._queue_indices[arm_name] = 0
-            self._queue_obs_ms = self._joint_state_ms or now_ms
+        wait_meta = self._enqueue_and_maybe_wait(
+            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
+        )
         return {
             "ok": True,
             "arm": arm_name,
             "accepted": True,
             "self_collision": False,
+            **wait_meta,
             "target_pose": target_pose,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
@@ -1262,7 +1320,7 @@ class IKPlugin:
             return self._error("缺少必填参数 poses（非空位姿列表）")
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划序列")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
@@ -1300,15 +1358,14 @@ class IKPlugin:
                 "min_clearance_m": round(min_clear, 4),
             }
 
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            self._queues[arm_name] = list(seq.trajectory)
-            self._queue_indices[arm_name] = 0
-            self._queue_obs_ms = self._joint_state_ms or now_ms
+        wait_meta = self._enqueue_and_maybe_wait(
+            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
+        )
         return {
             "ok": True,
             "arm": arm_name,
             "accepted": True,
+            **wait_meta,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
@@ -1418,6 +1475,10 @@ class IKPlugin:
             for arm_name in finished:
                 self._queues.pop(arm_name, None)
                 self._queue_indices.pop(arm_name, None)
+                item = self._queue_events.pop(arm_name, None)
+                if item is not None:
+                    item[1][0] = "completed"
+                    item[0].set()
 
         # 2. 若无队列任务，处理在线流式 control/eef
         if not arm_updates:
