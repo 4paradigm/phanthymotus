@@ -1609,16 +1609,21 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         send_depth(3, 2800)
         result = send_rgb(2)
         assert result["depth"]["state"] == "ok"
+        assert result["depth"]["joint_origin"] == "position_3d_m"
         person = result["persons"][0]
         assert len(person["keypoints_3d_m"]) == 17
-        assert person["keypoints_3d_m"][5][2] == pytest.approx(1.8)
+        assert person["keypoints_3d_m"][5][2] == pytest.approx(0)
+        assert len(person["keypoint_distances_m"]) == 17
         poses = json.loads(lean.messages[-1])
         assert poses["depth"] == result["depth"]
         assert poses["timestamp"] == result["timestamp"]
         first = poses["persons"][0]
         assert first["position"] == [0, 0]
         assert first["position_3d_m"] == [0, 0, 1.8]
+        assert first["right_wrist_distance_m"] == round(person["keypoint_distances_m"][10], 3)
         assert "keypoints_3d_m" not in first
+        assert "keypoint_distances_m" not in first
+        assert "torso_center_m" not in first
         assert send_rgb(4)["depth"]["state"] == "unsynchronized"
         send_depth(5, 0)
         invalid = send_rgb(5)
@@ -1626,6 +1631,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         lean_invalid = json.loads(lean.messages[-1])
         assert lean_invalid["depth"]["state"] == "invalid_depth"
         assert "position_3d_m" not in lean_invalid["persons"][0]
+        assert "right_wrist_distance_m" not in lean_invalid["persons"][0]
         assert "keypoints_3d_m" not in invalid["persons"][0]
         assert len(invalid["persons"][0]["keypoints"]) == 17
     finally:
@@ -1656,8 +1662,11 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         frame = np.full((480, 640, 3), 128, dtype=np.uint8)
         person = _gesture_person()
         person["position"] = [-.5, 0]  # centre of [100, 40, 220, 440]
+        person["keypoints"][5] = [180, 120, .99]
         person["keypoints"][6] = [140, 120, .99]
         person["keypoints"][10] = [200, 240, .99]
+        person["keypoints"][11] = [180, 360, .99]
+        person["keypoints"][12] = [140, 360, .99]
         mm = np.full(frame.shape[:2], 1800, dtype="<u2")
         mm[:, 190:] = 1500
         mm[239:242, 159:162] = 1600
@@ -1669,9 +1678,25 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         assert list(record)[:3] == ["id", "position", "position_3d_m"]
         assert record["position"] == [-.5, 0] and "bbox" not in record
         assert record["position_3d_m"] == [-.512, 0, 1.6]
-        assert record["right_shoulder_m"] == record["keypoints_3d_m"][6] == [-.648, -.432, 1.8]
-        assert record["right_wrist_m"] == record["keypoints_3d_m"][10] == [-.36, 0, 1.5]
-        assert record["right_reach_m"] == .3
+        assert record["right_shoulder_m"] == record["keypoints_3d_m"][6] == [-.136, -.432, .2]
+        assert record["right_wrist_m"] == record["keypoints_3d_m"][10] == [.152, 0, -.1]
+        assert record["right_shoulder_distance_m"] == record["keypoint_distances_m"][6] == .495
+        assert record["right_wrist_distance_m"] == record["keypoint_distances_m"][10] == .182
+        assert record["right_reach_m"] == .1
+        sk = json.loads(node._pub_skeleton.messages[-1])["persons"][0]
+        for key in ("quality_flags", "nearest_keypoint_index", "facing"):
+            assert record[key] == sk[key]
+        assert record["nearest_keypoint_distance_m"] == min(
+            d for d in record["keypoint_distances_m"] if d is not None)
+        assert record["torso_center_m"] == [-.064, 0, .2]
+        assert record["torso_distance_m"] == .21
+        for key in ("keypoints_3d_m", "keypoint_distances_m"):
+            assert len(record[key]) == len(sk[key]) == 17
+            for i, value in enumerate(sk[key]):
+                if value is None:
+                    assert record[key][i] is None
+                else:
+                    np.testing.assert_allclose(record[key][i], value, atol=.0005)
         assert np.all(frame == 128)
         labels = drawn.copy()
         drawn.clear()
@@ -1679,6 +1704,7 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         late = json.loads(node._pub.messages[-1])
         assert late["depth"]["state"] == "unsynchronized"
         assert "right_reach_m" not in late["persons"][0]
+        assert "keypoint_distances_m" not in late["persons"][0]
         assert "position_3d_m" not in late["persons"][0]
         if overlay:
             assert len(node._pub_overlay.messages) == 2
@@ -1690,11 +1716,45 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         plugin.dispatch("pose", {"action": "stop"})
 
 
+def test_poses_rechecks_registration_on_each_start_with_scaled_depth():
+    plugin, _ = _plugin({"publish_keypoints": "full"})
+    rgb = dict(id="head", width=1920, height=1080, format="image/jpeg",
+               K=[1200, 0, 960, 0, 1125, 540, 0, 0, 1])
+    depth = dict(id="head", width=640, height=480, format="image/depth-zlib",
+                 K=[400, 0, 320, 0, 500, 240, 0, 0, 1])
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    person = _gesture_person()
+    person.update(box=[480, 0, 1440, 1080], position=[0, 0])
+    person["keypoints"][10] = [1200, 540, .99]
+    data = zlib.compress(np.full((480, 640), 1500, dtype="<u2").tobytes())
+    for registration in ("unknown", "registered", "registered"):
+        depth["vendor"] = {"registration_to_color": registration}
+        plugin.dispatch("pose", dict(action="start", instance_id="head", input_topics=["/rgb", "/depth"],
+                                     camera_info={"/rgb": rgb, "/depth": depth}))
+        try:
+            node = plugin._nodes["head"]
+            msg = _FakeCompressedImage(data)
+            msg.header.stamp.sec = 1
+            node.subscriptions[1].callback(msg)
+            node._publish([person], frame, rgb_ns=1_000_000_000)
+            poses = json.loads(node._pub.messages[-1])
+            row = poses["persons"][0]
+            if registration == "unknown":
+                assert poses["depth"]["state"] == "unregistered"
+                assert "right_wrist_distance_m" not in row
+            else:
+                assert poses["depth"]["state"] == "ok"
+                assert row["position_3d_m"] == [0, 0, 1.5]
+                assert row["right_wrist_distance_m"] == row["keypoint_distances_m"][10] == .3
+        finally:
+            plugin.dispatch("pose", dict(action="stop", instance_id="head"))
+
+
 def test_poses_keeps_people_separate_and_handles_a_center_hole():
     rgb = dict(id="head", width=640, height=480, format="image/jpeg",
                K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
     depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
-    plugin, _ = _plugin({"kpt_confidence": .30})
+    plugin, _ = _plugin({"kpt_confidence": .30, "publish_keypoints": "full"})
     plugin.dispatch("pose", dict(action="start", instance_id="pair", input_topics=["/rgb", "/d"],
                                  camera_info={"/rgb": rgb, "/d": depth}))
     try:
@@ -1707,21 +1767,48 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
         people[1]["keypoints"][10] = [509.49, 220, .99]
         mm = np.full((480, 640), 1800, dtype="<u2")
         mm[:, 320:] = 1500
-        mm[240, 160] = 0
         mm[220, 510] = 0  # 509.49 must sample x=509, not round(509.5)
-        msg = _FakeCompressedImage(zlib.compress(mm.tobytes()))
-        msg.header.stamp.sec = 1
-        node.subscriptions[1].callback(msg)
-        node._publish(people, np.zeros((480, 640, 3), np.uint8), rgb_ns=1_000_000_000)
-        a, b = json.loads(node._pub.messages[-1])["persons"]
-        sk = json.loads(node._pub_skeleton.messages[-1])["persons"]
+        frame = np.zeros((480, 640, 3), np.uint8)
+
+        def publish(sec):
+            msg = _FakeCompressedImage(zlib.compress(mm.tobytes()))
+            msg.header.stamp.sec = sec
+            node.subscriptions[1].callback(msg)
+            node._publish(people, frame, rgb_ns=sec * 1_000_000_000)
+            return (json.loads(node._pub.messages[-1])["persons"],
+                    json.loads(node._pub_skeleton.messages[-1])["persons"])
+
+        (a, b), sk = publish(1)
         assert sk[0]["keypoints"][10][2] == .30
         assert sk[1]["keypoints"][10][0] == 509.5
         assert (a["id"], b["id"]) == (7, 8)
+        assert a["right_shoulder_m"] == [-.072, -.432, 0]
+        assert a["right_wrist_m"] is a["right_wrist_distance_m"] is a["right_reach_m"] is None
+        assert b["right_shoulder_m"] is None
+        assert b["right_wrist_m"] == [.088, -.06, 0]
+        assert b["right_wrist_distance_m"] == .107
+        assert b["right_reach_m"] == 0
+
+        # Even a valid wrist cannot borrow the prior centre or the other person's.
+        people[0]["keypoints"][10][2] = .99
+        mm[240, 160] = 0
+        (a, other), sk = publish(2)
+        assert other == b
         assert a["position_3d_m"] is None and b["position_3d_m"] == [.48, 0, 1.5]
-        assert a["right_wrist_m"] is None and b["right_shoulder_m"] is None
-        assert a["right_shoulder_m"][2] == 1.8 and b["right_wrist_m"][2] == 1.5
-        assert a["right_reach_m"] is None and b["right_reach_m"] is None
+        assert a["position"] == [-.5, 0]
+        assert "missing_position" in sk[0]["quality_flags"]
+        assert a["quality_flags"] == sk[0]["quality_flags"]
+        assert a["nearest_keypoint_index"] is a["nearest_keypoint_distance_m"] is None
+        assert a["torso_center_m"] is a["torso_distance_m"] is None
+        assert a["keypoints_3d_m"] == a["keypoint_distances_m"] == [None] * 17
+        assert sk[0]["keypoints_3d_m"] == sk[0]["keypoint_distances_m"] == [None] * 17
+        assert a["right_shoulder_m"] is a["right_wrist_m"] is a["right_reach_m"] is None
+        assert a["right_shoulder_distance_m"] is a["right_wrist_distance_m"] is None
+        mm[240, 160] = 1800
+        mm[209:212, 149:152] = 2000
+        (a, _), _ = publish(3)
+        assert a["right_reach_m"] == -.2
+        assert a["right_wrist_distance_m"] > .2
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 

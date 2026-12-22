@@ -3,9 +3,9 @@
 plugins/pose.py — PosePerceptionPlugin: COCO-17 human keypoints + action labels.
 
 Each instance runs the TensorRT pose engine on one `image/jpeg` stream.
-An optional registered `image/depth-zlib` input adds metric COCO-17 joints
-to the skeleton in the RGB optical frame. All outputs derive from the RGB
-topic, regardless of wiring order. Missing depth leaves the 2D pose intact.
+An optional registered `image/depth-zlib` input adds COCO-17 offsets and
+distances from each person's projected box centre. All outputs derive from
+the RGB topic, regardless of wiring order. Missing depth leaves the 2D pose intact.
 
 **Output topics.** agent-core copies the
 *whole* message of a subscribed topic into the event bus as event text
@@ -16,7 +16,7 @@ useless to a text model anyway — but it is exactly what the dashboard wants to
 draw. So the fat payload goes somewhere the LLM does not subscribe:
 
     {input}/poses                data/json      action, centre, optional metric centre and arm
-    {input}/poses/skeleton       sensor/pose2d   2D joints and optional keypoints_3d_m
+    {input}/poses/skeleton       sensor/pose2d   2D joints and optional centre-relative 3D data
     {input}/poses/gesture        data/json      gesture transitions (opt-in)
     {input}/poses/overlay_img    image/jpeg      skeleton drawn on the frame (opt-in)
 
@@ -319,7 +319,7 @@ TOOLS = [
                 "publish_overlay": {"type": "boolean", "title": "Draw skeleton on the video", "description": "Draws the 2D skeleton and action label. Metric readings and depth status are in poses JSON. Costs a draw and a JPEG encode per frame.", "default": False, "scope": "instance"},
 
                 # ── advanced: what gets published ───────────────────────────
-                "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "Full includes all 17 metric joints in poses when registered depth is available. The dashboard always receives the full skeleton on its own topic.", "default": "off", "scope": "instance", "advanced": True},
+                "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "With registered depth, full adds 17 XYZ offsets and straight-line distances from each person's box centre (position) in metres. The skeleton topic always includes all 17 joints.", "default": "off", "scope": "instance", "advanced": True},
                 "publish_hand_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Hand keypoints in the agent stream", "description": "Same trade-off as above, for the 42 hand points.", "default": "off", "scope": "instance", "advanced": True},
                 "depth_registered": {
                     "type": "boolean", "scope": "instance", "default": False, "advanced": True,
@@ -360,7 +360,7 @@ TOOLS = [
             {"format": DEPTH_FORMAT, "desc": "optional registered metric depth for COCO-17 XYZ"},
         ],
         "topic_out": [
-            {"format": "data/json", "desc": "per-person action labels and positions"},
+            {"format": "data/json", "desc": "per-person actions, position and optional joint distances from position (m)"},
             {"format": "sensor/pose2d", "desc": "COCO-17 keypoints for the skeleton renderer"},
             {"format": "data/json", "desc": "sparse gesture transitions, one message per change (publish_gesture_events)"},
             {"format": "image/jpeg", "desc": "skeleton drawn on the frame (publish_overlay)"},
@@ -718,13 +718,15 @@ class _PoseNode(Node):
         # Keep the values next to position in the monitor's compact JSON view.
         joints = skeleton_person.get("keypoints_3d_m")
         if joints is not None:
-            shoulder = joints[COCO_INDEX["right_shoulder"]]
-            wrist = joints[COCO_INDEX["right_wrist"]]
             record["position_3d_m"] = _xyz_m(skeleton_person["position_3d_m"])
-            record["right_shoulder_m"] = _xyz_m(shoulder)
-            record["right_wrist_m"] = _xyz_m(wrist)
-            record["right_reach_m"] = (round(shoulder[2] - wrist[2], 3)
-                                       if shoulder is not None and wrist is not None else None)
+            distances = skeleton_person["keypoint_distances_m"]
+            for name in ("right_shoulder", "right_wrist"):
+                idx = COCO_INDEX[name]
+                record[f"{name}_m"] = _xyz_m(joints[idx])
+                record[f"{name}_distance_m"] = _round_m(distances[idx])
+            wrist = joints[COCO_INDEX["right_wrist"]]
+            # Optical +Z points away from the camera. Reach towards it is positive.
+            record["right_reach_m"] = _round_m(-wrist[2]) if wrist is not None else None
         record["posture"] = verdict.get("posture")
         record["posture_confidence"] = verdict.get("posture_confidence", 0.0)
         activity = verdict.get("activity")
@@ -747,6 +749,12 @@ class _PoseNode(Node):
             record["keypoints"] = _full_keypoints(person["keypoints"])
             if joints is not None:
                 record["keypoints_3d_m"] = [_xyz_m(point) for point in joints]
+                record["keypoint_distances_m"] = [_round_m(d) for d in distances]
+                record["torso_center_m"] = _xyz_m(skeleton_person["torso_center_m"])
+                for key in ("torso_distance_m", "nearest_keypoint_distance_m"):
+                    record[key] = _round_m(skeleton_person[key])
+                for key in ("nearest_keypoint_index", "facing", "quality_flags"):
+                    record[key] = skeleton_person[key]
         if self._hand_channel is not None:
             hands = person.get("hands") or {}
             # *Which* hands were resolvable is cheap and is the part a text
@@ -966,6 +974,10 @@ def overlay_label(verdict: dict, hand_gestures: Optional[dict] = None) -> str:
     # and had done since the separator was introduced. Nothing logged it,
     # because nothing was wrong anywhere except on the picture.
     return " | ".join(parts) if parts else "unknown"
+
+
+def _round_m(value):
+    return None if value is None else round(value, 3)
 
 
 def _xyz_m(point):

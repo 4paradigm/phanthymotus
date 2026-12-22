@@ -18,7 +18,7 @@ class PoseDepthTest(unittest.TestCase):
         self.points = [[0, 0, 0] for _ in range(17)]
         for i, x, y in [(5, 70, 30), (6, 50, 30), (11, 70, 50), (12, 50, 50)]:
             self.points[i] = [x, y, .9]
-        self.people = [{"keypoints": self.points}]
+        self.people = [{"keypoints": self.points, "bbox": [40, 0, 80, 80]}]
 
     def frame(self, **options):
         args = dict(rgb_ns=100000000, depth_ns=100000000, aligned=True,
@@ -40,13 +40,33 @@ class PoseDepthTest(unittest.TestCase):
     def test_two_people_and_wrist(self):
         self.points[9] = [30, 40, .9]
         self.depth[:, :40] = 1000
-        self.people.append({"keypoints": [[x - 35, y, c] for x, y, c in self.points]})
+        self.people.append({"keypoints": [[x - 35, y, c] for x, y, c in self.points],
+                            "bbox": [5, 0, 45, 80]})
         a, b = self.frame()["persons"]
-        self.assertEqual(a["torso_center_m"], [0, 0, 2])
+        self.assertEqual(a["position_3d_m"], [0, 0, 2])
+        self.assertEqual(b["position_3d_m"], [-.35, 0, 1])
+        self.assertEqual(a["torso_center_m"], [0, 0, 0])
         self.assertEqual(a["facing"], "front")
-        self.assertEqual(a["nearest_keypoint_index"], 9)
-        self.assertAlmostEqual(a["nearest_keypoint_distance_m"], np.hypot(1, .3))
-        self.assertAlmostEqual(b["torso_distance_m"], np.hypot(1, .35))
+        self.assertEqual(a["keypoints_3d_m"][9], [-.3, 0, -1])
+        self.assertAlmostEqual(a["keypoint_distances_m"][9], np.hypot(1, .3))
+        # The wrist is closest to the camera but the shoulders/hips are closer to position.
+        self.assertEqual(a["nearest_keypoint_index"], 5)
+        self.assertAlmostEqual(a["nearest_keypoint_distance_m"], np.hypot(.2, .2))
+        self.assertAlmostEqual(b["torso_distance_m"], 0)
+        np.testing.assert_allclose(b["keypoints_3d_m"][6], [-.1, -.1, 0])
+
+    def test_same_pose_at_two_ranges_has_the_same_offsets_and_distances(self):
+        # Move from Z=2 to Z=1. The same lateral offset occupies twice as many pixels.
+        self.points[10] = [80, 55, .9]
+        far = self.frame()["persons"][0]
+        self.depth.fill(1000)
+        self.points[10] = [100, 70, .9]
+        near = self.frame()["persons"][0]
+        self.assertEqual(far["position_3d_m"][2], 2)
+        self.assertEqual(near["position_3d_m"][2], 1)
+        for person in (far, near):
+            np.testing.assert_allclose(person["keypoints_3d_m"][10], [.4, .3, 0])
+            self.assertAlmostEqual(person["keypoint_distances_m"][10], .5)
 
     def test_back(self):
         for i in (5, 11):
@@ -66,6 +86,8 @@ class PoseDepthTest(unittest.TestCase):
         for point in ([70, 30, .1], [-1, 30, .9], [120, 30, .9]):
             self.points[5] = point
             person = self.frame()["persons"][0]
+            self.assertIsNone(person["keypoints_3d_m"][5])
+            self.assertIsNone(person["keypoint_distances_m"][5])
             self.assertIsNone(person["torso_distance_m"])
             self.assertEqual(person["facing"], "unknown")
 
@@ -127,12 +149,15 @@ def test_registered_resize_samples_native_depth_and_preserves_rgb_points():
         raw[339:342, 419:422] = mm
         header = SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=0))
         stream.push(SimpleNamespace(header=header, data=zlib.compress(raw.tobytes())))
-        frame = {"image_size": [1920, 1080], "persons": [{"keypoints": points}]}
+        frame = {"image_size": [1920, 1080], "persons": [
+            {"keypoints": points, "bbox": [720, 180, 1200, 900]}]}
         stream.enrich(frame, sec * 1_000_000_000, .5)
         assert frame["depth"]["state"] == "ok"
         person = frame["persons"][0]
         xyz = person["keypoints_3d_m"]
-        np.testing.assert_allclose(xyz[9], np.array([.25, .2, 1.]) * mm / 1000)
+        expected = np.array([.25, .2, 1.]) * mm / 1000 - [0, 0, 3]
+        np.testing.assert_allclose(xyz[9], expected, atol=1e-6)
+        assert person["keypoint_distances_m"][9] == pytest.approx(np.linalg.norm(expected))
         assert xyz[10] is None
         np.testing.assert_array_equal(person["keypoints"], before)
         assert frame["image_size"] == [1920, 1080]
@@ -160,11 +185,12 @@ def test_extra_hand_keypoints_are_excluded_and_threshold_is_respected():
     from plugins.pose_depth import observe
 
     points = [[2, 2, .6]] * 59
-    data = {"persons": [{"keypoints": points}]}
+    data = {"persons": [{"keypoints": points, "bbox": [0, 0, 4, 4]}]}
     depth = np.ones((6, 6))
-    for threshold, expected in ((.5, [0, 0, 1]), (.7, None)):
+    for threshold, expected in ((.5, [0, 0, 0]), (.7, None)):
         person = observe(data, depth, (10, 10, 2, 2), threshold)["persons"][0]
         assert person["keypoints_3d_m"] == [expected] * 17
+        assert person["keypoint_distances_m"] == [0 if expected is not None else None] * 17
 
 
 def test_explicit_metadata_overrides_suffix_and_conflicting_clocks_fail():

@@ -1,7 +1,8 @@
 """Per-frame pose geometry for registered, rectified RGB-D pairs.
 
-Depth is optical Z in millimetres. Results are in the RGB optical frame
-(right, down, forward), in metres. No cross-frame identity is retained.
+Depth is optical Z in millimetres. Each person's box centre is projected into
+the RGB optical frame. Joint offsets use that origin and the same axes, in
+metres. No cross-frame identity is retained.
 """
 
 from collections import deque
@@ -131,7 +132,8 @@ class DepthStream:
 
     def enrich(self, skeleton, rgb_ns, threshold):
         """Compute all metric fields from one matched frame for both outputs."""
-        meta = skeleton["depth"] = {"state": self.state, "frame": "rgb_optical"}
+        meta = skeleton["depth"] = {"state": self.state, "frame": "rgb_optical",
+                                    "joint_origin": "position_3d_m"}
         if self.state != "ready":
             return
         if not rgb_ns:
@@ -187,34 +189,46 @@ def _project(u, v, depth, intrinsics):
     return np.array([(u - cx) * z / fx, (v - cy) * z / fy, z])
 
 
-def _person(samples, depth, intrinsics, threshold):
+def _person(samples, depth, intrinsics, threshold, origin):
     points = [_project(u, v, depth, intrinsics)
               if 0 < score <= 1 and score >= threshold else None
               for u, v, score in samples[:17]]
-    distances = [(float(np.linalg.norm(p)), i)
-                 for i, p in enumerate(points) if p is not None]
-    distance, index = min(distances, default=(None, None))
+    # Never mix optical coordinates into a person-relative array, even when
+    # only the centre pixel is invalid. Keep every COCO index in place.
+    offsets = [p - origin if p is not None and origin is not None else None for p in points]
+    distances = [float(np.linalg.norm(v)) if v is not None else None for v in offsets]
+    distance, index = min(((d, i) for i, d in enumerate(distances) if d is not None),
+                          default=(None, None))
     result = {
-        "keypoints_3d_m": [p.tolist() if p is not None else None for p in points],
+        "position_3d_m": origin.tolist() if origin is not None else None,
+        "keypoints_3d_m": [v.tolist() if v is not None else None for v in offsets],
+        "keypoint_distances_m": distances,
         "nearest_keypoint_index": index,
         "nearest_keypoint_distance_m": distance,
         "torso_center_m": None, "torso_distance_m": None, "facing": "unknown",
-        "quality_flags": ["partial_depth_or_pose"] if len(distances) < 17 else [],
+        "quality_flags": [],
     }
+    if origin is None:
+        result["quality_flags"].append("missing_position")
+    if any(p is None for p in points):
+        result["quality_flags"].append("partial_depth_or_pose")
     ls, rs, lh, rh = (points[i] for i in (5, 6, 11, 12))
     if any(p is None for p in (ls, rs, lh, rh)):
         result["quality_flags"].append("incomplete_torso")
         return result
-    center = (ls + rs + lh + rh) / 4
-    result["torso_center_m"] = center.tolist()
-    result["torso_distance_m"] = float(np.linalg.norm(center))
+    torso = (ls + rs + lh + rh) / 4
+    if origin is not None:
+        relative = torso - origin
+        result["torso_center_m"] = relative.tolist()
+        result["torso_distance_m"] = float(np.linalg.norm(relative))
+    # Facing still uses the ray to the camera. The relative torso can be zero.
     # Anatomical left projects to image right for a front-facing subject.
     normal = np.cross(ls - rs, (ls + rs - lh - rh) / 2)
     norm = np.linalg.norm(normal)
     if norm < 0.01 or np.dot(ls - rs, lh - rh) <= 0:
         result["quality_flags"].append("ambiguous_orientation")
         return result
-    cosine = np.dot(normal / norm, -center / result["torso_distance_m"])
+    cosine = np.dot(normal / norm, -torso / np.linalg.norm(torso))
     result["facing"] = "front" if cosine > .5 else "back" if cosine < -.5 else "side"
     return result
 
@@ -229,12 +243,11 @@ def observe(skeleton, depth_m, intrinsics, threshold=.5, *, pixel_scale=None):
         if pixel_scale is not None:
             # Work on a copy in depth pixels. Preserve the RGB joints and their scores.
             samples = samples * pixel_scale
-        result = _person(samples, depth_m, intrinsics, threshold)
-        if "bbox" in person:
+        origin = None
+        if person.get("bbox") is not None:
             u, v = box_center(person["bbox"])
             if pixel_scale is not None:
                 u, v = u * pixel_scale[0], v * pixel_scale[1]
-            center = _project(u, v, depth_m, intrinsics)
-            result["position_3d_m"] = center.tolist() if center is not None else None
-        persons.append(result)
+            origin = _project(u, v, depth_m, intrinsics)
+        persons.append(_person(samples, depth_m, intrinsics, threshold, origin))
     return {"state": "ok", "persons": persons}

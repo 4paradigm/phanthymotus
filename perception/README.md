@@ -3716,45 +3716,56 @@ The 50 ms pairing window and the 0.10 m limit on deviation from the
 local median in a 3×3 patch are initial heuristics. Check them against
 motion and foreground edges on the target camera before relying on them.
 
-When `depth.state` is `ok`, each skeleton person gains `keypoints_3d_m`, a
-17-element COCO array of [right, down, forward] metres in the RGB optical
-frame. A low-confidence, missing or mixed-depth joint becomes null. Appended
-hand landmarks remain 2D. `torso_center_m`, `torso_distance_m`, and `facing`
-use shoulders and hips. Facing is an estimate from anatomical left/right,
-not gaze. `nearest_keypoint_index` and `nearest_keypoint_distance_m` describe
-visible samples, not collision clearance. Check `quality_flags` before using
-a joint. RGB-only streams and photo actions retain their existing fields.
+#### Joint distances from each person's position
 
-For example, a subscriber to `{input}/poses/skeleton` can measure a reach
-toward the camera. Read the two joints from the same person in the same
-message. A larger positive difference means the wrist is farther in front
-of the shoulder along the camera axis.
+Read `{input}/poses` with or without video. The original 2D `position` is the
+normalised box centre (image centre `[0, 0]`, right and down positive).
+For each person and frame, pose projects the **same unrounded box centre**
+to `position_3d_m` using its own depth. This point follows the visible surface
+at the centre pixel. An occluder, background or change in the person's box can
+move it even when the torso is still.
 
-```python
-if skeleton.get("depth", {}).get("state") == "ok":
-    for person in skeleton["persons"]:
-        xyz = person["keypoints_3d_m"]
-        shoulder, wrist = xyz[6], xyz[10]  # COCO right shoulder and right wrist
-        if shoulder is not None and wrist is not None:
-            print("Right arm reach (m)", shoulder[2] - wrist[2])
-```
+On both topics, `depth.frame = "rgb_optical"` describes the camera axes and
+the frame of `position_3d_m`. Check `depth.joint_origin = "position_3d_m"`
+before interpreting the joint fields. Each joint offset is the projected
+joint **minus that person's projected centre**, in metres. X points right,
+Y down and Z away from the camera. The axes do not rotate with the person.
+The straight-line distance is the length of this vector, including all three
+components. Offsets and distances are computed before rounding.
 
-Read the measurements directly in `{input}/poses` with or without video.
-Each `persons[i]` keeps its normalised `position` pair (image centre is
-`[0, 0]`, right and down positive). When `depth.state` is `ok`, the following
-fields appear next to it, in **metres**, rounded to three decimals.
+With `depth.state = "ok"`, `poses.persons[i]` includes these readings next
+to `position`, rounded to three decimals.
 
 | Field | Meaning |
 |---|---|
-| `position_3d_m` | XYZ at the same detection-box centre as `position`, sampled before rounding. This is the visible surface at that pixel and can be an occluder or the background. It differs from the shoulder/hip centre `torso_center_m`. |
-| `right_shoulder_m`, `right_wrist_m` | That person's right shoulder and wrist in the same RGB optical frame (right, down, forward). |
-| `right_reach_m` | Shoulder Z minus wrist Z for that person in that frame. Positive means the wrist is closer along the camera axis. |
+| `position_3d_m` | Origin for this person, expressed in RGB camera coordinates. |
+| `right_shoulder_m`, `right_wrist_m` | XYZ offsets from the origin. |
+| `right_shoulder_distance_m`, `right_wrist_distance_m` | Straight-line distances from the origin, always non-negative when valid. |
+| `right_reach_m` | Signed forward component from the same origin, equal to `-right_wrist_m[2]`. Positive means the wrist is closer to the camera than the centre. |
 
-An invalid point is `null`. A missing joint makes the difference `null`
-without hiding the other joint. No previous frame or other person fills
-the gap. Set `publish_keypoints` to `full` for all 17 `keypoints_3d_m` on
-`poses` as well. The optional `overlay_img` remains the original 2D video
-with the skeleton and action label. It contains no depth numbers or status.
+For example, a wrist offset of `[0.30, 0, -0.40]` gives a distance of
+0.50 m and a forward reach of 0.40 m. The shoulder is independent.
+
+Set `publish_keypoints` to `full` to include all 3D results and quality flags
+in `poses`. For a valid pair, both this view and `{input}/poses/skeleton`
+include `keypoints_3d_m` (XYZ offsets) and `keypoint_distances_m` (straight-line
+distances). The two arrays share COCO-17
+order, including right shoulder at index 6 and right wrist at index 10.
+Appended hand landmarks remain 2D.
+
+A low-confidence, missing or mixed-depth joint gives `null` at its own index.
+If the centre is invalid, `position_3d_m` and all relative readings for that
+person are `null`, with 17 null entries in each published array and
+`missing_position` in `quality_flags`. No other person, frame or origin
+fills the gap. Check the individual fields even when `depth.state` is `ok`.
+
+In both full outputs, `nearest_keypoint_index` and `nearest_keypoint_distance_m`
+select the valid joint nearest the box centre. `torso_center_m` is the offset
+of the shoulder/hip mean from the same origin and `torso_distance_m` is its
+length. `facing` still estimates torso orientation towards the camera. These
+measurements do not establish collision clearance. RGB-only streams and
+photo actions retain their existing fields. The optional `overlay_img`
+shows only the 2D skeleton and action label on the video.
 
 ### Four output topics, and why it is not one
 
