@@ -569,7 +569,13 @@ class IKSolver:
         self._rot_tol = float(rotation_tolerance)
         self._max_step = float(max_step)
         self._nullspace_gain = float(nullspace_gain)
+        self._extra_chain_joints: tuple[str, ...] = tuple(
+            j.name
+            for j in self._chain
+            if j.joint_type != "fixed" and j.name not in self._active_slot
+        )
         self._workspace_cache: dict | None = None
+        self._workspace_extra_cache: tuple[tuple[tuple[str, float], ...], dict] | None = None
 
     @property
     def position_tolerance(self) -> float:
@@ -691,8 +697,24 @@ class IKSolver:
 
     def workspace_summary(self, extra_joints: dict[str, float] | None = None) -> dict:
         """基于 URDF 链路几何与限位采样返回可达包络摘要（已含肩部偏移）。"""
-        if not extra_joints and self._workspace_cache is not None:
-            return dict(self._workspace_cache)
+        # Filter extra_joints to ONLY movable non-active joints actually on this arm's kinematic
+        # chain; unrelated full-body joints (legs/head/other arm) must NEVER bypass the cache!
+        relevant_extra: dict[str, float] = {}
+        if extra_joints and self._extra_chain_joints:
+            for name in self._extra_chain_joints:
+                if name in extra_joints:
+                    val = float(extra_joints[name])
+                    if abs(val) > 1e-6:
+                        relevant_extra[name] = val
+
+        if not relevant_extra:
+            if self._workspace_cache is not None:
+                return dict(self._workspace_cache)
+        else:
+            cache_key = tuple(sorted((k, round(v, 3)) for k, v in relevant_extra.items()))
+            if self._workspace_extra_cache is not None and self._workspace_extra_cache[0] == cache_key:
+                return dict(self._workspace_extra_cache[1])
+        extra_joints = relevant_extra or None
 
         R = np.eye(3, dtype=np.float64)
         p = np.zeros(3, dtype=np.float64)
@@ -797,8 +819,11 @@ class IKSolver:
                 "不限手腕朝向时优先传 3 维 [x,y,z]。"
             ),
         }
-        if not extra_joints:
+        if not relevant_extra:
             self._workspace_cache = dict(summary)
+        else:
+            cache_key = tuple(sorted((k, round(v, 3)) for k, v in relevant_extra.items()))
+            self._workspace_extra_cache = (cache_key, dict(summary))
         return summary
 
     def solve(

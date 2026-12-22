@@ -63,7 +63,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TOPIC = "/actucore/ik/cmd"
 DEFAULT_POSE_TOPIC = "/actucore/ik/eef_pose"
-DEFAULT_POSE_RATE_HZ = 5.0
+DEFAULT_POSE_RATE_HZ = 15.0
 URDF_FETCH_TIMEOUT_S = 3.0
 
 
@@ -995,6 +995,7 @@ class IKPlugin:
         arm_slice: dict | None = None,
         explicit_joints=None,
         extra_joints=None,
+        include_workspace: bool = True,
     ) -> dict | None:
         if explicit_joints is not None:
             arm_q = [float(v) for v in explicit_joints]
@@ -1013,6 +1014,15 @@ class IKPlugin:
             arm_q = [float(v) for v in state[offset:offset + count]]
         merged_extra = self._merged_extra_joints(extra_joints)
         pose = solver.forward(arm_q, extra_joints=merged_extra)
+        if not include_workspace:
+            return {
+                "frame": solver.base_link,
+                "tip_link": solver.tip_link,
+                "pose": list(pose),
+                "joints": arm_q,
+                "joint_names": list(solver.joint_names),
+                "stamp_ms": stamp_ms,
+            }
         workspace = solver.workspace_summary(extra_joints=merged_extra)
         sh = workspace.get("shoulder_origin_m") or [0.0, 0.0, 0.0]
         max_reach = float(workspace.get("max_reach_m") or 0.0)
@@ -2612,25 +2622,36 @@ class IKPlugin:
         )
 
     def _publish_pose_status(self):
-        pose_pub = self._pose_publisher
-        solver = self._solver
-        if pose_pub is None or solver is None or self._pose_rate_hz <= 0:
+        with self._lock:
+            if not self._running:
+                return
+            pose_pub = self._pose_publisher
+            solver = self._solver
+            default_arm = self._default_arm
+            solvers_copy = dict(self._solvers)
+            slices_copy = dict(self._arm_slices)
+            pose_rate_hz = self._pose_rate_hz
+        if pose_pub is None or solver is None or pose_rate_hz <= 0:
             return
         now = time.monotonic()
-        if self._last_pose_pub_mono and (now - self._last_pose_pub_mono) < (1.0 / self._pose_rate_hz):
+        if self._last_pose_pub_mono and (now - self._last_pose_pub_mono) < (1.0 / pose_rate_hz):
             return
         try:
-            data = self._current_pose_payload(solver, arm_slice=self._arm_slices.get(self._default_arm))
+            data = self._current_pose_payload(
+                solver, arm_slice=slices_copy.get(default_arm), include_workspace=True
+            )
         except KinematicsError:
             return
         if data is None:
             return
-        data["arm"] = self._default_arm
-        if len(self._solvers) > 1:
+        data["arm"] = default_arm
+        if len(solvers_copy) > 1:
             arms_data = {}
-            for name, s in self._solvers.items():
+            for name, s in solvers_copy.items():
                 try:
-                    p = self._current_pose_payload(s, arm_slice=self._arm_slices.get(name))
+                    p = self._current_pose_payload(
+                        s, arm_slice=slices_copy.get(name), include_workspace=False
+                    )
                 except KinematicsError:
                     p = None
                 if p is not None:
@@ -2641,12 +2662,19 @@ class IKPlugin:
 
         msg = String()
         msg.data = json.dumps(data, separators=(",", ":"))
-        pose_pub.publish(msg)
-        self._last_pose_pub_mono = now
+        try:
+            if self._running:
+                pose_pub.publish(msg)
+                self._last_pose_pub_mono = now
+        except Exception:  # noqa: BLE001
+            # Guard against InvalidHandle when stop() destroys the node mid-tick.
+            log.debug("ik pose_pub.publish skipped during teardown", exc_info=True)
 
     def _tick(self):
-        publisher = self._publisher
-        if publisher is None or not self._running:
+        with self._lock:
+            publisher = self._publisher
+            running = self._running
+        if publisher is None or not running:
             return
         self._publish_pose_status()
         cmd = self.next_command()
@@ -2656,7 +2684,11 @@ class IKPlugin:
 
         msg = String()
         msg.data = json.dumps(cmd, separators=(",", ":"))
-        publisher.publish(msg)
+        try:
+            if self._running:
+                publisher.publish(msg)
+        except Exception:  # noqa: BLE001
+            log.debug("ik publisher.publish skipped during teardown", exc_info=True)
 
     def _error(self, message: str) -> dict:
         with self._lock:

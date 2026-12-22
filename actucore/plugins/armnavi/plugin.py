@@ -1697,13 +1697,19 @@ class ArmNaviPlugin:
 
     def _tick(self):
         cmd, decision, completed_acp = self._step_tick()
-        pub = self._publisher
-        if cmd is not None and pub is not None:
+        with self._lock:
+            pub = self._publisher
+            running = self._running
+        if cmd is not None and pub is not None and running:
             from std_msgs.msg import String
 
             m = String()
             m.data = json.dumps(cmd, separators=(",", ":"))
-            pub.publish(m)
+            try:
+                if self._running:
+                    pub.publish(m)
+            except Exception:  # noqa: BLE001
+                log.debug("armnavi publisher.publish skipped during teardown", exc_info=True)
         if completed_acp is not None:
             self._deliver_acp(decision, completed_acp)
         self._maybe_publish_view(decision)

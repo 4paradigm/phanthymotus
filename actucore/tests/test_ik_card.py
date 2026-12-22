@@ -951,3 +951,59 @@ def test_stream_collision_rejection_does_not_advance_tracker_last_q():
     })})())
     assert card.next_command() is None
     assert card._tracker.last_q == safe_q
+
+
+def test_workspace_summary_cache_ignores_unrelated_full_body_joints_and_pose_status_is_fast(monkeypatch):
+    """Full-body sensor/skeleton joints outside an arm's kinematic chain (legs/head)
+    must NOT bypass solver._workspace_cache, and _publish_pose_status must run FK-only."""
+    import time
+
+    card = _make_card()
+    desc = _single_arm_descriptor()
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+    # Warm cache once
+    card._solver.workspace_summary()
+
+    # Feed full-body sensor/skeleton with extra unrelated joints (legs/head)
+    now_ms = int(time.time() * 1000)
+    joints = [{"name": n, "q": 0.0} for n in ARM_JOINTS] + [
+        {"name": "leg_l1_joint", "q": 0.4},
+        {"name": "head_yaw_joint", "q": -0.3},
+    ]
+    card._on_json_input(type("M", (), {"data": json.dumps({"joints": joints, "stamp_ms": now_ms})})())
+
+    sample_calls = [0]
+    orig_sample = card._solver._sample_workspace
+
+    def _counting_sample(*a, **kw):
+        sample_calls[0] += 1
+        return orig_sample(*a, **kw)
+
+    monkeypatch.setattr(card._solver, "_sample_workspace", _counting_sample)
+
+    # 1. get_pose with full-body joints hits workspace cache (0 recomputes)
+    pose_res = card.dispatch("ik", {"action": "get_pose"})
+    assert pose_res["ok"] is True
+    assert sample_calls[0] == 0
+
+    # 2. _publish_pose_status runs lightweight FK-only payload without workspace recompute
+    sent = []
+
+    class _FakePub:
+        def publish(self, msg):
+            sent.append(json.loads(msg.data))
+
+    import sys, types
+    std_msgs = types.ModuleType("std_msgs")
+    std_msgs_msg = types.ModuleType("std_msgs.msg")
+    std_msgs_msg.String = type("String", (), {"data": ""})
+    std_msgs.msg = std_msgs_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_msgs)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msgs_msg)
+
+    card._pose_publisher = _FakePub()
+    card._last_pose_pub_mono = 0.0
+    card._publish_pose_status()
+    assert len(sent) == 1
+    assert "pose" in sent[0] and "workspace" in sent[0]
+    assert sample_calls[0] == 0
