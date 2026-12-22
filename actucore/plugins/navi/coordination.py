@@ -200,9 +200,28 @@ def _compute_yaw_rate(decision, config, odom, cam_yaw, target_yaw_body,
 
 
 def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired_yaw,
-                            wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front):
+                            wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front,
+                            *, place_mode: bool = False):
     """Apply dual-threshold obstacle-look pitch hysteresis or normal gaze pitch."""
     from . import policy as P
+
+    if place_mode:
+        # Saved-map navigation relies on horizontal RGB-D views of walls/landmarks
+        # for continuous localization; never pitch down 43 deg at the floor, and
+        # actively return head pitch to level if tilted down from a prior action.
+        state.head_obstacle_look = False
+        wy = 0.0
+        if (cam_pitch is not None and config.head_wy_max > 0.0
+                and abs(cam_pitch) > config.head_pitch_deadband_rad):
+            wy = _bounded_rate(config.head_k_pitch_rad * (0.0 - cam_pitch),
+                               config.head_wy_max, config.head_floor_wy)
+        return P.HeadDecision(
+            _rotate_twist(wy, wz), "gaze",
+            f"地点导航保持头部平视 (cam_yaw={cam_yaw:+.2f}->{desired_yaw:+.2f}, pitch={cam_pitch:+.2f})"
+            if cam_pitch is not None
+            else f"地点导航保持头部平视 (cam_yaw={cam_yaw:+.2f}->{desired_yaw:+.2f})",
+            cam_yaw, cam_pitch, desired_yaw,
+        )
 
     enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.25)
     exit_clear_m = config.obstacle_stop_m + 0.40
@@ -300,7 +319,8 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         return P.HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
 
     lidar_covers_front = P._lidar_guards_front(depth, config, state)
-    if (not state.startup_ground_checked
+    if (not place_mode
+            and not state.startup_ground_checked
             and not lidar_covers_front
             and config.head_wy_max > 0.0
             and cam_pitch is not None
@@ -325,7 +345,8 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     if abs(cam_yaw) > recenter_yaw_limit or pitch_out or decision.status == P.BLIND:
         wz = (_clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
               if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad else 0.0)
-        wy = (_clamp(config.head_k_pitch_rad * (0.52 - cam_pitch), config.head_wy_max)
+        recenter_pitch = 0.0 if place_mode else 0.52
+        wy = (_clamp(config.head_k_pitch_rad * (recenter_pitch - cam_pitch), config.head_wy_max)
               if pitch_out and config.head_wy_max > 0.0 and cam_pitch is not None else 0.0)
         return P.HeadDecision(_rotate_twist(wy, wz), "recenter",
                               "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
@@ -366,4 +387,5 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     wz = _compute_yaw_rate(decision, config, odom, cam_yaw, target_yaw_body,
                            desired_yaw, envelope, live_obj, in_arrival_zone, bypassing)
     return _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired_yaw,
-                                   wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front)
+                                   wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front,
+                                   place_mode=place_mode)

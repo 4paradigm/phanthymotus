@@ -91,7 +91,7 @@ def _gpu_visual_match_counts(pairs, kf_idx, kf_poses, *, max_dist=_GPU_CROSS_KF_
 
 
 def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_parallax,
-                         best_vm=0, rival_vm=0):
+                         best_vm=0, rival_vm=0, scan_points=None):
     """Decide whether a refined global relocalization candidate is safe to lock.
 
     Scan-only mode preserves the strict parallax + 0.12 uniqueness requirement.
@@ -113,6 +113,10 @@ def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_paral
                 and score >= .65):
             return True
         return score >= _GLOBAL_ACCEPT_INLIER
+    # Sparse scans (e.g. pitched-down floor views with < 300 points) can falsely
+    # achieve >0.95 inlier fraction on small map patches; require visual confirmation.
+    if scan_points is not None and scan_points < 300:
+        return False
     visual_supported = (
         score >= .82
         and med_err <= .085
@@ -1071,6 +1075,7 @@ class SavedMapNavigation:
             moved_parallax=moved_parallax,
             best_vm=best_vm,
             rival_vm=rival_vm,
+            scan_points=len(scans[-1]),
         )
         correction = best @ inv if accepted else None
         return correction, score, rival, med_err, best_vm

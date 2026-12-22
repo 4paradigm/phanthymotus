@@ -1428,6 +1428,13 @@ class NaviPlugin:
             # does not flip-flop across the static boundary into repeated replans.
             handed_over = False
             escape_dist = math.hypot(route.escape_target[0] - x, route.escape_target[1] - y)
+            if escape_dist > 1.5:
+                route.escape_target = None
+                route.escape_s = 0.
+                route.recovery = "planning"
+                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                 daemon=True, name="navi_place_replan").start()
+                return wait_for_route("脱困点偏离当前定位，正在重新规划路径")
             if escape_dist <= 0.06 or route.grid.has_margin((x, y), 0.05):
                 for try_yaw in (yaw, None):
                     try:
