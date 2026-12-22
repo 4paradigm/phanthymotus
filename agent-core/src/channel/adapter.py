@@ -76,7 +76,9 @@ class InboundMessage:
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
     # Optional lazy media load, called by ChannelManager only after admission.
     prepare_attachments: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
-    create_time: str = ''   # 平台消息创建时间，飞书使用毫秒时间戳
+    # 仅为依赖其他消息的指令提供，等图后可再次调用权限检查。
+    prepare_context: Callable[[Callable[[], bool]], Awaitable[dict]] | None = field(
+        default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -183,11 +185,6 @@ class ChannelAdapter(ABC):
     async def health_check(self) -> tuple[bool, str]:
         """返回 (是否连通, 失败原因)。默认只看 _running，子类应重写为真实探测。"""
         return (self._running, '' if self._running else 'adapter not running')
-
-    async def get_message_context(self, msg: InboundMessage, *,
-                                  can_read: Callable[[], bool] | None = None) -> dict:
-        """按需收集上下文。若等待后才读取，须再次调用 can_read 确认权限。"""
-        return {}
 
     def should_auto_reconnect(self) -> bool:
         """需要人工处理的连接状态可由适配器禁止自动重连。"""

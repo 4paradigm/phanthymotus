@@ -775,29 +775,27 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
-        # 发令者通过权限检查后才允许等图或读取历史，发布前再次核对权限。
         message_context = {}
-        context_adapter = None
-        if msg.platform == 'feishu' and not is_bot and msg.chat_type == 'group':
-            context_adapter = self._adapters.get(msg.channel_id)
-        if msg.prepare_attachments is not None or context_adapter is not None:
-            if msg.prepare_attachments is not None:
-                await msg.prepare_attachments()
-            if context_adapter is not None:
-                def can_read_images() -> bool:
-                    llm = config.main.get('event', {}).get('llm', {})
-                    return (not private_chat and bool(llm.get('vision_input'))
-                            and acl.check_permission(msg.platform, msg.user_id, required_role='operator')[0])
+        if msg.prepare_attachments:
+            await msg.prepare_attachments()
+        if msg.prepare_context:
+            def can_read_images() -> bool:
+                llm = config.main.get('event', {}).get('llm', {})
+                return (not private_chat and bool(llm.get('vision_input'))
+                        and acl.check_permission(msg.platform, msg.user_id, 'operator')[0])
 
-                message_context = await context_adapter.get_message_context(msg, can_read=can_read_images)
-                if self._adapters.get(msg.channel_id) is not context_adapter:
-                    return  # 等图期间渠道已停用或重启。
-            if not private_chat and not is_bot:
-                user = acl.get_user(msg.platform, msg.user_id)
-                required = 'operator' if message_context.get('messages') else 'viewer'
-                allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role=required)
-                if user is None or not allowed:
-                    return
+            adapter = self._adapters.get(msg.channel_id)
+            if adapter is None:
+                return
+            message_context = await msg.prepare_context(can_read_images)
+            if self._adapters.get(msg.channel_id) is not adapter:
+                return  # 等图期间渠道已停用或重启。
+
+        if (msg.prepare_attachments or msg.prepare_context) and not private_chat and not is_bot:
+            user = acl.get_user(msg.platform, msg.user_id)
+            required = 'operator' if message_context.get('messages') else 'viewer'
+            if user is None or not acl.check_permission(msg.platform, msg.user_id, required)[0]:
+                return
 
         # 4. Store last conversation context for reply routing (persisted)
         self._set_last_context(
@@ -862,7 +860,6 @@ class ChannelManager:
                 'expect_reply': msg.expect_reply,
                 'trusted_bot_id': trusted_bot_id,
                 'files': files,
-                **({'context_image_count': len(message_context['messages'])} if message_context else {}),
             }
         })
         return True

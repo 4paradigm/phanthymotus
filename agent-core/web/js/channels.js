@@ -342,20 +342,22 @@ function _handleChannelAction(e) {
     case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
     case 'trusted-bots': _showTrustedBots(channel, item); break;
     case 'context-limit': _setContextLimit(channel, btn); break;
-    case 'read-context-images': _setContextImageReading(channel, btn); break;
+    case 'read-context-images':
+      _updateFeishu(channel.id, btn, { read_context_images: channel.read_context_images === false });
+      break;
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
     case 'delete':     _confirmChannelDelete(channel, item, btn); break;
   }
 }
 
-async function _setQQGroup(channel, btn) {
+async function _setQQGroup({ id, group_enabled }, btn) {
   btn.disabled = true;
   try {
-    const response = await fetch('/api/channel/qq/' + encodeURIComponent(channel.id) + '/group', {
+    const response = await fetch('/api/channel/qq/' + encodeURIComponent(id) + '/group', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ group_enabled: !channel.group_enabled }),
+      body: JSON.stringify({ group_enabled: !group_enabled }),
     });
     if (!response.ok) throw new Error();
     await _loadChannels();
@@ -366,10 +368,12 @@ async function _setQQGroup(channel, btn) {
   }
 }
 
-async function _updateFeishuContext(channel, btn, updates, label) {
+async function _updateFeishu(id, btn, updates) {
+  const label = btn.textContent;
   btn.disabled = true;
+  btn.textContent = 'Saving…';
   try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(channel.id)}`, {
+    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates),
@@ -380,16 +384,11 @@ async function _updateFeishuContext(channel, btn, updates, label) {
     }
     await _loadChannels();
   } catch (e) {
-    alert(`${label}未能更新：${e.message}`);
+    alert('Update failed: ' + e.message);
   } finally {
     btn.disabled = false;
+    btn.textContent = label;
   }
-}
-
-function _setContextImageReading(channel, btn) {
-  return _updateFeishuContext(channel, btn, {
-    read_context_images: channel.read_context_images === false,
-  }, '群聊读图设置');
 }
 
 function _setContextLimit(channel, btn) {
@@ -397,36 +396,16 @@ function _setContextLimit(channel, btn) {
     String(channel.context_message_limit ?? 15));
   if (value === null) return;
   const limit = _imageLimit(value);
-  if (limit === null) return;
-  return _updateFeishuContext(channel, btn, {
-    context_message_limit: limit,
-  }, '图片上限');
+  if (limit !== null) return _updateFeishu(channel.id, btn, { context_message_limit: limit });
 }
 
-async function _channelSetBotToBot(id, enabled, btn) {
+function _channelSetBotToBot(id, enabled, btn) {
   if (enabled && !confirm(
     'Enable Bot @ Bot for this Feishu channel?\n\n'
     + 'Any bot in a shared group can explicitly @mention this Agent, but only Bots listed '
     + 'under Trusted Bots can activate Skills or invoke bound tools.'
   )) return;
-
-  btn.disabled = true;
-  btn.textContent = 'Saving…';
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bot_to_bot_enabled: enabled }),
-    });
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      alert(j.detail || `Update failed (${res.status})`);
-    }
-  } catch (e) {
-    alert('Update failed: ' + e.message);
-  } finally {
-    setTimeout(_loadChannels, 500);
-  }
+  return _updateFeishu(id, btn, { bot_to_bot_enabled: enabled });
 }
 
 function _trustedBotRowHtml(bot = {}) {
@@ -509,7 +488,7 @@ function _readTrustedBotRows(form) {
   return bots;
 }
 
-async function _saveTrustedBots(id, form, btn) {
+function _saveTrustedBots(id, form, btn) {
   let trustedBots;
   try {
     trustedBots = _readTrustedBotRows(form);
@@ -520,25 +499,7 @@ async function _saveTrustedBots(id, form, btn) {
   if (trustedBots.length && !confirm(
     'Trust these Bots with full Agent execution access?\n\nOnly exact open_id + group chat_id pairs will match.'
   )) return;
-
-  btn.disabled = true;
-  btn.textContent = 'Saving…';
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trusted_bots: trustedBots }),
-    });
-    if (!res.ok) {
-      const json = await res.json().catch(() => ({}));
-      throw new Error(json.detail || `Update failed (${res.status})`);
-    }
-    _loadChannels();
-  } catch (e) {
-    alert('Update failed: ' + e.message);
-    btn.disabled = false;
-    btn.textContent = 'Save';
-  }
+  return _updateFeishu(id, btn, { trusted_bots: trustedBots });
 }
 
 async function _channelStop(id, btn) {

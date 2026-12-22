@@ -34,6 +34,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Callable
 from weakref import WeakValueDictionary
 
@@ -80,22 +81,16 @@ _PAST_IMAGE = re.compile(r'刚[才刚发传]|之前|上[面文方张图]|上一�
                          r'\b(?:above|previous|earlier|last)\b', re.I)
 _NEXT_IMAGE = re.compile(r'接下来|稍后|等[会下我]|待会|随后|马上发|我会发|我再发|后面|下[面文方张]|'
                          r'下一[张条]|(?<!一)下图(?![片像])|\b(?:below|following|next|will send)\b', re.I)
-_IMAGE_COUNT = re.compile(r'(?<![第\d一二两三四五六七八九十])'
-                          r'(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])\s*张')
+_DIGITS = str.maketrans('一二两三四五六七八九', '1223456789')
 
 
 def _image_count(text: str) -> int | None:
-    match = _IMAGE_COUNT.search(text)
+    # 排除“第 2 张”这类序号。
+    match = re.search(r'(?<![第\d十])(\d?十\d?|\d{1,3})\s*张', text.replace(' ', '').translate(_DIGITS))
     if not match:
         return None
-    number = match[1].replace('两', '二')
-    if number.isdecimal():
-        return int(number)
-    digits = '零一二三四五六七八九'
-    tens, sep, ones = number.partition('十')
-    if not sep:
-        return digits.index(number)
-    return digits.index(tens or '一') * 10 + digits.index(ones or '零')
+    tens, sep, ones = match[1].partition('十')
+    return int(tens or 1) * 10 + int(ones or 0) if sep else int(tens)
 
 
 @dataclass
@@ -675,14 +670,6 @@ class FeishuAdapter(ChannelAdapter):
             if not text and not attachments:
                 return
 
-            if not is_bot and raw.get('chat_type') == 'group':
-                # 同一发令人的新 @ 取代旧请求，不能让旧请求超时后再回查图片。
-                previous = self._image_waits.get((raw['chat_id'], raw['sender_id']))
-                if previous:
-                    if int(raw.get('create_time') or 0) < previous.after:
-                        return
-                    previous.ready.cancel()
-
             expect_reply = None
             if is_bot:
                 if text.startswith(_BOT_REQUEST_LABEL):
@@ -713,8 +700,16 @@ class FeishuAdapter(ChannelAdapter):
                 chat_type=raw.get('chat_type', ''),
                 mentions=mentions,
                 expect_reply=expect_reply,
-                create_time=str(raw.get('create_time', '')),
             )
+            if not is_bot and msg.chat_type == 'group':
+                created = _created_ms(raw)
+                previous = self._image_waits.get((msg.chat_id, msg.user_id))
+                if previous:
+                    if created < previous.after:
+                        return
+                    previous.ready.cancel()
+                if raw['message_type'] == 'text' and _IMAGE_HINT.search(text):
+                    msg.prepare_context = partial(self._image_context, msg, created)
             await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')
@@ -724,7 +719,7 @@ class FeishuAdapter(ChannelAdapter):
         wait = self._image_waits.get((raw['chat_id'], raw['sender_id']))
         if not wait or wait.ready.done():
             return
-        created = int(raw.get('create_time') or 0)
+        created = _created_ms(raw)
         key = _message_content(raw).get('image_key')
         if not wait.after < created <= wait.until or not raw.get('message_id') or not key:
             return
@@ -762,10 +757,7 @@ class FeishuAdapter(ChannelAdapter):
                         or item.get('chat_id') != msg.chat_id):
                     continue
                 mid = item.get('message_id')
-                try:
-                    created = int(item['create_time'])
-                except (KeyError, TypeError, ValueError):
-                    continue
+                created = _created_ms(item)
                 if not mid or mid == msg.message_id or mid in images or not 0 < created < before:
                     continue
                 sender = (item.get('sender') or {}).get('id', '')
@@ -797,67 +789,54 @@ class FeishuAdapter(ChannelAdapter):
             file = await self._download(image.message_id, image.key, 'image', KIND_IMAGE,
                                         name='image.jpg', fallback_ext='.jpg',
                                         max_bytes=min(remaining, limit_for('feishu', KIND_IMAGE)))
-            if file:
-                remaining -= file.size
-            else:
+            if not file:
                 context['error'] = '有图片未能下载，不能推断其内容'
+                continue
+            remaining -= file.size
             context['messages'].append({
                 'message_id': image.message_id, 'user_id': image.user_id,
-                'create_time': str(image.created), 'message_type': 'image',
-                'files': [file.to_dict()] if file else [],
+                'create_time': str(image.created), 'message_type': 'image', 'files': [file.to_dict()],
             })
 
-    async def get_message_context(self, msg: InboundMessage, *,
-                                  can_read: Callable[[], bool] | None = None) -> dict:
-        """按 @ 指令选取独立图片，补图与历史图不会混用。"""
-        if msg.sender_type != 'user' or msg.chat_type != 'group':
-            return {}
+    async def _image_context(self, msg: InboundMessage, before: int, can_read: Callable[[], bool]) -> dict:
+        """明确指向上文时直接查历史。其他请求先等新图，未指定方向且没收到图才回查。"""
         options = context_image_settings(self.config)
         limit = options['context_message_limit']
-        enabled = options['read_context_images']
-        context = {'limit': limit, 'read_context_images': enabled, 'messages': []}
+        count = _image_count(msg.text)
+        context = {'messages': [], 'limit': count or limit, 'direction': 'before',
+                   'read_context_images': options['read_context_images'] is True}
         try:
-            if type(enabled) is not bool:
-                raise ValueError('读图开关必须是布尔值')
-            if not enabled or not _IMAGE_HINT.search(msg.text):
-                return context
-            if can_read and not can_read():
-                context['error'] = '当前角色无 Read 权限或模型未开启图片输入'
-                return context
+            if not context['read_context_images']:
+                raise ValueError('群聊读图已关闭')
+            if not can_read():
+                raise ValueError('当前账号无 Read 权限或模型未开启图片输入')
             if type(limit) is not int or not 1 <= limit <= 50:
-                raise ValueError('图片数量必须是 1 到 50 的整数')
-            before = int(msg.create_time)
-            if before <= 0 or not msg.chat_id or not msg.user_id or not msg.message_id:
-                raise ValueError('缺少当前消息的时间或标识，无法确定图片范围')
-
-            count = _image_count(msg.text)
-            if count is not None:
-                if not 1 <= count <= limit:
-                    raise ValueError(f'本次最多读取 {limit} 张图片')
-                context['limit'] = count
+                raise ValueError('图片上限应为 1 到 50 的整数')
+            if count is not None and not 1 <= count <= limit:
+                raise ValueError(f'本次最多读取 {limit} 张图片')
+            if before <= 0 or not all((msg.chat_id, msg.user_id, msg.message_id)):
+                raise ValueError('缺少当前消息的时间或标识')
 
             images = []
-            context['direction'] = 'before'
             if not _PAST_IMAGE.search(msg.text):
-                future = bool(_NEXT_IMAGE.search(msg.text))
                 count = count or 1
-                images = await self._wait_for_images(
-                    msg, before, count, _EXPLICIT_IMAGE_WAIT if future else _IMAGE_WAIT)
-                if can_read and not can_read():
-                    context['error'] = '等图期间已失去读图权限'
-                    return context
+                future = _NEXT_IMAGE.search(msg.text)
+                timeout = _EXPLICIT_IMAGE_WAIT if future else _IMAGE_WAIT
+                images = await self._wait_for_images(msg, before, count, timeout)
+                if not can_read():
+                    raise ValueError('等图期间已失去读图权限')
                 if images or future:
                     context['direction'] = 'after'
                     if len(images) < count:
                         context['error'] = f'等待补图超时，已收到 {len(images)}/{count} 张'
-                    if not images:
-                        return context
             await asyncio.wait_for(self._load_images(msg, before, images, context), _IMAGE_IO_TIMEOUT)
         except asyncio.TimeoutError:
-            context['error'] = '图片读取超时，未获得完整图片'
-        except Exception as e:
-            context['error'] = f'未能完整读取群聊图片：{e}'
-            print(f'[feishu] image context failed: {e}')
+            context['error'] = '图片读取超时'
+        except ValueError as exc:
+            context['error'] = str(exc)
+        except Exception as exc:
+            context['error'] = '群聊图片读取失败'
+            print(f'[feishu] image context failed: {type(exc).__name__}')
         context['messages'].reverse()
         return context
 
@@ -936,10 +915,8 @@ class FeishuAdapter(ChannelAdapter):
 
         identity = f'{self.channel_id}\0{res_type}\0{message_id}\0{key}'
         resource_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
-        path = store.cached_path(self.channel_id, resource_id, name, fallback_ext)
-        lock = self._resource_locks.setdefault(resource_id, asyncio.Lock())
-        async with lock:
-            cached = store.attachment_from_path(path, kind=kind, name=name)
+        async with self._resource_locks.setdefault(resource_id, asyncio.Lock()):
+            path, cached = store.cached_attachment(self.channel_id, resource_id, kind, name, fallback_ext)
             if cached:
                 if max_bytes is not None and cached.size > max_bytes:
                     raise ValueError('图片超过本次读取大小限制')
@@ -954,14 +931,17 @@ class FeishuAdapter(ChannelAdapter):
             except Exception as e:
                 print(f'[feishu] resource download failed: {e}')
                 return None
-            if not isinstance(result, tuple) or not isinstance(result[0], (bytes, bytearray)):
+            if not isinstance(result, tuple) or not result[0] or not isinstance(result[0], (bytes, bytearray)):
                 return None
             payload, headers = result
-            if not payload:
-                return None
             mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
             return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
                                     name=name, mime=mime, fallback_ext=fallback_ext, path=path)
+
+
+def _created_ms(message: dict) -> int:
+    value = str(message.get('create_time', ''))
+    return int(value) if value.isdecimal() and len(value) <= 16 else 0
 
 
 def _message_content(raw: dict) -> dict:
