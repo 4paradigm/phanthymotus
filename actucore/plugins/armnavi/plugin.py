@@ -76,7 +76,7 @@ def _sensor_qos():
     )
 
 
-def _grasp_qos():
+def _grasp_pub_qos():
     from rclpy.qos import (
         DurabilityPolicy,
         HistoryPolicy,
@@ -86,6 +86,25 @@ def _grasp_qos():
 
     return QoSProfile(
         reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=10,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+
+def _grasp_sub_qos():
+    """BEST_EFFORT subscriber is compatible with BOTH RELIABLE and BEST_EFFORT
+    publishers in ROS2 DDS (required for socket-bridged drivers like Tianyi 2.0
+    whose outbound bridge publishes BEST_EFFORT)."""
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+    )
+
+    return QoSProfile(
+        reliability=ReliabilityPolicy.BEST_EFFORT,
         history=HistoryPolicy.KEEP_LAST,
         depth=10,
         durability=DurabilityPolicy.VOLATILE,
@@ -1450,7 +1469,7 @@ class ArmNaviPlugin:
 
         node = Node("actucore_armnavi")
         pub = node.create_publisher(String, self._topic, _sensor_qos())
-        grasp_pub = node.create_publisher(String, self._grasp_topic, _grasp_qos())
+        grasp_pub = node.create_publisher(String, self._grasp_topic, _grasp_pub_qos())
         view_pub = node.create_publisher(CompressedImage, self._view_topic, _sensor_qos())
         timer = node.create_timer(1.0 / self._rate_hz, self._tick)
         with self._lock:
@@ -1518,7 +1537,7 @@ class ArmNaviPlugin:
                 if self._node is not None:
                     from std_msgs.msg import String
 
-                    qos = _grasp_qos() if role == "grasp_state" else _sensor_qos()
+                    qos = _grasp_sub_qos() if role == "grasp_state" else _sensor_qos()
                     self._node.create_subscription(
                         String, topic, self._on_json_msg, qos
                     )
@@ -1734,14 +1753,16 @@ class ArmNaviPlugin:
             return None, now_ms, False
 
         max_age = self._config.max_obs_age_ms
-        # When dynamic camera_mount is active (pan-tilt head), fail closed if mount stalled.
+        # When dynamic camera_mount is active (pan-tilt head), hold still (`BLIND`,
+        # candidates_3d=None, has_extr=True) on transient bridge gaps rather than
+        # permanently failing the task with "missing extrinsics".
         if dynamic_mount:
             if (
                 not extr_ms
                 or (now_ms - extr_ms) > max_age
                 or (extr_recv_ms and (now_ms - extr_recv_ms) > max_age)
             ):
-                return None, extr_ms or now_ms, False
+                return None, extr_ms or now_ms, True
 
         if (
             objects is None
@@ -1824,9 +1845,10 @@ class ArmNaviPlugin:
 
         flange_mat = geom_mod.pose_to_matrix(live_flange) if live_flange is not None else None
 
-        # Build self-arm capsules so depth points on the robot's own arms/hands are ignored
+        # Build generous self-arm capsules so depth points on the robot's own arms/hands
+        # are ignored even under elbow bend and ~5-8 cm dynamic head-mount calibration error.
         self_segs: list[tuple[np.ndarray, np.ndarray, float]] = []
-        hand_r = max(0.08, self._profile.envelope_radius_m + 0.05)
+        hand_r = max(0.16, self._profile.envelope_radius_m + 0.12)
         arm_entries: list[tuple[str, tuple[float, ...]]] = []
         if eef_poses:
             arm_entries.extend(eef_poses.items())
@@ -1836,9 +1858,13 @@ class ArmNaviPlugin:
             sh, _ = policy_mod.arm_reach_spec(self._config, a_name)
             p_sh = np.array(sh, dtype=np.float64)
             p_fl = np.array(fpose[:3], dtype=np.float64)
-            self_segs.append((p_sh, p_fl, 0.11))
-            tcp_p = geom_mod.flange_to_tcp(fpose, self._profile.for_arm(a_name).tcp_offset)
-            self_segs.append((p_fl, np.array(tcp_p[:3], dtype=np.float64), hand_r))
+            self_segs.append((p_sh, p_fl, 0.20))
+            a_prof = self._profile.for_arm(a_name)
+            tcp_p = geom_mod.flange_to_tcp(fpose, a_prof.tcp_offset)
+            p_tcp = np.array(tcp_p[:3], dtype=np.float64)
+            R_tcp = geom_mod.quat_to_matrix(tcp_p[3:7])
+            p_tip = p_tcp + R_tcp[:, 2] * max(0.12, a_prof.finger_length_m + 0.04)
+            self_segs.append((p_fl, p_tip, hand_r))
 
         with self._lock:
             raw_tgt = (
@@ -1860,7 +1886,13 @@ class ArmNaviPlugin:
         if tgt_ext is not None:
             clear_r = max(0.085, 0.60 * max(float(tgt_ext[0]), float(tgt_ext[1])) + 0.03)
 
-        # Sample non-target VOP objects as semantic obstacles (skip table/desk labels)
+        # Sample non-target VOP objects inside workspace as semantic obstacles.
+        # Ignore surfaces/furniture and any robot/arm/hand labels so VOP never turns the
+        # robot's own approaching arm ("robot arm", "quadruped robot", "hand") into an obstacle.
+        _IGNORED_VOP_SUBSTRINGS = (
+            "robot", "arm", "hand", "finger", "wrist", "gripper", "claw", "manipulator", "glove",
+            "table", "desk", "counter", "surface", "floor", "wall",
+        )
         vop_obs: list[tuple[np.ndarray, float, str]] = []
         if objects and isinstance(objects.get("objects"), list):
             wanted = (target or "").strip().lower()
@@ -1872,7 +1904,7 @@ class ArmNaviPlugin:
                     continue
                 name = str(obj.get("name") or "").strip()
                 low_name = name.lower()
-                if low_name in ("table", "desk", "counter", "dining table", "surface"):
+                if any(kw in low_name for kw in _IGNORED_VOP_SUBSTRINGS):
                     continue
                 if wanted and (
                     policy_mod.object_key(obj).lower() == wanted
@@ -1894,6 +1926,13 @@ class ArmNaviPlugin:
                         sample.point_cam, extr, flange_matrix_base=flange_mat
                     )
                 except camera_mod.CameraGeometryError:
+                    continue
+                # Skip room objects far outside the arm workspace
+                if not (
+                    ws_lo[0] - 0.05 <= float(p_base[0]) <= ws_hi[0] + 0.15
+                    and ws_lo[1] - 0.10 <= float(p_base[1]) <= ws_hi[1] + 0.10
+                    and ws_lo[2] - 0.10 <= float(p_base[2]) <= ws_hi[2] + 0.10
+                ):
                     continue
                 rad = max(0.04, min(0.18, 0.55 * max(sample.extent_m[0], sample.extent_m[1])))
                 vop_obs.append((p_base, rad, name or "object"))
@@ -2271,7 +2310,13 @@ class ArmNaviPlugin:
             if arm:
                 msg["arm"] = arm
             if active_scene is not None and (active_scene.table is not None or active_scene.obstacles):
-                msg["scene"] = active_scene.to_wire_dict(max_obstacles=12)
+                wire_scene = active_scene.to_wire_dict(max_obstacles=12)
+                # During precision insert/retreat, keep tabletop protection active in IK while
+                # omitting obstacle spheres so fingers can close cleanly around the target.
+                if self._state.mode in (policy_mod.MODE_ALIGN_INSERT, policy_mod.MODE_RETREAT):
+                    wire_scene["obstacles"] = []
+                if wire_scene.get("table") or wire_scene.get("obstacles"):
+                    msg["scene"] = wire_scene
             return msg, decision, completed_acp
 
     def _tick(self):

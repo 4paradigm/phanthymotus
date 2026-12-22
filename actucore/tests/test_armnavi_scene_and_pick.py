@@ -541,3 +541,79 @@ def test_eye_in_hand_scene_estimator_missing_flange_and_pick_closed_empty_abort(
     assert dec.status == policy_mod.FAILED and "空抓" in dec.reason
     assert completed_acp is not None and completed_acp[1] == "pick"
     assert card.dispatch("armnavi", {"action": "info"})["phase"] == policy_mod.FAILED
+
+
+def test_vop_self_robot_arm_labels_excluded_and_stale_mount_blinds_not_fails():
+    """Live Tianyi 2.0 regressions:
+    1. VOP detecting the robot's own moving arm as 'robot arm' / 'quadruped robot' MUST NOT
+       become an obstacle that blocks IK!
+    2. A transient >1.5 s dynamic `torso_mount` bridge gap enters BLIND (hold still) instead
+       of permanently aborting `approach`/`pick` with 'missing extrinsics'.
+    """
+    desc = single_arm_descriptor(expected_hz=20.0)
+    ik = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "rate_hz": 20.0}, executor=None)
+    ik.dispatch("ik", {"action": "start", "control_interface": desc, "input_topics": ["/robot/joints"]})
+    ik_info = ik.dispatch("ik", {"action": "info"})
+    intr, extr = _overhead_camera(cam_pos=(0.45, 0.0, 0.60), frame="base_link")
+    cam_decl = {
+        "schema": "motus.camera/1",
+        "intrinsics": {"fx": intr.fx, "fy": intr.fy, "cx": intr.cx, "cy": intr.cy, "width": 640, "height": 480},
+        "vendor": {
+            "body_mount": {
+                "schema": "motus.camera_mount/1",
+                "mode": "dynamic",
+                "length_unit": "m",
+                "transform_direction": "body_from_camera",
+                "parent_frame": "base_link",
+                "child_frame": "head_optical",
+                "topic": "/tianyi/torso_mount",
+            }
+        },
+    }
+    card = ArmNaviPlugin({"rate_hz": 20.0, "max_obs_age_ms": 1500}, executor=None)
+    assert card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": {"/cam/objects": cam_decl, "/cam/depth": cam_decl},
+    })["state"] == "running"
+
+    now_ms = int(time.time() * 1000)
+    # Inject live dynamic mount + depth + VOP containing own 'robot arm' & 'quadruped robot' + 'bottle'
+    card.ingest_json({
+        "schema": "motus.camera_mount/1",
+        "mode": "dynamic",
+        "status": "available",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "parent_frame": "base_link",
+        "child_frame": "head_optical",
+        "stamp_ns": now_ms * 1_000_000,
+        "matrix": extr.matrix.tolist(),
+    }, now_ms=now_ms)
+    card.ingest_json({"arm": "arm", "frame": "base_link", "pose": [0.25, 0.15, 0.25, 0, 0, 0, 1], "stamp_ms": now_ms}, now_ms=now_ms)
+    with card._obs_lock:
+        card._depth_map = _synthesize_table_depth(intr, extr, table_z=0.10, table_front_x=0.25, table_back_x=0.75)
+        card._depth_ms = now_ms
+    card.ingest_json({
+        "objects": [
+            {"name": "bottle", "confidence": 0.90, "bbox_norm": [0.45, 0.45, 0.55, 0.55]},
+            {"name": "robot arm", "confidence": 0.92, "bbox_norm": [0.20, 0.40, 0.35, 0.60]},
+            {"name": "quadruped robot", "confidence": 0.85, "bbox_norm": [0.22, 0.38, 0.36, 0.58]},
+        ],
+        "timestamp": now_ms / 1000.0,
+    }, now_ms=now_ms)
+
+    assert card.dispatch("armnavi", {"action": "approach", "target": "bottle"})["state"] == "running"
+    cmd, dec = card.next_command(now_ms=now_ms, dt=0.05)
+    assert card._last_scene is not None
+    labels = [o.label for o in card._last_scene.obstacles]
+    assert "robot arm" not in labels and "quadruped robot" not in labels
+
+    # Simulate a transient 2.0 s dynamic mount gap -> must enter BLIND, NOT permanently FAIL!
+    later_ms = now_ms + 2000
+    card.ingest_json({"arm": "arm", "frame": "base_link", "pose": [0.25, 0.15, 0.25, 0, 0, 0, 1], "stamp_ms": later_ms}, now_ms=later_ms)
+    cmd2, dec2 = card.next_command(now_ms=later_ms, dt=0.05)
+    assert cmd2 is None
+    assert dec2.status == policy_mod.BLIND
+    assert dec2.status != policy_mod.FAILED
