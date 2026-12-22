@@ -25,7 +25,9 @@ from .solver import (
 
 DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm)
 DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg)
-DEFAULT_MAX_JOINT_JUMP = 0.25     # rad / 单步允许的最大关节跳变
+# 完全伸直奇异位形缩进 2 cm 时，物理几何必经约 0.35~0.45 rad 屈肘；
+# 0.65 rad (~37°) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
+DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化
 DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定
 
 
