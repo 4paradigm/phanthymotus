@@ -368,12 +368,14 @@ def test_closed_loop_armnavi_through_ik_card_approach_insert_retreat(hand_profil
 
     arrived_dec = None
     for tick in range(160):
-        now_ms += 50
+        now_ms = max(now_ms + 50, int(time.time() * 1000))
         _sync_sensors(now_ms)
         cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
         if cmd is not None:
-            # Feed `control/eef` directly into PR #544 IK card
+            # Refresh joint feedback right before IK solve so slow QEMU emulation never trips 300ms staleness
             import json
+            live_ms = int(time.time() * 1000)
+            ik._on_json_input(type("Msg", (), {"data": f'{{"values": {list(q_sim)}, "stamp_ms": {live_ms}}}'})())
             ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
             jcmd = ik.next_command()
             assert jcmd is not None, f"IK rejected armnavi command at tick {tick}: {ik._last_reject_reason}"
@@ -399,11 +401,13 @@ def test_closed_loop_armnavi_through_ik_card_approach_insert_retreat(hand_profil
     assert ins["state"] == "running"
     ins_arrived = None
     for tick in range(80):
-        now_ms += 50
+        now_ms = max(now_ms + 50, int(time.time() * 1000))
         _sync_sensors(now_ms)
         cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
         if cmd is not None:
             import json
+            live_ms = int(time.time() * 1000)
+            ik._on_json_input(type("Msg", (), {"data": f'{{"values": {list(q_sim)}, "stamp_ms": {live_ms}}}'})())
             ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
             jcmd = ik.next_command()
             assert jcmd is not None, f"IK rejected insert at tick {tick}: {ik._last_reject_reason}"
@@ -428,11 +432,13 @@ def test_closed_loop_armnavi_through_ik_card_approach_insert_retreat(hand_profil
     assert ret["state"] == "running"
     ret_arrived = None
     for tick in range(80):
-        now_ms += 50
+        now_ms = max(now_ms + 50, int(time.time() * 1000))
         _sync_sensors(now_ms)
         cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
         if cmd is not None:
             import json
+            live_ms = int(time.time() * 1000)
+            ik._on_json_input(type("Msg", (), {"data": f'{{"values": {list(q_sim)}, "stamp_ms": {live_ms}}}'})())
             ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
             jcmd = ik.next_command()
             assert jcmd is not None, f"IK rejected retreat at tick {tick}: {ik._last_reject_reason}"
@@ -790,6 +796,16 @@ def test_armnavi_with_ik_fed_by_sensor_skeleton_full_body():
         _sync_skeleton(now_ms)
         cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
         if cmd is not None:
+            # Refresh live skeleton right before IK solve so slow QEMU emulation never trips 300ms staleness
+            live_ms = int(time.time() * 1000)
+            skeleton_joints = (
+                [{"name": "leg_l1_joint", "q": 0.12}]
+                + [{"name": n, "q": v} for n, v in reversed(list(zip(ARM_JOINTS, q_sim)))]
+                + [{"name": "head_yaw_joint", "q": -0.05}]
+            )
+            ik._on_json_input(type("Msg", (), {
+                "data": json.dumps({"valid": True, "joints": skeleton_joints, "stamp_ms": live_ms})
+            })())
             ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
             jcmd = ik.next_command()
             assert jcmd is not None, f"IK rejected at tick {tick}: {ik._last_reject_reason}"

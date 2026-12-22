@@ -402,6 +402,9 @@ def test_end_to_end_pick_closed_loop_with_control_grasp_and_state_grasp():
         _sync(now_ms)
         cmd, dec, completed_acp = armnavi._step_tick(now_ms=now_ms, dt=0.05)
         if cmd is not None:
+            # Refresh live joint feedback right before IK solve so slow QEMU emulation never trips 300ms staleness
+            live_ms = int(time.time() * 1000)
+            ik._on_json_input(SimpleNamespace(data=json.dumps({"names": ARM_JOINTS, "values": q_sim, "stamp_ms": live_ms})))
             ik._on_json_input(SimpleNamespace(data=json.dumps(cmd)))
             jcmd = ik.next_command()
             assert jcmd is not None, f"IK rejected at tick {tick}: {ik._last_reject_reason}"
