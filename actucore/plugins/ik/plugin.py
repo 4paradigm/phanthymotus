@@ -981,6 +981,20 @@ class IKPlugin:
                     arms_data[name] = p
             if arms_data:
                 result["arms"] = arms_data
+        # 附带全机关键部位实时 3D 坐标（头/肩/肘/末端/底盘），帮助 Agent 理解身体空间布局
+        if self._collision_checker is not None:
+            jmap = self._build_joint_map(
+                arm_name, data["joints"], solver=solver, extra_joints=args.get("extra_joints")
+            )
+            arm_chains = {
+                name: (*s.joint_names, s.tip_link)
+                for name, s in self._solvers.items()
+            }
+            landmarks = self._collision_checker.body_landmarks(
+                jmap, base_link=solver.base_link, arm_chains=arm_chains
+            )
+            if landmarks:
+                result["body_landmarks_m"] = landmarks
         return result
 
     # ── 求解与执行动作 ───────────────────────────────────────────────────────
