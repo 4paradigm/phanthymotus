@@ -26,9 +26,9 @@ from .solver import (
     _rpy_to_matrix,
 )
 
-DEFAULT_ARM_LINK_RADIUS_M = 0.045
-DEFAULT_BODY_LINK_RADIUS_M = 0.12
-DEFAULT_SAFETY_MARGIN_M = 0.015
+DEFAULT_ARM_LINK_RADIUS_M = 0.040
+DEFAULT_BODY_LINK_RADIUS_M = 0.095
+DEFAULT_SAFETY_MARGIN_M = 0.010
 _BODY_KEYWORDS = ("torso", "waist", "chest", "pelvis", "base", "head", "neck", "body", "leg", "knee")
 
 
@@ -261,7 +261,12 @@ class SelfCollisionChecker:
             # 跳过纯轮子连杆，减少无意义对数
             if "wheel" in j.child.lower():
                 continue
-            r = _default_radius_for_link(j.parent, arm_link_radius_m, body_link_radius_m)
+            # 仅当父子均为躯干/头部/腿部连杆时才赋予躯干大半径；
+            # 躯干到肩部（如 waist_yaw_link->zarm_l1_link）或相机支架等过渡段采用较小半径，避免吞掉肩侧工作空间。
+            r = min(
+                _default_radius_for_link(j.parent, arm_link_radius_m, body_link_radius_m),
+                _default_radius_for_link(j.child, arm_link_radius_m, body_link_radius_m),
+            )
             capsules.append(_CapsuleSpec(
                 label=f"{j.parent}->{j.child}",
                 link=j.parent,
