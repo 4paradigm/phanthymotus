@@ -421,3 +421,8 @@ plugins:
     damping_singular: 0.05
     nullspace_gain: 0.05
     max_iterations: 60
+    # 通用 URDF 连杆胶囊体自碰撞安全门禁（仅检测机器人自身碰撞，不检测外界）
+    self_collision_check: true
+    arm_link_radius_m: 0.045
+    body_link_radius_m: 0.12
+    collision_margin_m: 0.015

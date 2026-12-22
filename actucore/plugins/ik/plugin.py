@@ -22,6 +22,12 @@ import time
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
+from .collision import (
+    DEFAULT_ARM_LINK_RADIUS_M,
+    DEFAULT_BODY_LINK_RADIUS_M,
+    DEFAULT_SAFETY_MARGIN_M,
+    SelfCollisionChecker,
+)
 from .solver import (
     DAMPING_BASE,
     DAMPING_SINGULAR,
@@ -214,6 +220,7 @@ class IKPlugin:
         self._arm_slices: dict[str, dict] = {}
         self._solvers: dict[str, IKSolver] = {}
         self._trackers: dict[str, StreamTracker] = {}
+        self._collision_checker: SelfCollisionChecker | None = None
         self._default_arm: str = ""
         # 指向默认臂（兼容单臂访问）
         self._arm_slice: dict = {}
@@ -575,6 +582,20 @@ class IKPlugin:
         self._descriptor = dict(descriptor)
         try:
             xml_text, urdf_path = self._resolve_urdf_xml(args.get("urdf_xml"))
+            urdf_for_col = xml_text
+            if urdf_for_col is None and urdf_path:
+                with open(urdf_path, "r", encoding="utf-8") as fh:
+                    urdf_for_col = fh.read()
+            collision_checker = (
+                SelfCollisionChecker(
+                    urdf_for_col,
+                    arm_link_radius_m=float(self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)),
+                    body_link_radius_m=float(self._cfg.get("body_link_radius_m", DEFAULT_BODY_LINK_RADIUS_M)),
+                    safety_margin_m=float(self._cfg.get("collision_margin_m", DEFAULT_SAFETY_MARGIN_M)),
+                )
+                if urdf_for_col and bool(self._cfg.get("self_collision_check", True))
+                else None
+            )
             solvers: dict[str, IKSolver] = {}
             trackers: dict[str, StreamTracker] = {}
             slices_map: dict[str, dict] = {}
@@ -620,6 +641,7 @@ class IKPlugin:
             self._arm_slices = slices_map
             self._solvers = solvers
             self._trackers = trackers
+            self._collision_checker = collision_checker
             self._default_arm = default_arm
             self._arm_slice = slices_map[default_arm]
             self._solver = solvers[default_arm]
@@ -922,6 +944,60 @@ class IKPlugin:
         with self._obs_lock:
             return self._joint_state is not None
 
+    def _build_joint_map(
+        self,
+        arm_name: str,
+        arm_joints,
+        *,
+        solver: IKSolver,
+        extra_joints: dict[str, float] | None = None,
+    ) -> dict[str, float]:
+        """组装全机关节角字典用于自碰撞检测（包含其它臂的实时/在途状态）。"""
+        jmap: dict[str, float] = {}
+        all_names = list(self._descriptor.get("joint_names") or [])
+        with self._obs_lock:
+            state = list(self._joint_state) if self._joint_state is not None else None
+        if state is not None and len(state) >= len(all_names):
+            for n, v in zip(all_names, state):
+                jmap[n] = float(v)
+        # 若另一只手正在执行队列轨迹，同步考虑其在途目标位置
+        with self._lock:
+            for other_arm, traj in self._queues.items():
+                if other_arm == arm_name or not traj:
+                    continue
+                other_solver = self._solvers.get(other_arm)
+                if other_solver is not None:
+                    for n, v in zip(other_solver.joint_names, traj[-1]):
+                        jmap[n] = float(v)
+        if isinstance(extra_joints, dict):
+            for n, v in extra_joints.items():
+                jmap[str(n)] = float(v)
+        for n, v in zip(solver.joint_names, arm_joints):
+            jmap[n] = float(v)
+        return jmap
+
+    def _check_trajectory_collision(
+        self,
+        arm_name: str,
+        trajectory,
+        *,
+        solver: IKSolver,
+        extra_joints: dict[str, float] | None = None,
+    ) -> tuple[bool, float, str]:
+        """对整条关节轨迹逐帧做自碰撞检测。返回 (ok, min_clearance_m, reason)。"""
+        checker = self._collision_checker
+        if checker is None or not trajectory:
+            return True, math.inf, ""
+        min_clear = math.inf
+        for step_idx, q in enumerate(trajectory):
+            jmap = self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints)
+            col = checker.check(jmap)
+            if col.min_clearance_m < min_clear:
+                min_clear = col.min_clearance_m
+            if col.colliding:
+                return False, col.min_clearance_m, f"第 {step_idx} 步{col.reason}"
+        return True, min_clear, ""
+
     def _solve_action(self, args: dict) -> dict:
         arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
@@ -936,10 +1012,22 @@ class IKPlugin:
             res = solver.solve(pose, seed, extra_joints=args.get("extra_joints"))
         except KinematicsError as exc:
             return self._error(str(exc))
-        return {
-            "ok": res.converged,
+
+        col_ok, min_clear, col_reason = True, math.inf, ""
+        if res.converged and self._collision_checker is not None:
+            jmap = self._build_joint_map(
+                arm_name, res.joints, solver=solver, extra_joints=args.get("extra_joints")
+            )
+            col = self._collision_checker.check(jmap)
+            col_ok = not col.colliding
+            min_clear = col.min_clearance_m
+            col_reason = col.reason
+
+        out = {
+            "ok": bool(res.converged and col_ok),
             "arm": arm_name,
             "converged": res.converged,
+            "self_collision": not col_ok,
             "joints": list(res.joints),
             "joint_names": list(solver.joint_names),
             "position_error_m": res.position_error_m,
@@ -947,6 +1035,11 @@ class IKPlugin:
             "iterations": res.iterations,
             "manipulability": res.manipulability,
         }
+        if math.isfinite(min_clear):
+            out["min_clearance_m"] = round(min_clear, 4)
+        if not col_ok:
+            out["error"] = col_reason
+        return out
 
     def _solve_sequence_action(self, args: dict) -> dict:
         arm_name, solver, arm_slice, err = self._select_arm(args)
@@ -982,9 +1075,21 @@ class IKPlugin:
                 "max_rotation_error_rad": seq.max_rotation_error_rad,
                 "max_joint_step_rad": seq.max_joint_step_rad,
             }
+        col_ok, min_clear, col_reason = self._check_trajectory_collision(
+            arm_name, seq.trajectory, solver=solver, extra_joints=args.get("extra_joints")
+        )
+        if not col_ok:
+            return {
+                "ok": False,
+                "arm": arm_name,
+                "self_collision": True,
+                "error": col_reason,
+                "min_clearance_m": round(min_clear, 4),
+            }
         out = {
             "ok": True,
             "arm": arm_name,
+            "self_collision": False,
             "joint_names": list(solver.joint_names),
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
@@ -994,6 +1099,8 @@ class IKPlugin:
             "max_rotation_error_rad": seq.max_rotation_error_rad,
             "max_joint_step_rad": seq.max_joint_step_rad,
         }
+        if math.isfinite(min_clear):
+            out["min_clearance_m"] = round(min_clear, 4)
         if args.get("include_trajectory"):
             out["waypoints"] = [list(q) for q in seq.waypoints]
             out["trajectory"] = [list(q) for q in seq.trajectory]
@@ -1027,6 +1134,11 @@ class IKPlugin:
         )
         if not seq.ok:
             return self._error(seq.reason)
+        col_ok, min_clear, col_reason = self._check_trajectory_collision(
+            arm_name, seq.trajectory, solver=solver, extra_joints=args.get("extra_joints")
+        )
+        if not col_ok:
+            return self._error(col_reason)
 
         now_ms = int(time.time() * 1000)
         with self._lock:
@@ -1037,6 +1149,7 @@ class IKPlugin:
             "ok": True,
             "arm": arm_name,
             "accepted": True,
+            "self_collision": False,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
@@ -1106,6 +1219,11 @@ class IKPlugin:
         )
         if not seq.ok:
             return self._error(seq.reason)
+        col_ok, _, col_reason = self._check_trajectory_collision(
+            arm_name, seq.trajectory, solver=solver, extra_joints=extra
+        )
+        if not col_ok:
+            return self._error(col_reason)
 
         now_ms = int(time.time() * 1000)
         with self._lock:
@@ -1116,6 +1234,7 @@ class IKPlugin:
             "ok": True,
             "arm": arm_name,
             "accepted": True,
+            "self_collision": False,
             "target_pose": target_pose,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
@@ -1160,6 +1279,17 @@ class IKPlugin:
                 "max_position_error_m": seq.max_position_error_m,
                 "max_rotation_error_rad": seq.max_rotation_error_rad,
                 "max_joint_step_rad": seq.max_joint_step_rad,
+            }
+        col_ok, min_clear, col_reason = self._check_trajectory_collision(
+            arm_name, seq.trajectory, solver=solver, extra_joints=args.get("extra_joints")
+        )
+        if not col_ok:
+            return {
+                "ok": False,
+                "arm": arm_name,
+                "self_collision": True,
+                "error": col_reason,
+                "min_clearance_m": round(min_clear, 4),
             }
 
         now_ms = int(time.time() * 1000)
@@ -1313,6 +1443,14 @@ class IKPlugin:
                     self._reject_count += 1
                     self._last_reject_reason = reason
                 return None
+            if self._collision_checker is not None:
+                jmap = self._build_joint_map(self._default_arm, solved, solver=self._solver)
+                col = self._collision_checker.check(jmap)
+                if col.colliding:
+                    with self._lock:
+                        self._reject_count += 1
+                        self._last_reject_reason = col.reason
+                    return None
             arm_updates[self._default_arm] = solved
             obs_ms = eef_ms or now_ms
 

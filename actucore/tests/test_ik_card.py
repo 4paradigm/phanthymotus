@@ -530,3 +530,10 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     assert mb_rot["ok"] is True
     assert mb_rot["arm"] == "arm_r"
     assert len(mb_rot["target_pose"]) == 7
+
+    # 验证自碰撞拦截：把左臂伸向躯干/右臂方向（y = -0.15）应被 fail-closed 拒收
+    card.dispatch("ik", {"action": "interrupt"})
+    collide_target = [0.05, -0.18, -0.15]
+    mv_col = card.dispatch("ik", {"action": "move_to", "arm": "arm_l", "pose": collide_target})
+    assert mv_col["ok"] is False
+    assert "自碰撞" in mv_col["error"] or "未收敛" in mv_col["error"]
