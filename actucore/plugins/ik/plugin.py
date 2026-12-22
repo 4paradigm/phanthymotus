@@ -48,6 +48,24 @@ log = logging.getLogger(__name__)
 DEFAULT_TOPIC = "/actucore/ik/cmd"
 DEFAULT_POSE_TOPIC = "/actucore/ik/eef_pose"
 DEFAULT_POSE_RATE_HZ = 5.0
+URDF_FETCH_TIMEOUT_S = 3.0
+
+
+def _urdf_qos():
+    """标准 ROS 2 /robot_description 订阅 QoS（TRANSIENT_LOCAL + RELIABLE）。"""
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+    )
+
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    )
 
 
 def _sensor_qos():
@@ -403,6 +421,38 @@ class IKPlugin:
 
     # ── 生命周期 ─────────────────────────────────────────────────────────────
 
+    def _fetch_urdf_from_topic(self, urdf_topic: str, timeout_s: float = URDF_FETCH_TIMEOUT_S) -> str:
+        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML。"""
+        if not urdf_topic or not urdf_topic.startswith("/") or self._executor is None:
+            return ""
+        from rclpy.node import Node
+        from std_msgs.msg import String
+
+        received: list[str] = []
+        done = threading.Event()
+
+        def _on_urdf(msg):
+            data = getattr(msg, "data", "")
+            if isinstance(data, str) and data.strip() and not done.is_set():
+                received.append(data)
+                done.set()
+
+        node = Node("actucore_ik_urdf_fetch")
+        try:
+            node.create_subscription(String, urdf_topic, _on_urdf, _urdf_qos())
+            self._executor.add_node(node)
+            done.wait(timeout=max(0.1, float(timeout_s)))
+        finally:
+            try:
+                self._executor.remove_node(node)
+            except Exception:          # noqa: BLE001
+                pass
+            try:
+                node.destroy_node()
+            except Exception:          # noqa: BLE001
+                pass
+        return received[0] if received else ""
+
     def _build_solver(self, *, urdf_xml: str | None = None, arm_slice: dict | None = None) -> IKSolver:
         tip_link = str(self._cfg.get("tip_link") or "").strip()
         if not tip_link:
@@ -412,6 +462,17 @@ class IKPlugin:
         )
         xml_text = urdf_xml or self._cfg.get("urdf_xml") or None
         urdf_path = str(self._cfg.get("urdf_path") or "").strip() or None
+        if xml_text is None and not urdf_path:
+            urdf_topic = str(
+                self._descriptor.get("urdf_topic") or self._cfg.get("urdf_topic") or ""
+            ).strip()
+            if urdf_topic:
+                fetched = self._fetch_urdf_from_topic(urdf_topic)
+                if not fetched:
+                    raise KinematicsError(
+                        f"在 {URDF_FETCH_TIMEOUT_S:.1f}s 内未从 {urdf_topic!r} 收到 URDF 模型"
+                    )
+                xml_text = fetched
 
         joint_names = (arm_slice or {}).get("joint_names") or self._cfg.get("joint_names") or None
         lower = (arm_slice or {}).get("lower")

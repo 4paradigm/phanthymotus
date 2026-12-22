@@ -353,3 +353,50 @@ def test_get_pose_and_data_json_pose_status_output():
     assert payload["frame"] == "base_link"
     assert payload["pose"] == pytest.approx(offline["pose"])
     assert payload["workspace"]["max_reach_m"] == pytest.approx(0.78, abs=1e-3)
+
+
+def test_start_fetches_urdf_from_downstream_urdf_topic(monkeypatch):
+    """未配置 urdf_path/urdf_xml 时，自动从 control_interface.urdf_topic 拉取 TRANSIENT_LOCAL URDF。"""
+    import sys
+
+    sub_qos = []
+
+    class FakeNode:
+        def __init__(self, name):
+            self.name = name
+            self._cb = None
+
+        def create_publisher(self, msg_type, topic, qos):
+            return types.SimpleNamespace(publish=lambda msg: None)
+
+        def create_timer(self, period, cb):
+            return object()
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            sub_qos.append((topic, qos))
+            self._cb = cb
+            return object()
+
+        def destroy_node(self):
+            pass
+
+    class FakeExecutor:
+        def add_node(self, node):
+            if node.name == "actucore_ik_urdf_fetch" and node._cb is not None:
+                node._cb(types.SimpleNamespace(data=SEVEN_DOF_URDF))
+
+        def remove_node(self, node):
+            pass
+
+    fake_node_mod = types.ModuleType("rclpy.node")
+    fake_node_mod.Node = FakeNode
+    monkeypatch.setitem(sys.modules, "rclpy.node", fake_node_mod)
+
+    desc = _single_arm_descriptor(30.0)
+    desc["urdf_topic"] = "/kuavo/arm_servo/urdf"
+    card = IKPlugin({"tip_link": "ee_link", "base_link": "base_link"}, executor=FakeExecutor())
+    res = card.dispatch("ik", {"action": "start", "control_interface": desc})
+    assert res["state"] == "running"
+    assert res["tip_link"] == "ee_link"
+    assert any(t == "/kuavo/arm_servo/urdf" and q.durability == "transient_local" for t, q in sub_qos)
+    card.dispatch("ik", {"action": "stop"})
