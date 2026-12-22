@@ -358,6 +358,14 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "solve_sequence 是否返回完整轨迹关节数组（默认 false，只返回摘要以节省上下文）",
                     },
+                    "arms": {
+                        "type": "object",
+                        "description": (
+                            "多臂同步目标字典（推荐用于双臂同时运动，一次调用即可同拍同步起跑并做双臂互碰联合预检）："
+                            "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]}；"
+                            "execute_sequence 时为 {\"arm_l\": [[...],...], \"arm_r\": [[...],...]}"
+                        ),
+                    },
                     "wait": {
                         "type": "boolean",
                         "description": "move_to / move_by / execute_sequence 是否等待轨迹下发完成后再返回（默认 true，防止连续调用中途互相打断；双臂并发或流式控制可传 false）",
@@ -385,16 +393,16 @@ class IKPlugin:
                         "description": "连续位姿序列逆解预检（默认返回摘要，不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose", "arm", "wait"],
-                        "description": "S 曲线平滑插值一步到位移动到 3 维 [x,y,z] 或 7 维位姿（默认等轨迹播完再返回）；大范围动作（如平举/前伸/高举/放下）优先直接一次调用（可直接用 get_pose 返回的 recommended_poses_m），勿拆成多次 move_by（双臂可并发）",
+                        "params": ["pose", "arm", "arms", "wait"],
+                        "description": "S 曲线平滑插值一步到位移动到 3 维 [x,y,z] 或 7 维位姿（默认等播完返回）；双臂同步运动优先直接传 arms={\"arm_l\": ..., \"arm_r\": ...} 一次调用；大范围动作可直接用 get_pose 返回的 recommended_poses_m，勿拆成多次 move_by",
                     },
                     "move_by": {
                         "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
-                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，默认等播完返回）；大跨度目标请直接一次调用 move_to（双臂可并发）",
+                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，默认等播完返回）；大跨度目标请直接一次调用 move_to",
                     },
                     "execute_sequence": {
-                        "params": ["poses", "arm", "wait"],
-                        "description": "单次连续平滑执行指定臂的一组 3 维或 7 维位姿序列（默认等播完返回，无需拆成多次 move_to/move_by，双臂可并发）",
+                        "params": ["poses", "arm", "arms", "wait"],
+                        "description": "单次连续平滑执行一组 3 维或 7 维位姿序列（默认等播完返回）；双臂同步序列直接传 arms={\"arm_l\": [...], \"arm_r\": [...]} 一次调用即可严格同步起跑",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -1011,6 +1019,198 @@ class IKPlugin:
             }
         return {}
 
+    def _enqueue_multi_and_maybe_wait(
+        self,
+        arm_trajectories: dict[str, tuple[tuple[float, ...], ...]],
+        *,
+        wait: bool = True,
+    ) -> dict:
+        """原子化同时入队多臂轨迹，保证同拍同步起跑；在线模式下默认等待全部臂播完。"""
+        now_ms = int(time.time() * 1000)
+        events: list[tuple[str, threading.Event, list[str]]] = []
+        max_len = max((len(t) for t in arm_trajectories.values()), default=0)
+        with self._lock:
+            for arm_name, trajectory in arm_trajectories.items():
+                prev = self._queue_events.pop(arm_name, None)
+                if prev is not None:
+                    prev[1][0] = "preempted"
+                    prev[0].set()
+                ev = threading.Event()
+                box = ["completed"]
+                self._queues[arm_name] = list(trajectory)
+                self._queue_indices[arm_name] = 0
+                self._queue_events[arm_name] = (ev, box)
+                events.append((arm_name, ev, box))
+            self._queue_obs_ms = self._joint_state_ms or now_ms
+            has_live_timer = self._timer is not None
+
+        if wait and has_live_timer and max_len > 0:
+            deadline = time.monotonic() + (max_len / max(1.0, self._rate_hz)) + 2.0
+            statuses: dict[str, str] = {}
+            for arm_name, ev, box in events:
+                remaining = max(0.0, deadline - time.monotonic())
+                finished = ev.wait(timeout=remaining)
+                statuses[arm_name] = box[0] if finished else "timeout"
+            all_completed = all(st == "completed" for st in statuses.values())
+            any_interrupted = any(st in ("interrupted", "preempted") for st in statuses.values())
+            status = "completed" if all_completed else ("interrupted" if any_interrupted else "timeout")
+            return {
+                "completed": all_completed,
+                "interrupted": any_interrupted,
+                "status": status,
+            }
+        return {}
+
+    def _check_multi_trajectory_collision(
+        self,
+        arm_plans: dict[str, tuple[IKSolver, tuple[tuple[float, ...], ...]]],
+        *,
+        extra_joints: dict[str, float] | None = None,
+    ) -> tuple[bool, float, str]:
+        """按时间步联合检查多臂同步轨迹的自碰撞（含双臂互碰与臂-躯干碰撞）。"""
+        if self._collision_checker is None or not arm_plans:
+            return True, math.inf, ""
+        max_len = max((len(traj) for _, traj in arm_plans.values()), default=0)
+        if max_len == 0:
+            return True, math.inf, ""
+
+        base_jmap: dict[str, float] = {}
+        all_names = list(self._descriptor.get("joint_names") or [])
+        with self._obs_lock:
+            state = list(self._joint_state) if self._joint_state is not None else None
+        if state is not None and len(state) >= len(all_names):
+            for n, v in zip(all_names, state):
+                base_jmap[n] = float(v)
+        if isinstance(extra_joints, dict):
+            for n, v in extra_joints.items():
+                base_jmap[str(n)] = float(v)
+
+        stride = max(1, max_len // 60)
+        indices = list(range(0, max_len, stride))
+        if indices[-1] != max_len - 1:
+            indices.append(max_len - 1)
+
+        min_clear = math.inf
+        for idx in indices:
+            jmap = dict(base_jmap)
+            for _, (solver, traj) in arm_plans.items():
+                if not traj:
+                    continue
+                q = traj[min(idx, len(traj) - 1)]
+                for n, v in zip(solver.joint_names, q):
+                    jmap[n] = float(v)
+            res = self._collision_checker.check(jmap)
+            if res.min_clearance_m < min_clear:
+                min_clear = res.min_clearance_m
+            if res.colliding:
+                return False, res.min_clearance_m, f"同步双臂轨迹第 {idx} 步{res.reason}"
+        return True, min_clear, ""
+
+    def _execute_multi_arm_action(
+        self,
+        arms_spec: dict,
+        *,
+        is_sequence: bool,
+        args: dict,
+    ) -> dict:
+        if not arms_spec:
+            return self._error("arms 参数不能为空字典")
+        if args.get("seed") is None and not self._has_live_joint_state():
+            return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划多臂运动")
+
+        max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
+        max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
+        max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
+        extra = args.get("extra_joints")
+        connect_from_current = bool(args.get("connect_from_current", True))
+
+        planned: dict[str, tuple[IKSolver, tuple[tuple[float, ...], ...]]] = {}
+        arm_summaries: dict[str, dict] = {}
+
+        for raw_arm, target_spec in arms_spec.items():
+            arm_name, solver, arm_slice, err = self._select_arm({"arm": raw_arm})
+            if err or solver is None:
+                return self._error(f"arms[{raw_arm!r}] 无效：{err or '求解器未初始化'}")
+            if arm_name in planned:
+                return self._error(f"arms 中重复指定了机械臂 {arm_name!r}")
+            seed, seed_err = self._current_arm_seed(solver, None, arm_slice, arm_name=arm_name)
+            if seed_err or seed is None:
+                return self._error(f"{arm_name} seed 无效：{seed_err}")
+
+            if is_sequence:
+                if not isinstance(target_spec, list) or not target_spec:
+                    return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表")
+                seq = solve_sequence(
+                    solver,
+                    target_spec,
+                    seed,
+                    max_pos_step=max_pos_step,
+                    max_rot_step=max_rot_step,
+                    max_joint_jump=max_joint_jump,
+                    rate_hz=self._rate_hz,
+                    max_velocity=arm_slice.get("max_velocity"),
+                    extra_joints=extra,
+                    connect_from_current=connect_from_current,
+                )
+            else:
+                seq = solve_point_path(
+                    solver,
+                    target_spec,
+                    seed,
+                    max_pos_step=max_pos_step,
+                    max_rot_step=max_rot_step,
+                    max_joint_jump=max_joint_jump,
+                    rate_hz=self._rate_hz,
+                    max_velocity=arm_slice.get("max_velocity"),
+                    extra_joints=extra,
+                )
+
+            if not seq.ok:
+                return {
+                    "ok": False,
+                    "arm": arm_name,
+                    "error": f"{arm_name} 规划失败：{seq.reason}",
+                    "failed_index": seq.failed_index,
+                    "max_position_error_m": seq.max_position_error_m,
+                    "max_rotation_error_rad": seq.max_rotation_error_rad,
+                    "max_joint_step_rad": seq.max_joint_step_rad,
+                }
+            planned[arm_name] = (solver, seq.trajectory)
+            arm_summaries[arm_name] = {
+                "steps": len(seq.trajectory),
+                "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
+                "max_position_error_m": seq.max_position_error_m,
+                "max_rotation_error_rad": seq.max_rotation_error_rad,
+                "max_joint_step_rad": seq.max_joint_step_rad,
+            }
+
+        col_ok, min_clear, col_reason = self._check_multi_trajectory_collision(
+            planned, extra_joints=extra
+        )
+        if not col_ok:
+            return {
+                "ok": False,
+                "arms": list(planned),
+                "self_collision": True,
+                "error": col_reason,
+                "min_clearance_m": round(min_clear, 4),
+            }
+
+        wait_meta = self._enqueue_multi_and_maybe_wait(
+            {name: traj for name, (_, traj) in planned.items()},
+            wait=bool(args.get("wait", True)),
+        )
+        max_steps = max((s["steps"] for s in arm_summaries.values()), default=0)
+        return {
+            "ok": True,
+            "arms": arm_summaries,
+            "accepted": True,
+            "self_collision": False,
+            **wait_meta,
+            "steps": max_steps,
+            "duration_s": round(max_steps / self._rate_hz, 3),
+        }
+
     def _has_live_joint_state(self) -> bool:
         with self._obs_lock:
             return self._joint_state is not None
@@ -1180,6 +1380,8 @@ class IKPlugin:
     def _move_to_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 move_to")
+        if isinstance(args.get("arms"), dict):
+            return self._execute_multi_arm_action(args["arms"], is_sequence=False, args=args)
         arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")
@@ -1315,6 +1517,8 @@ class IKPlugin:
     def _execute_sequence_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 execute_sequence")
+        if isinstance(args.get("arms"), dict):
+            return self._execute_multi_arm_action(args["arms"], is_sequence=True, args=args)
         arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")

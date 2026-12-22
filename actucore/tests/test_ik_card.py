@@ -531,6 +531,31 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     assert mb_rot["arm"] == "arm_r"
     assert len(mb_rot["target_pose"]) == 7
 
+    # 验证单次调用同步双臂 move_to(arms=...) 与 execute_sequence(arms=...)
+    card.dispatch("ik", {"action": "interrupt"})
+    mv_both = card.dispatch("ik", {
+        "action": "move_to",
+        "arms": {"arm_l": p_l_3d, "arm_r": p_r_3d},
+    })
+    assert mv_both["ok"] is True, mv_both
+    assert set(mv_both["arms"]) == {"arm_l", "arm_r"}
+    last_sync = None
+    while True:
+        c = card.next_command()
+        if c is None:
+            break
+        last_sync = c
+    assert last_sync is not None
+    assert any(abs(a - b) > 1e-3 for a, b in zip(last_sync["values"][0:7], q_state[0:7]))
+    assert any(abs(a - b) > 1e-3 for a, b in zip(last_sync["values"][7:14], q_state[7:14]))
+
+    seq_both = card.dispatch("ik", {
+        "action": "execute_sequence",
+        "arms": {"左臂": [p_l_3d], "右臂": [p_r_3d]},
+    })
+    assert seq_both["ok"] is True, seq_both
+    assert set(seq_both["arms"]) == {"arm_l", "arm_r"}
+
     # 验证自碰撞拦截：把左臂伸向躯干/右臂方向（y = -0.15）应被 fail-closed 拒收
     card.dispatch("ik", {"action": "interrupt"})
     collide_target = [0.05, -0.18, -0.15]
