@@ -3,8 +3,11 @@
 import asyncio
 import json
 import os
+import sys
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -14,7 +17,7 @@ with patch.dict(os.environ, DB_PATH=':memory:'):
 
 import collector
 from api import channel, inspection, motus_stream
-from channel import acl, store
+from channel import acl, manager as channels, store
 from channel.adapters import feishu
 from channel.manager import ChannelManager
 
@@ -56,6 +59,92 @@ def bot(monkeypatch):
 
 def context():
     return json.loads(inspection.publish_to_topic.await_args.args[1])['message_context']
+
+
+@pytest.mark.parametrize('command', ['向前走两步', '拍一张照片发给我', '帮我截图', '发一张图片给我'])
+async def test_single_command_does_not_wait_for_input_images(bot, command):
+    bot._wait_for_images = AsyncMock(return_value=[])
+    await bot._process_event(event('ask', '@_user_1 ' + command))
+    bot._wait_for_images.assert_not_awaited()
+    bot._request.assert_not_awaited()
+    inspection.publish_to_topic.assert_awaited_once()
+    assert 'message_context' not in json.loads(inspection.publish_to_topic.await_args.args[1])
+
+
+async def test_incomplete_probe_keeps_verified_identity_for_one_command(bot):
+    bot._request.side_effect = [{}, {'bot': {'open_id': 'bot'}}, {}]
+    assert (await bot._probe())[0]  # 周期探测缺字段时只重试一次
+    assert not (await bot._probe(force=True))[0]
+    await bot._process_event(event('ask', '@_user_1 报告状态'))
+    inspection.publish_to_topic.assert_awaited_once()
+
+
+async def test_unverified_mention_does_not_consume_message_id(bot):
+    command = event('ask', '@_user_1 报告状态')
+    bot._request.return_value = {'items': []}
+    await bot._process_event(command | {'mentions': [{'open_id': 'other'}]})
+    bot._request.assert_not_awaited()
+    await bot._process_event(command | {'mentions': [{'open_id': ''}]})
+    await bot._process_event(command | {'mentions': []})
+    inspection.publish_to_topic.assert_not_awaited()
+    await bot._process_event(command)
+    await bot._process_event(command)
+    inspection.publish_to_topic.assert_awaited_once()
+
+
+async def test_missing_mention_requires_server_confirmation(bot):
+    command = event('ask', '@_user_1 报告状态') | {'mentions': []}
+    item = dict(message_id='ask', chat_id='group', sender={'id': 'alice'}, msg_type='text',
+                mentions=[{'key': '@_user_1', 'id_type': 'open_id', 'id': 'bot'}])
+    for override in ({'deleted': True}, {'updated': True}, {'chat_id': 'other'}, {'sender': {'id': 'other'}},
+                     {'mentions': [{'id_type': 'open_id', 'id': 'other'}]}, {}):
+        bot._request.return_value = {'items': [item | override]}
+        await bot._process_event(command)
+        assert inspection.publish_to_topic.await_count == (0 if override else 1)
+    assert json.loads(inspection.publish_to_topic.await_args.args[1])['mentions'][0]['is_self']
+
+
+async def test_concurrent_channel_start_connects_once(monkeypatch):
+    config_entry = dict(id='fs', platform='feishu', enabled=True, config={})
+    monkeypatch.setattr(config, 'main', {'channel_configs': [config_entry]})
+    monkeypatch.setitem(channels._ADAPTER_CLASSES, 'feishu', feishu.FeishuAdapter)
+    async def start():
+        await asyncio.sleep(0)
+    started = AsyncMock(side_effect=start)
+    monkeypatch.setattr(feishu.FeishuAdapter, 'start', started)
+    runtime = ChannelManager()
+    await asyncio.gather(runtime.restart_adapter('fs'), runtime.restart_adapter('fs'))
+    started.assert_awaited_once()
+    assert 'fs' in runtime._adapters
+
+
+async def test_sdk_delivers_single_mention_and_closes_old_connection(bot, monkeypatch):
+    sdk = SimpleNamespace()
+    ws = SimpleNamespace(client=sdk)
+    for key, module in [('lark_oapi', SimpleNamespace(ws=ws)), ('lark_oapi.ws', ws), ('lark_oapi.ws.client', sdk)]:
+        monkeypatch.setitem(sys.modules, key, module)
+    message = event('once', '@_user_1 报告状态')
+    message['mentions'] = [SimpleNamespace(id=SimpleNamespace(open_id='bot'), key='@_user_1')]
+    sender = SimpleNamespace(sender_type='user', sender_id=SimpleNamespace(open_id='alice'))
+    frame = SimpleNamespace(event=SimpleNamespace(message=SimpleNamespace(**message), sender=sender))
+    delivered = asyncio.Event()
+    motus_stream.push_event.side_effect = lambda *_: delivered.set()
+
+    async def receive():
+        bot._handle_message_event(frame)
+        await asyncio.Future()
+
+    client = SimpleNamespace(start=lambda: sdk.loop.run_until_complete(receive()), _disconnect=AsyncMock())
+    bot._client, bot._loop, bot._running = client, asyncio.get_running_loop(), True
+    bot._thread = threading.Thread(target=bot._thread_target, daemon=True)
+    bot._thread.start()
+    try:
+        await asyncio.wait_for(delivered.wait(), 2)
+        inspection.publish_to_topic.assert_awaited_once()
+        bot._request.assert_not_awaited()
+    finally:
+        await bot.stop()
+    client._disconnect.assert_awaited_once()
 
 
 async def test_history_counts_only_images_and_keeps_paths_private(bot):
@@ -107,7 +196,8 @@ async def test_new_mention_replaces_wait_and_matches_same_sender_and_group(bot):
 
 
 @pytest.mark.parametrize('text,expected', [
-    ('帮我看看图片', ['old']), ('分析下图片', ['old']), ('请看下图', []), ('请读我稍后发的图片', []),
+    ('帮我看看图片', ['old']), ('分析下图片', ['old']), ('@_user_1 帮我看看截图', ['old']),
+    ('请看下图', []), ('请读我稍后发的图片', []),
 ])
 async def test_only_ambiguous_timeout_uses_history(bot, monkeypatch, text, expected):
     monkeypatch.setattr(feishu, '_IMAGE_WAIT', 0)
