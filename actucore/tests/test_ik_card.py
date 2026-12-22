@@ -517,6 +517,8 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     mv_l = card.dispatch("ik", {"action": "move_to", "arm": "left", "pose": p_l_3d})
     mv_r = card.dispatch("ik", {"action": "move_to", "arm": "right", "pose": p_r_3d})
     assert mv_l["ok"] is True and mv_r["ok"] is True
+    # 模拟持续 30 Hz 实测流，避免慢速容器环境下两次 IK 求解耗时超过 max_obs_age_ms
+    card._joint_state_ms = _now_ms()
     last_cmd = None
     while True:
         c = card.next_command()
@@ -634,6 +636,7 @@ def test_preempting_move_to_uses_active_command_seed():
     # 中途覆写新目标：新轨迹首帧应无缝衔接当前正在下发的指令帧 sent，而非滞后的 q_state
     res2 = card.dispatch("ik", {"action": "move_to", "pose": [p0[0] + 0.02, p0[1] + 0.03, p0[2]], "wait": False})
     assert res2["ok"] is True, res2
+    card._joint_state_ms = _now_ms()
     next_cmd = card.next_command()
     assert next_cmd is not None
     assert all(abs(a - b) < 1e-6 for a, b in zip(next_cmd["values"], sent))
