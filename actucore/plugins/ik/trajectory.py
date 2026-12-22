@@ -149,7 +149,8 @@ def solve_sequence(
             )
 
     prev_q = tuple(float(v) for v in seed_joints)
-    q_nominal = prev_q
+    # 零空间回归使用求解器默认的自然舒适零位（而非锁死起始构型），防止大跨度切换时关节越绕越深
+    q_nominal = None
     current_pose = solver.forward(prev_q, extra_joints=extra_joints)
 
     solved_waypoints: list[tuple[float, ...]] = [prev_q]

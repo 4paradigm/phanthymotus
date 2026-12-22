@@ -553,9 +553,11 @@ class IKSolver:
             [movable_by_name[n].joint_type == "continuous" for n in active_names],
             dtype=bool,
         )
-        # 默认舒适构型：有限限位取中点，continuous 关节取 0
+        # 默认舒适构型：优先 0 位（截断到限位内），避免非对称限位（如 [-3.14, +0.35]）
+        # 的几何中点把肩关节往扭曲角度拉深。
         self._default_nominal = np.array([
-            0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
+            0.0 if (not math.isfinite(lo) or not math.isfinite(hi))
+            else min(max(0.0, lo), hi)
             for lo, hi in zip(self.lower, self.upper)
         ], dtype=np.float64)
 
