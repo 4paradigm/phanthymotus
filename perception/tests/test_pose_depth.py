@@ -21,13 +21,14 @@ class PoseDepthTest(unittest.TestCase):
         self.people = [{"keypoints": self.points, "bbox": [40, 0, 80, 80]}]
 
     def frame(self, **options):
-        args = dict(rgb_ns=100000000, depth_ns=100000000, aligned=True,
+        args = dict(rgb_ns=100000000, depth_ns=100000000,
                     intrinsics=(100, 100, 60, 40))
         args.update(options)
         k = args["intrinsics"]
         rgb = dict(id="cam", width=120, height=80,
                    K=[k[0], 0, k[2], 0, k[1], k[3], 0, 0, 1])
-        stream = DepthStream("/depth", rgb, rgb, args["aligned"])
+        depth = dict(rgb, vendor={"registration_to_color": "registered"})
+        stream = DepthStream("/depth", rgb, depth)
         stamp = SimpleNamespace(sec=0, nanosec=args["depth_ns"])
         stream.push(SimpleNamespace(header=SimpleNamespace(stamp=stamp),
                                     data=zlib.compress(self.depth.tobytes())))
@@ -45,15 +46,13 @@ class PoseDepthTest(unittest.TestCase):
         a, b = self.frame()["persons"]
         self.assertEqual(a["position_3d_m"], [0, 0, 2])
         self.assertEqual(b["position_3d_m"], [-.35, 0, 1])
-        self.assertEqual(a["torso_center_m"], [0, 0, 0])
-        self.assertEqual(a["facing"], "front")
+        self.assertEqual(set(a) - set(self.people[0]),
+                         {"position_3d_m", "keypoints_3d_m", "keypoint_distances_m"})
         self.assertEqual(a["keypoints_3d_m"][9], [-.3, 0, -1])
         self.assertAlmostEqual(a["keypoint_distances_m"][9], np.hypot(1, .3))
-        # The wrist is closest to the camera but the shoulders/hips are closer to position.
-        self.assertEqual(a["nearest_keypoint_index"], 5)
-        self.assertAlmostEqual(a["nearest_keypoint_distance_m"], np.hypot(.2, .2))
-        self.assertAlmostEqual(b["torso_distance_m"], 0)
+        self.assertAlmostEqual(a["keypoint_distances_m"][5], np.hypot(.2, .2))
         np.testing.assert_allclose(b["keypoints_3d_m"][6], [-.1, -.1, 0])
+        self.assertAlmostEqual(b["keypoint_distances_m"][6], np.hypot(.1, .1))
 
     def test_same_pose_at_two_ranges_has_the_same_offsets_and_distances(self):
         # Move from Z=2 to Z=1. The same lateral offset occupies twice as many pixels.
@@ -68,16 +67,6 @@ class PoseDepthTest(unittest.TestCase):
             np.testing.assert_allclose(person["keypoints_3d_m"][10], [.4, .3, 0])
             self.assertAlmostEqual(person["keypoint_distances_m"][10], .5)
 
-    def test_back(self):
-        for i in (5, 11):
-            self.points[i], self.points[i + 1] = self.points[i + 1], self.points[i]
-        self.assertEqual(self.frame()["persons"][0]["facing"], "back")
-
-    def test_side(self):
-        self.depth[:, 69:72] = 1300
-        self.depth[:, 49:52] = 2200
-        self.assertEqual(self.frame()["persons"][0]["facing"], "side")
-
     def test_no_people(self):
         self.people.clear()
         self.assertEqual(self.frame(), {"state": "ok", "persons": []})
@@ -88,20 +77,25 @@ class PoseDepthTest(unittest.TestCase):
             person = self.frame()["persons"][0]
             self.assertIsNone(person["keypoints_3d_m"][5])
             self.assertIsNone(person["keypoint_distances_m"][5])
-            self.assertIsNone(person["torso_distance_m"])
-            self.assertEqual(person["facing"], "unknown")
+            self.assertEqual(person["keypoints_3d_m"][6], [-.2, -.2, 0])
 
     def test_depth_holes_and_edges(self):
         for z in (0, 65535, 4500):
             self.depth[30, 70] = z
-            self.assertIsNone(self.frame()["persons"][0]["torso_center_m"])
+            person = self.frame()["persons"][0]
+            self.assertIsNone(person["keypoints_3d_m"][5])
+            self.assertIsNone(person["keypoint_distances_m"][5])
+            self.assertIsNotNone(person["keypoint_distances_m"][6])
         self.depth.fill(0)
-        self.assertIsNone(self.frame()["persons"][0]["nearest_keypoint_distance_m"])
+        person = self.frame()["persons"][0]
+        self.assertIsNone(person["position_3d_m"])
+        self.assertEqual(person["keypoints_3d_m"], [None] * 17)
+        self.assertEqual(person["keypoint_distances_m"], [None] * 17)
 
     def test_reject_bad_pair(self):
-        for options in (dict(aligned=False), dict(rgb_ns=None), dict(depth_ns=1),
-                        dict(intrinsics=(0, 100, 60, 40))):
-            self.assertNotEqual(self.frame(**options)["state"], "ok")
+        self.assertEqual(self.frame(rgb_ns=None)["state"], "missing_source_time")
+        self.assertEqual(self.frame(depth_ns=1)["state"], "unsynchronized")
+        self.assertEqual(self.frame(intrinsics=(0, 100, 60, 40))["state"], "invalid_calibration")
         self.depth = self.depth[:-1]
         self.assertEqual(self.frame()["state"], "invalid_depth")
 
@@ -115,14 +109,16 @@ def test_depth_wiring_requires_rgb():
 
 def test_depth_calibration_rejects_mismatches():
     rgb = dict(id="cam", width=120, height=80, K=[100, 0, 60, 0, 100, 40, 0, 0, 1])
+    depth = dict(rgb, vendor={"registration_to_color": "registered"})
+    assert DepthStream("/d", rgb, rgb).state == "unregistered"
     for updates, reason in [
         ({"D": [0.1, 0, 0, 0, 0]}, "distorted_image"),
         ({"id": "other"}, "camera_mismatch"),
-        ({"width": 60}, "size_mismatch"),
+        ({"width": 60}, "calibration_mismatch"),
         ({"vendor": {"registration_to_color": "unknown"}}, "unregistered"),
         ({"K": [200, 0, 60, 0, 100, 40, 0, 0, 1]}, "calibration_mismatch"),
     ]:
-        stream = DepthStream("/d", rgb, {**rgb, **updates}, True)
+        stream = DepthStream("/d", rgb, {**depth, **updates})
         assert stream.state == reason
 
 
@@ -169,7 +165,7 @@ def test_registered_resize_samples_native_depth_and_preserves_rgb_points():
 def test_resize_requires_explicit_registration_and_both_scaled_intrinsics():
     rgb, depth = _scaled_pair()
     for a, b, reason in [
-        (rgb, dict(depth, vendor={}), "size_mismatch"),
+        (rgb, dict(depth, vendor={}), "unregistered"),
         (rgb, dict(depth, vendor={"registration_to_color": "unknown"}), "unregistered"),
         (rgb, dict(depth, id="other"), "camera_mismatch"),
         (dict(rgb, K=None), depth, "invalid_calibration"),
@@ -178,7 +174,7 @@ def test_resize_requires_explicit_registration_and_both_scaled_intrinsics():
         (rgb, dict(depth, K=rgb["K"]), "calibration_mismatch"),
         (rgb, dict(depth, K=[400, 0, 319, 0, 500, 240, 0, 0, 1]), "calibration_mismatch"),
     ]:
-        assert DepthStream("/depth", a, b, confirmed=True).state == reason
+        assert DepthStream("/depth", a, b).state == reason
 
 
 def test_extra_hand_keypoints_are_excluded_and_threshold_is_respected():
@@ -197,12 +193,14 @@ def test_explicit_metadata_overrides_suffix_and_conflicting_clocks_fail():
     topics = {"input_topic": "/camera/depth",
               "camera_info": {"/camera/depth": {"format": "image/jpeg"}}}
     assert input_pair(topics) == ("/camera/depth", "")
-    rgb = {"id": "head", "vendor": {"clock_id": "a"}}
-    depth = {"id": "head", "vendor": {"clock_id": "b"}}
-    assert DepthStream("/d", rgb, depth, True).state == "clock_mismatch"
+    rgb, depth = _scaled_pair()
+    depth["vendor"]["clock_id"] = "b"
+    assert DepthStream("/d", rgb, depth).state == "ready"  # G1 only declares a depth clock.
+    assert DepthStream("/d", dict(rgb, vendor={"clock_id": "b"}), depth).state == "ready"
+    assert DepthStream("/d", dict(rgb, vendor={"clock_id": "a"}), depth).state == "clock_mismatch"
 
 
-def test_inherited_visual_depth_cannot_enable_metric_pose_even_with_confirmation():
+def test_inherited_visual_depth_cannot_enable_metric_pose_even_with_registration_flag():
     from plugins.camera_info import SCHEMA, inherit
 
     rgb, _ = _scaled_pair()
@@ -211,12 +209,11 @@ def test_inherited_visual_depth_cannot_enable_metric_pose_even_with_confirmation
     # visual_depth carries the upstream vendor fields even on a renamed topic.
     depth, = inherit(rgb, topic="/custom/z", fmt="image/depth-zlib",
                      stage="perception/visual_depth")
-    for confirmed in (False, True):
-        stream = DepthStream("/custom/z", rgb, depth, confirmed)
-        frame = {"image_size": [1920, 1080], "persons": [{"keypoints": []}]}
-        stream.enrich(frame, 1, .5)
-        assert frame["depth"]["state"] == "unverified_depth"
-        assert "keypoints_3d_m" not in frame["persons"][0]
+    stream = DepthStream("/custom/z", rgb, depth)
+    frame = {"image_size": [1920, 1080], "persons": [{"keypoints": []}]}
+    stream.enrich(frame, 1, .5)
+    assert frame["depth"]["state"] == "unverified_depth"
+    assert "keypoints_3d_m" not in frame["persons"][0]
 
 
 def test_whole_pixel_dimensions_are_normalised_before_decode():

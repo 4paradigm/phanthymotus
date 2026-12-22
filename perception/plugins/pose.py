@@ -125,7 +125,7 @@ DEFAULT_OUTPUT_TOPIC = "/perception/pose"
 # Instance key for the topic-less card, mirroring vop's and tts's.
 _DEFAULT_INSTANCE = "_default"
 
-# Shared by card info and the monitor. Keep successful frames free of diagnostic text.
+# Diagnostics stay on the skeleton topic and the affected instance's info.
 _DEPTH_NOTES = {
     "missing_camera_info": (
         "启动时缺少相机声明。请确认 RGB 和深度驱动均提供 camera_info，"
@@ -137,7 +137,7 @@ _DEPTH_NOTES = {
     "invalid_calibration": "相机参数无效。请检查两路分辨率、内参 K 和畸变参数 D 是否有效。",
     "calibration_mismatch": "两路内参不匹配。请检查裁剪、缩放和对应分辨率的内参 K。",
     "distorted_image": "相机声明的畸变系数 D 非零。请接入已去畸变的图像及对应内参。",
-    "size_mismatch": "请核对 RGB 实际分辨率与声明。两路分辨率不同时，驱动须明确声明已配准。",
+    "size_mismatch": "请核对 RGB 实际分辨率与驱动声明的宽高是否一致。",
     "missing_source_time": "RGB 帧缺少有效采集时间戳。请检查驱动的 header.stamp。",
     "no_depth": "尚未收到带有效时间戳的深度帧。请检查深度连线、出流和时间戳。",
     "unsynchronized": f"两路采集时间差超过 {MAX_SKEW_NS // 1_000_000} 毫秒。请检查时钟同步及深度出流。",
@@ -353,11 +353,6 @@ TOOLS = [
                     "default": "off", "scope": "instance", "advanced": True,
                 },
                 "publish_hand_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Hand keypoints in the agent stream", "description": "Same trade-off as above, for the 42 hand points.", "default": "off", "scope": "instance", "advanced": True},
-                "depth_registered": {
-                    "type": "boolean", "scope": "instance", "default": False, "advanced": True,
-                    "title": "Confirm depth registered to RGB",
-                    "description": "Only enable for verified pixel-aligned RGB-D without a registration declaration. Does not override an explicit unknown or mismatched camera.",
-                },
                 "publish_bbox": {"type": "boolean", "title": "Include pixel boxes", "description": "Adds each person's box in pixels to the agent stream.", "default": True, "scope": "instance", "advanced": True},
                 "kpt_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "title": "Joint visibility threshold", "description": "A joint below this is treated as not seen — neither drawn nor used to judge posture. Better than placing it at a guess.", "default": 0.3, "scope": "instance", "advanced": True},
 
@@ -785,12 +780,6 @@ class _PoseNode(Node):
             record["keypoints_3d_m"] = points
             record["keypoint_distances_m"] = [
                 _round_m(d, digits) for d in skeleton_person["keypoint_distances_m"]]
-            if full:
-                record["torso_center_m"] = _xyz_m(skeleton_person["torso_center_m"])
-                for key in ("torso_distance_m", "nearest_keypoint_distance_m"):
-                    record[key] = _round_m(skeleton_person[key])
-                for key in ("nearest_keypoint_index", "facing", "quality_flags"):
-                    record[key] = skeleton_person[key]
         if self._hand_channel is not None:
             hands = person.get("hands") or {}
             # *Which* hands were resolvable is cheap and is the part a text
@@ -883,9 +872,11 @@ class _PoseNode(Node):
             depth = skeleton["depth"]
             # A bad pair must not change calibration or prevent the next pair.
             self._depth_note = _DEPTH_NOTES.get(depth["state"])
-            if self._depth_note:
-                depth["note"] = self._depth_note
+            # Keep the paired capture stamps visible in the monitor. Do not
+            # repeat the full diagnostic string in the agent stream.
             payload["depth"] = depth
+            if self._depth_note:
+                skeleton["depth"] = dict(depth, note=self._depth_note)
         payload["persons"] = [self._lean_record(p, sk)
                               for p, sk in zip(persons, skeleton["persons"])]
         if started is not None:
@@ -1712,9 +1703,7 @@ class PosePerceptionPlugin:
             input_topic = inputs.rgb_topic
             depth_stream = None
             if inputs.depth_topic:
-                cfg = self._instance_configs.get(node_key, {})
-                confirmed = cfg.get("depth_registered", self._plugin_cfg.get("depth_registered"))
-                depth_stream = DepthStream(inputs.depth_topic, inputs.rgb, inputs.depth, confirmed is True)
+                depth_stream = DepthStream(inputs.depth_topic, inputs.rgb, inputs.depth)
             merged = self._merged_config(node_key)
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             node = _PoseNode(
@@ -2260,8 +2249,6 @@ class PosePerceptionPlugin:
             self._max_persons = int(cfg["max_persons"])
         if "publish_keypoints" in cfg:
             self._publish_keypoints = _keypoint_level(cfg["publish_keypoints"])
-        if "depth_registered" in cfg:
-            self._plugin_cfg["depth_registered"] = cfg["depth_registered"] is True
         if "publish_bbox" in cfg:
             self._publish_bbox = bool(cfg["publish_bbox"])
         if "publish_overlay" in cfg:

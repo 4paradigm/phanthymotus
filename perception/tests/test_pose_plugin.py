@@ -1607,7 +1607,8 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         def check_fault(result, state, hint):
             meta = result["depth"]
             assert meta["state"] == state and hint in meta["note"]
-            assert json.loads(lean.messages[-1])["depth"] == meta
+            assert json.loads(lean.messages[-1])["depth"] == {
+                k: v for k, v in meta.items() if k != "note"}
             status = plugin.dispatch("pose", dict(args, action="info"))
             assert status["depth_calibration"] == "ready"
             assert status["depth_note"] == meta["note"]
@@ -1626,12 +1627,15 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         assert len(person["keypoint_distances_m"]) == 17
         poses = json.loads(lean.messages[-1])
         assert poses["depth"] == result["depth"]
+        assert poses["depth"]["joint_origin"] == "position_3d_m"
+        assert result["depth"]["frame"] == "rgb_optical"
+        assert result["depth"]["rgb_stamp_ns"] == result["depth"]["depth_stamp_ns"] == "2000000000"
         assert poses["timestamp"] == result["timestamp"]
         first = poses["persons"][0]
         assert first["position"] == [0, 0]
         assert first["position_3d_m"] == [0, 0, 1.8]
         assert {k for k in first if k.endswith("_m")} == {"position_3d_m"}
-        assert "keypoints" not in first and "quality_flags" not in first
+        assert "keypoints" not in first
         check_fault(send_rgb(4), "unsynchronized", "50")
         send_depth(5, 0)
         invalid = send_rgb(5)
@@ -1704,10 +1708,9 @@ def test_body_detail_matches_rgb_with_or_without_valid_depth(level):
                     expected.append(base["keypoints"][i][2])
                 assert xyz[i] == expected
                 assert distances[i] == round(sk["keypoint_distances_m"][i], digits)
-        if level == "full":
-            extras.update(("torso_center_m", "torso_distance_m", "nearest_keypoint_index",
-                           "nearest_keypoint_distance_m", "facing", "quality_flags"))
         assert set(record) == set(base) | extras
+        solo_sk = json.loads(solo._pub_skeleton.messages[-1])["persons"][0]
+        assert set(sk) == set(solo_sk) | {"position_3d_m", "keypoints_3d_m", "keypoint_distances_m"}
 
         # A stale pair and a single photo both retain exactly the RGB person.
         node._publish([person], frame, rgb_ns=2_000_000_000)
@@ -1766,12 +1769,6 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         assert record["keypoint_distances_m"][6] == .495
         assert record["keypoint_distances_m"][10] == .182
         sk = json.loads(node._pub_skeleton.messages[-1])["persons"][0]
-        for key in ("quality_flags", "nearest_keypoint_index", "facing"):
-            assert record[key] == sk[key]
-        assert record["nearest_keypoint_distance_m"] == min(
-            d for d in record["keypoint_distances_m"] if d is not None)
-        assert record["torso_center_m"] == [-.064, 0, .2]
-        assert record["torso_distance_m"] == .21
         for key in ("keypoints_3d_m", "keypoint_distances_m"):
             assert len(record[key]) == len(sk[key]) == 17
             for i, value in enumerate(sk[key]):
@@ -1883,10 +1880,7 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
         assert other == b
         assert a["position_3d_m"] is None and b["position_3d_m"] == [.48, 0, 1.5]
         assert a["position"] == [-.5, 0]
-        assert "missing_position" in sk[0]["quality_flags"]
-        assert a["quality_flags"] == sk[0]["quality_flags"]
-        assert a["nearest_keypoint_index"] is a["nearest_keypoint_distance_m"] is None
-        assert a["torso_center_m"] is a["torso_distance_m"] is None
+        assert sk[0]["position_3d_m"] is None
         assert a["keypoints_3d_m"] == a["keypoint_distances_m"] == [None] * 17
         assert sk[0]["keypoints_3d_m"] == sk[0]["keypoint_distances_m"] == [None] * 17
         mm[240, 160] = 1800
@@ -1902,7 +1896,7 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
     ({"id": "wrist"}, "camera_mismatch", "ID"),
     ({"vendor": {"registration_to_color": "registered", "clock_id": "other"}},
      "clock_mismatch", "时钟"),
-    ({"width": 320, "vendor": {}}, "size_mismatch", "分辨率"),
+    ({"width": 320, "vendor": {}}, "unregistered", "对齐"),
     ({"height": 0}, "invalid_calibration", "内参"),
     ({"K": [510, 0, 320, 0, 500, 240, 0, 0, 1]}, "calibration_mismatch", "内参"),
     ({"D": [0.1, 0, 0, 0, 0]}, "distorted_image", "畸变"),
@@ -1910,7 +1904,7 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
     ({"vendor": {"registration_to_color": "unknown"}}, "unregistered", "对齐"),
 ])
 def test_depth_startup_guidance_matches_the_monitor(changes, state, hint):
-    plugin, _ = _plugin({"depth_registered": True})
+    plugin, _ = _plugin()
     rgb = dict(id="head", width=640, height=480, format="image/jpeg",
                K=[500, 0, 320, 0, 500, 240, 0, 0, 1], vendor={"clock_id": "head"})
     depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
@@ -1923,9 +1917,10 @@ def test_depth_startup_guidance_matches_the_monitor(changes, state, hint):
         assert hint in info["depth_note"]
         node = plugin._nodes["head"]
         node._publish([], rgb_ns=1)
-        meta = json.loads(node._pub.messages[-1])["depth"]
+        meta = json.loads(node._pub_skeleton.messages[-1])["depth"]
         assert meta["state"] == state and meta["note"] == info["depth_note"]
-        assert json.loads(node._pub_skeleton.messages[-1])["depth"] == meta
+        assert json.loads(node._pub.messages[-1])["depth"] == {
+            k: v for k, v in meta.items() if k != "note"}
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 
@@ -1953,8 +1948,10 @@ def test_frame_guidance_is_local_to_the_live_depth_instance():
             (1_000_000_000, frame, "invalid_pose", "17"),
         ]:
             node._publish([person], image, rgb_ns=stamp)
-            meta = json.loads(node._pub.messages[-1])["depth"]
+            meta = json.loads(node._pub_skeleton.messages[-1])["depth"]
             assert meta["state"] == state and hint in meta["note"]
+            assert json.loads(node._pub.messages[-1])["depth"] == {
+                k: v for k, v in meta.items() if k != "note"}
             assert plugin.dispatch("pose", dict(action="info", instance_id="a"))["depth_note"] == meta["note"]
             assert "depth_note" not in plugin.dispatch("pose", dict(action="info", instance_id="b"))
     finally:
@@ -1962,14 +1959,15 @@ def test_frame_guidance_is_local_to_the_live_depth_instance():
 
 
 def test_missing_declarations_are_visible_in_poses_and_keep_2d():
-    plugin, _ = _plugin({"depth_registered": True})
+    plugin, _ = _plugin()
     args = dict(instance_id="head", input_topics=["/camera/rgb", "/camera/depth"])
     try:
         plugin.dispatch("pose", dict(args, action="start"))
         node = _feed(plugin, "head")
         poses = json.loads(node._pub.messages[-1])
         assert poses["depth"]["state"] == "missing_camera_info"
-        assert "camera_info" in poses["depth"]["note"]
+        assert "note" not in poses["depth"]
+        assert "camera_info" in json.loads(node._pub_skeleton.messages[-1])["depth"]["note"]
         person = poses["persons"][0]
         assert person["position"] == [0, 0]
         assert "position_3d_m" not in person and "keypoints_3d_m" not in person
@@ -2043,19 +2041,19 @@ def test_repeated_start_cannot_silently_change_calibration_on_the_same_topics():
         plugin.dispatch("pose", {"action": "stop"})
 
 
-def test_depth_confirmation_is_per_instance_and_cannot_override_unknown():
-    plugin, _ = _plugin()
+def test_saved_manual_registration_cannot_enable_3d_without_driver_confirmation():
+    assert "depth_registered" not in pose_plugin.TOOLS[0]["configSchema"]["properties"]
+    plugin, _ = _plugin({"depth_registered": True})
     rgb = dict(id="head", width=640, height=480, format="image/jpeg",
                K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
     depth = dict(rgb, format="image/depth-zlib")
     try:
-        for key, confirm, vendor, expected in [
-            ("a", True, {}, "ready"),
-            ("b", False, {}, "unregistered"),
-            ("c", True, {"registration_to_color": "unknown"}, "unregistered"),
+        for key, vendor, expected in [
+            ("missing", {}, "unregistered"),
+            ("unknown", {"registration_to_color": "unknown"}, "unregistered"),
+            ("aligned", {"registration_to_color": "registered"}, "ready"),
         ]:
-            if confirm:
-                plugin.dispatch("pose", dict(action="config", instance_id=key, depth_registered=True))
+            plugin.dispatch("pose", dict(action="config", instance_id=key, depth_registered=True))
             color, z = f"/{key}/color", f"/{key}/z"
             plugin.dispatch("pose", dict(action="start", instance_id=key, input_topics=[z, color],
                                         camera_info={color: rgb, z: dict(depth, vendor=vendor)}))

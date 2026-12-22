@@ -60,16 +60,16 @@ def input_pair(args, *, defer_untyped=False):
 class DepthStream:
     """Bounded, per-node compressed frame history. Decode only the chosen pair."""
 
-    def __init__(self, topic, rgb, depth, confirmed=False):
+    def __init__(self, topic, rgb, depth):
         self.topic = topic
         self._lock = Lock()
         self._frames = deque(maxlen=12)
         self._decoded = (None, None)
-        self.state = self._calibrate(rgb, depth, confirmed)
+        self.state = self._calibrate(rgb, depth)
 
-    def _calibrate(self, rgb, depth, confirmed):
+    def _calibrate(self, rgb, depth):
         # A processor may inherit the colour port's vendor flags. Those do
-        # not turn a monocular estimate into a measurement, even by opt-in.
+        # not turn a monocular estimate into a measurement.
         if (depth.get("source") == "inherited"
                 or "perception/visual_depth" in (depth.get("pipeline") or [])):
             return "unverified_depth"
@@ -78,8 +78,7 @@ class DepthStream:
         vendor = depth.get("vendor") or {}
         if not isinstance(vendor, dict):
             return "invalid_calibration"
-        registration = vendor.get("registration_to_color")
-        if registration != "registered" and not (registration is None and confirmed):
+        if vendor.get("registration_to_color") != "registered":
             return "unregistered"
         if not camera_id(rgb) or camera_id(rgb) != camera_id(depth):
             return "camera_mismatch"
@@ -100,8 +99,6 @@ class DepthStream:
         try:
             if self.rgb_size != self.depth_size:
                 # A pure resize preserves rays only if both K matrices agree after scaling.
-                if registration != "registered":
-                    return "size_mismatch"
                 k = rescale_K(k, self.rgb_size, self.depth_size)
                 if k is None or depth.get("K") is None:
                     return "invalid_calibration"
@@ -197,40 +194,11 @@ def _person(samples, depth, intrinsics, threshold, origin):
     # only the centre pixel is invalid. Keep every COCO index in place.
     offsets = [p - origin if p is not None and origin is not None else None for p in points]
     distances = [float(np.linalg.norm(v)) if v is not None else None for v in offsets]
-    distance, index = min(((d, i) for i, d in enumerate(distances) if d is not None),
-                          default=(None, None))
-    result = {
+    return {
         "position_3d_m": origin.tolist() if origin is not None else None,
         "keypoints_3d_m": [v.tolist() if v is not None else None for v in offsets],
         "keypoint_distances_m": distances,
-        "nearest_keypoint_index": index,
-        "nearest_keypoint_distance_m": distance,
-        "torso_center_m": None, "torso_distance_m": None, "facing": "unknown",
-        "quality_flags": [],
     }
-    if origin is None:
-        result["quality_flags"].append("missing_position")
-    if any(p is None for p in points):
-        result["quality_flags"].append("partial_depth_or_pose")
-    ls, rs, lh, rh = (points[i] for i in (5, 6, 11, 12))
-    if any(p is None for p in (ls, rs, lh, rh)):
-        result["quality_flags"].append("incomplete_torso")
-        return result
-    torso = (ls + rs + lh + rh) / 4
-    if origin is not None:
-        relative = torso - origin
-        result["torso_center_m"] = relative.tolist()
-        result["torso_distance_m"] = float(np.linalg.norm(relative))
-    # Facing still uses the ray to the camera. The relative torso can be zero.
-    # Anatomical left projects to image right for a front-facing subject.
-    normal = np.cross(ls - rs, (ls + rs - lh - rh) / 2)
-    norm = np.linalg.norm(normal)
-    if norm < 0.01 or np.dot(ls - rs, lh - rh) <= 0:
-        result["quality_flags"].append("ambiguous_orientation")
-        return result
-    cosine = np.dot(normal / norm, -torso / np.linalg.norm(torso))
-    result["facing"] = "front" if cosine > .5 else "back" if cosine < -.5 else "side"
-    return result
 
 
 def observe(skeleton, depth_m, intrinsics, threshold=.5, *, pixel_scale=None):

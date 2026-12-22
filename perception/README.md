@@ -3669,18 +3669,16 @@ precedence. Running instances report their actual subscriptions.
 Depth must contain little-endian uint16 optical Z in millimetres. Both
 ports must declare the same camera ID. For equal resolutions, at least
 one declaration must carry the matching 3×3 K. Only the depth port's
-`vendor.registration_to_color = registered` enables automatic projection.
-If the field is absent, set `depth_registered` only after verifying pixel
-alignment on the device. Explicit `unknown`, mismatched calibration and
-nonzero distortion disable projection. Inherited declarations and monocular
-`visual_depth` estimates report `unverified_depth` even with that switch on.
+`vendor.registration_to_color = registered` enables projection. Missing or
+unknown registration, mismatched calibration and nonzero distortion disable
+projection. An old saved `depth_registered` setting has no effect. Inherited
+declarations and monocular `visual_depth` estimates report `unverified_depth`.
 
 For different resolutions, the depth port must explicitly declare
 `registered` and both ports must provide K. Pose checks that scaling RGB
 intrinsics by the width and height ratios reproduces the depth intrinsics.
 It maps joints onto the native depth grid without resizing the images or
-changing 2D output. Cropped or offset grids fail this check. Manual
-confirmation alone cannot enable cross-resolution projection.
+changing 2D output. Cropped or offset grids fail this check.
 
 The [G1 driver](https://github.com/4paradigm/phanthymotus-driver/pull/831)
 provides this pair when colour alignment is enabled and live intrinsics
@@ -3688,18 +3686,21 @@ are available. Its `camera_rgb` and `camera_depth` ports share an ID and the
 driver scales the colour K to the depth grid. Older drivers without these
 declarations support only the 2D path. See the [camera parameter convention](https://github.com/4paradigm/phanthymotus-driver/blob/main/README_dev.md#camera-parameters-camera_info).
 
-On the canvas, open **Monitor → poses → Latest**. Check `depth.state` and
-the accompanying `depth.note` on failed frames. The same tip is available
-as `info.depth_note` on the affected card. It initially reflects the startup
-checks, then follows the latest RGB-D frame. A successful pair clears it.
+On the canvas, open **Monitor → poses → Latest**. Both `poses` and
+`poses/skeleton` carry `depth.state` and the available `depth.rgb_stamp_ns`
+and `depth.depth_stamp_ns` as decimal strings. Compare those timestamps
+to check capture skew. On failure, read the diagnostic in the affected
+card's `info.depth_note` or the skeleton topic's `depth.note`. A successful
+pair clears it.
 
-Both `poses` and `poses/skeleton` carry the same `depth` object with `state` and source
-timestamps in nanoseconds (decimal strings when available). Each inference
-uses the closest available depth capture within 50 ms from a 12-frame buffer.
+Each inference uses the closest available depth capture within 50 ms
+from a 12-frame buffer.
 The two ROS header stamps must use the same time base. If both ports declare
 `vendor.clock_id`, a mismatch disables projection. If either omits it,
 verify the time base on the device. For example, the G1 declaration in
-driver PR #831 supplies a clock ID on depth alone. Pose never waits for depth.
+driver PR #831 supplies a clock ID on depth alone. Its driver stamps both
+images in one frameset with the same time. Pose never waits for depth.
+See the [RGB-D camera declaration flow](../docs/camera-info.md#rgb-d-同时接入时).
 
 Repeat a start with the same camera inputs to keep the current subscriptions.
 If the camera declarations arrive late or change, stop that pose instance
@@ -3729,7 +3730,6 @@ restart that pose instance to pick up the new declarations.
 | `invalid_calibration` | Inspect the camera declarations, including positive dimensions, valid vendor metadata and finite intrinsics with positive focal lengths. |
 | `calibration_mismatch` | Compare the depth intrinsics with the colour intrinsics scaled to the depth resolution. Check for cropping or offsets. |
 | `distorted_image` | Pose uses a rectified pinhole projection. A nonzero distortion coefficient disables it. Supply rectified images with the corresponding calibration. |
-| `size_mismatch` | Different resolutions require explicit registration from the driver. Manual confirmation alone is insufficient. |
 
 Even with calibration `ready`, a single frame can fail. Check the following
 `depth.state` values if they persist. Pose retries pairing on the next RGB
@@ -3745,7 +3745,7 @@ frame without restarting the card.
 | `invalid_pose` | Check that each person's first 17 keypoints have three values each (x, y, confidence). |
 
 `ok` confirms the pair. If an individual reading is still null, check
-`quality_flags` with `publish_keypoints=full` as described below.
+the person's centre depth, the joint's 2D confidence and the local depth patch.
 
 #### Joint distances from each person's position
 
@@ -3772,7 +3772,7 @@ setting controls both 2D and 3D body joints in this topic.
 |---|---|---|
 | `off` (default) | No body joints | No joint offsets, distances or joint summaries |
 | `compact` | 17 integer pixel pairs `[x,y]` | 17 offsets `[X,Y,Z]` and 17 distances, rounded to two decimals in metres |
-| `full` | 17 subpixel points `[x,y,confidence]` | 17 entries `[X,Y,Z,confidence]` and 17 distances, rounded to three decimals in metres, plus torso, nearest joint, facing and quality flags |
+| `full` | 17 subpixel points `[x,y,confidence]` | 17 entries `[X,Y,Z,confidence]` and 17 distances, rounded to three decimals in metres |
 
 The first three values of each valid `keypoints_3d_m[i]` are the XYZ offset.
 `keypoint_distances_m[i]` is the straight-line length of that offset alone.
@@ -3791,15 +3791,10 @@ and follow their own setting.
 
 A low-confidence, missing or mixed-depth joint gives `null` at its own index.
 If the centre is invalid, `position_3d_m` and all relative readings for that
-person are `null`, with 17 null entries in each published array and
-`missing_position` in the full output's `quality_flags`. No other person, frame or origin
-fills the gap. Check the individual fields even when `depth.state` is `ok`.
-
-In both full outputs, `nearest_keypoint_index` and `nearest_keypoint_distance_m`
-select the valid joint nearest the box centre. `torso_center_m` is the offset
-of the shoulder/hip mean from the same origin and `torso_distance_m` is its
-length. `facing` still estimates torso orientation towards the camera. These
-measurements do not establish collision clearance. RGB-only streams and
+person are `null`, with 17 null entries in each published metric array.
+No other person, frame or origin fills the gap. Check the individual fields
+even when `depth.state` is `ok`. These measurements do not establish
+collision clearance. RGB-only streams and
 photo actions retain their existing fields. The optional `overlay_img`
 shows only the 2D skeleton and action label on the video.
 
@@ -3831,6 +3826,22 @@ Measured on a 640x480 RGB-only frame, bytes per published message:
 |---|---|---|---|---|
 | 1 person | **196** | 399 | 554 | 982 |
 | 3 people | **441** | 1076 | 1534 | 1936 |
+
+For comparison, these are UTF-8 bytes per `poses` message using the same
+synthetic person across all rows below (640×480, 17 visible points, one action,
+pixel box enabled, fixed timestamp, no optional `latency_ms`). A different
+fixture was used for the RGB-only table above. Sizes vary with the values.
+
+| Input | off | compact | full |
+|---|---:|---:|---:|
+| RGB only | 251 | 470 | 638 |
+| RGB + registered depth, paired | 451 | 1176 | 1506 |
+| RGB + depth, 100 ms apart | 426 | 645 | 813 |
+
+With paired depth, `off` keeps the person's projected centre and the
+frame's pairing state, coordinate reference and capture stamps for the
+monitor. It omits all body joint arrays. The agent stream never repeats
+the diagnostic text.
 
 At 5 fps and three people, `publish_keypoints: full` would be ~7.7 kB/s of LLM
 context against 2.2 kB/s — and none of it readable by a text model. (The skeleton
