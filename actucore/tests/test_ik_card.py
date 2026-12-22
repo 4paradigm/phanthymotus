@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import types
 
 import pytest
@@ -804,3 +805,132 @@ def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_
     step2 = max(abs(a - b) for a, b in zip(cmd2["values"], cmd1["values"]))
     assert 0.0 < step2 <= (0.5 / 30.0) * 0.85 + 1e-6
 
+
+def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
+    # 1. 单臂：get_pose 暴露 joints_deg / joint_limits_deg，move_joints 支持 deltas_deg / targets_deg 与限位拒收
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q0,
+        "stamp_ms": 1700000001000,
+    })))
+
+    gp = card.dispatch("ik", {"action": "get_pose"})
+    assert gp["ok"] is True
+    assert set(gp["joints_deg"]) == set(ARM_JOINTS)
+    assert set(gp["joint_limits_deg"]) == set(ARM_JOINTS)
+    assert gp["joints_deg"]["j4"] == pytest.approx(round(math.degrees(0.5), 1))
+
+    # 相对增量微调单关节（度）
+    res_delta = card.dispatch("ik", {
+        "action": "move_joints",
+        "deltas_deg": {"j7": 30.0},
+    })
+    assert res_delta["ok"] is True, res_delta
+    assert res_delta["motion_mode"] == "move_joints"
+    assert res_delta["end_joints_deg"]["j7"] == pytest.approx(30.0, abs=0.2)
+    assert res_delta["end_joints_deg"]["j4"] == pytest.approx(gp["joints_deg"]["j4"], abs=0.2)
+    # 短微调应有 >= 0.4s 缓冲
+    assert res_delta["duration_s"] >= 0.4
+
+    # 未知关节名 / 超限位均 fail-closed 拒收
+    res_bad_name = card.dispatch("ik", {
+        "action": "move_joints",
+        "deltas_deg": {"nonexistent_joint": 10.0},
+    })
+    assert res_bad_name["ok"] is False
+    assert "未知关节名" in res_bad_name["error"]
+
+    res_bad_lim = card.dispatch("ik", {
+        "action": "move_joints",
+        "targets_deg": {"j4": 300.0},
+    })
+    assert res_bad_lim["ok"] is False
+    assert "超过上限" in res_bad_lim["error"]
+
+    # 2. 双臂同步时长对齐（sync_duration=True 同起同落 vs sync_duration=False 各自独立）
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_test">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>"""
+    dual_joints = ["l1", "l2", "l3", "r1", "r2", "r3"]
+    dual_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": dual_joints,
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.5] * 6,
+            "upper": [2.5] * 6,
+            "max_velocity": [1.0] * 6,
+            "max_delta_per_step": [1.0 / 30.0] * 6,
+        },
+        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0},
+        "frame": "base_link",
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+    }
+    dual_card = IKPlugin({"urdf_xml": dual_urdf, "rate_hz": 30.0}, executor=None)
+    assert dual_card.dispatch("ik", {
+        "action": "start",
+        "control_interface": dual_desc,
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    dual_card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": dual_joints,
+        "positions": [0.0] * 6,
+        "stamp_ms": 1700000002000,
+    })))
+
+    # 左臂转 10°（很快），右臂转 90°（较慢）
+    res_sync = dual_card.dispatch("ik", {
+        "action": "move_joints",
+        "arms": {
+            "arm_l": {"deltas_deg": {"l1": 10.0}},
+            "arm_r": {"deltas_deg": {"r1": 90.0}},
+        },
+        "sync_duration": True,
+    })
+    assert res_sync["ok"] is True, res_sync
+    assert res_sync["sync_duration"] is True
+    assert res_sync["arms"]["arm_l"]["steps"] == res_sync["arms"]["arm_r"]["steps"]
+
+    dual_card.dispatch("ik", {"action": "interrupt"})
+    res_async = dual_card.dispatch("ik", {
+        "action": "move_joints",
+        "arms": {
+            "arm_l": {"deltas_deg": {"l1": 10.0}},
+            "arm_r": {"deltas_deg": {"r1": 90.0}},
+        },
+        "sync_duration": False,
+    })
+    assert res_async["ok"] is True, res_async
+    assert res_async["sync_duration"] is False
+    assert res_async["arms"]["arm_l"]["steps"] < res_async["arms"]["arm_r"]["steps"]
