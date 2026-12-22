@@ -303,9 +303,11 @@ class IKPlugin:
             "type": "processor",
             "multiInstance": False,
             "description": (
-                "通用机械臂逆运动学（IK）卡片：支持 3 维仅位置 [x,y,z] 或 7 维完整位姿 "
-                "[x,y,z,qx,qy,qz,qw] 的单点与连续序列求解，支持双臂并发执行；"
-                "移动前建议先无参调用 get_pose 查看全部机械臂名称、当前末端位姿与可达范围。"
+                "通用机械臂逆运动学（IK）与关节轨迹控制卡片（自动自碰撞避让与预检、S 曲线平滑、支持多臂同步）："
+                "移动前先无参调用 get_pose 获取臂名、坐标原点（base_link 非地面）、关节角度/限位、推荐参考点与全身地标。"
+                "选型规则：点到点到位用 move_to；小幅微调用 move_by；画圆/弧用 move_arc；"
+                "折线或异构双臂同步（如一边画圆一边画方）用 execute_sequence；"
+                "复位/自然下垂或单关节角度微调用 move_joints（直接传 rest_joints_deg 同步归零）。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -321,57 +323,60 @@ class IKPlugin:
                     "joints": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "可选关节角列表（用于 get_pose 离线正解查询；缺省使用当前实时关节角）",
+                        "description": "可选关节角列表（弧度，用于 get_pose 离线正解查询；缺省用当前实时角）",
                     },
                     "arm": arm_prop,
                     "pose": {
                         "type": "array",
                         "items": {"type": "number"},
                         "description": (
-                            "目标末端位姿：3 维 [x,y,z]（仅约束位置，不限手腕朝向，推荐用于抬手/平举/伸手）"
-                            "或 7 维 [x,y,z,qx,qy,qz,qw]（ROS 约定 qw 在最后，无旋转为 [0,0,0,1]，切勿写成 [qw,qx,qy,qz]）"
+                            "目标末端位姿（米，base_link 系 +X前/+Y左/+Z上）：优先传 3 维 [x,y,z]（仅控位置，不限手腕朝向）；"
+                            "需控手腕朝向时传 7 维 [x,y,z,qx,qy,qz,qw]（qw 在最后，无旋转为 [0,0,0,1]）"
                         ),
                     },
                     "poses": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "number"}},
                         "description": (
-                            "目标末端位姿序列，每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]"
-                            "（注意 qw 在最后，无旋转为 [0,0,0,1]）"
+                            "目标末端位姿序列（米），仅需传关键顶点（内部自动 2cm 直线插值与拐角平滑）；"
+                            "每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]（qw 在最后）"
                         ),
                     },
-                    "dx": {"type": "number", "description": "相对当前末端的前后位移增量（米，+X 向前）"},
-                    "dy": {"type": "number", "description": "相对当前末端的左右位移增量（米，+Y 向左）"},
-                    "dz": {"type": "number", "description": "相对当前末端的上下位移增量（米，+Z 向上）"},
-                    "droll": {"type": "number", "description": "相对当前末端的绕 X 轴旋转增量（弧度）"},
-                    "dpitch": {"type": "number", "description": "相对当前末端的绕 Y 轴旋转增量（弧度）"},
-                    "dyaw": {"type": "number", "description": "相对当前末端的绕 Z 轴旋转增量（弧度）"},
+                    "dx": {"type": "number", "description": "相对当前末端前后位移增量（米，+X 向前）"},
+                    "dy": {"type": "number", "description": "相对当前末端左右位移增量（米，+Y 向左）"},
+                    "dz": {"type": "number", "description": "相对当前末端上下位移增量（米，+Z 向上）"},
+                    "droll": {"type": "number", "description": "相对当前末端绕 X 轴旋转增量（弧度）"},
+                    "dpitch": {"type": "number", "description": "相对当前末端绕 Y 轴旋转增量（弧度）"},
+                    "dyaw": {"type": "number", "description": "相对当前末端绕 Z 轴旋转增量（弧度）"},
                     "keep_orientation": {
                         "type": "boolean",
-                        "description": "move_by 仅平移时是否锁定当前手腕姿态（默认 false，自由适配姿态更易收敛）",
+                        "description": "move_by 仅平移时是否锁定手腕朝向（默认 false，自由适配更易收敛）",
                     },
                     "seed": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "可选初值关节角（缺省使用当前实时关节角）",
+                        "description": "可选初值关节角（弧度，缺省自动用当前实时/在途角）",
                     },
                     "extra_joints": {
                         "type": "object",
-                        "description": "链上非活跃关节的当前角度映射（如腰部关节）",
+                        "description": "链上非活跃关节的当前角度映射（如腰部关节，弧度）",
                     },
                     "connect_from_current": {
                         "type": "boolean",
-                        "description": "序列执行时是否先从当前末端平滑过渡到序列首点（默认 true）",
+                        "description": "execute_sequence 是否先从当前末端平滑过渡到序列首点（默认 true）",
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["auto", "linear", "joint"],
-                        "description": "move_to 规划模式：auto（默认，优先笛卡尔直线 MoveL，遇奇异或自碰自动切关节空间 MoveJ）、linear（严格直线 MoveL）、joint（大跨度关节空间 MoveJ）",
+                        "description": (
+                            "move_to 规划模式：auto（默认，大跨度 >0.45m 优先自然快速的 MoveJ，中短距离优先精确直线 MoveL，遇奇异或自碰自动互为回退）；"
+                            "linear（严格笛卡尔直线）；joint（关节空间直达）"
+                        ),
                     },
                     "elbow_pose": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "可选肘部目标 3D 位置 [x,y,z]（米，仅在 7-DoF 等冗余臂零空间生效：不破坏末端精度，将肘部拉向该方向，如敬礼时将肘部往肩外侧抬平）",
+                        "description": "可选肘部目标 3D 位置 [x,y,z]（米，冗余臂零空间生效：不损末端精度，引导肘部抬平/外展，如敬礼）",
                     },
                     "center": {
                         "type": "array",
@@ -385,7 +390,7 @@ class IKPlugin:
                     "plane": {
                         "type": "string",
                         "enum": ["yz", "xy", "xz"],
-                        "description": "move_arc 画圆所在平面：yz（默认，身前竖直画布）、xy（水平桌面）、xz（侧面竖直面）",
+                        "description": "move_arc 所在平面：yz（默认，身前竖直画布）、xy（水平桌面）、xz（侧面竖直面）",
                     },
                     "angle_deg": {
                         "type": "number",
@@ -398,50 +403,50 @@ class IKPlugin:
                     "via": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "move_arc 三点定弧途经点 [x,y,z]（与 target 配合，从当前末端经 via 弧线到达 target）",
+                        "description": "move_arc 三点定弧途经点 [x,y,z]（米，与 target 配合）",
                     },
                     "target": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "move_arc 三点定弧终点 [x,y,z]",
+                        "description": "move_arc 三点定弧终点 [x,y,z]（米）",
                     },
                     "arms": {
                         "type": "object",
                         "description": (
-                            "多臂同步目标字典（推荐用于双臂同时运动，一次调用即可同拍同步起跑并做双臂互碰联合预检）："
-                            "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]} 或带肘部引导 {\"arm_l\": {\"pose\":[...],\"elbow_pose\":[...]}, ...}；"
-                            "execute_sequence 时每条臂可传位姿列表 [[...],...] 或圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\",\"angle_deg\":360}（支持一边画圆一边画方同起同落，无需手算圆周点）；"
-                            "move_arc 时为 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, \"arm_r\": {...}}；"
-                            "move_joints 时为 {\"arm_l\": {\"deltas_deg\": {...}}, \"arm_r\": {\"targets_deg\": {...}}}"
+                            "多臂同步目标字典（一次调用同拍起跑并做双臂互碰联合预检，勿分两次串行调用）："
+                            "move_to 传 {\"arm_l\": [x,y,z], \"arm_r\": {\"pose\":[...],\"elbow_pose\":[...]}}；"
+                            "execute_sequence 支持混合传参（某臂传圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\"}、另臂传折线顶点列表 [[...],...]）；"
+                            "move_arc 传 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, ...}；"
+                            "move_joints 传 {\"arm_l\": {\"targets_deg\": ...}, \"arm_r\": {\"targets_deg\": ...}}"
                         ),
                     },
                     "speed_scale": {
                         "type": "number",
-                        "description": "可选运动速度倍率，范围 (0.1, 1.0]（默认 1.0；仅允许减速，如 0.4 表示慢速轻柔移动，绝不超过硬件限速）",
+                        "description": "可选速度倍率 [0.1, 1.0]（默认 1.0；仅允许减速不超限速，如 0.4 为慢速轻柔移动）",
                     },
                     "targets_deg": {
                         "type": ["object", "array"],
-                        "description": "move_joints 绝对目标关节角（单位：度）。支持按关节名字典（如 {\"joint_4\": -90}，未列关节保持当前角）或完整自由度数组",
+                        "description": "move_joints 绝对目标关节角（度）：传关节名字典（未列关节保持当前角）或完整自由度数组",
                     },
                     "deltas_deg": {
                         "type": ["object", "array"],
-                        "description": "move_joints 相对关节角增量（单位：度）。支持按关节名字典（如 {\"joint_7\": 30} 仅微调手腕 30°）或完整自由度数组",
+                        "description": "move_joints 相对关节角增量（度）：传关节名字典（如仅微调单关节）或完整自由度数组",
                     },
                     "targets": {
                         "type": ["object", "array"],
-                        "description": "move_joints 绝对目标关节角（单位：弧度，支持字典或完整自由度数组）",
+                        "description": "move_joints 绝对目标关节角（弧度，支持字典或完整自由度数组）",
                     },
                     "deltas": {
                         "type": ["object", "array"],
-                        "description": "move_joints 相对关节角增量（单位：弧度，支持字典或完整自由度数组）",
+                        "description": "move_joints 相对关节角增量（弧度，支持字典或完整自由度数组）",
                     },
                     "sync_duration": {
                         "type": "boolean",
-                        "description": "多臂同步（传 arms）时是否将各臂轨迹自动对齐到同一运动时长、同起同落（默认 true；传 false 则各臂按自身最快速度独立完成）",
+                        "description": "传 arms 多臂同步时是否自动对齐时长、同起同落（默认 true；false 则各臂独立最快完成）",
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "move_to / move_by / execute_sequence 是否等待轨迹下发完成后再返回（默认 true，防止连续调用中途互相打断；双臂并发或流式控制可传 false）",
+                        "description": "运动动作（move_to/move_by/move_arc/move_joints/execute_sequence）是否等待播完再返回（默认 true；传 false 可中途非零初速平滑改道）",
                     },
                     "input_topic": {"type": "string"},
                     "input_topics": {
@@ -455,31 +460,31 @@ class IKPlugin:
                 "x-action-params": {
                     "get_pose": {
                         "params": ["arm"],
-                        "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
+                        "description": "【首步必调】无参一次查询全部机械臂名、当前末端位姿、joints_deg/joint_limits_deg、recommended_poses_m、rest_joints_deg 及全身 3D 地标 body_landmarks_m（不动真机）",
                     },
                     "move_to": {
                         "params": ["pose", "arm", "arms", "mode", "elbow_pose", "speed_scale", "sync_duration", "wait"],
-                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；需要控制整臂姿态风格（如抬肘敬礼）时可额外传 elbow_pose=[x,y,z] 在零空间引导肘部位置；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}（支持每臂传 {\"pose\":[...],\"elbow_pose\":[...]}，默认 sync_duration=true 同起同落）；可选 speed_scale (0.1~1.0] 控制快慢；大范围动作（如平举/高举/放下）直接用 get_pose 返回的 recommended_poses_m（如 down_rest 自然下垂；注意坐标原点在 base_link 而非地面，下垂时 z 可为负值），勿把 z=0 当最低点，也勿拆成多次 move_by",
+                        "description": "点到点平滑到位（预检失败不动真机，求解器自动避让躯干/头部）：大范围伸展（侧平举/前平举/高举）直接用 get_pose 的 recommended_poses_m，切勿拆成多次 move_by；需控制肘部姿态（如抬肘敬礼）加传 elbow_pose；双臂同时到位必须用 arms（默认同起同落）；完全自然下垂/归零优先用 move_joints",
                     },
                     "move_by": {
                         "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "speed_scale", "wait"],
-                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，内部先预检后执行，默认等播完返回）；大跨度目标请直接一次调用 move_to",
+                        "description": "小幅相对微调（几厘米或小角度，+X前/+Y左/+Z上）；大跨度目标请直接一次调用 move_to",
                     },
                     "move_arc": {
                         "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "speed_scale", "sync_duration", "wait"],
-                        "description": "标准圆弧/整圆轨迹（MoveC，自动按 2cm 弧长采样并做自碰撞与 S 曲线平滑，勿用 execute_sequence 手算圆周点）：画圆/半圆传 center+radius（可选 plane 默认 yz 身前平面、angle_deg 默认 360）；绕障三点弧传 via+target；双臂同步画圆传 arms",
+                        "description": "画圆/半圆/空间三点弧（自动 2cm 采样与 S 曲线平滑，切勿自己写脚本算圆周点）：画圆传 center+radius（身前竖直面用默认 plane=yz）；绕障弧传 via+target；双臂同画圆传 arms",
                     },
                     "move_joints": {
                         "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "speed_scale", "sync_duration", "wait"],
-                        "description": "直接按关节角（推荐用度：targets_deg 绝对角 / deltas_deg 相对增量，支持只改单个或几个关节，如微调手腕/肘部/肩部）做 S 曲线平滑运动，自动做关节限位与全程自碰撞预检；关节名与合法角度范围可先通过 get_pose 的 joints_deg / joint_limits_deg 查看；双臂同步传 arms",
+                        "description": "按关节角直控（推荐用度 targets_deg/deltas_deg，自动做限位与自碰撞预检）：① 复位/自然下垂最推荐用本动作并传 arms 将双臂一次性同步归零到 get_pose 返回的 rest_joints_deg（勿分两次串行归零）；② 单独微调手腕/肘/肩角度时先看 joints_deg 与 joint_limits_deg 避免超限",
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm", "arms", "speed_scale", "sync_duration", "wait"],
-                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完并返回 end_pose）；ROS REP-103 坐标系 +X前/-X后、+Y左/-Y右、+Z上/-Z下，身前画图/摆动应在 Y-Z 平面（固定 x，变化 y 左右和 z 上下，勿把 x 当左右）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值并做拐角平滑；双臂同步直接传 arms（支持混合传参：一条臂传圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\"}、另一条臂传折线顶点列表 [[...],...]，一次调用同起同落，切勿用脚本手算圆周点）",
+                        "description": "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/字母只需传关键顶点（如 V 传 3 点、方形 5 点），身前画图固定 x、在 Y-Z 平面变 y(左右)和 z(上下)；双臂异构同步（如左手画圆+右手画方）直接一次调用传 arms，一臂传圆弧字典、另一臂传顶点列表，同起同落且无需手算圆周点",
                     },
                     "interrupt": {
                         "params": ["arm"],
-                        "description": "立即停止当前轨迹下发并保持（不传 arm 停止全部臂）",
+                        "description": "立即停止当前轨迹下发并保持当前姿态（不传 arm 停止全部臂）",
                     },
                 },
                 "x-hooks": {
