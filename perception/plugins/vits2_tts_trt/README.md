@@ -89,6 +89,11 @@ background. `speaker_id` must stay 0 — the model has one voice.
 `interrupt` support, and the end-of-utterance marker on every terminated
 utterance, including one abandoned before it reached a node.
 
+This engine also fires the agent-core hooks per utterance — that is what the
+driver's face/LED cards bind to: `on_speaking` when audio starts flowing,
+carrying `{"error": true}` when the utterance was spoken with `speak`'s `error`
+flag, and `on_idle` when the utterance ends.
+
 ### Reading language
 
 Every utterance has a reading language that decides how **notation** is read —

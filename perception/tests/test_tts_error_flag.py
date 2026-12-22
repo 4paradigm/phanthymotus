@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from vision_stubs import _FakeExecutor  # noqa: F401  (sets up the ROS stubs)
+from vision_stubs import _FakeExecutor, _wait_until  # noqa: F401  (sets up the ROS stubs)
 
 import plugins.tts as tts  # noqa: E402
 
@@ -90,9 +90,9 @@ from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
 
 
 def test_vits2_queue_items_carry_the_error_flag():
-    assert vits2._utterance_error(("x", "speak-1", 0, None, True)) is True
-    assert vits2._utterance_error(("x", "speak-1", 0, None, "true")) is False
-    assert vits2._utterance_error(("x", "speak-1", 0, None)) is False
+    assert vits2.utterance_error(("x", "speak-1", 0, None, True)) is True
+    assert vits2.utterance_error(("x", "speak-1", 0, None, "true")) is False
+    assert vits2.utterance_error(("x", "speak-1", 0, None)) is False
     # 老形状照样能拆，error 不影响前四个字段
     assert vits2._unpack_utterance(("x", "speak-1", 3, "en", True)) == ("x", "speak-1", 3, "en")
 
@@ -101,3 +101,39 @@ def test_vits2_speak_rejects_a_non_boolean_error():
     plugin = vits2.TTSPlugin.__new__(vits2.TTSPlugin)   # 参数校验在碰任何状态之前
     with pytest.raises(ValueError):
         plugin._speak({"text": "x", "error": "yes"}, "")
+
+
+# ── Sherpa worker（kokoro / phanthyvoice 的说话路径）同样把 error 带上钩子 ──────
+
+class _FakeSherpaAdapter:
+    """Enough adapter for start()'s dry-run and one utterance of playback."""
+
+    def warmup(self):
+        return 3200
+
+    def set_speed(self, speed):
+        self.speed = speed
+
+    def synthesize_stream(self, text):
+        yield b"\x00" * 3200
+
+
+def test_sherpa_worker_carries_the_error_flag_to_the_hook(monkeypatch):
+    """_TTSNode's own worker is the kokoro/phanthyvoice speaking path: its
+    on_speaking must carry {"error": true} exactly like the vits2 twin does,
+    and the utterance still closes with on_idle."""
+    fired, completed = [], []
+    monkeypatch.setattr(tts, "fire_hook",
+                        lambda name, params=None: fired.append((name, params)))
+    monkeypatch.setattr(tts, "_complete_action",
+                        lambda action_id, text, frames, interrupted:
+                        completed.append(action_id))
+    monkeypatch.setattr(tts, "_build_tts_adapter",
+                        lambda cfg, on_status=None: _FakeSherpaAdapter())
+    plugin = tts.SherpaOnnxTTSPlugin(
+        {"engine": "kokoro-multi", "device": "gpu", "speed": 1.0}, _FakeExecutor())
+
+    plugin.dispatch("tts", {"action": "speak", "text": "联网查天气失败了", "error": True})
+
+    assert _wait_until(lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)])
+    assert completed, "the speak action still got its ACP completion"

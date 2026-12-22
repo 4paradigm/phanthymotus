@@ -115,7 +115,7 @@ _SYNTH_DONE = object()
 # plugins/tts.py — this package is one implementation behind it. Importing it
 # rather than restating it is what keeps the two engines from drifting into
 # different config forms for the same tool.
-from plugins.tts import TOOLS, _utterance_error, fire_hook  # noqa: E402
+from plugins.tts import TOOLS, fire_hook, utterance_error  # noqa: E402
 def _error_chain(error: BaseException) -> str:
     """Flatten an exception chain into one line for info/error reporting.
 
@@ -406,7 +406,7 @@ class _Vits2TTSNode(Node):
             except queue.Empty:
                 continue
             text, action_id, gen, language = _unpack_utterance(item)
-            error_flag = _utterance_error(item)
+            error_flag = utterance_error(item)
             # Discard only utterances that predate the latest interrupt. An
             # interrupt that landed while this node was idle must not touch the
             # next speak — that is what used to swallow a whole reply.
@@ -665,8 +665,10 @@ class _Vits2TTSNode(Node):
                     )
                 self._publish_eof()
                 eof_published = True
-                if action_id:
-                    fire_hook("on_idle")
+                # on_idle for every utterance end, not just action-bearing ones
+                # (see plugins/tts.py): a topic-driven utterance has no action_id
+                # but must still tell the bound card that speech ended.
+                fire_hook("on_idle")
                 _complete_action(action_id, text, frames_sent, interrupted)
                 if interrupted:
                     log.info(
@@ -885,10 +887,10 @@ class TTSPlugin:
         """Hand a freshly started node the utterances queued while it loaded."""
         with self._state_lock:
             queued = self._pending_speech.pop(node_key, [])
-        for text, action_id, language, *flags in queued:
+        for text, action_id, language, error in queued:
             try:
                 node.enqueue(text, action_id=action_id, language=language,
-                             error=bool(flags and flags[0] is True))
+                             error=error)
             except Exception:  # noqa: BLE001
                 log.exception("[vits2_tts_trt] failed to queue deferred utterance")
                 _complete_action(action_id, text, 0, interrupted=True)

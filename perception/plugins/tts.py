@@ -166,11 +166,13 @@ def fire_hook(name: str, params: dict | None = None) -> None:
     threading.Thread(target=_send, name=f"tts-hook-{name}", daemon=True).start()
 
 
-def _utterance_error(item) -> bool:
+def utterance_error(item) -> bool:
     """The speak `error` flag carried as the fifth queue field.
 
-    Set only by the `speak` tool (`enqueue`); the other producers put shorter
-    tuples, which this reads as "not an error utterance".
+    Public: the vits2 engine (and its tests) read the same field, so both
+    engines ask this module instead of restating the tuple layout. Set only by
+    the `speak` tool (`enqueue`); the other producers put shorter tuples, which
+    this reads as "not an error utterance".
     """
     return isinstance(item, tuple) and len(item) >= 5 and item[4] is True
 
@@ -1655,7 +1657,7 @@ class _TTSNode(Node):
             # formats. A missing gen means "cannot be stale", so such an item is
             # always played rather than silently dropped.
             _gen = None
-            _error = _utterance_error(item)
+            _error = utterance_error(item)
             if isinstance(item, tuple):
                 if len(item) >= 4:
                     text, _trace_id, _action_id, _gen = item[:4]
@@ -1864,9 +1866,13 @@ class _TTSNode(Node):
                     pass
 
                 # ACP: 推送动作完成回调到 Agent Core
-                # Also fire on_idle hook (LED off immediately after playback)
+                # Also fire on_idle hook (LED off immediately after playback).
+                # Every utterance end fires it, not just action-bearing ones:
+                # README_dev documents "speakers also fire it when speech ends",
+                # and a face card bound to on_idle must not stick on the talking
+                # face after a topic-driven utterance.
+                fire_hook("on_idle")
                 if _action_id:
-                    fire_hook("on_idle")
                     _complete_action(_action_id, text, frames_sent, was_interrupted)
             except Exception as e:
                 log.error(f"[tts] synthesis error: {e}", exc_info=True)

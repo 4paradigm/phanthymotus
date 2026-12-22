@@ -322,6 +322,8 @@ class TestContentIsNoLongerAutoBroadcast(_RegistryFixture):
         # 播的从来不是模型的 content。
         self.assertIn("notify = {'text': report", src)
         self.assertIn("hooks.fire('on_notify', notify, barrier_aware=True)", src)
+        # 真正发调用（await）的地方必须只有汇报器一处 —— 别处再加调用点这里先红。
+        self.assertEqual(src.count("await hooks.fire('on_notify'"), 1)
 
     def test_agent_thought_still_pushed(self):
         """仪表盘仍要看到模型在想什么 —— 只是不再念出来。"""

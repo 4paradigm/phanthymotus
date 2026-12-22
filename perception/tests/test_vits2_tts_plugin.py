@@ -12,6 +12,7 @@ Run: python -m pytest perception/tests -q
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -609,7 +610,10 @@ def test_speak_without_a_language_reads_by_context(monkeypatch, prepared):
 
     assert _wait_until(lambda: len(prepared) == 3)
     assert [call[1] for call in prepared] == ["auto", "auto", "auto"]
-    assert _installed(plugin).readings == ["", "", ""]
+    # readings is appended on the synth thread, one step after prepare's
+    # product reaches it: wait for the entries themselves instead of on
+    # prepared, or the third can still be missing when this asserts.
+    assert _wait_until(lambda: _installed(plugin).readings == ["", "", ""])
     assert state["loads"] == 1
 
 
@@ -706,6 +710,25 @@ def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared):
     plugin.dispatch("tts", {"action": "speak", "text": "好了"})
 
     assert _wait_until(lambda: _installed(plugin).spoken == ["<好了>"])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", None), ("on_idle", None)]
+    )
+
+
+def test_a_topic_utterance_also_closes_with_on_idle(monkeypatch, prepared):
+    """Topic-driven utterances have no action_id, but on_idle still fires —
+    a face card bound to it must not stick on the talking face."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+    node = executor.nodes[0]
+
+    msg = vits2.String()
+    msg.data = json.dumps({"text": "遥控说话"})
+    node._text_callback(msg)
+
+    assert _wait_until(lambda: _installed(plugin).spoken == ["<遥控说话>"])
     assert _wait_until(
         lambda: fired == [("on_speaking", None), ("on_idle", None)]
     )
