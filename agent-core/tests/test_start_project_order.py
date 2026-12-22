@@ -174,10 +174,30 @@ def test_feedback_control_cycle_starts_ik_before_armnavi_and_arm_servo():
         {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
     ]
     ordered, cyclic = order_cards_by_dependency(cards, conns)
-    full = [c['toolName'] for c in ordered + cyclic]
-    assert sorted(c['toolName'] for c in ordered) == [
-        'camera_depth', 'camera_head', 'eef_grasp', 'joints', 'vop'
-    ]
-    assert [c['toolName'] for c in cyclic][0] == 'ik'
+    # Resolved feedback cycle must NOT be reported as unresolvable `cyclic`!
+    assert cyclic == []
+    full = [c['toolName'] for c in ordered]
     assert full.index('eef_grasp') < full.index('ik') < full.index('armnavi')
     assert full.index('ik') < full.index('arm_servo')
+
+
+def test_feedback_cycle_with_servo_feedback_still_starts_ik_before_arm_servo():
+    """Even if `arm_servo` feeds `state/joint` back into `ik`, pass 1 relaxes ONLY
+    `control/eef`, keeping `ik --control/joint--> arm_servo` intact so `arm_servo`
+    never starts before `ik`."""
+    cards = [
+        card('arm_servo', 'arm_servo'),
+        card('armnavi', 'armnavi'),
+        card('ik', 'ik'),
+    ]
+    conns = [
+        {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'state/eef'},
+        {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
+        {**conn('arm_servo', 'ik', '/arm_servo/state'), 'format': 'state/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert cyclic == []
+    names = [c['toolName'] for c in ordered]
+    assert names.index('ik') < names.index('armnavi')
+    assert names.index('ik') < names.index('arm_servo')

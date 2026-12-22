@@ -66,7 +66,12 @@ MODE_RETREAT = "retreat"
 
 @dataclass
 class Config:
-    """Tunable parameters for `armnavi`. Hardware limits are adopted from downstream descriptor."""
+    """Tunable parameters for `armnavi`.
+
+    Hardware limits (`max_linear_speed_m_s`, `max_angular_speed_rad_s`, workspace bounds,
+    `max_reach_m`) are clamped/adopted from downstream `control_interface` at start.
+    Defaults below are conservative engineering estimates (pending real-machine tuning).
+    """
 
     # Motion speed & tapering
     max_linear_speed_m_s: float = 0.12
@@ -256,20 +261,29 @@ def adopt_descriptor(
         config.workspace_upper = (float(upper[0]), float(upper[1]), float(upper[2]))
         frame = str(descriptor.get("frame") or "").strip().lower()
         # Upper-body frames (e.g. torso_link, waist_yaw_link) place Z=0 at chest/waist
-        # level, so tabletop targets naturally sit at negative Z. Relax the default
-        # tabletop-frame Z=0.02 guard to the workspace floor unless explicitly set.
-        if (
-            not explicit_min_table_z
-            and frame
-            and frame not in _GROUND_FRAMES
-            and config.workspace_lower[2] < -0.15
-            and config.min_table_z_m > config.workspace_lower[2]
-        ):
-            config.min_table_z_m = config.workspace_lower[2]
-            notes.append(
-                f"下游参考系为上身坐标系 {descriptor.get('frame')!r}，未手动指定 min_table_z_m，"
-                f"Z 下界自动对齐至工作空间下沿 {config.min_table_z_m:.2f} m"
-            )
+        # level, so tabletop targets naturally sit at negative Z. Prefer an explicit
+        # descriptor `table_z_m` surface if provided; otherwise fall back to the
+        # workspace floor and emit a clear degraded warning so the guard is never
+        # silently neutralised.
+        if not explicit_min_table_z and frame and frame not in _GROUND_FRAMES:
+            declared_table_z = descriptor.get("table_z_m")
+            if (
+                not isinstance(declared_table_z, bool)
+                and isinstance(declared_table_z, (int, float))
+                and math.isfinite(float(declared_table_z))
+            ):
+                config.min_table_z_m = float(declared_table_z)
+                notes.append(
+                    f"下游上身坐标系 {descriptor.get('frame')!r} 声明了桌面高度 "
+                    f"table_z_m={config.min_table_z_m:.2f} m，已采纳为 min_table_z_m"
+                )
+            elif config.workspace_lower[2] < -0.15 and config.min_table_z_m > config.workspace_lower[2]:
+                config.min_table_z_m = config.workspace_lower[2]
+                notes.append(
+                    f"警告：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
+                    f"min_table_z_m / table_z_m，防撞桌 Z 下界已退化为工作空间下沿 "
+                    f"{config.min_table_z_m:.2f} m（请实机按桌面高度显式配置 min_table_z_m）"
+                )
 
     max_vel = limits.get("max_velocity")
     if isinstance(max_vel, (list, tuple)) and len(max_vel) >= 4 and is_finite_seq(max_vel[:4]):
@@ -583,13 +597,22 @@ def compute_retreat_tcp_pose(
 # ── Main per-tick control law ────────────────────────────────────────────────
 
 
-def _sync_command_anchor(state: State, live_tcp: tuple[float, ...], config: Config) -> tuple[float, ...]:
-    if state.cmd_tcp_pose is None:
-        state.cmd_tcp_pose = live_tcp
-        return live_tcp
-    pos_drift, rot_drift = pose_distance(state.cmd_tcp_pose, live_tcp)
+def _reanchor_pose(
+    anchor: tuple[float, ...] | None,
+    live: tuple[float, ...],
+    config: Config,
+) -> tuple[float, ...]:
+    """Single auditable re-anchor check used by both flange-space and TCP-space stepping."""
+    if anchor is None:
+        return live
+    pos_drift, rot_drift = pose_distance(anchor, live)
     if pos_drift > config.reanchor_pos_m or rot_drift > config.reanchor_rot_rad:
-        state.cmd_tcp_pose = live_tcp
+        return live
+    return anchor
+
+
+def _sync_command_anchor(state: State, live_tcp: tuple[float, ...], config: Config) -> tuple[float, ...]:
+    state.cmd_tcp_pose = _reanchor_pose(state.cmd_tcp_pose, live_tcp, config)
     return state.cmd_tcp_pose
 
 
@@ -729,14 +752,12 @@ def _drive_toward_goal(
     # keep strict linear TCP-space stepping so fingertips travel straight along +Z.
     live_flange = tcp_to_flange(live_tcp, state.profile.tcp_offset)
     if state.mode == MODE_APPROACH:
-        anchor_flange = (
+        raw_anchor_flange = (
             tcp_to_flange(state.cmd_tcp_pose, state.profile.tcp_offset)
             if state.cmd_tcp_pose is not None
-            else live_flange
+            else None
         )
-        flange_drift_p, flange_drift_r = pose_distance(anchor_flange, live_flange)
-        if flange_drift_p > config.reanchor_pos_m or flange_drift_r > config.reanchor_rot_rad:
-            anchor_flange = live_flange
+        anchor_flange = _reanchor_pose(raw_anchor_flange, live_flange, config)
         flange_err_p, flange_err_r = pose_distance(anchor_flange, goal_flange)
         speed = _tapered_linear_speed(max(pos_err, flange_err_p), max_linear_speed, config)
         step_lin = max(1e-4, speed * max(dt, 1e-3))

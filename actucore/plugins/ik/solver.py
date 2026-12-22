@@ -571,6 +571,18 @@ class IKSolver:
         self._nullspace_gain = float(nullspace_gain)
         self._workspace_cache: dict | None = None
 
+    @property
+    def position_tolerance(self) -> float:
+        return self._pos_tol
+
+    @property
+    def rotation_tolerance(self) -> float:
+        return self._rot_tol
+
+    @property
+    def default_nominal(self) -> np.ndarray:
+        return self._default_nominal
+
     def _fk_and_jacobian(
         self,
         q: np.ndarray,

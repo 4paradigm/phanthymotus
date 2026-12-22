@@ -2672,29 +2672,14 @@ class NaviPlugin:
                          daemon=True, name="navi_acp").start()
 
     def _post_acp(self, action_id: str, status: str, result: dict):
-        """POST the completion to agent-core, off the timer thread.
+        """POST the completion to agent-core, off the timer thread."""
+        from ..control_stream.acp import post_completion
 
-        On a thread because this runs from the publish tick: a slow or hanging
-        HTTP call here would stall the command stream, and a stalled stream is
-        a robot whose watchdog stops it — a network hiccup must not become a
-        motion fault.
-        """
-        import json as _json
-        import os as _os
-        import ssl as _ssl
-        import urllib.request as _urllib
-
-        url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = _ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = _ssl.CERT_NONE
-        payload = _json.dumps({"action_id": action_id, "status": status,
-                               "result": result, "tool": "navi",
-                               "ts": time.time()}).encode()
-        request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
-                                  headers={"Content-Type": "application/json"})
-        try:
-            _urllib.urlopen(request, timeout=_ACP_CALLBACK_TIMEOUT_S, context=context).read()
-            log.info("navi ACP %s: %s", status, result.get("reason"))
-        except Exception as error:                            # noqa: BLE001
-            log.warning("navi ACP callback failed: %s", error)
+        post_completion(
+            action_id,
+            status,
+            result,
+            tool="navi",
+            timeout_s=_ACP_CALLBACK_TIMEOUT_S,
+            logger=log,
+        )

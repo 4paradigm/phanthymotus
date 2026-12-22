@@ -8,70 +8,13 @@ import types
 
 import pytest
 
+from ik_fixtures import (
+    ARM_JOINTS,
+    SEVEN_DOF_URDF,
+    dual_arm_with_gripper_descriptor as _dual_arm_with_gripper_descriptor,
+    single_arm_descriptor as _single_arm_descriptor,
+)
 from plugins.ik import IKPlugin
-from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
-
-
-def _single_arm_descriptor(expected_hz: float = 30.0) -> dict:
-    return {
-        "control_interface": "motus.control/1",
-        "mode": "joint_position",
-        "dof": 7,
-        "joint_names": list(ARM_JOINTS),
-        "units": {"angle": "rad", "time": "s"},
-        "limits": {
-            "lower": [-2.8, -2.2, -2.8, -2.4, -2.8, -2.2, -3.14],
-            "upper": [2.8, 2.2, 2.8, 2.4, 2.8, 2.2, 3.14],
-            "max_velocity": [1.5] * 7,
-            "max_delta_per_step": [1.5 / expected_hz] * 7,
-        },
-        "frame": "base_link",
-        "rate": {
-            "max_hz": 50.0,
-            "expected_hz": expected_hz,
-            "watchdog_ms": 200,
-            "max_obs_age_ms": 300,
-        },
-        "force_torque": None,
-        "urdf_ref": "model",
-    }
-
-
-def _dual_arm_with_gripper_descriptor(expected_hz: float = 30.0) -> dict:
-    """模拟 G1 / Tron2 风格的混合向量（arm_l + gripper_l + arm_r + gripper_r）。"""
-    names = (
-        list(ARM_JOINTS)
-        + ["gripper_l"]
-        + [f"r_{n}" for n in ARM_JOINTS]
-        + ["gripper_r"]
-    )
-    return {
-        "control_interface": "motus.control/1",
-        "mode": "joint_position",
-        "dof": 16,
-        "joint_names": names,
-        "units": {"angle": "rad", "normalized": "0-1", "time": "s"},
-        "groups": [
-            {"name": "arm_l", "offset": 0, "count": 7, "unit": "rad", "resource": "arm_l"},
-            {"name": "gripper_l", "offset": 7, "count": 1, "unit": "normalized", "resource": "gripper_l"},
-            {"name": "arm_r", "offset": 8, "count": 7, "unit": "rad", "resource": "arm_r"},
-            {"name": "gripper_r", "offset": 15, "count": 1, "unit": "normalized", "resource": "gripper_r"},
-        ],
-        "limits": {
-            "lower": [-2.8] * 7 + [0.0] + [-2.8] * 7 + [0.0],
-            "upper": [2.8] * 7 + [1.0] + [2.8] * 7 + [1.0],
-            "max_velocity": [1.5] * 7 + [2.0] + [1.5] * 7 + [2.0],
-            "max_delta_per_step": [1.5 / expected_hz] * 7 + [0.1] + [1.5 / expected_hz] * 7 + [0.1],
-        },
-        "frame": "base_link",
-        "rate": {
-            "max_hz": 50.0,
-            "expected_hz": expected_hz,
-            "watchdog_ms": 200,
-            "max_obs_age_ms": 300,
-        },
-        "force_torque": None,
-    }
 
 
 def _make_card(**cfg_overrides) -> IKPlugin:
@@ -238,7 +181,7 @@ def test_streaming_eef_input_and_fail_closed_silence():
     })
     q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
     p0 = list(card._solver.forward(q0))
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": 1000})))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": 1020})))
 
     # 正常流式 eef_pose
     p1 = [p0[0] + 0.02, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
@@ -794,7 +737,8 @@ def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_
 
     cmd1 = card.next_command()
     assert cmd1 is not None
-    assert (now_ms - cmd1["obs_stamp_ms"]) < 100
+    # Reports oldest live input stamp (joint feedback at now_ms - 10, not fresh command alone)
+    assert cmd1["obs_stamp_ms"] == now_ms - 10
     step1 = max(abs(a - b) for a, b in zip(cmd1["values"], q0))
     assert step1 <= (0.5 / 30.0) * 0.85 + 1e-6
 
@@ -804,6 +748,18 @@ def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_
     assert cmd2 is not None
     step2 = max(abs(a - b) for a, b in zip(cmd2["values"], cmd1["values"]))
     assert 0.0 < step2 <= (0.5 / 30.0) * 0.85 + 1e-6
+
+    # Stale joint feedback (> max_obs_age_ms=300 ms) MUST fail closed even when control/eef is fresh!
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": cmd2["values"], "stamp_ms": now_ms - 600})))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p1,
+        "stamp_ms": now_ms,
+        "ttl_ms": 200,
+    })))
+    assert card.next_command() is None
+    assert "过期" in card._last_reject_reason
 
 
 def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():

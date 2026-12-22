@@ -11,13 +11,17 @@ import numpy as np
 import pytest
 import yaml
 
+from ik_fixtures import (
+    ARM_JOINTS,
+    SEVEN_DOF_URDF,
+    dual_arm_with_gripper_descriptor as _dual_arm_with_gripper_descriptor,
+    single_arm_descriptor as _single_arm_descriptor,
+)
 from plugins.armnavi import ArmNaviPlugin
 from plugins.armnavi import geometry as G
 from plugins.armnavi import profile as Prof
 from plugins.ik import IKPlugin
 from plugins.ik.collision import SelfCollisionChecker
-from tests.test_ik_card import _dual_arm_with_gripper_descriptor, _single_arm_descriptor
-from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
 
 
 def _encode_depth_map(depth_m: float, width: int = 640, height: int = 480) -> bytes:

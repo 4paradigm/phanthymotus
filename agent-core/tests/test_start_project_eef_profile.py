@@ -234,3 +234,82 @@ def test_start_project_closed_loop_armnavi_ik_receives_live_frame_and_eef_profil
     assert starts[IK]['eef_profile'] == EEF_PROFILE
     assert '/actucore/ik/eef_pose' in starts[ARMNAVI]['input_topics']
     assert '/actucore/armnavi/cmd' in starts[IK]['input_topics']
+
+
+def test_start_project_fails_closed_on_ambiguous_multiple_eef_profiles(monkeypatch):
+    """Two standalone hand cards declaring different `eef_profile`s must fail closed
+    instead of silently falling back to a default preset."""
+    HAND2 = 'card-hand-2'
+    OTHER_PROFILE = {**EEF_PROFILE, 'name': 'other_gripper', 'approach_mode': 'top_down'}
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'running', 'topic_out': []}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+            elif cid == HAND2:
+                data['eef_profile'] = OTHER_PROFILE
+            elif cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}]
+            elif cid == VOP:
+                data['topic_out'] = [{'topic': '/cam/objects', 'format': 'data/json'}]
+            elif cid == DEPTH:
+                data['topic_out'] = [{'topic': '/cam/depth', 'format': 'image/depth-zlib'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    # Put BOTH standalone hand cards at the END of canvas_layout to also verify order-independence
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'arm_servo'),
+            _card(VOP, 'vop'),
+            _card(DEPTH, 'camera_depth'),
+            _card(HAND, 'eef_grasp'),
+            _card(HAND2, 'hand_b'),
+        ],
+        'connections': [
+            _conn(VOP, ARMNAVI, 'data/json', '/cam/objects'),
+            _conn(DEPTH, ARMNAVI, 'image/depth-zlib', '/cam/depth'),
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is False

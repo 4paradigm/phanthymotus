@@ -344,7 +344,7 @@ def solve_joint_space_point(
         mid = 0.5 * (low + high)
         span = high - low
         fallback_seeds = (
-            solver._default_nominal,
+            solver.default_nominal,
             mid,
             low + 0.25 * span,
             low + 0.75 * span,
@@ -541,6 +541,14 @@ class StreamTracker:
         self._last_q: tuple[float, ...] | None = None
         self._nominal_q: tuple[float, ...] | None = None
 
+    @property
+    def last_q(self) -> tuple[float, ...] | None:
+        return self._last_q
+
+    @property
+    def nominal_q(self) -> tuple[float, ...] | None:
+        return self._nominal_q
+
     def reset(self):
         self._last_q = None
         self._nominal_q = None
@@ -578,8 +586,8 @@ class StreamTracker:
         )
 
         q = seed
-        stream_pos_tol = max(float(getattr(self._solver, "_pos_tol", 0.001)), 0.003)
-        stream_rot_tol = max(float(getattr(self._solver, "_rot_tol", 0.005)), 0.025)
+        stream_pos_tol = max(float(self._solver.position_tolerance), 0.003)
+        stream_rot_tol = max(float(self._solver.rotation_tolerance), 0.025)
         for sub_pose in sub_poses:
             res = self._solver.solve(
                 sub_pose, q,

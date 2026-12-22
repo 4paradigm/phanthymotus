@@ -259,6 +259,7 @@ class IKPlugin:
         # 实时观测（由 ROS 订阅回调更新）
         self._joint_state: list[float] | None = None
         self._joint_state_ms = 0
+        self._joint_state_recv_ms = 0
         self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_arm: str = ""
@@ -601,6 +602,7 @@ class IKPlugin:
         urdf_xml: str | None = None,
         urdf_path: str | None = None,
         arm_slice: dict | None = None,
+        ignore_cfg_tip: bool = False,
     ) -> IKSolver:
         if urdf_xml is None and urdf_path is None:
             urdf_xml, urdf_path = self._resolve_urdf_xml()
@@ -612,7 +614,7 @@ class IKPlugin:
         upper = (arm_slice or {}).get("upper")
 
         # tip_link 优先级：用户手填（仅单臂场景生效） > descriptor.groups[].tip_link > URDF 自动推导
-        cfg_tip = str(self._cfg.get("tip_link") or "").strip()
+        cfg_tip = "" if ignore_cfg_tip else str(self._cfg.get("tip_link") or "").strip()
         slice_tip = str((arm_slice or {}).get("tip_link") or "").strip()
         tip_link = cfg_tip or slice_tip or None
 
@@ -679,21 +681,12 @@ class IKPlugin:
             # 多臂自动加载时，仅当配置显式限定单条 arm_group 才用全局 tip_link 覆盖
             for sl in arm_slices:
                 arm_name = sl["group_name"]
-                if len(arm_slices) > 1 and not arm_group:
-                    sl_for_build = {**sl}
-                    saved_tip = self._cfg.get("tip_link")
-                    self._cfg["tip_link"] = ""
-                    try:
-                        solver = self._build_solver(
-                            urdf_xml=xml_text, urdf_path=urdf_path, arm_slice=sl_for_build
-                        )
-                    finally:
-                        if saved_tip is not None:
-                            self._cfg["tip_link"] = saved_tip
-                else:
-                    solver = self._build_solver(
-                        urdf_xml=xml_text, urdf_path=urdf_path, arm_slice=sl
-                    )
+                solver = self._build_solver(
+                    urdf_xml=xml_text,
+                    urdf_path=urdf_path,
+                    arm_slice=sl,
+                    ignore_cfg_tip=(len(arm_slices) > 1 and not arm_group),
+                )
                 solvers[arm_name] = solver
                 slices_map[arm_name] = sl
                 # 预留 15% 定时抖动裕量：真实 30 Hz ROS 回调周期常落在 28~33 ms，
@@ -2281,6 +2274,7 @@ class IKPlugin:
                 self._full_joint_map = name_map
                 self._joint_state = aligned
                 self._joint_state_ms = stamp_ms
+                self._joint_state_recv_ms = now_ms
             return
 
         values = payload.get("values")
@@ -2297,6 +2291,7 @@ class IKPlugin:
             with self._obs_lock:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
+                self._joint_state_recv_ms = now_ms
 
     def _assemble_full_command(self, arm_updates: dict[str, tuple[float, ...]]) -> list[float]:
         """将一条或多条活跃臂的关节角合并填回下游完整 dof 向量（其余保持实测值）。"""
@@ -2374,6 +2369,7 @@ class IKPlugin:
                 eef_seq = self._stream_eef_seq
                 live_state = list(self._joint_state) if self._joint_state is not None else None
                 live_state_ms = self._joint_state_ms
+                live_state_recv_ms = self._joint_state_recv_ms
 
             if target_pose is None or not self._solvers:
                 return None
@@ -2407,11 +2403,25 @@ class IKPlugin:
                     self._last_reject_reason = "在线流模式缺少实时关节状态（sensor/skeleton），静默保持"
                 return None
 
+            # Fail closed when live joint feedback is stale so IK never solves from a frozen seed.
+            joint_max_age_ms = int((self._descriptor.get("rate") or {}).get("max_obs_age_ms") or 300)
+            recv_stale = live_state_recv_ms > 0 and (now_ms - live_state_recv_ms) > joint_max_age_ms
+            # Also check source stamp age when it shares wall-clock epoch with now_ms (within 1 day).
+            src_same_epoch = live_state_ms > 0 and abs(now_ms - live_state_ms) < 86_400_000
+            src_stale = src_same_epoch and (now_ms - live_state_ms) > joint_max_age_ms
+            if recv_stale or src_stale:
+                with self._lock:
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        f"在线流实时关节状态已过期（超过 {joint_max_age_ms} ms，fail-closed），静默保持"
+                    )
+                return None
+
             measured_arm = live_state[offset:offset + count]
             # Between upstream 15 Hz control/eef updates, continue stepping at 30 Hz ONLY
             # while the arm is still converging toward the active target_pose.
             if not has_new:
-                cur_q = tracker._last_q if tracker._last_q is not None else measured_arm
+                cur_q = tracker.last_q if tracker.last_q is not None else measured_arm
                 cur_pose = solver.forward(cur_q)
                 p_err = math.sqrt(sum((cur_pose[i] - target_pose[i]) ** 2 for i in range(3)))
                 q_dot = abs(sum(cur_pose[3 + i] * target_pose[3 + i] for i in range(4)))
@@ -2436,9 +2446,10 @@ class IKPlugin:
                         self._last_reject_reason = col.reason
                     return None
             arm_updates[arm_name] = solved
-            # Report IK's own live joint/command observation age to downstream ControlSink
-            # (not a 400 ms-old raw camera capture timestamp from upstream VOP/depth).
-            obs_ms = min(now_ms, max(live_state_ms or now_ms, eef_ms or now_ms))
+            # Report the OLDEST live input stamp (joint feedback vs control/eef command)
+            # so downstream ControlSink never sees a fresh stamp masking stale joint state.
+            stamps = [s for s in (live_state_ms, eef_ms) if s and s > 0]
+            obs_ms = min(now_ms, min(stamps)) if stamps else now_ms
 
         full_values = self._assemble_full_command(arm_updates)
         with self._lock:

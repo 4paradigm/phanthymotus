@@ -1226,8 +1226,8 @@ class ArmNaviPlugin:
 
         if json_topics and "objects" not in binding:
             binding["objects"] = json_topics[0]
-        if json_topics and "eef_state" not in binding and len(json_topics) > 1:
-            binding["eef_state"] = json_topics[1]
+        # Never guess `eef_state` by topic position — require `state/eef`, `state/joint`,
+        # or an `/eef_pose` suffix; otherwise leave unset so `_degradations()` warns clearly.
 
         if not binding.get("objects") and not json_topics:
             return binding, "缺少检测输入（vop data/json），无法启动 armnavi"
@@ -1578,34 +1578,16 @@ class ArmNaviPlugin:
         ).start()
 
     def _post_acp(self, action_id: str, status: str, result: dict):
-        import os as _os
-        import ssl as _ssl
-        import urllib.request as _urllib
+        from ..control_stream.acp import post_completion
 
-        url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = _ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = _ssl.CERT_NONE
-        payload = json.dumps(
-            {
-                "action_id": action_id,
-                "status": status,
-                "result": result,
-                "tool": self.PREFIX,
-                "ts": time.time(),
-            },
-            ensure_ascii=False,
-        ).encode()
-        request = _urllib.Request(
-            f"{url}/api/acp/complete",
-            data=payload,
-            headers={"Content-Type": "application/json"},
+        post_completion(
+            action_id,
+            status,
+            result,
+            tool=self.PREFIX,
+            timeout_s=_ACP_CALLBACK_TIMEOUT_S,
+            logger=log,
         )
-        try:
-            _urllib.urlopen(request, timeout=_ACP_CALLBACK_TIMEOUT_S, context=context).read()
-            log.info("armnavi ACP %s (%s): %s", status, result.get("action"), result.get("reason"))
-        except Exception as error:  # noqa: BLE001
-            log.warning("armnavi ACP callback failed: %s", error)
 
     # ── Background debug view publisher (human-only; never stalls control) ───
 

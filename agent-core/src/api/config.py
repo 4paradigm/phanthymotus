@@ -166,7 +166,8 @@ def order_cards_by_dependency(cards, connections):
         remaining = [c for c in remaining if c.get('id') not in started]
 
     if remaining:
-        remaining = _order_feedback_cycle(remaining, connections)
+        resolved, remaining = _order_feedback_cycle(remaining, connections)
+        ordered.extend(resolved)
     return ordered, remaining
 
 
@@ -180,10 +181,16 @@ def _order_feedback_cycle(remaining, connections):
     publishes both the resolved reference `frame` / workspace `control_interface`
     and the feedback `topic_out` that the upstream planner needs at `start`.
 
-    Relax *only* `control/*` edges that lie on a directed cycle inside
-    `remaining`; non-cyclic control edges (e.g. `ik --control/joint--> arm_servo`)
-    and non-control cycles remain intact so downstream actuators still start
-    after the card driving them.
+    Returns `(resolved, leftover)` so resolved feedback loops are placed into
+    `ordered` without triggering a false "connection cycle" warning.
+
+    Relaxation is surgical:
+    - Pass 1 relaxes only `control/eef` edges on a cycle (keeping downstream
+      `ik --control/joint--> arm_servo` intact even when `arm_servo` also has
+      a state feedback edge into `ik`, so actuators still start after `ik`).
+    - Pass 2 (only if a cycle still remains, e.g. `vla --control/joint--> servo`
+      paired with `servo --state/joint--> vla`) relaxes remaining cyclic
+      `control/*` edges whose destination feeds back non-control telemetry.
     """
     rem_ids = {c.get('id') for c in remaining if c.get('id')}
     adj: dict[str, set[str]] = {}
@@ -194,12 +201,12 @@ def _order_feedback_cycle(remaining, connections):
             adj.setdefault(src, set()).add(dst)
             rem_conns.append(conn)
 
-    def _can_reach(start: str, goal: str) -> bool:
+    def _can_reach(start: str, goal: str, graph: dict[str, set[str]]) -> bool:
         seen = {start}
         stack = [start]
         while stack:
             cur = stack.pop()
-            for nxt in adj.get(cur, ()):
+            for nxt in graph.get(cur, ()):
                 if nxt == goal:
                     return True
                 if nxt not in seen:
@@ -207,25 +214,56 @@ def _order_feedback_cycle(remaining, connections):
                     stack.append(nxt)
         return False
 
-    relaxed_deps: dict[str, set[str]] = {}
-    for conn in rem_conns:
-        src, dst = conn['fromCardId'], conn['toCardId']
-        fmt = str(conn.get('format') or '')
-        if fmt.startswith('control/') and _can_reach(dst, src):
-            continue
-        relaxed_deps.setdefault(dst, set()).add(src)
+    def _kahn(conns_list, cards_list):
+        deps: dict[str, set[str]] = {}
+        for conn in conns_list:
+            deps.setdefault(conn['toCardId'], set()).add(conn['fromCardId'])
+        out, done = [], set()
+        left = list(cards_list)
+        while left:
+            ready = [c for c in left if deps.get(c.get('id'), set()) <= done]
+            if not ready:
+                break
+            out.extend(ready)
+            done.update(c.get('id') for c in ready)
+            left = [c for c in left if c.get('id') not in done]
+        return out, left
 
-    ordered, started = [], set()
-    leftover = list(remaining)
-    while leftover:
-        ready = [c for c in leftover
-                 if relaxed_deps.get(c.get('id'), set()) <= started]
-        if not ready:
-            break
-        ordered.extend(ready)
-        started.update(c.get('id') for c in ready)
-        leftover = [c for c in leftover if c.get('id') not in started]
-    return ordered + leftover
+    # Pass 1: relax only cyclic `control/eef` edges (preserves actuator order `ik -> arm_servo`).
+    pass1_conns = [
+        conn for conn in rem_conns
+        if not (
+            str(conn.get('format') or '') == 'control/eef'
+            and _can_reach(conn['toCardId'], conn['fromCardId'], adj)
+        )
+    ]
+    ordered, leftover = _kahn(pass1_conns, remaining)
+    if not leftover:
+        return ordered, []
+
+    # Pass 2: if a cycle still remains among `leftover` (e.g. `ik --control/joint-->
+    # arm_servo` paired with `arm_servo --state/joint--> ik`), relax ONLY cyclic
+    # non-control feedback edges whose destination reaches the source over `control/*`
+    # edges. Non-control cycles (e.g. `tts <-> asr`) stay in `leftover` so the caller
+    # still reports genuinely broken cycles.
+    left_ids = {c.get('id') for c in leftover if c.get('id')}
+    control_adj: dict[str, set[str]] = {}
+    left_conns = []
+    for conn in pass1_conns:
+        src, dst = conn['fromCardId'], conn['toCardId']
+        if src in left_ids and dst in left_ids:
+            if str(conn.get('format') or '').startswith('control/'):
+                control_adj.setdefault(src, set()).add(dst)
+            left_conns.append(conn)
+    pass2_conns = [
+        conn for conn in left_conns
+        if not (
+            not str(conn.get('format') or '').startswith('control/')
+            and _can_reach(conn['toCardId'], conn['fromCardId'], control_adj)
+        )
+    ]
+    ordered2, leftover2 = _kahn(pass2_conns, leftover)
+    return ordered + ordered2, leftover2
 
 
 # 正在进行中的那次启动。**是任务句柄，不是布尔标志** —— 见 `_do_start_project`。
@@ -651,7 +689,18 @@ async def _do_start_project_impl():
               f'{", ".join(c.get("toolName", "?") for c in cyclic)}'
               ' — starting those last, input topics may not resolve')
         ordered = ordered + cyclic
-    all_ordered = ordered
+    # Standalone cards (no inbound/outbound wires, e.g. `eef_grasp`) carry no
+    # dependencies yet may declare `eef_profile` needed by `control/eef` cards;
+    # start them before any wired card regardless of canvas layout order.
+    wired_ids = {
+        cid
+        for conn in connections
+        for cid in (conn.get('fromCardId'), conn.get('toCardId'))
+        if cid
+    }
+    standalone_cards = [c for c in ordered if c.get('id') not in wired_ids]
+    wired_cards = [c for c in ordered if c.get('id') in wired_ids]
+    all_ordered = standalone_cards + wired_cards
 
     # 广播启动开始
     await push_event({'type': 'project_start_begin', 'payload': {
@@ -1061,32 +1110,50 @@ async def _do_start_project_impl():
                 out[conn_topic] = decl
         return out
 
-    def _canvas_eef_profile(card_id: str) -> dict:
+    def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:
         """End-effector profile (`motus.eef_profile/1`) declared by an upstream or peer hand card.
 
+        Returns `(profile, error)`.
         1. Direct inbound connections take priority.
         2. For cards participating in a `control/eef` link (e.g. `armnavi` or `ik`),
-           fall back to a single unambiguous `eef_profile` declared by a standalone
-           hand/gripper card already started on the canvas — hand drivers have no
-           topic wire into `armnavi`/`ik`, yet own the geometry of the attached hand.
+           use the `eef_profile` declared by a standalone hand/gripper card already
+           started on the canvas (standalone cards are ordered before wired cards).
+           If multiple standalone cards declare conflicting `eef_profile`s that
+           cannot be attributed unambiguously, fail closed instead of silently
+           falling back to a default preset.
         """
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
             prof = (resolved_info.get(conn.get('fromCardId')) or {}).get('eef_profile')
             if isinstance(prof, dict) and prof:
-                return prof
+                return prof, ''
         uses_eef = any(
             (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
             and str(c.get('format') or '') == 'control/eef'
             for c in connections
         )
         if not uses_eef:
-            return {}
+            return {}, ''
         found = [
-            info.get('eef_profile')
+            (cid, info.get('eef_profile'))
             for cid, info in resolved_info.items()
             if cid != card_id and isinstance((info or {}).get('eef_profile'), dict) and info.get('eef_profile')
         ]
-        return found[0] if len(found) == 1 else {}
+        if not found:
+            return {}, ''
+        if len(found) == 1:
+            return found[0][1], ''
+        # If every declaring card advertises the exact same profile, it is unambiguous.
+        first_prof = found[0][1]
+        if all(prof == first_prof for _, prof in found[1:]):
+            return first_prof, ''
+        names = [
+            next((c.get('toolName', cid) for c in cards if c.get('id') == cid), cid)
+            for cid, _ in found
+        ]
+        return {}, (
+            f'画布上存在多个末端抓取卡（{", ".join(names)}）声明了不同的 eef_profile，'
+            '无法自动确定应分配给哪张控制卡（请仅保留一个或显式指定 profile）'
+        )
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
@@ -1224,12 +1291,23 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
+        eef_profile, eef_profile_error = _canvas_eef_profile(card.get('id', ''))
+        if eef_profile_error:
+            tool_name = card.get('toolName', '')
+            print(f'[start-project] {tool_name}: {eef_profile_error}')
+            await push_event({'type': 'project_start_item', 'payload': {
+                'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
+                'status': 'error', 'message': eef_profile_error,
+            }})
+            errors.append(f'{tool_name} ({card.get("id", "")})')
+            continue
+
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')),
                                  scan_info=_upstream_scan_info(card.get('id', '')),
-                                 eef_profile=_canvas_eef_profile(card.get('id', '')))
+                                 eef_profile=eef_profile)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:
