@@ -439,6 +439,21 @@ def test_nonzero_initial_velocity_and_dual_seed_movej_and_collision_barrier():
     assert math.isfinite(clear)
     assert grad.shape == (7,)
 
+    # 4. solve_sequence 大跨度起手（> 0.35m）自动用 MoveJ 抬到首点，再按 MoveL 画完后续顶点
+    q_down = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    q_draw = [0.0, 0.8, 0.0, 1.0, 0.0, -0.5, 0.0]
+    p_draw = solver.forward(q_draw)[:3]
+    seq_far = solve_sequence(
+        solver,
+        [p_draw, (p_draw[0], p_draw[1] + 0.06, p_draw[2]), (p_draw[0], p_draw[1], p_draw[2] + 0.06)],
+        q_down,
+        rate_hz=30.0,
+        max_velocity=[1.0] * 7,
+        connect_from_current=True,
+    )
+    assert seq_far.ok, seq_far.reason
+    assert seq_far.max_position_error_m < 1e-3
+
 
 def test_active_set_joint_limit_masking_converges_from_clamped_seed():
     solver = _make_solver()

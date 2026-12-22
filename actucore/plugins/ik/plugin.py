@@ -1482,6 +1482,13 @@ class IKPlugin:
             if seed_err or seed is None:
                 return self._error(f"{arm_name} seed 无效：{seed_err}")
             scaled_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
+            col_checker = self._collision_checker
+            col_jmap = (
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+                if col_checker is not None
+                else None
+            )
+            init_vel = self._current_arm_velocity(arm_name, solver.dof)
 
             used_mode = "linear"
             if is_arc:
@@ -1501,6 +1508,9 @@ class IKPlugin:
                     max_velocity=scaled_vel,
                     extra_joints=extra,
                     connect_from_current=True,
+                    collision_checker=col_checker,
+                    collision_joint_map=col_jmap,
+                    initial_velocity=init_vel,
                 )
                 used_mode = "arc"
             elif is_sequence:
@@ -1520,6 +1530,9 @@ class IKPlugin:
                         max_velocity=scaled_vel,
                         extra_joints=extra,
                         connect_from_current=True,
+                        collision_checker=col_checker,
+                        collision_joint_map=col_jmap,
+                        initial_velocity=init_vel,
                     )
                     used_mode = "arc"
                 elif isinstance(target_spec, list) and target_spec:
@@ -1534,6 +1547,9 @@ class IKPlugin:
                         max_velocity=scaled_vel,
                         extra_joints=extra,
                         connect_from_current=connect_from_current,
+                        collision_checker=col_checker,
+                        collision_joint_map=col_jmap,
+                        initial_velocity=init_vel,
                     )
                 else:
                     return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表或圆弧参数字典")
@@ -1771,6 +1787,13 @@ class IKPlugin:
             max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=extra,
             connect_from_current=True,
+            collision_checker=self._collision_checker,
+            collision_joint_map=(
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+                if self._collision_checker is not None
+                else None
+            ),
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
         )
         if not seq.ok:
             return self._error(seq.reason)
@@ -2162,6 +2185,13 @@ class IKPlugin:
             max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=args.get("extra_joints"),
             connect_from_current=bool(args.get("connect_from_current", True)),
+            collision_checker=self._collision_checker,
+            collision_joint_map=(
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=args.get("extra_joints"))
+                if self._collision_checker is not None
+                else None
+            ),
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
         )
         if not seq.ok:
             return {

@@ -261,7 +261,39 @@ def solve_sequence(
     segments: list[tuple[int, tuple[float, ...], tuple[float, ...], bool]] = []
     wp0, pos_only0 = validated[0]
     if connect_from_current:
-        segments.append((0, current_pose[:3] if pos_only0 else current_pose, wp0, pos_only0))
+        approach_dist = math.sqrt(
+            (current_pose[0] - wp0[0]) ** 2
+            + (current_pose[1] - wp0[1]) ** 2
+            + (current_pose[2] - wp0[2]) ** 2
+        )
+        if approach_dist > 0.35 and len(validated) > 1:
+            # 起手到序列首点跨度较大（如垂臂直接起手画图）：首段改用 MoveJ 双种子择优自然抬到首点，
+            # 避免长达 1m 的直线 MoveL 折肘擦腰/腿，到达首点后再严格按 2cm 笛卡尔直线绘制后续图形。
+            approach = solve_joint_space_point(
+                solver,
+                wp0,
+                prev_q,
+                rate_hz=rate_hz,
+                max_velocity=max_velocity,
+                extra_joints=extra_joints,
+                elbow_pose=elbow_pose,
+                collision_checker=collision_checker,
+                collision_joint_map=collision_joint_map,
+            )
+            if not approach.ok:
+                return SequenceResult(
+                    ok=False, waypoints=(), trajectory=(),
+                    max_position_error_m=approach.max_position_error_m,
+                    max_rotation_error_rad=approach.max_rotation_error_rad,
+                    max_joint_step_rad=0.0, failed_index=0,
+                    reason=f"第 0 个位姿起手过渡失败：{approach.reason}",
+                )
+            prev_q = approach.waypoints[-1]
+            solved_waypoints.append(prev_q)
+            max_pos_err = max(max_pos_err, approach.max_position_error_m)
+            max_rot_err = max(max_rot_err, approach.max_rotation_error_rad)
+        else:
+            segments.append((0, current_pose[:3] if pos_only0 else current_pose, wp0, pos_only0))
     else:
         # 第 0 点直接从 seed 求解
         res0 = solver.solve(wp0, prev_q, extra_joints=extra_joints, q_nominal=q_nominal)
