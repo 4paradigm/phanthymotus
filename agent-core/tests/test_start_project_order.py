@@ -162,7 +162,7 @@ def test_feedback_control_cycle_starts_ik_before_armnavi_and_arm_servo():
         card('depth', 'camera_depth'),
         card('cam', 'camera_head'),
         card('joints', 'joints'),
-        card('hand', 'hand'),
+        card('eef_grasp', 'eef_grasp'),
     ]
     conns = [
         {**conn('cam', 'vop', '/cam/rgb'), 'format': 'image/jpeg'},
@@ -176,8 +176,8 @@ def test_feedback_control_cycle_starts_ik_before_armnavi_and_arm_servo():
     ordered, cyclic = order_cards_by_dependency(cards, conns)
     full = [c['toolName'] for c in ordered + cyclic]
     assert sorted(c['toolName'] for c in ordered) == [
-        'camera_depth', 'camera_head', 'hand', 'joints', 'vop'
+        'camera_depth', 'camera_head', 'eef_grasp', 'joints', 'vop'
     ]
     assert [c['toolName'] for c in cyclic][0] == 'ik'
-    assert full.index('hand') < full.index('ik') < full.index('armnavi')
+    assert full.index('eef_grasp') < full.index('ik') < full.index('armnavi')
     assert full.index('ik') < full.index('arm_servo')

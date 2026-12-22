@@ -96,7 +96,7 @@ def test_start_project_forwards_standalone_hand_eef_profile_only_to_control_eef_
 
     config.main['canvas_layout'] = {
         'cards': [
-            _card(HAND, 'hand_grasp'),
+            _card(HAND, 'eef_grasp'),
             _card(CAM, 'camera'),
             _card(VOP, 'vop'),
             _card(DEPTH, 'visual_depth'),
@@ -207,7 +207,7 @@ def test_start_project_closed_loop_armnavi_ik_receives_live_frame_and_eef_profil
             _card(SERVO, 'arm_servo'),
             _card(ARMNAVI, 'armnavi'),
             _card(IK, 'ik'),
-            _card(HAND, 'hand'),
+            _card(HAND, 'eef_grasp'),
             _card(JOINTS, 'joints'),
             _card(CAM, 'camera_head'),
             _card(VOP, 'vop'),

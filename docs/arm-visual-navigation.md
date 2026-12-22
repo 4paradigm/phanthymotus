@@ -15,9 +15,9 @@ actucore: ik (PR #544) ──(eef_pose)──────┘        ↓
    ↑  (sensor/skeleton ← driver: joints)   actucore: ik (CLIK + 自碰撞 + 末端工具包络)
    └─(control/joint)─→ driver: arm_servo / servo
 
-driver: hand / gripper (独立卡片，如天轶 Inspire 手、linkerhand/l20、revo2、二指夹爪)
+driver: eef_grasp (独立末端抓取卡，屏蔽灵巧手 / 二指夹爪 / 吸盘差异)
   ├─ 在 info() 声明 eef_profile (`motus.eef_profile/1`)，由 agent-core 自动透传给 armnavi 与 ik
-  └─ 负责手型号专属动作：prepare_grasp / grasp / hold / release
+  └─ 负责具体末端型号专属动作：prepare_grasp / grasp / hold / release
 ```
 
 这条切分避免了两类工程死胡同：
@@ -77,11 +77,11 @@ driver: hand / gripper (独立卡片，如天轶 Inspire 手、linkerhand/l20、
 
 ## 四、标准五步抓取编排
 
-1. `armnavi.approach(target="cup#white")`：3D 多帧确认目标 → 先保持姿态抬升至安全过渡高度（防横扫桌面）→ 视觉伺服抵近到 `standoff_m` 预抓取位 → ACP 回调返回 `handoff`。
-2. `hand.pre_shape(...)`：手/夹爪驱动张开或摆好预抓手型。
-3. `armnavi.align_and_insert(insert_depth_m=..., offset_tcp=...)`：可选做近距横向微调（进入眼在手上深度盲区时自动平滑跳过视觉修正），应用手驱动计算的 `offset_tcp`/`rot_tcp`，低速沿 `+Z_tcp` 推进进入抓取区。
-4. `hand.grasp(...)` / `adaptive_grasp(...)`：由具体手/夹爪驱动执行触觉停、电流停或力控夹紧保持。
-5. `armnavi.retreat(direction="up", distance_m=...)`：保持抓握姿态安全垂直抬升或沿轴后撤。
+1. `armnavi.approach(target="cup#white")`：3D 多帧确认目标 → 先抬升至安全过渡高度（防横扫桌面）→ 视觉伺服抵近到 `standoff_m` 预抓取位 → ACP 回调返回 `handoff`。
+2. `eef_grasp.prepare_grasp(handoff=...)`：末端执行器驱动张开或摆好预抓手型，并按具体手/夹爪几何返回 `align_and_insert` 推进与偏移参数。
+3. `armnavi.align_and_insert(insert_depth_m=..., offset_tcp=...)`：可选做近距横向微调（进入眼在手上深度盲区时自动平滑跳过视觉修正），应用末端驱动计算的 `offset_tcp`/`rot_tcp`，低速沿 `+Z_tcp` 推进进入抓取区。
+4. `eef_grasp.grasp(handoff=...)` / `eef_grasp.hold(...)`：由具体末端驱动执行触觉停、电流停、位置反馈停或力控夹紧保持。
+5. `armnavi.retreat(direction="up", distance_m=...)`：保持抓握姿态安全垂直抬升或沿轴后撤，到位后调用 `eef_grasp.release()` 释放。
 
 ## 五、真机验证前检查清单
 
