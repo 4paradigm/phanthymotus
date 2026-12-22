@@ -1700,8 +1700,29 @@ class NaviPlugin:
                                 break
                     if not found_forward and pivot and clear_live((0., 0., pivot)):
                         stop[5] = pivot
+                    elif (not found_forward and vx == 0. and wz != 0.
+                          and not self._state.reactive.front_blocked
+                          and self._config.vx_max > 0.):
+                        # In-place pivot blocked by a side/rear wall: if forward space is clear,
+                        # pull forward first to gain rotational clearance instead of stalling.
+                        pull_vx = max(self._config.floor_vx, min(0.25, self._config.vx_max * 0.55))
+                        pull_wz = max(self._config.floor_wz_moving, min(0.25, self._config.wz_max * 0.4))
+                        pull_candidates = [(pull_vx, 0., 0.), (max(self._config.floor_vx, pull_vx * 0.65), 0., 0.)]
+                        if pull_wz > 0. and pull_wz <= self._config.wz_max:
+                            pull_candidates.extend([
+                                (max(self._config.floor_vx, pull_vx * 0.75), 0., math.copysign(pull_wz, wz)),
+                                (max(self._config.floor_vx, pull_vx * 0.75), 0., -math.copysign(pull_wz, wz)),
+                            ])
+                        for pvx, pvy, pwz in pull_candidates:
+                            if pvx >= self._config.floor_vx and clear_live((pvx, pvy, pwz)):
+                                stop[0], stop[1], stop[5] = pvx, pvy, pwz
+                                found_forward = True
+                                break
+                    reason_text = ("贴墙避障：先向前拉出转向净空"
+                                   if (found_forward and vx == 0. and wz != 0.)
+                                   else "近场实时障碍限制车身扫掠")
                     decision = policy_mod.Decision(
-                        stop, policy_mod.AVOIDING, "近场实时障碍限制车身扫掠",
+                        stop, policy_mod.AVOIDING, reason_text,
                         distance_m=decision.distance_m, bearing=decision.bearing,
                         place_body_points=decision.place_body_points,
                         static_reverse_candidate=decision.static_reverse_candidate,

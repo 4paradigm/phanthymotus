@@ -85,7 +85,7 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'database_path': str(Path(database_path).resolve()),
         'frame_id': frame + '/base',
         'map_frame_id': frame + '/map',
-        'odom_frame_id': frame + '/odom',
+        'odom_frame_id': '',
         'publish_tf': False,
         'subscribe_odom': True,
         'subscribe_sensor_data': True,
@@ -287,8 +287,14 @@ class RtabmapNativeLocalizer:
                          self._namespace, self._has_rgb)
                 return True
             time.sleep(0.05)
+        tail = ''
+        try:
+            if log_path.is_file():
+                tail = log_path.read_text(errors='replace')[-600:].strip()
+        except Exception:
+            pass
         self.close()
-        raise RuntimeError('native RTAB-Map localizer discovery timed out')
+        raise RuntimeError(f'native RTAB-Map localizer discovery timed out (log: {tail})')
 
     def is_alive(self) -> bool:
         return self._process is not None and self._process.poll() is None and not self._closed
