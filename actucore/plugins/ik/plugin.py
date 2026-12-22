@@ -363,6 +363,11 @@ class IKPlugin:
                         "enum": ["auto", "linear", "joint"],
                         "description": "move_to 规划模式：auto（默认，优先笛卡尔直线 MoveL，遇奇异或自碰自动切关节空间 MoveJ）、linear（严格直线 MoveL）、joint（大跨度关节空间 MoveJ）",
                     },
+                    "elbow_pose": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "可选肘部目标 3D 位置 [x,y,z]（米，仅在 7-DoF 等冗余臂零空间生效：不破坏末端精度，将肘部拉向该方向，如敬礼时将肘部往肩外侧抬平）",
+                    },
                     "center": {
                         "type": "array",
                         "items": {"type": "number"},
@@ -423,8 +428,8 @@ class IKPlugin:
                         "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose", "arm", "arms", "mode", "wait"],
-                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}；大范围动作（如平举/高举/放下）直接用 get_pose 返回的 recommended_poses_m（如 down_rest 自然下垂；注意坐标原点在 base_link 而非地面，下垂时 z 可为负值），勿把 z=0 当最低点，也勿拆成多次 move_by",
+                        "params": ["pose", "arm", "arms", "mode", "elbow_pose", "wait"],
+                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；需要控制整臂姿态风格（如抬肘敬礼）时可额外传 elbow_pose=[x,y,z] 在零空间引导肘部位置；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}；大范围动作（如平举/高举/放下）直接用 get_pose 返回的 recommended_poses_m（如 down_rest 自然下垂；注意坐标原点在 base_link 而非地面，下垂时 z 可为负值），勿把 z=0 当最低点，也勿拆成多次 move_by",
                     },
                     "move_by": {
                         "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
@@ -1162,6 +1167,7 @@ class IKPlugin:
         *,
         mode: str = "auto",
         extra=None,
+        elbow_pose=None,
         check_single_collision: bool = True,
     ):
         """统一规划 move_to（支持 linear=MoveL、joint=MoveJ、auto=优先 MoveL 自动回退 MoveJ）。"""
@@ -1183,6 +1189,7 @@ class IKPlugin:
                 rate_hz=self._rate_hz,
                 max_velocity=max_vel,
                 extra_joints=extra,
+                elbow_pose=elbow_pose,
             )
             if not seq.ok:
                 return None, seq.reason
@@ -1200,6 +1207,7 @@ class IKPlugin:
                 rate_hz=self._rate_hz,
                 max_velocity=max_vel,
                 extra_joints=extra,
+                elbow_pose=elbow_pose,
             )
             if not seq.ok:
                 return None, seq.reason
@@ -1472,6 +1480,7 @@ class IKPlugin:
             seed,
             mode=str(args.get("mode") or "auto"),
             extra=args.get("extra_joints"),
+            elbow_pose=args.get("elbow_pose"),
             check_single_collision=True,
         )
         if seq is None:

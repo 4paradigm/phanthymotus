@@ -572,12 +572,18 @@ class IKSolver:
         self._workspace_cache: dict | None = None
 
     def _fk_and_jacobian(
-        self, q: np.ndarray, extra_joints: dict[str, float] | None = None
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self,
+        q: np.ndarray,
+        extra_joints: dict[str, float] | None = None,
+        *,
+        include_elbow: bool = False,
+    ):
         """一次遍历同时算出末端 (R_tip, p_tip) 与 LOCAL_WORLD_ALIGNED 6×dof 雅可比。"""
         R = np.eye(3, dtype=np.float64)
         p = np.zeros(3, dtype=np.float64)
         active_axes: list[tuple[int, str, np.ndarray, np.ndarray]] = []
+        elbow_slot = self.dof // 2 if self.dof >= 4 else -1
+        elbow_p: np.ndarray | None = None
 
         for idx, joint in enumerate(self._chain):
             p = p + R @ self._origin_p[idx]
@@ -591,6 +597,8 @@ class IKSolver:
                 val = float(q[slot])
                 axis_world = R @ self._axis_vec[idx]
                 active_axes.append((slot, jtype, axis_world, p.copy()))
+                if slot == elbow_slot:
+                    elbow_p = p.copy()
             else:
                 val = float((extra_joints or {}).get(joint.name, 0.0))
 
@@ -606,7 +614,20 @@ class IKSolver:
                 J[3:6, slot] = axis_world
             elif jtype == "prismatic":
                 J[0:3, slot] = axis_world
-        return R, p, J
+
+        if not include_elbow:
+            return R, p, J
+
+        J_elbow = np.zeros((3, self.dof), dtype=np.float64)
+        if elbow_p is not None:
+            for slot, jtype, axis_world, joint_p in active_axes:
+                if slot >= elbow_slot:
+                    break
+                if jtype in ("revolute", "continuous"):
+                    J_elbow[:, slot] = np.cross(axis_world, elbow_p - joint_p)
+                elif jtype == "prismatic":
+                    J_elbow[:, slot] = axis_world
+        return R, p, J, elbow_p, J_elbow
 
     def forward(self, joint_values, extra_joints: dict[str, float] | None = None) -> tuple[float, ...]:
         """正向运动学：关节角 → 基座系下 7 维位姿 (x, y, z, qx, qy, qz, qw)。"""
@@ -731,12 +752,25 @@ class IKSolver:
         *,
         extra_joints: dict[str, float] | None = None,
         q_nominal=None,
+        elbow_pose=None,
     ) -> SolveResult:
-        """单点逆解：支持 3 维 [x,y,z]（仅位置）或 7 维 [x,y,z,qx,qy,qz,qw]（完整位姿）。"""
+        """单点逆解：支持 3 维 [x,y,z]（仅位置）或 7 维 [x,y,z,qx,qy,qz,qw]（完整位姿）。
+
+        可选 `elbow_pose`（[ex, ey, ez]）：作为冗余零空间次级任务，在不牺牲末端精度的前提下
+        将肘关节拉向目标方向（例如抬肘敬礼、外展避障）。
+        """
         target, position_only = validate_target(target_pose)
         q = self._clamp(self._validate_joints(seed))
         target_p = np.array(target[:3], dtype=np.float64)
         target_R = None if position_only else quat_to_matrix(target[3:7])
+
+        elbow_target: np.ndarray | None = None
+        if elbow_pose is not None:
+            if not isinstance(elbow_pose, (list, tuple, np.ndarray)) or len(elbow_pose) < 3:
+                raise KinematicsError("elbow_pose 必须为 3 维坐标 [x, y, z]")
+            elbow_target = np.array([float(elbow_pose[0]), float(elbow_pose[1]), float(elbow_pose[2])], dtype=np.float64)
+            if not np.all(np.isfinite(elbow_target)):
+                raise KinematicsError("elbow_pose 包含 NaN 或 Inf")
 
         nominal = (
             self._validate_joints(q_nominal)
@@ -744,14 +778,22 @@ class IKSolver:
             else self._default_nominal
         )
         task_dim = 3 if position_only else 6
-        use_nullspace = self.dof > task_dim and self._nullspace_gain > 0.0
+        use_elbow = elbow_target is not None and self.dof > task_dim and self.dof >= 4
+        use_nullspace = (self.dof > task_dim and self._nullspace_gain > 0.0) or use_elbow
         eye_task = np.eye(task_dim, dtype=np.float64)
         eye_n = np.eye(self.dof, dtype=np.float64) if use_nullspace else None
+        elbow_iters_budget = min(45, max(20, self._max_iterations // 2))
 
         iterations = 0
         manip = 0.0
         for iterations in range(1, self._max_iterations + 1):
-            cur_R, cur_p, J_full = self._fk_and_jacobian(q, extra_joints)
+            if use_elbow:
+                cur_R, cur_p, J_full, elbow_p, J_elbow = self._fk_and_jacobian(
+                    q, extra_joints, include_elbow=True
+                )
+            else:
+                cur_R, cur_p, J_full = self._fk_and_jacobian(q, extra_joints)
+                elbow_p, J_elbow = None, None
             pos_err = target_p - cur_p
             pos_norm = float(np.linalg.norm(pos_err))
             if position_only:
@@ -768,7 +810,9 @@ class IKSolver:
             det = float(np.linalg.det(jjt))
             manip = math.sqrt(max(0.0, det))
 
-            if pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol):
+            primary_ok = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
+            apply_elbow = use_elbow and elbow_p is not None and iterations <= elbow_iters_budget
+            if primary_ok and not apply_elbow:
                 return SolveResult(
                     joints=tuple(float(v) for v in q),
                     position_error_m=pos_norm,
@@ -787,12 +831,28 @@ class IKSolver:
             coarse = pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol)
             if use_nullspace:
                 # 阻尼伪逆的 (I - J_damped^+ J) 在极小残差处存在阻尼泄漏，会与主任务
-                # 平衡在 ~1mm 附近；只在粗收敛阶段施加零空间回归，精收敛阶段纯主任务。
+                # 平衡在 ~1mm 附近；常规零空间回归只在粗收敛阶段施加，肘部次级任务在预算内完成后再纯主任务精修。
                 j_pinv = J.T @ np.linalg.solve(A, eye_task)
                 dq = j_pinv @ err
-                if coarse:
+                null_vec = None
+                if apply_elbow:
+                    el_grad = 1.8 * (J_elbow.T @ (elbow_target - elbow_p))
+                    null_vec = el_grad + (self._nullspace_gain * (nominal - q) if coarse else 0.0)
+                elif coarse and self._nullspace_gain > 0.0:
+                    null_vec = self._nullspace_gain * (nominal - q)
+                if null_vec is not None:
                     null_proj = eye_n - j_pinv @ J
-                    dq = dq + null_proj @ (self._nullspace_gain * (nominal - q))
+                    dq_null = null_proj @ null_vec
+                    if primary_ok and apply_elbow and float(np.linalg.norm(dq_null)) < 2e-3:
+                        return SolveResult(
+                            joints=tuple(float(v) for v in q),
+                            position_error_m=pos_norm,
+                            rotation_error_rad=rot_norm,
+                            iterations=iterations - 1,
+                            converged=True,
+                            manipulability=manip,
+                        )
+                    dq = dq + dq_null
             else:
                 dq = J.T @ np.linalg.solve(A, err)
 
@@ -809,9 +869,9 @@ class IKSolver:
                 if use_nullspace:
                     j_pinv_eff = J_eff.T @ np.linalg.solve(A_eff, eye_task)
                     dq = j_pinv_eff @ err
-                    if coarse:
+                    if null_vec is not None:
                         null_proj_eff = eye_n - j_pinv_eff @ J_eff
-                        dq = dq + null_proj_eff @ (self._nullspace_gain * (nominal - q))
+                        dq = dq + null_proj_eff @ null_vec
                 else:
                     dq = J_eff.T @ np.linalg.solve(A_eff, err)
                 dq[blocked] = 0.0
