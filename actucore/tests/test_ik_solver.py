@@ -127,6 +127,13 @@ def test_single_point_fk_ik_roundtrip():
     assert pos_d < 1e-3
     assert rot_d < 1e-3
 
+    ws = solver.workspace_summary()
+    assert ws["base_link"] == "base_link"
+    assert ws["tip_link"] == "ee_link"
+    assert ws["dof"] == 7
+    assert ws["max_reach_m"] == pytest.approx(0.78, abs=1e-3)
+    assert ws["shoulder_origin_m"] == [0.0, 0.0, 0.3]
+
 
 def test_extra_joints_affect_fk_and_ik():
     solver = _make_solver()

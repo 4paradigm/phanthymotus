@@ -46,6 +46,8 @@ from .trajectory import (
 log = logging.getLogger(__name__)
 
 DEFAULT_TOPIC = "/actucore/ik/cmd"
+DEFAULT_POSE_TOPIC = "/actucore/ik/eef_pose"
+DEFAULT_POSE_RATE_HZ = 5.0
 
 
 def _sensor_qos():
@@ -177,6 +179,8 @@ class IKPlugin:
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = str(self._cfg.get("topic") or DEFAULT_TOPIC)
+        self._pose_topic = str(self._cfg.get("pose_topic") or DEFAULT_POSE_TOPIC)
+        self._pose_rate_hz = float(self._cfg.get("pose_rate_hz") or DEFAULT_POSE_RATE_HZ)
 
         # 控制面状态锁（绝不持锁做 ROS destroy/remove 或耗时 IO）
         self._lock = threading.RLock()
@@ -189,8 +193,10 @@ class IKPlugin:
 
         self._node = None
         self._publisher = None
+        self._pose_publisher = None
         self._timer = None
         self._subscriptions: list = []
+        self._last_pose_pub_mono = 0.0
 
         self._running = False
         self._rate_hz = 30.0
@@ -250,9 +256,14 @@ class IKPlugin:
                         "type": "string",
                         "enum": [
                             "start", "stop", "info", "config",
-                            "solve", "solve_sequence",
+                            "get_pose", "solve", "solve_sequence",
                             "move_to", "execute_sequence", "interrupt",
                         ],
+                    },
+                    "joints": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "可选关节角列表（用于 get_pose 离线正解查询；缺省使用当前实时关节角）",
                     },
                     "pose": {
                         "type": "array",
@@ -287,6 +298,10 @@ class IKPlugin:
                 },
                 "required": ["action"],
                 "x-action-params": {
+                    "get_pose": {
+                        "params": [],
+                        "description": "查询当前末端 7 维位姿 [x,y,z,qx,qy,qz,qw] 及可达工作空间摘要（不动真机）",
+                    },
                     "solve": {
                         "params": ["pose", "seed"],
                         "description": "单点逆解查询（只计算返回关节角与残差，不动真机）",
@@ -323,6 +338,8 @@ class IKPlugin:
                     "base_link": {"type": "string", "default": "", "scope": "shared"},
                     "arm_group": {"type": "string", "default": "", "scope": "instance"},
                     "topic": {"type": "string", "default": DEFAULT_TOPIC, "scope": "instance"},
+                    "pose_topic": {"type": "string", "default": DEFAULT_POSE_TOPIC, "scope": "instance"},
+                    "pose_rate_hz": {"type": "number", "default": DEFAULT_POSE_RATE_HZ, "scope": "instance"},
                     "rate_hz": {"type": "number", "scope": "instance"},
                     "priority": {"type": "integer", "default": 50, "scope": "instance"},
                     "max_pos_step_m": {"type": "number", "default": DEFAULT_MAX_POS_STEP, "scope": "shared"},
@@ -337,11 +354,18 @@ class IKPlugin:
                 },
                 "required": [],
             },
-            "topic_out": [{
-                "topic": self._topic,
-                "format": "control/joint",
-                "desc": "motus.control/1 关节位置指令流",
-            }],
+            "topic_out": [
+                {
+                    "topic": self._topic,
+                    "format": "control/joint",
+                    "desc": "motus.control/1 关节位置指令流",
+                },
+                {
+                    "topic": self._pose_topic,
+                    "format": "data/json",
+                    "desc": "当前末端位姿与可达范围摘要（FK）",
+                },
+            ],
             "topic_in": [
                 {"format": "state/joint", "desc": "实时关节状态（seed 与实测锚点）"},
                 {"format": "control/eef", "desc": "在线末端位姿流（可选）"},
@@ -363,6 +387,8 @@ class IKPlugin:
             return self._info()
         if action == "config":
             return self._config(args)
+        if action == "get_pose":
+            return self._get_pose_action(args)
         if action == "solve":
             return self._solve_action(args)
         if action == "solve_sequence":
@@ -510,6 +536,7 @@ class IKPlugin:
         qos = _sensor_qos()
         node = Node("actucore_ik")
         publisher = node.create_publisher(String, self._topic, qos)
+        pose_publisher = node.create_publisher(String, self._pose_topic, qos)
         timer = node.create_timer(1.0 / self._rate_hz, self._tick)
         subs = [
             node.create_subscription(String, topic, self._on_json_input, qos)
@@ -518,8 +545,10 @@ class IKPlugin:
         with self._lock:
             self._node = node
             self._publisher = publisher
+            self._pose_publisher = pose_publisher
             self._timer = timer
             self._subscriptions = subs
+            self._last_pose_pub_mono = 0.0
         self._executor.add_node(node)
 
     def _stop(self) -> dict:
@@ -527,6 +556,7 @@ class IKPlugin:
             node = self._node
             self._node = None
             self._publisher = None
+            self._pose_publisher = None
             self._timer = None
             self._subscriptions = []
             self._running = False
@@ -566,7 +596,7 @@ class IKPlugin:
         updated = {}
         allowed = {
             "urdf_path", "urdf_xml", "tip_link", "base_link", "arm_group",
-            "topic", "rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
+            "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
             "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
             "damping", "damping_singular", "nullspace_gain", "max_iterations",
             "anchor_drift_rad", "resource",
@@ -578,14 +608,45 @@ class IKPlugin:
                     updated[k] = v
             if "topic" in updated:
                 self._topic = str(self._cfg["topic"])
+            if "pose_topic" in updated:
+                self._pose_topic = str(self._cfg["pose_topic"])
+            if "pose_rate_hz" in updated:
+                self._pose_rate_hz = float(self._cfg["pose_rate_hz"])
         return {"status": "ok", "updated": updated}
+
+    def _current_pose_payload(self, solver: IKSolver, *, explicit_joints=None, extra_joints=None) -> dict | None:
+        if explicit_joints is not None:
+            arm_q = [float(v) for v in explicit_joints]
+            stamp_ms = int(time.time() * 1000)
+        else:
+            with self._obs_lock:
+                state = list(self._joint_state) if self._joint_state is not None else None
+                stamp_ms = self._joint_state_ms or int(time.time() * 1000)
+            if state is None:
+                return None
+            offset = int(self._arm_slice.get("offset", 0))
+            count = int(self._arm_slice.get("count", solver.dof))
+            if len(state) < offset + count:
+                return None
+            arm_q = [float(v) for v in state[offset:offset + count]]
+        pose = solver.forward(arm_q, extra_joints=extra_joints)
+        return {
+            "frame": solver.base_link,
+            "tip_link": solver.tip_link,
+            "pose": list(pose),
+            "joints": arm_q,
+            "joint_names": list(solver.joint_names),
+            "workspace": solver.workspace_summary(extra_joints=extra_joints),
+            "stamp_ms": stamp_ms,
+        }
 
     def _info(self) -> dict:
         with self._lock:
             solver = self._solver
-            return {
+            payload = {
                 "state": "running" if self._running else "idle",
                 "topic": self._topic,
+                "pose_topic": self._pose_topic,
                 "rate_hz": self._rate_hz,
                 "ttl_ms": self._ttl_ms,
                 "published": self._published,
@@ -597,6 +658,31 @@ class IKPlugin:
                 "tip_link": solver.tip_link if solver else str(self._cfg.get("tip_link") or ""),
                 "joint_names": list(solver.joint_names) if solver else [],
             }
+        if solver is not None:
+            payload["workspace"] = solver.workspace_summary()
+            try:
+                cur = self._current_pose_payload(solver)
+            except KinematicsError:
+                cur = None
+            if cur is not None:
+                payload["current_pose"] = cur["pose"]
+        return payload
+
+    def _get_pose_action(self, args: dict) -> dict:
+        solver, err = self._ensure_solver(args)
+        if err or solver is None:
+            return self._error(err or "求解器未初始化")
+        try:
+            data = self._current_pose_payload(
+                solver,
+                explicit_joints=args.get("joints"),
+                extra_joints=args.get("extra_joints"),
+            )
+        except KinematicsError as exc:
+            return self._error(str(exc))
+        if data is None:
+            return self._error("尚未收到实时关节状态（state/joint），且未传入 joints 参数")
+        return {"ok": True, **data}
 
     # ── 求解与执行动作 ───────────────────────────────────────────────────────
 
@@ -938,10 +1024,32 @@ class IKPlugin:
             priority=int(self._cfg.get("priority", 50)),
         )
 
+    def _publish_pose_status(self):
+        pose_pub = self._pose_publisher
+        solver = self._solver
+        if pose_pub is None or solver is None or self._pose_rate_hz <= 0:
+            return
+        now = time.monotonic()
+        if self._last_pose_pub_mono and (now - self._last_pose_pub_mono) < (1.0 / self._pose_rate_hz):
+            return
+        try:
+            data = self._current_pose_payload(solver)
+        except KinematicsError:
+            return
+        if data is None:
+            return
+        from std_msgs.msg import String
+
+        msg = String()
+        msg.data = json.dumps(data, separators=(",", ":"))
+        pose_pub.publish(msg)
+        self._last_pose_pub_mono = now
+
     def _tick(self):
         publisher = self._publisher
         if publisher is None or not self._running:
             return
+        self._publish_pose_status()
         cmd = self.next_command()
         if cmd is None:
             return

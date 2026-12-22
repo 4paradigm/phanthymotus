@@ -517,6 +517,43 @@ class IKSolver:
         qx, qy, qz, qw = matrix_to_quat(R)
         return (float(p[0]), float(p[1]), float(p[2]), qx, qy, qz, qw)
 
+    def workspace_summary(self, extra_joints: dict[str, float] | None = None) -> dict:
+        """基于 URDF 链路几何返回粗略可达包络摘要（首活跃关节原点与最大连杆伸展半径）。"""
+        R = np.eye(3, dtype=np.float64)
+        p = np.zeros(3, dtype=np.float64)
+        shoulder_origin = None
+        max_reach = 0.0
+        for idx, joint in enumerate(self._chain):
+            step_vec = self._origin_p[idx]
+            if shoulder_origin is not None:
+                max_reach += float(np.linalg.norm(step_vec))
+            p = p + R @ step_vec
+            R = R @ self._origin_R[idx]
+            if joint.joint_type == "fixed":
+                continue
+            if joint.name in self._active_slot:
+                if shoulder_origin is None:
+                    shoulder_origin = [round(float(v), 4) for v in p]
+                if joint.joint_type == "prismatic" and math.isfinite(joint.upper) and math.isfinite(joint.lower):
+                    max_reach += max(0.0, float(joint.upper - joint.lower))
+            else:
+                val = float((extra_joints or {}).get(joint.name, 0.0))
+                if joint.joint_type in ("revolute", "continuous"):
+                    R = R @ _axis_angle_to_matrix(self._axis_vec[idx], val)
+                elif joint.joint_type == "prismatic":
+                    p = p + R @ (self._axis_vec[idx] * val)
+        if shoulder_origin is None:
+            shoulder_origin = [0.0, 0.0, 0.0]
+        return {
+            "base_link": self.base_link,
+            "tip_link": self.tip_link,
+            "dof": self.dof,
+            "joint_names": list(self.joint_names),
+            "shoulder_origin_m": shoulder_origin,
+            "max_reach_m": round(max_reach, 4),
+            "hint": "调用 solve 或 solve_sequence 可在不移动机械臂的前提下精确验证目标位姿或轨迹是否可达",
+        }
+
     def solve(
         self,
         target_pose,

@@ -400,6 +400,8 @@ plugins:
     # 关节位置指令流，直接复用现有驱动的 servo 卡片与 ControlSink 安全检查链。
     enabled: true
     topic: /actucore/ik/cmd
+    pose_topic: /actucore/ik/eef_pose
+    pose_rate_hz: 5.0
     urdf_path: ""
     tip_link: ""
     base_link: ""

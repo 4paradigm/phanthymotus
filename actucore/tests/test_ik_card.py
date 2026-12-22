@@ -94,11 +94,14 @@ def test_card_schema_contract():
     assert tool["type"] == "processor"
     actions = tool["inputSchema"]["properties"]["action"]["enum"]
     assert "info" in actions
+    assert "get_pose" in actions
     assert "solve" in actions and "solve_sequence" in actions
     assert "move_to" in actions and "execute_sequence" in actions
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"] == "interrupt"
     assert tool["topic_out"][0]["format"] == "control/joint"
     assert tool["topic_out"][0]["topic"] == "/actucore/ik/cmd"
+    assert tool["topic_out"][1]["format"] == "data/json"
+    assert tool["topic_out"][1]["topic"] == "/actucore/ik/eef_pose"
     assert any(p["format"] == "state/joint" for p in tool["topic_in"])
     assert any(p["format"] == "control/eef" for p in tool["topic_in"])
 
@@ -303,10 +306,50 @@ def test_subscriptions_use_best_effort_qos_and_add_node_last(monkeypatch):
     })
     assert res["state"] == "running"
     assert events[-1] == ("add_node",)
-    assert len(qos_profiles) == 3
+    assert len(qos_profiles) == 4
     for qos in qos_profiles:
         assert qos.reliability == "best_effort"
 
     card.dispatch("ik", {"action": "stop"})
     assert ("remove_node",) in events
     assert ("destroy",) in events
+
+
+def test_get_pose_and_data_json_pose_status_output():
+    card = _make_card()
+    card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+    })
+    # 未收到实时 state/joint 时 get_pose 应明确报错，不编造零位
+    missing = card.dispatch("ik", {"action": "get_pose"})
+    assert missing["ok"] is False
+
+    # 传入显式 joints 可离线正解查询
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    offline = card.dispatch("ik", {"action": "get_pose", "joints": q0})
+    assert offline["ok"] is True
+    assert offline["frame"] == "base_link"
+    assert offline["tip_link"] == "ee_link"
+    assert len(offline["pose"]) == 7
+    assert offline["workspace"]["max_reach_m"] == pytest.approx(0.78, abs=1e-3)
+
+    # 注入实时 state/joint 后 get_pose、info 和 data/json 话题均返回真实末端位姿
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": 2000})))
+    live = card.dispatch("ik", {"action": "get_pose"})
+    assert live["ok"] is True
+    assert live["pose"] == pytest.approx(offline["pose"])
+    assert live["stamp_ms"] == 2000
+
+    info = card.dispatch("ik", {"action": "info"})
+    assert info["current_pose"] == pytest.approx(offline["pose"])
+    assert info["workspace"]["max_reach_m"] == pytest.approx(0.78, abs=1e-3)
+
+    published_pose_msgs = []
+    card._pose_publisher = types.SimpleNamespace(publish=lambda msg: published_pose_msgs.append(msg))
+    card._publish_pose_status()
+    assert len(published_pose_msgs) == 1
+    payload = json.loads(published_pose_msgs[0].data)
+    assert payload["frame"] == "base_link"
+    assert payload["pose"] == pytest.approx(offline["pose"])
+    assert payload["workspace"]["max_reach_m"] == pytest.approx(0.78, abs=1e-3)
