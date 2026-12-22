@@ -4,8 +4,9 @@
 - 输出标准 `motus.control/1`（`mode: "joint_position"`, `format: "control/joint"`），
   直接复用现有驱动的 `servo` 卡片与 `ControlSink` 安全检查链。
 - 支持两种控制来源：
-  1. MCP 动作：`solve` / `solve_sequence`（纯求解不动真机）、`move_to`（单点 SE(3)
-     细分平滑到位）、`execute_sequence`（批量末端位姿序列连续执行，fail-closed）。
+  1. MCP 动作：`get_pose`（查询当前末端位姿与工作空间）、`move_to`（单点 SE(3) / 3D 平滑到位）、
+     `move_by`（相对位移/角度微调）、`execute_sequence`（批量末端位姿序列连续执行）与 `interrupt`；
+     所有执行动作均先完成逆解与全程自碰撞预检，通过后才入队下发（fail-closed）。
   2. 在线流式输入：画布接入 `control/eef` 话题，由 `StreamTracker` 实时链式求解并
      按 `effective_rate` 输出关节指令；无解或超门禁时静默不发，由下游 watchdog 保持。
 - 多段混合驱动（如双臂+夹爪）：通过 `arm_group` 选中需要解 IK 的关节段，其余非 IK 段
@@ -305,8 +306,7 @@ class IKPlugin:
                         "type": "string",
                         "enum": [
                             "start", "stop", "info", "config",
-                            "get_pose", "solve", "solve_sequence",
-                            "move_to", "move_by", "execute_sequence", "interrupt",
+                            "get_pose", "move_to", "move_by", "execute_sequence", "interrupt",
                         ],
                     },
                     "joints": {
@@ -354,10 +354,6 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "序列执行时是否先从当前末端平滑过渡到序列首点（默认 true）",
                     },
-                    "include_trajectory": {
-                        "type": "boolean",
-                        "description": "solve_sequence 是否返回完整轨迹关节数组（默认 false，只返回摘要以节省上下文）",
-                    },
                     "arms": {
                         "type": "object",
                         "description": (
@@ -384,25 +380,17 @@ class IKPlugin:
                         "params": ["arm"],
                         "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
                     },
-                    "solve": {
-                        "params": ["pose", "arm", "seed"],
-                        "description": "单点逆解预检（支持 3 维仅位置或 7 维完整位姿，不动真机）",
-                    },
-                    "solve_sequence": {
-                        "params": ["poses", "arm", "seed"],
-                        "description": "连续位姿序列逆解预检（默认返回摘要，不动真机）",
-                    },
                     "move_to": {
                         "params": ["pose", "arm", "arms", "wait"],
-                        "description": "S 曲线平滑插值一步到位移动到 3 维 [x,y,z] 或 7 维位姿（默认等播完返回）；双臂同步运动优先直接传 arms={\"arm_l\": ..., \"arm_r\": ...} 一次调用；大范围动作可直接用 get_pose 返回的 recommended_poses_m，勿拆成多次 move_by",
+                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认等播完返回）；双臂同步优先直接传 arms={\"arm_l\": ..., \"arm_r\": ...}；大范围动作可直接用 get_pose 返回的 recommended_poses_m，勿拆成多次 move_by",
                     },
                     "move_by": {
                         "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
-                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，默认等播完返回）；大跨度目标请直接一次调用 move_to",
+                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，内部先预检后执行，默认等播完返回）；大跨度目标请直接一次调用 move_to",
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm", "arms", "wait"],
-                        "description": "单次连续平滑执行一组 3 维或 7 维位姿序列（默认等播完返回，+X前/+Y左/-Y右/+Z上）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值，勿手算密集点；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
+                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完返回，+X前/+Y左/-Y右/+Z上）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值，勿手算密集点；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -460,10 +448,6 @@ class IKPlugin:
             return self._config(args)
         if action == "get_pose":
             return self._get_pose_action(args)
-        if action == "solve":
-            return self._solve_action(args)
-        if action == "solve_sequence":
-            return self._solve_sequence_action(args)
         if action == "move_to":
             return self._move_to_action(args)
         if action == "move_by":
@@ -1268,114 +1252,6 @@ class IKPlugin:
             if col.colliding:
                 return False, col.min_clearance_m, f"第 {step_idx} 步{col.reason}"
         return True, min_clear, ""
-
-    def _solve_action(self, args: dict) -> dict:
-        arm_name, solver, arm_slice, err = self._select_arm(args)
-        if err or solver is None:
-            return self._error(err or "求解器未初始化")
-        pose = args.get("pose")
-        if pose is None:
-            return self._error("缺少必填参数 pose")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
-        if seed_err or seed is None:
-            return self._error(seed_err or "无效的 seed")
-        try:
-            res = solver.solve(pose, seed, extra_joints=args.get("extra_joints"))
-        except KinematicsError as exc:
-            return self._error(str(exc))
-
-        col_ok, min_clear, col_reason = True, math.inf, ""
-        if res.converged and self._collision_checker is not None:
-            jmap = self._build_joint_map(
-                arm_name, res.joints, solver=solver, extra_joints=args.get("extra_joints")
-            )
-            col = self._collision_checker.check(jmap)
-            col_ok = not col.colliding
-            min_clear = col.min_clearance_m
-            col_reason = col.reason
-
-        out = {
-            "ok": bool(res.converged and col_ok),
-            "arm": arm_name,
-            "converged": res.converged,
-            "self_collision": not col_ok,
-            "joints": list(res.joints),
-            "joint_names": list(solver.joint_names),
-            "position_error_m": res.position_error_m,
-            "rotation_error_rad": res.rotation_error_rad,
-            "iterations": res.iterations,
-            "manipulability": res.manipulability,
-        }
-        if math.isfinite(min_clear):
-            out["min_clearance_m"] = round(min_clear, 4)
-        if not col_ok:
-            out["error"] = col_reason
-        return out
-
-    def _solve_sequence_action(self, args: dict) -> dict:
-        arm_name, solver, arm_slice, err = self._select_arm(args)
-        if err or solver is None:
-            return self._error(err or "求解器未初始化")
-        poses = args.get("poses")
-        if not isinstance(poses, list) or not poses:
-            return self._error("缺少必填参数 poses（非空位姿列表）")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
-        if seed_err or seed is None:
-            return self._error(seed_err or "无效的 seed")
-
-        max_vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
-        seq = solve_sequence(
-            solver,
-            poses,
-            seed,
-            max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
-            max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
-            max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-            rate_hz=self._rate_hz,
-            max_velocity=max_vel,
-            extra_joints=args.get("extra_joints"),
-            connect_from_current=bool(args.get("connect_from_current", True)),
-        )
-        if not seq.ok:
-            return {
-                "ok": False,
-                "arm": arm_name,
-                "error": seq.reason,
-                "failed_index": seq.failed_index,
-                "max_position_error_m": seq.max_position_error_m,
-                "max_rotation_error_rad": seq.max_rotation_error_rad,
-                "max_joint_step_rad": seq.max_joint_step_rad,
-            }
-        col_ok, min_clear, col_reason = self._check_trajectory_collision(
-            arm_name, seq.trajectory, solver=solver, extra_joints=args.get("extra_joints")
-        )
-        if not col_ok:
-            return {
-                "ok": False,
-                "arm": arm_name,
-                "self_collision": True,
-                "error": col_reason,
-                "min_clearance_m": round(min_clear, 4),
-            }
-        out = {
-            "ok": True,
-            "arm": arm_name,
-            "self_collision": False,
-            "joint_names": list(solver.joint_names),
-            "steps": len(seq.trajectory),
-            "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
-            "rate_hz": self._rate_hz,
-            "final_joints": list(seq.trajectory[-1]) if seq.trajectory else [],
-            "max_position_error_m": seq.max_position_error_m,
-            "max_rotation_error_rad": seq.max_rotation_error_rad,
-            "max_joint_step_rad": seq.max_joint_step_rad,
-        }
-        if math.isfinite(min_clear):
-            out["min_clearance_m"] = round(min_clear, 4)
-        if args.get("include_trajectory"):
-            out["waypoints"] = [list(q) for q in seq.waypoints]
-            out["trajectory"] = [list(q) for q in seq.trajectory]
-        return out
 
     def _move_to_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:

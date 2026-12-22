@@ -95,8 +95,8 @@ def test_card_schema_contract():
     actions = tool["inputSchema"]["properties"]["action"]["enum"]
     assert "info" in actions
     assert "get_pose" in actions
-    assert "solve" in actions and "solve_sequence" in actions
-    assert "move_to" in actions and "execute_sequence" in actions
+    assert "solve" not in actions and "solve_sequence" not in actions
+    assert "move_to" in actions and "move_by" in actions and "execute_sequence" in actions
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"] == "interrupt"
     assert tool["topic_out"][0]["format"] == "control/joint"
     assert tool["topic_out"][0]["topic"] == "/actucore/ik/cmd"
@@ -126,26 +126,28 @@ def test_start_rejects_missing_or_wrong_descriptor_and_relative_topic():
     assert "绝对路径" in res_rel["error"]
 
 
-def test_offline_solve_and_solve_sequence_work_without_start():
-    card = _make_card(joint_names=ARM_JOINTS)
-    q_ref = [0.2, 0.5, -0.2, 0.9, 0.1, -0.4, 0.1]
-    solver = card._build_solver()
-    p0 = list(solver.forward(q_ref))
-    p1 = [p0[0] + 0.04, p0[1] - 0.02, p0[2], p0[3], p0[4], p0[5], p0[6]]
+def test_move_to_and_execute_sequence_fail_closed_before_enqueue():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topics": ["/rm75/joint_state"],
+    })["state"] == "running"
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": q0,
+        "stamp_ms": 1700000000000,
+    })))
+    p0 = list(card._solver.forward(q0))
+    unreachable = [p0[0] + 5.0, p0[1], p0[2]]
 
-    res_single = card.dispatch("ik", {"action": "solve", "pose": p0, "seed": [v + 0.03 for v in q_ref]})
-    assert res_single["ok"] is True
-    assert res_single["converged"] is True
-    assert len(res_single["joints"]) == 7
+    res_mv = card.dispatch("ik", {"action": "move_to", "pose": unreachable})
+    assert res_mv["ok"] is False
+    assert card.next_command() is None
 
-    res_seq = card.dispatch("ik", {"action": "solve_sequence", "poses": [p0, p1], "seed": q_ref})
-    assert res_seq["ok"] is True
-    assert res_seq["steps"] >= 2
-    assert "trajectory" not in res_seq  # 默认只返回精简摘要，节省 LLM 上下文
-    res_seq_full = card.dispatch("ik", {
-        "action": "solve_sequence", "poses": [p0, p1], "seed": q_ref, "include_trajectory": True,
-    })
-    assert len(res_seq_full["trajectory"]) == res_seq["steps"]
+    res_seq = card.dispatch("ik", {"action": "execute_sequence", "poses": [p0[:3], unreachable]})
+    assert res_seq["ok"] is False
+    assert card.next_command() is None
 
 
 def test_move_to_and_execute_sequence_emit_motus_control_v1():
