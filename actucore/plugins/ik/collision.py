@@ -305,32 +305,22 @@ class SelfCollisionChecker:
 
         nearby = {lk: _within_hops(lk, 2) for lk in all_links}
 
-        # 生成候选检测对，并在全零参考构型下过滤掉静态天然相邻/接触对
-        raw_pairs: list[tuple[int, int]] = []
+        # 生成候选检测对：仅豁免树拓扑距离 <= 2 的相邻连杆（不按零位构型永久豁免，
+        # 防止自然下垂位接近躯干/腿部的手臂连杆被永久漏检；起点轻擦由轨迹脱困门禁处理）
+        zero_poses = self._tree_fk({})
+        active_pairs: list[tuple[int, int]] = []
         n = len(self._capsules)
         for i in range(n):
             ci = self._capsules[i]
+            if ci.link not in zero_poses:
+                continue
             ci_near = nearby.get(ci.link, set()) | (nearby.get(ci.child_link, set()) if ci.child_link else set())
             for j in range(i + 1, n):
                 cj = self._capsules[j]
+                if cj.link not in zero_poses:
+                    continue
                 if cj.link in ci_near or (cj.child_link and cj.child_link in ci_near):
                     continue
-                raw_pairs.append((i, j))
-
-        zero_poses = self._tree_fk({})
-        active_pairs: list[tuple[int, int]] = []
-        for i, j in raw_pairs:
-            ci, cj = self._capsules[i], self._capsules[j]
-            if ci.link not in zero_poses or cj.link not in zero_poses:
-                continue
-            Ri, pi = zero_poses[ci.link]
-            Rj, pj = zero_poses[cj.link]
-            dist = segment_distance(
-                pi + Ri @ ci.local_a, pi + Ri @ ci.local_b,
-                pj + Rj @ cj.local_a, pj + Rj @ cj.local_b,
-            )
-            # 零位已穿透或贴合的静态相邻结构自动豁免
-            if dist > ci.radius + cj.radius + self._margin * 0.5:
                 active_pairs.append((i, j))
 
         self._pairs = tuple(active_pairs)

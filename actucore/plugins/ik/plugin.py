@@ -272,6 +272,7 @@ class IKPlugin:
         # 实时观测（由 ROS 订阅回调更新）
         self._joint_state: list[float] | None = None
         self._joint_state_ms = 0
+        self._joint_state_recv_mono = 0.0
         self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_ms = 0
@@ -2375,6 +2376,7 @@ class IKPlugin:
                 self._full_joint_map = name_map
                 self._joint_state = aligned
                 self._joint_state_ms = stamp_ms
+                self._joint_state_recv_mono = time.monotonic()
             return
 
         values = payload.get("values")
@@ -2387,6 +2389,14 @@ class IKPlugin:
                 return
             if not all(math.isfinite(v) for v in parsed):
                 return
+            expected_dof = int(self._descriptor.get("dof") or 0)
+            if expected_dof > 0 and len(parsed) != expected_dof:
+                with self._lock:
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        f"无名关节数组长度（{len(parsed)}）与下游 descriptor.dof（{expected_dof}）不匹配，fail-closed 丢弃"
+                    )
+                return
             stamp_ms = _parse_obs_stamp(
                 payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
             )
@@ -2398,6 +2408,7 @@ class IKPlugin:
             with self._obs_lock:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
+                self._joint_state_recv_mono = time.monotonic()
 
     def _assemble_full_command(
         self,
@@ -2426,6 +2437,7 @@ class IKPlugin:
         with self._obs_lock:
             live_state = list(self._joint_state) if self._joint_state is not None else None
             live_obs_ms = self._joint_state_ms
+            live_recv_mono = self._joint_state_recv_mono
 
         ref_sl = self._arm_slice or next(iter(self._arm_slices.values()), {})
         dof = int(ref_sl.get("dof", 0))
@@ -2437,9 +2449,10 @@ class IKPlugin:
                     self._last_reject_reason = "缺少实时关节状态（sensor/skeleton），拒绝下发未观测的关节指令"
             return None
 
-        now_ms = int(time.time() * 1000)
+        # 用本机单调接收时钟判定观测新鲜度，避免跨机/周期时钟偏移导致误判，同时指令里仍透传生产者原始 obs_stamp_ms
         max_obs_age_ms = int((self._descriptor.get("rate") or {}).get("max_obs_age_ms") or 0)
-        if max_obs_age_ms > 0 and (now_ms - live_obs_ms) > max_obs_age_ms:
+        obs_age_ms = int((time.monotonic() - live_recv_mono) * 1000.0) if live_recv_mono > 0.0 else 0
+        if max_obs_age_ms > 0 and live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms:
             acp_stale: list[tuple[str, dict]] = []
             with self._lock:
                 if self._queues:
@@ -2447,7 +2460,7 @@ class IKPlugin:
                     self._queue_indices.clear()
                     self._reject_count += 1
                     self._last_reject_reason = (
-                        f"实时关节状态过期（age={now_ms - live_obs_ms}ms > max_obs_age_ms={max_obs_age_ms}ms），fail-closed 停止下发"
+                        f"实时关节状态过期（recv_age={obs_age_ms}ms > max_obs_age_ms={max_obs_age_ms}ms），fail-closed 停止下发"
                     )
                     acp_stale = self._drain_acp_actions_locked(reason="stale_joint_state")
             for aid, res in acp_stale:

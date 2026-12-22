@@ -518,7 +518,7 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     mv_r = card.dispatch("ik", {"action": "move_to", "arm": "right", "pose": p_r_3d})
     assert mv_l["ok"] is True and mv_r["ok"] is True
     # 模拟持续 30 Hz 实测流，避免慢速容器环境下两次 IK 求解耗时超过 max_obs_age_ms
-    card._joint_state_ms = _now_ms()
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     last_cmd = None
     while True:
         c = card.next_command()
@@ -552,6 +552,7 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     })
     assert mv_both["ok"] is True, mv_both
     assert set(mv_both["arms"]) == {"arm_l", "arm_r"}
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     last_sync = None
     while True:
         c = card.next_command()
@@ -636,7 +637,7 @@ def test_preempting_move_to_uses_active_command_seed():
     # 中途覆写新目标：新轨迹首帧应无缝衔接当前正在下发的指令帧 sent，而非滞后的 q_state
     res2 = card.dispatch("ik", {"action": "move_to", "pose": [p0[0] + 0.02, p0[1] + 0.03, p0[2]], "wait": False})
     assert res2["ok"] is True, res2
-    card._joint_state_ms = _now_ms()
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     next_cmd = card.next_command()
     assert next_cmd is not None
     assert all(abs(a - b) < 1e-6 for a, b in zip(next_cmd["values"], sent))
@@ -1368,8 +1369,8 @@ def test_stale_joint_state_aborts_queue_and_fails_acp():
     res = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 10.0}})
     assert res["ok"] is True
 
-    # 模拟上游 joints 卡片停流（观测时间戳距今 5 秒，远超 max_obs_age_ms=300ms）
-    card._joint_state_ms = _now_ms(-5000)
+    # 模拟上游 joints 卡片停流（本机接收时间距今 5 秒，远超 max_obs_age_ms=300ms）
+    card._joint_state_recv_mono = time.monotonic() - 5.0
     ev.clear()
     assert card.next_command() is None
     assert ev.wait(timeout=2.0)
@@ -1377,3 +1378,12 @@ def test_stale_joint_state_aborts_queue_and_fails_acp():
     assert events[-1][1] == "failed"
     assert events[-1][2]["reason"] == "stale_joint_state"
     assert not card._queues
+
+    # 校验无名数组长度与 descriptor.dof 不匹配时 fail-closed 丢弃
+    card._joint_state = None
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": [0.0] * 20,
+        "stamp_ms": _now_ms(),
+    })))
+    assert card._joint_state is None
+    assert "不匹配" in card.dispatch("ik", {"action": "info"})["last_reject_reason"]
