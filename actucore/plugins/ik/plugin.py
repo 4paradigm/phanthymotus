@@ -2603,16 +2603,18 @@ class IKPlugin:
                 if col.colliding:
                     return False, col.reason
                 if active_scene is not None:
-                    env_col = self._collision_checker.check_environment(
-                        jmap,
-                        base_link=solver.base_link,
-                        active_links=arm_links,
-                        table=active_scene.get("table"),
-                        obstacles=active_scene.get("obstacles"),
-                        recovery_from_joint_map=measured_jmap,
-                    )
-                    if env_col.colliding:
-                        return False, env_col.reason
+                    scene_frame = str(active_scene.get("frame") or "").strip()
+                    if not scene_frame or scene_frame == solver.base_link:
+                        env_col = self._collision_checker.check_environment(
+                            jmap,
+                            base_link=solver.base_link,
+                            active_links=arm_links,
+                            table=active_scene.get("table"),
+                            obstacles=active_scene.get("obstacles"),
+                            recovery_from_joint_map=measured_jmap,
+                        )
+                        if env_col.colliding:
+                            return False, env_col.reason
                 return True, ""
 
             with self._tracker_lock:

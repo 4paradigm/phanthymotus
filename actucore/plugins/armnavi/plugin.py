@@ -76,6 +76,22 @@ def _sensor_qos():
     )
 
 
+def _grasp_qos():
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+    )
+
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=10,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+
 class ArmNaviPlugin:
     PREFIX = "armnavi"  # no underscore — ActuCore dispatch routes on partition("_")
 
@@ -170,6 +186,8 @@ class ArmNaviPlugin:
         self._pick_stage: str = ""
         self._pick_req_id: str = ""
         self._pick_req_sent_mono: float = 0.0
+        self._pick_req_retry_mono: float = 0.0
+        self._pick_req_payload: dict | None = None
         self._pick_opts: dict = {}
         self._pick_handoff: dict | None = None
         self._pick_grasp_result: dict | None = None
@@ -878,7 +896,7 @@ class ArmNaviPlugin:
                 target=self._post_acp, args=(old_id, "failed", result), daemon=True, name="armnavi_acp"
             ).start()
 
-    def _approach(self, args: dict) -> dict:
+    def _approach(self, args: dict, *, pick_opts: dict | None = None) -> dict:
         target = str(args.get("target") or "").strip()
         if not target:
             return self._error("approach 需要 target —— 一个 vop 认得的目标名或 key")
@@ -934,7 +952,13 @@ class ArmNaviPlugin:
             )
             self._paused = False
             self._acp_action_id = action_id
-            self._acp_action_name = "approach"
+            if pick_opts is not None:
+                self._pick_active = True
+                self._pick_stage = "approach"
+                self._pick_opts = dict(pick_opts)
+                self._acp_action_name = "pick"
+            else:
+                self._acp_action_name = "approach"
 
         log.info(
             "armnavi approach: target=%r arm=%r profile=%s standoff=%.3fm mode=%s",
@@ -1088,6 +1112,8 @@ class ArmNaviPlugin:
         self._pick_stage = ""
         self._pick_req_id = ""
         self._pick_req_sent_mono = 0.0
+        self._pick_req_retry_mono = 0.0
+        self._pick_req_payload = None
         self._pick_opts = {}
         self._pick_handoff = None
         self._pick_grasp_result = None
@@ -1123,31 +1149,22 @@ class ArmNaviPlugin:
             if not math.isfinite(retreat_m) or retreat_m <= 0.0:
                 return self._error(f"retreat_m 必须为正数，收到 {raw_retreat!r}")
 
-        # Start with visual approach (reusing full profile/arm/extrinsics validation)
-        ap = self._approach(args)
+        pick_opts = {
+            "target": target,
+            "arm": str(args.get("arm") or "auto").strip(),
+            "retreat_m": retreat_m,
+            "grasp_type": str(args.get("grasp_type") or "auto").strip(),
+            "force_level": str(args.get("force_level") or "medium").strip(),
+        }
+        # Start with visual approach atomically carrying `pick_opts` under `self._lock`
+        ap = self._approach(args, pick_opts=pick_opts)
         if ap.get("state") != "running":
             return ap
 
-        with self._lock:
-            self._pick_active = True
-            self._pick_stage = "approach"
-            self._pick_req_id = ""
-            self._pick_req_sent_mono = 0.0
-            self._pick_handoff = None
-            self._pick_grasp_result = None
-            self._pick_opts = {
-                "target": target,
-                "arm": str(args.get("arm") or "auto").strip(),
-                "retreat_m": retreat_m,
-                "grasp_type": str(args.get("grasp_type") or "auto").strip(),
-                "force_level": str(args.get("force_level") or "medium").strip(),
-            }
-            self._acp_action_name = "pick"
-            action_id = self._acp_action_id
-
+        action_id = ap["action_id"]
         log.info(
             "armnavi pick: target=%r arm=%r grasp_type=%s force=%s",
-            target, ap.get("arm"), self._pick_opts["grasp_type"], self._pick_opts["force_level"],
+            target, ap.get("arm"), pick_opts["grasp_type"], pick_opts["force_level"],
         )
         return {
             "state": "running",
@@ -1433,7 +1450,7 @@ class ArmNaviPlugin:
 
         node = Node("actucore_armnavi")
         pub = node.create_publisher(String, self._topic, _sensor_qos())
-        grasp_pub = node.create_publisher(String, self._grasp_topic, _sensor_qos())
+        grasp_pub = node.create_publisher(String, self._grasp_topic, _grasp_qos())
         view_pub = node.create_publisher(CompressedImage, self._view_topic, _sensor_qos())
         timer = node.create_timer(1.0 / self._rate_hz, self._tick)
         with self._lock:
@@ -1501,8 +1518,9 @@ class ArmNaviPlugin:
                 if self._node is not None:
                     from std_msgs.msg import String
 
+                    qos = _grasp_qos() if role == "grasp_state" else _sensor_qos()
                     self._node.create_subscription(
-                        String, topic, self._on_json_msg, _sensor_qos()
+                        String, topic, self._on_json_msg, qos
                     )
 
         if json_topics and "objects" not in binding:
@@ -2015,6 +2033,8 @@ class ArmNaviPlugin:
                 if ack is None:
                     if elapsed > _GRASP_OP_TIMEOUT_S:
                         reason = f"pick 在 {stage} 阶段等待末端执行器反馈超时（>{_GRASP_OP_TIMEOUT_S:.0f}s）"
+                        self._state.failed_reason = reason
+                        self._state.phase = policy_mod.FAILED
                         dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
                         self._last_decision = dec
                         completed_acp = (
@@ -2028,6 +2048,11 @@ class ArmNaviPlugin:
                         self._acp_action_name = ""
                         self._clear_pick_locked()
                         return None, dec, completed_acp
+                    # Idempotent 1.0 s re-publish while awaiting ack so a dropped bridge packet recovers cleanly
+                    now_m = time.monotonic()
+                    if self._pick_req_payload is not None and (now_m - self._pick_req_retry_mono) >= 1.0:
+                        self._pick_req_retry_mono = now_m
+                        self._pending_grasp_cmds.append(dict(self._pick_req_payload))
                     dec = policy_mod.Decision(
                         flange_pose=None,
                         status=policy_mod.TRANSIT,
@@ -2038,6 +2063,8 @@ class ArmNaviPlugin:
 
                 if ack.get("status") == "error":
                     reason = f"末端执行器 {stage} 失败：{ack.get('error') or 'unknown error'}"
+                    self._state.failed_reason = reason
+                    self._state.phase = policy_mod.FAILED
                     dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
                     self._last_decision = dec
                     completed_acp = (
@@ -2055,17 +2082,26 @@ class ArmNaviPlugin:
                 if stage == "prepare_grasp":
                     ins = ack.get("align_and_insert") if isinstance(ack.get("align_and_insert"), dict) else {}
                     eff_prof = self._profile.for_arm(self._state.arm)
-                    ins_depth = float(ins.get("insert_depth_m", eff_prof.insert_depth_m))
+                    raw_ins_depth = ins.get("insert_depth_m")
+                    if (
+                        type(raw_ins_depth) is not bool
+                        and isinstance(raw_ins_depth, (int, float))
+                        and math.isfinite(float(raw_ins_depth))
+                        and float(raw_ins_depth) >= 0.0
+                    ):
+                        ins_depth = float(raw_ins_depth)
+                    else:
+                        ins_depth = eff_prof.insert_depth_m
                     raw_off = ins.get("offset_tcp")
                     off_tcp = (
                         (float(raw_off[0]), float(raw_off[1]), float(raw_off[2]))
-                        if isinstance(raw_off, (list, tuple)) and len(raw_off) == 3
+                        if isinstance(raw_off, (list, tuple)) and len(raw_off) == 3 and geom_mod.is_finite_seq(raw_off)
                         else (0.0, 0.0, 0.0)
                     )
                     raw_rot = ins.get("rot_tcp")
                     rot_tcp = (
                         (float(raw_rot[0]), float(raw_rot[1]), float(raw_rot[2]))
-                        if isinstance(raw_rot, (list, tuple)) and len(raw_rot) == 3
+                        if isinstance(raw_rot, (list, tuple)) and len(raw_rot) == 3 and geom_mod.is_finite_seq(raw_rot)
                         else (0.0, 0.0, 0.0)
                     )
                     refine_vis = bool(ins.get("refine_visual", True))
@@ -2094,10 +2130,13 @@ class ArmNaviPlugin:
                     )
                     self._pick_stage = "align_and_insert"
                     self._pick_req_id = ""
+                    self._pick_req_payload = None
                 elif stage == "grasp":
                     self._pick_grasp_result = dict(ack)
                     if ack.get("held") is False:
                         reason = f"抓取反馈显示空抓（grasp_status={ack.get('grasp_status', 'closed_empty')}），取消抬升"
+                        self._state.failed_reason = reason
+                        self._state.phase = policy_mod.FAILED
                         dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
                         self._last_decision = dec
                         completed_acp = (
@@ -2128,6 +2167,7 @@ class ArmNaviPlugin:
                     )
                     self._pick_stage = "retreat"
                     self._pick_req_id = ""
+                    self._pick_req_payload = None
 
             decision = policy_mod.step(
                 candidates_3d=candidates_3d,
@@ -2145,10 +2185,12 @@ class ArmNaviPlugin:
                 if self._pick_stage == "approach":
                     self._pick_handoff = decision.handoff
                     req_id = f"g_{uuid.uuid4().hex[:10]}"
+                    now_m = time.monotonic()
                     self._pick_stage = "prepare_grasp"
                     self._pick_req_id = req_id
-                    self._pick_req_sent_mono = time.monotonic()
-                    self._pending_grasp_cmds.append({
+                    self._pick_req_sent_mono = now_m
+                    self._pick_req_retry_mono = now_m
+                    req_payload = {
                         "schema": GRASP_SCHEMA,
                         "req_id": req_id,
                         "op": "prepare_grasp",
@@ -2157,14 +2199,18 @@ class ArmNaviPlugin:
                         "force_level": self._pick_opts.get("force_level", "medium"),
                         "handoff": self._pick_handoff,
                         "stamp_ms": ts_ms,
-                    })
+                    }
+                    self._pick_req_payload = req_payload
+                    self._pending_grasp_cmds.append(dict(req_payload))
                     # Keep pick running — do not complete ACP yet
                 elif self._pick_stage == "align_and_insert":
                     req_id = f"g_{uuid.uuid4().hex[:10]}"
+                    now_m = time.monotonic()
                     self._pick_stage = "grasp"
                     self._pick_req_id = req_id
-                    self._pick_req_sent_mono = time.monotonic()
-                    self._pending_grasp_cmds.append({
+                    self._pick_req_sent_mono = now_m
+                    self._pick_req_retry_mono = now_m
+                    req_payload = {
                         "schema": GRASP_SCHEMA,
                         "req_id": req_id,
                         "op": "grasp",
@@ -2173,7 +2219,9 @@ class ArmNaviPlugin:
                         "force_level": self._pick_opts.get("force_level", "medium"),
                         "handoff": self._pick_handoff,
                         "stamp_ms": ts_ms,
-                    })
+                    }
+                    self._pick_req_payload = req_payload
+                    self._pending_grasp_cmds.append(dict(req_payload))
                 elif self._pick_stage == "retreat":
                     self._last_pick_acp_meta = {
                         "handoff": self._pick_handoff,

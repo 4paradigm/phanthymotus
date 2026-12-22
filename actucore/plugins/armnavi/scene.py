@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from .camera import Extrinsics, Intrinsics, resolve_body_from_camera
+from .camera import CameraGeometryError, Extrinsics, Intrinsics, resolve_body_from_camera
 
 
 @dataclass(frozen=True)
@@ -531,8 +531,14 @@ class SceneEstimator:
             pts_cam[:, 1] = (vv_f - intr.cy) * zv / intr.fy
             pts_cam[:, 2] = zv
 
-            T = resolve_body_from_camera(extrinsics, flange_matrix_base=flange_matrix_base)
-            pts_base = pts_cam @ T[:3, :3].T + T[:3, 3]
+            try:
+                T = resolve_body_from_camera(extrinsics, flange_matrix_base=flange_matrix_base)
+            except CameraGeometryError:
+                T = None
+            if T is not None:
+                pts_base = pts_cam @ T[:3, :3].T + T[:3, 3]
+            else:
+                pts_base = np.empty((0, 3), dtype=np.float64)
 
             # Self-filter out the robot's own arms/hands
             if self_arm_segments and pts_base.shape[0] > 0:

@@ -1399,6 +1399,8 @@ def step(
                 allow_arrival=False,
                 target_pos_base=target_tuple,
                 approach_dir=approach_dir,
+                scene=scene,
+                check_obstacles=False,
             )
 
     # Active obstacle bypass: when a non-target obstacle blocks `live -> approach_tcp`,

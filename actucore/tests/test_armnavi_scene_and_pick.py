@@ -457,3 +457,84 @@ def test_end_to_end_pick_closed_loop_with_control_grasp_and_state_grasp():
         scene=scene_mod.SceneSnapshot(frame="base_link", table=tbl, obstacles=(obs,), stamp_ms=now_ms),
     )
     assert frame.shape == (480, 640, 3)
+
+
+def test_eye_in_hand_scene_estimator_missing_flange_and_pick_closed_empty_abort():
+    """Audit regressions:
+    1. `SceneEstimator.update` with `eye_in_hand` extrinsics and `flange_matrix_base=None`
+       must degrade cleanly instead of raising `CameraGeometryError`.
+    2. `armnavi.pick` receiving `held: false` (`closed_empty`) from `eef_grasp` must
+       fail closed (`phase='failed'`), emit ACP failed, and NOT execute retreat lift.
+    """
+    intr = cam_mod.Intrinsics(fx=520.0, fy=520.0, cx=320.0, cy=240.0, width=640, height=480, source="test")
+    extr_eih = cam_mod.Extrinsics(
+        mount="eye_in_hand",
+        parent_frame="ee_link",
+        child_frame="wrist_optical",
+        matrix=np.eye(4, dtype=np.float64),
+        source="manual",
+    )
+    est = scene_mod.SceneEstimator(stride=12)
+    snap = est.update(
+        depth_m=np.full((480, 640), 0.50, dtype=np.float32),
+        intrinsics=intr,
+        extrinsics=extr_eih,
+        frame="base_link",
+        workspace_lower=(-0.5, -0.5, 0.0),
+        workspace_upper=(0.8, 0.5, 1.0),
+        flange_matrix_base=None,
+    )
+    assert snap.table is None and snap.obstacles == ()
+
+    # Test `pick` aborting cleanly on `closed_empty`
+    desc = single_arm_descriptor(expected_hz=20.0)
+    ik = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "rate_hz": 20.0}, executor=None)
+    ik.dispatch("ik", {"action": "start", "control_interface": desc, "input_topics": ["/robot/joints"]})
+    ik_info = ik.dispatch("ik", {"action": "info"})
+    intr_oh, extr_oh = _overhead_camera(cam_pos=(0.35, 0.0, 1.10), frame="base_link")
+    cam_decl = {
+        "schema": "motus.camera/1",
+        "intrinsics": {"fx": intr_oh.fx, "fy": intr_oh.fy, "cx": intr_oh.cx, "cy": intr_oh.cy, "width": 640, "height": 480},
+        "extrinsics": {
+            "schema": "motus.camera_extrinsics/1",
+            "mount": "eye_to_hand",
+            "parent_frame": "base_link",
+            "child_frame": "head_optical",
+            "transform_direction": "body_from_camera",
+            "matrix": extr_oh.matrix.tolist(),
+        },
+    }
+    card = ArmNaviPlugin({"rate_hz": 20.0}, executor=None)
+    assert card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose", "/tianyi/eef_grasp/state"],
+        "input_bindings": [
+            {"topic": "/cam/objects", "format": "data/json"},
+            {"topic": "/cam/depth", "format": "image/depth-zlib"},
+            {"topic": "/actucore/ik/eef_pose", "format": "state/eef"},
+            {"topic": "/tianyi/eef_grasp/state", "format": "state/grasp"},
+        ],
+        "camera_info": {"/cam/objects": cam_decl, "/cam/depth": cam_decl},
+    })["state"] == "running"
+
+    assert card.dispatch("armnavi", {"action": "pick", "target": "cup"})["state"] == "running"
+    # Fast-forward pick into `grasp` wait stage and inject `closed_empty` ack
+    with card._lock:
+        card._pick_stage = "grasp"
+        card._pick_req_id = "g_empty1"
+        card._pick_req_sent_mono = time.monotonic()
+    card.ingest_json({
+        "schema": "motus.grasp/1",
+        "req_id": "g_empty1",
+        "op": "grasp",
+        "status": "done",
+        "side": "right",
+        "held": False,
+        "grasp_status": "closed_empty",
+    })
+    cmd, dec, completed_acp = card._step_tick(dt=0.05)
+    assert cmd is None
+    assert dec.status == policy_mod.FAILED and "空抓" in dec.reason
+    assert completed_acp is not None and completed_acp[1] == "pick"
+    assert card.dispatch("armnavi", {"action": "info"})["phase"] == policy_mod.FAILED
