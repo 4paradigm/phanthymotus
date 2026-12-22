@@ -510,6 +510,14 @@ export async function initCanvas(initialMcps) {
       _saveViewport();
     }
 
+    // The view restored above is where *this* browser last looked, and the
+    // cards are wherever *their* editor's browser was looking when they were
+    // dropped. After a colleague builds the canvas from another machine the
+    // two need not overlap at all: the layout loads, the start dialog lists
+    // every card, and the canvas shows nothing — which read as "the cards are
+    // missing" until someone cleared and re-added them.
+    _ensureCardsInView();
+
     // Initialize editor lock state from layout response
     _currentEditor = layoutJson.editor || null;
     _isEditor = _currentEditor === _sessionId;
@@ -683,6 +691,45 @@ function _fitToViewport() {
   _applyTransform();
 }
 
+/** True when at least one card's box intersects the visible canvas area. */
+function _anyCardInView() {
+  if (!_cards.length || !_canvasVisible()) return false;
+  const rect = _canvasEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
+  return _cards.some(c => {
+    const w = c.el?.offsetWidth  || CARD_W;
+    const h = c.el?.offsetHeight || CARD_H;
+    const left = c.x * _zoom + _tx, top = c.y * _zoom + _ty;
+    return left < rect.width && left + w * _zoom > 0
+        && top  < rect.height && top + h * _zoom > 0;
+  });
+}
+
+// Set when the canvas was display:none at the moment a check was due (monitor
+// mode, the mobile settings panel); the geometry observer runs the check once
+// the canvas has a box again.
+let _fitPending = false;
+
+/**
+ * Bring the cards on screen if the current view frames none of them.
+ *
+ * The view is per browser (localStorage) while card positions are shared, so
+ * after someone else lays out the canvas this viewer can be looking at an
+ * empty region with every card off screen. Nothing on the canvas says so: the
+ * empty-state hint is hidden because _cards is not empty. Only fit when the
+ * viewer sees nothing — a view that shows any card is theirs to keep.
+ * Returns true when the view was moved.
+ */
+function _ensureCardsInView() {
+  if (!_cards.length) { _fitPending = false; return false; }
+  if (!_canvasVisible()) { _fitPending = true; return false; }
+  _fitPending = false;
+  if (_anyCardInView()) return false;
+  _fitToViewport();
+  _saveViewport();
+  return true;
+}
+
 // ── Touch helpers ─────────────────────────────────────────────────────────────
 function _getTouchDist(touches) {
   const dx = touches[0].clientX - touches[1].clientX;
@@ -814,8 +861,15 @@ function _setupControlButtons() {
   });
 
   document.getElementById('canvas-zoom-reset')?.addEventListener('click', () => {
-    _zoom = 1; _tx = 0; _ty = 0;
-    _applyTransform();
+    // Fit the cards rather than jump to the origin: cards placed from another
+    // browser can sit far from (0,0), and a "reset" that lands on a blank
+    // canvas gives the viewer no way back to them.
+    if (_cards.length) {
+      _fitToViewport();
+    } else {
+      _zoom = 1; _tx = 0; _ty = 0;
+      _applyTransform();
+    }
     _viewportChanged();
   });
 
@@ -1922,7 +1976,12 @@ let _geomObs = null;
 
 function _syncGeometryObservers() {
   if (typeof ResizeObserver === 'undefined') return;
-  if (!_geomObs) _geomObs = new ResizeObserver(() => _scheduleRedraw());
+  if (!_geomObs) {
+    _geomObs = new ResizeObserver(() => {
+      _scheduleRedraw();
+      if (_fitPending) _ensureCardsInView();
+    });
+  }
   // Cheap to rebuild wholesale (a handful of cards) and avoids leaking
   // observations of card elements that have been replaced or removed.
   _geomObs.disconnect();
@@ -3439,6 +3498,9 @@ async function _reloadLayout() {
     _resolveAllTopics();
     _scheduleRedraw();
     _syncEmptyState();
+    // Cards another session just added were placed in *its* view; if none of
+    // the reloaded cards land in ours, show them rather than a blank canvas.
+    _ensureCardsInView();
     // Update editor info
     _currentEditor = layoutJson.editor || null;
     _isEditor = _currentEditor === _sessionId;
