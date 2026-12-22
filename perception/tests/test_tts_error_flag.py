@@ -40,6 +40,16 @@ def test_fire_hook_without_params_keeps_the_old_body(monkeypatch):
     assert sent == [("/api/hooks/fire", {"hook": "on_idle"})]
 
 
+def test_fire_hook_delivers_in_call_order(monkeypatch):
+    """on_speaking must reach the card before the on_idle that ends the same
+    utterance, however short the utterance."""
+    sent, done = _capture_hooks(monkeypatch)
+    tts.fire_hook("on_speaking", {"error": True})
+    tts.fire_hook("on_idle")
+    assert done.wait(2)
+    assert [payload["hook"] for _, payload in sent] == ["on_speaking", "on_idle"]
+
+
 def test_speak_lists_the_error_flag():
     schema = tts.TOOLS[0]["inputSchema"]
     assert schema["properties"]["error"]["type"] == "boolean"
@@ -142,3 +152,36 @@ def test_sherpa_worker_carries_the_error_flag_to_the_hook(monkeypatch):
         ("on_speaking", None), ("on_idle", None),
     ])
     assert len(completed) == 2, "both speak actions got their ACP completion"
+
+
+class _FailingSecondSegmentAdapter(_FakeSherpaAdapter):
+    """First segment yields PREBUF_FRAMES whole frames so on_speaking fires;
+    then the second segment raises mid-utterance."""
+
+    def synthesize_stream(self, text):
+        if text.startswith("乙"):
+            raise RuntimeError("synthesis exploded")
+        yield b"\x00" * (tts.CHUNK_BYTES * tts.PREBUF_FRAMES)
+
+
+def test_sherpa_mid_utterance_failure_still_closes_with_on_idle(monkeypatch):
+    """on_speaking is fired at the first published frame; if synthesis then
+    fails, the exception path must still fire on_idle or a card bound to it
+    stays on the talking face."""
+    fired, completed = [], []
+    monkeypatch.setattr(tts, "fire_hook",
+                        lambda name, params=None: fired.append((name, params)))
+    monkeypatch.setattr(tts, "_complete_action",
+                        lambda action_id, text, frames, interrupted:
+                        completed.append((action_id, interrupted)))
+    monkeypatch.setattr(tts, "_build_tts_adapter",
+                        lambda cfg, on_status=None: _FailingSecondSegmentAdapter())
+    plugin = tts.SherpaOnnxTTSPlugin(
+        {"engine": "kokoro-multi", "device": "gpu", "speed": 1.0}, _FakeExecutor())
+
+    # >280 chars: two segments. The first fills the prebuffer and fires
+    # on_speaking; the second fails afterwards.
+    plugin.dispatch("tts", {"action": "speak", "text": "甲" * 300 + "。" + "乙" * 10 + "。"})
+
+    assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
+    assert completed and completed[0][1] is True

@@ -663,13 +663,19 @@ def test_a_failing_language_step_still_speaks_the_original_text(monkeypatch, pre
 
 
 def test_speak_before_ready_keeps_its_language(monkeypatch, prepared):
+    fired = _fire_log(monkeypatch)
     plugin, executor, state = _plugin(monkeypatch, gated=True)
-    plugin.dispatch("tts", {"action": "speak", "text": "x", "reading_language": "en"})
+    plugin.dispatch("tts", {"action": "speak", "text": "x", "reading_language": "en",
+                            "error": True})
     assert state["entered"].wait(3)
     state["release"]()
 
     assert _wait_until(lambda: _installed(plugin) and _installed(plugin).spoken == ["<x>"])
     assert _installed(plugin).readings == ["en"]
+    # The utterance queued while the model loaded keeps its error flag too.
+    assert _wait_until(
+        lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
+    )
 
 
 # ── the speak error flag rides to the card on the hooks ──────────────────────
@@ -732,6 +738,25 @@ def test_a_topic_utterance_also_closes_with_on_idle(monkeypatch, prepared):
     assert _wait_until(
         lambda: fired == [("on_speaking", None), ("on_idle", None)]
     )
+
+
+def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared):
+    """on_speaking has been fired for the first frame; if synthesis fails
+    after that, the exception path must still fire on_idle or a card bound
+    to it stays on the talking face."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    def failing_stream(text, reading_language=None):
+        yield b"\x00" * (vits2.CHUNK_BYTES * vits2.PREBUFFER_FRAMES)
+        raise RuntimeError("TensorRT failed mid-stream")
+
+    monkeypatch.setattr(_installed(plugin), "synthesize_stream", failing_stream)
+    plugin.dispatch("tts", {"action": "speak", "text": "说话到一半失败"})
+
+    assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
 
 
 # ── the shared tts tool keeps its shape for every engine ─────────────────────

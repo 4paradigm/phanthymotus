@@ -839,6 +839,9 @@ class TestReportProgress(_Fixture):
         self.assertEqual(ell._split_narration_error('[error]查不到'), ('查不到', True))
         self.assertEqual(ell._split_narration_error('客厅找完了'), ('客厅找完了', False))
         self.assertEqual(ell._split_narration_error(' [ERROR] SKIP'), ('SKIP', True))
+        # The model sometimes echoes the marker with full-width brackets.
+        self.assertEqual(ell._split_narration_error('【ERROR】查不到'), ('查不到', True))
+        self.assertEqual(ell._split_narration_error('【error】 查不到'), ('查不到', True))
 
     def test_overlong_report_is_truncated(self):
         self._stub('啊' * 500)

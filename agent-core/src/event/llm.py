@@ -1059,6 +1059,9 @@ _SENTENCE_ENDS = '。！？!?；;…'
 
 
 _NARRATION_ERROR_MARK = '[ERROR]'
+# The model may echo the marker with full-width brackets; accept both so the
+# marker is never read aloud and the error state is not lost.
+_NARRATION_ERROR_MARKS = (_NARRATION_ERROR_MARK, '【ERROR】')
 
 
 def _split_narration_error(text: str) -> tuple[str, bool]:
@@ -1069,8 +1072,10 @@ def _split_narration_error(text: str) -> tuple[str, bool]:
     speak 接受同名参数，再随 on_speaking 交给表情 / 灯光卡）。
     """
     text = (text or '').strip()
-    if text.upper().startswith(_NARRATION_ERROR_MARK):
-        return text[len(_NARRATION_ERROR_MARK):].strip(), True
+    upper = text.upper()
+    for mark in _NARRATION_ERROR_MARKS:
+        if upper.startswith(mark):
+            return text[len(mark):].strip(), True
     return text, False
 
 

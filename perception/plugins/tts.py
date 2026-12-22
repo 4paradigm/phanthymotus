@@ -142,6 +142,27 @@ def _post_json(path: str, payload: dict, timeout: float) -> None:
     urllib.request.urlopen(request, timeout=timeout, context=_unverified_ssl_context())
 
 
+_HOOK_QUEUE: queue.Queue = queue.Queue()
+_HOOK_SENDER: threading.Thread | None = None
+_HOOK_SENDER_LOCK = threading.Lock()
+
+
+def _send_hook(name: str, params: dict | None) -> None:
+    try:
+        body = {"hook": name}
+        if params:
+            body["params"] = params
+        _post_json("/api/hooks/fire", body, timeout=2)
+    except Exception as exc:
+        log.debug("[tts] hook %s failed: %s", name, exc)
+
+
+def _hook_sender() -> None:
+    while True:
+        name, params = _HOOK_QUEUE.get()
+        _send_hook(name, params)
+
+
 def fire_hook(name: str, params: dict | None = None) -> None:
     """Fire an agent-core hook without blocking the caller.
 
@@ -153,17 +174,19 @@ def fire_hook(name: str, params: dict | None = None) -> None:
     latency was charged to the utterance's pacing budget and every frame after
     the prebuffer went out late. Hooks are advisory (LED state); they must never
     sit between two audio frames.
-    """
-    def _send():
-        try:
-            body = {"hook": name}
-            if params:
-                body["params"] = params
-            _post_json("/api/hooks/fire", body, timeout=2)
-        except Exception as exc:
-            log.debug("[tts] hook %s failed: %s", name, exc)
 
-    threading.Thread(target=_send, name=f"tts-hook-{name}", daemon=True).start()
+    One sender thread delivers calls in the order they were fired: on_speaking
+    must reach the card before the on_idle ending the same utterance, even for
+    a one-frame utterance. Each call still has its own 2 s timeout; the next
+    hook waits behind it at most that long.
+    """
+    global _HOOK_SENDER
+    with _HOOK_SENDER_LOCK:
+        if _HOOK_SENDER is None or not _HOOK_SENDER.is_alive():
+            _HOOK_SENDER = threading.Thread(
+                target=_hook_sender, name="tts-hooks", daemon=True)
+            _HOOK_SENDER.start()
+    _HOOK_QUEUE.put((name, params))
 
 
 def utterance_error(item) -> bool:
@@ -1689,6 +1712,10 @@ class _TTSNode(Node):
             # would wedge that thread forever. Bound before the try so the
             # finally can always reach it.
             utterance_abort = threading.Event()
+            # Whether on_speaking was fired for this utterance; the exception
+            # path closes the pair with on_idle so a card bound to it does not
+            # stay in the talking state after a mid-utterance failure.
+            speaking_notified = False
             try:
                 t_start = _time.monotonic()
                 t_start_wall = _time.time()  # wall-clock for perf span
@@ -1710,7 +1737,7 @@ class _TTSNode(Node):
 
                 def emit(frame: bytes) -> None:
                     """Pace and publish one frame; latches the clock on the first."""
-                    nonlocal t0, t0_wall
+                    nonlocal t0, t0_wall, speaking_notified
                     if t0 is None:
                         # Backdate by the frames already in the prebuffer so all
                         # of them are due in the past and go out in one burst —
@@ -1719,6 +1746,7 @@ class _TTSNode(Node):
                         t0 = now - max(0, len(prebuf) - 1) * FRAME_INTERVAL_S
                         t0_wall = _time.time()
                         fire_hook("on_speaking", {"error": True} if _error else None)
+                        speaking_notified = True
                     target = t0 + frames_sent * FRAME_INTERVAL_S
                     now = _time.monotonic()
                     if now < target:
@@ -1872,10 +1900,13 @@ class _TTSNode(Node):
                 # and a face card bound to on_idle must not stick on the talking
                 # face after a topic-driven utterance.
                 fire_hook("on_idle")
+                speaking_notified = False
                 if _action_id:
                     _complete_action(_action_id, text, frames_sent, was_interrupted)
             except Exception as e:
                 log.error(f"[tts] synthesis error: {e}", exc_info=True)
+                if speaking_notified:
+                    fire_hook("on_idle")
                 _complete_action(_action_id, text, 0, interrupted=True)
                 self._publish_eof()
             finally:

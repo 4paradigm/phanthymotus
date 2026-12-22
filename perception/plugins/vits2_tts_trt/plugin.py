@@ -455,6 +455,10 @@ class _Vits2TTSNode(Node):
             # deadlock every later utterance. Bound before the try so the
             # finally can always reach it.
             utterance_abort = threading.Event()
+            # Whether on_speaking was fired for this utterance; the exception
+            # path closes the pair with on_idle so a card bound to it does not
+            # stay in the talking state after a mid-utterance failure.
+            speaking_notified = False
             try:
                 task_started = time.monotonic()
                 first_published_at = None
@@ -477,7 +481,7 @@ class _Vits2TTSNode(Node):
                     nonlocal started, frames_sent, first_published_at, total_bytes
                     nonlocal last_published_at, max_frame_gap, burst_frames
                     nonlocal subscriber_wait_seconds, subscriber_settle_seconds
-                    nonlocal subscriber_count
+                    nonlocal subscriber_count, speaking_notified
                     if self._utterance_cancelled():
                         return False
                     now = time.monotonic()
@@ -508,6 +512,7 @@ class _Vits2TTSNode(Node):
                         # cards bound to on_speaking (A3 face, R1/G1 LEDs,
                         # Tianyi light) never heard this engine speak at all.
                         fire_hook("on_speaking", {"error": True} if error_flag else None)
+                        speaking_notified = True
                     if frame_interval:
                         target = started + frames_sent * frame_interval
                         delay = target - now
@@ -669,6 +674,7 @@ class _Vits2TTSNode(Node):
                 # (see plugins/tts.py): a topic-driven utterance has no action_id
                 # but must still tell the bound card that speech ended.
                 fire_hook("on_idle")
+                speaking_notified = False
                 _complete_action(action_id, text, frames_sent, interrupted)
                 if interrupted:
                     log.info(
@@ -681,6 +687,8 @@ class _Vits2TTSNode(Node):
                 # interrupt() and drop the signal for the utterance that follows.
             except Exception:
                 log.exception("[vits2_tts_trt] synthesis failed")
+                if speaking_notified:
+                    fire_hook("on_idle")
                 _complete_action(action_id, text, 0, interrupted=True)
             finally:
                 if not eof_published:
