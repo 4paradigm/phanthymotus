@@ -1393,6 +1393,8 @@ class ArmNaviPlugin:
                     return self._error(f"配置项 {key} 必须为正数，收到 {value!r}")
                 if key in nonneg_cfg_keys and val < 0:
                     return self._error(f"配置项 {key} 不能为负数，收到 {value!r}")
+                if key == "min_table_z_m" and not (-1.5 <= float(val) <= 2.0):
+                    return self._error(f"配置项 min_table_z_m 超出合理范围 [-1.5, 2.0]，收到 {value!r}")
                 pending_cfg[key] = val
         except (ValueError, TypeError, profile_mod.ProfileError, camera_mod.CameraGeometryError) as exc:
             return self._error(str(exc))
@@ -1946,12 +1948,14 @@ class ArmNaviPlugin:
             clear_r = max(0.085, 0.60 * max(float(tgt_ext[0]), float(tgt_ext[1])) + 0.03)
 
         # Sample non-target VOP objects inside workspace as semantic obstacles.
-        # Ignore surfaces/furniture and any robot/arm/hand labels so VOP never turns the
-        # robot's own approaching arm ("robot arm", "quadruped robot", "hand") into an obstacle.
-        _IGNORED_VOP_SUBSTRINGS = (
-            "robot", "arm", "hand", "finger", "wrist", "gripper", "claw", "manipulator", "glove",
+        # Match whole tokens (not substrings) so robot/surface labels ("robot arm", "hand",
+        # "table", "wall") are ignored without dropping "alarm clock", "handbag", or "wallet".
+        _IGNORED_VOP_TOKENS = {
+            "robot", "arm", "arms", "hand", "hands", "finger", "fingers", "wrist",
+            "gripper", "claw", "manipulator", "glove",
             "table", "desk", "counter", "surface", "floor", "wall",
-        )
+        }
+        import re as _re
         vop_obs: list[tuple[np.ndarray, float, str]] = []
         if objects and isinstance(objects.get("objects"), list):
             wanted = (target or "").strip().lower()
@@ -1963,7 +1967,8 @@ class ArmNaviPlugin:
                     continue
                 name = str(obj.get("name") or "").strip()
                 low_name = name.lower()
-                if any(kw in low_name for kw in _IGNORED_VOP_SUBSTRINGS):
+                tokens = {tok for tok in _re.split(r"[\s_\-/]+", low_name) if tok}
+                if tokens & _IGNORED_VOP_TOKENS:
                     continue
                 if wanted and (
                     policy_mod.object_key(obj).lower() == wanted

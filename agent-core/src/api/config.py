@@ -1130,7 +1130,7 @@ async def _do_start_project_impl():
                 MCPCallRequest(tool=tool_name, arguments={
                     'action': 'info', 'instance_id': target_cid,
                 }),
-                timeout_s=5.0,
+                timeout_s=2.0,
             )
             data = payload_of(info_res) or {}
         except Exception:
@@ -1179,10 +1179,15 @@ async def _do_start_project_impl():
             c.get('toCardId') for c in connections
             if str(c.get('format') or '') == 'control/grasp' and c.get('toCardId')
         }
-        for c in cards:
-            cid = c.get('id', '')
-            if cid and cid != card_id and (cid not in wired_card_ids or cid in grasp_targets) and cid not in resolved_info:
-                await _probe_card_info(cid)
+        to_probe = [
+            c.get('id', '') for c in cards
+            if c.get('id') and c.get('id') != card_id
+            and (c.get('id') not in wired_card_ids or c.get('id') in grasp_targets)
+            and c.get('id') not in resolved_info
+            and c.get('id') not in standalone_info_cache
+        ]
+        if to_probe:
+            await asyncio.gather(*(_probe_card_info(cid) for cid in to_probe))
 
         seen_cids: set[str] = set()
         found: list[tuple[str, dict]] = []

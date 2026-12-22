@@ -521,10 +521,6 @@ def arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float]
     return config.shoulder_origin, config.max_reach_m
 
 
-# Backwards-compatible alias
-_arm_reach_spec = arm_reach_spec
-
-
 def _min_clearance_z(tcp_pose: tuple[float, ...], profile: EEFProfile) -> float:
     tcp_z = float(tcp_pose[2])
     R_tcp = quat_to_matrix(tcp_pose[3:7])
@@ -818,7 +814,7 @@ def compute_approach_tcp_pose(
     arm: str = "",
 ) -> tuple[tuple[float, ...], tuple[float, float, float]]:
     """Compute the pre-grasp TCP pose in `base_link` and the unit approach direction."""
-    sh, _ = _arm_reach_spec(config, arm)
+    sh, _ = arm_reach_spec(config, arm)
     approach_dir = compute_approach_direction(
         approach_mode=profile.approach_mode,
         target_pos_base=target_pos_base,
