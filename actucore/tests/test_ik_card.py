@@ -1007,3 +1007,49 @@ def test_workspace_summary_cache_ignores_unrelated_full_body_joints_and_pose_sta
     assert len(sent) == 1
     assert "pose" in sent[0] and "workspace" in sent[0]
     assert sample_calls[0] == 0
+
+
+def test_stream_tracker_escapes_straight_arm_asymmetric_elbow_limit():
+    """A humanoid arm starting fully extended (q=0) with an anatomical elbow offset and
+    asymmetric limit [-150 deg, +15 deg] must escape smoothly via rate-limited interior
+    recovery instead of jamming against the +15 deg hyper-extension stop."""
+    from plugins.ik.solver import IKSolver
+    from plugins.ik.trajectory import StreamTracker
+
+    offset_urdf = """<?xml version="1.0"?>
+    <robot name="cad_arm_test">
+      <link name="torso_link"/>
+      <link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/>
+      <link name="l5"/><link name="l6"/><link name="l7"/><link name="palm"/>
+      <joint name="j1" type="revolute"><parent link="torso_link"/><child link="l1"/>
+        <origin xyz="0 -0.145 -0.02" rpy="-0.087266 0 0"/><axis xyz="0 1 0"/><limit lower="-2.967" upper="2.967"/></joint>
+      <joint name="j2" type="revolute"><parent link="l1"/><child link="l2"/>
+        <origin xyz="0 -0.068 0"/><axis xyz="1 0 0"/><limit lower="-2.618" upper="0.262"/></joint>
+      <joint name="j3" type="revolute"><parent link="l2"/><child link="l3"/>
+        <origin xyz="0 0 -0.1025"/><axis xyz="0 0 1"/><limit lower="-2.967" upper="2.967"/></joint>
+      <joint name="j4" type="revolute"><parent link="l3"/><child link="l4"/>
+        <origin xyz="0.02 0 -0.1975"/><axis xyz="0 1 0"/><limit lower="-2.618" upper="0.262"/></joint>
+      <joint name="j5" type="revolute"><parent link="l4"/><child link="l5"/>
+        <origin xyz="-0.02 0 -0.0543"/><axis xyz="0 0 1"/><limit lower="-2.967" upper="2.967"/></joint>
+      <joint name="j6" type="revolute"><parent link="l5"/><child link="l6"/>
+        <origin xyz="0 -0.002 -0.1887"/><axis xyz="0 1 0"/><limit lower="-0.785" upper="1.047"/></joint>
+      <joint name="j7" type="revolute"><parent link="l6"/><child link="l7"/>
+        <origin xyz="0 0 -0.020"/><axis xyz="1 0 0"/><limit lower="-1.309" upper="1.658"/></joint>
+      <joint name="j_palm" type="fixed"><parent link="l7"/><child link="palm"/>
+        <origin xyz="0 0 -0.0848" rpy="0 0 1.570796"/></joint>
+    </robot>"""
+    solver = IKSolver(urdf_xml=offset_urdf, base_link="torso_link", tip_link="palm", joint_names=[f"j{i}" for i in range(1, 8)])
+    tracker = StreamTracker(solver, max_pos_step=0.015, max_rot_step=0.15, max_joint_jump=0.35, max_delta_per_step=[0.014] * 7)
+    q = [0.0] * 7
+    p0 = solver.forward(q)
+    # Step 2 cm upward/outward from straight-down q=0 (previously jammed at j4 = +15 deg)
+    target = (p0[0] + 0.01, p0[1] - 0.01, p0[2] + 0.025, *p0[3:7])
+    for _ in range(60):
+        res, reason = tracker.step(target, q)
+        assert res is not None, reason
+        assert max(abs(a - b) for a, b in zip(res, q)) <= 0.014 + 1e-6
+        q = list(res)
+    # Elbow flexed smoothly into negative interior (NOT stuck at +15 deg!)
+    assert q[3] < -0.2
+    end_p = solver.forward(q)
+    assert math.dist(end_p[:3], target[:3]) < 0.003

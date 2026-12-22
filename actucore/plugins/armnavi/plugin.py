@@ -1804,9 +1804,12 @@ class ArmNaviPlugin:
             extr_recv_ms = self._extrinsics_recv_ms
             dynamic_mount = bool(self._dynamic_mount_topic)
 
-        has_extr = extr is not None
-        if not has_extr or intr is None:
+        if intr is None:
             return None, now_ms, False
+        if extr is None:
+            # When a dynamic camera_mount topic is configured, hold in `BLIND` until
+            # the first mount sample arrives rather than permanently failing on tick 1.
+            return None, now_ms, bool(dynamic_mount)
 
         max_age = self._config.max_obs_age_ms
         # When dynamic camera_mount is active (pan-tilt head), hold still (`BLIND`,

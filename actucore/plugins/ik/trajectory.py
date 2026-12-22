@@ -593,6 +593,7 @@ class StreamTracker:
         q = seed
         stream_pos_tol = max(float(self._solver.position_tolerance), 0.003)
         stream_rot_tol = max(float(self._solver.rotation_tolerance), 0.025)
+        solve_failed_reason = ""
         for sub_pose in sub_poses:
             res = self._solver.solve(
                 sub_pose, q,
@@ -612,16 +613,54 @@ class StreamTracker:
                 res.converged
                 or (res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol)
             ):
-                return None, (
+                solve_failed_reason = (
                     f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
                     f"姿态残差 {res.rotation_error_rad:.4f} rad）"
                 )
+                break
             jump = _max_abs_diff(res.joints, q)
             if jump > self._max_joint_jump:
-                return None, (
+                solve_failed_reason = (
                     f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
                 )
+                break
             q = res.joints
+
+        if solve_failed_reason:
+            # Singularity / asymmetric-limit escape for rate-limited streaming mode:
+            # When an arm starts fully extended (e.g. hanging straight down with elbow near
+            # its hyper-extension stop), local DLS can get trapped against the stop or hit the
+            # sqrt(dr) elbow-bend singularity. Only when `self._max_delta` is active (so every
+            # emitted tick is strictly rate-clamped and checked by `accept_fn`), retry from a
+            # gentle nudge toward the URDF joint-limit midpoint `q_mid` (bounded <= 1.2 rad
+            # to reject 180° branch flips).
+            recovered = False
+            if self._max_delta is not None:
+                lo = np.where(np.isfinite(self._solver.lower), self._solver.lower, -math.pi)
+                hi = np.where(np.isfinite(self._solver.upper), self._solver.upper, math.pi)
+                q_mid = 0.5 * (lo + hi)
+                seed_arr = np.array(seed, dtype=np.float64)
+                q_mid_t = tuple(float(v) for v in q_mid)
+                for frac in (0.15, 0.30):
+                    q_seed = tuple(float(v) for v in (seed_arr + frac * (q_mid - seed_arr)))
+                    alt = self._solver.solve(
+                        target,
+                        q_seed,
+                        extra_joints=extra_joints,
+                        q_nominal=q_mid_t,
+                    )
+                    if not (
+                        alt.converged
+                        or (alt.position_error_m <= stream_pos_tol and alt.rotation_error_rad <= stream_rot_tol)
+                    ):
+                        continue
+                    if _max_abs_diff(alt.joints, seed) > 1.2:
+                        continue
+                    q = alt.joints
+                    recovered = True
+                    break
+            if not recovered:
+                return None, solve_failed_reason
 
         # 按单拍最大允许步长做**等比例**速率限幅，对齐下游 ControlSink：
         # 绝不能逐关节独立 np.clip——肩关节力臂是肘关节的 2 倍以上，独立截断会破坏

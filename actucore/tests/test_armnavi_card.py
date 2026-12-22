@@ -1188,3 +1188,57 @@ def test_actucore_config_yaml_armnavi_defaults_match_policy_config():
         if key in yaml_armnavi and yaml_armnavi[key] != dc_val:
             mismatches[key] = (yaml_armnavi[key], dc_val)
     assert mismatches == {}, f"config.yaml drifted from policy.Config: {mismatches}"
+
+
+def test_dynamic_mount_waits_blind_before_first_packet_instead_of_failing():
+    """Starting approach/pick right after start() before the first dynamic camera_mount
+    sample arrives must hold in BLIND instead of permanently failing on tick 1."""
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.2, -0.8, -0.7, -1, -1, -1, -1],
+            "upper": [0.9, 0.8, 0.6, 1, 1, 1, 1],
+            "max_velocity": [0.15, 0.15, 0.15, 0.8, 0.8, 0.8, 0.8],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+    }
+    cam_info = {
+        "/cam/depth": {
+            "schema": "motus.camera/1",
+            "width": 640,
+            "height": 480,
+            "K": [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+            "vendor": {
+                "mounts": [{
+                    "schema": "motus.camera_mount/1",
+                    "mode": "dynamic",
+                    "length_unit": "m",
+                    "transform_direction": "body_from_camera",
+                    "parent_frame": "torso_link",
+                    "topic": "/cam/torso_mount",
+                    "accuracy_validated": False,
+                }]
+            },
+        }
+    }
+    card = ArmNaviPlugin({}, executor=None)
+    assert card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+    })["state"] == "running"
+    now_ms = int(time.time() * 1000)
+    card.ingest_json({
+        "arm": "arm_r", "frame": "torso_link",
+        "pose": [0.1, -0.25, -0.5, 0.0, 0.0, 0.0, 1.0], "stamp_ms": now_ms,
+    }, now_ms=now_ms)
+    assert card.dispatch("armnavi", {"action": "approach", "target": "bottle"})["state"] == "running"
+    # Tick BEFORE any dynamic mount sample arrives -> must hold in BLIND, NOT FAILED!
+    cmd, dec = card.next_command(now_ms=now_ms + 50, dt=0.05)
+    assert cmd is None
+    assert dec.status == "blind", dec
+    assert card._state.failed_reason == ""

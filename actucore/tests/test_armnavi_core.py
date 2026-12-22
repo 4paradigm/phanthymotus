@@ -563,3 +563,34 @@ def test_close_range_arm_occlusion_uses_terminal_lock_to_complete_approach():
     assert dec.handoff is not None
 
 
+def test_unreachable_target_fails_immediately_before_pre_lift():
+    """An out-of-reach target must fail closed BEFORE entering pre_lift (zero wasted arm lift)."""
+    prof = Prof.parse_profile({
+        "name": "dexterous_hand",
+        "tcp_offset": [0.03, 0.0, -0.115, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "standoff_m": 0.16,
+        "finger_length_m": 0.095,
+    })
+    cfg = P.Config(
+        min_table_z_m=-0.75,
+        confirm_hits=1,
+        confirm_window=1,
+        arm_workspaces={"arm_r": {"shoulder_origin": (0.0, -0.145, -0.02), "max_reach_m": 0.72}},
+    )
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        arm="arm_r",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    live_flange = (0.0, -0.27, -0.66, 0.0, 0.0, 0.7071, 0.7071)
+    obs = Observation3D(position_base=np.array([1.05, 0.0, -0.35]), depth_m=1.1, extent_m=(0.06, 0.2), confidence=0.9)
+    dec = P.step(candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+    assert dec.status == P.FAILED
+    assert dec.flange_pose is None
+    assert st.pre_lift_flange is None
+    assert "超出机械臂最大可达半径" in dec.reason
+
+

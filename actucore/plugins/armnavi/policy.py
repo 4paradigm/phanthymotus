@@ -1247,18 +1247,23 @@ def step(
     state.tracker.update(candidates_3d, dt)
 
     # Refresh close-range terminal lock whenever the target is live-confirmed and
-    # the TCP is within the eye-to-hand arm-occlusion neighborhood.
+    # the TCP is within the eye-to-hand arm-occlusion neighborhood. Clear the lock
+    # if the live-confirmed target moves outside the neighborhood so a moved object
+    # never coasts blindly to an old spot.
     if state.tracker.is_live_confirmed and state.tracker.position is not None:
         tcp_to_target = float(
             np.linalg.norm(np.array(live_tcp[:3], dtype=np.float64) - state.tracker.position)
         )
-        if tcp_to_target <= float(state.profile.standoff_m) + 0.25:
+        if tcp_to_target <= float(state.profile.standoff_m) + 0.20:
             state.terminal_lock_pos = (
                 float(state.tracker.position[0]),
                 float(state.tracker.position[1]),
                 float(state.tracker.position[2]),
             )
             state.terminal_lock_extent = state.tracker.extent_m
+        elif tcp_to_target > float(state.profile.standoff_m) + 0.25:
+            state.terminal_lock_pos = None
+            state.terminal_lock_extent = None
 
     using_terminal_lock = False
     if not state.tracker.is_drivable:
@@ -1303,6 +1308,28 @@ def step(
     # table front edge when available) and lift above target/table height, then glide forward.
     horiz_dist = math.hypot(approach_tcp[0] - live_tcp[0], approach_tcp[1] - live_tcp[1])
     approach_flange = tcp_to_flange(approach_tcp, state.profile.tcp_offset)
+    # Fail closed BEFORE lifting the arm if the final standoff pose itself is unreachable
+    # or violates workspace/table bounds (avoids lifting the arm for seconds only to abort).
+    final_violation = _check_pose_safety(
+        approach_tcp,
+        approach_flange,
+        state.profile,
+        config,
+        arm=state.arm,
+        allow_table_z_recovery_from=live_tcp,
+        scene=scene,
+        check_obstacles=False,
+    )
+    if final_violation:
+        state.failed_reason = final_violation
+        state.phase = FAILED
+        return Decision(
+            flange_pose=None,
+            status=FAILED,
+            reason=final_violation,
+            tcp_pose_goal=approach_tcp,
+            target_pos_base=target_tuple,
+        )
     tbl = scene.table if (config.auto_table_avoidance and scene is not None) else None
     if not state.pre_lift_done:
         if state.pre_lift_flange is None:
