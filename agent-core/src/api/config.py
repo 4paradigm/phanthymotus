@@ -664,7 +664,8 @@ async def _do_start_project_impl():
                                  control_interface: dict = None,
                                  control_interfaces: dict = None,
                                  camera_info: dict = None,
-                                 scan_info: dict = None):
+                                 scan_info: dict = None,
+                                 eef_profile: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -726,6 +727,10 @@ async def _do_start_project_impl():
             # cards, keyed by topic, so binary `sensor/pointcloud` consumers can
             # verify and transform points into `base_link`.
             args['scan_info'] = scan_info
+        if eef_profile:
+            # End-effector geometry & approach declaration (`motus.eef_profile/1`)
+            # emitted by an attached hand/gripper driver card on the canvas.
+            args['eef_profile'] = eef_profile
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -995,6 +1000,33 @@ async def _do_start_project_impl():
                 out[conn_topic] = decl
         return out
 
+    def _canvas_eef_profile(card_id: str) -> dict:
+        """End-effector profile (`motus.eef_profile/1`) declared by an upstream or peer hand card.
+
+        1. Direct inbound connections take priority.
+        2. For cards participating in a `control/eef` link (e.g. `armnavi` or `ik`),
+           fall back to a single unambiguous `eef_profile` declared by a standalone
+           hand/gripper card already started on the canvas — hand drivers have no
+           topic wire into `armnavi`/`ik`, yet own the geometry of the attached hand.
+        """
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            prof = (resolved_info.get(conn.get('fromCardId')) or {}).get('eef_profile')
+            if isinstance(prof, dict) and prof:
+                return prof
+        uses_eef = any(
+            (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
+            and str(c.get('format') or '') == 'control/eef'
+            for c in connections
+        )
+        if not uses_eef:
+            return {}
+        found = [
+            info.get('eef_profile')
+            for cid, info in resolved_info.items()
+            if cid != card_id and isinstance((info or {}).get('eef_profile'), dict) and info.get('eef_profile')
+        ]
+        return found[0] if len(found) == 1 else {}
+
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
@@ -1135,7 +1167,8 @@ async def _do_start_project_impl():
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')),
-                                 scan_info=_upstream_scan_info(card.get('id', '')))
+                                 scan_info=_upstream_scan_info(card.get('id', '')),
+                                 eef_profile=_canvas_eef_profile(card.get('id', '')))
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:

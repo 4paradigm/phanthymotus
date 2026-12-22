@@ -255,6 +255,7 @@ class IKPlugin:
         self._joint_state_ms = 0
         self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
+        self._stream_eef_arm: str = ""
         self._stream_eef_ms = 0
         self._stream_eef_seq = 0
         self._last_stream_eef_seq = 0
@@ -588,16 +589,6 @@ class IKPlugin:
             if urdf_for_col is None and urdf_path:
                 with open(urdf_path, "r", encoding="utf-8") as fh:
                     urdf_for_col = fh.read()
-            collision_checker = (
-                SelfCollisionChecker(
-                    urdf_for_col,
-                    arm_link_radius_m=float(self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)),
-                    body_link_radius_m=float(self._cfg.get("body_link_radius_m", DEFAULT_BODY_LINK_RADIUS_M)),
-                    safety_margin_m=float(self._cfg.get("collision_margin_m", DEFAULT_SAFETY_MARGIN_M)),
-                )
-                if urdf_for_col and bool(self._cfg.get("self_collision_check", True))
-                else None
-            )
             solvers: dict[str, IKSolver] = {}
             trackers: dict[str, StreamTracker] = {}
             slices_map: dict[str, dict] = {}
@@ -629,6 +620,18 @@ class IKPlugin:
                     max_delta_per_step=sl["max_delta"],
                     anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
                 )
+            tool_envelopes = self._resolve_tool_envelopes(solvers, args.get("eef_profile"))
+            collision_checker = (
+                SelfCollisionChecker(
+                    urdf_for_col,
+                    arm_link_radius_m=float(self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)),
+                    body_link_radius_m=float(self._cfg.get("body_link_radius_m", DEFAULT_BODY_LINK_RADIUS_M)),
+                    safety_margin_m=float(self._cfg.get("collision_margin_m", DEFAULT_SAFETY_MARGIN_M)),
+                    tool_envelopes=tool_envelopes,
+                )
+                if urdf_for_col and bool(self._cfg.get("self_collision_check", True))
+                else None
+            )
         except KinematicsError as exc:
             self._descriptor = prev_descriptor
             return self._error(f"初始化 IK 求解器失败：{exc}")
@@ -784,7 +787,8 @@ class IKPlugin:
             "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
             "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
             "damping", "damping_singular", "nullspace_gain", "max_iterations",
-            "anchor_drift_rad", "resource",
+            "anchor_drift_rad", "resource", "tool_tcp_offset", "tool_envelope_radius_m",
+            "tool_envelopes",
         }
         with self._lock:
             for k, v in args.items():
@@ -873,6 +877,109 @@ class IKPlugin:
             "stamp_ms": stamp_ms,
         }
 
+    def _resolve_tool_envelopes(self, solvers: dict[str, IKSolver], eef_profile=None) -> list[dict]:
+        """将配置或画布传来的末端包络转成 SelfCollisionChecker 的胶囊体列表。"""
+        out: list[dict] = []
+        raw_list = self._cfg.get("tool_envelopes")
+        if isinstance(raw_list, list):
+            out.extend(item for item in raw_list if isinstance(item, dict))
+
+        tcp_offset = self._cfg.get("tool_tcp_offset")
+        radius_m = self._cfg.get("tool_envelope_radius_m")
+        if tcp_offset is None and isinstance(eef_profile, dict):
+            tcp_offset = eef_profile.get("tcp_offset")
+            if radius_m is None:
+                radius_m = eef_profile.get("envelope_radius_m")
+        if isinstance(tcp_offset, (list, tuple)) and len(tcp_offset) >= 3:
+            rad = float(radius_m) if radius_m is not None else float(
+                self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)
+            )
+            for arm_name, solver in solvers.items():
+                out.append({
+                    "link": solver.tip_link,
+                    "tcp_offset": list(tcp_offset[:3]),
+                    "radius_m": rad,
+                    "label": f"{arm_name}:tool",
+                })
+        return out
+
+    def _upstream_control_interface(self, solver: IKSolver | None, solvers_copy: dict[str, IKSolver]) -> dict:
+        """面向画布上游（如 armnavi / vla）声明本卡片接受的 control/eef 动作空间。
+
+        必须在卡片尚未 start 时也能回答（agent-core 在启动上游卡片前就会调 info()
+        拿下游 control_interface 做协商）。启动后会用实测 URDF 工作空间与帧名刷新。
+        """
+        rate_hz = float(self._rate_hz or self._cfg.get("rate_hz") or 30.0)
+        desc_rate = (self._descriptor.get("rate") or {}) if isinstance(self._descriptor, dict) else {}
+        max_hz = float(desc_rate.get("max_hz") or max(rate_hz, 50.0))
+        watchdog_ms = int(desc_rate.get("watchdog_ms") or max(200, int(round(self._ttl_ms or 200))))
+        max_obs_age_ms = int(desc_rate.get("max_obs_age_ms") or 300)
+
+        max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
+        max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
+        max_lin_vel = max(0.05, max_pos_step * rate_hz)
+        max_ang_vel = max(0.1, max_rot_step * rate_hz)
+
+        workspace = solver.workspace_summary() if solver is not None else None
+        per_arm_workspaces = {
+            name: s.workspace_summary() for name, s in solvers_copy.items()
+        } if solvers_copy else {}
+        all_bounds = [
+            ws.get("reachable_bounds_m")
+            for ws in (list(per_arm_workspaces.values()) or ([workspace] if workspace else []))
+            if isinstance(ws, dict) and isinstance(ws.get("reachable_bounds_m"), dict)
+            and all(k in ws["reachable_bounds_m"] for k in ("x", "y", "z"))
+        ]
+        if all_bounds:
+            # 留出适当安全余量，多臂时取全部臂的并集包络（避免左臂范围挡住右臂指令）
+            pad = 0.25
+            lo_xyz = [min(float(b[k][0]) for b in all_bounds) - pad for k in ("x", "y", "z")]
+            hi_xyz = [max(float(b[k][1]) for b in all_bounds) + pad for k in ("x", "y", "z")]
+        else:
+            lo_xyz = [-2.0, -2.0, -2.0]
+            hi_xyz = [2.0, 2.0, 2.0]
+
+        base_link = (
+            solver.base_link
+            if solver is not None
+            else str(self._cfg.get("base_link") or (self._descriptor.get("frame") if isinstance(self._descriptor, dict) else "") or "base_link")
+        )
+        descriptor: dict = {
+            "control_interface": "motus.control/1",
+            "mode": "eef_pose",
+            "dof": 7,
+            "joint_names": ["eef_x", "eef_y", "eef_z", "eef_qx", "eef_qy", "eef_qz", "eef_qw"],
+            "units": {"length": "m", "rotation": "quat_xyzw", "time": "s"},
+            "limits": {
+                "lower": lo_xyz + [-1.0, -1.0, -1.0, -1.0],
+                "upper": hi_xyz + [1.0, 1.0, 1.0, 1.0],
+                "max_velocity": [max_lin_vel] * 3 + [max_ang_vel] * 4,
+                "max_delta_per_step": [max_pos_step] * 3 + [max_rot_step] * 4,
+            },
+            "frame": base_link,
+            "rate": {
+                "max_hz": max_hz,
+                "expected_hz": rate_hz,
+                "watchdog_ms": watchdog_ms,
+                "max_obs_age_ms": max_obs_age_ms,
+            },
+            "force_torque": None,
+        }
+        if solvers_copy:
+            descriptor["arms"] = {
+                name: {
+                    "tip_link": s.tip_link,
+                    "base_link": s.base_link,
+                    "workspace": per_arm_workspaces.get(name),
+                }
+                for name, s in solvers_copy.items()
+            }
+            if solver is not None:
+                descriptor["end_effector"] = {"tip_link": solver.tip_link}
+        if workspace is not None:
+            descriptor["workspace"] = workspace
+        return descriptor
+
     def _info(self) -> dict:
         with self._lock:
             solver = self._solver
@@ -882,6 +989,11 @@ class IKPlugin:
                 "state": "running" if self._running else "idle",
                 "topic": self._topic,
                 "pose_topic": self._pose_topic,
+                "topic_out": [
+                    {"topic": self._topic, "format": "control/joint"},
+                    {"topic": self._pose_topic, "format": "data/json"},
+                ],
+                "control_interface": self._upstream_control_interface(solver, solvers_copy),
                 "rate_hz": self._rate_hz,
                 "ttl_ms": self._ttl_ms,
                 "published": self._published,
@@ -1487,8 +1599,10 @@ class IKPlugin:
                         self._last_reject_reason = str(exc)
                     return
                 stamp_ms = int(payload.get("obs_stamp_ms") or payload.get("stamp_ms") or now_ms)
+                target_arm = str(payload.get("arm") or "").strip()
                 with self._obs_lock:
                     self._stream_eef_pose = pose
+                    self._stream_eef_arm = target_arm
                     self._stream_eef_ms = stamp_ms
                     self._stream_eef_seq += 1
             return
@@ -1632,15 +1746,37 @@ class IKPlugin:
                     and self._stream_eef_seq != self._last_stream_eef_seq
                 )
                 target_pose = self._stream_eef_pose if has_new else None
+                requested_arm = self._stream_eef_arm if has_new else ""
                 eef_ms = self._stream_eef_ms
                 eef_seq = self._stream_eef_seq
                 live_state = list(self._joint_state) if self._joint_state is not None else None
 
-            if target_pose is None or self._tracker is None or self._solver is None:
+            if target_pose is None or not self._solvers:
                 return None
 
-            offset = int(self._arm_slice.get("offset", 0))
-            count = int(self._arm_slice.get("count", self._solver.dof))
+            arm_name = self._default_arm
+            if requested_arm:
+                if requested_arm in self._solvers:
+                    arm_name = requested_arm
+                else:
+                    aliased = self._match_arm_alias(requested_arm, list(self._solvers))
+                    if aliased is not None:
+                        arm_name = aliased
+                    else:
+                        with self._obs_lock:
+                            self._last_stream_eef_seq = eef_seq
+                        with self._lock:
+                            self._reject_count += 1
+                            self._last_reject_reason = f"在线流指定了未知臂段 {requested_arm!r}"
+                        return None
+            solver = self._solvers.get(arm_name)
+            tracker = self._trackers.get(arm_name)
+            arm_slice = self._arm_slices.get(arm_name) or self._arm_slice
+            if solver is None or tracker is None:
+                return None
+
+            offset = int(arm_slice.get("offset", 0))
+            count = int(arm_slice.get("count", solver.dof))
             if live_state is None or len(live_state) < offset + count:
                 with self._lock:
                     self._reject_count += 1
@@ -1648,7 +1784,7 @@ class IKPlugin:
                 return None
 
             measured_arm = live_state[offset:offset + count]
-            solved, reason = self._tracker.step(target_pose, measured_arm)
+            solved, reason = tracker.step(target_pose, measured_arm)
             with self._obs_lock:
                 self._last_stream_eef_seq = eef_seq
             if solved is None:
@@ -1657,14 +1793,14 @@ class IKPlugin:
                     self._last_reject_reason = reason
                 return None
             if self._collision_checker is not None:
-                jmap = self._build_joint_map(self._default_arm, solved, solver=self._solver)
+                jmap = self._build_joint_map(arm_name, solved, solver=solver)
                 col = self._collision_checker.check(jmap)
                 if col.colliding:
                     with self._lock:
                         self._reject_count += 1
                         self._last_reject_reason = col.reason
                     return None
-            arm_updates[self._default_arm] = solved
+            arm_updates[arm_name] = solved
             obs_ms = eef_ms or now_ms
 
         full_values = self._assemble_full_command(arm_updates)
@@ -1694,11 +1830,23 @@ class IKPlugin:
         if self._last_pose_pub_mono and (now - self._last_pose_pub_mono) < (1.0 / self._pose_rate_hz):
             return
         try:
-            data = self._current_pose_payload(solver)
+            data = self._current_pose_payload(solver, arm_slice=self._arm_slices.get(self._default_arm))
         except KinematicsError:
             return
         if data is None:
             return
+        data["arm"] = self._default_arm
+        if len(self._solvers) > 1:
+            arms_data = {}
+            for name, s in self._solvers.items():
+                try:
+                    p = self._current_pose_payload(s, arm_slice=self._arm_slices.get(name))
+                except KinematicsError:
+                    p = None
+                if p is not None:
+                    arms_data[name] = p
+            if arms_data:
+                data["arms"] = arms_data
         from std_msgs.msg import String
 
         msg = String()

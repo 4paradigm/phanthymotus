@@ -1,0 +1,379 @@
+"""Unit tests for pure ROS-free `armnavi` modules: geometry, profile, camera, depth, track, policy."""
+
+from __future__ import annotations
+
+import math
+import zlib
+
+import numpy as np
+import pytest
+
+from plugins.armnavi import camera as C
+from plugins.armnavi import depth as D
+from plugins.armnavi import geometry as G
+from plugins.armnavi import policy as P
+from plugins.armnavi import profile as Prof
+from plugins.armnavi.track import (
+    COASTING,
+    CONFIRMED,
+    LOST,
+    TENTATIVE,
+    Observation3D,
+    TargetTracker3D,
+    TrackerConfig,
+)
+
+
+def _encode_depth(depth_m: np.ndarray) -> bytes:
+    mm = np.where(np.isfinite(depth_m) & (depth_m > 0), np.round(depth_m * 1000.0), 0).astype("<u2")
+    return zlib.compress(mm.tobytes())
+
+
+# ── Geometry & Hand-Agnostic TCP Equivalence ─────────────────────────────────
+
+
+def test_tcp_flange_roundtrip_across_all_presets():
+    flange = (0.35, -0.12, 0.42, 0.0, 0.0, 0.0, 1.0)
+    for preset in Prof.PRESETS.values():
+        tcp = G.flange_to_tcp(flange, preset.tcp_offset)
+        back = G.tcp_to_flange(tcp, preset.tcp_offset)
+        pos_err, rot_err = G.pose_distance(flange, back)
+        assert pos_err < 1e-9
+        assert rot_err < 1e-9
+
+
+def test_different_hands_produce_different_flange_poses_but_identical_tcp_semantics():
+    """Core architecture invariant: parallel_gripper (top-down, 15cm axial) vs
+    dexterous_hand (side, palm-offset + 90deg rotated) produce completely different
+    flange poses for the SAME target object, yet both place their own functional
+    TCP at `target - standoff * approach_dir` with `+Z_tcp == approach_dir`."""
+    target = np.array([0.45, 0.05, 0.20], dtype=np.float64)
+    live_tcp = (0.25, 0.0, 0.35, 1.0, 0.0, 0.0, 0.0)
+    cfg = P.Config()
+
+    gripper = Prof.PRESETS["parallel_gripper"]
+    hand = Prof.PRESETS["dexterous_hand"]
+
+    tcp_g, dir_g = P.compute_approach_tcp_pose(target, live_tcp, gripper, cfg)
+    flange_g = G.tcp_to_flange(tcp_g, gripper.tcp_offset)
+
+    tcp_h, dir_h = P.compute_approach_tcp_pose(target, live_tcp, hand, cfg)
+    flange_h = G.tcp_to_flange(tcp_h, hand.tcp_offset)
+
+    # Flange poses genuinely differ in both position and orientation
+    flange_pos_diff, flange_rot_diff = G.pose_distance(flange_g, flange_h)
+    assert flange_pos_diff > 0.10
+    assert flange_rot_diff > 0.50
+
+    # Yet transforming each flange back to its own TCP satisfies the exact same contract
+    for flange, prof, expected_dir in ((flange_g, gripper, dir_g), (flange_h, hand, dir_h)):
+        recovered_tcp = G.flange_to_tcp(flange, prof.tcp_offset)
+        expected_pos = target - prof.standoff_m * np.array(expected_dir)
+        assert np.allclose(recovered_tcp[:3], expected_pos, atol=1e-6)
+        z_tcp = G.quat_to_matrix(recovered_tcp[3:7])[:, 2]
+        assert np.allclose(z_tcp, expected_dir, atol=1e-6)
+
+
+def test_profile_validation_rejects_bad_inputs():
+    with pytest.raises(Prof.ProfileError):
+        Prof.parse_profile("nonexistent_hand")
+    with pytest.raises(Prof.ProfileError):
+        Prof.parse_profile({"tcp_offset": [0, 0, 0.1, 0, 0, 0, 5.0]})
+    with pytest.raises(Prof.ProfileError):
+        Prof.parse_profile({"standoff_m": -0.05})
+    with pytest.raises(Prof.ProfileError):
+        Prof.parse_profile({"approach_mode": "custom"})  # missing approach_dir
+    with pytest.raises(Prof.ProfileError):
+        Prof.parse_profile({"envelope_radius_m": 0.0})
+
+    custom = Prof.parse_profile(
+        {
+            "schema": Prof.SCHEMA,
+            "name": "linkerhand_l20",
+            "preset": "dexterous_hand",
+            "standoff_m": 0.14,
+            "insert_depth_m": 0.10,
+        }
+    )
+    assert custom.name == "linkerhand_l20"
+    assert custom.approach_mode == "side"
+    assert custom.standoff_m == pytest.approx(0.14)
+    assert custom.insert_depth_m == pytest.approx(0.10)
+
+
+# ── Camera Intrinsics, Extrinsics & 3D Back-Projection ───────────────────────
+
+
+def test_camera_eye_to_hand_and_eye_in_hand_roundtrip():
+    decl = {
+        "schema": C.SCHEMA,
+        "topic": "/cam/depth",
+        "id": "realsense/d435/depth",
+        "width": 640,
+        "height": 480,
+        "K": [600.0, 0.0, 320.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0],
+        "extrinsics": {
+            "schema": C.EXTRINSICS_SCHEMA,
+            "mount": "eye_to_hand",
+            "parent_frame": "base_link",
+            "translation": [0.10, 0.0, 0.80],
+            # Optical +Z pointing straight down (-Z_base), +X right (+Y_base), +Y down (-X_base)
+            "matrix": [
+                [0.0, -1.0, 0.0, 0.40],
+                [-1.0, 0.0, 0.0, 0.05],
+                [0.0, 0.0, -1.0, 0.90],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            "source": "measured",
+        },
+    }
+    intr, notes = C.parse_intrinsics(decl)
+    assert not notes
+    extr, err = C.extract_declared_extrinsics(decl)
+    assert err == "" and extr is not None and extr.mount == "eye_to_hand"
+
+    # Centre pixel (0.5, 0.5) at depth 0.70m -> cam=(0, 0, 0.70) -> base=(0.40, 0.05, 0.20)
+    p_cam = C.pixel_norm_to_camera_3d(0.5, 0.5, 0.70, intr)
+    p_base = C.camera_to_base_3d(p_cam, extr)
+    assert np.allclose(p_base, [0.40, 0.05, 0.20], atol=1e-6)
+
+    proj = C.base_to_pixel(p_base, extr, intr)
+    assert proj is not None
+    assert proj[0] == pytest.approx(320.0, abs=1e-4)
+    assert proj[1] == pytest.approx(240.0, abs=1e-4)
+    assert proj[2] == pytest.approx(0.70, abs=1e-4)
+
+    # Eye-in-hand composes live flange pose
+    eih = C.parse_extrinsics({
+        "mount": "eye_in_hand",
+        "parent_frame": "ee_link",
+        "translation": [0.0, 0.0, 0.05],
+        "quaternion": [0.0, 0.0, 0.0, 1.0],
+    })
+    T_flange = G.pose_to_matrix((0.30, 0.10, 0.40, 0.0, 0.0, 0.0, 1.0))
+    p_base_eih = C.camera_to_base_3d([0.0, 0.0, 0.25], eih, flange_matrix_base=T_flange)
+    assert np.allclose(p_base_eih, [0.30, 0.10, 0.70], atol=1e-6)
+
+
+def test_camera_extrinsics_rejects_bad_rotation():
+    with pytest.raises(C.CameraGeometryError):
+        C.parse_extrinsics({
+            "mount": "eye_to_hand",
+            "parent_frame": "base_link",
+            "matrix": [[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        })
+
+
+# ── Depth Decoding & Target Sampling ─────────────────────────────────────────
+
+
+def test_depth_sample_target_ignores_background_corners_and_holes():
+    intr = C.Intrinsics(width=640, height=480, fx=600.0, fy=600.0, cx=320.0, cy=240.0, source="K")
+    depth = np.full((480, 640), 1.50, dtype=np.float32)  # far table/background
+    # Put an object at 0.65m inside central inner crop of box [0.4, 0.4, 0.6, 0.6]
+    depth[210:270, 280:360] = 0.65
+    # Punch some holes (0 -> NaN)
+    depth[210:225, 280:300] = np.nan
+    buf = _encode_depth(depth)
+    decoded = D.decode_zlib(buf)
+
+    sample = D.sample_target({"bbox_norm": [0.4, 0.4, 0.6, 0.6]}, decoded, intr)
+    assert sample is not None
+    assert sample.depth_m == pytest.approx(0.65, abs=0.005)
+    assert sample.extent_m[0] > 0.10 and sample.extent_m[1] > 0.08
+
+    # All-zero / NaN box returns None (never 0m!)
+    empty = np.full((480, 640), np.nan, dtype=np.float32)
+    assert D.sample_target({"bbox_norm": [0.4, 0.4, 0.6, 0.6]}, empty, intr) is None
+
+
+# ── 3D Tracker Lifecycle ─────────────────────────────────────────────────────
+
+
+def test_tracker_3d_lifecycle_confirm_gate_coast_and_lost():
+    tr = TargetTracker3D(TrackerConfig(confirm_hits=3, confirm_window=5, gate_radius_m=0.15, max_coast_s=0.5))
+    obs_true = Observation3D(
+        position_base=np.array([0.45, 0.05, 0.20]),
+        depth_m=0.70,
+        extent_m=(0.08, 0.10),
+        confidence=0.85,
+    )
+
+    # 1st and 2nd hit stay tentative (not drivable)
+    tr.update([obs_true], 0.1)
+    assert tr.state == TENTATIVE and not tr.is_drivable
+    tr.update([obs_true], 0.1)
+    assert tr.state == TENTATIVE and not tr.is_drivable
+
+    # 3rd hit confirms
+    tr.update([obs_true], 0.1)
+    assert tr.state == CONFIRMED and tr.is_live_confirmed
+
+    # Outlier jump 0.6m away is rejected -> coasts instead of jumping!
+    obs_jump = Observation3D(
+        position_base=np.array([1.05, 0.05, 0.20]),
+        depth_m=1.20,
+        extent_m=(0.08, 0.10),
+        confidence=0.95,
+    )
+    tr.update([obs_jump], 0.1)
+    assert tr.state == COASTING and tr.is_drivable and not tr.is_live_confirmed
+    assert np.allclose(tr.position, [0.45, 0.05, 0.20], atol=0.02)
+
+    # Sustained loss beyond max_coast_s transitions to LOST
+    for _ in range(6):
+        tr.update([], 0.1)
+    assert tr.state == LOST and not tr.is_drivable
+
+
+# ── Policy State Machine & Safety Guards ─────────────────────────────────────
+
+
+def test_policy_safe_transit_then_approach_and_handoff():
+    cfg = P.Config(
+        max_linear_speed_m_s=0.30,
+        max_angular_speed_rad_s=2.0,
+        transit_clearance_m=0.10,
+        transit_trigger_xy_m=0.12,
+        settle_s=0.10,
+        min_table_z_m=0.02,
+    )
+    prof = Prof.PRESETS["parallel_gripper"]
+    state = P.State(
+        mode=P.MODE_APPROACH,
+        target="cup",
+        frame="base_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+
+    # Start TCP low at (0.20, -0.25, 0.15), target on table at (0.45, 0.15, 0.12)
+    # Horizontal distance ~0.47m > transit_trigger_xy_m -> must LIFT first!
+    live_tcp = (0.20, -0.25, 0.15, 1.0, 0.0, 0.0, 0.0)
+    live_flange = G.tcp_to_flange(live_tcp, prof.tcp_offset)
+    obs = [Observation3D(
+        position_base=np.array([0.45, 0.15, 0.12]),
+        depth_m=0.60,
+        extent_m=(0.07, 0.10),
+        confidence=0.90,
+    )]
+
+    saw_transit = False
+    max_tcp_z = live_tcp[2]
+    arrived_dec = None
+
+    for _ in range(120):
+        dec = P.step(
+            candidates_3d=obs,
+            live_flange_pose=live_flange,
+            has_extrinsics=True,
+            config=cfg,
+            state=state,
+            dt=0.05,
+        )
+        if dec.status == P.TRANSIT:
+            saw_transit = True
+        if dec.flange_pose is not None:
+            # Ideal arm follows commanded flange pose
+            live_flange = dec.flange_pose
+            cur_tcp = G.flange_to_tcp(live_flange, prof.tcp_offset)
+            max_tcp_z = max(max_tcp_z, cur_tcp[2])
+        if dec.status == P.ARRIVED:
+            arrived_dec = dec
+            break
+
+    assert saw_transit, "Long horizontal move must pass through safe TRANSIT clearance height"
+    assert max_tcp_z >= 0.12 + prof.standoff_m + cfg.transit_clearance_m - 0.03
+    assert arrived_dec is not None and arrived_dec.handoff is not None
+    assert arrived_dec.handoff["target"] == "cup"
+    assert arrived_dec.handoff["profile"] == "parallel_gripper"
+    # Final TCP sits at standoff=0.10m directly above target z=0.12 -> z=0.22
+    final_tcp = G.flange_to_tcp(live_flange, prof.tcp_offset)
+    assert np.allclose(final_tcp[:3], [0.45, 0.15, 0.22], atol=0.015)
+
+
+def test_policy_table_floor_and_workspace_guards_fail_closed():
+    cfg = P.Config(min_table_z_m=0.05, workspace_lower=(-0.8, -0.8, 0.0), workspace_upper=(0.8, 0.8, 1.0))
+    prof = Prof.parse_profile({"preset": "parallel_gripper", "standoff_m": 0.02, "finger_length_m": 0.04})
+    state = P.State(
+        mode=P.MODE_APPROACH,
+        target="coin",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    live_flange = G.tcp_to_flange((0.35, 0.0, 0.30, 1.0, 0.0, 0.0, 0.0), prof.tcp_offset)
+    # Target at z=0.03 -> TCP z=0.05, fingertip z=0.01 < min_table_z_m=0.05 -> must fail closed!
+    obs = [Observation3D(position_base=np.array([0.35, 0.0, 0.03]), depth_m=0.5, extent_m=(0.03, 0.01), confidence=0.9)]
+    for _ in range(4):
+        dec = P.step(candidates_3d=obs, live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=state, dt=0.05)
+    assert dec.status == P.FAILED
+    assert dec.flange_pose is None
+    assert "min_table_z_m" in dec.reason
+
+
+def test_policy_stuck_guard_fails_when_arm_makes_no_progress():
+    cfg = P.Config(stuck_timeout_s=0.4, confirm_hits=1, confirm_window=1)
+    prof = Prof.PRESETS["parallel_gripper"]
+    state = P.State(
+        mode=P.MODE_APPROACH,
+        target="cup",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    frozen_flange = G.tcp_to_flange((0.20, 0.0, 0.35, 1.0, 0.0, 0.0, 0.0), prof.tcp_offset)
+    obs = [Observation3D(position_base=np.array([0.45, 0.0, 0.20]), depth_m=0.6, extent_m=(0.08, 0.1), confidence=0.9)]
+    dec = None
+    for _ in range(15):
+        dec = P.step(candidates_3d=obs, live_flange_pose=frozen_flange, has_extrinsics=True, config=cfg, state=state, dt=0.05)
+        if dec.status == P.FAILED:
+            break
+    assert dec is not None and dec.status == P.FAILED and dec.flange_pose is None
+    assert "无明显位移进展" in dec.reason
+
+
+def test_policy_align_and_insert_and_retreat_blind_zone_safe():
+    """`align_and_insert` advances along +Z_tcp with hand-specific `offset_tcp` even
+    when visual depth is unavailable (e.g. eye-in-hand near blind zone), and `retreat`
+    lifts vertically while preserving orientation."""
+    cfg = P.Config(insert_speed_m_s=0.20, retreat_speed_m_s=0.20, settle_s=0.05, min_table_z_m=0.02)
+    prof = Prof.PRESETS["parallel_gripper"]
+    # Start TCP pointing straight down (+Z_tcp = [0, 0, -1]) at (0.40, 0.0, 0.22)
+    q_down = G.build_approach_rotation((0.0, 0.0, -1.0), approach_mode="top_down")
+    live_flange = G.tcp_to_flange((0.40, 0.0, 0.22, *q_down), prof.tcp_offset)
+
+    st_ins = P.State(
+        mode=P.MODE_ALIGN_INSERT,
+        profile=prof,
+        insert_depth_m=0.08,
+        insert_offset_tcp=(0.01, -0.02, 0.0),
+        refine_visual=True,
+    )
+    dec = None
+    for _ in range(40):
+        dec = P.step(candidates_3d=None, live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st_ins, dt=0.05)
+        if dec.flange_pose is not None:
+            live_flange = dec.flange_pose
+        if dec.status == P.ARRIVED:
+            break
+    assert dec is not None and dec.status == P.ARRIVED
+    inserted_tcp = G.flange_to_tcp(live_flange, prof.tcp_offset)
+    # +Z_tcp is -Z_base, so inserting 0.08m lowers Z from 0.22 to 0.14
+    assert inserted_tcp[2] == pytest.approx(0.14, abs=0.015)
+
+    # Retreat straight up by 0.12m -> Z returns to 0.26 with orientation preserved
+    st_ret = P.State(
+        mode=P.MODE_RETREAT,
+        profile=prof,
+        retreat_distance_m=0.12,
+        retreat_direction="up",
+    )
+    for _ in range(40):
+        dec = P.step(candidates_3d=None, live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st_ret, dt=0.05)
+        if dec.flange_pose is not None:
+            live_flange = dec.flange_pose
+        if dec.status == P.ARRIVED:
+            break
+    assert dec.status == P.ARRIVED
+    retreated_tcp = G.flange_to_tcp(live_flange, prof.tcp_offset)
+    assert retreated_tcp[2] == pytest.approx(0.26, abs=0.015)
+    assert G.quat_angle(retreated_tcp[3:7], inserted_tcp[3:7]) < 0.02

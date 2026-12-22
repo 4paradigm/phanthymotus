@@ -1,0 +1,91 @@
+# 机械臂 3D 视觉抵近与对准（`armnavi`）
+
+> 状态：核心实现 + 与 PR #544（`ik` 卡片）的离线闭环仿真测试已完成；**尚未在真实机械臂上实测**。
+
+本文档描述 ActuCore 中通用的机械臂视觉伺服卡片 `armnavi`、末端执行器声明契约 `motus.eef_profile/1`，以及它与通用逆解卡片 `ik`（PR #544）、机械臂 `servo` 卡片和独立手/夹爪驱动之间的分工边界。
+
+## 一、核心分层与画布连线
+
+```text
+camera (motus.camera/1: 内参 K/FOV + 手眼外参 extrinsics / body_mount)
+  ├─→ vop (data/json 检测+bbox) ─────────┐
+  └─→ depth (image/depth-zlib) ──────────┼─→ actucore: armnavi (通用 3D 抵近/对准/回退)
+                                         │        │ output 0: control/eef (motus.control/1 eef_pose)
+actucore: ik (PR #544) ──(eef_pose)──────┘        ↓
+   │  (或直接连驱动侧 servo_eef)           actucore: ik (CLIK + 自碰撞 + 末端工具包络)
+   └─(control/joint)─→ driver: arm servo          │
+                          └─(state/joint / sensor/skeleton)─┘
+
+driver: hand / gripper (独立卡片，如 linkerhand/l20、revo2、二指夹爪)
+  ├─ 在 info() 声明 eef_profile (`motus.eef_profile/1`)
+  └─ 负责手型号专属动作：pre_shape / adaptive_grasp / hold / release
+```
+
+这条切分避免了两类工程死胡同：
+
+1. **避免 M 条臂 × N 种手的组合爆炸**：`armnavi` 不解 IK、不碰任何机械臂 SDK，也不硬编码特定手型号的抓取逻辑；它统一输出 `motus.control/1` 的 `eef_pose` 到 `ik`（再复用所有现有臂驱动的 `servo` 卡片）或 `servo_eef`。
+2. **避免 `motion_gate` 控制权抢占**：从抵近位到抓取位的微调对准与沿轴推进（`align_and_insert`）仍然走同一条 `control/eef` 数据面流，不需要中途停掉 `servo` 去和驱动内其他卡片抢互斥锁；手驱动只负责手本体动作，若有专属对准算法，只需算出 TCP 局部偏移 `offset_tcp` / `rot_tcp` 传入 `align_and_insert`。
+
+## 二、不同手/夹爪抵近位置不同，如何做到卡片通用？
+
+**不统一机械臂法兰（`tip_link`）的位置，而是统一「功能握持中心（TCP）的语义坐标系」：**
+
+- **原点 `O_tcp`**：手/夹爪真正吃住物体的中心（二指爪指尖闭合中心 / 灵巧手掌心虎口中心 / 吸盘端面中心）；
+- **`+Z_tcp`（接近轴）**：指向物体、沿其推进接触的方向；
+- **`+X_tcp`（开合轴）**：两指开合或拇指对掌方向；
+- **`+Y_tcp`**：右手系补轴（侧抓时保持朝上，防止灵巧手翻转）。
+
+每种手/夹爪在自身驱动的 `info()` 中声明一份极小的静态 **`motus.eef_profile/1`**：
+
+```json
+{
+  "schema": "motus.eef_profile/1",
+  "name": "linkerhand_l20",
+  "tcp_offset": [0.03, 0.0, 0.14, 0.0, 0.70710678, 0.0, 0.70710678],
+  "approach_mode": "side",
+  "standoff_m": 0.12,
+  "insert_depth_m": 0.09,
+  "retreat_m": 0.14,
+  "envelope_radius_m": 0.10,
+  "finger_length_m": 0.08
+}
+```
+
+- `agent-core` 启动项目时自动把画布上手驱动声明的 `eef_profile` 同时下发给参与 `control/eef` 连线的 `armnavi` 和 `ik`（前者用于 TCP 抵近换算，后者用于将外挂手部纳入自碰撞胶囊体检测）。
+- `armnavi` 对所有手执行同一条抵近公式：
+  $$p_{\text{tcp,approach}} = p_{\text{obj}} - d_{\text{standoff}} \cdot \hat{a}, \qquad T_{\text{base}\to\text{flange}} = T_{\text{base}\to\text{tcp}} \cdot \left(T_{\text{flange}\to\text{tcp}}\right)^{-1}$$
+- 换手时无需改 `armnavi` 代码：二指夹爪自动从上方抵近并补偿 15 cm 轴向偏移，灵巧手自动从侧方抵近并补偿掌心偏移与 90° 朝向，且抵近完成时都会返回统一结构的 `handoff` 载荷（目标基坐标、估算尺寸、当前 TCP/法兰位姿、接近轴方向、建议推进深度）。
+
+## 三、相机手眼外参契约（Fail-Closed）
+
+3D 机械臂不允许像底盘 2D 导航那样猜保守视场角——外参方向错一个符号就会撞桌。`armnavi` 按以下优先级读取外参，全部缺失时**连接下游控制卡直接拒绝启动**：
+
+1. **`motus.camera/1` 中的 `extrinsics` 字段**（`perception/plugins/camera_info.py` 会在 `vop` / `visual_depth` 处理链中透传）：
+   ```json
+   {
+     "schema": "motus.camera_extrinsics/1",
+     "mount": "eye_to_hand",
+     "parent_frame": "base_link",
+     "translation": [0.40, 0.0, 0.90],
+     "quaternion": [0.0, 1.0, 0.0, 0.0],
+     "source": "measured"
+   }
+   ```
+   - `eye_to_hand`：`parent_frame` 必须与下游控制卡 `descriptor.frame`（如 `base_link`）严格一致；
+   - `eye_in_hand`：每拍按 `T_base_flange(live FK) @ T_flange_cam` 实时反投影目标到基坐标系。
+2. **`vendor.body_mount`（`motus.camera_mount/1` 实时/静态话题）**：兼容 Kuavo/G1 等头部带运动学外参发布的相机驱动。
+3. **卡片配置 `camera_extrinsics` 兜底**：允许在调试阶段手动填写，但会在 `info().degraded` 中明示。
+
+## 四、标准五步抓取编排
+
+1. `armnavi.approach(target="cup#white")`：3D 多帧确认目标 → 先保持姿态抬升至安全过渡高度（防横扫桌面）→ 视觉伺服抵近到 `standoff_m` 预抓取位 → ACP 回调返回 `handoff`。
+2. `hand.pre_shape(...)`：手/夹爪驱动张开或摆好预抓手型。
+3. `armnavi.align_and_insert(insert_depth_m=..., offset_tcp=...)`：可选做近距横向微调（进入眼在手上深度盲区时自动平滑跳过视觉修正），应用手驱动计算的 `offset_tcp`/`rot_tcp`，低速沿 `+Z_tcp` 推进进入抓取区。
+4. `hand.grasp(...)` / `adaptive_grasp(...)`：由具体手/夹爪驱动执行触觉停、电流停或力控夹紧保持。
+5. `armnavi.retreat(direction="up", distance_m=...)`：保持抓握姿态安全垂直抬升或沿轴后撤。
+
+## 五、真机验证前检查清单
+
+- 先在下游 `servo` 卡片开启 `dry_run: true`，核对 `armnavi` 调试画面 `/actucore/armnavi/view` 中投影的 `OBJ` 与 `TCP_GOAL` 是否与实际物体对齐（最直接的手眼外参校验方式）。
+- 核对 `min_table_z_m` 与 `eef_profile.tcp_offset` / `finger_length_m` 是否与真实桌面高度和手部实测尺寸一致。
+- 首次真机联调建议将 `max_linear_speed_m_s` 降至 `0.08 m/s`、`insert_speed_m_s` 降至 `0.03 m/s`，并确保急停/打断钩子（`stop_motion` + `ik.interrupt`）可用。

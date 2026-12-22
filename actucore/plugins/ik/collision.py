@@ -165,6 +165,7 @@ class SelfCollisionChecker:
         arm_link_radius_m: float = DEFAULT_ARM_LINK_RADIUS_M,
         body_link_radius_m: float = DEFAULT_BODY_LINK_RADIUS_M,
         safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
+        tool_envelopes: list[dict] | None = None,
     ):
         if not isinstance(urdf_xml, str) or not urdf_xml.strip():
             raise KinematicsError("URDF 内容为空")
@@ -274,6 +275,43 @@ class SelfCollisionChecker:
                 local_b=j.origin_p.copy(),
                 radius=r,
                 child_link=j.child,
+            ))
+
+        # 可选外挂末端执行器包络胶囊体（夹爪/灵巧手往往不在机械臂 URDF 中）。
+        # 挂在指定 tip_link 上，从法兰沿 tcp_xyz 延伸到指尖/掌心外廓，使自碰撞检测覆盖手部。
+        for idx, env in enumerate(tool_envelopes or ()):
+            if not isinstance(env, dict):
+                continue
+            link_name = str(env.get("link") or env.get("tip_link") or "").strip()
+            if not link_name or link_name not in all_links:
+                continue
+            raw_end = env.get("local_b") or env.get("tcp_offset") or env.get("tcp_xyz")
+            if not isinstance(raw_end, (list, tuple)) or len(raw_end) < 3:
+                continue
+            try:
+                end_vec = np.array([float(raw_end[0]), float(raw_end[1]), float(raw_end[2])], dtype=np.float64)
+                radius = float(env.get("radius_m", env.get("envelope_radius_m", arm_link_radius_m)))
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(end_vec).all() or not math.isfinite(radius) or radius <= 0.0:
+                continue
+            start_raw = env.get("local_a")
+            if isinstance(start_raw, (list, tuple)) and len(start_raw) >= 3:
+                try:
+                    start_vec = np.array([float(start_raw[0]), float(start_raw[1]), float(start_raw[2])], dtype=np.float64)
+                except (TypeError, ValueError):
+                    start_vec = np.zeros(3, dtype=np.float64)
+            else:
+                start_vec = np.zeros(3, dtype=np.float64)
+            if not np.isfinite(start_vec).all():
+                continue
+            label = str(env.get("label") or f"{link_name}:tool{idx}")
+            capsules.append(_CapsuleSpec(
+                label=label,
+                link=link_name,
+                local_a=start_vec,
+                local_b=end_vec,
+                radius=max(0.01, radius),
             ))
 
         self._capsules = tuple(capsules)

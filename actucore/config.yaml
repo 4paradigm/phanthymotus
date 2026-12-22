@@ -426,3 +426,44 @@ plugins:
     arm_link_radius_m: 0.045
     body_link_radius_m: 0.12
     collision_margin_m: 0.015
+
+  armnavi:
+    # 通用机械臂 3D 视觉抵近与对准卡片：
+    # 消费 vop + 对齐深度图 + 相机外参 + 末端位姿反馈，按当前手/夹爪的 eef_profile
+    # （TCP 偏移与接近模式）实时求解安全抵近位姿，输出 control/eef 给 ik 或 servo_eef。
+    enabled: true
+    topic: /actucore/armnavi/cmd
+    view_topic: /actucore/armnavi/view
+    view_hz: 5.0
+    view_blend: 0.35
+    # 下面 5 项与 plugin.py 的 configSchema 默认值保持一致
+    rate_hz: 15
+    profile_preset: parallel_gripper
+    standoff_m: 0.10
+    min_table_z_m: 0.02
+    camera_mount: auto
+    # 速度与安全过渡参数（会被下游 descriptor.limits.max_velocity 夹住）
+    max_linear_speed_m_s: 0.15
+    max_angular_speed_rad_s: 0.80
+    insert_speed_m_s: 0.06
+    retreat_speed_m_s: 0.12
+    slow_distance_m: 0.12
+    transit_clearance_m: 0.06
+    transit_trigger_xy_m: 0.12
+    transit_exit_xy_m: 0.04
+    pos_tolerance_m: 0.015
+    rot_tolerance_rad: 0.08
+    settle_s: 0.20
+    # 目标确认与遮挡容忍
+    confirm_hits: 3
+    confirm_window: 5
+    min_confidence: 0.35
+    sustain_confidence: 0.15
+    gate_radius_m: 0.15
+    max_coast_s: 1.0
+    acquire_timeout_s: 8.0
+    stuck_timeout_s: 5.0
+    max_obs_age_ms: 500
+    max_eef_age_ms: 500
+    min_depth_m: 0.12
+    max_depth_m: 3.0

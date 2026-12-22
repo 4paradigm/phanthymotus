@@ -525,6 +525,23 @@ range 读出来是 `d0/cos θ`。形状本身就是答案，而且如果是 rang
 `policy.py` 和 `depth.py` 不碰 ROS 是有意的：这样「目标被人挡住的同时左边还有
 个障碍会怎样」是一条测试，而不是一下午的真机调试。
 
+## `armnavi` 卡片
+
+底盘 `navi` 在机械臂侧的对称卡片：消费 `vop` 检测、对齐深度图（`image/depth-zlib`）、相机手眼外参以及当前末端位姿反馈，按当前手/夹爪的 `motus.eef_profile/1`（TCP 偏移、接近模式、`standoff_m`、`insert_depth_m`）实时求解安全抵近位姿，输出 `motus.control/1`（`mode: "eef_pose"`, `format: "control/eef"`）指令流到 `ik` 卡片（或 `servo_eef`）。
+
+```text
+camera (内参+外参) ─┬─→ vop ───────┐
+                    └─→ depth ─────┼─→ armnavi ─(control/eef)─→ ik ─(control/joint)─→ 驱动 servo
+ik / servo_eef ──(eef_pose 反馈)───┘
+hand/gripper driver (独立声明 eef_profile + 负责抓/握/放)
+```
+
+- **不同手/夹爪共用同一张卡**：`armnavi` 统一在 TCP 语义坐标系下计算预抓取抵近位（`target - standoff_m * approach_dir`），再通过 `T_flange_tcp^-1` 换算为法兰位姿下发；二指夹爪俯抓与五指灵巧手侧抓仅通过 `eef_profile` 声明区分。
+- **不与 `servo` 抢控制锁**：`approach`、`align_and_insert`（支持传入由手驱动计算的 `offset_tcp` / `rot_tcp`）和 `retreat` 全程复用同一条 `control/eef` 数据面流，通过 ACP `x-completion` 异步回调与手驱动的 `pre_shape` / `grasp` 串联。
+- **安全门禁**：缺少外参且连有下游控制卡时拒绝启动（fail-closed）；长距离水平移动先保持姿态抬升至安全过渡高度防扫桌；强校验 `min_table_z_m`、工作空间包络与无进展卡死超时；任意不确定状态下静默不发，由下游 watchdog 保持。
+
+完整架构与契约见 `docs/arm-visual-navigation.md`。
+
 ## 构建与运行
 
 只有 Jetson GPU 版 —— 执行模型（VLA、抓取策略、locomotion）都要 GPU，没有 CPU 变体。

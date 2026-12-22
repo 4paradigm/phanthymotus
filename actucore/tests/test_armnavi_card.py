@@ -1,0 +1,796 @@
+"""Card contract, negotiation, tool-envelope collision, and full closed-loop
+`armnavi -> ik (PR #544) -> simulated 7-DoF arm` integration tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import time
+import zlib
+
+import numpy as np
+import pytest
+import yaml
+
+from plugins.armnavi import ArmNaviPlugin
+from plugins.armnavi import geometry as G
+from plugins.armnavi import profile as Prof
+from plugins.ik import IKPlugin
+from plugins.ik.collision import SelfCollisionChecker
+from tests.test_ik_card import _dual_arm_with_gripper_descriptor, _single_arm_descriptor
+from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
+
+
+def _encode_depth_map(depth_m: float, width: int = 640, height: int = 480) -> bytes:
+    arr = np.full((height, width), int(round(depth_m * 1000.0)), dtype="<u2")
+    return zlib.compress(arr.tobytes())
+
+
+def _camera_info_eye_to_hand(
+    *,
+    cam_pos_base=(0.40, 0.0, 1.00),
+    cam_id="realsense/overhead/main",
+    width=640,
+    height=480,
+) -> dict:
+    # Overhead camera looking straight down (-Z_base): optical +Z = -Z_base, +X = -Y_base, +Y = -X_base
+    mat = [
+        [0.0, -1.0, 0.0, float(cam_pos_base[0])],
+        [-1.0, 0.0, 0.0, float(cam_pos_base[1])],
+        [0.0, 0.0, -1.0, float(cam_pos_base[2])],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    base = {
+        "schema": "motus.camera/1",
+        "id": cam_id,
+        "width": width,
+        "height": height,
+        "K": [600.0, 0.0, width / 2.0, 0.0, 600.0, height / 2.0, 0.0, 0.0, 1.0],
+        "half_fov_rad": 0.49,
+        "source": "measured",
+        "extrinsics": {
+            "schema": "motus.camera_extrinsics/1",
+            "mount": "eye_to_hand",
+            "parent_frame": "base_link",
+            "matrix": mat,
+            "source": "measured",
+        },
+    }
+    return {
+        "/cam/objects": {**base, "topic": "/cam/objects", "format": "data/json"},
+        "/cam/depth": {**base, "topic": "/cam/depth", "format": "image/depth-zlib"},
+    }
+
+
+def _make_ik(desc: dict | None = None, **cfg_over) -> IKPlugin:
+    cfg = {
+        "urdf_xml": SEVEN_DOF_URDF,
+        "tip_link": "ee_link",
+        "base_link": "base_link",
+        "topic": "/actucore/ik/cmd",
+        "self_collision_check": True,
+        **cfg_over,
+    }
+    ik = IKPlugin(cfg, executor=None)
+    if desc is not None:
+        res = ik.dispatch("ik", {
+            "action": "start",
+            "control_interface": desc,
+            "input_topics": ["/arm/state/joint", "/actucore/armnavi/cmd"],
+        })
+        assert res["state"] == "running", res
+    return ik
+
+
+# ── Card Schema & Config Consistency Contract ────────────────────────────────
+
+
+def test_armnavi_schema_and_config_yaml_defaults_match():
+    card = ArmNaviPlugin({}, executor=None)
+    assert "_" not in card.PREFIX
+    tools = card.get_tools()
+    assert len(tools) == 1
+    tool = tools[0]
+    assert tool["name"] == "armnavi"
+    assert tool["type"] == "processor"
+    actions = tool["inputSchema"]["properties"]["action"]["enum"]
+    for req in ("start", "stop", "info", "config", "approach", "align_and_insert", "retreat", "set_profile"):
+        assert req in actions
+    assert tool["inputSchema"]["x-completion"]["actions"] == ["approach", "align_and_insert", "retreat"]
+    assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
+    assert tool["topic_out"][0]["format"] == "control/eef"
+    assert tool["topic_out"][1]["format"] == "image/jpeg"
+
+    # Pin configSchema defaults to actucore/config.yaml so neither drifts silently
+    cfg_yaml = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())
+    file_cfg = cfg_yaml["plugins"]["armnavi"]
+    schema_props = tool["configSchema"]["properties"]
+    for key, spec in schema_props.items():
+        assert key in file_cfg, f"config.yaml 缺少 configSchema 字段 {key}"
+        assert file_cfg[key] == spec["default"], f"{key}: yaml={file_cfg[key]!r} != schema={spec['default']!r}"
+
+
+# ── Negotiation & Startup Refusal Guards ─────────────────────────────────────
+
+
+def test_armnavi_refuses_direct_wiring_to_joint_position_servo():
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(),  # mode = joint_position
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(),
+    })
+    assert res["state"] == "error"
+    assert "joint_position" in res["message"]
+    assert "ik" in res["message"]
+
+
+def test_armnavi_refuses_missing_extrinsics_when_control_wired_and_allows_observe_only():
+    ik = _make_ik(_single_arm_descriptor())
+    eef_desc = ik.dispatch("ik", {"action": "info"})["control_interface"]
+    cam_no_extr = {
+        "/cam/objects": {"schema": "motus.camera/1", "topic": "/cam/objects", "id": "camA", "width": 640, "height": 480, "half_fov_rad": 0.5},
+        "/cam/depth": {"schema": "motus.camera/1", "topic": "/cam/depth", "id": "camA", "width": 640, "height": 480, "half_fov_rad": 0.5},
+    }
+
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": eef_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_no_extr,
+    })
+    assert res["state"] == "error"
+    assert "外参" in res["message"]
+
+    # Without downstream control_interface: starts in observe-only mode and reports degradation
+    res_obs = card.dispatch("armnavi", {
+        "action": "start",
+        "input_topics": ["/cam/objects", "/cam/depth"],
+        "camera_info": cam_no_extr,
+    })
+    assert res_obs["state"] == "running"
+    assert any("外参" in note for note in res_obs["degraded"])
+    # Trying to approach without extrinsics still refuses loudly
+    ap = card.dispatch("armnavi", {"action": "approach", "target": "cup"})
+    assert ap["state"] == "error"
+    card.dispatch("armnavi", {"action": "stop"})
+
+
+def test_armnavi_rejects_mismatched_camera_ids_and_frame_mismatch():
+    ik = _make_ik(_single_arm_descriptor())
+    eef_desc = ik.dispatch("ik", {"action": "info"})["control_interface"]
+
+    bad_ids = _camera_info_eye_to_hand()
+    bad_ids["/cam/depth"]["id"] = "realsense/different/depth"
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": eef_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": bad_ids,
+    })
+    assert res["state"] == "error"
+    assert "不同相机" in res["message"]
+
+    bad_frame = _camera_info_eye_to_hand()
+    bad_frame["/cam/depth"]["extrinsics"]["parent_frame"] = "pelvis"
+    bad_frame["/cam/objects"]["extrinsics"]["parent_frame"] = "pelvis"
+    res2 = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": eef_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": bad_frame,
+    })
+    assert res2["state"] == "error"
+    assert "坐标系不匹配" in res2["message"]
+
+
+# ── PR #544 IK Upstream Contract & Tool Envelope Collision ───────────────────
+
+
+def test_ik_exposes_upstream_eef_control_interface_both_idle_and_running():
+    ik_idle = _make_ik(None)
+    idle_info = ik_idle.dispatch("ik", {"action": "info"})
+    assert idle_info["control_interface"]["control_interface"] == "motus.control/1"
+    assert idle_info["control_interface"]["mode"] == "eef_pose"
+    assert idle_info["control_interface"]["dof"] == 7
+    assert any(p["topic"] == "/actucore/ik/eef_pose" for p in idle_info["topic_out"])
+
+    ik_run = _make_ik(_single_arm_descriptor())
+    run_info = ik_run.dispatch("ik", {"action": "info"})
+    assert run_info["control_interface"]["frame"] == "base_link"
+    assert "workspace" in run_info["control_interface"]
+    assert "default" in run_info["control_interface"]["arms"]
+
+
+def test_ik_self_collision_checker_with_tool_envelope_catches_hand_hit():
+    # Fold the 7-DoF arm back so ee_link approaches base_link at ~0.18m:
+    # bare wrist passes, while attaching a 0.22m tool envelope pointing toward base triggers collision!
+    checker_bare = SelfCollisionChecker(SEVEN_DOF_URDF, safety_margin_m=0.01)
+    checker_tool = SelfCollisionChecker(
+        SEVEN_DOF_URDF,
+        safety_margin_m=0.01,
+        tool_envelopes=[{
+            "link": "ee_link",
+            "local_b": [0.0, 0.0, 0.22],
+            "radius_m": 0.07,
+            "label": "arm:tool",
+        }],
+    )
+    # Find a folded configuration where ee_link points back toward base_link
+    q_folded = {
+        "j1": 0.0,
+        "j2": 1.1,
+        "j3": 0.0,
+        "j4": 2.35,
+        "j5": 0.0,
+        "j6": 1.1,
+        "j7": 0.0,
+    }
+    res_bare = checker_bare.check(q_folded)
+    res_tool = checker_tool.check(q_folded)
+    assert res_tool.min_clearance_m < res_bare.min_clearance_m
+    assert res_tool.colliding is True
+    assert res_tool.pair is not None and "arm:tool" in res_tool.pair
+
+
+# ── End-to-End Closed-Loop: armnavi -> PR #544 ik -> Simulated 7-DoF Arm ────
+
+
+@pytest.mark.parametrize(
+    "hand_profile,target_base",
+    [
+        (
+            {
+                "schema": Prof.SCHEMA,
+                "name": "rm75_2f_gripper",
+                "tcp_offset": [0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 1.0],
+                "approach_mode": "top_down",
+                "standoff_m": 0.09,
+                "insert_depth_m": 0.06,
+                "retreat_m": 0.10,
+                "envelope_radius_m": 0.05,
+            },
+            np.array([0.32, 0.06, 0.30], dtype=np.float64),
+        ),
+        (
+            {
+                "schema": Prof.SCHEMA,
+                "name": "linkerhand_l20",
+                "tcp_offset": [0.02, 0.0, 0.10, 0.0, 0.7071067811865476, 0.0, 0.7071067811865476],
+                "approach_mode": "side",
+                "standoff_m": 0.10,
+                "insert_depth_m": 0.06,
+                "retreat_m": 0.10,
+                "envelope_radius_m": 0.07,
+            },
+            np.array([0.35, -0.05, 0.42], dtype=np.float64),
+        ),
+    ],
+)
+def test_closed_loop_armnavi_through_ik_card_approach_insert_retreat(hand_profile, target_base):
+    """Full end-to-end simulation without ROS:
+    1. Start PR #544 `IKPlugin` on 7-DoF URDF with `tool_envelope` from `hand_profile`.
+    2. Start `ArmNaviPlugin` negotiating against `ik.info()['control_interface']` and
+       adopting `eef_profile` from the hand driver.
+    3. Project `target_base` into synthetic overhead camera (VOP bbox + metric depth).
+    4. Run closed-loop `approach` -> verify TCP reaches `target - standoff * approach_dir`
+       and returns structured handoff payload.
+    5. Run `align_and_insert` (with custom hand `offset_tcp`) -> verify TCP advances along +Z_tcp.
+    6. Run `retreat` -> verify TCP lifts cleanly while preserving grasp orientation.
+    """
+    # 1. Start IK card at 20 Hz matching the simulated loop dt=0.05s
+    ik = _make_ik(_single_arm_descriptor(expected_hz=20.0), max_pos_step_m=0.04, max_rot_step_rad=0.20)
+    ik_info = ik.dispatch("ik", {"action": "info"})
+
+    # 2. Start armnavi negotiating against ik's upstream eef_pose control_interface
+    cam_pos = (0.35, 0.0, 1.10)
+    cam_info = _camera_info_eye_to_hand(cam_pos_base=cam_pos)
+    armnavi = ArmNaviPlugin(
+        {
+            "rate_hz": 20.0,
+            "max_linear_speed_m_s": 0.15,
+            "max_angular_speed_rad_s": 0.80,
+            "insert_speed_m_s": 0.10,
+            "retreat_speed_m_s": 0.12,
+            "transit_clearance_m": 0.06,
+            "settle_s": 0.08,
+            "min_table_z_m": 0.05,
+        },
+        executor=None,
+    )
+    start_res = armnavi.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+        "eef_profile": hand_profile,
+    })
+    assert start_res["state"] == "running", start_res
+    assert start_res["profile"]["name"] == hand_profile["name"]
+
+    # Initialize simulated 7-DoF arm in a natural forward-bent posture
+    q_sim = [0.0, 0.45, 0.0, 1.15, 0.0, 0.60, 0.0]
+
+    def _sync_sensors(now_ms: int):
+        # Publish simulated joint state into IK
+        ik._on_json_input(type("Msg", (), {
+            "data": f'{{"values": {list(q_sim)}, "stamp_ms": {now_ms}}}'
+        })())
+        # Read FK pose from IK and feed into armnavi
+        pose_res = ik.dispatch("ik", {"action": "get_pose"})
+        assert pose_res["ok"], pose_res
+        armnavi.ingest_json({
+            "arm": pose_res["arm"],
+            "frame": pose_res["frame"],
+            "pose": pose_res["pose"],
+            "stamp_ms": now_ms,
+        }, now_ms=now_ms)
+
+        # Synthetic overhead camera projection of `target_base`
+        intr = armnavi._intrinsics
+        extr = armnavi._extrinsics
+        u_px, v_px, z_cam = G.pose_to_matrix((0, 0, 0, 0, 0, 0, 1))[0, 0], 0.0, 0.0
+        from plugins.armnavi import camera as cam_mod
+        proj = cam_mod.base_to_pixel(target_base, extr, intr)
+        assert proj is not None
+        u_px, v_px, z_cam = proj
+        u_n, v_n = u_px / intr.width, v_px / intr.height
+        # Inject depth map + VOP bbox centred on projected target
+        depth_arr = np.full((intr.height, intr.width), z_cam, dtype=np.float32)
+        with armnavi._obs_lock:
+            armnavi._depth_map = depth_arr
+            armnavi._depth_ms = now_ms
+        armnavi.ingest_json({
+            "objects": [{
+                "name": "cup",
+                "color": {"name": "white"},
+                "confidence": 0.92,
+                "bbox_norm": [u_n - 0.05, v_n - 0.05, u_n + 0.05, v_n + 0.05],
+                "position": [u_n * 2 - 1, v_n * 2 - 1],
+            }],
+            "timestamp": now_ms / 1000.0,
+        }, now_ms=now_ms)
+
+    # 3. Trigger approach and step closed loop
+    now_ms = int(time.time() * 1000)
+    _sync_sensors(now_ms)
+    ap = armnavi.dispatch("armnavi", {"action": "approach", "target": "cup#white"})
+    assert ap["state"] == "running" and ap["action_id"].startswith("armnavi_")
+
+    arrived_dec = None
+    for tick in range(160):
+        now_ms += 50
+        _sync_sensors(now_ms)
+        cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
+        if cmd is not None:
+            # Feed `control/eef` directly into PR #544 IK card
+            import json
+            ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
+            jcmd = ik.next_command()
+            assert jcmd is not None, f"IK rejected armnavi command at tick {tick}: {ik._last_reject_reason}"
+            assert jcmd["mode"] == "joint_position" and jcmd["dof"] == 7
+            q_sim = list(jcmd["values"])
+        if dec.status == "arrived":
+            arrived_dec = dec
+            break
+        assert dec.status != "failed", f"approach failed at tick {tick}: {dec.reason}"
+
+    assert arrived_dec is not None and arrived_dec.handoff is not None
+    handoff = arrived_dec.handoff
+    tcp_arrived = handoff["tcp_pose_base"]
+    expected_tcp_pos = target_base - hand_profile["standoff_m"] * np.array(handoff["approach_dir_base"])
+    assert np.linalg.norm(np.array(tcp_arrived[:3]) - expected_tcp_pos) < 0.02
+
+    # 4. Run `align_and_insert` with a 1cm lateral hand-driver offset + axial insert
+    ins = armnavi.dispatch("armnavi", {
+        "action": "align_and_insert",
+        "offset_tcp": [0.01, 0.0, 0.0],
+        "refine_visual": False,
+    })
+    assert ins["state"] == "running"
+    ins_arrived = None
+    for tick in range(80):
+        now_ms += 50
+        _sync_sensors(now_ms)
+        cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
+        if cmd is not None:
+            import json
+            ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
+            jcmd = ik.next_command()
+            assert jcmd is not None, f"IK rejected insert at tick {tick}: {ik._last_reject_reason}"
+            q_sim = list(jcmd["values"])
+        if dec.status == "arrived":
+            ins_arrived = dec
+            break
+        assert dec.status != "failed", f"insert failed: {dec.reason}"
+    assert ins_arrived is not None
+
+    # Verify TCP moved forward along +Z_tcp by ~insert_depth_m
+    pose_after_ins = ik.dispatch("ik", {"action": "get_pose"})["pose"]
+    tcp_after_ins = G.flange_to_tcp(pose_after_ins, armnavi._profile.tcp_offset)
+    delta_along_z = float(np.dot(
+        np.array(tcp_after_ins[:3]) - np.array(tcp_arrived[:3]),
+        np.array(handoff["approach_dir_base"]),
+    ))
+    assert delta_along_z == pytest.approx(hand_profile["insert_depth_m"], abs=0.02)
+
+    # 5. Run `retreat` vertically
+    ret = armnavi.dispatch("armnavi", {"action": "retreat", "direction": "up"})
+    assert ret["state"] == "running"
+    ret_arrived = None
+    for tick in range(80):
+        now_ms += 50
+        _sync_sensors(now_ms)
+        cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
+        if cmd is not None:
+            import json
+            ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
+            jcmd = ik.next_command()
+            assert jcmd is not None, f"IK rejected retreat at tick {tick}: {ik._last_reject_reason}"
+            q_sim = list(jcmd["values"])
+        if dec.status == "arrived":
+            ret_arrived = dec
+            break
+        assert dec.status != "failed", f"retreat failed: {dec.reason}"
+    assert ret_arrived is not None
+    pose_after_ret = ik.dispatch("ik", {"action": "get_pose"})["pose"]
+    tcp_after_ret = G.flange_to_tcp(pose_after_ret, armnavi._profile.tcp_offset)
+    assert tcp_after_ret[2] - tcp_after_ins[2] == pytest.approx(hand_profile["retreat_m"], abs=0.02)
+    assert G.quat_angle(tcp_after_ret[3:7], tcp_after_ins[3:7]) < 0.08
+
+
+def test_dual_arm_ik_stream_routing_preserves_other_arm():
+    """Streaming `control/eef` with `arm: 'arm_r'` moves only `arm_r` while preserving `arm_l`."""
+    dual_urdf = SEVEN_DOF_URDF.replace(
+        "</robot>",
+        """
+  <link name="r_l1"/><link name="r_l2"/><link name="r_l3"/>
+  <link name="r_l4"/><link name="r_l5"/><link name="r_l6"/><link name="r_ee"/>
+  <joint name="r_j1" type="revolute"><parent link="base_link"/><child link="r_l1"/>
+    <origin xyz="0 -0.20 0.20" rpy="0 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8" effort="50" velocity="2.0"/></joint>
+  <joint name="r_j2" type="revolute"><parent link="r_l1"/><child link="r_l2"/>
+    <origin xyz="0 0 0.12" rpy="0 0 0"/><axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2" effort="50" velocity="2.0"/></joint>
+  <joint name="r_j3" type="revolute"><parent link="r_l2"/><child link="r_l3"/>
+    <origin xyz="0 0 0.14" rpy="0 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8" effort="50" velocity="2.0"/></joint>
+  <joint name="r_j4" type="revolute"><parent link="r_l3"/><child link="r_l4"/>
+    <origin xyz="0 0 0.16" rpy="0 0 0"/><axis xyz="0 1 0"/>
+    <limit lower="-2.4" upper="2.4" effort="50" velocity="2.0"/></joint>
+  <joint name="r_j5" type="revolute"><parent link="r_l4"/><child link="r_l5"/>
+    <origin xyz="0 0 0.14" rpy="0 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8" effort="50" velocity="2.0"/></joint>
+  <joint name="r_j6" type="revolute"><parent link="r_l5"/><child link="r_l6"/>
+    <origin xyz="0 0 0.12" rpy="0 0 0"/><axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2" effort="50" velocity="2.0"/></joint>
+  <joint name="r_j7" type="revolute"><parent link="r_l6"/><child link="r_ee"/>
+    <origin xyz="0 0 0.08" rpy="0 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="2.0"/></joint>
+</robot>""",
+    )
+    ik = _make_ik(
+        _dual_arm_with_gripper_descriptor(),
+        urdf_xml=dual_urdf,
+        tip_link="",
+        self_collision_check=False,
+    )
+    info = ik.dispatch("ik", {"action": "info"})
+    assert set(info["control_interface"]["arms"]) == {"arm_l", "arm_r"}
+
+    import json
+    state16 = [0.1, 0.4, 0.0, 1.0, 0.0, 0.5, 0.0, 0.3, 0.0, 0.4, 0.0, 1.0, 0.0, 0.5, 0.0, 0.7]
+    ik._on_json_input(type("Msg", (), {"data": json.dumps({"values": state16, "stamp_ms": 1000})})())
+    cur_r = ik.dispatch("ik", {"action": "get_pose", "arm": "arm_r"})["pose"]
+    target_r = [cur_r[0] + 0.015, cur_r[1], cur_r[2], *cur_r[3:7]]
+
+    ik._on_json_input(type("Msg", (), {"data": json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "arm": "arm_r",
+        "values": target_r,
+        "stamp_ms": 1050,
+    })})())
+    cmd = ik.next_command()
+    assert cmd is not None and cmd["dof"] == 16
+    # Left arm (0..6) and both grippers (7, 15) untouched; right arm (8..14) moved!
+    assert cmd["values"][0:8] == pytest.approx(state16[0:8], abs=1e-9)
+    assert cmd["values"][15] == pytest.approx(state16[15], abs=1e-9)
+    assert not np.allclose(cmd["values"][8:15], state16[8:15], atol=1e-4)
+
+
+def test_eye_in_hand_closed_loop_approach_with_moving_wrist_camera():
+    """Eye-in-hand mode composes live `T_base_flange @ T_flange_cam` every tick so a
+    camera mounted on the wrist tracks a static target in `base_link` accurately."""
+    import json
+    from plugins.armnavi import camera as cam_mod
+
+    ik = _make_ik(_single_arm_descriptor(expected_hz=20.0), max_pos_step_m=0.04, max_rot_step_rad=0.20)
+    ik_info = ik.dispatch("ik", {"action": "info"})
+
+    # Camera mounted on flange (+5cm along +Z_flange, aligned with flange optical axis)
+    cam_decl = {
+        "schema": "motus.camera/1",
+        "id": "realsense/wrist/d405",
+        "width": 640,
+        "height": 480,
+        "K": [600.0, 0.0, 320.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0],
+        "source": "measured",
+        "extrinsics": {
+            "schema": "motus.camera_extrinsics/1",
+            "mount": "eye_in_hand",
+            "parent_frame": "ee_link",
+            "translation": [0.0, 0.0, 0.04],
+            "quaternion": [0.0, 0.0, 0.0, 1.0],
+            "source": "measured",
+        },
+    }
+    cam_info = {
+        "/wrist/objects": {**cam_decl, "topic": "/wrist/objects", "format": "data/json"},
+        "/wrist/depth": {**cam_decl, "topic": "/wrist/depth", "format": "image/depth-zlib"},
+    }
+    profile = {
+        "schema": Prof.SCHEMA,
+        "name": "wrist_2f",
+        "tcp_offset": [0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 1.0],
+        "approach_mode": "top_down",
+        "standoff_m": 0.14,  # keeps target outside 0.12m depth min range
+        "insert_depth_m": 0.06,
+        "envelope_radius_m": 0.05,
+    }
+    armnavi = ArmNaviPlugin(
+        {
+            "rate_hz": 20.0,
+            "max_linear_speed_m_s": 0.15,
+            "max_angular_speed_rad_s": 0.80,
+            "transit_trigger_xy_m": 0.30,
+            "settle_s": 0.08,
+            "min_table_z_m": 0.05,
+        },
+        executor=None,
+    )
+    res = armnavi.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/wrist/objects", "/wrist/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+        "eef_profile": profile,
+    })
+    assert res["state"] == "running", res
+
+    # Start arm above workspace looking downward so the target is inside the wrist FOV
+    q_down = G.build_approach_rotation((0.0, 0.0, -1.0), approach_mode="top_down")
+    seed = [0.0, 0.25, 0.0, 1.05, 0.0, 1.85, 0.0]
+    sol0 = ik._solver.solve((0.32, 0.0, 0.49, *q_down), seed)
+    assert sol0.converged
+    q_sim = list(sol0.joints)
+    target_base = np.array([0.36, 0.04, 0.20], dtype=np.float64)
+
+    now_ms = int(time.time() * 1000)
+
+    def _sync_wrist(t_ms: int):
+        ik._on_json_input(type("Msg", (), {"data": json.dumps({"values": q_sim, "stamp_ms": t_ms})})())
+        pose_res = ik.dispatch("ik", {"action": "get_pose"})
+        flange = pose_res["pose"]
+        armnavi.ingest_json({"arm": pose_res["arm"], "frame": "base_link", "pose": flange, "stamp_ms": t_ms}, now_ms=t_ms)
+        T_flange = G.pose_to_matrix(flange)
+        proj = cam_mod.base_to_pixel(target_base, armnavi._extrinsics, armnavi._intrinsics, flange_matrix_base=T_flange)
+        assert proj is not None
+        u_px, v_px, z_cam = proj
+        u_n, v_n = u_px / 640.0, v_px / 480.0
+        with armnavi._obs_lock:
+            armnavi._depth_map = np.full((480, 640), z_cam, dtype=np.float32)
+            armnavi._depth_ms = t_ms
+        armnavi.ingest_json({
+            "objects": [{
+                "name": "bottle",
+                "confidence": 0.90,
+                "bbox_norm": [u_n - 0.05, v_n - 0.05, u_n + 0.05, v_n + 0.05],
+                "position": [u_n * 2 - 1, v_n * 2 - 1],
+            }],
+            "timestamp": t_ms / 1000.0,
+        }, now_ms=t_ms)
+
+    _sync_wrist(now_ms)
+    ap = armnavi.dispatch("armnavi", {"action": "approach", "target": "bottle"})
+    assert ap["state"] == "running"
+
+    arrived = None
+    for tick in range(120):
+        now_ms += 50
+        _sync_wrist(now_ms)
+        cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
+        if cmd is not None:
+            ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
+            jcmd = ik.next_command()
+            assert jcmd is not None, f"IK rejected at tick {tick}: {ik._last_reject_reason}"
+            q_sim = list(jcmd["values"])
+        if dec.status == "arrived":
+            arrived = dec
+            break
+        assert dec.status != "failed", dec.reason
+
+    assert arrived is not None and arrived.handoff is not None
+    # Verify list_visible_objects reports 3D base coordinates
+    listed = armnavi.dispatch("armnavi", {"action": "list_visible_objects"})
+    assert listed["count"] == 1
+    assert np.allclose(listed["objects"][0]["position_base"], target_base, atol=0.01)
+
+
+def test_dynamic_body_mount_and_debug_view_render():
+    """Camera declaring `vendor.body_mount` (`motus.camera_mount/1`) starts without
+    static extrinsics and activates once a mount transform arrives; view.render draws cleanly."""
+    from plugins.armnavi import view as view_mod
+
+    ik = _make_ik(_single_arm_descriptor(expected_hz=20.0))
+    eef_desc = ik.dispatch("ik", {"action": "info"})["control_interface"]
+    cam_decl = {
+        "schema": "motus.camera/1",
+        "id": "kuavo/head/rgb",
+        "width": 640,
+        "height": 480,
+        "K": [600.0, 0.0, 320.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0],
+        "source": "measured",
+        "vendor": {
+            "body_mount": {
+                "schema": "motus.camera_mount/1",
+                "mode": "dynamic",
+                "length_unit": "m",
+                "transform_direction": "body_from_camera",
+                "parent_frame": "base_link",
+                "child_frame": "head_optical",
+                "topic": "/kuavo/camera/mount",
+            }
+        },
+    }
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": eef_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": {
+            "/cam/objects": {**cam_decl, "topic": "/cam/objects"},
+            "/cam/depth": {**cam_decl, "topic": "/cam/depth"},
+        },
+    })
+    assert res["state"] == "running", res
+    assert card._dynamic_mount_topic == "/kuavo/camera/mount"
+    assert card._extrinsics is None
+
+    # Ingest one live motus.camera_mount/1 message
+    kind = card.ingest_json({
+        "schema": "motus.camera_mount/1",
+        "mode": "dynamic",
+        "status": "available",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "parent_frame": "base_link",
+        "child_frame": "head_optical",
+        "stamp_ns": int(time.time() * 1e9),
+        "matrix": [
+            [0.0, -1.0, 0.0, 0.35],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    })
+    assert kind == "camera_mount"
+    assert card._extrinsics is not None and card._extrinsics.mount == "eye_to_hand"
+
+    # Optional debug view rendering check (skip cleanly only if cv2 absent)
+    pytest.importorskip("cv2")
+    frame = view_mod.render(
+        depth_m=np.full((480, 640), 0.75, dtype=np.float32),
+        rgb_jpeg=None,
+        decision=None,
+        track={"state": "confirmed", "position_base": [0.35, 0.0, 0.25]},
+        profile_name="parallel_gripper",
+        box=(0.45, 0.45, 0.55, 0.55),
+        intrinsics=card._intrinsics,
+        extrinsics=card._extrinsics,
+    )
+    assert frame.shape == (480, 640, 3)
+    jpg = view_mod.encode(frame)
+    assert jpg[:2] == b"\xff\xd8"
+
+
+def test_armnavi_with_ik_fed_by_sensor_skeleton_full_body():
+    """Verify end-to-end compatibility with PR #544 commit de0b84d6:
+    `ik` receives shuffled full-body `sensor/skeleton` (`valid: True, joints: [...]`),
+    aligns by joint name, publishes FK to `armnavi`, and streams `armnavi`'s `control/eef`
+    to `control/joint` seamlessly."""
+    import json
+    from plugins.armnavi import camera as cam_mod
+
+    ik = _make_ik(_single_arm_descriptor(expected_hz=20.0), max_pos_step_m=0.04, max_rot_step_rad=0.20)
+    ik_info = ik.dispatch("ik", {"action": "info"})
+
+    armnavi = ArmNaviPlugin(
+        {
+            "rate_hz": 20.0,
+            "max_linear_speed_m_s": 0.15,
+            "max_angular_speed_rad_s": 0.80,
+            "settle_s": 0.05,
+            "min_table_z_m": 0.05,
+        },
+        executor=None,
+    )
+    res = armnavi.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(cam_pos_base=(0.35, 0.0, 1.10)),
+        "eef_profile": {
+            "schema": Prof.SCHEMA,
+            "name": "rm75_2f_gripper",
+            "tcp_offset": [0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 1.0],
+            "approach_mode": "top_down",
+            "standoff_m": 0.09,
+            "insert_depth_m": 0.06,
+            "envelope_radius_m": 0.05,
+        },
+    })
+    assert res["state"] == "running", res
+
+    q_sim = [0.0, 0.45, 0.0, 1.15, 0.0, 0.60, 0.0]
+    target_base = np.array([0.32, 0.06, 0.30], dtype=np.float64)
+    now_ms = int(time.time() * 1000)
+
+    def _sync_skeleton(t_ms: int):
+        # Feed shuffled full-body sensor/skeleton payload into IK (PR #544 de0b84d6 format)
+        skeleton_joints = (
+            [{"name": "leg_l1_joint", "q": 0.12}]
+            + [{"name": n, "q": v} for n, v in reversed(list(zip(ARM_JOINTS, q_sim)))]
+            + [{"name": "head_yaw_joint", "q": -0.05}]
+        )
+        ik._on_json_input(type("Msg", (), {
+            "data": json.dumps({"valid": True, "joints": skeleton_joints, "stamp_ms": t_ms})
+        })())
+        pose_res = ik.dispatch("ik", {"action": "get_pose"})
+        assert pose_res["ok"]
+        armnavi.ingest_json({
+            "arm": pose_res["arm"],
+            "frame": pose_res["frame"],
+            "pose": pose_res["pose"],
+            "stamp_ms": t_ms,
+        }, now_ms=t_ms)
+        proj = cam_mod.base_to_pixel(target_base, armnavi._extrinsics, armnavi._intrinsics)
+        assert proj is not None
+        u_n, v_n, z_cam = proj[0] / 640.0, proj[1] / 480.0, proj[2]
+        with armnavi._obs_lock:
+            armnavi._depth_map = np.full((480, 640), z_cam, dtype=np.float32)
+            armnavi._depth_ms = t_ms
+        armnavi.ingest_json({
+            "objects": [{
+                "name": "cup",
+                "confidence": 0.92,
+                "bbox_norm": [u_n - 0.05, v_n - 0.05, u_n + 0.05, v_n + 0.05],
+                "position": [u_n * 2 - 1, v_n * 2 - 1],
+            }],
+            "timestamp": t_ms / 1000.0,
+        }, now_ms=t_ms)
+
+    _sync_skeleton(now_ms)
+    assert armnavi.dispatch("armnavi", {"action": "approach", "target": "cup"})["state"] == "running"
+
+    arrived = None
+    for tick in range(160):
+        now_ms += 50
+        _sync_skeleton(now_ms)
+        cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
+        if cmd is not None:
+            ik._on_json_input(type("Msg", (), {"data": json.dumps(cmd)})())
+            jcmd = ik.next_command()
+            assert jcmd is not None, f"IK rejected at tick {tick}: {ik._last_reject_reason}"
+            q_sim = list(jcmd["values"])
+        if dec.status == "arrived":
+            arrived = dec
+            break
+        assert dec.status != "failed", dec.reason
+
+    assert arrived is not None and arrived.handoff is not None
+
+

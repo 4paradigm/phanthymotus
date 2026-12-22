@@ -1,0 +1,941 @@
+"""Pure visual-servoing state machine & safety policy for 3D arm navigation (ROS-free).
+
+All motion decisions live here as pure functions over plain data so every
+trajectory phase, hand-profile offset, table-floor guard, workspace bound,
+occlusion coast, and stall timeout can be verified in fast deterministic tests.
+
+Core safety invariant (same as `actucore/plugins/navi`):
+**When in doubt, emit nothing (`values=None`).** Stale detections, missing live
+flange pose, missing extrinsics, lost target, table/workspace violation, stall,
+or completion all stop emitting commands so downstream `ik` / `servo` watchdogs
+hold the arm in place.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any
+
+import numpy as np
+
+from .geometry import (
+    axis_angle_to_matrix,
+    build_approach_rotation,
+    compute_approach_direction,
+    flange_to_tcp,
+    is_finite_seq,
+    matrix_to_pose,
+    matrix_to_quat,
+    pose_distance,
+    pose_to_matrix,
+    quat_to_matrix,
+    step_pose_toward,
+    tcp_to_flange,
+    unit_vector,
+    validate_pose7,
+)
+from .profile import EEFProfile, PRESETS
+from .track import (
+    COASTING,
+    CONFIRMED,
+    LOST,
+    REACQUIRING,
+    Observation3D,
+    TargetTracker3D,
+    TrackerConfig,
+)
+
+# Policy statuses
+IDLE = "idle"
+ACQUIRING = "acquiring"
+TRANSIT = "transit"
+APPROACHING = "approaching"
+INSERTING = "inserting"
+RETREATING = "retreating"
+ARRIVED = "arrived"
+BLIND = "blind"
+FAILED = "failed"
+
+# Motion modes
+MODE_IDLE = ""
+MODE_APPROACH = "approach"
+MODE_ALIGN_INSERT = "align_and_insert"
+MODE_RETREAT = "retreat"
+
+
+@dataclass
+class Config:
+    """Tunable parameters for `armnavi`. Hardware limits are adopted from downstream descriptor."""
+
+    # Motion speed & tapering
+    max_linear_speed_m_s: float = 0.15
+    max_angular_speed_rad_s: float = 0.80
+    insert_speed_m_s: float = 0.06
+    retreat_speed_m_s: float = 0.12
+    slow_distance_m: float = 0.12
+    min_linear_speed_m_s: float = 0.02
+
+    # Safe transit arc above tabletop before horizontal translation
+    transit_clearance_m: float = 0.06
+    transit_trigger_xy_m: float = 0.12
+    transit_exit_xy_m: float = 0.04
+    transit_z_tol_m: float = 0.02
+
+    # Arrival tolerances (checked on LIVE measured TCP pose, never commanded pose)
+    pos_tolerance_m: float = 0.015
+    rot_tolerance_rad: float = 0.08
+    settle_s: float = 0.20
+
+    # Command anchor re-sync threshold against live measured TCP pose
+    reanchor_pos_m: float = 0.06
+    reanchor_rot_rad: float = 0.35
+
+    # Safety guards (base_link coordinates)
+    min_table_z_m: float = 0.02
+    workspace_lower: tuple[float, float, float] = (-1.2, -1.2, -0.4)
+    workspace_upper: tuple[float, float, float] = (1.2, 1.2, 1.5)
+    max_reach_m: float = 0.0  # 0 = disabled; adopted from ik workspace if declared
+    shoulder_origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Optional per-arm workspace map from multi-arm `ik` descriptor:
+    # {arm_name: {"shoulder_origin": (x,y,z), "max_reach_m": r}}
+    arm_workspaces: dict[str, dict] = field(default_factory=dict)
+
+    # Observation freshness & timeouts
+    max_obs_age_ms: int = 500
+    max_eef_age_ms: int = 500
+    acquire_timeout_s: float = 8.0
+    stuck_timeout_s: float = 5.0
+    stuck_min_progress_m: float = 0.005
+    stuck_min_progress_rad: float = 0.02
+
+    # Tracking parameters
+    min_confidence: float = 0.35
+    sustain_confidence: float = 0.15
+    confirm_hits: int = 3
+    confirm_window: int = 5
+    gate_radius_m: float = 0.15
+    max_coast_s: float = 1.0
+    min_depth_m: float = 0.12
+    max_depth_m: float = 3.0
+
+
+@dataclass
+class HandoffSnapshot:
+    """Structured state captured on successful `approach` for downstream align/insert/grasp."""
+
+    target: str
+    frame: str
+    target_position_base: tuple[float, float, float]
+    target_extent_m: tuple[float, float] | None
+    tcp_pose_base: tuple[float, ...]
+    flange_pose_base: tuple[float, ...]
+    approach_dir_base: tuple[float, float, float]
+    standoff_m: float
+    recommended_insert_m: float
+    profile_name: str
+    arm: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "frame": self.frame,
+            "target_position_base": [round(v, 4) for v in self.target_position_base],
+            "target_extent_m": (
+                [round(v, 4) for v in self.target_extent_m]
+                if self.target_extent_m is not None
+                else None
+            ),
+            "tcp_pose_base": [round(v, 5) for v in self.tcp_pose_base],
+            "flange_pose_base": [round(v, 5) for v in self.flange_pose_base],
+            "approach_dir_base": [round(v, 4) for v in self.approach_dir_base],
+            "standoff_m": round(self.standoff_m, 4),
+            "recommended_insert_m": round(self.recommended_insert_m, 4),
+            "profile": self.profile_name,
+            "arm": self.arm,
+        }
+
+
+@dataclass
+class State:
+    """Mutable per-action state owned by the card and passed into `step()`."""
+
+    mode: str = MODE_IDLE
+    target: str = ""
+    arm: str = ""
+    frame: str = "base_link"
+    profile: EEFProfile = field(default_factory=lambda: PRESETS["parallel_gripper"])
+    tracker: TargetTracker3D = field(default_factory=TargetTracker3D)
+
+    # Transit & phase tracking
+    phase: str = IDLE
+    transit_done: bool = False
+    transit_z_m: float | None = None
+    cmd_tcp_pose: tuple[float, ...] | None = None
+
+    # Fixed goal for align_and_insert / retreat
+    goal_tcp_pose: tuple[float, ...] | None = None
+    goal_approach_dir: tuple[float, float, float] | None = None
+    insert_depth_m: float = 0.0
+    insert_offset_tcp: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    insert_rot_tcp: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    refine_visual: bool = True
+    retreat_distance_m: float = 0.0
+    retreat_direction: str = "up"
+
+    # Timers & progress monitors
+    acquiring_for_s: float = 0.0
+    settled_for_s: float = 0.0
+    stuck_for_s: float = 0.0
+    stuck_anchor_pose: tuple[float, ...] | None = None
+    arrived: bool = False
+    failed_reason: str = ""
+
+    # Last computed geometry for view overlay and handoff
+    last_target_base: tuple[float, float, float] | None = None
+    last_approach_tcp: tuple[float, ...] | None = None
+    last_approach_dir: tuple[float, float, float] | None = None
+    last_handoff: HandoffSnapshot | None = None
+
+
+@dataclass
+class Decision:
+    """One tick's output. `flange_pose` is None whenever nothing should be published."""
+
+    flange_pose: tuple[float, ...] | None
+    status: str
+    reason: str = ""
+    tcp_pose_goal: tuple[float, ...] | None = None
+    target_pos_base: tuple[float, float, float] | None = None
+    position_error_m: float | None = None
+    rotation_error_rad: float | None = None
+    handoff: dict[str, Any] | None = None
+
+    @property
+    def publishes(self) -> bool:
+        return self.flange_pose is not None
+
+
+def tracker_config_from(config: Config) -> TrackerConfig:
+    return TrackerConfig(
+        confirm_hits=config.confirm_hits,
+        confirm_window=config.confirm_window,
+        min_confidence=config.min_confidence,
+        sustain_confidence=config.sustain_confidence,
+        gate_radius_m=config.gate_radius_m,
+        max_coast_s=config.max_coast_s,
+    )
+
+
+def adopt_descriptor(config: Config, descriptor: dict | None) -> list[str]:
+    """Adopt workspace bounds, velocity ceilings, and observation budgets from downstream descriptor."""
+    notes: list[str] = []
+    if not isinstance(descriptor, dict) or not descriptor:
+        return notes
+
+    limits = descriptor.get("limits") or {}
+    lower = limits.get("lower")
+    upper = limits.get("upper")
+    if (
+        isinstance(lower, (list, tuple))
+        and isinstance(upper, (list, tuple))
+        and len(lower) >= 3
+        and len(upper) >= 3
+        and is_finite_seq(lower[:3])
+        and is_finite_seq(upper[:3])
+    ):
+        config.workspace_lower = (float(lower[0]), float(lower[1]), float(lower[2]))
+        config.workspace_upper = (float(upper[0]), float(upper[1]), float(upper[2]))
+
+    max_vel = limits.get("max_velocity")
+    if isinstance(max_vel, (list, tuple)) and len(max_vel) >= 4 and is_finite_seq(max_vel[:4]):
+        lin_cap = min(abs(float(v)) for v in max_vel[:3] if float(v) > 0) if any(float(v) > 0 for v in max_vel[:3]) else None
+        ang_cap = abs(float(max_vel[3])) if float(max_vel[3]) > 0 else None
+        if lin_cap is not None and config.max_linear_speed_m_s > lin_cap:
+            notes.append(
+                f"max_linear_speed_m_s {config.max_linear_speed_m_s:g} 超过下游上限 {lin_cap:g} m/s，已压回"
+            )
+            config.max_linear_speed_m_s = lin_cap
+        if ang_cap is not None and config.max_angular_speed_rad_s > ang_cap:
+            notes.append(
+                f"max_angular_speed_rad_s {config.max_angular_speed_rad_s:g} 超过下游上限 {ang_cap:g} rad/s，已压回"
+            )
+            config.max_angular_speed_rad_s = ang_cap
+
+    workspace = descriptor.get("workspace")
+    if isinstance(workspace, dict):
+        sh = workspace.get("shoulder_origin_m")
+        if isinstance(sh, (list, tuple)) and len(sh) == 3 and is_finite_seq(sh):
+            config.shoulder_origin = (float(sh[0]), float(sh[1]), float(sh[2]))
+        reach = workspace.get("max_reach_m")
+        if not isinstance(reach, bool) and isinstance(reach, (int, float)) and math.isfinite(float(reach)) and float(reach) > 0:
+            config.max_reach_m = float(reach)
+
+    arms_meta = descriptor.get("arms")
+    if isinstance(arms_meta, dict):
+        parsed_arms: dict[str, dict] = {}
+        for arm_name, meta in arms_meta.items():
+            ws = meta.get("workspace") if isinstance(meta, dict) else None
+            if not isinstance(ws, dict):
+                continue
+            entry: dict = {}
+            sh = ws.get("shoulder_origin_m")
+            if isinstance(sh, (list, tuple)) and len(sh) == 3 and is_finite_seq(sh):
+                entry["shoulder_origin"] = (float(sh[0]), float(sh[1]), float(sh[2]))
+            reach = ws.get("max_reach_m")
+            if not isinstance(reach, bool) and isinstance(reach, (int, float)) and math.isfinite(float(reach)) and float(reach) > 0:
+                entry["max_reach_m"] = float(reach)
+            if entry:
+                parsed_arms[str(arm_name)] = entry
+        config.arm_workspaces = parsed_arms
+
+    rate = descriptor.get("rate") or {}
+    obs_budget = rate.get("max_obs_age_ms")
+    if not isinstance(obs_budget, bool) and isinstance(obs_budget, (int, float)) and float(obs_budget) > 0:
+        budget_ms = int(float(obs_budget))
+        if budget_ms < config.max_obs_age_ms:
+            config.max_obs_age_ms = budget_ms
+            notes.append(f"观测新鲜度上限按驱动要求收紧到 {budget_ms} ms")
+
+    return notes
+
+
+# ── Target name / colour matching (consistent with `navi/policy.py`) ─────────
+
+
+def colour_text(obj: dict) -> str:
+    color = obj.get("color")
+    if isinstance(color, str):
+        return color.strip().lower()
+    if isinstance(color, dict):
+        name = color.get("name") or color.get("primary") or ""
+        return str(name).strip().lower()
+    return ""
+
+
+def hue_of(obj: dict) -> float | None:
+    color = obj.get("color")
+    if isinstance(color, dict):
+        h = color.get("hue")
+        if not isinstance(h, bool) and isinstance(h, (int, float)) and math.isfinite(float(h)):
+            return float(h)
+    return None
+
+
+def object_key(obj: dict) -> str:
+    name = str(obj.get("name") or "").strip()
+    col = colour_text(obj)
+    return f"{name}#{col}" if col else name
+
+
+def match_objects(objects: list[dict] | None, target: str, *, min_confidence: float) -> list[dict]:
+    """Return all detections matching `target` (exact key > exact name > substring)."""
+    wanted = (target or "").strip().lower()
+    if not wanted or not objects:
+        return []
+    candidates = [
+        o for o in objects
+        if isinstance(o, dict) and float(o.get("confidence") or 0.0) >= min_confidence
+    ]
+    keyed = [o for o in candidates if object_key(o).lower() == wanted]
+    if keyed:
+        return keyed
+    exact = [o for o in candidates if str(o.get("name", "")).lower() == wanted]
+    if exact:
+        return exact
+    return [o for o in candidates if wanted in str(o.get("name", "")).lower()]
+
+
+def stable_objects(frames: list[dict], *, min_frames: int, min_confidence: float) -> list[dict]:
+    """Objects appearing consistently across recent VOP frames."""
+    if not frames:
+        return []
+    counts: dict[str, int] = {}
+    latest: dict[str, dict] = {}
+    for payload in frames:
+        seen_in_frame: set[str] = set()
+        for obj in (payload.get("objects") or []):
+            if not isinstance(obj, dict) or float(obj.get("confidence") or 0.0) < min_confidence:
+                continue
+            key = object_key(obj)
+            if not key or key in seen_in_frame:
+                continue
+            seen_in_frame.add(key)
+            counts[key] = counts.get(key, 0) + 1
+            latest[key] = obj
+    out = []
+    for key, seen in counts.items():
+        if seen < min_frames:
+            continue
+        obj = latest[key]
+        out.append({
+            "key": key,
+            "name": str(obj.get("name") or ""),
+            "color": colour_text(obj),
+            "confidence": round(float(obj.get("confidence") or 0.0), 3),
+            "seen_in_frames": seen,
+            "of_frames": len(frames),
+            "object": obj,
+        })
+    out.sort(key=lambda item: (-item["seen_in_frames"], -item["confidence"], item["key"]))
+    return out
+
+
+# ── Safety validation ────────────────────────────────────────────────────────
+
+
+def _arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float], float]:
+    """Return `(shoulder_origin, max_reach_m)` for the selected arm."""
+    if arm and config.arm_workspaces:
+        entry = config.arm_workspaces.get(arm)
+        if entry is None:
+            low = arm.lower()
+            for name, val in config.arm_workspaces.items():
+                if low in ("left", "l", "左", "左臂") and ("left" in name.lower() or name.lower().endswith("_l")):
+                    entry = val
+                    break
+                if low in ("right", "r", "右", "右臂") and ("right" in name.lower() or name.lower().endswith("_r")):
+                    entry = val
+                    break
+        if isinstance(entry, dict):
+            return (
+                entry.get("shoulder_origin", config.shoulder_origin),
+                float(entry.get("max_reach_m", config.max_reach_m)),
+            )
+    return config.shoulder_origin, config.max_reach_m
+
+
+def _check_pose_safety(
+    tcp_pose: tuple[float, ...],
+    flange_pose: tuple[float, ...],
+    profile: EEFProfile,
+    config: Config,
+    arm: str = "",
+) -> str:
+    """Return an empty string if safe, or a human-readable violation message."""
+    # 1. Workspace bounding box on flange (which is what IK actually solves for)
+    lo = config.workspace_lower
+    hi = config.workspace_upper
+    fx, fy, fz = flange_pose[0], flange_pose[1], flange_pose[2]
+    if not (lo[0] <= fx <= hi[0] and lo[1] <= fy <= hi[1] and lo[2] <= fz <= hi[2]):
+        return (
+            f"目标法兰位置 ({fx:.3f}, {fy:.3f}, {fz:.3f}) 超出工作空间范围 "
+            f"[{lo[0]:.2f}..{hi[0]:.2f}, {lo[1]:.2f}..{hi[1]:.2f}, {lo[2]:.2f}..{hi[2]:.2f}]"
+        )
+
+    # 2. Spherical reach guard (when IK exposed shoulder_origin & max_reach_m)
+    sh, max_reach = _arm_reach_spec(config, arm)
+    if max_reach > 1e-6:
+        dist = math.sqrt((fx - sh[0]) ** 2 + (fy - sh[1]) ** 2 + (fz - sh[2]) ** 2)
+        # Allow small margin (5%) because workspace_summary max_reach_m is sampled
+        if dist > max_reach * 1.05:
+            return (
+                f"目标法兰距肩部 {dist:.3f} m，超出机械臂最大可达半径 {max_reach:.3f} m"
+            )
+
+    # 3. Table / floor Z clearance guard on TCP and protruding fingertips
+    tcp_z = tcp_pose[2]
+    R_tcp = quat_to_matrix(tcp_pose[3:7])
+    z_axis_z = float(R_tcp[2, 2])
+    fingertip_z = tcp_z + min(0.0, z_axis_z) * profile.finger_length_m
+    if tcp_z < config.min_table_z_m or fingertip_z < config.min_table_z_m:
+        return (
+            f"目标末端最低高度 {min(tcp_z, fingertip_z):.3f} m 低于桌面安全高度限制 "
+            f"min_table_z_m={config.min_table_z_m:.3f} m"
+        )
+    return ""
+
+
+# ── Approach / insert / retreat goal synthesis ───────────────────────────────
+
+
+def compute_approach_tcp_pose(
+    target_pos_base: np.ndarray,
+    live_tcp_pose: tuple[float, ...],
+    profile: EEFProfile,
+    config: Config,
+    *,
+    arm: str = "",
+) -> tuple[tuple[float, ...], tuple[float, float, float]]:
+    """Compute the pre-grasp TCP pose in `base_link` and the unit approach direction."""
+    sh, _ = _arm_reach_spec(config, arm)
+    approach_dir = compute_approach_direction(
+        approach_mode=profile.approach_mode,
+        target_pos_base=target_pos_base,
+        current_tcp_pos_base=live_tcp_pose[:3],
+        custom_dir=profile.approach_dir,
+        approach_tilt_rad=profile.approach_tilt_rad,
+        shoulder_origin_base=sh,
+    )
+    tcp_pos = target_pos_base - profile.standoff_m * approach_dir
+
+    if profile.orientation_mode == "position_only":
+        tcp_quat = live_tcp_pose[3:7]
+    elif profile.preferred_orientation is not None:
+        tcp_quat = profile.preferred_orientation
+    else:
+        tcp_quat = build_approach_rotation(
+            approach_dir,
+            approach_mode=profile.approach_mode,
+            current_tcp_quat=live_tcp_pose[3:7],
+            roll_rad=profile.roll_rad,
+        )
+    tcp_pose = (float(tcp_pos[0]), float(tcp_pos[1]), float(tcp_pos[2]), *tcp_quat)
+    return tcp_pose, (float(approach_dir[0]), float(approach_dir[1]), float(approach_dir[2]))
+
+
+def compute_insert_tcp_pose(
+    base_tcp_pose: tuple[float, ...],
+    *,
+    insert_depth_m: float,
+    offset_tcp: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rot_tcp: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[float, ...]:
+    """Apply TCP-frame fine alignment offset and axial insertion along `+Z_tcp`."""
+    T_base_tcp = pose_to_matrix(base_tcp_pose)
+    T_delta = np.eye(4, dtype=np.float64)
+    # Apply fine rotation (droll, dpitch, dyaw) in TCP frame if requested
+    dr, dp, dy = rot_tcp
+    if abs(dr) > 1e-9 or abs(dp) > 1e-9 or abs(dy) > 1e-9:
+        R_d = (
+            axis_angle_to_matrix((0.0, 0.0, 1.0), dy)
+            @ axis_angle_to_matrix((0.0, 1.0, 0.0), dp)
+            @ axis_angle_to_matrix((1.0, 0.0, 0.0), dr)
+        )
+        T_delta[:3, :3] = R_d
+    # TCP local translation: fine lateral/axial offset + insertion along +Z_tcp
+    T_delta[:3, 3] = [
+        float(offset_tcp[0]),
+        float(offset_tcp[1]),
+        float(offset_tcp[2]) + float(insert_depth_m),
+    ]
+    return matrix_to_pose(T_base_tcp @ T_delta)
+
+
+def compute_retreat_tcp_pose(
+    live_tcp_pose: tuple[float, ...],
+    *,
+    distance_m: float,
+    direction: str = "up",
+) -> tuple[float, ...]:
+    """Compute retreat TCP pose keeping grasp orientation unchanged."""
+    cur = validate_pose7(live_tcp_pose)
+    mode = (direction or "up").strip().lower()
+    if mode == "axial":
+        R_tcp = quat_to_matrix(cur[3:7])
+        back = -R_tcp[:, 2]
+        pos = np.array(cur[:3], dtype=np.float64) + float(distance_m) * back
+    elif mode == "up":
+        pos = np.array([cur[0], cur[1], cur[2] + float(distance_m)], dtype=np.float64)
+    else:
+        raise ValueError(f"未知的 retreat direction: {direction!r}，可选 'up' 或 'axial'")
+    return (float(pos[0]), float(pos[1]), float(pos[2]), *cur[3:7])
+
+
+# ── Main per-tick control law ────────────────────────────────────────────────
+
+
+def _sync_command_anchor(state: State, live_tcp: tuple[float, ...], config: Config) -> tuple[float, ...]:
+    if state.cmd_tcp_pose is None:
+        state.cmd_tcp_pose = live_tcp
+        return live_tcp
+    pos_drift, rot_drift = pose_distance(state.cmd_tcp_pose, live_tcp)
+    if pos_drift > config.reanchor_pos_m or rot_drift > config.reanchor_rot_rad:
+        state.cmd_tcp_pose = live_tcp
+    return state.cmd_tcp_pose
+
+
+def _check_stuck(state: State, live_tcp: tuple[float, ...], config: Config, dt: float) -> str:
+    if state.stuck_anchor_pose is None:
+        state.stuck_anchor_pose = live_tcp
+        state.stuck_for_s = 0.0
+        return ""
+    pos_moved, rot_moved = pose_distance(state.stuck_anchor_pose, live_tcp)
+    if pos_moved >= config.stuck_min_progress_m or rot_moved >= config.stuck_min_progress_rad:
+        state.stuck_anchor_pose = live_tcp
+        state.stuck_for_s = 0.0
+        return ""
+    state.stuck_for_s += dt
+    if state.stuck_for_s >= config.stuck_timeout_s:
+        return (
+            f"机械臂连续 {state.stuck_for_s:.1f} s 无明显位移进展"
+            "（可能被关节限位、奇异位形、自碰撞检测或底层保护拦截）"
+        )
+    return ""
+
+
+def _tapered_linear_speed(pos_err: float, max_speed: float, config: Config) -> float:
+    if config.slow_distance_m <= 1e-6 or pos_err >= config.slow_distance_m:
+        return max_speed
+    frac = max(0.0, pos_err / config.slow_distance_m)
+    return max(min(config.min_linear_speed_m_s, max_speed), max_speed * frac)
+
+
+def _pose_reached(
+    live_tcp: tuple[float, ...],
+    goal_tcp: tuple[float, ...],
+    profile: EEFProfile,
+    config: Config,
+) -> tuple[bool, float, float]:
+    pos_err, rot_err = pose_distance(live_tcp, goal_tcp)
+    rot_ok = (profile.orientation_mode == "position_only") or (rot_err <= config.rot_tolerance_rad)
+    return (pos_err <= config.pos_tolerance_m and rot_ok), pos_err, rot_err
+
+
+def _drive_toward_goal(
+    *,
+    state: State,
+    live_tcp: tuple[float, ...],
+    goal_tcp: tuple[float, ...],
+    status: str,
+    reason: str,
+    max_linear_speed: float,
+    config: Config,
+    dt: float,
+    allow_arrival: bool = True,
+    target_pos_base: tuple[float, float, float] | None = None,
+    approach_dir: tuple[float, float, float] | None = None,
+) -> Decision:
+    # Convert goal TCP -> flange and verify safety BEFORE moving a millimetre.
+    goal_flange = tcp_to_flange(goal_tcp, state.profile.tcp_offset)
+    violation = _check_pose_safety(goal_tcp, goal_flange, state.profile, config, arm=state.arm)
+    if violation:
+        state.failed_reason = violation
+        state.phase = FAILED
+        return Decision(
+            flange_pose=None,
+            status=FAILED,
+            reason=violation,
+            tcp_pose_goal=goal_tcp,
+            target_pos_base=target_pos_base,
+        )
+
+    reached, pos_err, rot_err = _pose_reached(live_tcp, goal_tcp, state.profile, config)
+    if reached and allow_arrival:
+        state.settled_for_s += dt
+        if state.settled_for_s >= config.settle_s:
+            state.arrived = True
+            state.phase = ARRIVED
+            handoff_dict = None
+            if state.mode == MODE_APPROACH and target_pos_base is not None and approach_dir is not None:
+                snap = HandoffSnapshot(
+                    target=state.target,
+                    frame=state.frame,
+                    target_position_base=target_pos_base,
+                    target_extent_m=state.tracker.extent_m,
+                    tcp_pose_base=live_tcp,
+                    flange_pose_base=tcp_to_flange(live_tcp, state.profile.tcp_offset),
+                    approach_dir_base=approach_dir,
+                    standoff_m=state.profile.standoff_m,
+                    recommended_insert_m=state.profile.insert_depth_m,
+                    profile_name=state.profile.name,
+                    arm=state.arm,
+                )
+                state.last_handoff = snap
+                handoff_dict = snap.to_dict()
+            # Emit one final exact settle frame so downstream settles cleanly,
+            # then subsequent ticks return values=None.
+            return Decision(
+                flange_pose=goal_flange,
+                status=ARRIVED,
+                reason=f"已到位（位置误差 {pos_err * 1000:.1f} mm，姿态误差 {math.degrees(rot_err):.1f}°）",
+                tcp_pose_goal=goal_tcp,
+                target_pos_base=target_pos_base,
+                position_error_m=round(pos_err, 5),
+                rotation_error_rad=round(rot_err, 5),
+                handoff=handoff_dict,
+            )
+        # Still settling: hold goal smoothly
+        state.cmd_tcp_pose = goal_tcp
+        return Decision(
+            flange_pose=goal_flange,
+            status=status,
+            reason=f"到位稳定确认中（{state.settled_for_s:.2f}/{config.settle_s:.2f}s）",
+            tcp_pose_goal=goal_tcp,
+            target_pos_base=target_pos_base,
+            position_error_m=round(pos_err, 5),
+            rotation_error_rad=round(rot_err, 5),
+        )
+
+    state.settled_for_s = 0.0
+    stuck = _check_stuck(state, live_tcp, config, dt)
+    if stuck:
+        state.failed_reason = stuck
+        state.phase = FAILED
+        return Decision(
+            flange_pose=None,
+            status=FAILED,
+            reason=stuck,
+            tcp_pose_goal=goal_tcp,
+            target_pos_base=target_pos_base,
+            position_error_m=round(pos_err, 5),
+            rotation_error_rad=round(rot_err, 5),
+        )
+
+    anchor = _sync_command_anchor(state, live_tcp, config)
+    speed = _tapered_linear_speed(pos_err, max_linear_speed, config)
+    step_lin = max(1e-4, speed * max(dt, 1e-3))
+    step_ang = max(1e-4, config.max_angular_speed_rad_s * max(dt, 1e-3))
+    next_tcp = step_pose_toward(
+        anchor,
+        goal_tcp,
+        max_linear_step_m=step_lin,
+        max_angular_step_rad=step_ang,
+    )
+    next_flange = tcp_to_flange(next_tcp, state.profile.tcp_offset)
+    step_violation = _check_pose_safety(next_tcp, next_flange, state.profile, config, arm=state.arm)
+    if step_violation:
+        state.failed_reason = step_violation
+        state.phase = FAILED
+        return Decision(
+            flange_pose=None,
+            status=FAILED,
+            reason=step_violation,
+            tcp_pose_goal=goal_tcp,
+            target_pos_base=target_pos_base,
+        )
+
+    state.cmd_tcp_pose = next_tcp
+    state.phase = status
+    return Decision(
+        flange_pose=next_flange,
+        status=status,
+        reason=reason,
+        tcp_pose_goal=goal_tcp,
+        target_pos_base=target_pos_base,
+        position_error_m=round(pos_err, 5),
+        rotation_error_rad=round(rot_err, 5),
+    )
+
+
+def step(
+    *,
+    candidates_3d: list[Observation3D] | None,
+    live_flange_pose: tuple[float, ...] | None,
+    has_extrinsics: bool,
+    config: Config,
+    state: State,
+    dt: float,
+) -> Decision:
+    """Execute one control tick and return a `Decision`."""
+    dt = max(1e-4, float(dt))
+
+    if state.mode == MODE_IDLE:
+        return Decision(flange_pose=None, status=IDLE, reason="待命")
+    if state.arrived:
+        return Decision(flange_pose=None, status=ARRIVED, reason="已完成")
+    if state.failed_reason:
+        return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+
+    # Live flange pose is mandatory for EVERY motion mode (never move blind).
+    if live_flange_pose is None:
+        return Decision(
+            flange_pose=None,
+            status=BLIND,
+            reason="缺少当前机械臂末端位姿反馈（请连接 ik/eef_pose 或 state/joint）",
+        )
+
+    live_flange = validate_pose7(live_flange_pose)
+    live_tcp = flange_to_tcp(live_flange, state.profile.tcp_offset)
+
+    # ── Mode 1: RETREAT (pure geometric lift / axial back-off, vision not required) ──
+    if state.mode == MODE_RETREAT:
+        if state.goal_tcp_pose is None:
+            try:
+                state.goal_tcp_pose = compute_retreat_tcp_pose(
+                    live_tcp,
+                    distance_m=state.retreat_distance_m,
+                    direction=state.retreat_direction,
+                )
+            except ValueError as exc:
+                state.failed_reason = str(exc)
+                state.phase = FAILED
+                return Decision(flange_pose=None, status=FAILED, reason=str(exc))
+        return _drive_toward_goal(
+            state=state,
+            live_tcp=live_tcp,
+            goal_tcp=state.goal_tcp_pose,
+            status=RETREATING,
+            reason=f"沿 {state.retreat_direction} 方向回退 {state.retreat_distance_m:.2f} m",
+            max_linear_speed=min(config.retreat_speed_m_s, config.max_linear_speed_m_s),
+            config=config,
+            dt=dt,
+            allow_arrival=True,
+        )
+
+    # ── Mode 2: ALIGN_AND_INSERT (fine TCP offset + axial insert along +Z_tcp) ──
+    if state.mode == MODE_ALIGN_INSERT:
+        # Optional one-shot lateral visual refinement before computing final insert pose
+        # (only when fresh confirmed target exists; blind-zone absence gracefully skips refinement).
+        if state.goal_tcp_pose is None:
+            base_tcp = live_tcp
+            if (
+                state.refine_visual
+                and has_extrinsics
+                and candidates_3d is not None
+                and state.last_handoff is not None
+            ):
+                state.tracker.update(candidates_3d, dt)
+                if state.tracker.is_live_confirmed and state.tracker.position is not None:
+                    # Refine lateral offset perpendicular to +Z_tcp toward latest target position
+                    R_tcp = quat_to_matrix(base_tcp[3:7])
+                    z_axis = R_tcp[:, 2]
+                    diff = state.tracker.position - np.array(base_tcp[:3], dtype=np.float64)
+                    lateral = diff - float(np.dot(diff, z_axis)) * z_axis
+                    # Clamp refinement to a safe 4 cm neighbourhood so a bad detection cannot yank the arm
+                    lat_norm = float(np.linalg.norm(lateral))
+                    if lat_norm > 0.04:
+                        lateral = lateral * (0.04 / lat_norm)
+                    base_tcp = (
+                        base_tcp[0] + float(lateral[0]),
+                        base_tcp[1] + float(lateral[1]),
+                        base_tcp[2] + float(lateral[2]),
+                        *base_tcp[3:7],
+                    )
+            state.goal_tcp_pose = compute_insert_tcp_pose(
+                base_tcp,
+                insert_depth_m=state.insert_depth_m,
+                offset_tcp=state.insert_offset_tcp,
+                rot_tcp=state.insert_rot_tcp,
+            )
+        return _drive_toward_goal(
+            state=state,
+            live_tcp=live_tcp,
+            goal_tcp=state.goal_tcp_pose,
+            status=INSERTING,
+            reason=f"精对准并沿 +Z_tcp 推进 {state.insert_depth_m * 1000:.0f} mm",
+            max_linear_speed=min(config.insert_speed_m_s, config.max_linear_speed_m_s),
+            config=config,
+            dt=dt,
+            allow_arrival=True,
+            target_pos_base=state.last_target_base,
+        )
+
+    # ── Mode 3: APPROACH (visual 3D tracking -> safe transit -> TCP standoff pre-grasp) ──
+    if not has_extrinsics:
+        state.failed_reason = "缺少有效的相机手眼外参，拒绝视觉抵近（请声明 camera_info.extrinsics 或配置 camera_extrinsics）"
+        state.phase = FAILED
+        return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+
+    if candidates_3d is None:
+        return Decision(
+            flange_pose=None,
+            status=BLIND,
+            reason="视觉检测或深度观测过期/缺失，静默保持",
+        )
+
+    state.tracker.update(candidates_3d, dt)
+
+    if not state.tracker.is_drivable:
+        state.acquiring_for_s += dt
+        if state.tracker.state == LOST:
+            state.failed_reason = f"目标 {state.target!r} 丢失超过 {config.max_coast_s:g} s"
+            state.phase = FAILED
+            return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+        if state.acquiring_for_s >= config.acquire_timeout_s:
+            state.failed_reason = f"在 {config.acquire_timeout_s:g} s 内未稳定确认目标 {state.target!r}"
+            state.phase = FAILED
+            return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+        state.phase = ACQUIRING
+        return Decision(
+            flange_pose=None,
+            status=ACQUIRING,
+            reason=f"正在等待稳定确认目标 {state.target!r}（tracker={state.tracker.state}）",
+        )
+
+    assert state.tracker.position is not None
+    target_pos = state.tracker.position
+    target_tuple = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
+    approach_tcp, approach_dir = compute_approach_tcp_pose(
+        target_pos, live_tcp, state.profile, config, arm=state.arm
+    )
+    state.last_target_base = target_tuple
+    state.last_approach_tcp = approach_tcp
+    state.last_approach_dir = approach_dir
+
+    # Compute safe transit height ONCE upon entering transit so lifting does not
+    # ratchet `transit_z_m` upward on every tick.
+    horiz_dist = math.hypot(approach_tcp[0] - live_tcp[0], approach_tcp[1] - live_tcp[1])
+    if not state.transit_done and state.transit_z_m is None:
+        if horiz_dist <= config.transit_trigger_xy_m:
+            state.transit_done = True
+        else:
+            approach_flange = tcp_to_flange(approach_tcp, state.profile.tcp_offset)
+            flange_above_tcp = max(0.0, approach_flange[2] - approach_tcp[2])
+            max_safe_tcp_z = config.workspace_upper[2] - flange_above_tcp - 0.03
+            desired_transit_z = min(
+                max_safe_tcp_z,
+                max(live_tcp[2], approach_tcp[2]) + config.transit_clearance_m,
+            )
+            candidate_lift = (live_tcp[0], live_tcp[1], desired_transit_z, *approach_tcp[3:7])
+            candidate_over = (approach_tcp[0], approach_tcp[1], desired_transit_z, *approach_tcp[3:7])
+            if (
+                _check_pose_safety(
+                    candidate_lift, tcp_to_flange(candidate_lift, state.profile.tcp_offset), state.profile, config, arm=state.arm
+                )
+                or _check_pose_safety(
+                    candidate_over, tcp_to_flange(candidate_over, state.profile.tcp_offset), state.profile, config, arm=state.arm
+                )
+            ):
+                desired_transit_z = max(live_tcp[2], approach_tcp[2])
+            state.transit_z_m = desired_transit_z
+
+    if not state.transit_done and state.transit_z_m is not None:
+        if horiz_dist <= config.transit_exit_xy_m:
+            state.transit_done = True
+            state.transit_z_m = None
+        else:
+            # Stage 1a: lift vertically keeping current orientation (rotating a long
+            # gripper/hand before clearing the tabletop swings the wrist/fingers and
+            # can knock neighbours or spike flange reach); Stage 1b: translate and
+            # orient smoothly at safe transit height.
+            if live_tcp[2] < state.transit_z_m - config.transit_z_tol_m:
+                transit_goal = (
+                    live_tcp[0],
+                    live_tcp[1],
+                    state.transit_z_m,
+                    *live_tcp[3:7],
+                )
+                transit_reason = f"先保持姿态抬升至安全过渡高度 z={state.transit_z_m:.2f} m"
+            else:
+                transit_goal = (
+                    approach_tcp[0],
+                    approach_tcp[1],
+                    state.transit_z_m,
+                    *approach_tcp[3:7],
+                )
+                transit_reason = f"沿安全过渡高度 z={state.transit_z_m:.2f} m 平移并调整抓取姿态"
+            return _drive_toward_goal(
+                state=state,
+                live_tcp=live_tcp,
+                goal_tcp=transit_goal,
+                status=TRANSIT,
+                reason=transit_reason,
+                max_linear_speed=config.max_linear_speed_m_s,
+                config=config,
+                dt=dt,
+                allow_arrival=False,
+                target_pos_base=target_tuple,
+                approach_dir=approach_dir,
+            )
+
+    # Arrival MUST be backed by a live confirmed observation, never a coasting prediction.
+    allow_arrival = state.tracker.is_live_confirmed
+    status_note = (
+        f"视觉伺服抵近 {state.target}（profile={state.profile.name}, standoff={state.profile.standoff_m:.2f}m）"
+        if allow_arrival
+        else f"目标短暂遮挡滑行中（{state.tracker.state}），保持缓慢抵近"
+    )
+    return _drive_toward_goal(
+        state=state,
+        live_tcp=live_tcp,
+        goal_tcp=approach_tcp,
+        status=APPROACHING,
+        reason=status_note,
+        max_linear_speed=config.max_linear_speed_m_s,
+        config=config,
+        dt=dt,
+        allow_arrival=allow_arrival,
+        target_pos_base=target_tuple,
+        approach_dir=approach_dir,
+    )

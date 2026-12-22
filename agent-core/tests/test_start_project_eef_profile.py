@@ -1,0 +1,126 @@
+"""Verify start-project forwards `eef_profile` from a hand/gripper card to `control/eef` cards
+(`armnavi` and `ik`) without leaking it into unrelated cards (camera, vop, mic)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import pathlib
+import sys
+import tempfile
+import types
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
+os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
+
+from api import config as config_api  # noqa: E402
+import config  # noqa: E402
+
+
+HAND, CAM, VOP, DEPTH, ARMNAVI, IK, SERVO = (
+    'card-hand', 'card-cam', 'card-vop', 'card-depth', 'card-armnavi', 'card-ik', 'card-servo'
+)
+
+EEF_PROFILE = {
+    'schema': 'motus.eef_profile/1',
+    'name': 'linkerhand_l20',
+    'tcp_offset': [0.03, 0.0, 0.14, 0.0, 0.70710678, 0.0, 0.70710678],
+    'approach_mode': 'side',
+    'standoff_m': 0.12,
+    'insert_depth_m': 0.09,
+    'envelope_radius_m': 0.10,
+}
+
+
+def _card(cid, tool):
+    return {'id': cid, 'toolName': tool, 'mcpId': f'mcp-{tool}'}
+
+
+def _conn(src, dst, fmt, topic):
+    return {'fromCardId': src, 'toCardId': dst, 'fromPortIdx': '0',
+            'toPortIdx': '0', 'format': fmt, 'fromTopic': topic}
+
+
+def test_start_project_forwards_standalone_hand_eef_profile_only_to_control_eef_cards(monkeypatch):
+    starts = {}
+    topic_outs = {
+        CAM: [{'topic': '/cam/rgb', 'format': 'image/jpeg'}],
+        VOP: [{'topic': '/cam/objects', 'format': 'data/json'}],
+        DEPTH: [{'topic': '/cam/depth', 'format': 'image/depth-zlib'}],
+        ARMNAVI: [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}],
+        IK: [{'topic': '/actucore/ik/cmd', 'format': 'control/joint'}],
+        SERVO: [],
+        HAND: [],
+    }
+    descriptors = {
+        IK: {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7},
+        SERVO: {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 7},
+    }
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'idle', 'topic_out': topic_outs.get(cid, [])}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+            if cid in descriptors:
+                data['control_interface'] = descriptors[cid]
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(HAND, 'hand_grasp'),
+            _card(CAM, 'camera'),
+            _card(VOP, 'vop'),
+            _card(DEPTH, 'visual_depth'),
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'servo'),
+        ],
+        'connections': [
+            _conn(CAM, VOP, 'image/jpeg', '/cam/rgb'),
+            _conn(CAM, DEPTH, 'image/jpeg', '/cam/rgb'),
+            _conn(VOP, ARMNAVI, 'data/json', '/cam/objects'),
+            _conn(DEPTH, ARMNAVI, 'image/depth-zlib', '/cam/depth'),
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    # Both `armnavi` and `ik` participate in the `control/eef` link -> both get `eef_profile`
+    assert starts[ARMNAVI]['eef_profile'] == EEF_PROFILE
+    assert starts[IK]['eef_profile'] == EEF_PROFILE
+    # `armnavi` also receives `ik`'s upstream `eef_pose` control_interface!
+    assert starts[ARMNAVI]['control_interface']['mode'] == 'eef_pose'
+    # Unrelated cards (camera, vop, depth, servo, hand) are NOT polluted with `eef_profile`
+    for other in (CAM, VOP, DEPTH, SERVO, HAND):
+        assert 'eef_profile' not in starts[other]
