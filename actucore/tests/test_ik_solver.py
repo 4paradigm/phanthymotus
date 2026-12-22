@@ -341,6 +341,36 @@ def test_active_set_joint_limit_masking_converges_from_clamped_seed():
     assert res.position_error_m < 1e-3
 
 
+def test_mixed_3d_to_7d_sequence_uses_live_orientation_for_slerp():
+    solver = _make_solver()
+    # 初始位形与中间 3D 点姿态差异较大，验证 3D -> 7D 过渡时从中间点实时姿态平滑 SLERP
+    q0 = [0.0, 0.2, 0.0, 0.3, 0.0, -0.2, 0.0]
+    q_mid = [0.6, 0.8, -0.3, 1.0, 0.3, -0.5, 0.2]
+    p_mid = solver.forward(q_mid)
+    # 第 0 点仅给 3D 位置，第 1 点给同位置 + 接近当前求解姿态的 7D 位姿
+    seq_3d = solve_sequence(solver, [p_mid[:3]], q0, max_joint_jump=0.65)
+    assert seq_3d.ok, seq_3d.reason
+    p_after_3d = solver.forward(seq_3d.waypoints[-1])
+    target_7d = (
+        p_after_3d[0] + 0.02,
+        p_after_3d[1],
+        p_after_3d[2],
+        p_after_3d[3],
+        p_after_3d[4],
+        p_after_3d[5],
+        p_after_3d[6],
+    )
+    seq_mixed = solve_sequence(
+        solver,
+        [p_mid[:3], target_7d],
+        q0,
+        max_joint_jump=0.65,
+    )
+    assert seq_mixed.ok, seq_mixed.reason
+    assert seq_mixed.max_position_error_m < 1e-3
+    assert seq_mixed.max_rotation_error_rad < 1e-3
+
+
 def test_realman_rm75_urdf_if_present():
     """若同级工作区存在 RM75 URDF，额外验证真实机械臂模型的单点与序列连续 IK。"""
     import os

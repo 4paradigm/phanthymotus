@@ -320,13 +320,16 @@ class IKPlugin:
                         "items": {"type": "number"},
                         "description": (
                             "目标末端位姿：3 维 [x,y,z]（仅约束位置，不限手腕朝向，推荐用于抬手/平举/伸手）"
-                            "或 7 维 [x,y,z,qx,qy,qz,qw]（米 + 单位四元数，精确约束姿态）"
+                            "或 7 维 [x,y,z,qx,qy,qz,qw]（ROS 约定 qw 在最后，无旋转为 [0,0,0,1]，切勿写成 [qw,qx,qy,qz]）"
                         ),
                     },
                     "poses": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "number"}},
-                        "description": "目标末端位姿序列，每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]",
+                        "description": (
+                            "目标末端位姿序列，每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]"
+                            "（注意 qw 在最后，无旋转为 [0,0,0,1]）"
+                        ),
                     },
                     "dx": {"type": "number", "description": "相对当前末端的前后位移增量（米，+X 向前）"},
                     "dy": {"type": "number", "description": "相对当前末端的左右位移增量（米，+Y 向左）"},

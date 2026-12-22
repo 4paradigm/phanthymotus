@@ -226,8 +226,8 @@ def solve_sequence(
         if pos_only_b:
             segments.append((idx + 1, wp_a[:3], wp_b, True))
         else:
-            start_a = wp_a if len(wp_a) == 7 else solver.forward(prev_q, extra_joints=extra_joints)
-            segments.append((idx + 1, start_a, wp_b, False))
+            # 若 wp_a 为 3 维点，保留 3 维让求解循环内用当下最新的 prev_q 计算真实 7 维起点姿态
+            segments.append((idx + 1, wp_a, wp_b, False))
 
     for wp_idx, pose_a, pose_b, pos_only in segments:
         if pos_only:
