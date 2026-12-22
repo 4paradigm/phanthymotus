@@ -715,6 +715,7 @@ class IKSolver:
             "hint": (
                 "recommended_poses_m 为可直接传给 move_to 的 88% 安全伸直参考点"
                 "（side_extend 侧平举、front_extend 前平举、up_extend 高举、down_rest 自然下垂）。"
+                "注意：坐标原点在 base_link（人形机器人通常在腰部/骨盆，不是地面），自然下垂时 z 常为负值，请以 reachable_bounds_m 与 recommended_poses_m 为准，勿把 z=0 当成最低点。"
                 "大范围动作直接一次调用 move_to 到目标点即可，内部已自动做 S 曲线平滑插值，切勿拆成多次小步 move_by。"
                 "不限手腕朝向时优先传 3 维 [x,y,z]。"
             ),

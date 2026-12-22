@@ -291,6 +291,193 @@ def solve_sequence(
     )
 
 
+def solve_joint_space_point(
+    solver: IKSolver,
+    target_pose,
+    seed_joints,
+    *,
+    rate_hz: float = 30.0,
+    max_velocity: list[float] | tuple[float, ...] | None = None,
+    extra_joints: dict[str, float] | None = None,
+) -> SequenceResult:
+    """MoveJ：先求终点 IK，再在关节空间做 S 曲线平滑直达（绕过中间笛卡尔奇异区）。"""
+    target, pos_only = validate_target(target_pose)
+    seed_q = tuple(float(v) for v in seed_joints)
+
+    res = solver.solve(target, seed_q, extra_joints=extra_joints)
+    if not res.converged:
+        # 起点位于 180° 对侧奇异构型时（如从垂臂直指头顶），用中位与屈肘多组种子重试终点 IK
+        low = np.array([-math.pi if not math.isfinite(lo) else lo for lo in solver.lower], dtype=np.float64)
+        high = np.array([math.pi if not math.isfinite(hi) else hi for hi in solver.upper], dtype=np.float64)
+        mid = 0.5 * (low + high)
+        span = high - low
+        fallback_seeds = (
+            solver._default_nominal,
+            mid,
+            low + 0.25 * span,
+            low + 0.75 * span,
+        )
+        for fb in fallback_seeds:
+            alt = solver.solve(target, fb, extra_joints=extra_joints)
+            if alt.converged:
+                res = alt
+                break
+    if not res.converged:
+        hint = "" if pos_only else "（若不限制手腕朝向，可改传 3 维 [x,y,z] 仅位置目标）"
+        return SequenceResult(
+            ok=False, waypoints=(), trajectory=(),
+            max_position_error_m=res.position_error_m,
+            max_rotation_error_rad=res.rotation_error_rad,
+            max_joint_step_rad=0.0, failed_index=0,
+            reason=(f"终点 MoveJ 求解未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
+                    f"姿态残差 {res.rotation_error_rad:.4f} rad）{hint}"),
+        )
+
+    vel = max_velocity if max_velocity is not None else [1.0] * solver.dof
+    waypoints = [seed_q, res.joints]
+    traj = resample_joint_trajectory(waypoints, rate_hz=rate_hz, max_velocity=vel)
+    return SequenceResult(
+        ok=True,
+        waypoints=tuple(waypoints),
+        trajectory=tuple(traj),
+        max_position_error_m=res.position_error_m,
+        max_rotation_error_rad=res.rotation_error_rad,
+        max_joint_step_rad=_max_abs_diff(seed_q, res.joints),
+    )
+
+
+def _validate_xyz(pt, label: str) -> np.ndarray:
+    if not isinstance(pt, (list, tuple, np.ndarray)) or len(pt) < 3:
+        raise KinematicsError(f"{label} 必须为至少 3 维的坐标 [x, y, z]")
+    arr = np.array([float(pt[0]), float(pt[1]), float(pt[2])], dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise KinematicsError(f"{label} 包含 NaN 或 Inf")
+    return arr
+
+
+_ARC_PLANE_BASES: dict[str, tuple[np.ndarray, np.ndarray]] = {
+    # ROS REP-103: +X 前, +Y 左, +Z 上
+    # yz: 身前竖直画布平面，u = 右(-Y), v = 上(+Z)
+    "yz": (np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+    # xy: 水平桌面平面，u = 前(+X), v = 左(+Y)
+    "xy": (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])),
+    # xz: 侧面竖直平面，u = 前(+X), v = 上(+Z)
+    "xz": (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+}
+
+
+def generate_circle_waypoints(
+    center,
+    radius: float,
+    *,
+    plane: str = "yz",
+    angle_deg: float = 360.0,
+    start_angle_deg: float = 0.0,
+    max_arc_step: float = DEFAULT_MAX_POS_STEP,
+) -> list[tuple[float, float, float]]:
+    """生成平面圆弧/整圆的均匀 3D 路点序列（用于 MoveC 圆心+半径模式）。"""
+    c = _validate_xyz(center, "center")
+    r = float(radius)
+    if not math.isfinite(r) or r < 1e-3:
+        raise KinematicsError(f"radius 必须为大于 0.001 m 的有限正数，收到 {radius!r}")
+    sweep_deg = float(angle_deg)
+    if not math.isfinite(sweep_deg) or abs(sweep_deg) < 1.0:
+        raise KinematicsError(f"angle_deg 绝对值至少为 1°，收到 {angle_deg!r}")
+    if abs(sweep_deg) > 1800.0:
+        raise KinematicsError("angle_deg 绝对值不能超过 1800°（5 圈）")
+    start_deg = float(start_angle_deg)
+    if not math.isfinite(start_deg):
+        raise KinematicsError("start_angle_deg 必须为有限数值")
+
+    plane_key = str(plane or "yz").strip().lower()
+    if plane_key not in _ARC_PLANE_BASES:
+        raise KinematicsError(f"plane 仅支持 yz / xy / xz，收到 {plane!r}")
+    u, v = _ARC_PLANE_BASES[plane_key]
+
+    sweep_rad = math.radians(sweep_deg)
+    start_rad = math.radians(start_deg)
+    arc_len = abs(sweep_rad) * r
+    min_segs = max(8, int(math.ceil(abs(sweep_deg) / 22.5)))
+    segs = max(min_segs, int(math.ceil(arc_len / max(0.005, float(max_arc_step)))))
+
+    pts: list[tuple[float, float, float]] = []
+    for k in range(segs + 1):
+        theta = start_rad + (k / segs) * sweep_rad
+        p = c + r * (math.cos(theta) * u + math.sin(theta) * v)
+        pts.append((float(p[0]), float(p[1]), float(p[2])))
+    return pts
+
+
+def generate_three_point_arc_waypoints(
+    start_xyz,
+    via_xyz,
+    end_xyz,
+    *,
+    max_arc_step: float = DEFAULT_MAX_POS_STEP,
+) -> list[tuple[float, float, float]]:
+    """三点定弧（起点 → 途经点 via → 终点 target），生成均匀 3D 空间圆弧路点。"""
+    a = _validate_xyz(start_xyz, "start")
+    b = _validate_xyz(via_xyz, "via")
+    c = _validate_xyz(end_xyz, "target")
+
+    ab = b - a
+    ac = c - a
+    cross = np.cross(ab, ac)
+    cross_norm = float(np.linalg.norm(cross))
+    ab_norm = float(np.linalg.norm(ab))
+    if ab_norm < 1e-4 or float(np.linalg.norm(c - b)) < 1e-4:
+        raise KinematicsError("起点、via、target 不能重合")
+    if cross_norm < 1e-6:
+        raise KinematicsError("起点、via、target 三点共线，无法确定圆弧（请检查 via 点或改用 move_to）")
+
+    normal = cross / cross_norm
+    e1 = ab / ab_norm
+    e2 = np.cross(normal, e1)
+
+    bx = ab_norm
+    cx = float(np.dot(ac, e1))
+    cy = float(np.dot(ac, e2))
+    if abs(cy) < 1e-6:
+        raise KinematicsError("起点、via、target 三点共线，无法确定圆弧")
+
+    ux = 0.5 * bx
+    uy = (cx * cx + cy * cy - bx * cx) / (2.0 * cy)
+    center = a + ux * e1 + uy * e2
+    radius = float(np.linalg.norm(a - center))
+    if radius > 10.0:
+        raise KinematicsError("三点近似共线（曲率半径过大），请改用 move_to 走直线")
+
+    def _ang(pt: np.ndarray) -> float:
+        d = pt - center
+        return math.atan2(float(np.dot(d, e2)), float(np.dot(d, e1)))
+
+    ang_a = _ang(a)
+    ang_b = _ang(b)
+    ang_c = _ang(c)
+
+    # 沿正方向（0..2pi）与负方向（-2pi..0）中，选择经过 via 点的一侧弧段
+    def _wrap_pos(delta: float) -> float:
+        return delta % (2.0 * math.pi)
+
+    pos_b = _wrap_pos(ang_b - ang_a)
+    pos_c = _wrap_pos(ang_c - ang_a)
+    if pos_b < pos_c:
+        sweep = pos_c
+    else:
+        sweep = pos_c - 2.0 * math.pi
+
+    arc_len = abs(sweep) * radius
+    min_segs = max(8, int(math.ceil(abs(math.degrees(sweep)) / 22.5)))
+    segs = max(min_segs, int(math.ceil(arc_len / max(0.005, float(max_arc_step)))))
+
+    pts: list[tuple[float, float, float]] = []
+    for k in range(1, segs + 1):
+        theta = ang_a + (k / segs) * sweep
+        p = center + radius * (math.cos(theta) * e1 + math.sin(theta) * e2)
+        pts.append((float(p[0]), float(p[1]), float(p[2])))
+    return pts
+
+
 class StreamTracker:
     """在线流式末端位姿连续 IK 跟踪器（用于 control/eef 实时流）。"""
 
