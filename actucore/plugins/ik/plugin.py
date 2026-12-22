@@ -409,11 +409,15 @@ class IKPlugin:
                         "type": "object",
                         "description": (
                             "多臂同步目标字典（推荐用于双臂同时运动，一次调用即可同拍同步起跑并做双臂互碰联合预检）："
-                            "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]}；"
+                            "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]} 或带肘部引导 {\"arm_l\": {\"pose\":[...],\"elbow_pose\":[...]}, ...}；"
                             "execute_sequence 时每条臂可传位姿列表 [[...],...] 或圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\",\"angle_deg\":360}（支持一边画圆一边画方同起同落，无需手算圆周点）；"
                             "move_arc 时为 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, \"arm_r\": {...}}；"
                             "move_joints 时为 {\"arm_l\": {\"deltas_deg\": {...}}, \"arm_r\": {\"targets_deg\": {...}}}"
                         ),
+                    },
+                    "speed_scale": {
+                        "type": "number",
+                        "description": "可选运动速度倍率，范围 (0.1, 1.0]（默认 1.0；仅允许减速，如 0.4 表示慢速轻柔移动，绝不超过硬件限速）",
                     },
                     "targets_deg": {
                         "type": ["object", "array"],
@@ -454,23 +458,23 @@ class IKPlugin:
                         "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose", "arm", "arms", "mode", "elbow_pose", "sync_duration", "wait"],
-                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；需要控制整臂姿态风格（如抬肘敬礼）时可额外传 elbow_pose=[x,y,z] 在零空间引导肘部位置；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}（默认 sync_duration=true 同起同落）；大范围动作（如平举/高举/放下）直接用 get_pose 返回的 recommended_poses_m（如 down_rest 自然下垂；注意坐标原点在 base_link 而非地面，下垂时 z 可为负值），勿把 z=0 当最低点，也勿拆成多次 move_by",
+                        "params": ["pose", "arm", "arms", "mode", "elbow_pose", "speed_scale", "sync_duration", "wait"],
+                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；需要控制整臂姿态风格（如抬肘敬礼）时可额外传 elbow_pose=[x,y,z] 在零空间引导肘部位置；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}（支持每臂传 {\"pose\":[...],\"elbow_pose\":[...]}，默认 sync_duration=true 同起同落）；可选 speed_scale (0.1~1.0] 控制快慢；大范围动作（如平举/高举/放下）直接用 get_pose 返回的 recommended_poses_m（如 down_rest 自然下垂；注意坐标原点在 base_link 而非地面，下垂时 z 可为负值），勿把 z=0 当最低点，也勿拆成多次 move_by",
                     },
                     "move_by": {
-                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
+                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "speed_scale", "wait"],
                         "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，内部先预检后执行，默认等播完返回）；大跨度目标请直接一次调用 move_to",
                     },
                     "move_arc": {
-                        "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "sync_duration", "wait"],
+                        "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "speed_scale", "sync_duration", "wait"],
                         "description": "标准圆弧/整圆轨迹（MoveC，自动按 2cm 弧长采样并做自碰撞与 S 曲线平滑，勿用 execute_sequence 手算圆周点）：画圆/半圆传 center+radius（可选 plane 默认 yz 身前平面、angle_deg 默认 360）；绕障三点弧传 via+target；双臂同步画圆传 arms",
                     },
                     "move_joints": {
-                        "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "sync_duration", "wait"],
+                        "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "speed_scale", "sync_duration", "wait"],
                         "description": "直接按关节角（推荐用度：targets_deg 绝对角 / deltas_deg 相对增量，支持只改单个或几个关节，如微调手腕/肘部/肩部）做 S 曲线平滑运动，自动做关节限位与全程自碰撞预检；关节名与合法角度范围可先通过 get_pose 的 joints_deg / joint_limits_deg 查看；双臂同步传 arms",
                     },
                     "execute_sequence": {
-                        "params": ["poses", "arm", "arms", "sync_duration", "wait"],
+                        "params": ["poses", "arm", "arms", "speed_scale", "sync_duration", "wait"],
                         "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完并返回 end_pose）；ROS REP-103 坐标系 +X前/-X后、+Y左/-Y右、+Z上/-Z下，身前画图/摆动应在 Y-Z 平面（固定 x，变化 y 左右和 z 上下，勿把 x 当左右）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值并做拐角平滑；双臂同步直接传 arms（支持混合传参：一条臂传圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\"}、另一条臂传折线顶点列表 [[...],...]，一次调用同起同落，切勿用脚本手算圆周点）",
                     },
                     "interrupt": {
@@ -1228,6 +1232,25 @@ class IKPlugin:
                 return False, res.min_clearance_m, f"同步双臂轨迹第 {idx} 步{res.reason}"
         return True, min_clear, ""
 
+    @staticmethod
+    def _parse_speed_scale(raw_scale) -> tuple[float, str]:
+        if raw_scale is None:
+            return 1.0, ""
+        if isinstance(raw_scale, bool):
+            return 1.0, "speed_scale 必须为 (0.1, 1.0] 范围内的数值"
+        try:
+            s = float(raw_scale)
+        except (TypeError, ValueError):
+            return 1.0, f"speed_scale 必须为有限数值，收到 {raw_scale!r}"
+        if not math.isfinite(s) or s < 0.1 or s > 1.0:
+            return 1.0, f"speed_scale 必须在 [0.1, 1.0] 范围内（仅允许减速不超限速），收到 {raw_scale!r}"
+        return s, ""
+
+    @staticmethod
+    def _scaled_velocity(arm_slice: dict, dof: int, speed_scale: float) -> list[float]:
+        base = arm_slice.get("max_velocity") or [1.0] * dof
+        return [float(v) * speed_scale for v in base]
+
     def _plan_move_to(
         self,
         arm_name: str,
@@ -1240,6 +1263,7 @@ class IKPlugin:
         extra=None,
         elbow_pose=None,
         check_single_collision: bool = True,
+        speed_scale: float = 1.0,
     ):
         """统一规划 move_to（支持 linear=MoveL、joint=MoveJ、auto=优先 MoveL 自动回退 MoveJ）。"""
         mode_key = str(mode or "auto").strip().lower()
@@ -1249,7 +1273,7 @@ class IKPlugin:
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
         max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
-        max_vel = arm_slice.get("max_velocity")
+        max_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
 
         def _try_linear():
             seq = solve_point_path(
@@ -1363,6 +1387,8 @@ class IKPlugin:
     def _sync_arm_trajectories(
         self,
         arm_plans: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]],
+        *,
+        speed_scale: float = 1.0,
     ) -> dict[str, tuple[tuple[float, ...], ...]]:
         """将多臂轨迹按最长一臂的时长对齐，使各臂同起同落（保持各自速度上限与拐角平滑）。"""
         max_len = max((len(traj) for _, _, _, traj in arm_plans.values()), default=0)
@@ -1372,7 +1398,7 @@ class IKPlugin:
         synced: dict[str, tuple[tuple[float, ...], ...]] = {}
         for name, (solver, arm_slice, waypoints, traj) in arm_plans.items():
             if len(traj) < max_len and len(waypoints) >= 2:
-                vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
+                vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
                 new_traj = resample_joint_trajectory(
                     list(waypoints),
                     rate_hz=self._rate_hz,
@@ -1397,6 +1423,9 @@ class IKPlugin:
             return self._error("arms 参数不能为空字典")
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划多臂运动")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
 
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
@@ -1418,6 +1447,7 @@ class IKPlugin:
             seed, seed_err = self._current_arm_seed(solver, None, arm_slice, arm_name=arm_name)
             if seed_err or seed is None:
                 return self._error(f"{arm_name} seed 无效：{seed_err}")
+            scaled_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
 
             used_mode = "linear"
             if is_arc:
@@ -1434,7 +1464,7 @@ class IKPlugin:
                     max_rot_step=max_rot_step,
                     max_joint_jump=max_joint_jump,
                     rate_hz=self._rate_hz,
-                    max_velocity=arm_slice.get("max_velocity"),
+                    max_velocity=scaled_vel,
                     extra_joints=extra,
                     connect_from_current=True,
                 )
@@ -1453,7 +1483,7 @@ class IKPlugin:
                         max_rot_step=max_rot_step,
                         max_joint_jump=max_joint_jump,
                         rate_hz=self._rate_hz,
-                        max_velocity=arm_slice.get("max_velocity"),
+                        max_velocity=scaled_vel,
                         extra_joints=extra,
                         connect_from_current=True,
                     )
@@ -1467,16 +1497,27 @@ class IKPlugin:
                         max_rot_step=max_rot_step,
                         max_joint_jump=max_joint_jump,
                         rate_hz=self._rate_hz,
-                        max_velocity=arm_slice.get("max_velocity"),
+                        max_velocity=scaled_vel,
                         extra_joints=extra,
                         connect_from_current=connect_from_current,
                     )
                 else:
                     return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表或圆弧参数字典")
             else:
+                if isinstance(target_spec, dict):
+                    arm_pose = target_spec.get("pose")
+                    if arm_pose is None:
+                        return self._error(f"arms[{raw_arm!r}] 字典缺少必填字段 pose")
+                    arm_elbow = target_spec.get("elbow_pose")
+                    arm_mode = str(target_spec.get("mode") or mode)
+                else:
+                    arm_pose = target_spec
+                    arm_elbow = None
+                    arm_mode = mode
                 seq, used_mode, plan_err = self._plan_move_to(
-                    arm_name, solver, arm_slice, target_spec, seed,
-                    mode=mode, extra=extra, check_single_collision=True,
+                    arm_name, solver, arm_slice, arm_pose, seed,
+                    mode=arm_mode, extra=extra, elbow_pose=arm_elbow,
+                    check_single_collision=True, speed_scale=speed_scale,
                 )
                 if seq is None:
                     return {"ok": False, "arm": arm_name, "error": f"{arm_name} 规划失败：{plan_err}"}
@@ -1507,7 +1548,7 @@ class IKPlugin:
             }
 
         if sync_duration and len(planned_raw) > 1:
-            synced_trajs = self._sync_arm_trajectories(planned_raw)
+            synced_trajs = self._sync_arm_trajectories(planned_raw, speed_scale=speed_scale)
         else:
             synced_trajs = {name: traj for name, (_, _, _, traj) in planned_raw.items()}
 
@@ -1622,6 +1663,9 @@ class IKPlugin:
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
 
         seq, used_mode, plan_err = self._plan_move_to(
             arm_name,
@@ -1633,6 +1677,7 @@ class IKPlugin:
             extra=args.get("extra_joints"),
             elbow_pose=args.get("elbow_pose"),
             check_single_collision=True,
+            speed_scale=speed_scale,
         )
         if seq is None:
             return self._error(plan_err)
@@ -1674,6 +1719,9 @@ class IKPlugin:
             return self._error(seed_err or "无效的 seed")
 
         extra = args.get("extra_joints")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
         arc_pts, arc_err = self._build_arc_waypoints(solver, seed, args, extra=extra)
         if arc_err or not arc_pts:
             return self._error(arc_err)
@@ -1686,7 +1734,7 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
+            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=extra,
             connect_from_current=True,
         )
@@ -1807,6 +1855,9 @@ class IKPlugin:
     def _move_joints_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 move_joints")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
         extra = args.get("extra_joints")
         wait = bool(args.get("wait", True))
 
@@ -1833,7 +1884,7 @@ class IKPlugin:
                 target_q, t_err = self._resolve_joint_target(solver, seed, spec)
                 if t_err or target_q is None:
                     return self._error(f"{arm_name} {t_err}")
-                vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
+                vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
                 waypoints = (seed, target_q)
                 traj = tuple(resample_joint_trajectory(
                     list(waypoints),
@@ -1855,7 +1906,7 @@ class IKPlugin:
                 }
 
             if sync_duration and len(planned_raw) > 1:
-                synced_trajs = self._sync_arm_trajectories(planned_raw)
+                synced_trajs = self._sync_arm_trajectories(planned_raw, speed_scale=speed_scale)
             else:
                 synced_trajs = {name: traj for name, (_, _, _, traj) in planned_raw.items()}
 
@@ -1906,7 +1957,7 @@ class IKPlugin:
         if t_err or target_q is None:
             return self._error(t_err)
 
-        vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
+        vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
         traj = tuple(resample_joint_trajectory(
             [seed, target_q],
             rate_hz=self._rate_hz,
@@ -1981,6 +2032,9 @@ class IKPlugin:
             return self._error("move_by 至少需要一个非零的位移（dx/dy/dz）或角度（droll/dpitch/dyaw）增量")
 
         extra = args.get("extra_joints")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
         cur_pose = solver.forward(seed, extra_joints=extra)
         target_xyz = [cur_pose[0] + dx, cur_pose[1] + dy, cur_pose[2] + dz]
         has_rot = any(abs(v) >= 1e-9 for v in (droll, dpitch, dyaw))
@@ -2000,7 +2054,7 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
+            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=extra,
         )
         if not seq.ok:
@@ -2049,6 +2103,9 @@ class IKPlugin:
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
 
         seq = solve_sequence(
             solver,
@@ -2058,7 +2115,7 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
+            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=args.get("extra_joints"),
             connect_from_current=bool(args.get("connect_from_current", True)),
         )

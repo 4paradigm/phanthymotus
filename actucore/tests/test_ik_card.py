@@ -951,3 +951,108 @@ def test_queued_command_preserves_live_obs_stamp_and_back_to_back_seed_continuit
     first_of_second = card.next_command()
     assert first_of_second is not None
     assert first_of_second["values"] == pytest.approx(last_cmd["values"], abs=1e-6)
+
+
+def test_speed_scale_and_multi_arm_move_to_elbow_pose():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q0,
+        "stamp_ms": 1700000001000,
+    })))
+
+    # 1. speed_scale 校验（拒绝 >1.0 或 <0.1）与减速拉长时长
+    assert card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 1.5,
+    })["ok"] is False
+    assert card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 0.05,
+    })["ok"] is False
+
+    fast = card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 1.0,
+    })
+    card.dispatch("ik", {"action": "interrupt"})
+    slow = card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 0.5,
+    })
+    assert fast["ok"] is True and slow["ok"] is True
+    assert slow["steps"] > fast["steps"] * 1.8
+
+    # 2. 多臂 move_to 支持每臂传 {"pose": [...], "elbow_pose": [...]}
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_elbow">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l4_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r4_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 0"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l4" type="revolute"><parent link="l3_l"/><child link="l4_l"/>
+        <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l4_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.2"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 0"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r4" type="revolute"><parent link="r3_l"/><child link="r4_l"/>
+        <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r4_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.2"/></joint>
+    </robot>"""
+    dual_joints = ["l1", "l2", "l3", "l4", "r1", "r2", "r3", "r4"]
+    dual_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 8,
+        "joint_names": dual_joints,
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.5] * 8,
+            "upper": [2.5] * 8,
+            "max_velocity": [1.0] * 8,
+            "max_delta_per_step": [1.0 / 30.0] * 8,
+        },
+        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0},
+        "frame": "base_link",
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 4, "unit": "rad"},
+            {"name": "arm_r", "offset": 4, "count": 4, "unit": "rad"},
+        ],
+    }
+    dual_card = IKPlugin({"urdf_xml": dual_urdf, "rate_hz": 30.0}, executor=None)
+    assert dual_card.dispatch("ik", {
+        "action": "start",
+        "control_interface": dual_desc,
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q_init = [-0.5, 0.3, 0.0, -0.8, -0.5, -0.3, 0.0, -0.8]
+    dual_card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": dual_joints,
+        "positions": q_init,
+        "stamp_ms": 1700000003000,
+    })))
+    pl = list(dual_card._solvers["arm_l"].forward(q_init[:4])[:3])
+    pr = list(dual_card._solvers["arm_r"].forward(q_init[4:])[:3])
+    res_dual = dual_card.dispatch("ik", {
+        "action": "move_to",
+        "arms": {
+            "arm_l": {"pose": [pl[0] + 0.04, pl[1], pl[2]], "elbow_pose": [0.0, 0.5, 0.3]},
+            "arm_r": {"pose": [pr[0] + 0.04, pr[1], pr[2]], "elbow_pose": [0.0, -0.5, 0.3]},
+        },
+        "speed_scale": 0.6,
+    })
+    assert res_dual["ok"] is True, res_dual
+    assert res_dual["arms"]["arm_l"]["steps"] == res_dual["arms"]["arm_r"]["steps"]
