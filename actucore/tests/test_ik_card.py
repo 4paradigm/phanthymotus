@@ -1189,6 +1189,10 @@ def test_config_rejects_restart_only_keys_while_running():
     assert bad["ok"] is False
     assert card.dispatch("ik", {"action": "info"})["topic"] == orig_topic
 
+    # 运行中也必须拒绝 solver 构造期参数（如 damping），不能静默返回 ok 却不生效
+    bad_solver = card.dispatch("ik", {"action": "config", "damping": 0.25})
+    assert bad_solver["ok"] is False
+
     # 运行中允许热改非重启项（如 pose_rate_hz）
     ok_hot = card.dispatch("ik", {"action": "config", "pose_rate_hz": 10.0})
     assert ok_hot["status"] == "ok"
@@ -1387,3 +1391,68 @@ def test_stale_joint_state_aborts_queue_and_fails_acp():
     })))
     assert card._joint_state is None
     assert "不匹配" in card.dispatch("ik", {"action": "info"})["last_reject_reason"]
+
+
+def test_single_arm_precheck_aligns_with_other_in_flight_arm_queue():
+    """规划单臂时若对侧臂正在飞行，必须按时间步对齐联合预检，不能只看对侧臂终点。"""
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_inflight">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {"lower": [-2.5] * 6, "upper": [2.5] * 6, "max_velocity": [1.5] * 6},
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+        "rate": {"expected_hz": 30.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "force_torque": None,
+    }
+    card = IKPlugin({"urdf_xml": dual_urdf}, executor=None)
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.0] * 6,
+        "stamp_ms": _now_ms(),
+    })))
+
+    # 模拟 arm_r 正在飞行：中段 r1=0.5，终点 r1=0.0（如果只看终点 r1=0.0 就会漏检中段碰撞）
+    card._queues["arm_r"] = [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    card._queue_indices["arm_r"] = 0
+
+    class _MidFlightOverlapChecker:
+        def check(self, jmap):
+            if abs(jmap.get("r1", 0.0) - 0.5) < 1e-6 and jmap.get("l1", 0.0) > 0.05:
+                return types.SimpleNamespace(colliding=True, min_clearance_m=-0.02, reason="与在途右臂中段互碰")
+            return types.SimpleNamespace(colliding=False, min_clearance_m=0.08, reason="")
+
+    card._collision_checker = _MidFlightOverlapChecker()
+    traj_l = ((0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.3, 0.0, 0.0))
+    ok, _, reason = card._check_trajectory_collision("arm_l", traj_l, solver=card._solvers["arm_l"])
+    assert ok is False
+    assert "互碰" in reason

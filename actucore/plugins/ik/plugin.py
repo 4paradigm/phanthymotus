@@ -71,11 +71,21 @@ URDF_FETCH_TIMEOUT_S = 3.0
 MOVEJ_AUTO_DIST_M = 0.45
 _ACP_TIMEOUT_S = 180
 _ACP_CALLBACK_TIMEOUT_S = 5.0
-_RESTART_ONLY_CONFIG_KEYS = frozenset({
-    "urdf_path", "urdf_xml", "tip_link", "base_link",
-    "arm_group", "topic", "pose_topic", "rate_hz",
+_NON_ARM_GROUP_KEYWORDS = ("waist", "torso", "leg", "head", "base", "lower_body", "gripper", "hand", "neck")
+_HOT_CONFIG_KEYS = frozenset({
+    "pose_rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
+    "max_joint_jump_rad", "anchor_drift_rad", "resource",
+})
+_ALL_CONFIG_KEYS = frozenset({
+    "urdf_path", "urdf_xml", "tip_link", "base_link", "arm_group",
+    "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority",
+    "max_pos_step_m", "max_rot_step_rad", "max_joint_jump_rad",
+    "position_tolerance_m", "rotation_tolerance_rad",
+    "damping", "damping_singular", "nullspace_gain", "max_iterations",
+    "anchor_drift_rad", "resource",
     "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
 })
+_RESTART_ONLY_CONFIG_KEYS = _ALL_CONFIG_KEYS - _HOT_CONFIG_KEYS
 
 
 def _urdf_qos():
@@ -194,14 +204,21 @@ def _resolve_arm_slices(descriptor: dict, arm_group: str) -> tuple[list[dict], s
         g = matched[0]
         selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), arm_group))
     elif groups:
-        # 留空时自动选中全部机械臂段（弧度单位、非 advisory、自由度 >= 3，跳过夹爪、2-DoF 头部与未换算的 deg 段）
+        # 留空时自动选中全部机械臂段（弧度单位、非 advisory、自由度 >= 3，跳过腰部/躯干/腿/头/夹爪与未换算的 deg 段）
         rad_groups = [
             g for g in groups
             if isinstance(g, dict)
             and str(g.get("unit") or "").lower() in ("rad", "")
             and not g.get("advisory")
         ]
-        arm_groups = [g for g in rad_groups if int(g.get("count", 0)) >= 3]
+        arm_groups = [
+            g for g in rad_groups
+            if int(g.get("count", 0)) >= 3
+            and not any(
+                kw in str(g.get("name") or "").lower() or kw in str(g.get("resource") or "").lower()
+                for kw in _NON_ARM_GROUP_KEYWORDS
+            )
+        ]
         if not arm_groups:
             return [], "下游 descriptor.groups 中未找到自由度 >= 3 的机械臂关节段（请显式配置 arm_group）"
         for idx, g in enumerate(arm_groups):
@@ -899,14 +916,6 @@ class IKPlugin:
 
     def _config(self, args: dict) -> dict:
         updated = {}
-        allowed = {
-            "urdf_path", "urdf_xml", "tip_link", "base_link", "arm_group",
-            "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
-            "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
-            "damping", "damping_singular", "nullspace_gain", "max_iterations",
-            "anchor_drift_rad", "resource",
-            "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
-        }
         with self._lock:
             if self._running:
                 blocked = sorted(
@@ -918,7 +927,7 @@ class IKPlugin:
                         f"卡片运行中不支持热更新以下配置项，请先 stop 后再修改：{blocked}"
                     )
             for k, v in args.items():
-                if k in allowed and v is not None:
+                if k in _ALL_CONFIG_KEYS and v is not None:
                     self._cfg[k] = v
                     updated[k] = v
             if "topic" in updated:
@@ -958,7 +967,7 @@ class IKPlugin:
         try:
             solver = self._build_solver(urdf_xml=(args or {}).get("urdf_xml"))
             return requested or "default", solver, {}, ""
-        except KinematicsError as exc:
+        except (KinematicsError, OSError) as exc:
             return "", None, {}, str(exc)
 
     def _current_pose_payload(
@@ -1517,6 +1526,9 @@ class IKPlugin:
                     max_velocity=vel,
                     min_duration_s=target_duration_s,
                     smooth_passes=DEFAULT_SMOOTH_PASSES if len(waypoints) > 2 else 0,
+                    initial_velocity=self._current_arm_velocity(name, solver.dof),
+                    lower_limits=solver.lower,
+                    upper_limits=solver.upper,
                 )
                 synced[name] = tuple(new_traj)
             else:
@@ -1738,9 +1750,24 @@ class IKPlugin:
         solver: IKSolver,
         extra_joints: dict[str, float] | None = None,
     ) -> tuple[bool, float, str]:
-        """对整条关节轨迹逐帧做自碰撞检测。返回 (ok, min_clearance_m, reason)。"""
+        """对整条关节轨迹逐帧做自碰撞检测；若对侧臂正在执行轨迹，按时间对齐联合逐帧预检。"""
         if self._collision_checker is None or not trajectory:
             return True, math.inf, ""
+        # 收集其他正在执行中的机械臂剩余轨迹，按时间步对齐联合预检，避免错峰跨臂碰撞漏检
+        other_active: dict[str, tuple[IKSolver, tuple[tuple[float, ...], ...]]] = {}
+        with self._lock:
+            for other_name, q_traj in self._queues.items():
+                if other_name == arm_name or not q_traj:
+                    continue
+                other_solver = self._solvers.get(other_name)
+                if other_solver is None:
+                    continue
+                idx = self._queue_indices.get(other_name, 0)
+                rem = tuple(q_traj[idx:]) if idx < len(q_traj) else (q_traj[-1],)
+                other_active[other_name] = (other_solver, rem)
+        if other_active:
+            arm_plans = {arm_name: (solver, tuple(trajectory)), **other_active}
+            return self._check_multi_trajectory_collision(arm_plans, extra_joints=extra_joints)
         step_jmaps = (
             (step_idx, self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints))
             for step_idx, q in enumerate(trajectory)

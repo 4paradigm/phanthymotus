@@ -310,17 +310,17 @@ class SelfCollisionChecker:
 
         # 生成候选检测对：仅豁免树拓扑距离 <= 2 的相邻连杆（不按零位构型永久豁免，
         # 防止自然下垂位接近躯干/腿部的手臂连杆被永久漏检；起点轻擦由轨迹脱困门禁处理）
-        zero_poses = self._tree_fk({})
+        reachable_links = set(self._tree_fk({}).keys())
         active_pairs: list[tuple[int, int]] = []
         n = len(self._capsules)
         for i in range(n):
             ci = self._capsules[i]
-            if ci.link not in zero_poses:
+            if ci.link not in reachable_links:
                 continue
             ci_near = nearby.get(ci.link, set()) | (nearby.get(ci.child_link, set()) if ci.child_link else set())
             for j in range(i + 1, n):
                 cj = self._capsules[j]
-                if cj.link not in zero_poses:
+                if cj.link not in reachable_links:
                     continue
                 if cj.link in ci_near or (cj.child_link and cj.child_link in ci_near):
                     continue
