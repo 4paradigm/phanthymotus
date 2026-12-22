@@ -4626,6 +4626,7 @@ a report and not into a config file, and nothing noticed.
 | `width`/`height` | unchanged | rewritten to 640×480: the declaration describes the image **this port** publishes |
 | `K` | unchanged | **rescaled** — see below |
 | `D` | unchanged | unchanged (radial terms are dimensionless in normalised coords) |
+| `extrinsics` | unchanged (if present) | unchanged (if present) — optional `motus.camera_extrinsics/1` passthrough for 3D arm consumers (`armnavi`); drivers that publish dynamic mounts instead (e.g. Tianyi 2.0 `vendor.mounts` / `vendor.body_mount`, or optional `wrist_cameras` `vendor.extrinsics`) travel via `vendor` |
 | `pipeline` | `+ perception/vop` | `+ perception/visual_depth` |
 | `source` | `inherited` | `inherited` |
 

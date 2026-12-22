@@ -222,6 +222,7 @@ class IKPlugin:
         # 控制面状态锁（绝不持锁做 ROS destroy/remove 或耗时 IO）
         self._lock = threading.RLock()
         self._obs_lock = threading.RLock()
+        self._tracker_lock = threading.Lock()
 
         self._descriptor: dict = {}
         self._arm_slices: dict[str, dict] = {}
@@ -254,7 +255,6 @@ class IKPlugin:
         self._queues: dict[str, list[tuple[float, ...]]] = {}
         self._queue_indices: dict[str, int] = {}
         self._queue_events: dict[str, tuple[threading.Event, list[str]]] = {}
-        self._queue_obs_ms = 0
 
         # 实时观测（由 ROS 订阅回调更新）
         self._joint_state: list[float] | None = None
@@ -264,6 +264,7 @@ class IKPlugin:
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_arm: str = ""
         self._stream_eef_ms = 0
+        self._stream_eef_obs_ms = 0
         self._stream_eef_recv_ms = 0
         self._stream_eef_ttl_ms = 250
         self._stream_eef_seq = 0
@@ -721,7 +722,7 @@ class IKPlugin:
                 if urdf_for_col and bool(self._cfg.get("self_collision_check", True))
                 else None
             )
-        except KinematicsError as exc:
+        except (KinematicsError, OSError, ValueError, TypeError) as exc:
             self._descriptor = prev_descriptor
             return self._error(f"初始化 IK 求解器失败：{exc}")
 
@@ -818,7 +819,9 @@ class IKPlugin:
                 box[0] = "interrupted"
                 ev.set()
             self._queue_events = {}
-            for tr in self._trackers.values():
+            trackers_to_reset = list(self._trackers.values())
+        with self._tracker_lock:
+            for tr in trackers_to_reset:
                 tr.reset()
 
         if timer is not None:
@@ -843,17 +846,26 @@ class IKPlugin:
         self._stop()
 
     def _interrupt(self, args: dict | None = None) -> dict:
-        target_arm = str((args or {}).get("arm") or "").strip()
+        raw_arm = str((args or {}).get("arm") or "").strip()
+        trackers_to_reset: list[StreamTracker] = []
+        resolved_arm = ""
         with self._lock:
-            if target_arm and target_arm in self._solvers:
-                self._queues.pop(target_arm, None)
-                self._queue_indices.pop(target_arm, None)
-                item = self._queue_events.pop(target_arm, None)
+            if raw_arm:
+                if raw_arm in self._solvers:
+                    resolved_arm = raw_arm
+                else:
+                    aliased = self._match_arm_alias(raw_arm, list(self._solvers))
+                    if aliased is not None:
+                        resolved_arm = aliased
+            if resolved_arm and resolved_arm in self._solvers:
+                self._queues.pop(resolved_arm, None)
+                self._queue_indices.pop(resolved_arm, None)
+                item = self._queue_events.pop(resolved_arm, None)
                 if item is not None:
                     item[1][0] = "interrupted"
                     item[0].set()
-                if target_arm in self._trackers:
-                    self._trackers[target_arm].reset()
+                if resolved_arm in self._trackers:
+                    trackers_to_reset.append(self._trackers[resolved_arm])
             else:
                 self._queues = {}
                 self._queue_indices = {}
@@ -861,10 +873,24 @@ class IKPlugin:
                     box[0] = "interrupted"
                     ev.set()
                 self._queue_events = {}
-                for tr in self._trackers.values():
-                    tr.reset()
+                trackers_to_reset.extend(self._trackers.values())
+            default_arm = self._default_arm
+            available_arms = list(self._solvers)
+        with self._tracker_lock:
+            for tr in trackers_to_reset:
+                tr.reset()
         with self._obs_lock:
-            if not target_arm:
+            clear_stream = not resolved_arm
+            if not clear_stream and self._stream_eef_pose is not None:
+                s_arm = self._stream_eef_arm
+                if not s_arm:
+                    clear_stream = (resolved_arm == default_arm)
+                elif s_arm == resolved_arm:
+                    clear_stream = True
+                else:
+                    s_alias = self._match_arm_alias(s_arm, available_arms)
+                    clear_stream = (s_alias == resolved_arm)
+            if clear_stream:
                 self._stream_eef_pose = None
                 self._last_stream_eef_seq = self._stream_eef_seq
         return {"state": "running" if self._running else "idle", "interrupted": True}
@@ -879,11 +905,49 @@ class IKPlugin:
             "anchor_drift_rad", "resource", "tool_tcp_offset", "tool_envelope_radius_m",
             "tool_envelopes",
         }
+        positive_floats = {
+            "pose_rate_hz", "rate_hz", "max_pos_step_m", "max_rot_step_rad",
+            "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
+            "damping", "damping_singular", "anchor_drift_rad",
+        }
+        validated: dict = {}
+        for k, v in (args or {}).items():
+            if k not in allowed or v is None:
+                continue
+            if k in ("topic", "pose_topic"):
+                s = str(v).strip()
+                if not s.startswith("/"):
+                    return self._error(f"{k} 必须是以 '/' 开头的绝对 ROS 话题路径，收到 {v!r}")
+                validated[k] = s
+            elif k in positive_floats:
+                if type(v) is bool:
+                    return self._error(f"{k} 不接受布尔值")
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    return self._error(f"{k} 必须为正有限数值，收到 {v!r}")
+                if not math.isfinite(fv) or fv <= 0.0:
+                    return self._error(f"{k} 必须为正有限数值，收到 {v!r}")
+                validated[k] = fv
+            elif k in ("max_iterations", "priority"):
+                if type(v) is bool:
+                    return self._error(f"{k} 不接受布尔值")
+                try:
+                    iv = int(v)
+                except (TypeError, ValueError):
+                    return self._error(f"{k} 必须为整数，收到 {v!r}")
+                if k == "max_iterations" and iv <= 0:
+                    return self._error(f"max_iterations 必须 > 0，收到 {v!r}")
+                validated[k] = iv
+            else:
+                validated[k] = v
+
         with self._lock:
-            for k, v in args.items():
-                if k in allowed and v is not None:
-                    self._cfg[k] = v
-                    updated[k] = v
+            if self._running and any(k in validated for k in ("topic", "pose_topic")):
+                return self._error("ik 运行中禁止修改 topic / pose_topic，请先 stop 后再配置")
+            for k, v in validated.items():
+                self._cfg[k] = v
+                updated[k] = v
             if "topic" in updated:
                 self._topic = str(self._cfg["topic"])
             if "pose_topic" in updated:
@@ -947,8 +1011,9 @@ class IKPlugin:
             if len(state) < offset + count:
                 return None
             arm_q = [float(v) for v in state[offset:offset + count]]
-        pose = solver.forward(arm_q, extra_joints=extra_joints)
-        workspace = solver.workspace_summary(extra_joints=extra_joints)
+        merged_extra = self._merged_extra_joints(extra_joints)
+        pose = solver.forward(arm_q, extra_joints=merged_extra)
+        workspace = solver.workspace_summary(extra_joints=merged_extra)
         sh = workspace.get("shoulder_origin_m") or [0.0, 0.0, 0.0]
         max_reach = float(workspace.get("max_reach_m") or 0.0)
         dist = math.sqrt(
@@ -1135,6 +1200,10 @@ class IKPlugin:
                 "joint_names": list(solver.joint_names) if solver else [],
                 "arms": list(solvers_copy),
             }
+        with self._obs_lock:
+            up_obs_ms = self._stream_eef_obs_ms
+        if up_obs_ms > 0:
+            payload["upstream_obs_age_ms"] = max(0, int(time.time() * 1000) - up_obs_ms)
         if solver is not None:
             payload["workspace"] = solver.workspace_summary()
             try:
@@ -1232,7 +1301,6 @@ class IKPlugin:
         wait: bool = True,
     ) -> dict:
         """入队一条机械臂轨迹；在线定时器运行时默认阻塞等待播完（可被 interrupt 立刻唤醒）。"""
-        now_ms = int(time.time() * 1000)
         ev = threading.Event()
         box = ["completed"]
         with self._lock:
@@ -1243,7 +1311,6 @@ class IKPlugin:
             self._queues[arm_name] = list(trajectory)
             self._queue_indices[arm_name] = 0
             self._queue_events[arm_name] = (ev, box)
-            self._queue_obs_ms = self._joint_state_ms or now_ms
             has_live_timer = self._timer is not None
 
         if wait and has_live_timer and trajectory:
@@ -1264,7 +1331,6 @@ class IKPlugin:
         wait: bool = True,
     ) -> dict:
         """原子化同时入队多臂轨迹，保证同拍同步起跑；在线模式下默认等待全部臂播完。"""
-        now_ms = int(time.time() * 1000)
         events: list[tuple[str, threading.Event, list[str]]] = []
         max_len = max((len(t) for t in arm_trajectories.values()), default=0)
         with self._lock:
@@ -1279,7 +1345,6 @@ class IKPlugin:
                 self._queue_indices[arm_name] = 0
                 self._queue_events[arm_name] = (ev, box)
                 events.append((arm_name, ev, box))
-            self._queue_obs_ms = self._joint_state_ms or now_ms
             has_live_timer = self._timer is not None
 
         if wait and has_live_timer and max_len > 0:
@@ -1315,6 +1380,8 @@ class IKPlugin:
         base_jmap: dict[str, float] = {}
         all_names = list(self._descriptor.get("joint_names") or [])
         with self._obs_lock:
+            if self._full_joint_map:
+                base_jmap.update(self._full_joint_map)
             state = list(self._joint_state) if self._joint_state is not None else None
         if state is not None and len(state) >= len(all_names):
             for n, v in zip(all_names, state):
@@ -1365,7 +1432,8 @@ class IKPlugin:
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
         max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
-        max_vel = arm_slice.get("max_velocity")
+        max_vel = self._effective_queue_max_vel(arm_slice)
+        extra = self._merged_extra_joints(extra)
 
         def _try_linear():
             seq = solve_point_path(
@@ -1528,8 +1596,8 @@ class IKPlugin:
                     max_rot_step=max_rot_step,
                     max_joint_jump=max_joint_jump,
                     rate_hz=self._rate_hz,
-                    max_velocity=arm_slice.get("max_velocity"),
-                    extra_joints=extra,
+                    max_velocity=self._effective_queue_max_vel(arm_slice),
+                    extra_joints=self._merged_extra_joints(extra),
                     connect_from_current=True,
                 )
                 used_mode = "arc"
@@ -1544,8 +1612,8 @@ class IKPlugin:
                     max_rot_step=max_rot_step,
                     max_joint_jump=max_joint_jump,
                     rate_hz=self._rate_hz,
-                    max_velocity=arm_slice.get("max_velocity"),
-                    extra_joints=extra,
+                    max_velocity=self._effective_queue_max_vel(arm_slice),
+                    extra_joints=self._merged_extra_joints(extra),
                     connect_from_current=connect_from_current,
                 )
             else:
@@ -1624,6 +1692,44 @@ class IKPlugin:
     def _has_live_joint_state(self) -> bool:
         with self._obs_lock:
             return self._joint_state is not None
+
+    def _merged_extra_joints(self, explicit_extra: dict[str, float] | None = None) -> dict[str, float] | None:
+        """Merge live non-active full-body joints (e.g. waist/torso) with optional explicit overrides."""
+        with self._obs_lock:
+            base = dict(self._full_joint_map) if self._full_joint_map else {}
+        if isinstance(explicit_extra, dict) and explicit_extra:
+            base.update({str(k): float(v) for k, v in explicit_extra.items()})
+        return base if base else None
+
+    def _effective_queue_max_vel(self, arm_slice: dict | None) -> list[float] | None:
+        """Apply both max_velocity and max_delta_per_step * rate_hz with a 15% ROS timer jitter margin."""
+        if not arm_slice:
+            return None
+        raw_vel = arm_slice.get("max_velocity")
+        raw_delta = arm_slice.get("max_delta")
+        rate_hz = max(1.0, float(self._rate_hz))
+        if raw_vel is not None and raw_delta is not None:
+            return [
+                max(1e-3, 0.85 * min(float(v), float(d) * rate_hz))
+                for v, d in zip(raw_vel, raw_delta)
+            ]
+        if raw_vel is not None:
+            return [max(1e-3, 0.85 * float(v)) for v in raw_vel]
+        if raw_delta is not None:
+            return [max(1e-3, 0.85 * float(d) * rate_hz) for d in raw_delta]
+        return None
+
+    @staticmethod
+    def _safe_int_ms(raw, fallback: int) -> int:
+        if raw is None or type(raw) is bool:
+            return fallback
+        try:
+            fv = float(raw)
+        except (TypeError, ValueError):
+            return fallback
+        if not math.isfinite(fv) or fv <= 0:
+            return fallback
+        return int(fv)
 
     def _build_joint_map(
         self,
@@ -1748,7 +1854,7 @@ class IKPlugin:
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
-        extra = args.get("extra_joints")
+        extra = self._merged_extra_joints(args.get("extra_joints"))
         arc_pts, arc_err = self._build_arc_waypoints(solver, seed, args, extra=extra)
         if arc_err or not arc_pts:
             return self._error(arc_err)
@@ -1761,7 +1867,7 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
+            max_velocity=self._effective_queue_max_vel(arm_slice),
             extra_joints=extra,
             connect_from_current=True,
         )
@@ -1908,7 +2014,7 @@ class IKPlugin:
                 target_q, t_err = self._resolve_joint_target(solver, seed, spec)
                 if t_err or target_q is None:
                     return self._error(f"{arm_name} {t_err}")
-                vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
+                vel = self._effective_queue_max_vel(arm_slice) or [1.0] * solver.dof
                 waypoints = (seed, target_q)
                 traj = tuple(resample_joint_trajectory(
                     list(waypoints),
@@ -1918,7 +2024,7 @@ class IKPlugin:
                 ))
                 planned_raw[arm_name] = (solver, arm_slice, waypoints, traj)
                 end_q = traj[-1] if traj else target_q
-                end_xyz = [round(float(v), 4) for v in solver.forward(end_q, extra_joints=extra)[:3]]
+                end_xyz = [round(float(v), 4) for v in solver.forward(end_q, extra_joints=self._merged_extra_joints(extra))[:3]]
                 arm_summaries[arm_name] = {
                     "motion_mode": "move_joints",
                     "end_pose": end_xyz,
@@ -1981,7 +2087,7 @@ class IKPlugin:
         if t_err or target_q is None:
             return self._error(t_err)
 
-        vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
+        vel = self._effective_queue_max_vel(arm_slice) or [1.0] * solver.dof
         traj = tuple(resample_joint_trajectory(
             [seed, target_q],
             rate_hz=self._rate_hz,
@@ -2055,7 +2161,7 @@ class IKPlugin:
         if all(abs(v) < 1e-9 for v in (dx, dy, dz, droll, dpitch, dyaw)):
             return self._error("move_by 至少需要一个非零的位移（dx/dy/dz）或角度（droll/dpitch/dyaw）增量")
 
-        extra = args.get("extra_joints")
+        extra = self._merged_extra_joints(args.get("extra_joints"))
         cur_pose = solver.forward(seed, extra_joints=extra)
         target_xyz = [cur_pose[0] + dx, cur_pose[1] + dy, cur_pose[2] + dz]
         has_rot = any(abs(v) >= 1e-9 for v in (droll, dpitch, dyaw))
@@ -2075,7 +2181,7 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
+            max_velocity=self._effective_queue_max_vel(arm_slice),
             extra_joints=extra,
         )
         if not seq.ok:
@@ -2125,6 +2231,7 @@ class IKPlugin:
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
+        extra_seq = self._merged_extra_joints(args.get("extra_joints"))
         seq = solve_sequence(
             solver,
             poses,
@@ -2133,8 +2240,8 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
-            extra_joints=args.get("extra_joints"),
+            max_velocity=self._effective_queue_max_vel(arm_slice),
+            extra_joints=extra_seq,
             connect_from_current=bool(args.get("connect_from_current", True)),
         )
         if not seq.ok:
@@ -2205,14 +2312,22 @@ class IKPlugin:
                         self._reject_count += 1
                         self._last_reject_reason = str(exc)
                     return
-                stamp_ms = int(payload.get("stamp_ms") or payload.get("obs_stamp_ms") or now_ms)
+                raw_cmd_stamp = payload.get("stamp_ms")
+                raw_obs_stamp = payload.get("obs_stamp_ms")
+                stamp_ms = self._safe_int_ms(raw_cmd_stamp, self._safe_int_ms(raw_obs_stamp, now_ms))
+                upstream_obs_ms = self._safe_int_ms(raw_obs_stamp, 0)
                 raw_ttl = payload.get("ttl_ms")
-                ttl_ms = int(raw_ttl) if isinstance(raw_ttl, (int, float)) and raw_ttl > 0 else 250
+                ttl_ms = (
+                    int(raw_ttl)
+                    if type(raw_ttl) is not bool and isinstance(raw_ttl, (int, float)) and math.isfinite(float(raw_ttl)) and raw_ttl > 0
+                    else 250
+                )
                 target_arm = str(payload.get("arm") or "").strip()
                 with self._obs_lock:
                     self._stream_eef_pose = pose
                     self._stream_eef_arm = target_arm
                     self._stream_eef_ms = stamp_ms
+                    self._stream_eef_obs_ms = upstream_obs_ms
                     self._stream_eef_recv_ms = now_ms
                     self._stream_eef_ttl_ms = max(120, min(1000, ttl_ms))
                     self._stream_eef_seq += 1
@@ -2269,7 +2384,10 @@ class IKPlugin:
                 aligned = [name_map[n] for n in target_names]
             else:
                 aligned = list(name_map.values())
-            stamp_ms = int(payload.get("stamp_ms") or payload.get("timestamp_ms") or now_ms)
+            stamp_ms = self._safe_int_ms(
+                payload.get("stamp_ms"),
+                self._safe_int_ms(payload.get("timestamp_ms"), now_ms),
+            )
             with self._obs_lock:
                 self._full_joint_map = name_map
                 self._joint_state = aligned
@@ -2287,7 +2405,10 @@ class IKPlugin:
                 return
             if not all(math.isfinite(v) for v in parsed):
                 return
-            stamp_ms = int(payload.get("stamp_ms") or payload.get("timestamp_ms") or now_ms)
+            stamp_ms = self._safe_int_ms(
+                payload.get("stamp_ms"),
+                self._safe_int_ms(payload.get("timestamp_ms"), now_ms),
+            )
             with self._obs_lock:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
@@ -2363,13 +2484,21 @@ class IKPlugin:
                     and self._stream_eef_recv_ms > 0
                     and (now_ms - self._stream_eef_recv_ms) <= max(250, self._stream_eef_ttl_ms * 2)
                 )
-                target_pose = self._stream_eef_pose if (has_new or stream_fresh) else None
-                requested_arm = self._stream_eef_arm if (has_new or stream_fresh) else ""
+                # Never execute an expired control/eef frame even if `has_new` is True
+                # (e.g. arrived before/during a queued move_to that finished seconds later).
+                if has_new and not stream_fresh:
+                    self._last_stream_eef_seq = self._stream_eef_seq
+                    target_pose = None
+                    requested_arm = ""
+                else:
+                    target_pose = self._stream_eef_pose if stream_fresh else None
+                    requested_arm = self._stream_eef_arm if stream_fresh else ""
                 eef_ms = self._stream_eef_ms
                 eef_seq = self._stream_eef_seq
                 live_state = list(self._joint_state) if self._joint_state is not None else None
                 live_state_ms = self._joint_state_ms
                 live_state_recv_ms = self._joint_state_recv_ms
+                stream_extra = dict(self._full_joint_map) if self._full_joint_map else None
 
             if target_pose is None or not self._solvers:
                 return None
@@ -2418,18 +2547,34 @@ class IKPlugin:
                 return None
 
             measured_arm = live_state[offset:offset + count]
-            # Between upstream 15 Hz control/eef updates, continue stepping at 30 Hz ONLY
-            # while the arm is still converging toward the active target_pose.
-            if not has_new:
-                cur_q = tracker.last_q if tracker.last_q is not None else measured_arm
-                cur_pose = solver.forward(cur_q)
-                p_err = math.sqrt(sum((cur_pose[i] - target_pose[i]) ** 2 for i in range(3)))
-                q_dot = abs(sum(cur_pose[3 + i] * target_pose[3 + i] for i in range(4)))
-                r_err = 2.0 * math.acos(max(0.0, min(1.0, q_dot)))
-                if p_err <= 1e-3 and r_err <= 5e-3:
-                    return None
 
-            solved, reason = tracker.step(target_pose, measured_arm)
+            def _accept_collision_free(cand_q: tuple[float, ...]) -> tuple[bool, str]:
+                if self._collision_checker is None:
+                    return True, ""
+                jmap = self._build_joint_map(arm_name, cand_q, solver=solver, extra_joints=stream_extra)
+                col = self._collision_checker.check(jmap)
+                if col.colliding:
+                    return False, col.reason
+                return True, ""
+
+            with self._tracker_lock:
+                # Between upstream 15 Hz control/eef updates, continue stepping at 30 Hz ONLY
+                # while the arm is still converging toward the active target_pose.
+                if not has_new:
+                    cur_q = tracker.last_q if tracker.last_q is not None else measured_arm
+                    cur_pose = solver.forward(cur_q, extra_joints=stream_extra)
+                    p_err = math.sqrt(sum((cur_pose[i] - target_pose[i]) ** 2 for i in range(3)))
+                    q_dot = abs(sum(cur_pose[3 + i] * target_pose[3 + i] for i in range(4)))
+                    r_err = 2.0 * math.acos(max(0.0, min(1.0, q_dot)))
+                    if p_err <= 1e-3 and r_err <= 5e-3:
+                        return None
+
+                solved, reason = tracker.step(
+                    target_pose,
+                    measured_arm,
+                    extra_joints=stream_extra,
+                    accept_fn=_accept_collision_free,
+                )
             with self._obs_lock:
                 self._last_stream_eef_seq = eef_seq
             if solved is None:
@@ -2437,17 +2582,14 @@ class IKPlugin:
                     self._reject_count += 1
                     self._last_reject_reason = reason
                 return None
-            if self._collision_checker is not None:
-                jmap = self._build_joint_map(arm_name, solved, solver=solver)
-                col = self._collision_checker.check(jmap)
-                if col.colliding:
-                    with self._lock:
-                        self._reject_count += 1
-                        self._last_reject_reason = col.reason
-                    return None
             arm_updates[arm_name] = solved
-            # Report the OLDEST live input stamp (joint feedback vs control/eef command)
-            # so downstream ControlSink never sees a fresh stamp masking stale joint state.
+            # Report the OLDEST live IK-input stamp (joint feedback vs control/eef command stamp)
+            # so downstream ControlSink (300 ms max_obs_age_ms) catches stale joint feedback or
+            # stale control/eef relay frames. Note: armnavi's upstream vision obs_stamp_ms (which
+            # has its own 1500 ms perception freshness gate in armnavi) is tracked in
+            # `_stream_eef_obs_ms` / `info().upstream_obs_age_ms` rather than forwarded verbatim
+            # here, so slow 1-2 Hz VOP frames don't falsely trip the 300 ms joint-servo ControlSink;
+            # callers that only send `obs_stamp_ms` without `stamp_ms` still flow through `eef_ms`.
             stamps = [s for s in (live_state_ms, eef_ms) if s and s > 0]
             obs_ms = min(now_ms, min(stamps)) if stamps else now_ms
 

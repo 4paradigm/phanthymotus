@@ -117,12 +117,15 @@ class ArmNaviPlugin:
         self._intrinsics: camera_mod.Intrinsics | None = None
         self._extrinsics: camera_mod.Extrinsics | None = None
         self._extrinsics_ms: int = 0
+        self._extrinsics_recv_ms: int = 0
         self._dynamic_mount_topic: str = ""
         self._expected_frame: str = "base_link"
         self._objects_frame: tuple[int, int] = (0, 0)
         self._limit_notes: list[str] = []
         self._camera_notes: list[str] = []
         self._profile_notes: list[str] = []
+        self._explicit_min_table_z: bool = False
+        self._state_gen: int = 0
         self._binding: dict = {}
         self._approach_profile_base: profile_mod.EEFProfile | None = None
         self._approach_overrides: dict = {}
@@ -139,6 +142,7 @@ class ArmNaviPlugin:
         self._default_eef_pose: tuple[float, ...] | None = None
         self._eef_frame: str = ""
         self._eef_ms: int = 0
+        self._eef_recv_ms: int = 0
 
         # Background view renderer (never blocks control tick)
         self._view_next_at = 0.0
@@ -440,9 +444,11 @@ class ArmNaviPlugin:
 
         # Rebuild effective policy config from base cfg + downstream limits
         cfg = self._build_policy_config()
-        explicit_min_z = self._cfg.get("min_table_z_m") is not None and (
-            float(self._cfg.get("min_table_z_m")) != policy_mod.Config.min_table_z_m
+        explicit_min_z = self._explicit_min_table_z or (
+            self._cfg.get("min_table_z_m") is not None
+            and float(self._cfg.get("min_table_z_m")) != policy_mod.Config.min_table_z_m
         )
+        self._explicit_min_table_z = explicit_min_z
         limit_notes = policy_mod.adopt_descriptor(cfg, descriptor, explicit_min_table_z=explicit_min_z)
         expected_frame = str(descriptor.get("frame") or self._cfg.get("frame") or "base_link").strip() or "base_link"
 
@@ -493,15 +499,18 @@ class ArmNaviPlugin:
             self._last_error = ""
             self._last_decision = None
             self._last_tick = 0.0
+            self._state_gen += 1
             self._state = policy_mod.State(
                 frame=expected_frame,
                 profile=active_profile,
                 tracker=TargetTracker3D(policy_mod.tracker_config_from(cfg)),
             )
-            self._running = True
 
+        # Build ROS node, bind inputs, and validate camera geometry BEFORE adding the
+        # node to the executor or setting `_running = True`, so callbacks/ticks never
+        # race against half-initialized camera/binding state.
         try:
-            self._open_ros()
+            self._open_ros(register_executor=False)
             binding, bind_err = self._bind_inputs(
                 inputs, args.get("camera_info"), args.get("input_bindings")
             )
@@ -532,7 +541,12 @@ class ArmNaviPlugin:
             )
             binding["camera_mount"] = self._dynamic_mount_topic
 
-        self._binding = binding
+        with self._lock:
+            self._binding = binding
+            self._running = True
+            node = self._node
+        if node is not None and self._executor is not None:
+            self._executor.add_node(node)
         log.info(
             "armnavi started: topic=%s %.1f Hz profile=%s frame=%s inputs=%s",
             self._topic,
@@ -823,6 +837,7 @@ class ArmNaviPlugin:
             prev_handoff = self._state.last_handoff
             self._approach_profile_base = call_base
             self._approach_overrides = dict(overrides)
+            self._state_gen += 1
             self._state = policy_mod.State(
                 mode=policy_mod.MODE_APPROACH,
                 target=target,
@@ -861,13 +876,18 @@ class ArmNaviPlugin:
             arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
             eff_profile = self._profile.for_arm(arm)
 
-        insert_depth = (
-            float(args["insert_depth_m"])
-            if args.get("insert_depth_m") is not None
-            else eff_profile.insert_depth_m
-        )
+        raw_depth = args.get("insert_depth_m")
+        if raw_depth is None:
+            insert_depth = eff_profile.insert_depth_m
+        elif type(raw_depth) is bool:
+            return self._error(f"insert_depth_m 不接受布尔值，收到 {raw_depth!r}")
+        else:
+            try:
+                insert_depth = float(raw_depth)
+            except (TypeError, ValueError):
+                return self._error(f"insert_depth_m 必须为非负有限数值，收到 {raw_depth!r}")
         if not math.isfinite(insert_depth) or insert_depth < 0.0:
-            return self._error(f"insert_depth_m 必须为非负有限数值，收到 {args.get('insert_depth_m')!r}")
+            return self._error(f"insert_depth_m 必须为非负有限数值，收到 {raw_depth!r}")
 
         raw_off = args.get("offset_tcp")
         if raw_off is None:
@@ -889,13 +909,22 @@ class ArmNaviPlugin:
         refine_visual = bool(args.get("refine_visual", True))
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
+            ins_tracker = TargetTracker3D(policy_mod.tracker_config_from(self._config))
+            if refine_visual and last_handoff is not None:
+                # Seed confirmed track at approach handoff so tick 1 can fuse live detections
+                # for lateral refinement instead of needing confirm_hits=3 before freezing goal.
+                ins_tracker.seed_confirmed(
+                    last_handoff.target_position_base,
+                    extent_m=last_handoff.target_extent_m,
+                )
+            self._state_gen += 1
             self._state = policy_mod.State(
                 mode=policy_mod.MODE_ALIGN_INSERT,
                 target=last_target,
                 arm=arm,
                 frame=self._expected_frame,
                 profile=eff_profile,
-                tracker=TargetTracker3D(policy_mod.tracker_config_from(self._config)),
+                tracker=ins_tracker,
                 insert_depth_m=insert_depth,
                 insert_offset_tcp=offset_tcp,
                 insert_rot_tcp=rot_tcp,
@@ -925,9 +954,18 @@ class ArmNaviPlugin:
             arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
             eff_profile = self._profile.for_arm(arm)
 
-        dist = float(args["distance_m"]) if args.get("distance_m") is not None else eff_profile.retreat_m
+        raw_dist = args.get("distance_m")
+        if raw_dist is None:
+            dist = eff_profile.retreat_m
+        elif type(raw_dist) is bool:
+            return self._error(f"distance_m 不接受布尔值，收到 {raw_dist!r}")
+        else:
+            try:
+                dist = float(raw_dist)
+            except (TypeError, ValueError):
+                return self._error(f"distance_m 必须为正数，收到 {raw_dist!r}")
         if not math.isfinite(dist) or dist <= 0.0:
-            return self._error(f"distance_m 必须为正数，收到 {args.get('distance_m')!r}")
+            return self._error(f"distance_m 必须为正数，收到 {raw_dist!r}")
         direction = str(args.get("direction") or "up").strip().lower()
         if direction not in ("up", "axial"):
             return self._error(f"direction 必须为 'up' 或 'axial'，收到 {direction!r}")
@@ -935,6 +973,7 @@ class ArmNaviPlugin:
         self._cancel_active_acp("被新的 retreat 任务替代")
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
+            self._state_gen += 1
             self._state = policy_mod.State(
                 mode=policy_mod.MODE_RETREAT,
                 arm=arm,
@@ -963,6 +1002,7 @@ class ArmNaviPlugin:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
             prev_handoff = self._state.last_handoff
+            self._state_gen += 1
             self._state = policy_mod.State(
                 frame=self._expected_frame,
                 profile=self._profile,
@@ -981,14 +1021,16 @@ class ArmNaviPlugin:
     def _stop(self) -> dict:
         self._cancel_active_acp("卡片已停止")
         with self._lock:
-            if not self._running:
-                return {"state": "idle"}
+            was_running = self._running
             self._running = False
             self._paused = False
+            self._state_gen += 1
             node, self._node = self._node, None
             timer, self._timer = self._timer, None
             self._publisher = None
             self._view_publisher = None
+        if not was_running and node is None:
+            return {"state": "idle"}
         self._stop_view_thread()
         if timer is not None and node is not None:
             try:
@@ -1013,22 +1055,32 @@ class ArmNaviPlugin:
 
     def _config_action(self, args: dict) -> dict:
         changed = {}
+        positive_cfg_keys = {
+            "max_linear_speed_m_s", "max_angular_speed_rad_s", "insert_speed_m_s",
+            "retreat_speed_m_s", "slow_distance_m", "pos_tolerance_m", "rot_tolerance_rad",
+            "settle_s", "stuck_timeout_s", "acquire_timeout_s", "gate_radius_m",
+            "min_depth_m", "max_depth_m", "max_obs_age_ms", "max_eef_age_ms",
+            "confirm_hits", "confirm_window", "max_coast_s",
+        }
+        nonneg_cfg_keys = {"transit_clearance_m", "transit_trigger_xy_m", "min_confidence", "sustain_confidence"}
+        allowed_policy_scalars = positive_cfg_keys | nonneg_cfg_keys | {"min_table_z_m"}
         try:
             # Validate before mutating any live config (atomic update)
             pending_cfg: dict = {}
+            eff_mount = str((args or {}).get("camera_mount") or self._cfg.get("camera_mount", "auto")).strip().lower()
             for key, value in (args or {}).items():
                 if value is None:
                     continue
                 if key in ("rate_hz", "profile_preset", "standoff_m", "camera_mount", "camera_extrinsics", "eef_profile"):
                     if key == "rate_hz":
-                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 < float(value) <= 100):
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not (0 < float(value) <= 100):
                             return self._error(f"rate_hz 无效：{value!r}")
                         pending_cfg[key] = float(value)
                     elif key == "profile_preset":
                         profile_mod.parse_profile(str(value))
                         pending_cfg[key] = str(value).strip().lower()
                     elif key == "standoff_m":
-                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 <= float(value) <= 2.0):
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not (0 <= float(value) <= 2.0):
                             return self._error(f"standoff_m 无效：{value!r}")
                         pending_cfg[key] = float(value)
                     elif key == "camera_mount":
@@ -1037,16 +1089,27 @@ class ArmNaviPlugin:
                             return self._error(f"camera_mount 无效：{value!r}")
                         pending_cfg[key] = m
                     elif key == "camera_extrinsics":
-                        camera_mod.parse_extrinsics(
+                        parsed_ext = camera_mod.parse_extrinsics(
                             value,
-                            default_mount="" if str(self._cfg.get("camera_mount", "auto")) == "auto" else str(self._cfg.get("camera_mount")),
+                            default_mount="" if eff_mount == "auto" else eff_mount,
                             default_parent_frame=self._expected_frame,
                             default_source="config",
                         )
+                        if (
+                            parsed_ext.mount == "eye_to_hand"
+                            and self._expected_frame
+                            and parsed_ext.parent_frame != self._expected_frame
+                        ):
+                            return self._error(
+                                f"相机外参坐标系不匹配：camera extrinsics.parent_frame 是 {parsed_ext.parent_frame!r}，"
+                                f"而下游控制坐标系是 {self._expected_frame!r}"
+                            )
                         pending_cfg[key] = dict(value)
                     elif key == "eef_profile":
                         profile_mod.parse_profile(value, default_source="config")
                         pending_cfg[key] = dict(value) if isinstance(value, dict) else value
+                    continue
+                if key not in allowed_policy_scalars:
                     continue
                 field = policy_mod.Config.__dataclass_fields__.get(key)
                 if field is None:
@@ -1056,6 +1119,10 @@ class ArmNaviPlugin:
                 val = float(value) if field.type in ("float", float) else int(value) if field.type in ("int", int) else value
                 if isinstance(val, float) and not math.isfinite(val):
                     return self._error(f"配置项 {key} 必须是有限数值")
+                if key in positive_cfg_keys and val <= 0:
+                    return self._error(f"配置项 {key} 必须为正数，收到 {value!r}")
+                if key in nonneg_cfg_keys and val < 0:
+                    return self._error(f"配置项 {key} 不能为负数，收到 {value!r}")
                 pending_cfg[key] = val
         except (ValueError, TypeError, profile_mod.ProfileError, camera_mod.CameraGeometryError) as exc:
             return self._error(str(exc))
@@ -1066,6 +1133,8 @@ class ArmNaviPlugin:
                 changed[k] = v
                 if k in policy_mod.Config.__dataclass_fields__:
                     setattr(self._config, k, v)
+            if "min_table_z_m" in pending_cfg:
+                self._explicit_min_table_z = True
             if any(k in pending_cfg for k in ("profile_preset", "standoff_m", "eef_profile")):
                 self._profile = self._initial_profile()
                 self._state.profile = self._profile
@@ -1080,7 +1149,11 @@ class ArmNaviPlugin:
                     )
                     self._extrinsics_ms = int(time.time() * 1000)
             if self._descriptor:
-                self._limit_notes = policy_mod.adopt_descriptor(self._config, self._descriptor)
+                self._limit_notes = policy_mod.adopt_descriptor(
+                    self._config,
+                    self._descriptor,
+                    explicit_min_table_z=self._explicit_min_table_z,
+                )
         return {"status": "configured", "config": changed, "profile": self._profile.to_dict()}
 
     def _info(self) -> dict:
@@ -1148,7 +1221,7 @@ class ArmNaviPlugin:
 
     # ── ROS2 wiring & callbacks ──────────────────────────────────────────────
 
-    def _open_ros(self):
+    def _open_ros(self, *, register_executor: bool = True):
         if self._executor is None:
             return
         from rclpy.node import Node
@@ -1159,12 +1232,13 @@ class ArmNaviPlugin:
         pub = node.create_publisher(String, self._topic, _sensor_qos())
         view_pub = node.create_publisher(CompressedImage, self._view_topic, _sensor_qos())
         timer = node.create_timer(1.0 / self._rate_hz, self._tick)
-        self._executor.add_node(node)
         with self._lock:
             self._node = node
             self._publisher = pub
             self._view_publisher = view_pub
             self._timer = timer
+        if register_executor:
+            self._executor.add_node(node)
 
     def _role_of(self, topic: str, fmt: str = "") -> str:
         low = topic.lower()
@@ -1265,6 +1339,18 @@ class ArmNaviPlugin:
             return
         self._ingest_mount_payload(payload)
 
+    @staticmethod
+    def _safe_stamp_ms(raw, fallback: int) -> int:
+        if raw is None or type(raw) is bool:
+            return fallback
+        try:
+            fv = float(raw)
+        except (TypeError, ValueError):
+            return fallback
+        if not math.isfinite(fv) or fv <= 0:
+            return fallback
+        return int(fv)
+
     def _ingest_mount_payload(self, payload: dict) -> bool:
         parsed = camera_mod.parse_body_mount_sample(
             payload, expected_parent_frame=self._expected_frame
@@ -1272,18 +1358,21 @@ class ArmNaviPlugin:
         if parsed is None:
             return False
         stamp_ms, extr = parsed
+        now_ms = int(time.time() * 1000)
         with self._obs_lock:
             self._extrinsics = extr
-            self._extrinsics_ms = stamp_ms or int(time.time() * 1000)
+            self._extrinsics_ms = stamp_ms or now_ms
+            self._extrinsics_recv_ms = now_ms
         return True
 
     def _on_json_msg(self, message):
         try:
             payload = json.loads(message.data)
+            if isinstance(payload, dict):
+                self.ingest_json(payload)
         except Exception:  # noqa: BLE001
+            log.debug("armnavi ignored malformed JSON message", exc_info=True)
             return
-        if isinstance(payload, dict):
-            self.ingest_json(payload)
 
     def ingest_json(self, payload: dict, *, now_ms: int | None = None) -> str:
         """Route one JSON message (VOP detections, IK eef_pose, servo_eef state, or camera_mount).
@@ -1301,7 +1390,7 @@ class ArmNaviPlugin:
             payload = self._normalise_boxes(payload)
             raw_ts = payload.get("image_stamp") or payload.get("timestamp")
             obs_ms = ts_ms
-            if isinstance(raw_ts, (int, float)) and math.isfinite(float(raw_ts)) and raw_ts > 0:
+            if type(raw_ts) is not bool and isinstance(raw_ts, (int, float)) and math.isfinite(float(raw_ts)) and raw_ts > 0:
                 obs_ms = int(raw_ts * 1000) if raw_ts < 1e11 else int(raw_ts)
             with self._obs_lock:
                 self._objects = payload
@@ -1315,7 +1404,7 @@ class ArmNaviPlugin:
                 pose7 = geom_mod.validate_pose7(payload["pose"][:7])
             except ValueError:
                 return "ignored"
-            stamp_ms = int(payload.get("stamp_ms") or ts_ms)
+            stamp_ms = self._safe_stamp_ms(payload.get("stamp_ms"), ts_ms)
             arm_name = str(payload.get("arm") or "").strip()
             frame = str(payload.get("frame") or "").strip()
             arms_map: dict[str, tuple[float, ...]] = {}
@@ -1335,6 +1424,7 @@ class ArmNaviPlugin:
                 if frame:
                     self._eef_frame = frame
                 self._eef_ms = stamp_ms
+                self._eef_recv_ms = ts_ms
             return "eef_state"
 
         # 4. `servo_eef` `state/joint` payload carrying `eef` vector
@@ -1343,10 +1433,14 @@ class ArmNaviPlugin:
                 pose7 = geom_mod.validate_pose7(payload["eef"][:7])
             except ValueError:
                 return "ignored"
-            stamp_ms = int(payload.get("stamp_ms") or ts_ms)
+            stamp_ms = self._safe_stamp_ms(payload.get("stamp_ms"), ts_ms)
+            frame = str(payload.get("frame") or "").strip()
             with self._obs_lock:
                 self._default_eef_pose = pose7
+                if frame:
+                    self._eef_frame = frame
                 self._eef_ms = stamp_ms
+                self._eef_recv_ms = ts_ms
             return "eef_state"
 
         return "ignored"
@@ -1355,15 +1449,26 @@ class ArmNaviPlugin:
         ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
         if not self._eef_ms or (ts_ms - self._eef_ms) > self._config.max_eef_age_ms:
             return None
+        if self._eef_recv_ms and (ts_ms - self._eef_recv_ms) > self._config.max_eef_age_ms:
+            return None
+        # Fail closed if live EEF feedback frame disagrees with expected control frame.
+        if self._eef_frame and self._expected_frame and self._eef_frame != self._expected_frame:
+            return None
         if arm:
             if arm in self._eef_poses:
                 return self._eef_poses[arm]
-            low = arm.lower()
+            low = arm.strip().lower()
+            left_aliases = {"left", "l", "arm_l", "left_arm", "arm_left", "左", "左手", "左臂"}
+            right_aliases = {"right", "r", "arm_r", "right_arm", "arm_right", "右", "右手", "右臂"}
             for k, v in self._eef_poses.items():
-                if (low in ("left", "l", "左", "左臂") and ("left" in k.lower() or k.lower().endswith("_l"))):
+                kl = k.lower()
+                if low in left_aliases and ("left" in kl or kl.endswith("_l")):
                     return v
-                if (low in ("right", "r", "右", "右臂") and ("right" in k.lower() or k.lower().endswith("_r"))):
+                if low in right_aliases and ("right" in kl or kl.endswith("_r")):
                     return v
+            # Fail closed on multi-arm setups instead of driving arm_r from arm_l's flange pose!
+            if self._eef_poses or len(self._config.arm_workspaces) > 1:
+                return None
         return self._default_eef_pose
 
     # ── Tick & command generation ────────────────────────────────────────────
@@ -1383,12 +1488,24 @@ class ArmNaviPlugin:
             depth_ms = self._depth_ms
             intr = self._intrinsics
             extr = self._extrinsics
+            extr_ms = self._extrinsics_ms
+            extr_recv_ms = self._extrinsics_recv_ms
+            dynamic_mount = bool(self._dynamic_mount_topic)
 
         has_extr = extr is not None
         if not has_extr or intr is None:
             return None, now_ms, False
 
         max_age = self._config.max_obs_age_ms
+        # When dynamic camera_mount is active (pan-tilt head), fail closed if mount stalled.
+        if dynamic_mount:
+            if (
+                not extr_ms
+                or (now_ms - extr_ms) > max_age
+                or (extr_recv_ms and (now_ms - extr_recv_ms) > max_age)
+            ):
+                return None, extr_ms or now_ms, False
+
         if (
             objects is None
             or depth_map is None
@@ -1438,10 +1555,22 @@ class ArmNaviPlugin:
                     raw_object=obj,
                 )
             )
-        return out, min(objects_ms, depth_ms), True
+        stamps = [objects_ms, depth_ms]
+        if dynamic_mount and extr_ms > 0:
+            stamps.append(extr_ms)
+        return out, min(stamps), True
 
     def next_command(self, *, now_ms: int | None = None, dt: float | None = None) -> tuple[dict | None, policy_mod.Decision]:
         """Compute one control tick. Returns `(motus_control_message_or_None, Decision)`."""
+        cmd, decision, _ = self._step_tick(now_ms=now_ms, dt=dt)
+        return cmd, decision
+
+    def _step_tick(
+        self,
+        *,
+        now_ms: int | None = None,
+        dt: float | None = None,
+    ) -> tuple[dict | None, policy_mod.Decision, tuple[str, str, str, str, str] | None]:
         ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
         with self._lock:
             if not self._running or self._paused:
@@ -1450,7 +1579,7 @@ class ArmNaviPlugin:
                     status="paused" if self._paused else policy_mod.IDLE,
                     reason="已暂停" if self._paused else "未运行",
                 )
-                return None, dec
+                return None, dec, None
             if dt is None:
                 now_mono = time.monotonic()
                 dt_val = (now_mono - self._last_tick) if self._last_tick > 0 else (1.0 / self._rate_hz)
@@ -1458,51 +1587,74 @@ class ArmNaviPlugin:
                 self._last_tick = now_mono
             else:
                 dt_val = max(1e-4, float(dt))
+            gen = self._state_gen
             arm = self._state.arm
             target = self._state.target
             mode = self._state.mode
 
         with self._obs_lock:
             live_flange = self._live_flange_pose_locked(arm, now_ms=ts_ms)
+            eef_ms = self._eef_ms
             has_extr = self._extrinsics is not None
 
         candidates_3d = None
-        obs_ms = ts_ms
+        # Anchor obs_stamp_ms on the live flange feedback timestamp by default so
+        # retreat / blind-zone insert never report obs_stamp_ms == stamp_ms when
+        # computed from aged EEF feedback.
+        obs_ms = eef_ms if eef_ms > 0 else ts_ms
         if mode in (policy_mod.MODE_APPROACH, policy_mod.MODE_ALIGN_INSERT):
-            candidates_3d, obs_ms, has_extr = self._build_candidates_3d(
+            candidates_3d, vis_obs_ms, has_extr = self._build_candidates_3d(
                 target=target, live_flange=live_flange, now_ms=ts_ms
             )
+            if candidates_3d:
+                obs_ms = min(vis_obs_ms, eef_ms) if (eef_ms > 0 and vis_obs_ms > 0) else vis_obs_ms
+            elif eef_ms <= 0:
+                obs_ms = vis_obs_ms
 
-        # Dual-arm auto-selection: once we see a 3D target and `arm` wasn't fixed,
-        # pick the nearest arm (e.g. arm_l for +Y, arm_r for -Y), switch to that arm's
-        # mirrored `eef_profile`, and fetch that arm's live flange pose so we never drive
-        # one arm with the opposite arm's TCP offset.
+        # Dual-arm auto-selection: pick the highest-confidence candidate meeting
+        # `min_confidence` (never lock onto an unsorted 0.15 false positive).
         if (
             mode == policy_mod.MODE_APPROACH
             and not arm
             and candidates_3d
             and len(self._config.arm_workspaces) > 1
         ):
-            chosen_arm = policy_mod.select_best_arm(candidates_3d[0].position_base, self._config)
-            if chosen_arm:
-                with self._lock:
-                    self._state.arm = chosen_arm
-                    base_prof = self._approach_profile_base or self._profile
-                    resolved_prof = base_prof.for_arm(chosen_arm)
-                    if self._approach_overrides:
-                        resolved_prof = profile_mod.parse_profile(
-                            self._approach_overrides, base=resolved_prof, default_source="action_override"
+            strong = [c for c in candidates_3d if c.confidence >= self._config.min_confidence]
+            if strong:
+                best_cand = max(strong, key=lambda c: c.confidence)
+                chosen_arm = policy_mod.select_best_arm(best_cand.position_base, self._config)
+                if chosen_arm:
+                    committed = False
+                    with self._lock:
+                        if self._running and not self._paused and self._state_gen == gen:
+                            self._state.arm = chosen_arm
+                            base_prof = self._approach_profile_base or self._profile
+                            resolved_prof = base_prof.for_arm(chosen_arm)
+                            if self._approach_overrides:
+                                resolved_prof = profile_mod.parse_profile(
+                                    self._approach_overrides, base=resolved_prof, default_source="action_override"
+                                )
+                            self._state.profile = resolved_prof
+                            arm = chosen_arm
+                            committed = True
+                    if committed:
+                        with self._obs_lock:
+                            live_flange = self._live_flange_pose_locked(arm, now_ms=ts_ms)
+                        log.info(
+                            "armnavi auto-selected arm=%s for target=%r at y=%+.3fm (conf=%.2f, profile=%s)",
+                            arm, target, float(best_cand.position_base[1]), best_cand.confidence, self._state.profile.name,
                         )
-                    self._state.profile = resolved_prof
-                    arm = chosen_arm
-                with self._obs_lock:
-                    live_flange = self._live_flange_pose_locked(arm, now_ms=ts_ms)
-                log.info(
-                    "armnavi auto-selected arm=%s for target=%r at y=%+.3fm (profile=%s)",
-                    arm, target, float(candidates_3d[0].position_base[1]), self._state.profile.name,
-                )
 
         with self._lock:
+            # Re-verify lifecycle & task generation so a concurrent pause/stop/task-switch
+            # cannot mix old-target candidates into a new task or emit after pause/stop.
+            if not self._running or self._paused or self._state_gen != gen:
+                dec = policy_mod.Decision(
+                    flange_pose=None,
+                    status="paused" if self._paused else policy_mod.IDLE,
+                    reason="状态已切换，跳过旧拍计算",
+                )
+                return None, dec, None
             decision = policy_mod.step(
                 candidates_3d=candidates_3d,
                 live_flange_pose=live_flange,
@@ -1512,8 +1664,19 @@ class ArmNaviPlugin:
                 dt=dt_val,
             )
             self._last_decision = decision
+            completed_acp = None
+            if decision.status in (policy_mod.ARRIVED, policy_mod.FAILED) and self._acp_action_id:
+                completed_acp = (
+                    self._acp_action_id,
+                    self._acp_action_name,
+                    self._state.target,
+                    self._state.profile.name,
+                    self._state.arm,
+                )
+                self._acp_action_id = ""
+                self._acp_action_name = ""
             if not decision.publishes:
-                return None, decision
+                return None, decision, completed_acp
             self._seq += 1
             seq = self._seq
             self._published += 1
@@ -1530,10 +1693,10 @@ class ArmNaviPlugin:
             )
             if arm:
                 msg["arm"] = arm
-            return msg, decision
+            return msg, decision, completed_acp
 
     def _tick(self):
-        cmd, decision = self.next_command()
+        cmd, decision, completed_acp = self._step_tick()
         pub = self._publisher
         if cmd is not None and pub is not None:
             from std_msgs.msg import String
@@ -1541,26 +1704,24 @@ class ArmNaviPlugin:
             m = String()
             m.data = json.dumps(cmd, separators=(",", ":"))
             pub.publish(m)
-        self._maybe_complete(decision)
+        if completed_acp is not None:
+            self._deliver_acp(decision, completed_acp)
         self._maybe_publish_view(decision)
 
-    def _maybe_complete(self, decision: policy_mod.Decision):
+    def _deliver_acp(
+        self,
+        decision: policy_mod.Decision,
+        completed_acp: tuple[str, str, str, str, str],
+    ):
+        action_id, action_name, target, profile_name, arm = completed_acp
+        if not action_id:
+            return
         if decision.status == policy_mod.ARRIVED:
             status = "completed"
         elif decision.status == policy_mod.FAILED:
             status = "failed"
         else:
             return
-
-        with self._lock:
-            action_id, self._acp_action_id = self._acp_action_id, ""
-            action_name, self._acp_action_name = self._acp_action_name, ""
-            target = self._state.target
-            profile_name = self._state.profile.name
-            arm = self._state.arm
-        if not action_id:
-            return
-
         result = {
             "status": decision.status,
             "action": action_name,

@@ -890,3 +890,64 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     assert res_async["ok"] is True, res_async
     assert res_async["sync_duration"] is False
     assert res_async["arms"]["arm_l"]["steps"] < res_async["arms"]["arm_r"]["steps"]
+
+
+def test_ik_config_rejects_topic_changes_while_running():
+    """Changing topic/pose_topic while running would make info().topic_out diverge from
+    the live ROS publishers; _config must reject those keys until stopped."""
+    card = _make_card()
+    start_res = card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(),
+    })
+    assert start_res["state"] == "running", start_res
+    before = card.dispatch("ik", {"action": "info"})
+    err = card.dispatch("ik", {"action": "config", "topic": "/other/cmd"})
+    assert err["ok"] is False
+    err2 = card.dispatch("ik", {"action": "config", "pose_topic": "/other/eef_pose"})
+    assert err2["ok"] is False
+    after = card.dispatch("ik", {"action": "info"})
+    assert after["topic"] == before["topic"]
+    assert after["pose_topic"] == before["pose_topic"]
+
+    # Stopped card allows topic/pose_topic reconfiguration
+    card.dispatch("ik", {"action": "stop"})
+    ok = card.dispatch("ik", {"action": "config", "topic": "/other/cmd", "pose_topic": "/other/eef_pose"})
+    assert ok["status"] == "ok"
+    assert card.dispatch("ik", {"action": "info"})["topic"] == "/other/cmd"
+    assert card.dispatch("ik", {"action": "info"})["pose_topic"] == "/other/eef_pose"
+
+
+def test_stream_collision_rejection_does_not_advance_tracker_last_q():
+    """When stream IK's collision check rejects a solved step, StreamTracker.last_q must
+    remain at the previous safe pose so the next tick cannot tunnel through the obstacle."""
+    import time
+    card = _make_card()
+    desc = _single_arm_descriptor()
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+    now_ms = int(time.time() * 1000)
+    q0 = [0.0] * 7
+    card._on_json_input(type("M", (), {"data": json.dumps({"values": q0, "stamp_ms": now_ms})})())
+    pose0 = card._solver.forward(q0)
+    # First step succeeds -> sets tracker.last_q
+    target1 = [pose0[0] + 0.01, pose0[1], pose0[2], *pose0[3:7]]
+    card._on_json_input(type("M", (), {"data": json.dumps({
+        "schema": "motus.control/1", "mode": "eef_pose", "values": target1, "stamp_ms": now_ms,
+    })})())
+    cmd1 = card.next_command()
+    assert cmd1 is not None
+    safe_q = card._tracker.last_q
+    assert safe_q is not None
+
+    # Inject a forced collision on the next step -> next_command returns None AND last_q stays safe_q!
+    class _AlwaysCollide:
+        def check(self, jmap):
+            return type("C", (), {"colliding": True, "reason": "forced collision"})()
+
+    card._collision_checker = _AlwaysCollide()
+    target2 = [pose0[0] + 0.03, pose0[1], pose0[2], *pose0[3:7]]
+    card._on_json_input(type("M", (), {"data": json.dumps({
+        "schema": "motus.control/1", "mode": "eef_pose", "values": target2, "stamp_ms": now_ms + 30,
+    })})())
+    assert card.next_command() is None
+    assert card._tracker.last_q == safe_q

@@ -467,12 +467,22 @@ def _arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float
     return config.shoulder_origin, config.max_reach_m
 
 
+def _min_clearance_z(tcp_pose: tuple[float, ...], profile: EEFProfile) -> float:
+    tcp_z = float(tcp_pose[2])
+    R_tcp = quat_to_matrix(tcp_pose[3:7])
+    z_axis_z = float(R_tcp[2, 2])
+    fingertip_z = tcp_z + min(0.0, z_axis_z) * profile.finger_length_m
+    return min(tcp_z, fingertip_z)
+
+
 def _check_pose_safety(
     tcp_pose: tuple[float, ...],
     flange_pose: tuple[float, ...],
     profile: EEFProfile,
     config: Config,
     arm: str = "",
+    *,
+    allow_table_z_recovery_from: tuple[float, ...] | None = None,
 ) -> str:
     """Return an empty string if safe, or a human-readable violation message."""
     # 1. Workspace bounding box on flange (which is what IK actually solves for)
@@ -496,13 +506,14 @@ def _check_pose_safety(
             )
 
     # 3. Table / floor Z clearance guard on TCP and protruding fingertips
-    tcp_z = tcp_pose[2]
-    R_tcp = quat_to_matrix(tcp_pose[3:7])
-    z_axis_z = float(R_tcp[2, 2])
-    fingertip_z = tcp_z + min(0.0, z_axis_z) * profile.finger_length_m
-    if tcp_z < config.min_table_z_m or fingertip_z < config.min_table_z_m:
+    min_z = _min_clearance_z(tcp_pose, profile)
+    if min_z < config.min_table_z_m:
+        if allow_table_z_recovery_from is not None:
+            live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile)
+            if live_min_z < config.min_table_z_m and min_z > live_min_z + 1e-4:
+                return ""
         return (
-            f"目标末端最低高度 {min(tcp_z, fingertip_z):.3f} m 低于桌面安全高度限制 "
+            f"目标末端最低高度 {min_z:.3f} m 低于桌面安全高度限制 "
             f"min_table_z_m={config.min_table_z_m:.3f} m"
         )
     return ""
@@ -784,7 +795,14 @@ def _drive_toward_goal(
             max_angular_step_rad=step_ang,
         )
         next_flange = tcp_to_flange(next_tcp, state.profile.tcp_offset)
-    step_violation = _check_pose_safety(next_tcp, next_flange, state.profile, config, arm=state.arm)
+    step_violation = _check_pose_safety(
+        next_tcp,
+        next_flange,
+        state.profile,
+        config,
+        arm=state.arm,
+        allow_table_z_recovery_from=live_tcp,
+    )
     if step_violation:
         state.failed_reason = step_violation
         state.phase = FAILED

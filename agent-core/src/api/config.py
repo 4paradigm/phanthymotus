@@ -689,18 +689,25 @@ async def _do_start_project_impl():
               f'{", ".join(c.get("toolName", "?") for c in cyclic)}'
               ' — starting those last, input topics may not resolve')
         ordered = ordered + cyclic
-    # Standalone cards (no inbound/outbound wires, e.g. `eef_grasp`) carry no
-    # dependencies yet may declare `eef_profile` needed by `control/eef` cards;
-    # start them before any wired card regardless of canvas layout order.
-    wired_ids = {
-        cid
-        for conn in connections
-        for cid in (conn.get('fromCardId'), conn.get('toCardId'))
-        if cid
-    }
-    standalone_cards = [c for c in ordered if c.get('id') not in wired_ids]
-    wired_cards = [c for c in ordered if c.get('id') in wired_ids]
-    all_ordered = standalone_cards + wired_cards
+    # Only when the canvas uses `control/eef` (e.g. `armnavi` -> `ik`): start
+    # standalone cards (e.g. `eef_grasp`) before wired cards so their declared
+    # `eef_profile` is already in `resolved_info` when `armnavi`/`ik` start.
+    # Canvases without `control/eef` keep the exact dependency order unchanged.
+    has_control_eef = any(
+        str(conn.get('format') or '') == 'control/eef' for conn in connections
+    )
+    if has_control_eef:
+        wired_ids = {
+            cid
+            for conn in connections
+            for cid in (conn.get('fromCardId'), conn.get('toCardId'))
+            if cid
+        }
+        standalone_cards = [c for c in ordered if c.get('id') not in wired_ids]
+        wired_cards = [c for c in ordered if c.get('id') in wired_ids]
+        all_ordered = standalone_cards + wired_cards
+    else:
+        all_ordered = ordered
 
     # 广播启动开始
     await push_event({'type': 'project_start_begin', 'payload': {

@@ -786,7 +786,7 @@ def test_armnavi_with_ik_fed_by_sensor_skeleton_full_body():
 
     arrived = None
     for tick in range(160):
-        now_ms += 50
+        now_ms = max(now_ms + 50, int(time.time() * 1000))
         _sync_skeleton(now_ms)
         cmd, dec = armnavi.next_command(now_ms=now_ms, dt=0.05)
         if cmd is not None:
@@ -895,4 +895,117 @@ def test_armnavi_canvas_schema_pixel_bbox_auto_approach_and_auto_arm():
     assert card._state.profile.tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
 
 
+def test_runtime_config_preserves_explicit_min_table_z_on_torso_frame():
+    """Operator setting min_table_z_m via config on a torso_link robot must NOT be overwritten
+    by workspace_lower[2] when adopt_descriptor re-runs."""
+    torso_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "joint_names": ["x", "y", "z", "qx", "qy", "qz", "qw"],
+        "limits": {
+            "lower": [0.10, -0.50, -0.45, -1, -1, -1, -1],
+            "upper": [0.70, 0.50, 0.55, 1, 1, 1, 1],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+    }
+    cam_info = _camera_info_eye_to_hand()
+    for decl in cam_info.values():
+        decl["extrinsics"] = {**decl["extrinsics"], "parent_frame": "torso_link"}
+    card = ArmNaviPlugin({"rate_hz": 15.0}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": torso_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+    })
+    assert res["state"] == "running", res
+    # Before explicit config, torso_link adopts workspace_lower[2] (-0.45) with a degraded warning
+    assert card._config.min_table_z_m == pytest.approx(-0.45)
 
+    # Operator explicitly sets min_table_z_m = 0.05 -> must stick!
+    cfg = card.dispatch("armnavi", {"action": "config", "min_table_z_m": 0.05})
+    assert cfg["status"] == "configured"
+    assert card._config.min_table_z_m == pytest.approx(0.05)
+
+    # Even setting min_table_z_m == 0.02 (default value) explicitly via config must stick
+    cfg2 = card.dispatch("armnavi", {"action": "config", "min_table_z_m": 0.02})
+    assert cfg2["status"] == "configured"
+    assert card._config.min_table_z_m == pytest.approx(0.02)
+
+    # Subsequent unrelated config call must still preserve explicit min_table_z_m
+    cfg3 = card.dispatch("armnavi", {"action": "config", "max_linear_speed_m_s": 0.10})
+    assert cfg3["status"] == "configured"
+    assert card._config.min_table_z_m == pytest.approx(0.02)
+
+
+def test_retreat_stamps_obs_stamp_ms_from_live_eef_feedback():
+    """Retreat commands are computed from live flange feedback and must stamp obs_stamp_ms
+    with _eef_ms rather than ts_ms so downstream staleness checks remain active."""
+    ik = _make_ik(_single_arm_descriptor(expected_hz=20.0))
+    ik_info = ik.dispatch("ik", {"action": "info"})
+    card = ArmNaviPlugin({"rate_hz": 20.0}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(),
+    })
+    assert res["state"] == "running", res
+
+    eef_ts = 1_700_000_000_000
+    card.ingest_json({
+        "arm": "arm",
+        "frame": "base_link",
+        "pose": [0.35, 0.0, 0.35, 0.0, 0.0, 0.0, 1.0],
+        "stamp_ms": eef_ts,
+    }, now_ms=eef_ts)
+
+    ret = card.dispatch("armnavi", {"action": "retreat", "distance_m": 0.08, "lift_m": 0.04})
+    assert ret["state"] == "running"
+
+    cmd_ts = eef_ts + 120
+    cmd, dec = card.next_command(now_ms=cmd_ts, dt=0.05)
+    assert cmd is not None and dec.publishes is True
+    assert cmd["stamp_ms"] == cmd_ts
+    assert cmd["obs_stamp_ms"] == eef_ts
+    assert cmd["obs_stamp_ms"] < cmd["stamp_ms"]
+
+
+def test_dual_arm_live_flange_fails_closed_on_missing_arm_and_frame_mismatch():
+    """Never substitute arm_l's flange pose when arm_r is requested and missing, and fail closed
+    when incoming EEF feedback frame disagrees with expected control frame."""
+    ik = _make_ik(_single_arm_descriptor(expected_hz=20.0))
+    ik_info = ik.dispatch("ik", {"action": "info"})
+    card = ArmNaviPlugin({"rate_hz": 20.0}, executor=None)
+    assert card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(),
+    })["state"] == "running"
+
+    ts = int(time.time() * 1000)
+    # Only arm_l present in _eef_poses -> requesting arm_r MUST return None (never arm_l's pose!)
+    card.ingest_json({
+        "arm": "arm_l",
+        "frame": "base_link",
+        "pose": [0.25, 0.20, 0.35, 0.0, 0.0, 0.0, 1.0],
+        "stamp_ms": ts,
+    }, now_ms=ts)
+    with card._obs_lock:
+        assert card._live_flange_pose_locked("arm_l", now_ms=ts) is not None
+        assert card._live_flange_pose_locked("left_arm", now_ms=ts) is not None
+        assert card._live_flange_pose_locked("arm_r", now_ms=ts) is None
+        assert card._live_flange_pose_locked("right_arm", now_ms=ts) is None
+
+    # Wrong frame (torso_link != base_link) -> fails closed!
+    card.ingest_json({
+        "arm": "arm_l",
+        "frame": "torso_link",
+        "pose": [0.25, 0.20, 0.35, 0.0, 0.0, 0.0, 1.0],
+        "stamp_ms": ts + 10,
+    }, now_ms=ts + 10)
+    with card._obs_lock:
+        assert card._live_flange_pose_locked("arm_l", now_ms=ts + 10) is None

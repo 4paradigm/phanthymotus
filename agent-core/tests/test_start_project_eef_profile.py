@@ -313,3 +313,57 @@ def test_start_project_fails_closed_on_ambiguous_multiple_eef_profiles(monkeypat
 
     ok = asyncio.run(config_api._do_start_project())
     assert ok is False
+
+
+def test_start_project_without_control_eef_preserves_original_standalone_order(monkeypatch):
+    """Canvases without any `control/eef` wire must NOT hoist standalone cards ahead of wired cards."""
+    start_order = []
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            start_order.append(cid)
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            if cid == CAM:
+                return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/cam/rgb', 'format': 'image/jpeg'}]}}
+            return {'code': 200, 'data': {'state': 'running', 'topic_out': []}}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    TTS = 'card-tts'
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(CAM, 'camera'),
+            _card(VOP, 'vop'),
+            _card(TTS, 'tts'),
+        ],
+        'connections': [
+            _conn(CAM, VOP, 'image/jpeg', '/cam/rgb'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    # Wired source CAM appears before standalone TTS (not hoisted globally)
+    assert start_order.index(CAM) < start_order.index(TTS)

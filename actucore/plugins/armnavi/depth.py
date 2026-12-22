@@ -11,6 +11,7 @@ insufficient valid depth pixels exist inside the target box.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import zlib
 
 import numpy as np
@@ -79,17 +80,35 @@ def decode_z16(
     return metres
 
 
-def _bbox_to_center_and_span(obj: dict) -> tuple[tuple[float, float, float, float], tuple[float, float]]:
+def _bbox_to_center_and_span(obj: dict) -> tuple[tuple[float, float, float, float], tuple[float, float]] | None:
+    if not isinstance(obj, dict):
+        return None
     bbox = obj.get("bbox_norm")
     if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-        x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        try:
+            vals = [float(b) for b in bbox]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        x1, y1, x2, y2 = vals
         x1, x2 = max(0.0, min(1.0, min(x1, x2))), max(0.0, min(1.0, max(x1, x2)))
         y1, y2 = max(0.0, min(1.0, min(y1, y2))), max(0.0, min(1.0, max(y1, y2)))
         return (x1, y1, x2, y2), (0.5 * (x1 + x2), 0.5 * (y1 + y2))
 
-    pos = obj.get("position") or [0.0, 0.0]
-    u = max(0.0, min(1.0, (float(pos[0]) + 1.0) * 0.5))
-    v = max(0.0, min(1.0, (float(pos[1]) + 1.0) * 0.5))
+    pos = obj.get("position")
+    if pos is None:
+        pos = [0.0, 0.0]
+    if not isinstance(pos, (list, tuple)) or len(pos) < 2:
+        return None
+    try:
+        px, py = float(pos[0]), float(pos[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
+    u = max(0.0, min(1.0, (px + 1.0) * 0.5))
+    v = max(0.0, min(1.0, (py + 1.0) * 0.5))
     half = 0.05
     return (max(0.0, u - half), max(0.0, v - half), min(1.0, u + half), min(1.0, v + half)), (u, v)
 
@@ -115,7 +134,10 @@ def sample_target(
         return None
     h, w = depth_m.shape
     intr = intrinsics.scaled_to(w, h)
-    (x1, y1, x2, y2), (cu, cv) = _bbox_to_center_and_span(obj)
+    parsed_box = _bbox_to_center_and_span(obj)
+    if parsed_box is None:
+        return None
+    (x1, y1, x2, y2), (cu, cv) = parsed_box
 
     bw = max(1e-4, x2 - x1)
     bh = max(1e-4, y2 - y1)

@@ -144,6 +144,16 @@ class TargetTracker3D:
         if obs.hue is not None:
             self.hue = obs.hue
 
+    def seed_confirmed(self, position_base: np.ndarray, extent_m: tuple[float, float] | None = None) -> None:
+        """Seed tracker in CONFIRMED state (e.g. from approach handoff for align_and_insert visual refine)."""
+        self.reset()
+        self.position = np.asarray(position_base, dtype=np.float64).reshape(3).copy()
+        self.velocity = np.zeros(3, dtype=np.float64)
+        self.extent_m = extent_m
+        self.state = CONFIRMED
+        for _ in range(self.cfg.confirm_hits):
+            self._hits.append(True)
+
     def update(self, candidates: list[Observation3D], dt: float) -> None:
         """Advance tracker by one tick with all matched-name 3D observations."""
         dt = max(0.0, float(dt))
@@ -195,6 +205,8 @@ class TargetTracker3D:
             self._reacquire_hits = 0
             if self.coasting_s > self.cfg.max_coast_s:
                 self.state = LOST
+                self.position = None
+                self._hits.clear()
                 self.velocity = np.zeros(3, dtype=np.float64)
             return
 
@@ -222,6 +234,8 @@ class TargetTracker3D:
         self._reacquire_hits = 0
         if self.coasting_s > self.cfg.max_coast_s:
             self.state = LOST
+            self.position = None
+            self._hits.clear()
             self.velocity = np.zeros(3, dtype=np.float64)
         else:
             self.state = COASTING

@@ -559,8 +559,13 @@ class StreamTracker:
         measured_joints,
         *,
         extra_joints: dict[str, float] | None = None,
+        accept_fn=None,
     ) -> tuple[tuple[float, ...] | None, str]:
-        """解一拍实时末端位姿。成功返回 (joints, '')，失败返回 (None, reason)。"""
+        """解一拍实时末端位姿。成功返回 (joints, '')，失败返回 (None, reason)。
+
+        可选 `accept_fn(q) -> (ok, reason)` 在提交 `self._last_q` 之前校验候选关节角
+        （例如自碰撞检测），若拒绝则不推进 `_last_q`，防止下一拍从碰撞姿态继续外推。
+        """
         try:
             target = validate_pose(target_pose)
         except KinematicsError as exc:
@@ -631,6 +636,11 @@ class StreamTracker:
             else:
                 delta = raw_delta
             q = tuple(float(v) for v in (prev_arr + delta))
+
+        if accept_fn is not None:
+            ok, reject_reason = accept_fn(q)
+            if not ok:
+                return None, str(reject_reason or "候选关节角被安全校验拒绝")
 
         self._last_q = q
         return q, ""
