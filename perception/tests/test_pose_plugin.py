@@ -1584,6 +1584,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         info = plugin.dispatch("pose", dict(args, action="info"))
         assert [port["topic"] for port in info["topic_in"]] == ["/rgb", "/d"]
         assert info["depth_calibration"] == "ready"
+        assert "depth_note" not in info
         image_sub, depth_sub = node.subscriptions
         skeleton = _publisher(node, node._skeleton_topic)
         lean = _publisher(node, node._output_topic)
@@ -1603,12 +1604,21 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
             msg.header.stamp.sec = seconds
             depth_sub.callback(msg)
 
-        assert send_rgb(1)["depth"]["state"] == "no_depth"
-        assert json.loads(lean.messages[-1])["depth"]["state"] == "no_depth"
+        def check_fault(result, state, hint):
+            meta = result["depth"]
+            assert meta["state"] == state and hint in meta["note"]
+            assert json.loads(lean.messages[-1])["depth"] == meta
+            status = plugin.dispatch("pose", dict(args, action="info"))
+            assert status["depth_calibration"] == "ready"
+            assert status["depth_note"] == meta["note"]
+
+        check_fault(send_rgb(1), "no_depth", "深度")
         send_depth(2, 1800)
         send_depth(3, 2800)
         result = send_rgb(2)
         assert result["depth"]["state"] == "ok"
+        assert "note" not in result["depth"]
+        assert "depth_note" not in plugin.dispatch("pose", dict(args, action="info"))
         assert result["depth"]["joint_origin"] == "position_3d_m"
         person = result["persons"][0]
         assert len(person["keypoints_3d_m"]) == 17
@@ -1620,20 +1630,93 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         first = poses["persons"][0]
         assert first["position"] == [0, 0]
         assert first["position_3d_m"] == [0, 0, 1.8]
-        assert first["right_wrist_distance_m"] == round(person["keypoint_distances_m"][10], 3)
-        assert "keypoints_3d_m" not in first
-        assert "keypoint_distances_m" not in first
-        assert "torso_center_m" not in first
-        assert send_rgb(4)["depth"]["state"] == "unsynchronized"
+        assert {k for k in first if k.endswith("_m")} == {"position_3d_m"}
+        assert "keypoints" not in first and "quality_flags" not in first
+        check_fault(send_rgb(4), "unsynchronized", "50")
         send_depth(5, 0)
         invalid = send_rgb(5)
-        assert invalid["depth"]["state"] == "invalid_depth"
+        check_fault(invalid, "invalid_depth", "zlib")
         lean_invalid = json.loads(lean.messages[-1])
         assert lean_invalid["depth"]["state"] == "invalid_depth"
         assert "position_3d_m" not in lean_invalid["persons"][0]
-        assert "right_wrist_distance_m" not in lean_invalid["persons"][0]
+        assert "keypoint_distances_m" not in lean_invalid["persons"][0]
         assert "keypoints_3d_m" not in invalid["persons"][0]
         assert len(invalid["persons"][0]["keypoints"]) == 17
+        send_depth(6, 1800)
+        recovered = send_rgb(6)
+        assert recovered["depth"]["state"] == "ok" and "note" not in recovered["depth"]
+        assert "depth_note" not in plugin.dispatch("pose", dict(args, action="info"))
+        assert recovered["persons"][0]["keypoints_3d_m"] == person["keypoints_3d_m"]
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+@pytest.mark.parametrize("level", ["off", "compact", "full"])
+def test_body_detail_matches_rgb_with_or_without_valid_depth(level):
+    """Depth adds parallel COCO arrays only when the existing 2D stream includes joints."""
+    plugin, _ = _plugin({"publish_keypoints": level})
+    rgb = dict(id="head", format="image/jpeg", width=640, height=480,
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
+    person = _gesture_person()
+    person["position"] = [-.5, 0]
+    person["keypoints"][9] = [121.24, 200.6, .936]
+    person["keypoints"][10] = [200, 240, .99]
+    frame = np.zeros((480, 640, 3), np.uint8)
+    try:
+        plugin.dispatch("pose", dict(action="start", instance_id="rgb", input_topic="/solo"))
+        solo = plugin._nodes["rgb"]
+        solo._publish([person], frame, rgb_ns=1_000_000_000)
+        plain = json.loads(solo._pub.messages[-1])
+        assert "depth" not in plain
+        base = plain["persons"][0]
+        assert set(base) == {"id", "position", "posture", "posture_confidence", "activity",
+                             "activity_zh", "activity_score", "bbox"} | (
+                                 set() if level == "off" else {"keypoints"})
+        if level != "off":
+            assert len(base["keypoints"]) == 17
+            assert base["keypoints"][9] == ([121, 201] if level == "compact" else [121.2, 200.6, .94])
+
+        plugin.dispatch("pose", dict(action="start", instance_id="pair", input_topics=["/rgb", "/d"],
+                                     camera_info={"/rgb": rgb, "/d": depth}))
+        node = plugin._nodes["pair"]
+        mm = np.full((480, 640), 1600, dtype="<u2")
+        mm[239:242, 199:202] = 1500
+        msg = _FakeCompressedImage(zlib.compress(mm.tobytes()))
+        msg.header.stamp.sec = 1
+        node.subscriptions[1].callback(msg)
+        node._publish([person], frame, rgb_ns=1_000_000_000)
+        record = json.loads(node._pub.messages[-1])["persons"][0]
+        sk = json.loads(node._pub_skeleton.messages[-1])["persons"][0]
+        assert {k: record[k] for k in base} == base
+        assert record["position_3d_m"] == [-.512, 0, 1.6]
+        assert len(sk["keypoints_3d_m"]) == len(sk["keypoint_distances_m"]) == 17
+        extras = {"position_3d_m"}
+        if level != "off":
+            extras.update(("keypoints_3d_m", "keypoint_distances_m"))
+            digits = 2 if level == "compact" else 3
+            xyz, distances = record["keypoints_3d_m"], record["keypoint_distances_m"]
+            assert len(xyz) == len(distances) == 17
+            assert xyz[8] is distances[8] is None
+            for i in (9, 10):
+                expected = [round(v, digits) for v in sk["keypoints_3d_m"][i]]
+                if level == "full":
+                    expected.append(base["keypoints"][i][2])
+                assert xyz[i] == expected
+                assert distances[i] == round(sk["keypoint_distances_m"][i], digits)
+        if level == "full":
+            extras.update(("torso_center_m", "torso_distance_m", "nearest_keypoint_index",
+                           "nearest_keypoint_distance_m", "facing", "quality_flags"))
+        assert set(record) == set(base) | extras
+
+        # A stale pair and a single photo both retain exactly the RGB person.
+        node._publish([person], frame, rgb_ns=2_000_000_000)
+        stale = json.loads(node._pub.messages[-1])
+        assert stale["depth"]["state"] == "unsynchronized"
+        assert stale["persons"] == [base]
+        node.publish_persons([person], frame)
+        photo = json.loads(node._pub.messages[-1])
+        assert "depth" not in photo and photo["persons"] == [base]
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 
@@ -1678,11 +1761,10 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         assert list(record)[:3] == ["id", "position", "position_3d_m"]
         assert record["position"] == [-.5, 0] and "bbox" not in record
         assert record["position_3d_m"] == [-.512, 0, 1.6]
-        assert record["right_shoulder_m"] == record["keypoints_3d_m"][6] == [-.136, -.432, .2]
-        assert record["right_wrist_m"] == record["keypoints_3d_m"][10] == [.152, 0, -.1]
-        assert record["right_shoulder_distance_m"] == record["keypoint_distances_m"][6] == .495
-        assert record["right_wrist_distance_m"] == record["keypoint_distances_m"][10] == .182
-        assert record["right_reach_m"] == .1
+        assert record["keypoints_3d_m"][6] == [-.136, -.432, .2, .99]
+        assert record["keypoints_3d_m"][10] == [.152, 0, -.1, .99]
+        assert record["keypoint_distances_m"][6] == .495
+        assert record["keypoint_distances_m"][10] == .182
         sk = json.loads(node._pub_skeleton.messages[-1])["persons"][0]
         for key in ("quality_flags", "nearest_keypoint_index", "facing"):
             assert record[key] == sk[key]
@@ -1695,6 +1777,10 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
             for i, value in enumerate(sk[key]):
                 if value is None:
                     assert record[key][i] is None
+                elif key == "keypoints_3d_m":
+                    assert len(value) == 3
+                    np.testing.assert_allclose(record[key][i][:3], value, atol=.0005)
+                    assert record[key][i][3] == record["keypoints"][i][2]
                 else:
                     np.testing.assert_allclose(record[key][i], value, atol=.0005)
         assert np.all(frame == 128)
@@ -1703,7 +1789,7 @@ def test_rgbd_readings_follow_position_in_poses_and_never_appear_on_video(monkey
         node._publish([person], frame, rgb_ns=2_000_000_000)
         late = json.loads(node._pub.messages[-1])
         assert late["depth"]["state"] == "unsynchronized"
-        assert "right_reach_m" not in late["persons"][0]
+        assert "keypoints_3d_m" not in late["persons"][0]
         assert "keypoint_distances_m" not in late["persons"][0]
         assert "position_3d_m" not in late["persons"][0]
         if overlay:
@@ -1741,11 +1827,13 @@ def test_poses_rechecks_registration_on_each_start_with_scaled_depth():
             row = poses["persons"][0]
             if registration == "unknown":
                 assert poses["depth"]["state"] == "unregistered"
-                assert "right_wrist_distance_m" not in row
+                assert "keypoint_distances_m" not in row
+                assert "keypoints_3d_m" not in row
+                assert row["keypoints"][10] == [1200, 540, .99]
             else:
                 assert poses["depth"]["state"] == "ok"
                 assert row["position_3d_m"] == [0, 0, 1.5]
-                assert row["right_wrist_distance_m"] == row["keypoint_distances_m"][10] == .3
+                assert row["keypoint_distances_m"][10] == .3
         finally:
             plugin.dispatch("pose", dict(action="stop", instance_id="head"))
 
@@ -1782,12 +1870,11 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
         assert sk[0]["keypoints"][10][2] == .30
         assert sk[1]["keypoints"][10][0] == 509.5
         assert (a["id"], b["id"]) == (7, 8)
-        assert a["right_shoulder_m"] == [-.072, -.432, 0]
-        assert a["right_wrist_m"] is a["right_wrist_distance_m"] is a["right_reach_m"] is None
-        assert b["right_shoulder_m"] is None
-        assert b["right_wrist_m"] == [.088, -.06, 0]
-        assert b["right_wrist_distance_m"] == .107
-        assert b["right_reach_m"] == 0
+        assert a["keypoints_3d_m"][6] == [-.072, -.432, 0, .99]
+        assert a["keypoints_3d_m"][10] is a["keypoint_distances_m"][10] is None
+        assert b["keypoints_3d_m"][6] is b["keypoint_distances_m"][6] is None
+        assert b["keypoints_3d_m"][10] == [.088, -.06, 0, .99]
+        assert b["keypoint_distances_m"][10] == .107
 
         # Even a valid wrist cannot borrow the prior centre or the other person's.
         people[0]["keypoints"][10][2] = .99
@@ -1802,13 +1889,74 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
         assert a["torso_center_m"] is a["torso_distance_m"] is None
         assert a["keypoints_3d_m"] == a["keypoint_distances_m"] == [None] * 17
         assert sk[0]["keypoints_3d_m"] == sk[0]["keypoint_distances_m"] == [None] * 17
-        assert a["right_shoulder_m"] is a["right_wrist_m"] is a["right_reach_m"] is None
-        assert a["right_shoulder_distance_m"] is a["right_wrist_distance_m"] is None
         mm[240, 160] = 1800
         mm[209:212, 149:152] = 2000
         (a, _), _ = publish(3)
-        assert a["right_reach_m"] == -.2
-        assert a["right_wrist_distance_m"] > .2
+        assert a["keypoints_3d_m"][10][2] == .2
+        assert a["keypoint_distances_m"][10] > .2
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+@pytest.mark.parametrize("changes, state, hint", [
+    ({"id": "wrist"}, "camera_mismatch", "ID"),
+    ({"vendor": {"registration_to_color": "registered", "clock_id": "other"}},
+     "clock_mismatch", "时钟"),
+    ({"width": 320, "vendor": {}}, "size_mismatch", "分辨率"),
+    ({"height": 0}, "invalid_calibration", "内参"),
+    ({"K": [510, 0, 320, 0, 500, 240, 0, 0, 1]}, "calibration_mismatch", "内参"),
+    ({"D": [0.1, 0, 0, 0, 0]}, "distorted_image", "畸变"),
+    ({"source": "inherited"}, "unverified_depth", "原生"),
+    ({"vendor": {"registration_to_color": "unknown"}}, "unregistered", "对齐"),
+])
+def test_depth_startup_guidance_matches_the_monitor(changes, state, hint):
+    plugin, _ = _plugin({"depth_registered": True})
+    rgb = dict(id="head", width=640, height=480, format="image/jpeg",
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1], vendor={"clock_id": "head"})
+    depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
+    depth.update(changes)
+    try:
+        plugin.dispatch("pose", dict(action="start", instance_id="head", input_topics=["/rgb", "/d"],
+                                     camera_info={"/rgb": rgb, "/d": depth}))
+        info = plugin.dispatch("pose", dict(action="info", instance_id="head"))
+        assert info["depth_calibration"] == state
+        assert hint in info["depth_note"]
+        node = plugin._nodes["head"]
+        node._publish([], rgb_ns=1)
+        meta = json.loads(node._pub.messages[-1])["depth"]
+        assert meta["state"] == state and meta["note"] == info["depth_note"]
+        assert json.loads(node._pub_skeleton.messages[-1])["depth"] == meta
+    finally:
+        plugin.dispatch("pose", {"action": "stop"})
+
+
+def test_frame_guidance_is_local_to_the_live_depth_instance():
+    plugin, _ = _plugin()
+    rgb = dict(id="head", width=640, height=480, format="image/jpeg",
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
+    depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
+    try:
+        for key in ("a", "b"):
+            color, z = f"/{key}/rgb", f"/{key}/depth"
+            plugin.dispatch("pose", dict(action="start", instance_id=key, input_topics=[color, z],
+                                         camera_info={color: rgb, z: depth}))
+        node = plugin._nodes["a"]
+        frame = np.zeros((480, 640, 3), np.uint8)
+        msg = _FakeCompressedImage(zlib.compress(np.full((480, 640), 1500, dtype="<u2").tobytes()))
+        msg.header.stamp.sec = 1
+        node.subscriptions[1].callback(msg)
+        person = _gesture_person()
+        person["keypoints"] = person["keypoints"][:16]
+        for stamp, image, state, hint in [
+            (0, frame, "missing_source_time", "时间戳"),
+            (1_000_000_000, frame[:240], "size_mismatch", "分辨率"),
+            (1_000_000_000, frame, "invalid_pose", "17"),
+        ]:
+            node._publish([person], image, rgb_ns=stamp)
+            meta = json.loads(node._pub.messages[-1])["depth"]
+            assert meta["state"] == state and hint in meta["note"]
+            assert plugin.dispatch("pose", dict(action="info", instance_id="a"))["depth_note"] == meta["note"]
+            assert "depth_note" not in plugin.dispatch("pose", dict(action="info", instance_id="b"))
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 
@@ -1821,9 +1969,10 @@ def test_missing_declarations_are_visible_in_poses_and_keep_2d():
         node = _feed(plugin, "head")
         poses = json.loads(node._pub.messages[-1])
         assert poses["depth"]["state"] == "missing_camera_info"
+        assert "camera_info" in poses["depth"]["note"]
         person = poses["persons"][0]
         assert person["position"] == [0, 0]
-        assert "position_3d_m" not in person and "right_wrist_m" not in person
+        assert "position_3d_m" not in person and "keypoints_3d_m" not in person
         node.publish_persons([_gesture_person()])
         assert "depth" not in json.loads(node._pub.messages[-1])
     finally:

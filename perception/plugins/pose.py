@@ -15,7 +15,7 @@ wired to `decision_core` is a byte of LLM context on every frame. 17 keypoints x
 useless to a text model anyway — but it is exactly what the dashboard wants to
 draw. So the fat payload goes somewhere the LLM does not subscribe:
 
-    {input}/poses                data/json      action, centre, optional metric centre and arm
+    {input}/poses                data/json      action, centre, optional 2D and 3D body joints
     {input}/poses/skeleton       sensor/pose2d   2D joints and optional centre-relative 3D data
     {input}/poses/gesture        data/json      gesture transitions (opt-in)
     {input}/poses/overlay_img    image/jpeg      skeleton drawn on the frame (opt-in)
@@ -54,7 +54,9 @@ from std_msgs.msg import String
 
 from utils.ros_lifecycle import dispose_node
 
-from plugins.pose_depth import DEPTH_FORMAT, DepthStream, box_center, input_pair, input_topics, source_ns
+from plugins.pose_depth import (
+    DEPTH_FORMAT, MAX_SKEW_NS, DepthStream, box_center, input_pair, input_topics, source_ns,
+)
 from plugins.image_input import BadInput, load_image_bytes
 from plugins.pose_action import (
     ACTION_LABELS_ZH,
@@ -98,7 +100,7 @@ from plugins.hand_runtime import (
     merged_keypoint_names,
     merged_skeleton,
 )
-from plugins.vision_runtime import COCO_INDEX, COCO_KEYPOINTS, COCO_SKELETON, N_KEYPOINTS
+from plugins.vision_runtime import COCO_KEYPOINTS, COCO_SKELETON, N_KEYPOINTS
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +124,26 @@ DEFAULT_OUTPUT_TOPIC = "/perception/pose"
 
 # Instance key for the topic-less card, mirroring vop's and tts's.
 _DEFAULT_INSTANCE = "_default"
+
+# Shared by card info and the monitor. Keep successful frames free of diagnostic text.
+_DEPTH_NOTES = {
+    "missing_camera_info": (
+        "启动时缺少相机声明。请确认 RGB 和深度驱动均提供 camera_info，"
+        "深度已对齐彩色并且内参就绪，再停止并重新启动 pose。"),
+    "unregistered": "驱动未确认深度已对齐彩色。请先确认驱动的配准设置和声明，再重新启动 pose。",
+    "unverified_depth": "深度来源未经验证。请接入相机原生的已配准米制深度流。",
+    "camera_mismatch": "相机 ID 缺失或不一致。请检查两路是否来自同一相机视角。",
+    "clock_mismatch": "两路声明的 clock_id 不一致。请核对驱动的采集时钟和声明。",
+    "invalid_calibration": "相机参数无效。请检查两路分辨率、内参 K 和畸变参数 D 是否有效。",
+    "calibration_mismatch": "两路内参不匹配。请检查裁剪、缩放和对应分辨率的内参 K。",
+    "distorted_image": "相机声明的畸变系数 D 非零。请接入已去畸变的图像及对应内参。",
+    "size_mismatch": "请核对 RGB 实际分辨率与声明。两路分辨率不同时，驱动须明确声明已配准。",
+    "missing_source_time": "RGB 帧缺少有效采集时间戳。请检查驱动的 header.stamp。",
+    "no_depth": "尚未收到带有效时间戳的深度帧。请检查深度连线、出流和时间戳。",
+    "unsynchronized": f"两路采集时间差超过 {MAX_SKEW_NS // 1_000_000} 毫秒。请检查时钟同步及深度出流。",
+    "invalid_depth": "深度帧解码失败。请核对 image/depth-zlib 编码及声明的宽高。",
+    "invalid_pose": "人体关键点格式异常。请检查前 17 个点是否均包含 x、y 和置信度。",
+}
 
 # `s` rather than `n`, chosen deliberately: keypoint precision is not a cosmetic
 # property here, it is the input to the action rules. A noisy wrist breaks the
@@ -319,7 +341,17 @@ TOOLS = [
                 "publish_overlay": {"type": "boolean", "title": "Draw skeleton on the video", "description": "Draws the 2D skeleton and action label. Metric readings and depth status are in poses JSON. Costs a draw and a JPEG encode per frame.", "default": False, "scope": "instance"},
 
                 # ── advanced: what gets published ───────────────────────────
-                "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "With registered depth, full adds 17 XYZ offsets and straight-line distances from each person's box centre (position) in metres. The skeleton topic always includes all 17 joints.", "default": "off", "scope": "instance", "advanced": True},
+                "publish_keypoints": {
+                    "type": "string", "enum": list(KEYPOINT_LEVELS),
+                    "title": "Body keypoints in the agent stream",
+                    "description": (
+                        "Off omits body joints from poses. Compact sends [x,y] in whole pixels. "
+                        "Full sends [x,y,confidence]. With registered depth, compact adds [X,Y,Z] "
+                        "and full adds [X,Y,Z,confidence] using the same 2D detection score. "
+                        "Both include 17 offsets and distances from the box centre in metres "
+                        "(compact 2 decimals, full 3). The skeleton stream stays complete."),
+                    "default": "off", "scope": "instance", "advanced": True,
+                },
                 "publish_hand_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Hand keypoints in the agent stream", "description": "Same trade-off as above, for the 42 hand points.", "default": "off", "scope": "instance", "advanced": True},
                 "depth_registered": {
                     "type": "boolean", "scope": "instance", "default": False, "advanced": True,
@@ -452,6 +484,7 @@ class _PoseNode(Node):
 
         self._sub: Optional[object] = None
         self._depth_stream = depth_stream
+        self._depth_note = _DEPTH_NOTES.get(depth_stream.state) if depth_stream else None
         self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
@@ -715,18 +748,10 @@ class _PoseNode(Node):
             "id": person["id"],
             "position": person["position"],
         }
-        # Keep the values next to position in the monitor's compact JSON view.
+        # Like position, the person's centre is independent of joint detail.
         joints = skeleton_person.get("keypoints_3d_m")
         if joints is not None:
             record["position_3d_m"] = _xyz_m(skeleton_person["position_3d_m"])
-            distances = skeleton_person["keypoint_distances_m"]
-            for name in ("right_shoulder", "right_wrist"):
-                idx = COCO_INDEX[name]
-                record[f"{name}_m"] = _xyz_m(joints[idx])
-                record[f"{name}_distance_m"] = _round_m(distances[idx])
-            wrist = joints[COCO_INDEX["right_wrist"]]
-            # Optical +Z points away from the camera. Reach towards it is positive.
-            record["right_reach_m"] = _round_m(-wrist[2]) if wrist is not None else None
         record["posture"] = verdict.get("posture")
         record["posture_confidence"] = verdict.get("posture_confidence", 0.0)
         activity = verdict.get("activity")
@@ -747,9 +772,20 @@ class _PoseNode(Node):
             record["keypoints"] = _compact_keypoints(person["keypoints"])
         elif self._publish_keypoints == "full":
             record["keypoints"] = _full_keypoints(person["keypoints"])
-            if joints is not None:
-                record["keypoints_3d_m"] = [_xyz_m(point) for point in joints]
-                record["keypoint_distances_m"] = [_round_m(d) for d in distances]
+        if joints is not None and "keypoints" in record:
+            # Both arrays follow the same COCO indices as the 2D points, including holes.
+            full = self._publish_keypoints == "full"
+            digits = 3 if full else 2
+            points = [_xyz_m(point, digits) for point in joints]
+            if full:
+                # Reuse the 2D detection score. It does not measure depth quality.
+                for i, point in enumerate(points):
+                    if point is not None:
+                        point.append(record["keypoints"][i][2])
+            record["keypoints_3d_m"] = points
+            record["keypoint_distances_m"] = [
+                _round_m(d, digits) for d in skeleton_person["keypoint_distances_m"]]
+            if full:
                 record["torso_center_m"] = _xyz_m(skeleton_person["torso_center_m"])
                 for key in ("torso_distance_m", "nearest_keypoint_distance_m"):
                     record[key] = _round_m(skeleton_person[key])
@@ -844,7 +880,12 @@ class _PoseNode(Node):
         }
         if self._depth_stream is not None and rgb_ns is not None:
             self._depth_stream.enrich(skeleton, rgb_ns, self._kpt_confidence)
-            payload["depth"] = skeleton["depth"]
+            depth = skeleton["depth"]
+            # A bad pair must not change calibration or prevent the next pair.
+            self._depth_note = _DEPTH_NOTES.get(depth["state"])
+            if self._depth_note:
+                depth["note"] = self._depth_note
+            payload["depth"] = depth
         payload["persons"] = [self._lean_record(p, sk)
                               for p, sk in zip(persons, skeleton["persons"])]
         if started is not None:
@@ -976,13 +1017,12 @@ def overlay_label(verdict: dict, hand_gestures: Optional[dict] = None) -> str:
     return " | ".join(parts) if parts else "unknown"
 
 
-def _round_m(value):
-    return None if value is None else round(value, 3)
+def _round_m(value, digits=3):
+    return None if value is None else round(value, digits)
 
 
-def _xyz_m(point):
-    """Keep millimetre precision in the compact JSON stream."""
-    return None if point is None else [round(v, 3) for v in point]
+def _xyz_m(point, digits=3):
+    return None if point is None else [round(v, digits) for v in point]
 
 
 def draw_skeleton(canvas, persons: list, kpt_confidence: float,
@@ -1975,13 +2015,9 @@ class PosePerceptionPlugin:
                 key = next(iter(start_errors))
             if key in start_errors:
                 info.update(state="error", desc=f"Pose node start failed: {start_errors[key]}")
-        if info.get("depth_calibration") == "missing_camera_info":
-            info["depth_note"] = (
-                "启动时缺少相机声明。请确认 RGB 和深度驱动均提供 camera_info，"
-                "深度已对齐彩色并且内参就绪，再停止并重新启动 pose。")
-        elif info.get("depth_calibration") == "unregistered":
-            info["depth_note"] = (
-                "驱动未确认深度已对齐彩色。请先确认驱动的配准设置和声明，再重新启动 pose。")
+        depth_note = active._depth_note if active else None
+        if depth_note:
+            info["depth_note"] = depth_note
 
         # Why the configured backend is not the one running, when that is the
         # case. Without this the card looks like it chose the geometry.

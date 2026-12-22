@@ -3688,13 +3688,10 @@ are available. Its `camera_rgb` and `camera_depth` ports share an ID and the
 driver scales the colour K to the depth grid. Older drivers without these
 declarations support only the 2D path. See the [camera parameter convention](https://github.com/4paradigm/phanthymotus-driver/blob/main/README_dev.md#camera-parameters-camera_info).
 
-On the canvas, open **Monitor → poses → Latest**. If `depth.state` is
-`missing_camera_info`, at least one input lacks a camera declaration at
-start. Check both camera cards' `info` and the driver version. If it is
-`unregistered`, the depth declaration does not confirm alignment. Verify
-colour alignment on the driver first. Seeing two pictures alone proves
-neither calibration nor alignment. Once both declarations are complete,
-stop and restart pose so Core supplies the current pair.
+On the canvas, open **Monitor → poses → Latest**. Check `depth.state` and
+the accompanying `depth.note` on failed frames. The same tip is available
+as `info.depth_note` on the affected card. It initially reflects the startup
+checks, then follows the latest RGB-D frame. A successful pair clears it.
 
 Both `poses` and `poses/skeleton` carry the same `depth` object with `state` and source
 timestamps in nanoseconds (decimal strings when available). Each inference
@@ -3716,6 +3713,40 @@ The 50 ms pairing window and the 0.10 m limit on deviation from the
 local median in a 3×3 patch are initial heuristics. Check them against
 motion and foreground edges on the target camera before relying on them.
 
+#### Troubleshooting depth
+
+`info.depth_calibration` describes the inputs at startup. If the driver or
+its declarations change, wait for both cameras to be ready, then stop and
+restart that pose instance to pick up the new declarations.
+
+| Startup state | What to check |
+|---|---|
+| `missing_camera_info` | Inspect both camera cards' `info` and the driver version. Both input topics need a camera declaration at startup. |
+| `unregistered` | Verify that the driver aligns depth to colour and declares the alignment. Two live pictures alone cannot establish registration. |
+| `unverified_depth` | Wire the camera's registered metric depth directly. Inherited declarations and monocular estimates are rejected. |
+| `camera_mismatch` | Check that both ports describe the same camera view with a matching, non-empty camera ID. |
+| `clock_mismatch` | The declared clock IDs differ. Verify the capture time bases and the driver's clock declarations. |
+| `invalid_calibration` | Inspect the camera declarations, including positive dimensions, valid vendor metadata and finite intrinsics with positive focal lengths. |
+| `calibration_mismatch` | Compare the depth intrinsics with the colour intrinsics scaled to the depth resolution. Check for cropping or offsets. |
+| `distorted_image` | Pose uses a rectified pinhole projection. A nonzero distortion coefficient disables it. Supply rectified images with the corresponding calibration. |
+| `size_mismatch` | Different resolutions require explicit registration from the driver. Manual confirmation alone is insufficient. |
+
+Even with calibration `ready`, a single frame can fail. Check the following
+`depth.state` values if they persist. Pose retries pairing on the next RGB
+frame without restarting the card.
+
+| Frame state | What to check |
+|---|---|
+| `missing_source_time` | Check the RGB capture timestamp in `header.stamp`. Missing, invalid or zero timestamps cannot be paired. |
+| `no_depth` | Check depth wiring, publication and timestamps. Only frames with valid capture timestamps enter the buffer. |
+| `unsynchronized` | Compare the two capture timestamps. Check for a stalled depth stream or clock drift if the nearest frame is over 50 ms away. |
+| `size_mismatch` | Compare the actual RGB frame dimensions with the RGB port declaration. |
+| `invalid_depth` | Verify the `image/depth-zlib` payload decompresses to one little-endian uint16 per pixel at the declared depth dimensions. |
+| `invalid_pose` | Check that each person's first 17 keypoints have three values each (x, y, confidence). |
+
+`ok` confirms the pair. If an individual reading is still null, check
+`quality_flags` with `publish_keypoints=full` as described below.
+
 #### Joint distances from each person's position
 
 Read `{input}/poses` with or without video. The original 2D `position` is the
@@ -3733,30 +3764,35 @@ Y down and Z away from the camera. The axes do not rotate with the person.
 The straight-line distance is the length of this vector, including all three
 components. Offsets and distances are computed before rounding.
 
-With `depth.state = "ok"`, `poses.persons[i]` includes these readings next
-to `position`, rounded to three decimals.
+With `depth.state = "ok"`, each person in `poses` has a `position_3d_m`
+next to `position` at every detail level. The same `publish_keypoints`
+setting controls both 2D and 3D body joints in this topic.
 
-| Field | Meaning |
-|---|---|
-| `position_3d_m` | Origin for this person, expressed in RGB camera coordinates. |
-| `right_shoulder_m`, `right_wrist_m` | XYZ offsets from the origin. |
-| `right_shoulder_distance_m`, `right_wrist_distance_m` | Straight-line distances from the origin, always non-negative when valid. |
-| `right_reach_m` | Signed forward component from the same origin, equal to `-right_wrist_m[2]`. Positive means the wrist is closer to the camera than the centre. |
+| Level | 2D body data in `poses` | Additional body data with paired depth |
+|---|---|---|
+| `off` (default) | No body joints | No joint offsets, distances or joint summaries |
+| `compact` | 17 integer pixel pairs `[x,y]` | 17 offsets `[X,Y,Z]` and 17 distances, rounded to two decimals in metres |
+| `full` | 17 subpixel points `[x,y,confidence]` | 17 entries `[X,Y,Z,confidence]` and 17 distances, rounded to three decimals in metres, plus torso, nearest joint, facing and quality flags |
 
-For example, a wrist offset of `[0.30, 0, -0.40]` gives a distance of
-0.50 m and a forward reach of 0.40 m. The shoulder is independent.
-
-Set `publish_keypoints` to `full` to include all 3D results and quality flags
-in `poses`. For a valid pair, both this view and `{input}/poses/skeleton`
-include `keypoints_3d_m` (XYZ offsets) and `keypoint_distances_m` (straight-line
-distances). The two arrays share COCO-17
-order, including right shoulder at index 6 and right wrist at index 10.
-Appended hand landmarks remain 2D.
+The first three values of each valid `keypoints_3d_m[i]` are the XYZ offset.
+`keypoint_distances_m[i]` is the straight-line length of that offset alone.
+In `full`, the fourth value repeats `keypoints[i][2]`, the unitless 2D
+detection confidence. It gives no estimate of depth accuracy.
+Both arrays share the zero-based order of `keypoints[i]` for
+the same person. COCO-17 starts with the nose, followed by left/right pairs
+of eyes, ears, shoulders, elbows, wrists, hips, knees and ankles. There are
+no separate right-arm fields. For example, a right wrist at index 10 with
+offset `[0.30, 0, -0.40]` has a distance of 0.50 m and is 0.40 m closer to
+the camera than the centre. Rounding controls payload size, not accuracy.
+The separate `{input}/poses/skeleton` topic always carries all 17 body points
+and keeps the original XYZ triples and distances for a valid pair at every
+detail level. Hand landmarks remain 2D
+and follow their own setting.
 
 A low-confidence, missing or mixed-depth joint gives `null` at its own index.
 If the centre is invalid, `position_3d_m` and all relative readings for that
 person are `null`, with 17 null entries in each published array and
-`missing_position` in `quality_flags`. No other person, frame or origin
+`missing_position` in the full output's `quality_flags`. No other person, frame or origin
 fills the gap. Check the individual fields even when `depth.state` is `ok`.
 
 In both full outputs, `nearest_keypoint_index` and `nearest_keypoint_distance_m`
