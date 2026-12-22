@@ -1,6 +1,7 @@
 """Bounded capture-time inertial assistance; predictions never claim SLAM tracking."""
 from collections import deque
 from copy import deepcopy
+import math
 
 import numpy as np
 
@@ -9,19 +10,32 @@ from .rgbd_odometry_contract import SIGMA_LIMIT_M, make_sample
 
 MAX_FRAME_AGE_NS = 1_000_000_000
 MAX_VISUAL_RESULT_AGE_NS = 1_500_000_000
+_EYE15 = np.eye(15, dtype=float)
+_EYE15.setflags(write=False)
 
 
 def skew(v):
-    x, y, z = v
-    return np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
+    x, y, z = float(v[0]), float(v[1]), float(v[2])
+    return np.array(((0., -z, y), (z, 0., -x), (-y, x, 0.)), dtype=float)
 
 
 def exp_rotation(v):
-    v = np.asarray(v, dtype=float)
-    angle = np.linalg.norm(v)
-    a = skew(v)
-    return np.eye(3) + (1.-angle*angle/6. if angle < 1e-7 else np.sin(angle)/angle)*a + (
-        .5-angle*angle/24. if angle < 1e-7 else (1.-np.cos(angle))/(angle*angle))*(a@a)
+    vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+    sq = vx * vx + vy * vy + vz * vz
+    if sq < 1e-14:
+        c1 = 1. - sq / 6.
+        c2 = .5 - sq / 24.
+    else:
+        angle = math.sqrt(sq)
+        c1 = math.sin(angle) / angle
+        c2 = (1. - math.cos(angle)) / sq
+    xx, yy, zz = vx * vx, vy * vy, vz * vz
+    xy, xz, yz = vx * vy, vx * vz, vy * vz
+    return np.array((
+        (1. - c2 * (yy + zz), c2 * xy - c1 * vz, c2 * xz + c1 * vy),
+        (c2 * xy + c1 * vz, 1. - c2 * (xx + zz), c2 * yz - c1 * vx),
+        (c2 * xz - c1 * vy, c2 * yz + c1 * vx, 1. - c2 * (xx + yy)),
+    ), dtype=float)
 
 
 def log_rotation(r):
@@ -156,33 +170,55 @@ class InertialFilter:
         if not 0 < dt <= .1:
             raise ValueError('inertial interval outside 0..100 ms')
         w, a = _vector(gyro)-self.bg, _vector(force)-self.ba
-        mid = self.R@exp_rotation(w*dt/2.)
+        half_dt = .5*dt
+        half_dt2 = .5*dt*dt
+        drot_half = exp_rotation(w*half_dt)
+        mid = self.R@drot_half
         acceleration = mid@a+self.g
-        self.p += self.v*dt + .5*acceleration*dt*dt
+        self.p += self.v*dt + acceleration*half_dt2
         self.v += acceleration*dt
-        f = np.zeros((15, 15))
-        f[:3, 3:6] = np.eye(3)
-        f[3:6, 6:9], f[3:6, 12:15] = -mid@skew(a), -mid
-        f[6:9, 6:9], f[6:9, 9:12] = -skew(w), -np.eye(3)
-        transition = np.eye(15)+f*dt+.5*(f@f)*dt*dt
-        noise = np.zeros((15, 12))
-        noise[3:6, :3], noise[6:9, 3:6] = mid, -np.eye(3)
-        noise[9:12, 6:9], noise[12:15, 9:12] = np.eye(3), np.eye(3)
+        # Sparse block-3x3 construction of transition = I + F*dt + 0.5*(F@F)*dt^2
+        # and half = I + 0.5*dt*F (mathematically identical to dense 15x15).
+        a_blk = -mid@skew(a)
+        b_blk = -mid
+        c_blk = -skew(w)
+        transition = _EYE15.copy()
+        transition[0, 3] = transition[1, 4] = transition[2, 5] = dt
+        transition[:3, 6:9] = a_blk*half_dt2
+        transition[:3, 12:15] = b_blk*half_dt2
+        transition[3:6, 6:9] = a_blk*dt + (a_blk@c_blk)*half_dt2
+        transition[3:6, 9:12] = -a_blk*half_dt2
+        transition[3:6, 12:15] = b_blk*dt
+        transition[6:9, 6:9] += c_blk*dt + (c_blk@c_blk)*half_dt2
+        transition[6:9, 9:12] = -c_blk*half_dt2
+        transition[6, 9] -= dt; transition[7, 10] -= dt; transition[8, 11] -= dt
         # Impact-aware process noise inflation: normal smooth motion keeps
         # conservative baseline priors; legged foot-strike shocks (>2.5 m/s^2)
         # inflate accel/gyro Q so P reflects shock uncertainty and visual
         # updates remain accepted instead of triggering gate lockouts.
-        dyn_accel = float(np.linalg.norm(acceleration))
-        w_norm = float(np.linalg.norm(w))
+        ax, ay, az = float(acceleration[0]), float(acceleration[1]), float(acceleration[2])
+        wx, wy, wz = float(w[0]), float(w[1]), float(w[2])
+        dyn_accel = math.sqrt(ax*ax + ay*ay + az*az)
+        w_norm = math.sqrt(wx*wx + wy*wy + wz*wz)
         self.last_gyro_norm = w_norm
         sigma_a = .15 if dyn_accel <= 2.5 else min(3.5, .15 + .35 * (dyn_accel - 2.5))
         sigma_w = .01 if w_norm <= 2.0 else min(.15, .01 + .02 * (w_norm - 2.0))
-        q = noise@np.diag([sigma_a**2]*3 + [sigma_w**2]*3 + [.001**2]*3 + [.02**2]*3)@noise.T
+        # Because mid is orthogonal (mid @ mid.T == I), Q = noise @ diag(...) @ noise.T
+        # is purely diagonal; compute half @ Q @ half.T directly without 15x12 mats.
+        half = _EYE15.copy()
+        half[0, 3] = half[1, 4] = half[2, 5] = half_dt
+        half[3:6, 6:9] = a_blk*half_dt
+        half[3:6, 12:15] = b_blk*half_dt
+        half[6:9, 6:9] += c_blk*half_dt
+        half[6, 9] = half[7, 10] = half[8, 11] = -half_dt
+        sa2 = sigma_a*sigma_a
+        sw2 = sigma_w*sigma_w
+        qv = np.array((0., 0., 0., sa2, sa2, sa2, sw2, sw2, sw2,
+                       1e-6, 1e-6, 1e-6, 4e-4, 4e-4, 4e-4), dtype=float)
         # Midpoint discretization includes position/velocity noise correlation.
-        half = np.eye(15)+f*dt/2.
-        self.P = transition@self.P@transition.T + half@q@half.T*dt
-        self.P = (self.P+self.P.T)/2.
-        self.R = self.R@exp_rotation(w*dt)
+        self.P = transition@self.P@transition.T + ((half*qv)@half.T)*dt
+        self.P = (self.P+self.P.T)*.5
+        self.R = mid@drot_half
         self.stamp += round(dt*1e9)
 
     def measurement_matrix(self):
@@ -548,15 +584,21 @@ class ShortTermFusion:
 
     def _propagate(self, stamp, estimate=None):
         estimate = self.filter if estimate is None else estimate
-        if stamp < estimate.stamp or not self.samples or stamp > self.samples[-1][0]:
+        samples = self.samples
+        if stamp < estimate.stamp or not samples or stamp > samples[-1][0]:
             raise ValueError('frame lacks capture-time IMU coverage')
         if self.imu_coverage and not self._imu_covers(estimate.stamp, stamp, max_gap_ns=None):
             raise ValueError('IMU source or numeric motion model changed inside propagation')
-        entries = list(self.samples)
-        if entries[0][0] > estimate.stamp:
+        if samples[0][0] > estimate.stamp:
             raise ValueError('IMU history no longer covers estimator state')
-        for i in range(len(entries)-1):
-            left, right = entries[i], entries[i+1]
+        # Walk backwards from the tail to bracket estimate.stamp in O(window)
+        # instead of copying and linearly scanning up to 1024 buffered samples.
+        n = len(samples)
+        start_idx = n - 1
+        while start_idx > 0 and samples[start_idx][0] > estimate.stamp:
+            start_idx -= 1
+        for i in range(start_idx, n - 1):
+            left, right = samples[i], samples[i+1]
             start, end = max(estimate.stamp, left[0]), min(stamp, right[0])
             if end <= start:
                 continue
