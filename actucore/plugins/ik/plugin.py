@@ -402,7 +402,7 @@ class IKPlugin:
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm", "arms", "wait"],
-                        "description": "单次连续平滑执行一组 3 维或 7 维位姿序列（默认等播完返回）；双臂同步序列直接传 arms={\"arm_l\": [...], \"arm_r\": [...]} 一次调用即可严格同步起跑",
+                        "description": "单次连续平滑执行一组 3 维或 7 维位姿序列（默认等播完返回，+X前/+Y左/-Y右/+Z上）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值，勿手算密集点；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
                     },
                     "interrupt": {
                         "params": ["arm"],
