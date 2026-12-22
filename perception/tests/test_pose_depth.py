@@ -92,6 +92,13 @@ class PoseDepthTest(unittest.TestCase):
         self.assertEqual(person["keypoints_3d_m"], [None] * 17)
         self.assertEqual(person["keypoint_distances_m"], [None] * 17)
 
+    def test_capture_window_includes_both_50ms_boundaries(self):
+        # The depth frame is stamped at 100 ms. RGB can arrive on either side.
+        for ns in (50_000_000, 150_000_000):
+            self.assertEqual(self.frame(rgb_ns=ns)["state"], "ok")
+        for ns in (49_999_999, 150_000_001):
+            self.assertEqual(self.frame(rgb_ns=ns)["state"], "unsynchronized")
+
     def test_reject_bad_pair(self):
         self.assertEqual(self.frame(rgb_ns=None)["state"], "missing_source_time")
         self.assertEqual(self.frame(depth_ns=1)["state"], "unsynchronized")
@@ -189,15 +196,10 @@ def test_extra_hand_keypoints_are_excluded_and_threshold_is_respected():
         assert person["keypoint_distances_m"] == [0 if expected is not None else None] * 17
 
 
-def test_explicit_metadata_overrides_suffix_and_conflicting_clocks_fail():
+def test_explicit_metadata_overrides_suffix():
     topics = {"input_topic": "/camera/depth",
               "camera_info": {"/camera/depth": {"format": "image/jpeg"}}}
     assert input_pair(topics) == ("/camera/depth", "")
-    rgb, depth = _scaled_pair()
-    depth["vendor"]["clock_id"] = "b"
-    assert DepthStream("/d", rgb, depth).state == "ready"  # G1 only declares a depth clock.
-    assert DepthStream("/d", dict(rgb, vendor={"clock_id": "b"}), depth).state == "ready"
-    assert DepthStream("/d", dict(rgb, vendor={"clock_id": "a"}), depth).state == "clock_mismatch"
 
 
 def test_inherited_visual_depth_cannot_enable_metric_pose_even_with_registration_flag():

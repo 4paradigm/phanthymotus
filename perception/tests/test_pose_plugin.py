@@ -1568,14 +1568,19 @@ def test_a_global_config_call_keeps_the_fall_thresholds():
     assert merged["fall_drop_window_s"] == 1.5
 
 
+@pytest.mark.parametrize("legacy_labels", [False, True])
 @pytest.mark.parametrize("depth_size", [(FRAME_W, FRAME_H), (320, 180)])
-def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(depth_size):
+def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(depth_size, legacy_labels):
     rgb = dict(id="head", width=FRAME_W, height=FRAME_H, format="image/jpeg",
                K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
     w, h = depth_size
     depth = dict(rgb, width=w, height=h, format="image/depth-zlib",
                  K=[500 * w / FRAME_W, 0, w / 2, 0, 500 * h / FRAME_H, h / 2, 0, 0, 1],
                  vendor={"registration_to_color": "registered"})
+    if legacy_labels:
+        # Some drivers use different labels even with comparable header stamps.
+        rgb["vendor"] = {"clock_id": "colour"}
+        depth["vendor"]["clock_id"] = "depth"
     plugin, _ = _plugin()
     args = {"instance_id": "pair", "input_topic": "/d", "input_topics": ["/d", "/rgb"]}
     plugin.dispatch("pose", dict(args, action="start", camera_info={"/rgb": rgb, "/d": depth}))
@@ -1607,8 +1612,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         def check_fault(result, state, hint):
             meta = result["depth"]
             assert meta["state"] == state and hint in meta["note"]
-            assert json.loads(lean.messages[-1])["depth"] == {
-                k: v for k, v in meta.items() if k != "note"}
+            assert json.loads(lean.messages[-1])["depth"] == {"state": state}
             status = plugin.dispatch("pose", dict(args, action="info"))
             assert status["depth_calibration"] == "ready"
             assert status["depth_note"] == meta["note"]
@@ -1626,8 +1630,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         assert person["keypoints_3d_m"][5][2] == pytest.approx(0)
         assert len(person["keypoint_distances_m"]) == 17
         poses = json.loads(lean.messages[-1])
-        assert poses["depth"] == result["depth"]
-        assert poses["depth"]["joint_origin"] == "position_3d_m"
+        assert poses["depth"] == {"state": "ok"}
         assert result["depth"]["frame"] == "rgb_optical"
         assert result["depth"]["rgb_stamp_ns"] == result["depth"]["depth_stamp_ns"] == "2000000000"
         assert poses["timestamp"] == result["timestamp"]
@@ -1649,6 +1652,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(dep
         send_depth(6, 1800)
         recovered = send_rgb(6)
         assert recovered["depth"]["state"] == "ok" and "note" not in recovered["depth"]
+        assert json.loads(lean.messages[-1])["depth"] == {"state": "ok"}
         assert "depth_note" not in plugin.dispatch("pose", dict(args, action="info"))
         assert recovered["persons"][0]["keypoints_3d_m"] == person["keypoints_3d_m"]
     finally:
@@ -1690,7 +1694,9 @@ def test_body_detail_matches_rgb_with_or_without_valid_depth(level):
         msg.header.stamp.sec = 1
         node.subscriptions[1].callback(msg)
         node._publish([person], frame, rgb_ns=1_000_000_000)
-        record = json.loads(node._pub.messages[-1])["persons"][0]
+        paired = json.loads(node._pub.messages[-1])
+        assert paired["depth"] == {"state": "ok"}
+        record = paired["persons"][0]
         sk = json.loads(node._pub_skeleton.messages[-1])["persons"][0]
         assert {k: record[k] for k in base} == base
         assert record["position_3d_m"] == [-.512, 0, 1.6]
@@ -1715,7 +1721,7 @@ def test_body_detail_matches_rgb_with_or_without_valid_depth(level):
         # A stale pair and a single photo both retain exactly the RGB person.
         node._publish([person], frame, rgb_ns=2_000_000_000)
         stale = json.loads(node._pub.messages[-1])
-        assert stale["depth"]["state"] == "unsynchronized"
+        assert stale["depth"] == {"state": "unsynchronized"}
         assert stale["persons"] == [base]
         node.publish_persons([person], frame)
         photo = json.loads(node._pub.messages[-1])
@@ -1894,8 +1900,6 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
 
 @pytest.mark.parametrize("changes, state, hint", [
     ({"id": "wrist"}, "camera_mismatch", "ID"),
-    ({"vendor": {"registration_to_color": "registered", "clock_id": "other"}},
-     "clock_mismatch", "时钟"),
     ({"width": 320, "vendor": {}}, "unregistered", "对齐"),
     ({"height": 0}, "invalid_calibration", "内参"),
     ({"K": [510, 0, 320, 0, 500, 240, 0, 0, 1]}, "calibration_mismatch", "内参"),
@@ -1906,7 +1910,7 @@ def test_poses_keeps_people_separate_and_handles_a_center_hole():
 def test_depth_startup_guidance_matches_the_monitor(changes, state, hint):
     plugin, _ = _plugin()
     rgb = dict(id="head", width=640, height=480, format="image/jpeg",
-               K=[500, 0, 320, 0, 500, 240, 0, 0, 1], vendor={"clock_id": "head"})
+               K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
     depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
     depth.update(changes)
     try:
@@ -1919,8 +1923,7 @@ def test_depth_startup_guidance_matches_the_monitor(changes, state, hint):
         node._publish([], rgb_ns=1)
         meta = json.loads(node._pub_skeleton.messages[-1])["depth"]
         assert meta["state"] == state and meta["note"] == info["depth_note"]
-        assert json.loads(node._pub.messages[-1])["depth"] == {
-            k: v for k, v in meta.items() if k != "note"}
+        assert json.loads(node._pub.messages[-1])["depth"] == {"state": state}
     finally:
         plugin.dispatch("pose", {"action": "stop"})
 
@@ -1950,8 +1953,7 @@ def test_frame_guidance_is_local_to_the_live_depth_instance():
             node._publish([person], image, rgb_ns=stamp)
             meta = json.loads(node._pub_skeleton.messages[-1])["depth"]
             assert meta["state"] == state and hint in meta["note"]
-            assert json.loads(node._pub.messages[-1])["depth"] == {
-                k: v for k, v in meta.items() if k != "note"}
+            assert json.loads(node._pub.messages[-1])["depth"] == {"state": state}
             assert plugin.dispatch("pose", dict(action="info", instance_id="a"))["depth_note"] == meta["note"]
             assert "depth_note" not in plugin.dispatch("pose", dict(action="info", instance_id="b"))
     finally:

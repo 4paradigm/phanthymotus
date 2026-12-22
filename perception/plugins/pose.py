@@ -130,10 +130,9 @@ _DEPTH_NOTES = {
     "missing_camera_info": (
         "启动时缺少相机声明。请确认 RGB 和深度驱动均提供 camera_info，"
         "深度已对齐彩色并且内参就绪，再停止并重新启动 pose。"),
-    "unregistered": "驱动未确认深度已对齐彩色。请先确认驱动的配准设置和声明，再重新启动 pose。",
+    "unregistered": "请确认驱动已将深度图对齐彩色图，并在深度端声明 vendor.registration_to_color=registered，再重新启动 pose。",
     "unverified_depth": "深度来源未经验证。请接入相机原生的已配准米制深度流。",
     "camera_mismatch": "相机 ID 缺失或不一致。请检查两路是否来自同一相机视角。",
-    "clock_mismatch": "两路声明的 clock_id 不一致。请核对驱动的采集时钟和声明。",
     "invalid_calibration": "相机参数无效。请检查两路分辨率、内参 K 和畸变参数 D 是否有效。",
     "calibration_mismatch": "两路内参不匹配。请检查裁剪、缩放和对应分辨率的内参 K。",
     "distorted_image": "相机声明的畸变系数 D 非零。请接入已去畸变的图像及对应内参。",
@@ -872,11 +871,10 @@ class _PoseNode(Node):
             depth = skeleton["depth"]
             # A bad pair must not change calibration or prevent the next pair.
             self._depth_note = _DEPTH_NOTES.get(depth["state"])
-            # Keep the paired capture stamps visible in the monitor. Do not
-            # repeat the full diagnostic string in the agent stream.
-            payload["depth"] = depth
+            # Only the skeleton topic needs the full per-frame diagnostics.
+            payload["depth"] = {"state": depth["state"]}
             if self._depth_note:
-                skeleton["depth"] = dict(depth, note=self._depth_note)
+                depth["note"] = self._depth_note
         payload["persons"] = [self._lean_record(p, sk)
                               for p, sk in zip(persons, skeleton["persons"])]
         if started is not None:

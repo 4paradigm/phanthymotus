@@ -82,12 +82,8 @@ class DepthStream:
             return "unregistered"
         if not camera_id(rgb) or camera_id(rgb) != camera_id(depth):
             return "camera_mismatch"
-        rgb_vendor = rgb.get("vendor") or {}
-        if not isinstance(rgb_vendor, dict):
+        if not isinstance(rgb.get("vendor") or {}, dict):
             return "invalid_calibration"
-        if (rgb_vendor.get("clock_id") and vendor.get("clock_id")
-                and rgb_vendor["clock_id"] != vendor["clock_id"]):
-            return "clock_mismatch"
         sizes = [cam.get(axis) for cam in (rgb, depth) for axis in ("width", "height")]
         if not all((type(v) is int or isinstance(v, float) and v.is_integer())
                    and v > 0 for v in sizes):

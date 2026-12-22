@@ -3686,20 +3686,18 @@ are available. Its `camera_rgb` and `camera_depth` ports share an ID and the
 driver scales the colour K to the depth grid. Older drivers without these
 declarations support only the 2D path. See the [camera parameter convention](https://github.com/4paradigm/phanthymotus-driver/blob/main/README_dev.md#camera-parameters-camera_info).
 
-On the canvas, open **Monitor → poses → Latest**. Both `poses` and
-`poses/skeleton` carry `depth.state` and the available `depth.rgb_stamp_ns`
-and `depth.depth_stamp_ns` as decimal strings. Compare those timestamps
-to check capture skew. On failure, read the diagnostic in the affected
-card's `info.depth_note` or the skeleton topic's `depth.note`. A successful
-pair clears it.
+On the canvas, open **Monitor → poses → Latest**. Check `depth.state` for
+pairing status and `persons` for the measurements. To check capture skew,
+compare `depth.rgb_stamp_ns` and `depth.depth_stamp_ns` on `poses/skeleton`.
+That topic carries the available timestamps as decimal strings. On failure,
+read the affected card's `info.depth_note` or the skeleton topic's
+`depth.note`. A successful pair clears the diagnostic.
 
-Each inference uses the closest available depth capture within 50 ms
-from a 12-frame buffer.
-The two ROS header stamps must use the same time base. If both ports declare
-`vendor.clock_id`, a mismatch disables projection. If either omits it,
-verify the time base on the device. For example, the G1 declaration in
-driver PR #831 supplies a clock ID on depth alone. Its driver stamps both
-images in one frameset with the same time. Pose never waits for depth.
+The driver must publish nonzero ROS `header.stamp` values on a common time
+base. For each RGB frame, pose selects the closest timestamp in its 12-frame
+depth buffer. It accepts a difference of up to and including 50 ms. If no
+frame qualifies, pose publishes the 2D result immediately and tries again
+on the next RGB frame.
 See the [RGB-D camera declaration flow](../docs/camera-info.md#rgb-d-同时接入时).
 
 Repeat a start with the same camera inputs to keep the current subscriptions.
@@ -3723,10 +3721,9 @@ restart that pose instance to pick up the new declarations.
 | Startup state | What to check |
 |---|---|
 | `missing_camera_info` | Inspect both camera cards' `info` and the driver version. Both input topics need a camera declaration at startup. |
-| `unregistered` | Verify that the driver aligns depth to colour and declares the alignment. Two live pictures alone cannot establish registration. |
+| `unregistered` | Verify that the driver aligns depth to colour, then check for `vendor.registration_to_color = "registered"` in the depth port's `camera_info`. Two live pictures alone cannot establish registration. |
 | `unverified_depth` | Wire the camera's registered metric depth directly. Inherited declarations and monocular estimates are rejected. |
 | `camera_mismatch` | Check that both ports describe the same camera view with a matching, non-empty camera ID. |
-| `clock_mismatch` | The declared clock IDs differ. Verify the capture time bases and the driver's clock declarations. |
 | `invalid_calibration` | Inspect the camera declarations, including positive dimensions, valid vendor metadata and finite intrinsics with positive focal lengths. |
 | `calibration_mismatch` | Compare the depth intrinsics with the colour intrinsics scaled to the depth resolution. Check for cropping or offsets. |
 | `distorted_image` | Pose uses a rectified pinhole projection. A nonzero distortion coefficient disables it. Supply rectified images with the corresponding calibration. |
@@ -3756,9 +3753,9 @@ to `position_3d_m` using its own depth. This point follows the visible surface
 at the centre pixel. An occluder, background or change in the person's box can
 move it even when the torso is still.
 
-On both topics, `depth.frame = "rgb_optical"` describes the camera axes and
-the frame of `position_3d_m`. Check `depth.joint_origin = "position_3d_m"`
-before interpreting the joint fields. Each joint offset is the projected
+Both topics use the same camera axes and joint origin. The skeleton topic
+labels them with `depth.frame = "rgb_optical"` and
+`depth.joint_origin = "position_3d_m"`. Each joint offset is the projected
 joint **minus that person's projected centre**, in metres. X points right,
 Y down and Z away from the camera. The axes do not rotate with the person.
 The straight-line distance is the length of this vector, including all three
@@ -3835,13 +3832,13 @@ fixture was used for the RGB-only table above. Sizes vary with the values.
 | Input | off | compact | full |
 |---|---:|---:|---:|
 | RGB only | 251 | 470 | 638 |
-| RGB + registered depth, paired | 451 | 1176 | 1506 |
-| RGB + depth, 100 ms apart | 426 | 645 | 813 |
+| RGB + registered depth, paired | 314 | 1039 | 1369 |
+| RGB + depth, 100 ms apart | 289 | 508 | 676 |
 
-With paired depth, `off` keeps the person's projected centre and the
-frame's pairing state, coordinate reference and capture stamps for the
-monitor. It omits all body joint arrays. The agent stream never repeats
-the diagnostic text.
+With paired depth, `off` keeps the person's projected centre and omits
+all body joint arrays. At every level the `depth` object in `poses` contains
+only `state`. Frame and origin labels, capture stamps and diagnostic text
+stay on `poses/skeleton`.
 
 At 5 fps and three people, `publish_keypoints: full` would be ~7.7 kB/s of LLM
 context against 2.2 kB/s — and none of it readable by a text model. (The skeleton
@@ -4788,7 +4785,7 @@ a report and not into a config file, and nothing noticed.
 `atan((width/2) / fx)`. Publish a resized image while passing `K` through
 untouched and both fields stay individually plausible while their ratio is wrong
 by exactly the resize factor — the same silent, confidently wrong geometry the
-format exists to prevent. `_rescale_K` scales the two axes independently, because
+format exists to prevent. `rescale_K` scales the two axes independently, because
 1280×720 → 640×480 is not a uniform scale and `fx`/`fy` are separate entries
 precisely so that is expressible.
 
