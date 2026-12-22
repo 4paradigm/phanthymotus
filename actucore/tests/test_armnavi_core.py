@@ -499,3 +499,67 @@ def test_adopt_descriptor_torso_link_table_z_guard_explicit_vs_warning():
     assert cfg_explicit.min_table_z_m == pytest.approx(-0.18)
     assert not any("退化" in n for n in notes_explicit)
 
+
+def test_match_objects_tolerates_vop_color_qualifier_drift_without_picking_wrong_bottle():
+    """Arm shadow flipping `bottle#bright muted cyan` -> `bottle#medium muted azure` must not
+    drop tracking on a single bottle or an active 3D track, while multi-bottle ambiguity during
+    initial acquire still refuses unrelated colors."""
+    # Single bottle whose VOP color shifted under arm shadow
+    drifted = [{"name": "bottle", "color": "medium muted azure", "confidence": 0.85}]
+    assert len(P.match_objects(drifted, "bottle#bright muted cyan", min_confidence=0.35)) == 1
+
+    # Two bottles on the table: during initial acquire, hue overlap picks only the cyan one,
+    # and completely unrelated color refuses to guess.
+    two_bottles = [
+        {"name": "bottle", "color": "medium muted cyan", "confidence": 0.85},
+        {"name": "bottle", "color": "bright vivid red", "confidence": 0.90},
+    ]
+    matched_hue = P.match_objects(two_bottles, "bottle#bright muted cyan", min_confidence=0.35, has_active_track=False)
+    assert len(matched_hue) == 1 and matched_hue[0]["color"] == "medium muted cyan"
+    assert P.match_objects(two_bottles, "bottle#dark green", min_confidence=0.35, has_active_track=False) == []
+    # Once locked in 3D (`has_active_track=True`), return all same-class candidates so the 3D gate disambiguates.
+    assert len(P.match_objects(two_bottles, "bottle#dark green", min_confidence=0.35, has_active_track=True)) == 2
+
+
+def test_close_range_arm_occlusion_uses_terminal_lock_to_complete_approach():
+    """Once confirmed and TCP enters the close-range arm-occlusion zone, losing VOP visibility
+    for > max_coast_s completes approach cleanly via live FK instead of aborting."""
+    prof = Prof.parse_profile({
+        "name": "dexterous_hand",
+        "tcp_offset": [0.03, 0.0, -0.115, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "standoff_m": 0.16,
+        "finger_length_m": 0.095,
+    })
+    cfg = P.Config(min_table_z_m=-0.6, max_coast_s=0.3, confirm_hits=2, confirm_window=3, settle_s=0.1)
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle#bright muted cyan",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    target = np.array([0.55, 0.06, -0.25], dtype=np.float64)
+    obs = Observation3D(position_base=target, depth_m=0.75, extent_m=(0.065, 0.20), confidence=0.88)
+    # Start TCP ~24 cm from target (inside standoff + 0.25 m close-range occlusion zone)
+    live_tcp = (0.31, 0.10, -0.25, 0.5, 0.5, 0.5, 0.5)
+    live_flange = G.tcp_to_flange(live_tcp, prof.tcp_offset)
+
+    # Confirm target over 3 visible ticks -> terminal_lock_pos latches!
+    for _ in range(3):
+        dec = P.step(candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+        if dec.flange_pose is not None:
+            live_flange = dec.flange_pose
+    assert st.terminal_lock_pos is not None
+
+    # Now arm completely occludes bottle (`candidates_3d=[]`) for 2.0 s (> max_coast_s=0.3 s!)
+    dec = None
+    for _ in range(40):
+        dec = P.step(candidates_3d=[], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+        if dec.flange_pose is not None:
+            live_flange = dec.flange_pose
+        if dec.status in (P.ARRIVED, P.FAILED):
+            break
+    assert dec is not None and dec.status == P.ARRIVED, dec
+    assert dec.handoff is not None
+
+

@@ -883,7 +883,13 @@ class ArmNaviPlugin:
                                     + (float(p_base[1]) - sh[1]) ** 2
                                     + (float(p_base[2]) - sh[2]) ** 2
                                 )
-                                entry["reachable"] = bool(d_sh <= reach + self._profile.standoff_m + 0.08)
+                                arm_prof = self._profile.for_arm(best_arm)
+                                tcp_len = math.sqrt(
+                                    float(arm_prof.tcp_offset[0]) ** 2
+                                    + float(arm_prof.tcp_offset[1]) ** 2
+                                    + float(arm_prof.tcp_offset[2]) ** 2
+                                )
+                                entry["reachable"] = bool(d_sh <= reach * 1.05 + tcp_len)
                                 if best_arm:
                                     entry["suggested_arm"] = best_arm
                         except camera_mod.CameraGeometryError:
@@ -955,6 +961,21 @@ class ArmNaviPlugin:
             eff_profile = call_base.for_arm(arm)
             if overrides:
                 eff_profile = profile_mod.parse_profile(overrides, base=eff_profile, default_source="action_override")
+            # Guard against callers (e.g. LLM retries) overriding standoff_m smaller than
+            # protruding fingertip length, which would sweep fingers into the object before insert.
+            if (
+                args.get("standoff_m") is not None
+                and eff_profile.finger_length_m > 0.02
+                and eff_profile.name != "bare_flange"
+            ):
+                min_safe_standoff = round(float(eff_profile.finger_length_m) + 0.015, 4)
+                if eff_profile.standoff_m < min_safe_standoff:
+                    eff_profile = profile_mod.parse_profile(
+                        {"standoff_m": min_safe_standoff},
+                        base=eff_profile,
+                        default_source="action_override",
+                    )
+                    overrides["standoff_m"] = min_safe_standoff
         except profile_mod.ProfileError as exc:
             return self._error(str(exc))
 
@@ -1786,8 +1807,13 @@ class ArmNaviPlugin:
             return None, min(objects_ms or now_ms, depth_ms or now_ms), True
 
         flange_mat = geom_mod.pose_to_matrix(live_flange) if live_flange is not None else None
+        with self._lock:
+            has_active_track = self._state.tracker.position is not None
         matched = policy_mod.match_objects(
-            objects.get("objects"), target, min_confidence=self._config.sustain_confidence
+            objects.get("objects"),
+            target,
+            min_confidence=self._config.sustain_confidence,
+            has_active_track=has_active_track,
         )
         out: list[Observation3D] = []
         for obj in matched:

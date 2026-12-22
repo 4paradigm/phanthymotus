@@ -215,6 +215,11 @@ class State:
     last_approach_tcp: tuple[float, ...] | None = None
     last_approach_dir: tuple[float, float, float] | None = None
     last_handoff: HandoffSnapshot | None = None
+    # Close-range self-occlusion lock: once confirmed and TCP enters the arm's
+    # eye-to-hand occlusion zone, keep the last confirmed static 3D target so
+    # the robot's own arm crossing the camera view does not abort arrival.
+    terminal_lock_pos: tuple[float, float, float] | None = None
+    terminal_lock_extent: tuple[float, float] | None = None
 
 
 @dataclass
@@ -404,8 +409,25 @@ def object_key(obj: dict) -> str:
     return f"{name}#{col}" if col else name
 
 
-def match_objects(objects: list[dict] | None, target: str, *, min_confidence: float) -> list[dict]:
-    """Return all detections matching `target` (exact key > exact name > substring)."""
+def match_objects(
+    objects: list[dict] | None,
+    target: str,
+    *,
+    min_confidence: float,
+    has_active_track: bool = False,
+) -> list[dict]:
+    """Return all detections matching `target` (exact key > exact name > `#color` fallback > substring).
+
+    When `target` carries a VOP color qualifier (e.g. `bottle#bright muted cyan`),
+    arm shadows or auto-exposure shifts often flip the qualifier (`medium muted cyan`
+    or `medium muted azure`) while the physical object has not moved. If no exact key
+    matches:
+    - when a 3D track is already active (`has_active_track=True`), fall back to all
+      same-class detections so `TargetTracker3D`'s 3D spatial gate stays locked on
+      the exact same object;
+    - during initial acquisition, prefer same-class detections sharing the primary hue
+      word, or fall back when there is a single unambiguous detection of that class.
+    """
     wanted = (target or "").strip().lower()
     if not wanted or not objects:
         return []
@@ -419,6 +441,24 @@ def match_objects(objects: list[dict] | None, target: str, *, min_confidence: fl
     exact = [o for o in candidates if str(o.get("name", "")).lower() == wanted]
     if exact:
         return exact
+    if "#" in wanted:
+        base_name, wanted_col = wanted.split("#", 1)
+        base_name = base_name.strip()
+        wanted_col = wanted_col.strip()
+        if base_name:
+            by_class = [o for o in candidates if str(o.get("name", "")).lower() == base_name]
+            if by_class:
+                if has_active_track:
+                    return by_class
+                col_tokens = [tok for tok in wanted_col.split() if tok]
+                if col_tokens:
+                    hue_word = col_tokens[-1]
+                    by_hue = [o for o in by_class if hue_word in colour_text(o)]
+                    if by_hue:
+                        return by_hue
+                if len(by_class) == 1:
+                    return by_class
+                return []
     return [o for o in candidates if wanted in str(o.get("name", "")).lower()]
 
 
@@ -1210,25 +1250,48 @@ def step(
 
     state.tracker.update(candidates_3d, dt)
 
-    if not state.tracker.is_drivable:
-        state.acquiring_for_s += dt
-        if state.tracker.state == LOST:
-            state.failed_reason = f"目标 {state.target!r} 丢失超过 {config.max_coast_s:g} s"
-            state.phase = FAILED
-            return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
-        if state.acquiring_for_s >= config.acquire_timeout_s:
-            state.failed_reason = f"在 {config.acquire_timeout_s:g} s 内未稳定确认目标 {state.target!r}"
-            state.phase = FAILED
-            return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
-        state.phase = ACQUIRING
-        return Decision(
-            flange_pose=None,
-            status=ACQUIRING,
-            reason=f"正在等待稳定确认目标 {state.target!r}（tracker={state.tracker.state}）",
+    # Refresh close-range terminal lock whenever the target is live-confirmed and
+    # the TCP is within the eye-to-hand arm-occlusion neighborhood.
+    if state.tracker.is_live_confirmed and state.tracker.position is not None:
+        tcp_to_target = float(
+            np.linalg.norm(np.array(live_tcp[:3], dtype=np.float64) - state.tracker.position)
         )
+        if tcp_to_target <= float(state.profile.standoff_m) + 0.25:
+            state.terminal_lock_pos = (
+                float(state.tracker.position[0]),
+                float(state.tracker.position[1]),
+                float(state.tracker.position[2]),
+            )
+            state.terminal_lock_extent = state.tracker.extent_m
 
-    assert state.tracker.position is not None
-    target_pos = state.tracker.position
+    using_terminal_lock = False
+    if not state.tracker.is_drivable:
+        if state.terminal_lock_pos is not None:
+            # Arm has entered close range and occluded the eye-to-hand camera view;
+            # keep driving to the confirmed static target using live FK feedback.
+            target_pos = np.array(state.terminal_lock_pos, dtype=np.float64)
+            if state.tracker.extent_m is None and state.terminal_lock_extent is not None:
+                state.tracker.extent_m = state.terminal_lock_extent
+            using_terminal_lock = True
+        else:
+            state.acquiring_for_s += dt
+            if state.tracker.state == LOST:
+                state.failed_reason = f"目标 {state.target!r} 丢失超过 {config.max_coast_s:g} s"
+                state.phase = FAILED
+                return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+            if state.acquiring_for_s >= config.acquire_timeout_s:
+                state.failed_reason = f"在 {config.acquire_timeout_s:g} s 内未稳定确认目标 {state.target!r}"
+                state.phase = FAILED
+                return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+            state.phase = ACQUIRING
+            return Decision(
+                flange_pose=None,
+                status=ACQUIRING,
+                reason=f"正在等待稳定确认目标 {state.target!r}（tracker={state.tracker.state}）",
+            )
+    else:
+        assert state.tracker.position is not None
+        target_pos = state.tracker.position
     target_tuple = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
     approach_tcp, approach_dir = compute_approach_tcp_pose(
         target_pos, live_tcp, state.profile, config, arm=state.arm
@@ -1471,13 +1534,18 @@ def step(
                 check_obstacles=True,
             )
 
-    # Arrival MUST be backed by a live confirmed observation, never a coasting prediction.
-    allow_arrival = state.tracker.is_live_confirmed
-    status_note = (
-        f"视觉伺服抵近 {state.target}（profile={state.profile.name}, standoff={state.profile.standoff_m:.2f}m）"
-        if allow_arrival
-        else f"目标短暂遮挡滑行中（{state.tracker.state}），保持缓慢抵近"
+    # Arrival requires a live confirmed observation, OR a close-range terminal lock
+    # captured after live confirmation right before the robot's own arm occluded the view.
+    terminal_occluded = using_terminal_lock or (
+        (not state.tracker.is_live_confirmed) and state.terminal_lock_pos is not None
     )
+    allow_arrival = state.tracker.is_live_confirmed or terminal_occluded
+    if state.tracker.is_live_confirmed:
+        status_note = f"视觉伺服抵近 {state.target}（profile={state.profile.name}, standoff={state.profile.standoff_m:.2f}m）"
+    elif terminal_occluded:
+        status_note = f"近距手臂自遮挡，已锁定确认 3D 目标完成抵近（standoff={state.profile.standoff_m:.2f}m）"
+    else:
+        status_note = f"目标短暂遮挡滑行中（{state.tracker.state}），保持缓慢抵近"
     return _drive_toward_goal(
         state=state,
         live_tcp=live_tcp,
