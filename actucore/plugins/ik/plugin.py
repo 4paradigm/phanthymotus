@@ -74,6 +74,7 @@ _ACP_CALLBACK_TIMEOUT_S = 5.0
 _RESTART_ONLY_CONFIG_KEYS = frozenset({
     "urdf_path", "urdf_xml", "tip_link", "base_link",
     "arm_group", "topic", "pose_topic", "rate_hz",
+    "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
 })
 
 
@@ -740,6 +741,17 @@ class IKPlugin:
             # 先清理旧实例（锁外）
             self._stop()
 
+            # 5. 建立 ROS 节点、发布器、订阅器；成功后再提交求解器状态，避免失败后残留半初始化状态
+            with self._lock:
+                self._rate_hz = rate_hz
+            try:
+                self._open_ros(topics)
+            except Exception as exc:      # noqa: BLE001
+                self._stop()
+                with self._lock:
+                    self._descriptor = prev_descriptor
+                return self._error(f"启动 ROS 节点失败：{exc}")
+
             with self._lock:
                 self._descriptor = dict(descriptor)
                 self._arm_slices = slices_map
@@ -759,15 +771,6 @@ class IKPlugin:
                 self._queues = {}
                 self._queue_indices = {}
                 self._last_sent_arm = {}
-
-            # 5. 建立 ROS 节点、发布器、订阅器，最后再挂到 executor
-            try:
-                self._open_ros(topics)
-            except Exception as exc:      # noqa: BLE001
-                self._stop()
-                return self._error(f"启动 ROS 节点失败：{exc}")
-
-            with self._lock:
                 self._running = True
         finally:
             with self._lock:
@@ -902,6 +905,7 @@ class IKPlugin:
             "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
             "damping", "damping_singular", "nullspace_gain", "max_iterations",
             "anchor_drift_rad", "resource",
+            "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
         }
         with self._lock:
             if self._running:

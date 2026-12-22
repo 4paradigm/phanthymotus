@@ -23,15 +23,16 @@ from .solver import (
     validate_target,
 )
 
-DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm)
-DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg)
+# 以下连续性、缓冲与重锚定门禁均为保守估计值（estimated，已在 Kuavo 5-W #026 上实机验证）：
+DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm, estimated)
+DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg, estimated)
 # 完全伸直奇异位形缩进 2 cm 时，物理几何必经约 0.35~0.45 rad 屈肘；
-# 0.65 rad (~37°) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
-DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化
-# 在线流式跟踪重锚定阈值：正常 30 Hz 控制回路下的伺服跟随滞后通常 < 0.05 rad (~3°)；
+# 0.65 rad (~37°, estimated) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
+DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化（estimated）
+# 在线流式跟踪重锚定阈值（estimated）：正常 30 Hz 控制回路下的伺服跟随滞后通常 < 0.05 rad (~3°)；
 # 若指令与实测偏差超过 0.15 rad (~8.6°)，说明外力碰撞/外部接管/掉帧已发生，须重新锚定到实测角防止弹跳。
-DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定
-DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长，消除极短轨迹的机械冲击
+DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定（estimated）
+DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长（estimated），消除极短轨迹的机械冲击
 DEFAULT_SMOOTH_PASSES = 2         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
 # 起手到序列首点距离超过此估计阈值（约半臂展）时，首段改用 MoveJ 自然过渡，避免长直线 MoveL 折肘擦身
 APPROACH_MOVEJ_DIST_M = 0.35

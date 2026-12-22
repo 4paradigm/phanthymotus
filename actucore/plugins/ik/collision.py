@@ -26,15 +26,15 @@ from .solver import (
     _rpy_to_matrix,
 )
 
-# 当 URDF 连杆未声明 `<collision>` 基本几何体（cylinder/sphere/box）时的兜底包络半径：
+# 当 URDF 连杆未声明 `<collision>` 基本几何体（cylinder/sphere/box）时的保守估计（estimated）兜底包络半径：
 # - 常见 6/7-DoF 人形/协作臂连杆外径约 70~90 mm，取半径 0.040 m；
 # - 人形机器人躯干/头部/大腿等效包络半宽约 90~110 mm，取半径 0.095 m；
 # - 额外 0.010 m 安全余量覆盖线缆/外壳公差与低频离散采样弦高误差。
-# 声明了 `<collision>` 几何体的连杆会优先使用 URDF 自身尺寸；也可通过 config 或
-# 下游 descriptor.collision_radii 按机型覆盖这三个参数。
+# 声明了 `<collision>` 几何体的连杆会优先使用 URDF 自身尺寸；也可通过 config.yaml / config 动作覆盖这三个参数。
 DEFAULT_ARM_LINK_RADIUS_M = 0.040
 DEFAULT_BODY_LINK_RADIUS_M = 0.095
 DEFAULT_SAFETY_MARGIN_M = 0.010
+# 仅在 URDF 连杆缺失 `<collision>` 时的启发式人形躯干关键字匹配（非人形 URDF 建议在 URDF 中声明 `<collision>` 或通过 config 调整半径）。
 _BODY_KEYWORDS = ("torso", "waist", "chest", "pelvis", "base", "head", "neck", "body", "leg", "knee")
 
 
