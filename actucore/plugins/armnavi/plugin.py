@@ -446,9 +446,9 @@ class ArmNaviPlugin:
                         "scope": "instance",
                     },
                     "min_table_z_m": {
-                        "type": "number",
-                        "default": 0.02,
-                        "description": "末端允许到达的最低高度（米，基坐标系 Z），防止撞桌",
+                        "type": ["number", "null"],
+                        "default": None,
+                        "description": "末端允许到达的最低高度（米，基坐标系 Z），留空/null 表示按坐标系自动（base_link 默认 0.02 m，非地面系优先用深度桌面检测）",
                         "scope": "instance",
                     },
                     "camera_mount": {
@@ -500,6 +500,8 @@ class ArmNaviPlugin:
         }]
 
     def dispatch(self, name: str, args: dict):
+        if name != self.PREFIX:
+            return self._error(f"未知工具：{name!r}")
         action = (args or {}).get("action") or name
         if action == "start":
             return self._start(args or {})
@@ -563,10 +565,7 @@ class ArmNaviPlugin:
 
         # Rebuild effective policy config from base cfg + downstream limits
         cfg = self._build_policy_config()
-        explicit_min_z = self._explicit_min_table_z or (
-            self._cfg.get("min_table_z_m") is not None
-            and float(self._cfg.get("min_table_z_m")) != policy_mod.Config.min_table_z_m
-        )
+        explicit_min_z = self._explicit_min_table_z or (self._cfg.get("min_table_z_m") is not None)
         self._explicit_min_table_z = explicit_min_z
         limit_notes = policy_mod.adopt_descriptor(cfg, descriptor, explicit_min_table_z=explicit_min_z)
         expected_frame = str(descriptor.get("frame") or self._cfg.get("frame") or "base_link").strip() or "base_link"
@@ -1407,6 +1406,10 @@ class ArmNaviPlugin:
                     setattr(self._config, k, v)
             if "min_table_z_m" in pending_cfg:
                 self._explicit_min_table_z = True
+            if "min_depth_m" in pending_cfg:
+                self._scene_estimator.min_depth_m = float(pending_cfg["min_depth_m"])
+            if "max_depth_m" in pending_cfg:
+                self._scene_estimator.max_depth_m = float(pending_cfg["max_depth_m"])
             if any(k in pending_cfg for k in ("profile_preset", "standoff_m", "eef_profile")):
                 if "profile_preset" in pending_cfg or "eef_profile" in pending_cfg:
                     self._active_profile_base = None
@@ -1565,7 +1568,7 @@ class ArmNaviPlugin:
                 if isinstance(decl, dict) and decl.get("format") and t not in fmt_by_topic:
                     fmt_by_topic[str(t)] = str(decl["format"])
 
-        json_topics: list[str] = []
+        unknown_json_topics: list[str] = []
         for topic in topics:
             role = self._role_of(topic, fmt_by_topic.get(topic, ""))
             if role == "depth_map":
@@ -1585,11 +1588,12 @@ class ArmNaviPlugin:
                         CompressedImage, topic, self._on_image_msg, _sensor_qos()
                     )
             else:
-                # Subscribe ALL data/json & state/joint inputs through unified JSON dispatcher
+                # Subscribe ALL data/json & state/* inputs through unified JSON dispatcher
                 # so ordering never matters (vop objects, ik eef_pose, servo_eef state, body_mount).
                 if role in ("objects", "eef_state", "camera_mount", "grasp_state"):
                     binding[role] = topic
-                json_topics.append(topic)
+                else:
+                    unknown_json_topics.append(topic)
                 if self._node is not None:
                     from std_msgs.msg import String
 
@@ -1598,12 +1602,12 @@ class ArmNaviPlugin:
                         String, topic, self._on_json_msg, qos
                     )
 
-        if json_topics and "objects" not in binding:
-            binding["objects"] = json_topics[0]
-        # Never guess `eef_state` by topic position — require `state/eef`, `state/joint`,
-        # or an `/eef_pose` suffix; otherwise leave unset so `_degradations()` warns clearly.
+        if unknown_json_topics and "objects" not in binding:
+            binding["objects"] = unknown_json_topics[0]
+        # Never guess `objects` from a typed `state/eef`/`state/grasp`/`camera_mount` topic,
+        # and never guess `eef_state` by topic position.
 
-        if not binding.get("objects") and not json_topics:
+        if not binding.get("objects"):
             return binding, "缺少检测输入（vop data/json），无法启动 armnavi"
         if not binding.get("depth_map"):
             return binding, "缺少对齐深度图输入（image/depth-zlib），3D 抵近需要深度信息"

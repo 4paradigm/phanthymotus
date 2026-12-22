@@ -440,7 +440,9 @@ plugins:
     rate_hz: 15
     profile_preset: parallel_gripper
     standoff_m: 0.10
-    min_table_z_m: 0.02
+    # null = 按坐标系自动（base_link 默认 0.02 m；torso_link 等非地面系优先使用深度桌面自动检测）；
+    # 填写具体数值（含 0.02）时视为显式强制下限。
+    min_table_z_m: null
     auto_table_avoidance: true
     obstacle_avoidance: true
     camera_mount: auto

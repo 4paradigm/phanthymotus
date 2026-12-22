@@ -1185,7 +1185,7 @@ def test_actucore_config_yaml_armnavi_defaults_match_policy_config():
     defaults = dataclasses.asdict(ArmNaviConfig())
     mismatches = {}
     for key, dc_val in defaults.items():
-        if key in yaml_armnavi and yaml_armnavi[key] != dc_val:
+        if key in yaml_armnavi and yaml_armnavi[key] is not None and yaml_armnavi[key] != dc_val:
             mismatches[key] = (yaml_armnavi[key], dc_val)
     assert mismatches == {}, f"config.yaml drifted from policy.Config: {mismatches}"
 
@@ -1242,3 +1242,59 @@ def test_dynamic_mount_waits_blind_before_first_packet_instead_of_failing():
     assert cmd is None
     assert dec.status == "blind", dec
     assert card._state.failed_reason == ""
+
+
+def test_bind_inputs_rejects_missing_vop_when_only_eef_state_is_wired():
+    """Wiring only depth + ik state/eef without VOP must fail start with missing detection input,
+    instead of misbinding the EEF pose topic as VOP objects."""
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": {
+            "control_interface": "motus.control/1",
+            "mode": "eef_pose",
+            "dof": 7,
+            "frame": "base_link",
+            "limits": {
+                "lower": [-0.5, -0.5, 0.0, -1, -1, -1, -1],
+                "upper": [0.8, 0.5, 0.9, 1, 1, 1, 1],
+            },
+            "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+        },
+        "input_topics": ["/cam/depth", "/actucore/ik/eef_pose"],
+        "input_bindings": [
+            {"topic": "/cam/depth", "format": "image/depth-zlib"},
+            {"topic": "/actucore/ik/eef_pose", "format": "state/eef"},
+        ],
+        "camera_info": _camera_info_eye_to_hand(),
+    })
+    assert res["state"] == "error"
+    assert "缺少检测输入" in res["message"]
+
+
+def test_explicit_min_table_z_equal_to_default_sticks_on_torso_frame():
+    """Explicitly passing min_table_z_m=0.02 in initial card config must NOT be overwritten
+    by workspace_lower[2] on a torso_link robot."""
+    torso_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "limits": {
+            "lower": [0.10, -0.50, -0.45, -1, -1, -1, -1],
+            "upper": [0.70, 0.50, 0.55, 1, 1, 1, 1],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+    }
+    cam_info = _camera_info_eye_to_hand()
+    for decl in cam_info.values():
+        decl["extrinsics"] = {**decl["extrinsics"], "parent_frame": "torso_link"}
+    card = ArmNaviPlugin({"rate_hz": 15.0, "min_table_z_m": 0.02}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": torso_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+    })
+    assert res["state"] == "running", res
+    assert card._config.min_table_z_m == pytest.approx(0.02)

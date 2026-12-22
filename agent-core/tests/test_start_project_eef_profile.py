@@ -690,3 +690,87 @@ def test_start_project_does_not_guess_bimanual_arms_from_tool_names(monkeypatch)
 
     ok = asyncio.run(config_api._do_start_project())
     assert ok is False
+
+
+def test_start_project_skips_probing_registered_non_actuator_standalone_cards(monkeypatch):
+    """Registered non-actuator standalone cards (e.g. `tts` processor) must NOT be probed
+    for `eef_profile` when starting a `control/eef` canvas."""
+    probed = []
+    TTS = 'card-tts'
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            probed.append(cid)
+            data = {'state': 'idle', 'topic_out': []}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+            elif cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    old_services = config.main.get('services')
+    config.main['services'] = {
+        'mcp': [
+            {'id': 'mcp-tts', 'tools': [{'name': 'tts', 'type': 'processor', 'topic_in': [], 'topic_out': []}]},
+            {'id': 'mcp-eef_grasp', 'tools': [{'name': 'eef_grasp', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
+        ]
+    }
+    try:
+        config.main['canvas_layout'] = {
+            'cards': [
+                _card(ARMNAVI, 'armnavi'),
+                _card(IK, 'ik'),
+                _card(SERVO, 'arm_servo'),
+                _card(HAND, 'eef_grasp'),
+                _card(TTS, 'tts'),
+            ],
+            'connections': [
+                _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+                {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+                 'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+                _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+            ],
+        }
+        ok = asyncio.run(config_api._do_start_project())
+        assert ok is True
+        # TTS was NOT probed before its own start (only info'd if started, never probed during IK/ARMNAVI)
+        assert HAND in probed
+        assert probed.count(TTS) <= 1
+    finally:
+        if old_services is None:
+            config.main.pop('services', None)
+        else:
+            config.main['services'] = old_services

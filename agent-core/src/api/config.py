@@ -185,12 +185,13 @@ def _order_feedback_cycle(remaining, connections):
     `ordered` without triggering a false "connection cycle" warning.
 
     Relaxation is surgical:
-    - Pass 1 relaxes only `control/eef` edges on a cycle (keeping downstream
-      `ik --control/joint--> arm_servo` intact even when `arm_servo` also has
-      a state feedback edge into `ik`, so actuators still start after `ik`).
-    - Pass 2 (only if a cycle still remains, e.g. `vla --control/joint--> servo`
-      paired with `servo --state/joint--> vla`) relaxes remaining cyclic
-      `control/*` edges whose destination feeds back non-control telemetry.
+    - Pass 1 relaxes only cyclic `control/eef` and `control/grasp` edges
+      (keeping downstream `ik --control/joint--> arm_servo` intact even when
+      `arm_servo` also has a state feedback edge into `ik`, so actuators still
+      start after `ik`).
+    - Pass 2 (only if a cycle still remains, e.g. `ik --control/joint--> arm_servo`
+      paired with `arm_servo --state/joint--> ik`) relaxes cyclic `state/*`
+      feedback edges whose destination reaches the source over `control/*` edges.
     """
     rem_ids = {c.get('id') for c in remaining if c.get('id')}
     adj: dict[str, set[str]] = {}
@@ -1138,18 +1139,56 @@ async def _do_start_project_impl():
         standalone_info_cache[target_cid] = data if isinstance(data, dict) else {}
         return standalone_info_cache[target_cid]
 
+    def _might_declare_eef_profile(target_card: dict) -> bool:
+        """Return False when the registered tool schema proves a standalone card
+        is a non-actuator without `control/grasp`/`state/grasp` ports (e.g. `tts`,
+        `asr`, `remote_message`), avoiding unnecessary `info()` fan-out at start."""
+        mcp_id = target_card.get('mcpId') or ''
+        tool_name = target_card.get('toolName') or ''
+        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+            if mcp.get('id') != mcp_id:
+                continue
+            for tool in mcp.get('tools') or []:
+                if not isinstance(tool, dict) or tool.get('name') != tool_name:
+                    continue
+                if tool.get('type') == 'actuator':
+                    return True
+                ports = list(tool.get('topic_in') or []) + list(tool.get('topic_out') or [])
+                if any(
+                    isinstance(p, dict) and str(p.get('format') or '') in ('control/grasp', 'state/grasp')
+                    for p in ports
+                ):
+                    return True
+                return False
+        # Tool metadata unavailable (e.g. unregistered/mocked MCP): probe conservatively.
+        return True
+
     async def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:
         """End-effector profile (`motus.eef_profile/1`) declared by an upstream or peer hand card.
 
-        Returns `(profile, error)`.
-        1. Direct inbound connections take priority.
+        Returns `(profile, error)`. Scoped strictly to cards participating in a
+        `control/eef` or `control/grasp` link so unrelated cards never receive an
+        injected `eef_profile`.
+        1. Direct inbound connections (e.g. `eef_grasp --state/grasp--> armnavi`) take priority.
         2. Direct outbound `control/grasp` connections take priority next.
-        3. For cards participating in a `control/eef` link (e.g. `armnavi` or `ik`),
-           inspect already-resolved cards and standalone (unwired) cards' `info()`
-           without changing canvas start order. If multiple cards declare different
-           `eef_profile`s, merge ONLY when each profile explicitly declares its own
-           arm (`eef_profile.arms` or `eef_profile.arm`/`side`); otherwise fail closed.
+        3. For `control/eef` cards (`armnavi` / `ik`), inspect already-resolved cards
+           and standalone hand/actuator cards' `info()` without changing canvas start order.
+           If multiple cards declare different `eef_profile`s, merge ONLY when each profile
+           explicitly declares its own arm (`eef_profile.arms` or `eef_profile.arm`/`side`);
+           otherwise fail closed.
         """
+        uses_eef = any(
+            (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
+            and str(c.get('format') or '') == 'control/eef'
+            for c in connections
+        )
+        uses_grasp_out = any(
+            c.get('fromCardId') == card_id and str(c.get('format') or '') == 'control/grasp'
+            for c in connections
+        )
+        if not uses_eef and not uses_grasp_out:
+            return {}, ''
+
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
             prof = (resolved_info.get(conn.get('fromCardId')) or {}).get('eef_profile')
             if isinstance(prof, dict) and prof:
@@ -1164,17 +1203,12 @@ async def _do_start_project_impl():
             prof = info_data.get('eef_profile') if isinstance(info_data, dict) else None
             if isinstance(prof, dict) and prof:
                 return prof, ''
-        uses_eef = any(
-            (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
-            and str(c.get('format') or '') == 'control/eef'
-            for c in connections
-        )
         if not uses_eef:
             return {}, ''
 
-        # Probe any not-yet-started standalone cards (or `control/grasp` hand cards) lazily
-        # so `eef_profile` discovery is independent of canvas layout order without reordering
-        # unrelated cards.
+        # Probe any not-yet-started standalone actuator/hand cards (or `control/grasp`
+        # hand targets) lazily so `eef_profile` discovery is independent of canvas
+        # layout order without reordering or probing unrelated cards.
         grasp_targets = {
             c.get('toCardId') for c in connections
             if str(c.get('format') or '') == 'control/grasp' and c.get('toCardId')
@@ -1182,7 +1216,10 @@ async def _do_start_project_impl():
         to_probe = [
             c.get('id', '') for c in cards
             if c.get('id') and c.get('id') != card_id
-            and (c.get('id') not in wired_card_ids or c.get('id') in grasp_targets)
+            and (
+                (c.get('id') not in wired_card_ids and _might_declare_eef_profile(c))
+                or c.get('id') in grasp_targets
+            )
             and c.get('id') not in resolved_info
             and c.get('id') not in standalone_info_cache
         ]
