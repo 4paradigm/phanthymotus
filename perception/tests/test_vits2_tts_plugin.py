@@ -668,6 +668,49 @@ def test_speak_before_ready_keeps_its_language(monkeypatch, prepared):
     assert _installed(plugin).readings == ["en"]
 
 
+# ── the speak error flag rides to the card on the hooks ──────────────────────
+
+def _fire_log(monkeypatch):
+    """Capture fire_hook calls; the worker resolves the module global at call time."""
+    fired = []
+    monkeypatch.setattr(
+        vits2, "fire_hook", lambda name, params=None: fired.append((name, params))
+    )
+    return fired
+
+
+def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(monkeypatch, prepared):
+    """An utterance spoken with `error: true` tells the bound card on the hook:
+    on_speaking carries {"error": true} while it talks (the A3 face_play card
+    shows the error face first), on_idle closes the utterance out."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    plugin.dispatch("tts", {"action": "speak", "text": "查不到了", "error": True})
+
+    assert _wait_until(lambda: _installed(plugin).spoken == ["<查不到了>"])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
+    )
+
+
+def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared):
+    """No error flag, no params: the hook body stays {"hook": "on_speaking"}."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    plugin.dispatch("tts", {"action": "speak", "text": "好了"})
+
+    assert _wait_until(lambda: _installed(plugin).spoken == ["<好了>"])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", None), ("on_idle", None)]
+    )
+
+
 # ── the shared tts tool keeps its shape for every engine ─────────────────────
 
 def test_each_card_action_shows_only_its_own_fields():

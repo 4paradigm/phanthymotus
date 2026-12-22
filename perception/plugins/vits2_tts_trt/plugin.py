@@ -115,7 +115,7 @@ _SYNTH_DONE = object()
 # plugins/tts.py — this package is one implementation behind it. Importing it
 # rather than restating it is what keeps the two engines from drifting into
 # different config forms for the same tool.
-from plugins.tts import TOOLS, fire_hook  # noqa: E402
+from plugins.tts import TOOLS, _utterance_error, fire_hook  # noqa: E402
 def _error_chain(error: BaseException) -> str:
     """Flatten an exception chain into one line for info/error reporting.
 
@@ -164,11 +164,6 @@ def _unpack_utterance(item) -> tuple:
         language = item[3] if len(item) >= 4 else None
         return text, action_id, gen, language
     return str(item), "", None, None
-
-
-def _utterance_error(item) -> bool:
-    """The speak `error` flag carried as the fifth queue field (see plugins/tts.py)."""
-    return isinstance(item, tuple) and len(item) >= 5 and item[4] is True
 
 
 def reading_language(value) -> str:
@@ -327,15 +322,12 @@ class _Vits2TTSNode(Node):
     def _text_callback(self, message: String):
         if self.state != "running":
             return
-        error = False
         try:
-            payload = json.loads(message.data)
-            text = payload.get("text", "")
-            error = payload.get("error") is True
+            text = json.loads(message.data).get("text", "")
         except Exception:
             text = message.data.strip()
         if text:
-            self._text_queue.put((text, "", self._current_gen(), None, error))
+            self._text_queue.put((text, "", self._current_gen()))
 
     def _prepare_text(self, text: str, language: Optional[str]) -> tuple:
         """Pick this utterance's reading language and pre-read its notation.

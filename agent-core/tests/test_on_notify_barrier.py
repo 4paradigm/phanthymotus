@@ -318,8 +318,10 @@ class TestContentIsNoLongerAutoBroadcast(_RegistryFixture):
         """整个 llm.py 里唯一 fire on_notify 的地方必须是汇报器，不是 content。"""
         src = self._round_loop_source()
         self.assertNotIn("hooks.fire('on_notify', {'text': text}", src)
-        # 汇报器那一处仍在，且播的是生成出来的 report 而不是模型的 content。
-        self.assertIn("hooks.fire('on_notify', {'text': report}, barrier_aware=True)", src)
+        # 汇报器那一处仍在：notify 从生成出来的 report 组装（error 只是附加位），
+        # 播的从来不是模型的 content。
+        self.assertIn("notify = {'text': report", src)
+        self.assertIn("hooks.fire('on_notify', notify, barrier_aware=True)", src)
 
     def test_agent_thought_still_pushed(self):
         """仪表盘仍要看到模型在想什么 —— 只是不再念出来。"""

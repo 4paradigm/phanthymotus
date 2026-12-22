@@ -166,6 +166,15 @@ def fire_hook(name: str, params: dict | None = None) -> None:
     threading.Thread(target=_send, name=f"tts-hook-{name}", daemon=True).start()
 
 
+def _utterance_error(item) -> bool:
+    """The speak `error` flag carried as the fifth queue field.
+
+    Set only by the `speak` tool (`enqueue`); the other producers put shorter
+    tuples, which this reads as "not an error utterance".
+    """
+    return isinstance(item, tuple) and len(item) >= 5 and item[4] is True
+
+
 def _complete_action(action_id: str, text: str, frames_sent: int,
                      interrupted: bool) -> None:
     """Notify Agent Core that a speak action has terminated.
@@ -1625,16 +1634,13 @@ class _TTSNode(Node):
 
     def _text_cb(self, msg: String):
         if self.state != "running": return
-        error = False
         try:
-            payload = json.loads(msg.data)
-            text = payload.get("text", "")
-            error = payload.get("error") is True   # 同 speak 的 error：这句话在报告失败
+            text = json.loads(msg.data).get("text", "")
         except Exception:
             text = msg.data.strip()
         if text:
             log.info(f"[tts] received text from topic: {text[:50]}...")
-            self._text_queue.put((text, '', '', self._current_gen(), error))
+            self._text_queue.put((text, '', '', self._current_gen()))
 
     def _worker(self):
         from audio_msgs.msg import AudioChunk
@@ -1649,7 +1655,7 @@ class _TTSNode(Node):
             # formats. A missing gen means "cannot be stale", so such an item is
             # always played rather than silently dropped.
             _gen = None
-            _error = isinstance(item, tuple) and len(item) >= 5 and item[4] is True
+            _error = _utterance_error(item)
             if isinstance(item, tuple):
                 if len(item) >= 4:
                     text, _trace_id, _action_id, _gen = item[:4]

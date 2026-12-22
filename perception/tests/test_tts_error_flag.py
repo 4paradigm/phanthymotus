@@ -58,7 +58,8 @@ class _Node:
 
 def _ready_plugin():
     """已加载好模型、有一个运行中节点的引擎插件（不真的建模型）。speak 只走
-    SherpaOnnxTTSPlugin（含 phanthyvoice / kokoro）；vits2 引擎不发钩子，这里不涉及。"""
+    SherpaOnnxTTSPlugin（含 phanthyvoice / kokoro）；vits2 走另一份实现，
+    它的钩子和 error 在下面单独测。"""
     plugin = tts.SherpaOnnxTTSPlugin.__new__(tts.SherpaOnnxTTSPlugin)
     plugin._loading, plugin._load_error, plugin._adapter = False, None, object()
     plugin._load_status = None
@@ -83,7 +84,7 @@ def test_speak_rejects_a_non_boolean_error(bad):
     assert node.queued == []
 
 
-# ── vits2-zh-en（默认引擎）走的是另一份实现，钩子和 error 都要补上 ──────────────
+# ── vits2-zh-en（默认引擎）走的是另一份实现，钩子和 error 在这里钉住 ─────────────
 
 from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
 
