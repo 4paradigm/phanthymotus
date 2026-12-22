@@ -734,7 +734,8 @@ def test_canvas_config_surface_is_child_from_cloud_only(card):
     assert list(props) == ['child_from_cloud', 'force_3dof', 'filter_dynamic_objects']
     assert props['child_from_cloud']['scope'] == 'instance'
     assert props['child_from_cloud']['title'] and props['child_from_cloud']['description']
-    assert props['force_3dof']['type'] == 'boolean' and props['force_3dof']['default'] is False
+    assert props['force_3dof']['type'] == 'boolean' and props['force_3dof']['default'] is True
+    assert call(card, 'config', force_3dof=False)['config']['force_3dof'] is False
     assert call(card, 'config', force_3dof=True)['config']['force_3dof'] is True
     assert call(card, 'config', force_3dof='yes')['state'] == 'error'
     assert 'advanced' not in props['child_from_cloud']

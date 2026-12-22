@@ -30,7 +30,7 @@ _DEFAULTS = {'max_gap_ms': 200, 'max_age_s': 2,
              'voxel_size_m': .08, 'max_working_nodes': 3000, 'max_update_ms': 3000,
              'max_disk_bytes': 2147483648, 'reserve_bytes': 1073741824,
              'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS,
-             'max_dynamic_mount_skew_ms': None, 'force_3dof': False,
+             'max_dynamic_mount_skew_ms': None, 'force_3dof': True,
              'filter_dynamic_objects': True,
              'stationary_linear_m': 0.08, 'stationary_angular_rad': 0.08,
              'stationary_refresh_interval_s': 2.5,
@@ -99,9 +99,9 @@ def _config_properties():
         'child_from_cloud': {'type': 'string', 'scope': 'instance',
                              'title': 'Cloud to odometry reference transform',
                              'description': 'Rigid 4x4 transform, meters (JSON)'},
-        'force_3dof': {'type': 'boolean', 'default': False, 'scope': 'instance',
+        'force_3dof': {'type': 'boolean', 'default': True, 'scope': 'instance',
                        'title': 'Planar 3-DoF constraint (Reg/Force3DoF)',
-                       'description': '开启平面约束（仅优化 x/y/yaw，抑制室内平地建图 Z 轴分层；斜坡/上下楼场景请关闭）'},
+                       'description': '开启平面约束（默认开启，仅优化 x/y/yaw，彻底抑制室内平地建图 Z 轴漂移与分层；斜坡/上下楼场景请关闭）'},
         'filter_dynamic_objects': {'type': 'boolean', 'default': True, 'scope': 'instance',
                                    'title': 'Dynamic object filter',
                                    'description': '开启建图动态物体过滤（多帧时空一致性剔除近场移动行人/物体，默认开启，抗腿式机器人行走晃动）'},
@@ -405,7 +405,7 @@ class PointCloudSlamPlugin:
         absence is reported when mapping starts instead of while saving config.
         """
         from .pointcloud_slam_rtabmap import native_overrides
-        if not isinstance(cfg.get('force_3dof', False), bool):
+        if not isinstance(cfg.get('force_3dof', True), bool):
             raise ValueError('force_3dof must be a boolean')
         if not isinstance(cfg.get('filter_dynamic_objects', True), bool):
             raise ValueError('filter_dynamic_objects must be a boolean')
