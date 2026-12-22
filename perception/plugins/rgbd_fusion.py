@@ -132,6 +132,7 @@ class InertialFilter:
         self.ba = force + self.R.T@self.g
         self.stamp = stamp
         self.rejection = None
+        self.last_gyro_norm = 0.0
         self.P = np.diag([.005**2]*3 + [.03**2]*3 + [.02**2]*3 + [.01**2]*3 + [.1**2]*3)
 
     @classmethod
@@ -147,6 +148,7 @@ class InertialFilter:
         obj.ba = _vector(ba)
         obj.stamp = stamp
         obj.rejection = None
+        obj.last_gyro_norm = 0.0
         obj.P = np.diag([.01**2]*3 + [.15**2]*3 + [.04**2]*3 + [.02**2]*3 + [.2**2]*3)
         return obj
 
@@ -166,8 +168,16 @@ class InertialFilter:
         noise = np.zeros((15, 12))
         noise[3:6, :3], noise[6:9, 3:6] = mid, -np.eye(3)
         noise[9:12, 6:9], noise[12:15, 9:12] = np.eye(3), np.eye(3)
-        # Conservative engineering priors until device noise is measured.
-        q = noise@np.diag([.15**2]*3 + [.01**2]*3 + [.001**2]*3 + [.02**2]*3)@noise.T
+        # Impact-aware process noise inflation: normal smooth motion keeps
+        # conservative baseline priors; legged foot-strike shocks (>2.5 m/s^2)
+        # inflate accel/gyro Q so P reflects shock uncertainty and visual
+        # updates remain accepted instead of triggering gate lockouts.
+        dyn_accel = float(np.linalg.norm(acceleration))
+        w_norm = float(np.linalg.norm(w))
+        self.last_gyro_norm = w_norm
+        sigma_a = .15 if dyn_accel <= 2.5 else min(3.5, .15 + .35 * (dyn_accel - 2.5))
+        sigma_w = .01 if w_norm <= 2.0 else min(.15, .01 + .02 * (w_norm - 2.0))
+        q = noise@np.diag([sigma_a**2]*3 + [sigma_w**2]*3 + [.001**2]*3 + [.02**2]*3)@noise.T
         # Midpoint discretization includes position/velocity noise correlation.
         half = np.eye(15)+f*dt/2.
         self.P = transition@self.P@transition.T + half@q@half.T*dt
@@ -211,14 +221,29 @@ class InertialFilter:
             basis = np.eye(6)
             basis[3:, 3:] = self.R.T
             covariance = basis@covariance@basis.T
+            # Inflate position covariance for lever-arm angular-rate coupling
+            # (head/neck compliance & exposure jitter on legged/humanoid robots).
+            lever_norm = float(np.linalg.norm(self.lever))
+            if lever_norm > 1e-3 and self.last_gyro_norm > .3:
+                lever_sigma = .04 * self.last_gyro_norm * lever_norm
+                covariance = covariance.copy()
+                covariance[:3, :3] += np.eye(3) * (lever_sigma * lever_sigma)
         # Absolute gates are independent of possibly over-large model covariance.
         if np.linalg.norm(absolute[:3]) > .15 or np.linalg.norm(absolute[3:]) > np.deg2rad(15.):
             self.rejection = 'absolute_residual_gate'
             return False
         innovation = h@self.P@h.T+covariance
-        if residual@np.linalg.solve(innovation, residual) > (10.83, 13.82, 16.27, 18.47, 20.52, 22.46)[rank-1]:
-            self.rejection = 'innovation_gate'
-            return False
+        nis = float(residual@np.linalg.solve(innovation, residual))
+        chi2_limit = (10.83, 13.82, 16.27, 18.47, 20.52, 22.46)[rank-1]
+        if nis > chi2_limit:
+            # For full 6-DoF visual updates inside the absolute gate, apply
+            # Huber R-inflation in the moderate outlier band instead of hard
+            # dropping into coasting on single-frame legged gait jolts.
+            if projection is None and nis <= chi2_limit * 2.5:
+                covariance = covariance * (nis / chi2_limit)
+            else:
+                self.rejection = 'innovation_gate'
+                return False
         self.rejection = None
         self._update(h, residual, covariance, correlated=correlated, ci_weight=ci_weight)
         return True
@@ -227,6 +252,16 @@ class InertialFilter:
         h = np.zeros((3, 15))
         h[:, 3:6] = np.eye(3)
         self._update(h, -self.v, np.eye(3)*.015**2)
+
+    def damp_vertical_velocity(self, sigma_vz=0.35):
+        """Weak zero-mean vertical velocity prior along gravity for flat gait."""
+        g_norm = float(np.linalg.norm(self.g))
+        if g_norm < 1e-3:
+            return
+        g_hat = self.g / g_norm
+        h = np.zeros((1, 15))
+        h[0, 3:6] = g_hat
+        self._update(h, np.array([-float(g_hat @ self.v)]), np.array([[float(sigma_vz) ** 2]]))
 
     def _update(self, h, residual, covariance, *, correlated=False, ci_weight=0.1):
         # Covariance intersection: depth-ICP sharing a frozen reference keeps
@@ -572,8 +607,12 @@ class ShortTermFusion:
         if len(samples) < 5 or not self._imu_covers(ref_stamp, stamp):
             return False
         gravity_force = -r.T@self.filter.g
-        if any(np.linalg.norm(w-self.filter.bg) > .045 or
-               np.linalg.norm(a-self.filter.ba-gravity_force) > .25 for _, w, a in samples):
+        w_res = np.array([np.linalg.norm(w - self.filter.bg) for _, w, _ in samples], dtype=float)
+        a_res = np.array([np.linalg.norm(a - self.filter.ba - gravity_force) for _, _, a in samples], dtype=float)
+        # Hard ceiling rejects real motion bursts; 85th-percentile check tolerates
+        # legged standing servo micro-vibrations when vision confirms stationarity.
+        if (float(w_res.max()) > .12 or float(a_res.max()) > .80 or
+                float(np.percentile(w_res, 85)) > .045 or float(np.percentile(a_res, 85)) > .25):
             return False
         self.filter.zero_velocity()
         self.zero_velocity_updates += 1
@@ -637,7 +676,22 @@ class ShortTermFusion:
                 diagnostic['visual'] = 'accepted'
                 if self.reference is not None:
                     ref_stamp, _, ref_pose = self.reference
-                    diagnostic['zero_velocity'] = self._stationary_update(stamp, visual_pose, ref_stamp, ref_pose)
+                    zupt_ok = self._stationary_update(stamp, visual_pose, ref_stamp, ref_pose)
+                    diagnostic['zero_velocity'] = zupt_ok
+                    if not zupt_ok:
+                        dt_ref = (stamp - ref_stamp) / 1e9
+                        if 0.1 <= dt_ref <= 1.0:
+                            g_norm = float(np.linalg.norm(self.filter.g))
+                            if g_norm > 1e-3:
+                                g_hat = self.filter.g / g_norm
+                                # Gentle zero-mean vertical velocity damping when
+                                # vertical velocity drifts (>0.05 m/s) while visual
+                                # confirms level/oscillating motion (not ramps/stairs).
+                                if abs(float(g_hat @ self.filter.v)) > 0.05:
+                                    p_cur, _ = pose_values(visual_pose)
+                                    p_ref, _ = pose_values(ref_pose)
+                                    if abs(float(g_hat @ (p_cur - p_ref))) <= 0.015 + 0.05 * dt_ref:
+                                        self.filter.damp_vertical_velocity()
                 self.last_visual, self.last_visual_wall = stamp, now_ns
                 diagnostic['corrected_sigma_m'] = self.position_sigma()
                 self._accept_correction(stamp, visual_pose, depth)

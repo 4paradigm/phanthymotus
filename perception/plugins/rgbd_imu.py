@@ -218,8 +218,16 @@ class ImuAttitude:
             else:
                 corrected = angular.copy()
                 if gravity_valid:
-                    predicted = rotation_from_quaternion(self.quaternion).T @ [0., 0., 1.]
-                    corrected += 2. * np.cross(acceleration / magnitude, predicted)
+                    # Gate gravity tilt correction by |a|-g deviation and high angular rate
+                    # so legged foot-strike impulses (2-4g) do not corrupt rotation hints.
+                    g_dev = abs(magnitude - 9.80665)
+                    if g_dev <= 2.5:
+                        gain = 2. * float(np.exp(-(g_dev / 1.2) ** 2))
+                        w_norm = float(np.linalg.norm(angular))
+                        if w_norm > 1.5:
+                            gain *= float(np.exp(-((w_norm - 1.5) / 1.5) ** 2))
+                        predicted = rotation_from_quaternion(self.quaternion).T @ [0., 0., 1.]
+                        corrected += gain * np.cross(acceleration / magnitude, predicted)
                 speed = np.linalg.norm(corrected)
                 if speed > 1e-12:
                     half = speed * dt / 2

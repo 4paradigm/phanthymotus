@@ -565,3 +565,74 @@ def test_soft_reanchor_recovers_from_imu_shock_but_rejects_visual_outlier():
     assert c2.soft_reanchors == 1
     assert c2.state == 'recovering' and c2.good == 1
     assert abs(c2.filter.camera_pose()['position'][0] - 0.04) < 1e-6
+
+
+def test_imu_attitude_gates_out_foot_strike_gravity_corruption():
+    from plugins.rgbd_imu import ImuAttitude, rotation_from_quaternion
+    att = ImuAttitude('optical', 'capture-clock')
+    att.observe(packet(1_000_000_000, linear_acceleration=[0., 0., G]), 1_001_000_000)
+    # 3g lateral foot-strike impulse for 50 ms should NOT tilt orientation.
+    for i in range(1, 11):
+        t = 1_000_000_000 + i * 5_000_000
+        out = att.observe(packet(t, linear_acceleration=[20., 0., 2. * G]), t + 1_000_000)
+    up = rotation_from_quaternion(out['quaternion']) @ np.array([0., 0., 1.])
+    np.testing.assert_allclose(up, [0., 0., 1.], atol=1e-9)
+    # Normal 1g tilted static gravity still corrects tilt.
+    for i in range(11, 61):
+        t = 1_000_000_000 + i * 5_000_000
+        out = att.observe(packet(t, linear_acceleration=[0.2 * G, 0., np.sqrt(1 - 0.04) * G]), t + 1_000_000)
+    up2 = rotation_from_quaternion(out['quaternion']) @ np.array([0., 0., 1.])
+    assert abs(up2[0]) > 0.05
+
+
+def test_impact_aware_process_noise_prevents_gate_lockout():
+    f_shock = InertialFilter(1_000_000_000, pose(), [0, 0, 0], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    f_calm = InertialFilter(1_000_000_000, pose(), [0, 0, 0], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    # 20 ms foot-strike impulse (12 m/s^2) followed by calm 80 ms.
+    for i in range(20):
+        accel = [0., 0., G + (12.0 if i < 4 else 0.0)]
+        f_shock.propagate(.005, [0, 0, 0], accel)
+        f_calm.propagate(.005, [0, 0, 0], [0., 0., G])
+    # Covariance during shock inflates noticeably over calm propagation.
+    assert np.trace(f_shock.P[3:6, 3:6]) > np.trace(f_calm.P[3:6, 3:6]) * 5.0
+    # True stationary visual pose is still accepted after the impulse.
+    assert f_shock.correct(pose(), np.eye(6) * .0004)
+
+
+def test_huber_soft_update_absorbs_moderate_gait_jolt_and_rejects_gross_outlier():
+    f = InertialFilter(1_000_000_000, pose(), [0, 0, 0], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    f.P = np.eye(15) * .0001
+    # Innovation covariance S_xx = 0.0002; dx = sqrt(0.0002 * 30) ~= 0.077 m -> NIS = 30
+    # (between chi2_limit=22.46 and 2.5*chi2_limit=56.15, inside 0.15 m absolute gate).
+    dx_soft = float(np.sqrt(.0002 * 30.0))
+    assert f.correct(pose(x=dx_soft), np.eye(6) * .0001)
+    assert f.rejection is None
+    # Soft Huber update pulls less aggressively than an uninflated Kalman gain (0.5 * dx).
+    assert 0.0 < f.camera_pose()['position'][0] < 0.5 * dx_soft
+    # Extreme NIS (> 2.5 * 22.46) is still hard-rejected as innovation_gate.
+    f2 = InertialFilter(1_000_000_000, pose(), [0, 0, 0], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    f2.P = np.eye(15) * .0001
+    dx_hard = float(np.sqrt(.0002 * 80.0))
+    assert dx_hard < 0.15
+    assert not f2.correct(pose(x=dx_hard), np.eye(6) * .0001)
+    assert f2.rejection == 'innovation_gate'
+
+
+def test_zupt_tolerates_legged_standing_servo_micro_tremor():
+    c, t = warmed()
+    c.filter.v[0] = .03
+    # Inject 2 brief servo micro-tremor spikes (out of ~60 samples in 300 ms)
+    # slightly above 0.045 rad/s / 0.25 m/s^2 but well below real-motion ceiling.
+    c.samples[-3] = (c.samples[-3][0], np.array([0., 0., .07]), np.array([0., 0., G + .4]))
+    c.samples[-5] = (c.samples[-5][0], np.array([0., 0., .06]), np.array([0., 0., G - .35]))
+    assert c._stationary_update(t, pose(), t - 300_000_000, pose())
+    assert abs(c.filter.v[0]) < .03
+
+
+def test_vertical_velocity_damping_suppresses_flat_gait_z_drift():
+    f = InertialFilter(1_000_000_000, pose(), [0., 0., .3], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    f.P[3:6, 3:6] = np.eye(3) * (.2 ** 2)
+    f.damp_vertical_velocity(sigma_vz=0.35)
+    assert 0.0 < f.v[2] < 0.3
+    # Horizontal velocity unaffected.
+    np.testing.assert_allclose(f.v[:2], [0., 0.], atol=1e-12)
