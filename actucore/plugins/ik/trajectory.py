@@ -29,6 +29,8 @@ DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg)
 # 0.65 rad (~37°) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
 DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化
 DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定
+DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长，消除极短轨迹的机械冲击
+DEFAULT_SMOOTH_PASSES = 2         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
 
 
 @dataclass(frozen=True)
@@ -52,15 +54,18 @@ def resample_joint_trajectory(
     *,
     rate_hz: float,
     max_velocity: list[float] | tuple[float, ...],
+    min_duration_s: float = 0.0,
+    smooth_passes: int = 0,
 ) -> list[tuple[float, ...]]:
     """按各关节最大速度和目标控制频率，对连续关节路径做 S 曲线（Minimum-Jerk）定频重采样。
 
     使用整条路径统一的时间代价弧长参数化 + 五次多项式时间缩放：
         tau(u) = 10 u^3 - 15 u^4 + 6 u^5,  u in [0, 1]
     - 起步与刹停的速度、加速度均为 0，消除启停顿挫；
-    - 中间细分节点无缝连续通过，避免段间速度跳变；
-    - 由中值定理 tau'(u) <= 1.875，总时长取 1.875 * T_linear，严格保证相邻两帧
-      每关节增量不超过 max_velocity[i] / rate_hz。
+    - 中间细分节点无缝连续通过，并可选做零相位二项平滑（[0.25, 0.5, 0.25]）圆滑折线拐角；
+    - 由中值定理 tau'(u) <= 1.875，总时长取 max(1.875 * T_linear, min_duration_s)，
+      严格保证相邻两帧每关节增量不超过 max_velocity[i] / rate_hz，且短距离微调也有足够缓冲时长；
+    - 零相位凸组合平滑严格保界（不越关节限位）且步长非增（不超 max_velocity），起终点严格锁定。
     """
     if not joint_path:
         return []
@@ -83,9 +88,10 @@ def resample_joint_trajectory(
     if total_linear_t <= 1e-9:
         return [pts[0], pts[-1]] if pts[0] != pts[-1] else [pts[0]]
 
-    # 五次多项式一阶导峰值 1.875；按此放大总时长即可严格满足峰值速度 <= max_velocity
-    total_t = 1.875 * total_linear_t
-    steps = max(1, int(math.ceil(total_t / dt)))
+    # 五次多项式一阶导峰值 1.875；按此放大总时长即可严格满足峰值速度 <= max_velocity，
+    # 同时支持 min_duration_s（用于短距离缓冲或多臂时长同步）
+    total_t = max(1.875 * total_linear_t, max(0.0, float(min_duration_s)))
+    steps = max(1, int(math.ceil(total_t / dt - 1e-9)))
 
     out: list[tuple[float, ...]] = [pts[0]]
     seg_idx = 0
@@ -105,6 +111,16 @@ def resample_joint_trajectory(
             float((1.0 - alpha) * a + alpha * b)
             for a, b in zip(p0, p1)
         ))
+
+    passes = max(0, int(smooth_passes))
+    if passes > 0 and len(out) >= 3:
+        arr = np.array(out, dtype=np.float64)
+        for _ in range(passes):
+            interior = 0.25 * arr[:-2] + 0.5 * arr[1:-1] + 0.25 * arr[2:]
+            arr[1:-1] = interior
+        out = [tuple(float(v) for v in row) for row in arr]
+        out[0] = pts[0]
+        out[-1] = pts[-1]
     return out
 
 
@@ -120,6 +136,8 @@ def solve_point_path(
     max_velocity: list[float] | tuple[float, ...] | None = None,
     extra_joints: dict[str, float] | None = None,
     elbow_pose=None,
+    min_duration_s: float = DEFAULT_MIN_DURATION_S,
+    smooth_passes: int = DEFAULT_SMOOTH_PASSES,
 ) -> SequenceResult:
     """单点目标：支持 3 维 [x,y,z]（仅位置）或 7 维完整位姿，细分链式求解到位。"""
     target, pos_only = validate_target(target_pose)
@@ -137,6 +155,8 @@ def solve_point_path(
         extra_joints=extra_joints,
         connect_from_current=False,
         elbow_pose=elbow_pose,
+        min_duration_s=min_duration_s,
+        smooth_passes=smooth_passes,
     )
 
 
@@ -153,6 +173,8 @@ def solve_sequence(
     extra_joints: dict[str, float] | None = None,
     connect_from_current: bool = True,
     elbow_pose=None,
+    min_duration_s: float = DEFAULT_MIN_DURATION_S,
+    smooth_passes: int = DEFAULT_SMOOTH_PASSES,
 ) -> SequenceResult:
     """批量末端位姿序列的连续 IK 求解（fail-closed）。
 
@@ -284,7 +306,13 @@ def solve_sequence(
             max_step = max(max_step, jump)
 
     vel = max_velocity if max_velocity is not None else [1.0] * solver.dof
-    traj = resample_joint_trajectory(solved_waypoints, rate_hz=rate_hz, max_velocity=vel)
+    traj = resample_joint_trajectory(
+        solved_waypoints,
+        rate_hz=rate_hz,
+        max_velocity=vel,
+        min_duration_s=min_duration_s,
+        smooth_passes=smooth_passes if len(solved_waypoints) > 2 else 0,
+    )
     return SequenceResult(
         ok=True,
         waypoints=tuple(solved_waypoints),
@@ -304,6 +332,7 @@ def solve_joint_space_point(
     max_velocity: list[float] | tuple[float, ...] | None = None,
     extra_joints: dict[str, float] | None = None,
     elbow_pose=None,
+    min_duration_s: float = DEFAULT_MIN_DURATION_S,
 ) -> SequenceResult:
     """MoveJ：先求终点 IK，再在关节空间做 S 曲线平滑直达（绕过中间笛卡尔奇异区）。"""
     target, pos_only = validate_target(target_pose)
@@ -340,7 +369,12 @@ def solve_joint_space_point(
 
     vel = max_velocity if max_velocity is not None else [1.0] * solver.dof
     waypoints = [seed_q, res.joints]
-    traj = resample_joint_trajectory(waypoints, rate_hz=rate_hz, max_velocity=vel)
+    traj = resample_joint_trajectory(
+        waypoints,
+        rate_hz=rate_hz,
+        max_velocity=vel,
+        min_duration_s=min_duration_s,
+    )
     return SequenceResult(
         ok=True,
         waypoints=tuple(waypoints),

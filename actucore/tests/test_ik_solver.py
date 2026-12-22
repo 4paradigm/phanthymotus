@@ -322,6 +322,37 @@ def test_resample_joint_trajectory_scurve_ease_in_out_and_velocity_bound():
     assert deltas[-1] < mid * 0.2
 
 
+def test_resample_min_duration_and_corner_smoothing():
+    # 1. 极短微调受 min_duration_s 缓冲保护，不会在 2~3 帧内急起急停
+    short_path = [(0.0, 0.0), (0.02, -0.01)]
+    traj_short = resample_joint_trajectory(
+        short_path, rate_hz=30.0, max_velocity=[2.0, 2.0], min_duration_s=0.4
+    )
+    assert len(traj_short) >= 13  # 0.4s * 30Hz + 1
+    assert traj_short[0] == short_path[0]
+    assert traj_short[-1] == pytest.approx(short_path[-1])
+
+    # 2. 尖锐折线路径做 2 轮零相位平滑后，起终点锁定、限速保持、峰值加速度（二阶差分）明显下降
+    sharp_path = [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5)]
+    raw = resample_joint_trajectory(
+        sharp_path, rate_hz=30.0, max_velocity=[1.0, 1.0], smooth_passes=0
+    )
+    smooth = resample_joint_trajectory(
+        sharp_path, rate_hz=30.0, max_velocity=[1.0, 1.0], smooth_passes=2
+    )
+    assert smooth[0] == sharp_path[0]
+    assert smooth[-1] == sharp_path[-1]
+    assert len(smooth) == len(raw)
+
+    def _max_acc(seq):
+        arr = np.array(seq, dtype=np.float64)
+        return float(np.max(np.abs(np.diff(arr, n=2, axis=0))))
+
+    assert _max_acc(smooth) < _max_acc(raw)
+    for a, b in zip(smooth[:-1], smooth[1:]):
+        assert max(abs(x - y) for x, y in zip(a, b)) <= 1.0 / 30.0 + 1e-6
+
+
 def test_active_set_joint_limit_masking_converges_from_clamped_seed():
     solver = _make_solver()
     q_target = [0.2, 0.4, -0.2, 0.6, 0.1, -0.3, 0.1]
