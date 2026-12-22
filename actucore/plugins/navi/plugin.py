@@ -3257,10 +3257,18 @@ class NaviPlugin:
             )
         depth_age = (self._config.max_depth_age_ms or self._config.max_obs_age_ms) + (500 if lidar_fresh else 0)
         # Downstream ControlSink drops non-zero motion packets whose
-        # (now_ms - obs_stamp_ms) > max_obs_age_ms. Keep match_deadline at the
-        # 1500 ms pose_max_age_ms hysteresis for [saved_nav] lost, while
-        # bounding non-zero motion admissibility by sink_obs_deadline.
-        sink_obs_deadline = obs_ms + int(self._config.max_obs_age_ms)
+        # (now_ms - obs_stamp_ms) > max_obs_age_ms. Mirror navigate_to's +500 ms
+        # LiDAR freshness allowance up to the downstream descriptor's max_obs_age_ms.
+        desc_max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
+        sink_budget = int(self._config.max_obs_age_ms)
+        if lidar_fresh:
+            expanded = sink_budget + 500
+            if (isinstance(desc_max_age, (int, float))
+                    and not isinstance(desc_max_age, bool) and desc_max_age > 0):
+                sink_budget = max(sink_budget, min(int(desc_max_age), expanded))
+            else:
+                sink_budget = expanded
+        sink_obs_deadline = obs_ms + sink_budget
         obs_deadline = min(match_deadline, sink_obs_deadline, safety_ms + int(depth_age))
         return obs_ms, match_deadline, obs_deadline
 
