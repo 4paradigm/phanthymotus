@@ -17,6 +17,7 @@ import pytest
 
 from plugins import asr
 from plugins.qwen3_asr import Qwen3ASRAdapter
+from utils import install_cuda_bundle as cuda_bundle
 from utils import install_qwen3_asr as install
 from utils import model_downloader as downloads
 from vision_stubs import _FakeExecutor
@@ -81,6 +82,9 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     assert len(extractions) == 1
     assert extractions[0][-1] == str(tmp_path / ("jp" + jp) / "cuda-runtime")
     assert statuses, "cold install must report progress/stage status"
+    # CUDA packages are asked of the COS mirror first; this fake serves only the
+    # NVIDIA-shaped path, so the extraction above also proves the fallback.
+    assert any(url.startswith(cuda_bundle.CUDA_DEB_MIRROR + "/") for url in calls)
 
     calls.clear()
     extractions.clear()
@@ -94,9 +98,18 @@ def test_verified_mirror_override_retains_public_fallback(monkeypatch):
     assert install.API_URL in install._sources()
 
 
+def test_sources_prefer_cos_then_public_modelscope(monkeypatch):
+    monkeypatch.delenv("QWEN3_ASR_MODEL_BASE_URL", raising=False)
+    assert install._sources() == [install.COS_URL, install.BASE_URL, install.API_URL]
+    assert install.COS_URL.endswith("/public/qwen3-asr/" + install.REVISION)
+
+
 def test_invalid_jetpack_fails_before_cache_creation(tmp_path):
     with pytest.raises(RuntimeError, match="JetPack"):
         install.ensure_release(tmp_path / "unused", "dos70")
+    # DRIVE OS images do not set QWEN3_ASR_JP_VERSION at all.
+    with pytest.raises(RuntimeError, match="not on a non-JetPack image; choose another ASR model"):
+        install.ensure_release(tmp_path / "unused", "")
     assert not (tmp_path / "unused").exists()
 
 
@@ -468,8 +481,8 @@ def test_silence_gate_preserves_quiet_audible_speech_and_logs_drops(tmp_path, ca
 
 
 def test_qwen3_language_schema_visibility_and_options():
-    from plugins.asr_base import MULTILINGUAL_LANGUAGE_OPTIONS
-    from plugins.qwen3_asr import QWEN3_LANGUAGE_OPTIONS
+    from plugins.whisper_turbo import LANGUAGE_OPTIONS as WHISPER_LANGUAGE_OPTIONS
+    from plugins.qwen3_asr import LANGUAGE_OPTIONS as QWEN3_LANGUAGE_OPTIONS
 
     schema = next(
         tool["configSchema"]["properties"]
@@ -487,5 +500,15 @@ def test_qwen3_language_schema_visibility_and_options():
         assert extra in consts
     assert schema["whisper_language"]["x-show-when"] == {"asr_model": "whisper-turbo-q5"}
     assert [opt["const"] for opt in schema["whisper_language"]["oneOf"]] == list(
-        MULTILINGUAL_LANGUAGE_OPTIONS
+        WHISPER_LANGUAGE_OPTIONS
     )
+
+
+def test_language_fields_follow_asr_model_and_come_from_rows():
+    props = next(tool["configSchema"]["properties"]
+                 for tool in asr.TOOLS if "configSchema" in tool)
+    keys = list(props)
+    own = [row["language"]["field"] for row in asr.ASR_MODELS.values() if "language" in row]
+    assert sorted(own) == ["qwen3_language", "whisper_language"]
+    start = keys.index("asr_model") + 1
+    assert keys[start:start + len(own)] == own

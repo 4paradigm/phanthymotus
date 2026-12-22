@@ -33,9 +33,12 @@ multilingual Qwen3-ASR 0.6B `Q5_K_M` backend (30 native languages — including
 `zh`, `en`, `ja`, `th`, `fr`, `de`, `es`, `ru`, `yue`, `ko`, `ar`, `vi`, `pt`,
 `it`, `id`, `hi`, etc. — powered by a persistent `transcribe.cpp` CUDA worker). Verified on JetPack 5.1.1 (Jetson Orin and Unitree G1); JetPack
 6.1 runtime selection and image builds are wired in, but have not yet been
-verified on physical JP6.1 hardware. The pinned runtime/model bundle
-downloads on first load and releases its GPU worker once the last instance
-stops. CUDA graphs are disabled (`GGML_CUDA_DISABLE_GRAPHS=1`) to keep unified
+verified on physical JP6.1 hardware. Only an Orin (`sm_87`) runtime is
+published, so Thor (JetPack 7) and DRIVE OS images reject it at load with a
+message asking for another model. The pinned runtime/model bundle (~1.2 GB)
+downloads on first load from COS (ModelScope as fallback; private CUDA 11.8
+packages from the COS mirror, NVIDIA as fallback) and releases its GPU worker
+once the last instance stops. CUDA graphs are disabled (`GGML_CUDA_DISABLE_GRAPHS=1`) to keep unified
 memory bounded under multi-instance concurrency, and digital-silence segments
 (below `-70 dBFS` RMS and `0.001` peak) are gated before inference. In the ASR
 configuration, `Qwen3 识别语种` (`qwen3_language`) defaults to automatic

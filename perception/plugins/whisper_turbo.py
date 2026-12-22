@@ -4,11 +4,21 @@ from __future__ import annotations
 import ctypes.util
 import os
 
-from plugins.asr_base import (
-    MULTILINGUAL_LANGUAGE_OPTIONS,
-    PersistentWorkerAdapter,
-)
+from plugins.asr_worker import PersistentWorkerAdapter
 from utils.install_whisper_turbo import MODEL_FILE, ensure_release
+
+# The languages this release has a LoRA adapter or verified base decoding for.
+LANGUAGE_OPTIONS = {
+    "auto": "自动识别",
+    "zh": "中文",
+    "en": "英语",
+    "ja": "日语",
+    "fr": "法语",
+    "de": "德语",
+    "es": "西班牙语",
+    "ru": "俄语",
+    "th": "泰语",
+}
 
 
 class WhisperTurboAdapter(PersistentWorkerAdapter):
@@ -24,6 +34,7 @@ class WhisperTurboAdapter(PersistentWorkerAdapter):
     MODEL_FILE = MODEL_FILE
     JP_ENV_VAR = "WHISPER_TURBO_JP_VERSION"
     TEMP_PREFIX = "whisper-turbo-"
+    LANGUAGE_OPTIONS = LANGUAGE_OPTIONS
 
     def _ensure_worker(self, on_status=None):
         return ensure_release(self._root, self._jetpack, on_status)
@@ -53,7 +64,7 @@ class WhisperTurboAdapter(PersistentWorkerAdapter):
 
     def _parse_reply(self, reply, language):
         detected = str(reply.get("predicted_language") or "").strip().lower()
-        if detected == "auto" or detected not in MULTILINGUAL_LANGUAGE_OPTIONS:
+        if detected == "auto" or detected not in LANGUAGE_OPTIONS:
             detected = ""
         text = str(reply.get("raw_text") or "").strip()
         return text, detected

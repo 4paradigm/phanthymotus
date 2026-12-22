@@ -11,6 +11,12 @@ import json
 from pathlib import Path
 import subprocess
 
+# NVIDIA's ubuntu2004/arm64 CUDA packages that the releases list, mirrored on
+# COS under their original file names. Tried before NVIDIA's own host; the
+# package's pinned size and SHA256 make either source safe.
+CUDA_DEB_MIRROR = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
+                   "public/cuda-debs/ubuntu2004-arm64")
+
 
 def ensure_cuda_bundle(
     bundle_key,
@@ -89,7 +95,7 @@ def ensure_cuda_bundle(
                 ensure_verified_bundle(
                     bundle_key + "-cuda",
                     str(runtime),
-                    package["url"].rsplit("/", 1)[0],
+                    [CUDA_DEB_MIRROR, package["url"].rsplit("/", 1)[0]],
                     {package["filename"]: {"size": package["size"],
                                            "sha256": package["sha256"]}},
                     progress_cb=cuda_progress,

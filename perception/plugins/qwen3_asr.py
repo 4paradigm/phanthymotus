@@ -7,13 +7,13 @@ import os
 
 import numpy as np
 
-from plugins.asr_base import PersistentWorkerAdapter
+from plugins.asr_worker import PersistentWorkerAdapter
 from utils.install_qwen3_asr import MODEL_FILE, ensure_release
 
 log = logging.getLogger(__name__)
 # All 30 native Qwen3-ASR BCP-47 languages embedded in the pinned GGUF
 # (`general.languages`) and `k_qwen3_asr_language_names[]` in transcribe.cpp.
-QWEN3_LANGUAGE_OPTIONS = {
+LANGUAGE_OPTIONS = {
     "auto": "自动识别",
     "zh": "中文",
     "en": "英语",
@@ -89,7 +89,7 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
     MODEL_FILE = MODEL_FILE
     JP_ENV_VAR = "QWEN3_ASR_JP_VERSION"
     TEMP_PREFIX = "qwen3-asr-"
-    LANGUAGE_OPTIONS = QWEN3_LANGUAGE_OPTIONS
+    LANGUAGE_OPTIONS = LANGUAGE_OPTIONS
 
     def __init__(self, model_dir, device="gpu", num_threads=2):
         super().__init__(model_dir, device, num_threads)
@@ -170,6 +170,6 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
         raw_lang = str(reply.get("lang") or "").strip().lower()
         base_lang = raw_lang.split("-", 1)[0]
         detected = _LANG_ALIASES.get(raw_lang) or _LANG_ALIASES.get(base_lang, base_lang)
-        if detected == "auto" or detected not in QWEN3_LANGUAGE_OPTIONS:
+        if detected == "auto" or detected not in LANGUAGE_OPTIONS:
             detected = language if language != "auto" else ""
         return text, detected

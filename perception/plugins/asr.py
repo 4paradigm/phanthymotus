@@ -29,10 +29,10 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPo
 from std_msgs.msg import String
 
 from plugins.vad_preroll import PcmHistory
-from plugins.asr_base import ASRAdapter, MULTILINGUAL_LANGUAGE_OPTIONS
+from plugins.asr_base import ASRAdapter
 from plugins import asr_dialogue as dialogue
 from plugins.whisper_turbo import WhisperTurboAdapter
-from plugins.qwen3_asr import QWEN3_LANGUAGE_OPTIONS, Qwen3ASRAdapter
+from plugins.qwen3_asr import Qwen3ASRAdapter
 from utils.install_whisper_turbo import MODEL_DIR as WHISPER_TURBO_MODEL_DIR
 from utils.install_qwen3_asr import MODEL_DIR as QWEN3_ASR_MODEL_DIR
 
@@ -714,20 +714,9 @@ TOOLS = [
                 # REMOVED_ASR_MODELS maps a card still holding one onto its
                 # replacement rather than letting it fail to resolve.
                 "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small", "whisper-turbo-q5", "qwen3-asr-q5"], "description": "ASR model. Whisper Turbo Q5 and Qwen3-ASR Q5 require GPU, download on first start, and have no token timing for precise wake direction", "default": "sensevoice-small", "scope": "shared"},
-                "whisper_language": {
-                    "type": "string", "title": "Whisper 识别语种",
-                    "oneOf": [{"const": value, "title": title}
-                              for value, title in MULTILINGUAL_LANGUAGE_OPTIONS.items()],
-                    "default": "auto", "scope": "shared",
-                    "x-show-when": {"asr_model": "whisper-turbo-q5"},
-                },
-                "qwen3_language": {
-                    "type": "string", "title": "Qwen3 识别语种",
-                    "oneOf": [{"const": value, "title": title}
-                              for value, title in QWEN3_LANGUAGE_OPTIONS.items()],
-                    "default": "auto", "scope": "shared",
-                    "x-show-when": {"asr_model": "qwen3-asr-q5"},
-                },
+                # The per-model language fields (`whisper_language`, ...) are
+                # generated from ASR_MODELS rows and inserted here, right after
+                # asr_model, by _insert_language_fields() below the registry.
                 # Which weights each device loads is in ASR_MODELS; only models
                 # with a verified gpu entry list one, so x-show-when hides this
                 # field for the rest rather than offering a choice that would be
@@ -1063,12 +1052,15 @@ ASR_MODELS = {
     WHISPER_MODEL: {
         "label": "Whisper Turbo Q5 (multilingual, GPU)",
         "adapter": WhisperTurboAdapter,
+        # Saved on robots under this key; renaming it drops their choice.
+        "language": {"field": "whisper_language", "title": "Whisper 识别语种"},
         "devices": {"gpu": {"dir": WHISPER_TURBO_MODEL_DIR, "dtype": "q5_0",
                             "runtime": "whisper.cpp"}},
     },
     QWEN3_MODEL: {
         "label": "Qwen3-ASR 0.6B Q5 (multilingual, GPU)",
         "adapter": Qwen3ASRAdapter,
+        "language": {"field": "qwen3_language", "title": "Qwen3 识别语种"},
         "devices": {"gpu": {"dir": QWEN3_ASR_MODEL_DIR, "dtype": "q5_k_m",
                             "runtime": "transcribe.cpp"}},
     },
@@ -1156,6 +1148,49 @@ DEFAULT_ASR_MODEL = "sensevoice-small"
 # removed name that resolves to nothing makes `config` return an error and the
 # card comes up `state: error` after the next restart, on every deployment that
 # had picked one. Resolve instead, and say so in the log.
+def _language_fields() -> dict[str, tuple[str, dict[str, str]]]:
+    """`{config key: (model, options)}` for models that choose their own language.
+
+    A model opts in with a `language` entry in its ASR_MODELS row; the options
+    are its adapter's LANGUAGE_OPTIONS. Every other model recognizes in the
+    card's shared `language`.
+    """
+    return {row["language"]["field"]: (name, row["adapter"].LANGUAGE_OPTIONS)
+            for name, row in ASR_MODELS.items() if "language" in row}
+
+
+def _insert_language_fields(tools: list[dict]) -> None:
+    """Add one language field per such model to the asr configSchema.
+
+    TOOLS is built before ASR_MODELS exists, so the fields are inserted here,
+    directly after `asr_model`, where the form shows them.
+    """
+    fields = {
+        row["language"]["field"]: {
+            "type": "string", "title": row["language"]["title"],
+            "oneOf": [{"const": value, "title": title}
+                      for value, title in row["adapter"].LANGUAGE_OPTIONS.items()],
+            "default": "auto", "scope": "shared",
+            "x-show-when": {"asr_model": name},
+        }
+        for name, row in ASR_MODELS.items() if "language" in row
+    }
+    for tool in tools:
+        props = tool.get("configSchema", {}).get("properties", {})
+        if "asr_model" not in props:
+            continue
+        ordered = {}
+        for key, value in props.items():
+            ordered[key] = value
+            if key == "asr_model":
+                ordered.update(fields)
+        props.clear()
+        props.update(ordered)
+
+
+_insert_language_fields(TOOLS)
+
+
 REMOVED_ASR_MODELS = {
     "paraformer-zh-en":   "sensevoice-small",
     "paraformer-offline": "sensevoice-small",
@@ -2507,14 +2542,14 @@ class ASRPlugin:
     def __init__(self, plugin_cfg: dict, executor, speaker=None):
         from utils.onnx_provider import normalize_device
         self._language     = plugin_cfg.get('language', 'zh-CN')
-        self._whisper_language = plugin_cfg.get('whisper_language', 'auto')
-        if self._whisper_language not in MULTILINGUAL_LANGUAGE_OPTIONS:
-            log.warning("[asr] unknown saved whisper_language %r; using auto", self._whisper_language)
-            self._whisper_language = 'auto'
-        self._qwen3_language = plugin_cfg.get('qwen3_language', 'auto')
-        if self._qwen3_language not in QWEN3_LANGUAGE_OPTIONS:
-            log.warning("[asr] unknown saved qwen3_language %r; using auto", self._qwen3_language)
-            self._qwen3_language = 'auto'
+        # Per-model recognition language, keyed by its config field.
+        self._model_languages = {}
+        for field, (_, options) in _language_fields().items():
+            value = plugin_cfg.get(field, 'auto')
+            if value not in options:
+                log.warning("[asr] unknown saved %s %r; using auto", field, value)
+                value = 'auto'
+            self._model_languages[field] = value
         self._asr_model    = plugin_cfg.get('asr_model', DEFAULT_ASR_MODEL)
         # Mirrors what _build_asr_adapter resolved, including its fall back to cpu
         # for a model with no weights for the requested device, so `info` and the
@@ -2634,11 +2669,8 @@ class ASRPlugin:
         return desc + "；唤醒后连续对话"
 
     def _recognition_language(self) -> str:
-        if self._asr_model == WHISPER_MODEL:
-            return self._whisper_language
-        if self._asr_model == QWEN3_MODEL:
-            return self._qwen3_language
-        return self._language
+        own = ASR_MODELS.get(self._asr_model, {}).get("language")
+        return self._model_languages[own["field"]] if own else self._language
 
     def _sync_cfg(self, node: _ASRNode) -> None:
         """Push current shared plugin config into an existing node."""
@@ -2933,18 +2965,16 @@ class ASRPlugin:
 
         elif action == "config":
             cfg = {k: v for k, v in args.items() if k not in ('action', 'instance_id') and v is not None and v != ''}
-            whisper_language = cfg.get('whisper_language', self._whisper_language)
-            if whisper_language not in MULTILINGUAL_LANGUAGE_OPTIONS:
-                return {"status": "error", "asr_model": self._asr_model,
-                        "message": f"Unknown whisper_language {whisper_language!r}; "
-                                   f"available: {', '.join(MULTILINGUAL_LANGUAGE_OPTIONS)}"}
-            qwen3_language = cfg.get('qwen3_language', self._qwen3_language)
-            if qwen3_language not in QWEN3_LANGUAGE_OPTIONS:
-                return {"status": "error", "asr_model": self._asr_model,
-                        "message": f"Unknown qwen3_language {qwen3_language!r}; "
-                                   f"available: {', '.join(QWEN3_LANGUAGE_OPTIONS)}"}
-            self._whisper_language = self._plugin_cfg['whisper_language'] = whisper_language
-            self._qwen3_language = self._plugin_cfg['qwen3_language'] = qwen3_language
+            languages = {}
+            for field, (_, options) in _language_fields().items():
+                value = cfg.get(field, self._model_languages[field])
+                if value not in options:
+                    return {"status": "error", "asr_model": self._asr_model,
+                            "message": f"Unknown {field} {value!r}; "
+                                       f"available: {', '.join(options)}"}
+                languages[field] = value
+            self._model_languages.update(languages)
+            self._plugin_cfg.update(languages)
             # Shared config update
             self._language = cfg.get('language', self._language)
             if 'vad_threshold' in cfg:
@@ -3085,8 +3115,7 @@ class ASRPlugin:
                         "message": self._load_status or
                                    f"正在加载模型 '{self._asr_model}' ({self._device})"}
             return {"status": "configured", "asr_model": self._asr_model,
-                    "whisper_language": self._whisper_language,
-                    "qwen3_language": self._qwen3_language}
+                    **self._model_languages}
 
         return None
 
