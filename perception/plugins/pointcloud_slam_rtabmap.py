@@ -160,7 +160,7 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
                 and max_obstacle_height_m > 0):
             cmd.extend(['--Grid/MaxObstacleHeight', str(float(max_obstacle_height_m))])
         cmd.extend([str(db), str(tmp_db)])
-        effective_timeout = (min(300., max(120., 0.3 * orig_nodes))
+        effective_timeout = (min(900., max(120., 0.55 * orig_nodes))
                              if timeout_s is None else float(timeout_s))
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=effective_timeout)
         elapsed = time.monotonic() - started

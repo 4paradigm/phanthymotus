@@ -53,6 +53,9 @@ def _scan(points):
 
 
 _GRID_CACHE_VERSION = 3
+_VKF_CACHE_VERSION = 1
+_MIN_VISUAL_KEYFRAMES = 120
+_MAX_VISUAL_KEYFRAMES = 800
 
 
 def _gpu_visual_match_counts(pairs, kf_idx, kf_poses, *, max_dist=_GPU_CROSS_KF_MAX_DIST, ratio=.75):
@@ -486,9 +489,46 @@ def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
     return des if des is not None and len(des) >= 8 else None
 
 
-def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
+def _dynamic_max_keyframes(distinct_poses):
+    """Scale visual keyframe budget with explored map size, bounded for memory/latency."""
+    if not distinct_poses:
+        return _MIN_VISUAL_KEYFRAMES
+    xy = np.array([p[:2, 3] for p in distinct_poses], dtype=float)
+    span_x = float(xy[:, 0].max() - xy[:, 0].min()) + 2.0
+    span_y = float(xy[:, 1].max() - xy[:, 1].min()) + 2.0
+    area_budget = int(math.ceil(span_x * span_y * 2.5))
+    budget = max(_MIN_VISUAL_KEYFRAMES, len(distinct_poses), area_budget)
+    return min(_MAX_VISUAL_KEYFRAMES, budget)
+
+
+def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
     if (orb is None and orb_gpu is None) or not hasattr(cv2, 'imdecode'):
         return []
+    import os
+    cache_path = database.with_suffix('.vkf.npz') if max_keyframes is None else None
+    use_gpu_flag = 1 if orb_gpu is not None else 0
+    db_stat = None
+    if cache_path is not None:
+        try:
+            st = database.stat()
+            db_stat = (int(st.st_mtime_ns), int(st.st_size))
+            if cache_path.is_file():
+                with np.load(cache_path, allow_pickle=False) as cached:
+                    if (int(cached.get('cache_ver', 0)) == _VKF_CACHE_VERSION
+                            and int(cached['db_mtime_ns']) == db_stat[0]
+                            and int(cached['db_size']) == db_stat[1]
+                            and int(cached.get('use_gpu', -1)) == use_gpu_flag):
+                        poses_arr = np.asarray(cached['poses'], dtype=float)
+                        des_flat = np.asarray(cached['des'], dtype=np.uint8)
+                        offsets = np.asarray(cached['offsets'], dtype=np.int64)
+                        if len(poses_arr) + 1 == len(offsets):
+                            return [
+                                (poses_arr[i].copy(), np.ascontiguousarray(des_flat[offsets[i]:offsets[i + 1]]))
+                                for i in range(len(poses_arr))
+                                if offsets[i + 1] > offsets[i]
+                            ]
+        except Exception:
+            pass
     keyframes = []
     try:
         with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
@@ -503,7 +543,7 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
                 if row[0] > 0 and row[0] in poses
             ]
             # Select spatially/angularly distinct poses across the whole trajectory first,
-            # then uniformly subsample to <= max_keyframes so late-map rooms stay covered.
+            # then scale budget with map size so large multi-room maps stay well covered.
             distinct = []
             for nid in avail_ids:
                 pose = poses[nid]
@@ -513,8 +553,10 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
                        for _, prev in distinct):
                     continue
                 distinct.append((nid, planar))
-            if len(distinct) > max_keyframes:
-                pick = np.linspace(0, len(distinct) - 1, max_keyframes, dtype=int)
+            limit = (_dynamic_max_keyframes([p for _, p in distinct])
+                     if max_keyframes is None else max(1, int(max_keyframes)))
+            if len(distinct) > limit:
+                pick = np.linspace(0, len(distinct) - 1, limit, dtype=int)
                 distinct = [distinct[int(i)] for i in pick]
             if not distinct:
                 return []
@@ -532,6 +574,26 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
                     keyframes.append((planar_by_id[node_id], des))
     except sqlite3.Error:
         return []
+    if cache_path is not None and db_stat is not None and keyframes:
+        try:
+            poses_arr = np.asarray([p for p, _ in keyframes], dtype=float)
+            des_flat = np.ascontiguousarray(np.vstack([d for _, d in keyframes]), dtype=np.uint8)
+            offsets = np.zeros(len(keyframes) + 1, dtype=np.int64)
+            np.cumsum([len(d) for _, d in keyframes], out=offsets[1:])
+            tmp = cache_path.with_name(f'.{cache_path.name}.{os.getpid()}.tmp.npz')
+            np.savez(
+                tmp,
+                cache_ver=np.int32(_VKF_CACHE_VERSION),
+                db_mtime_ns=np.int64(db_stat[0]),
+                db_size=np.int64(db_stat[1]),
+                use_gpu=np.int32(use_gpu_flag),
+                poses=poses_arr,
+                des=des_flat,
+                offsets=offsets,
+            )
+            os.replace(tmp, cache_path)
+        except Exception:
+            pass
     return keyframes
 
 
@@ -835,9 +897,9 @@ class SavedMapNavigation:
                     break
         return distinct
 
-    def _visual_scores(self, rgb_image):
+    def _visual_scores_with_des(self, rgb_image):
         if rgb_image is None or not self._visual_keyframes or self._orb is None or self._bf is None:
-            return []
+            return [], None
         import cv2
         if (self._orb_gpu is not None and self._bf_gpu is not None
                 and self._visual_all_des_gpu is not None and self._visual_kf_idx is not None):
@@ -848,20 +910,26 @@ class SavedMapNavigation:
                     gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
                     _, gpu_des = self._orb_gpu.detectAndComputeAsync(gpu_gray, None)
                     if gpu_des is None or gpu_des.empty() or gpu_des.size()[1] < 8:
-                        return []
+                        return [], None
                     pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 4)
                     counts = _gpu_visual_match_counts(
                         pairs, self._visual_kf_idx, [kf_pose for kf_pose, _ in self._visual_keyframes]
                     )
-                    return [(int(counts[i]), self._visual_keyframes[i][0])
-                            for i in range(len(self._visual_keyframes))]
+                    des_q = gpu_des.download()
+                    return ([(int(counts[i]), self._visual_keyframes[i][0])
+                             for i in range(len(self._visual_keyframes))],
+                            des_q)
                 except Exception:
                     pass
         des_q = _orb_descriptors(rgb_image, cv2, self._orb)
         if des_q is None:
-            return []
-        return [(_orb_match_count(des_q, des_kf, self._bf), kf_pose)
-                for kf_pose, des_kf in self._visual_keyframes]
+            return [], None
+        return ([(_orb_match_count(des_q, des_kf, self._bf), kf_pose)
+                 for kf_pose, des_kf in self._visual_keyframes],
+                des_q)
+
+    def _visual_scores(self, rgb_image):
+        return self._visual_scores_with_des(rgb_image)[0]
 
     def _in_free_space(self, pose):
         """Return True when pose (x, y) lies inside a known free cell (0) of the saved grid."""
@@ -892,7 +960,8 @@ class SavedMapNavigation:
             return None, 0., 0., 1., 0
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0., 1., 0
-        vis_matches = self._visual_scores(rgb_image) if has_visual_query else []
+        vis_matches, des_q = (self._visual_scores_with_des(rgb_image)
+                              if has_visual_query else ([], None))
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
         if len(scans) == 1:
             sampled = _voxel(scans[0], .17)
@@ -915,7 +984,7 @@ class SavedMapNavigation:
             rel_last_inv = np.linalg.inv(rel_last)
             added = 0
             for count, kf_pose in sorted(vis_matches, key=lambda c: c[0], reverse=True):
-                if count < 18:
+                if count < 10:
                     break
                 anchor_guess = kf_pose @ rel_last_inv
                 if not any(_near(anchor_guess, other) for other in candidates):
@@ -930,12 +999,24 @@ class SavedMapNavigation:
             if not vis_matches:
                 return 0., 0
             latest_pose = anchor_pose @ relative[-1]
-            best_m = max(
-                (count for count, kf_pose in vis_matches
-                 if np.linalg.norm(latest_pose[:2, 3] - kf_pose[:2, 3]) < 2.5
-                 and abs(math.remainder(_yaw(latest_pose) - _yaw(kf_pose), 2 * math.pi)) < math.radians(50)),
-                default=0,
-            )
+            best_m = 0
+            nearby = []
+            for idx, (count, kf_pose) in enumerate(vis_matches):
+                dist = float(np.linalg.norm(latest_pose[:2, 3] - kf_pose[:2, 3]))
+                dyaw = abs(math.remainder(_yaw(latest_pose) - _yaw(kf_pose), 2 * math.pi))
+                if dist < 2.5 and dyaw < math.radians(50):
+                    if count > best_m:
+                        best_m = count
+                    nearby.append((dist / 2.5 + dyaw / math.radians(50), idx))
+            # Direct 1-to-1 ORB verification against the closest local keyframes avoids
+            # cross-building Lowe ratio suppression on large multi-room maps.
+            if des_q is not None and self._bf is not None and nearby:
+                nearby.sort(key=lambda item: item[0])
+                for _, idx in nearby[:3]:
+                    if idx < len(self._visual_keyframes):
+                        local_m = _orb_match_count(des_q, self._visual_keyframes[idx][1], self._bf)
+                        if local_m > best_m:
+                            best_m = local_m
             return min(1., best_m / 30.), best_m
 
         # Refine all distinct candidates in 3D before picking the best.

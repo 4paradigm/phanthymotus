@@ -418,3 +418,69 @@ def test_saved_navigation_relaxes_inplace_turn_dyaw_and_keeps_translation_bound(
         assert node.status()['state'] == 'lost'
     finally:
         node.close()
+
+
+def test_dynamic_max_keyframes_scales_with_map_size():
+    from plugins.pointcloud_slam_navigation import (
+        _MAX_VISUAL_KEYFRAMES, _MIN_VISUAL_KEYFRAMES, _dynamic_max_keyframes, _planar,
+    )
+
+    assert _dynamic_max_keyframes([]) == _MIN_VISUAL_KEYFRAMES
+    small = [_planar(float(i % 4), float(i // 4), 0.0) for i in range(16)]
+    assert _dynamic_max_keyframes(small) == _MIN_VISUAL_KEYFRAMES
+
+    # Large multi-room floor (~20m x 15m, 409 distinct viewpoints): keeps all viewpoints.
+    floor_5f = [_planar(float((i % 20) * 1.0), float((i // 20) * 0.75), 0.0) for i in range(409)]
+    budget_5f = _dynamic_max_keyframes(floor_5f)
+    assert budget_5f >= 409
+    assert budget_5f <= _MAX_VISUAL_KEYFRAMES
+
+    # Huge warehouse: bounded by _MAX_VISUAL_KEYFRAMES.
+    huge = [_planar(float((i % 50) * 1.0), float((i // 50) * 1.0), 0.0) for i in range(1500)]
+    assert _dynamic_max_keyframes(huge) == _MAX_VISUAL_KEYFRAMES
+
+
+def test_visual_keyframes_disk_cache_roundtrip(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from plugins import pointcloud_slam_navigation as nav_mod
+
+    db = tmp_path / 'map.db'
+    fake_poses = {}
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE Data(id INTEGER PRIMARY KEY, image BLOB)')
+        for nid in (1, 2, 3):
+            pose = np.eye(4, dtype=float)
+            pose[0, 3] = float(nid * 2.0)
+            fake_poses[nid] = pose
+            conn.execute('INSERT INTO Data(id, image) VALUES (?, ?)', (nid, f'img{nid}'.encode()))
+
+    monkeypatch.setattr(nav_mod, '_optimized_poses', lambda conn: fake_poses)
+
+    decode_calls = []
+
+    class _FakeOrb:
+        def detectAndCompute(self, gray, mask):
+            des = np.full((12, 32), int(gray[0, 0]), dtype=np.uint8)
+            return [], des
+
+    def _imdecode(buf, flag):
+        decode_calls.append(bytes(buf))
+        val = int(bytes(buf)[-1])
+        return np.full((64, 64), val, dtype=np.uint8)
+
+    fake_cv2 = SimpleNamespace(imdecode=_imdecode, IMREAD_GRAYSCALE=0, COLOR_BGR2GRAY=0)
+    orb = _FakeOrb()
+
+    first = nav_mod._visual_keyframes(db, fake_cv2, orb)
+    assert len(first) == 3
+    assert len(decode_calls) == 3
+    assert db.with_suffix('.vkf.npz').is_file()
+
+    # Second load hits .vkf.npz cache without calling imdecode again.
+    second = nav_mod._visual_keyframes(db, fake_cv2, orb)
+    assert len(second) == 3
+    assert len(decode_calls) == 3
+    for (p1, d1), (p2, d2) in zip(first, second):
+        assert np.allclose(p1, p2)
+        assert np.array_equal(d1, d2)

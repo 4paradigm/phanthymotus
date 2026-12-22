@@ -507,8 +507,9 @@ def test_reprocess_database_scales_default_timeout_with_node_count_and_honors_ex
         return seen_timeout[0]
 
     assert _run_for(10) == pytest.approx(120.0)
-    assert _run_for(700) == pytest.approx(210.0)
-    assert _run_for(1500) == pytest.approx(300.0)
+    assert _run_for(700) == pytest.approx(385.0)
+    assert _run_for(1072) == pytest.approx(589.6)
+    assert _run_for(2000) == pytest.approx(900.0)
     assert _run_for(700, timeout_s=45.0) == pytest.approx(45.0)
 
 
