@@ -2,9 +2,10 @@
 tests/test_asr_dialogue_node.py — `asr_kws_dialogue` through the real ASR worker.
 
 The session rules themselves are covered in test_asr_dialogue.py. This file is
-about the wiring: the shapes published on `<asr>`, `<asr>/asr_background` and
-`<asr>/asr_session`, the robot_voice / dialogue_control callbacks, the
-plugin-level closes (config, stop) — and that `asr_kws` is untouched.
+about the wiring: the shapes published on `<asr>` and `<asr>/asr_background`,
+the session transitions the node records, the robot_voice / dialogue_control
+callbacks, the plugin-level closes (config, stop) — and that `asr_kws` is
+untouched.
 
 Stubbed ROS (vision_stubs) and a scripted adapter; no model, no VAD process.
 Stamps are taken near `time.time()` because the worker's tick runs on the wall
@@ -94,8 +95,13 @@ def _bg(node):
     return [json.loads(m) for m in node._background_pub.messages]
 
 
+def _published_topics(node):
+    return [v.topic for v in vars(node).values()
+            if hasattr(v, "messages") and hasattr(v, "topic")]
+
+
 def _sessions(node):
-    return [json.loads(m) for m in node._session_pub.messages]
+    return list(node._session_events)
 
 
 def _wait(predicate, timeout=4.0):
@@ -125,11 +131,11 @@ def worker_for():
 
 def test_side_topics_follow_the_convention():
     node = _make_node([])
-    assert node._session_topic == "/mic/audio/clean/asr/asr_session"
     assert node._control_topic == "/mic/audio/clean/asr/dialogue_control"
     assert node._robot_voice_topic == "/mic/audio/clean/robot_voice", \
         "echo_cancellation publishes it beside the audio ASR subscribes to"
-    assert node._session_pub.topic == node._session_topic
+    assert not any(t.endswith("/asr_session") for t in _published_topics(node)), \
+        "session state travels on the utterances; there is no session topic"
 
 
 def test_the_mode_is_offered_and_its_fields_show_only_for_it():
