@@ -516,3 +516,17 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     # 两臂均从初始角度发生真实位移（没有互相覆盖）
     assert any(abs(a - b) > 1e-3 for a, b in zip(last_cmd["values"][0:7], q_state[0:7]))
     assert any(abs(a - b) > 1e-3 for a, b in zip(last_cmd["values"][7:14], q_state[7:14]))
+
+    # 验证 move_by：相对平移（3D）与相对旋转（7D）以及全零拒收
+    assert card.dispatch("ik", {"action": "move_by", "arm": "arm_l"})["ok"] is False
+    mb_pos = card.dispatch("ik", {"action": "move_by", "arm": "左臂", "dx": 0.04, "dz": 0.03})
+    assert mb_pos["ok"] is True
+    assert mb_pos["arm"] == "arm_l"
+    assert len(mb_pos["target_pose"]) == 3
+    assert mb_pos["target_pose"][0] == pytest.approx(gp["arms"]["arm_l"]["pose"][0] + 0.04, abs=1e-4)
+    assert mb_pos["target_pose"][2] == pytest.approx(gp["arms"]["arm_l"]["pose"][2] + 0.03, abs=1e-4)
+
+    mb_rot = card.dispatch("ik", {"action": "move_by", "arm": "right", "dyaw": 0.15})
+    assert mb_rot["ok"] is True
+    assert mb_rot["arm"] == "arm_r"
+    assert len(mb_rot["target_pose"]) == 7

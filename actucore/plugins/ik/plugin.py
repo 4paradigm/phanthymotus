@@ -31,6 +31,9 @@ from .solver import (
     NULLSPACE_GAIN,
     POSITION_TOLERANCE,
     ROTATION_TOLERANCE,
+    _rpy_to_matrix,
+    matrix_to_quat,
+    quat_to_matrix,
     validate_pose,
 )
 from .trajectory import (
@@ -295,7 +298,7 @@ class IKPlugin:
                         "enum": [
                             "start", "stop", "info", "config",
                             "get_pose", "solve", "solve_sequence",
-                            "move_to", "execute_sequence", "interrupt",
+                            "move_to", "move_by", "execute_sequence", "interrupt",
                         ],
                     },
                     "joints": {
@@ -316,6 +319,16 @@ class IKPlugin:
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "number"}},
                         "description": "目标末端位姿序列，每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]",
+                    },
+                    "dx": {"type": "number", "description": "相对当前末端的前后位移增量（米，+X 向前）"},
+                    "dy": {"type": "number", "description": "相对当前末端的左右位移增量（米，+Y 向左）"},
+                    "dz": {"type": "number", "description": "相对当前末端的上下位移增量（米，+Z 向上）"},
+                    "droll": {"type": "number", "description": "相对当前末端的绕 X 轴旋转增量（弧度）"},
+                    "dpitch": {"type": "number", "description": "相对当前末端的绕 Y 轴旋转增量（弧度）"},
+                    "dyaw": {"type": "number", "description": "相对当前末端的绕 Z 轴旋转增量（弧度）"},
+                    "keep_orientation": {
+                        "type": "boolean",
+                        "description": "move_by 仅平移时是否锁定当前手腕姿态（默认 false，自由适配姿态更易收敛）",
                     },
                     "seed": {
                         "type": "array",
@@ -359,6 +372,10 @@ class IKPlugin:
                     "move_to": {
                         "params": ["pose", "arm"],
                         "description": "平滑插值将指定臂移动到 3 维 [x,y,z] 或 7 维位姿（双臂可并发调用）",
+                    },
+                    "move_by": {
+                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation"],
+                        "description": "相对当前末端位置/姿态平滑移动（米/弧度，+X前/+Y左/+Z上；双臂可并发调用）",
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm"],
@@ -426,6 +443,8 @@ class IKPlugin:
             return self._solve_sequence_action(args)
         if action == "move_to":
             return self._move_to_action(args)
+        if action == "move_by":
+            return self._move_by_action(args)
         if action == "execute_sequence":
             return self._execute_sequence_action(args)
         if action == "interrupt":
@@ -1018,6 +1037,86 @@ class IKPlugin:
             "ok": True,
             "arm": arm_name,
             "accepted": True,
+            "steps": len(seq.trajectory),
+            "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
+            "max_position_error_m": seq.max_position_error_m,
+            "max_rotation_error_rad": seq.max_rotation_error_rad,
+            "max_joint_step_rad": seq.max_joint_step_rad,
+        }
+
+    def _move_by_action(self, args: dict) -> dict:
+        if not self._running or not self._solvers:
+            return self._error("IK 卡片尚未启动，无法执行 move_by")
+        arm_name, solver, arm_slice, err = self._select_arm(args)
+        if err or solver is None:
+            return self._error(err or "求解器未初始化")
+        if args.get("seed") is None and not self._has_live_joint_state():
+            return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划 move_by")
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
+        if seed_err or seed is None:
+            return self._error(seed_err or "无效的 seed")
+
+        delta = args.get("delta")
+        try:
+            if isinstance(delta, (list, tuple)) and len(delta) in (3, 6):
+                dx, dy, dz = float(delta[0]), float(delta[1]), float(delta[2])
+                if len(delta) == 6:
+                    droll, dpitch, dyaw = float(delta[3]), float(delta[4]), float(delta[5])
+                else:
+                    droll = float(args.get("droll") or 0.0)
+                    dpitch = float(args.get("dpitch") or 0.0)
+                    dyaw = float(args.get("dyaw") or 0.0)
+            else:
+                dx = float(args.get("dx") or 0.0)
+                dy = float(args.get("dy") or 0.0)
+                dz = float(args.get("dz") or 0.0)
+                droll = float(args.get("droll") or 0.0)
+                dpitch = float(args.get("dpitch") or 0.0)
+                dyaw = float(args.get("dyaw") or 0.0)
+        except (TypeError, ValueError):
+            return self._error("move_by 位移/角度增量必须为有限数值")
+
+        if not all(math.isfinite(v) for v in (dx, dy, dz, droll, dpitch, dyaw)):
+            return self._error("move_by 位移/角度增量包含 NaN 或 Inf")
+        if all(abs(v) < 1e-9 for v in (dx, dy, dz, droll, dpitch, dyaw)):
+            return self._error("move_by 至少需要一个非零的位移（dx/dy/dz）或角度（droll/dpitch/dyaw）增量")
+
+        extra = args.get("extra_joints")
+        cur_pose = solver.forward(seed, extra_joints=extra)
+        target_xyz = [cur_pose[0] + dx, cur_pose[1] + dy, cur_pose[2] + dz]
+        has_rot = any(abs(v) >= 1e-9 for v in (droll, dpitch, dyaw))
+        if has_rot or bool(args.get("keep_orientation", False)):
+            rot_delta = _rpy_to_matrix((droll, dpitch, dyaw))
+            target_rot = rot_delta @ quat_to_matrix(cur_pose[3:7])
+            qx, qy, qz, qw = matrix_to_quat(target_rot)
+            target_pose = target_xyz + [qx, qy, qz, qw]
+        else:
+            target_pose = target_xyz
+
+        seq = solve_point_path(
+            solver,
+            target_pose,
+            seed,
+            max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
+            max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
+            max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
+            rate_hz=self._rate_hz,
+            max_velocity=arm_slice.get("max_velocity"),
+            extra_joints=extra,
+        )
+        if not seq.ok:
+            return self._error(seq.reason)
+
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._queues[arm_name] = list(seq.trajectory)
+            self._queue_indices[arm_name] = 0
+            self._queue_obs_ms = self._joint_state_ms or now_ms
+        return {
+            "ok": True,
+            "arm": arm_name,
+            "accepted": True,
+            "target_pose": target_pose,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
