@@ -16,7 +16,9 @@ import re
 import time
 
 import config
-from channel.adapter import ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError
+from channel.adapter import (
+    ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError, context_image_settings,
+)
 from channel import acl, chat_only
 
 
@@ -773,15 +775,27 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
-        # Some adapters defer media downloads until the channel and sender have
-        # passed the same admission checks as the message itself.
-        if msg.prepare_attachments is not None:
+        message_context = {}
+        if msg.prepare_attachments:
             await msg.prepare_attachments()
-            if not private_chat and not is_bot:
-                user = acl.get_user(msg.platform, msg.user_id)
-                allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role='viewer')
-                if user is None or not allowed:
-                    return
+        if msg.prepare_context:
+            def can_read_images() -> bool:
+                llm = config.main.get('event', {}).get('llm', {})
+                return (not private_chat and bool(llm.get('vision_input'))
+                        and acl.check_permission(msg.platform, msg.user_id, 'operator')[0])
+
+            adapter = self._adapters.get(msg.channel_id)
+            if adapter is None:
+                return
+            message_context = await msg.prepare_context(can_read_images)
+            if self._adapters.get(msg.channel_id) is not adapter:
+                return  # 等图期间渠道已停用或重启。
+
+        if (msg.prepare_attachments or msg.prepare_context) and not private_chat and not is_bot:
+            user = acl.get_user(msg.platform, msg.user_id)
+            required = 'operator' if message_context.get('messages') else 'viewer'
+            if user is None or not acl.check_permission(msg.platform, msg.user_id, required)[0]:
+                return
 
         # 4. Store last conversation context for reply routing (persisted)
         self._set_last_context(
@@ -815,6 +829,8 @@ class ChannelManager:
         }
         if files:
             payload['files'] = files
+        if message_context:
+            payload['message_context'] = message_context
         if private_chat:
             payload['chat_only'] = True
         if trusted_bot_id:
@@ -1060,6 +1076,7 @@ class ChannelManager:
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
+                **(context_image_settings(ch_cfg['config']) if ch_cfg['platform'] == 'feishu' else {}),
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),

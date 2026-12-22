@@ -30,6 +30,15 @@ KIND_FILE  = 'file'
 _DEDUP_MAX = 512
 
 
+def context_image_settings(config: dict) -> dict:
+    """保留旧渠道的读图开关和数量字段，计数单位为独立图片。"""
+    return {
+        'context_message_limit': config.get('context_message_limit', 15),
+        'read_context_images': config.get(
+            'read_context_images', config.get('read_all_context_images', True)),
+    }
+
+
 @dataclass
 class Attachment:
     """一个媒体文件（入站已落盘 / 出站待上传）。"""
@@ -67,6 +76,9 @@ class InboundMessage:
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
     # Optional lazy media load, called by ChannelManager only after admission.
     prepare_attachments: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
+    # 仅为依赖其他消息的指令提供，等图后可再次调用权限检查。
+    prepare_context: Callable[[Callable[[], bool]], Awaitable[dict]] | None = field(
+        default=None, repr=False, compare=False)
 
 
 @dataclass

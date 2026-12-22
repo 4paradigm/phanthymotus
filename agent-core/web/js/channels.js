@@ -81,6 +81,12 @@ function _renderChannels(channels) {
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="trusted-bots">
             Trusted Bots: ${(ch.trusted_bots || []).length}
+          </button>
+          <button class="btn-ghost btn-sm" data-channel-action="read-context-images">
+            群聊读图：${ch.read_context_images !== false ? '开启' : '关闭'}
+          </button>
+          <button class="btn-ghost btn-sm" data-channel-action="context-limit">
+            图片上限：${Number(ch.context_message_limit) || 15} 张
           </button>` : ''}
         ${ch.platform === 'qq' ? `
           <button class="btn-ghost btn-sm" data-channel-action="qq-group">
@@ -154,6 +160,16 @@ function _showAddForm() {
           <input type="checkbox" id="channel-form-bot-to-bot" /> Allow group Bot @ Bot
         </label>
       </div>
+      <div class="channel-form-row hidden" id="channel-form-read-context-images-row">
+        <label title="支持先发图再 @，也可以先 @ 再单独发图">
+          <input type="checkbox" id="channel-form-read-context-images" checked /> 群聊读图
+        </label>
+      </div>
+      <div class="channel-form-row hidden" id="channel-form-context-limit-row">
+        <label for="channel-form-context-limit">图片上限（张）</label>
+        <input type="number" id="channel-form-context-limit" value="15" min="1" max="50" step="1" />
+        <span class="channel-users-hint">只计独立图片。未指定前后时先等新图，超时再找旧图。</span>
+      </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
       </div>
@@ -187,6 +203,8 @@ function _showAddForm() {
     document.getElementById('channel-form-wecom-qr-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-wecom-secret-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
+    document.getElementById('channel-form-context-limit-row').classList.toggle('hidden', !isFeishu);
+    document.getElementById('channel-form-read-context-images-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-token-row').querySelector('label').textContent =
       isSlack ? 'Bot Token (xoxb-...)' : 'Bot Token';
     document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan || isWecom);
@@ -225,6 +243,13 @@ function _showAddForm() {
   document.getElementById('channel-form-cancel').addEventListener('click', () => form.remove());
 }
 
+function _imageLimit(value) {
+  const limit = Number(value);
+  if (Number.isInteger(limit) && limit >= 1 && limit <= 50) return limit;
+  alert('图片上限需为 1 到 50 的整数。');
+  return null;
+}
+
 async function _submitAdd(formEl) {
   const submitBtn = document.getElementById('channel-form-submit');
   if (submitBtn.disabled) return;  // 防止重复提交
@@ -240,6 +265,9 @@ async function _submitAdd(formEl) {
   const enabled = document.getElementById('channel-form-enabled').checked;
   const botToBotEnabled = platform === 'feishu'
     && document.getElementById('channel-form-bot-to-bot').checked;
+  const imageLimit = platform === 'feishu'
+    ? _imageLimit(document.getElementById('channel-form-context-limit').value) : undefined;
+  if (imageLimit === null) return;
 
   if (!id) { alert('ID is required'); return; }
 
@@ -278,6 +306,10 @@ async function _submitAdd(formEl) {
         config,
         enabled,
         bot_to_bot_enabled: botToBotEnabled,
+        ...(platform === 'feishu' ? {
+          context_message_limit: imageLimit,
+          read_context_images: document.getElementById('channel-form-read-context-images').checked,
+        } : {}),
       }),
     });
     const json = await res.json();
@@ -309,19 +341,23 @@ function _handleChannelAction(e) {
     case 'qq-group': _setQQGroup(channel, btn); break;
     case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
     case 'trusted-bots': _showTrustedBots(channel, item); break;
+    case 'context-limit': _setContextLimit(channel, btn); break;
+    case 'read-context-images':
+      _updateFeishu(channel.id, btn, { read_context_images: channel.read_context_images === false });
+      break;
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
     case 'delete':     _confirmChannelDelete(channel, item, btn); break;
   }
 }
 
-async function _setQQGroup(channel, btn) {
+async function _setQQGroup({ id, group_enabled }, btn) {
   btn.disabled = true;
   try {
-    const response = await fetch('/api/channel/qq/' + encodeURIComponent(channel.id) + '/group', {
+    const response = await fetch('/api/channel/qq/' + encodeURIComponent(id) + '/group', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ group_enabled: !channel.group_enabled }),
+      body: JSON.stringify({ group_enabled: !group_enabled }),
     });
     if (!response.ok) throw new Error();
     await _loadChannels();
@@ -332,30 +368,44 @@ async function _setQQGroup(channel, btn) {
   }
 }
 
-async function _channelSetBotToBot(id, enabled, btn) {
-  if (enabled && !confirm(
-    'Enable Bot @ Bot for this Feishu channel?\n\n'
-    + 'Any bot in a shared group can explicitly @mention this Agent, but only Bots listed '
-    + 'under Trusted Bots can activate Skills or invoke bound tools.'
-  )) return;
-
+async function _updateFeishu(id, btn, updates) {
+  const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Saving…';
   try {
     const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bot_to_bot_enabled: enabled }),
+      body: JSON.stringify(updates),
     });
     if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      alert(j.detail || `Update failed (${res.status})`);
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Update failed (${res.status})`);
     }
+    await _loadChannels();
   } catch (e) {
     alert('Update failed: ' + e.message);
   } finally {
-    setTimeout(_loadChannels, 500);
+    btn.disabled = false;
+    btn.textContent = label;
   }
+}
+
+function _setContextLimit(channel, btn) {
+  const value = prompt('每次群聊指令最多读取多少张图片？（1–50，只计独立图片）',
+    String(channel.context_message_limit ?? 15));
+  if (value === null) return;
+  const limit = _imageLimit(value);
+  if (limit !== null) return _updateFeishu(channel.id, btn, { context_message_limit: limit });
+}
+
+function _channelSetBotToBot(id, enabled, btn) {
+  if (enabled && !confirm(
+    'Enable Bot @ Bot for this Feishu channel?\n\n'
+    + 'Any bot in a shared group can explicitly @mention this Agent, but only Bots listed '
+    + 'under Trusted Bots can activate Skills or invoke bound tools.'
+  )) return;
+  return _updateFeishu(id, btn, { bot_to_bot_enabled: enabled });
 }
 
 function _trustedBotRowHtml(bot = {}) {
@@ -438,7 +488,7 @@ function _readTrustedBotRows(form) {
   return bots;
 }
 
-async function _saveTrustedBots(id, form, btn) {
+function _saveTrustedBots(id, form, btn) {
   let trustedBots;
   try {
     trustedBots = _readTrustedBotRows(form);
@@ -449,25 +499,7 @@ async function _saveTrustedBots(id, form, btn) {
   if (trustedBots.length && !confirm(
     'Trust these Bots with full Agent execution access?\n\nOnly exact open_id + group chat_id pairs will match.'
   )) return;
-
-  btn.disabled = true;
-  btn.textContent = 'Saving…';
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trusted_bots: trustedBots }),
-    });
-    if (!res.ok) {
-      const json = await res.json().catch(() => ({}));
-      throw new Error(json.detail || `Update failed (${res.status})`);
-    }
-    _loadChannels();
-  } catch (e) {
-    alert('Update failed: ' + e.message);
-    btn.disabled = false;
-    btn.textContent = 'Save';
-  }
+  return _updateFeishu(id, btn, { trusted_bots: trustedBots });
 }
 
 async function _channelStop(id, btn) {
