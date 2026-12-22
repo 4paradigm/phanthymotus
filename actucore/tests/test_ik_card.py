@@ -102,7 +102,8 @@ def test_card_schema_contract():
     assert tool["topic_out"][0]["topic"] == "/actucore/ik/cmd"
     assert tool["topic_out"][1]["format"] == "data/json"
     assert tool["topic_out"][1]["topic"] == "/actucore/ik/eef_pose"
-    assert any(p["format"] == "state/joint" for p in tool["topic_in"])
+    assert any(p["format"] == "sensor/skeleton" for p in tool["topic_in"])
+    assert not any(p["format"] == "state/joint" for p in tool["topic_in"])
     assert any(p["format"] == "control/eef" for p in tool["topic_in"])
 
 

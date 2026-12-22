@@ -427,8 +427,7 @@ class IKPlugin:
                 },
             ],
             "topic_in": [
-                {"format": "state/joint", "desc": "实时关节状态（seed 与实测锚点）"},
-                {"format": "sensor/skeleton", "desc": "全身关节骨架状态（自动按关节名对齐）"},
+                {"format": "sensor/skeleton", "desc": "全身实时关节状态（连接驱动 joints 卡片，自动按关节名对齐）"},
                 {"format": "control/eef", "desc": "在线末端位姿流（可选）"},
             ],
         }]
