@@ -52,7 +52,7 @@ def _scan(points):
     return _voxel(points[keep], .11)
 
 
-_GRID_CACHE_VERSION = 3
+_GRID_CACHE_VERSION = 4
 _VKF_CACHE_VERSION = 2
 _MIN_VISUAL_KEYFRAMES = 120
 _MAX_VISUAL_KEYFRAMES = 1000
@@ -222,7 +222,7 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
             # planning envelopes (e.g. turn_radius_m ~0.35 m + margin), while
             # keeping occupied (100) carving conservative at 0.35 m so real
             # walls/furniture beside the path are never erased.
-            clear_unk_r = .50
+            clear_unk_r = .55
             unk_rad = int(math.ceil(clear_unk_r / size))
             uyy, uxx = np.ogrid[-unk_rad:unk_rad + 1, -unk_rad:unk_rad + 1]
             unk_disk = (uxx * uxx + uyy * uyy) * (size * size) <= clear_unk_r * clear_unk_r
@@ -244,7 +244,7 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
                 patch = data[y0:y1, x0:x1]
                 patch[sub & (patch == -1)] = 0
             # Carve occupied cells along the robot's own consecutive traversed path.
-            clear_occ_r = .35
+            clear_occ_r = .45
             occ_rad = int(math.ceil(clear_occ_r / size))
             oyy, oxx = np.ogrid[-occ_rad:occ_rad + 1, -occ_rad:occ_rad + 1]
             occ_disk = (oxx * oxx + oyy * oyy) * (size * size) <= clear_occ_r * clear_occ_r
