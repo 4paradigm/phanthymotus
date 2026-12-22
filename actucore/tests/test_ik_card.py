@@ -1056,3 +1056,41 @@ def test_speed_scale_and_multi_arm_move_to_elbow_pose():
     })
     assert res_dual["ok"] is True, res_dual
     assert res_dual["arms"]["arm_l"]["steps"] == res_dual["arms"]["arm_r"]["steps"]
+
+
+def test_collision_escape_from_step0_margin_allowed_while_deeper_blocked():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    # 人工模拟第 0 步已处于 -4mm 安全余量内：远离方向应放行逃逸，继续顶入方向仍拒收
+    class _FakeChecker:
+        def check(self, jmap):
+            q1 = jmap.get("j1", 0.0)
+            # q1 == 0 时余量 -0.004m，q1 > 0 远离，q1 < 0 加深穿透
+            clear = -0.004 + 0.1 * q1
+            return types.SimpleNamespace(
+                colliding=clear < 0.0,
+                min_clearance_m=clear,
+                reason=f"余量 {clear * 1000:.1f} mm",
+            )
+
+    card._collision_checker = _FakeChecker()
+    q_trapped = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q_trapped,
+        "stamp_ms": 1700000004000,
+    })))
+
+    # 远离（j1 -> +20°）应放行脱困
+    res_escape = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j1": 20.0}})
+    assert res_escape["ok"] is True, res_escape
+
+    # 继续顶入（j1 -> -20°）仍应 fail-closed 拦截
+    card.dispatch("ik", {"action": "interrupt"})
+    res_deeper = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j1": -20.0}})
+    assert res_deeper["ok"] is False
+    assert res_deeper.get("self_collision") is True

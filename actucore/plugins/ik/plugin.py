@@ -1222,7 +1222,10 @@ class IKPlugin:
             indices.append(max_len - 1)
 
         min_clear = math.inf
-        for idx in indices:
+        start_clear = None
+        escaped = False
+        end_clear = math.inf
+        for pos_i, idx in enumerate(indices):
             jmap = dict(base_jmap)
             for _, (solver, traj) in arm_plans.items():
                 if not traj:
@@ -1231,10 +1234,24 @@ class IKPlugin:
                 for n, v in zip(solver.joint_names, q):
                     jmap[n] = float(v)
             res = self._collision_checker.check(jmap)
-            if res.min_clearance_m < min_clear:
-                min_clear = res.min_clearance_m
-            if res.colliding:
-                return False, res.min_clearance_m, f"同步双臂轨迹第 {idx} 步{res.reason}"
+            c = res.min_clearance_m
+            if c < min_clear:
+                min_clear = c
+            end_clear = c
+            if pos_i == 0:
+                start_clear = c
+                if not res.colliding:
+                    escaped = True
+                continue
+            if not res.colliding:
+                escaped = True
+                continue
+            # 起点已在安全余量内（如重力下垂/转头导致第 0 步余量 -4mm）：允许不加深穿透的逃逸轨迹，禁止继续顶入或脱离后再撞
+            if start_clear is not None and start_clear < 0.0 and not escaped and c >= start_clear - 0.002:
+                continue
+            return False, c, f"同步双臂轨迹第 {idx} 步{res.reason}"
+        if start_clear is not None and start_clear < 0.0 and not (end_clear >= 0.0 or end_clear > start_clear + 0.002):
+            return False, end_clear, f"同步双臂轨迹未能脱离初始自碰撞余量（终点余量 {end_clear * 1000:.1f} mm）"
         return True, min_clear, ""
 
     @staticmethod
@@ -1688,13 +1705,30 @@ class IKPlugin:
         if checker is None or not trajectory:
             return True, math.inf, ""
         min_clear = math.inf
+        start_clear = None
+        escaped = False
+        end_clear = math.inf
         for step_idx, q in enumerate(trajectory):
             jmap = self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints)
             col = checker.check(jmap)
-            if col.min_clearance_m < min_clear:
-                min_clear = col.min_clearance_m
-            if col.colliding:
-                return False, col.min_clearance_m, f"第 {step_idx} 步{col.reason}"
+            c = col.min_clearance_m
+            if c < min_clear:
+                min_clear = c
+            end_clear = c
+            if step_idx == 0:
+                start_clear = c
+                if not col.colliding:
+                    escaped = True
+                continue
+            if not col.colliding:
+                escaped = True
+                continue
+            # 起点已在安全余量内（如重力下垂/转头导致第 0 步轻擦）：允许不加深穿透且向安全区退出的逃逸动作，避免死锁
+            if start_clear is not None and start_clear < 0.0 and not escaped and c >= start_clear - 0.002:
+                continue
+            return False, c, f"第 {step_idx} 步{col.reason}"
+        if start_clear is not None and start_clear < 0.0 and not (end_clear >= 0.0 or end_clear > start_clear + 0.002):
+            return False, end_clear, f"轨迹未能脱离初始自碰撞余量（终点余量 {end_clear * 1000:.1f} mm）"
         return True, min_clear, ""
 
     def _move_to_action(self, args: dict) -> dict:
