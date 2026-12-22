@@ -261,6 +261,9 @@ class SelfCollisionChecker:
                 links_with_col.add(lk)
 
         for j in self._joints:
+            # 父连杆已声明 URDF <collision> 基本几何体时直接使用其真实几何，不再叠加兜底骨架胶囊
+            if j.parent in links_with_col:
+                continue
             seg_len = float(np.linalg.norm(j.origin_p))
             if seg_len < 0.025:
                 continue

@@ -895,7 +895,7 @@ class IKPlugin:
             if not target_arm:
                 self._stream_eef_pose = None
                 self._last_stream_eef_seq = self._stream_eef_seq
-        return {"state": "running" if self._running else "idle", "interrupted": True}
+        return {"ok": True, "state": "running" if self._running else "idle", "interrupted": True}
 
     def _config(self, args: dict) -> dict:
         updated = {}
@@ -1993,6 +1993,9 @@ class IKPlugin:
                     rate_hz=self._rate_hz,
                     max_velocity=vel,
                     min_duration_s=DEFAULT_MIN_DURATION_S,
+                    initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
+                    lower_limits=solver.lower,
+                    upper_limits=solver.upper,
                 ))
                 planned_raw[arm_name] = (solver, arm_slice, waypoints, traj)
                 end_q = traj[-1] if traj else target_q
@@ -2453,10 +2456,12 @@ class IKPlugin:
                     self._last_reject_reason = "缺少实时关节状态（sensor/skeleton），拒绝下发未观测的关节指令"
             return None
 
-        # 用本机单调接收时钟判定观测新鲜度，避免跨机/周期时钟偏移导致误判，同时指令里仍透传生产者原始 obs_stamp_ms
-        max_obs_age_ms = int((self._descriptor.get("rate") or {}).get("max_obs_age_ms") or 0)
+        # 用本机单调接收时钟判定观测新鲜度，避免跨机/周期时钟偏移导致误判，同时指令里仍透传生产者原始 obs_stamp_ms；
+        # 若下游未声明 rate.max_obs_age_ms，回退至 rate.watchdog_ms（绝不静默关闭新鲜度门禁）。
+        rate_cfg = self._descriptor.get("rate") or {}
+        max_obs_age_ms = int(rate_cfg.get("max_obs_age_ms") or rate_cfg.get("watchdog_ms") or 0)
         obs_age_ms = int((time.monotonic() - live_recv_mono) * 1000.0) if live_recv_mono > 0.0 else 0
-        if max_obs_age_ms > 0 and live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms:
+        if max_obs_age_ms <= 0 or (live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms):
             acp_stale: list[tuple[str, dict]] = []
             with self._lock:
                 if self._queues:

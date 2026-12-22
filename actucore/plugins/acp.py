@@ -33,23 +33,23 @@ def post_acp(
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    payload = json.dumps(
-        {
-            "action_id": action_id,
-            "status": status,
-            "result": result,
-            "tool": tool,
-            "ts": time.time(),
-        },
-        allow_nan=False,
-    ).encode()
-    request = urllib.request.Request(
-        f"{url}/api/acp/complete",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     try:
+        payload = json.dumps(
+            {
+                "action_id": action_id,
+                "status": status,
+                "result": result,
+                "tool": tool,
+                "ts": time.time(),
+            },
+            allow_nan=False,
+        ).encode()
+        request = urllib.request.Request(
+            f"{url}/api/acp/complete",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(request, timeout=timeout_s, context=context) as resp:
             resp.read()
         log.info("%s ACP %s (%s): %s", tool, status, action_id, result.get("reason"))

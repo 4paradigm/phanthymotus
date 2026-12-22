@@ -125,3 +125,43 @@ def test_body_landmarks_returns_head_and_base():
     )
     assert isinstance(landmarks, dict)
     assert "head" in landmarks
+
+
+def test_urdf_collision_primitives_replace_fallback_capsules():
+    """Links declaring `<collision>` must use their declared primitive radius, not an extra fallback capsule."""
+    urdf = """<?xml version="1.0"?>
+    <robot name="prim_priority">
+      <link name="base_link"/>
+      <link name="torso_link">
+        <collision>
+          <origin xyz="0 0 0"/>
+          <geometry><sphere radius="0.05"/></geometry>
+        </collision>
+      </link>
+      <link name="l1"/><link name="l2"/><link name="l3"/>
+      <link name="tip_link">
+        <collision>
+          <origin xyz="0 0 0"/>
+          <geometry><sphere radius="0.02"/></geometry>
+        </collision>
+      </link>
+      <joint name="j0" type="fixed"><parent link="base_link"/><child link="torso_link"/><origin xyz="0 0 0"/></joint>
+      <joint name="j1" type="revolute"><parent link="torso_link"/><child link="l1"/><origin xyz="0 0.04 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="j2" type="revolute"><parent link="l1"/><child link="l2"/><origin xyz="0 0.04 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="j3" type="revolute"><parent link="l2"/><child link="l3"/><origin xyz="0 0.04 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="j4" type="fixed"><parent link="l3"/><child link="tip_link"/><origin xyz="0 0.08 0"/></joint>
+    </robot>
+    """
+    # torso_link(0,0,0) primitive radius 0.05 vs nearest non-adjacent capsule l3->tip_link(y=0.12..0.20, r=0.01):
+    # dist 0.12 - (0.05 + 0.01 + 0.01 margin) = 0.05 m.
+    # If fallback body radius (0.50 m!) had been added on torso_link->l1, clearance would be deeply negative.
+    checker = SelfCollisionChecker(
+        urdf,
+        arm_link_radius_m=0.01,
+        body_link_radius_m=0.50,
+        safety_margin_m=0.01,
+    )
+    assert "torso_link->l1" not in [c.label for c in checker._capsules]
+    res = checker.check({"j1": 0.0, "j2": 0.0, "j3": 0.0})
+    assert res.colliding is False
+    assert abs(res.min_clearance_m - 0.05) < 1e-4
