@@ -1097,3 +1097,94 @@ def test_runtime_config_preserves_driver_eef_profile_and_stop_motion_preserves_a
     assert stopped["state"] == "running"
     assert card._state.arm == "arm_l"
     assert card._state.profile.tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+
+
+def test_unknown_action_returns_error_dict():
+    """Unknown actions on armnavi must return an explicit error dict (matching ik), never None."""
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {"action": "does_not_exist"})
+    assert isinstance(res, dict)
+    assert res["state"] == "error"
+    assert "does_not_exist" in res["message"]
+
+
+def test_normalise_boxes_does_not_guess_units_from_small_pixel_bbox():
+    """A small pixel bbox near the origin `[0, 0, 1, 1]` must be divided by frame size,
+    not misread as normalized full-frame `[0, 0, 1, 1]`; explicit `bbox_units='norm'` is respected."""
+    card = ArmNaviPlugin({}, executor=None)
+    with card._obs_lock:
+        card._objects_frame = (640, 480)
+    payload = {
+        "objects": [
+            {"name": "tiny_pixel_box", "bbox": [0.0, 0.0, 1.0, 1.0]},
+            {"name": "explicit_norm_box", "bbox": [0.1, 0.2, 0.3, 0.4], "bbox_units": "norm"},
+        ]
+    }
+    card._normalise_boxes(payload)
+    assert payload["objects"][0]["bbox_norm"] == pytest.approx([0.0, 0.0, 1.0 / 640.0, 1.0 / 480.0])
+    assert payload["objects"][1]["bbox_norm"] == pytest.approx([0.1, 0.2, 0.3, 0.4])
+
+
+def test_unvalidated_dynamic_mount_surfaces_degraded_warning():
+    """A dynamic `vendor.mounts` entry declaring `accuracy_validated: false` must surface
+    an explicit warning in `info()['degraded']`."""
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "rate": {"expected_hz": 15, "max_hz": 30},
+        "limits": {
+            "lower": [-0.8, -0.8, -0.6, -1, -1, -1, -1],
+            "upper": [0.8, 0.8, 0.8, 1, 1, 1, 1],
+        },
+    }
+    cam_info = {
+        "/cam/depth": {
+            "topic": "/cam/depth",
+            "width": 640,
+            "height": 480,
+            "K": [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+            "vendor": {
+                "mounts": [
+                    {
+                        "schema": "motus.camera_mount/1",
+                        "mode": "dynamic",
+                        "length_unit": "m",
+                        "transform_direction": "body_from_camera",
+                        "parent_frame": "torso_link",
+                        "topic": "/cam/torso_mount",
+                        "accuracy_validated": False,
+                    }
+                ]
+            },
+        }
+    }
+    card = ArmNaviPlugin({}, executor=None)
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+    })
+    assert res["state"] == "running", res
+    degraded = card.dispatch("armnavi", {"action": "info"})["degraded"]
+    assert any("accuracy_validated=false" in msg for msg in degraded), degraded
+
+
+def test_actucore_config_yaml_armnavi_defaults_match_policy_config():
+    """Guard against drift between `actucore/config.yaml` and `armnavi.policy.Config`."""
+    import dataclasses
+    from pathlib import Path
+    import yaml
+    from plugins.armnavi.policy import Config as ArmNaviConfig
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    yaml_armnavi = data["plugins"]["armnavi"]
+    defaults = dataclasses.asdict(ArmNaviConfig())
+    mismatches = {}
+    for key, dc_val in defaults.items():
+        if key in yaml_armnavi and yaml_armnavi[key] != dc_val:
+            mismatches[key] = (yaml_armnavi[key], dc_val)
+    assert mismatches == {}, f"config.yaml drifted from policy.Config: {mismatches}"

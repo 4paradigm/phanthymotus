@@ -285,7 +285,7 @@ def extract_declared_extrinsics(declaration: dict | None) -> tuple[Extrinsics | 
         return None, str(exc)
 
 
-def _valid_mount_topic(mount, *, expected_parent_frame: str = "") -> str | None:
+def _valid_mount_info(mount, *, expected_parent_frame: str = "") -> tuple[str, bool | None] | None:
     if (
         not isinstance(mount, dict)
         or mount.get("schema") != "motus.camera_mount/1"
@@ -300,31 +300,42 @@ def _valid_mount_topic(mount, *, expected_parent_frame: str = "") -> str | None:
     parent = str(mount.get("parent_frame") or "").strip()
     if expected_parent_frame and parent and parent != expected_parent_frame:
         return None
-    return topic.strip()
+    validated = mount.get("accuracy_validated")
+    return topic.strip(), (validated if isinstance(validated, bool) else None)
 
 
-def body_mount_topic(declaration: dict | None, *, expected_parent_frame: str = "") -> str | None:
-    """Return dynamic/static `motus.camera_mount/1` topic compatible with `expected_parent_frame`.
+def body_mount_info(
+    declaration: dict | None,
+    *,
+    expected_parent_frame: str = "",
+) -> tuple[str | None, bool | None]:
+    """Return `(topic, accuracy_validated)` for a compatible `motus.camera_mount/1` declaration.
 
     Checks `vendor["body_mount"]` first (preserving existing base-navigation declarations),
     then searches optional `vendor["mounts"]` (list of additional `motus.camera_mount/1`
     declarations for other parent frames such as `torso_link` or `waist_yaw_link`).
     """
     if not isinstance(declaration, dict):
-        return None
+        return None, None
     vendor = declaration.get("vendor")
     if not isinstance(vendor, dict):
-        return None
-    direct = _valid_mount_topic(vendor.get("body_mount"), expected_parent_frame=expected_parent_frame)
-    if direct:
+        return None, None
+    direct = _valid_mount_info(vendor.get("body_mount"), expected_parent_frame=expected_parent_frame)
+    if direct is not None:
         return direct
     extra_mounts = vendor.get("mounts")
     if isinstance(extra_mounts, (list, tuple)):
         for candidate in extra_mounts:
-            matched = _valid_mount_topic(candidate, expected_parent_frame=expected_parent_frame)
-            if matched:
+            matched = _valid_mount_info(candidate, expected_parent_frame=expected_parent_frame)
+            if matched is not None:
                 return matched
-    return None
+    return None, None
+
+
+def body_mount_topic(declaration: dict | None, *, expected_parent_frame: str = "") -> str | None:
+    """Return dynamic/static `motus.camera_mount/1` topic compatible with `expected_parent_frame`."""
+    topic, _ = body_mount_info(declaration, expected_parent_frame=expected_parent_frame)
+    return topic
 
 
 def parse_body_mount_sample(sample: dict, *, expected_parent_frame: str = "") -> tuple[int, Extrinsics] | None:

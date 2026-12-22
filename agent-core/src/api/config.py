@@ -244,9 +244,9 @@ def _order_feedback_cycle(remaining, connections):
 
     # Pass 2: if a cycle still remains among `leftover` (e.g. `ik --control/joint-->
     # arm_servo` paired with `arm_servo --state/joint--> ik`), relax ONLY cyclic
-    # non-control feedback edges whose destination reaches the source over `control/*`
-    # edges. Non-control cycles (e.g. `tts <-> asr`) stay in `leftover` so the caller
-    # still reports genuinely broken cycles.
+    # `state/*` feedback edges whose destination reaches the source over `control/*`
+    # edges. Genuine mis-wired cycles (e.g. `a --data/json--> b + b --control/joint--> a`
+    # or `tts <-> asr`) stay in `leftover` so the caller still reports them.
     left_ids = {c.get('id') for c in leftover if c.get('id')}
     control_adj: dict[str, set[str]] = {}
     left_conns = []
@@ -256,13 +256,17 @@ def _order_feedback_cycle(remaining, connections):
             if str(conn.get('format') or '').startswith('control/'):
                 control_adj.setdefault(src, set()).add(dst)
             left_conns.append(conn)
-    pass2_conns = [
-        conn for conn in left_conns
-        if not (
-            not str(conn.get('format') or '').startswith('control/')
-            and _can_reach(conn['toCardId'], conn['fromCardId'], control_adj)
-        )
-    ]
+    pass2_conns = []
+    relaxed_feedback = []
+    for conn in left_conns:
+        fmt = str(conn.get('format') or '')
+        if fmt.startswith('state/') and _can_reach(conn['toCardId'], conn['fromCardId'], control_adj):
+            relaxed_feedback.append((conn['fromCardId'], conn['toCardId'], fmt))
+        else:
+            pass2_conns.append(conn)
+    if relaxed_feedback:
+        desc = ', '.join(f'{s} --{f}--> {d}' for s, d, f in relaxed_feedback)
+        print(f'[start-project] relaxed state/* feedback edge(s) to break control loop: {desc}')
     ordered2, leftover2 = _kahn(pass2_conns, leftover)
     return ordered + ordered2, leftover2
 
@@ -690,25 +694,7 @@ async def _do_start_project_impl():
               f'{", ".join(c.get("toolName", "?") for c in cyclic)}'
               ' — starting those last, input topics may not resolve')
         ordered = ordered + cyclic
-    # Only when the canvas uses `control/eef` (e.g. `armnavi` -> `ik`): start
-    # standalone cards (e.g. `eef_grasp`) before wired cards so their declared
-    # `eef_profile` is already in `resolved_info` when `armnavi`/`ik` start.
-    # Canvases without `control/eef` keep the exact dependency order unchanged.
-    has_control_eef = any(
-        str(conn.get('format') or '') == 'control/eef' for conn in connections
-    )
-    if has_control_eef:
-        wired_ids = {
-            cid
-            for conn in connections
-            for cid in (conn.get('fromCardId'), conn.get('toCardId'))
-            if cid
-        }
-        standalone_cards = [c for c in ordered if c.get('id') not in wired_ids]
-        wired_cards = [c for c in ordered if c.get('id') in wired_ids]
-        all_ordered = standalone_cards + wired_cards
-    else:
-        all_ordered = ordered
+    all_ordered = ordered
 
     # 广播启动开始
     await push_event({'type': 'project_start_begin', 'payload': {
@@ -1118,29 +1104,64 @@ async def _do_start_project_impl():
                 out[conn_topic] = decl
         return out
 
-    def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:
+    standalone_info_cache: dict[str, dict] = {}
+    wired_card_ids = {
+        cid
+        for conn in connections
+        for cid in (conn.get('fromCardId'), conn.get('toCardId'))
+        if cid
+    }
+
+    async def _probe_card_info(target_cid: str) -> dict:
+        if target_cid in resolved_info:
+            return resolved_info[target_cid]
+        if target_cid in standalone_info_cache:
+            return standalone_info_cache[target_cid]
+        target_card = next((c for c in cards if c.get('id') == target_cid), None)
+        if not target_card:
+            return {}
+        mcp_id = target_card.get('mcpId', '')
+        tool_name = target_card.get('toolName', '')
+        if not mcp_id or not tool_name:
+            return {}
+        try:
+            info_res = await mcp_call_tool(
+                mcp_id,
+                MCPCallRequest(tool=tool_name, arguments={
+                    'action': 'info', 'instance_id': target_cid,
+                }),
+                timeout_s=5.0,
+            )
+            data = payload_of(info_res) or {}
+        except Exception:
+            data = {}
+        standalone_info_cache[target_cid] = data if isinstance(data, dict) else {}
+        return standalone_info_cache[target_cid]
+
+    async def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:
         """End-effector profile (`motus.eef_profile/1`) declared by an upstream or peer hand card.
 
         Returns `(profile, error)`.
         1. Direct inbound connections take priority.
-        2. For cards participating in a `control/eef` link (e.g. `armnavi` or `ik`),
-           use the `eef_profile` declared by a standalone hand/gripper card already
-           started on the canvas (standalone cards are ordered before wired cards).
-           If multiple standalone cards declare conflicting `eef_profile`s that
-           cannot be attributed unambiguously, fail closed instead of silently
-           falling back to a default preset.
+        2. Direct outbound `control/grasp` connections take priority next.
+        3. For cards participating in a `control/eef` link (e.g. `armnavi` or `ik`),
+           inspect already-resolved cards and standalone (unwired) cards' `info()`
+           without changing canvas start order. If multiple cards declare different
+           `eef_profile`s, merge ONLY when each profile explicitly declares its own
+           arm (`eef_profile.arms` or `eef_profile.arm`/`side`); otherwise fail closed.
         """
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
             prof = (resolved_info.get(conn.get('fromCardId')) or {}).get('eef_profile')
             if isinstance(prof, dict) and prof:
                 return prof, ''
         # Direct outbound `control/grasp` wire (e.g. `armnavi --control/grasp--> eef_grasp`):
-        # when the hand card already started (feedback cycle relaxed), read its profile directly.
         for conn in [
             c for c in connections
             if c.get('fromCardId') == card_id and str(c.get('format') or '') == 'control/grasp'
         ]:
-            prof = (resolved_info.get(conn.get('toCardId')) or {}).get('eef_profile')
+            target_cid = conn.get('toCardId', '')
+            info_data = await _probe_card_info(target_cid) if target_cid else {}
+            prof = info_data.get('eef_profile') if isinstance(info_data, dict) else None
             if isinstance(prof, dict) and prof:
                 return prof, ''
         uses_eef = any(
@@ -1150,11 +1171,29 @@ async def _do_start_project_impl():
         )
         if not uses_eef:
             return {}, ''
-        found = [
-            (cid, info.get('eef_profile'))
-            for cid, info in resolved_info.items()
-            if cid != card_id and isinstance((info or {}).get('eef_profile'), dict) and info.get('eef_profile')
-        ]
+
+        # Probe any not-yet-started standalone cards (or `control/grasp` hand cards) lazily
+        # so `eef_profile` discovery is independent of canvas layout order without reordering
+        # unrelated cards.
+        grasp_targets = {
+            c.get('toCardId') for c in connections
+            if str(c.get('format') or '') == 'control/grasp' and c.get('toCardId')
+        }
+        for c in cards:
+            cid = c.get('id', '')
+            if cid and cid != card_id and (cid not in wired_card_ids or cid in grasp_targets) and cid not in resolved_info:
+                await _probe_card_info(cid)
+
+        seen_cids: set[str] = set()
+        found: list[tuple[str, dict]] = []
+        for source_map in (resolved_info, standalone_info_cache):
+            for cid, info in source_map.items():
+                if cid == card_id or cid in seen_cids:
+                    continue
+                prof = (info or {}).get('eef_profile')
+                if isinstance(prof, dict) and prof:
+                    seen_cids.add(cid)
+                    found.append((cid, prof))
         if not found:
             return {}, ''
         if len(found) == 1:
@@ -1164,10 +1203,9 @@ async def _do_start_project_impl():
         if all(prof == first_prof for _, prof in found[1:]):
             return first_prof, ''
 
-        # Bimanual support: if multiple standalone hand cards each declare a distinct
-        # arm (via `eef_profile.arms`, `eef_profile.arm`/`side`, card info `arm`/`side`,
-        # or `toolName` left/right suffix/prefix), merge them into one unified
-        # `motus.eef_profile/1` with an `arms` map instead of aborting the canvas.
+        # Bimanual support: merge multiple profiles ONLY when each profile explicitly
+        # declares its arm via `motus.eef_profile/1` (`arms` map or `arm`/`side` field).
+        # Never guess arm assignment from tool names in Agent Core.
         def _norm_arm_key(raw_val) -> str:
             s = str(raw_val or '').strip().lower()
             if s in ('left', 'l', 'arm_l', 'left_arm', 'hand_l', 'left_hand'):
@@ -1176,19 +1214,9 @@ async def _do_start_project_impl():
                 return 'arm_r'
             return str(raw_val).strip() if s else ''
 
-        def _arm_key_from_tool_name(tool_name: str) -> str:
-            low = str(tool_name or '').strip().lower()
-            if low.endswith(('_l', '_left', '-l', '-left')) or low.startswith(('left_', 'left-')):
-                return 'arm_l'
-            if low.endswith(('_r', '_right', '-r', '-right')) or low.startswith(('right_', 'right-')):
-                return 'arm_r'
-            return ''
-
         merged_arms: dict[str, dict] = {}
         bimanual_ok = True
         for cid, prof in found:
-            card_info = resolved_info.get(cid) or {}
-            tool_name = next((c.get('toolName', '') for c in cards if c.get('id') == cid), '')
             raw_arms = prof.get('arms') if isinstance(prof.get('arms'), dict) else {}
             if raw_arms:
                 for ak, a_prof in raw_arms.items():
@@ -1201,11 +1229,7 @@ async def _do_start_project_impl():
                 if not bimanual_ok:
                     break
                 continue
-            arm_key = (
-                _norm_arm_key(prof.get('arm') or prof.get('side'))
-                or _norm_arm_key(card_info.get('arm') or card_info.get('side'))
-                or _arm_key_from_tool_name(tool_name)
-            )
+            arm_key = _norm_arm_key(prof.get('arm') or prof.get('side'))
             if not arm_key or arm_key in merged_arms:
                 bimanual_ok = False
                 break
@@ -1222,7 +1246,7 @@ async def _do_start_project_impl():
         ]
         return {}, (
             f'画布上存在多个末端抓取卡（{", ".join(names)}）声明了不同的 eef_profile，'
-            '无法自动确定应分配给哪张控制卡（请仅保留一个、声明各自的 arm/side，或显式指定 profile）'
+            '无法自动确定应分配给哪张控制卡（请仅保留一个、在 eef_profile 中显式声明各自的 arm/arms，或连线指定）'
         )
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
@@ -1361,7 +1385,7 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
-        eef_profile, eef_profile_error = _canvas_eef_profile(card.get('id', ''))
+        eef_profile, eef_profile_error = await _canvas_eef_profile(card.get('id', ''))
         if eef_profile_error:
             tool_name = card.get('toolName', '')
             print(f'[start-project] {tool_name}: {eef_profile_error}')

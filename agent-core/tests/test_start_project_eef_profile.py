@@ -560,3 +560,133 @@ def test_start_project_wired_armnavi_eef_grasp_feedback_loop(monkeypatch):
     assert '/tianyi/eef_grasp/state' in starts[ARMNAVI]['input_topics']
     assert starts[ARMNAVI]['eef_profile'] == EEF_PROFILE
     assert starts[IK]['eef_profile'] == EEF_PROFILE
+
+
+def test_start_project_vla_control_eef_canvas_does_not_hoist_standalone_cards(monkeypatch):
+    """Existing `vla --control/eef--> servo_eef` canvases keep their exact dependency
+    start order without hoisting unrelated standalone cards like `tts` ahead of cameras."""
+    start_order = []
+    VLA, TTS = 'card-vla', 'card-tts'
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            start_order.append(cid)
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            if cid == CAM:
+                return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/cam/rgb', 'format': 'image/jpeg'}]}}
+            if cid == VLA:
+                return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/actucore/vla/cmd', 'format': 'control/eef'}]}}
+            if cid == SERVO:
+                return {'code': 200, 'data': {'state': 'idle', 'control_interface': {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}}}
+            return {'code': 200, 'data': {'state': 'idle', 'topic_out': []}}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(CAM, 'camera'),
+            _card(VLA, 'vla'),
+            _card(SERVO, 'servo_eef'),
+            _card(TTS, 'tts'),
+        ],
+        'connections': [
+            _conn(CAM, VLA, 'image/jpeg', '/cam/rgb'),
+            _conn(VLA, SERVO, 'control/eef', '/actucore/vla/cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    assert start_order.index(CAM) < start_order.index(TTS)
+
+
+def test_start_project_does_not_guess_bimanual_arms_from_tool_names(monkeypatch):
+    """Two standalone hand cards named `hand_l` / `hand_r` that omit explicit `arm`/`arms`
+    inside `eef_profile` must fail closed instead of guessing from tool names."""
+    HAND_L, HAND_R = 'card-hand-l', 'card-hand-r'
+    OTHER_PROFILE = {**EEF_PROFILE, 'name': 'other_gripper', 'approach_mode': 'top_down'}
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'idle', 'topic_out': []}
+            if cid == HAND_L:
+                data['eef_profile'] = EEF_PROFILE
+            elif cid == HAND_R:
+                data['eef_profile'] = OTHER_PROFILE
+            elif cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'arm_servo'),
+            _card(HAND_L, 'hand_l'),
+            _card(HAND_R, 'hand_r'),
+        ],
+        'connections': [
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is False

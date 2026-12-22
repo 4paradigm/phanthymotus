@@ -75,16 +75,20 @@ driver: eef_grasp (独立末端抓取卡，屏蔽灵巧手 / 二指夹爪 / 吸�
 2. **`vendor.body_mount`（`motus.camera_mount/1` 实时/静态话题）**：兼容 Kuavo/G1 等头部带运动学外参发布的相机驱动。
 3. **卡片配置 `camera_extrinsics` 兜底**：允许在调试阶段手动填写，但会在 `info().degraded` 中明示。
 
-## 四、标准五步抓取编排
+## 四、标准抓取编排（一键 `pick` 与五步原语）
 
-1. `armnavi.approach(target="cup#white")`：3D 多帧确认目标 → 先抬升至安全过渡高度（防横扫桌面）→ 视觉伺服抵近到 `standoff_m` 预抓取位 → ACP 回调返回 `handoff`。
-2. `eef_grasp.prepare_grasp(handoff=...)`：末端执行器驱动张开或摆好预抓手型，并按具体手/夹爪几何返回 `align_and_insert` 推进与偏移参数。
-3. `armnavi.align_and_insert(insert_depth_m=..., offset_tcp=...)`：可选做近距横向微调（进入眼在手上深度盲区时自动平滑跳过视觉修正），应用末端驱动计算的 `offset_tcp`/`rot_tcp`，低速沿 `+Z_tcp` 推进进入抓取区。
-4. `eef_grasp.grasp(handoff=...)` / `eef_grasp.hold(...)`：由具体末端驱动执行触觉停、电流停、位置反馈停或力控夹紧保持。
-5. `armnavi.retreat(direction="up", distance_m=...)`：保持抓握姿态安全垂直抬升或沿轴后撤，到位后调用 `eef_grasp.release()` 释放。
+- **一键抓取（推荐）**：将 `armnavi` 的 `control/grasp` 与 `eef_grasp` 的 `state/grasp` 互连（`motus.grasp/1`），直接调用 `armnavi.pick(target="bottle")` 即可自动完成 `approach → prepare_grasp → align_and_insert → grasp → retreat` 全流程，无需大模型逐拍微操。
+- **分步原语（手动调试或无 `control/grasp` 连线时）**：
+  1. `armnavi.approach(target="cup#white")`：3D 多帧确认目标 → 结合深度自动桌面检测与障碍物绕行先抬升至安全过渡高度 → 视觉伺服抵近到 `standoff_m` 预抓取位 → ACP 回调返回 `handoff`。
+  2. `eef_grasp.prepare_grasp(handoff=...)`：末端执行器驱动张开或摆好预抓手型，并按具体手/夹爪几何返回 `align_and_insert` 推进与偏移参数。
+  3. `armnavi.align_and_insert(insert_depth_m=..., offset_tcp=...)`：应用末端驱动计算的 `offset_tcp`/`rot_tcp`，低速沿 `+Z_tcp` 推进进入抓取区。
+  4. `eef_grasp.grasp(handoff=...)` / `eef_grasp.hold(...)`：由具体末端驱动执行触觉停、电流停、位置反馈停或力控夹紧保持。
+  5. `armnavi.retreat(direction="up", distance_m=...)`：保持抓握姿态安全垂直抬升或沿轴后撤，到位后调用 `eef_grasp.release()` 释放。
 
-## 五、真机验证前检查清单
+## 五、安全阈值来源说明与真机验证前检查清单
 
-- 先在下游 `servo` 卡片开启 `dry_run: true`，核对 `armnavi` 调试画面 `/actucore/armnavi/view` 中投影的 `OBJ` 与 `TCP_GOAL` 是否与实际物体对齐（最直接的手眼外参校验方式）。
-- 核对 `min_table_z_m` 与 `eef_profile.tcp_offset` / `finger_length_m` 是否与真实桌面高度和手部实测尺寸一致。
+- **已实测依据**：`max_obs_age_ms = 1500` 基于 Tianyi 2.0 Jetson (`10.100.129.72`) 实测速率（VOP ~4.3 Hz、depth ~8 Hz、`torso_mount` ~11.5 Hz、joints ~27 Hz）设定。
+- **工程保守估算（`estimated`，待真机实测标定）**：`max_linear_speed_m_s=0.12`、`insert_speed_m_s=0.06`、`retreat_speed_m_s=0.12`、`pos_tolerance_m=0.015`、`rot_tolerance_rad=0.08`、`settle_s=0.20`、`min_table_z_m=0.02`、`table_margin_m=0.02`、`obstacle_margin_m=0.03`、`stuck_timeout_s=5.0`、`stuck_min_progress_m=0.005`（速度类上限均会被下游驱动 `descriptor.limits.max_velocity` 进一步夹紧）。
+- 先在下游 `arm_servo` 卡片开启 `dry_run: true`，核对 `armnavi` 调试画面 `/actucore/armnavi/view` 中投影的 `OBJ`、`TCP_GOAL`、青色桌面沿与橙色障碍物圆是否与实际对齐。
+- 若相机动态外参声明 `accuracy_validated: false`，`armnavi.info()["degraded"]` 会给出显式告警，务必先低速验证。
 - 首次真机联调建议将 `max_linear_speed_m_s` 降至 `0.08 m/s`、`insert_speed_m_s` 降至 `0.03 m/s`，并确保急停/打断钩子（`stop_motion` + `ik.interrupt`）可用。

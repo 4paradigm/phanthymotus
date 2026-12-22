@@ -201,3 +201,19 @@ def test_feedback_cycle_with_servo_feedback_still_starts_ik_before_arm_servo():
     names = [c['toolName'] for c in ordered]
     assert names.index('ik') < names.index('armnavi')
     assert names.index('ik') < names.index('arm_servo')
+
+
+def test_pass2_does_not_swallow_non_state_cycle():
+    """A genuinely mis-wired non-`state/*` edge paired with `control/*` must still be
+    reported in `cyclic` rather than silently relaxed."""
+    cards = [
+        card('a', 'vop'),
+        card('b', 'ik'),
+    ]
+    conns = [
+        {**conn('a', 'b', '/cam/objects'), 'format': 'data/json'},
+        {**conn('b', 'a', '/actucore/ik/cmd'), 'format': 'control/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert ordered == []
+    assert {c['id'] for c in cyclic} == {'a', 'b'}

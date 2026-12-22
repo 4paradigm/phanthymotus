@@ -520,7 +520,7 @@ class ArmNaviPlugin:
             return self._info()
         if action == "config":
             return self._config_action(args or {})
-        return None
+        return self._error(f"未知动作：{action!r}")
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -726,12 +726,19 @@ class ArmNaviPlugin:
                 extrinsics = decl_extr2
 
         if extrinsics is None:
-            mount_topic = (
-                camera_mod.body_mount_topic(primary_decl, expected_parent_frame=expected_frame)
-                or camera_mod.body_mount_topic(objects_decl, expected_parent_frame=expected_frame)
+            mount_topic, mount_validated = camera_mod.body_mount_info(
+                primary_decl, expected_parent_frame=expected_frame
             )
+            if not mount_topic:
+                mount_topic, mount_validated = camera_mod.body_mount_info(
+                    objects_decl, expected_parent_frame=expected_frame
+                )
             if mount_topic:
                 dynamic_topic = mount_topic
+                if mount_validated is False:
+                    notes.append(
+                        f"动态相机外参 {mount_topic} 声明 accuracy_validated=false（尚未完成真机全位姿标定校验，请低速验证投影对齐）"
+                    )
 
         if extrinsics is None and not dynamic_topic:
             cfg_extr = self._cfg.get("camera_extrinsics")
@@ -790,6 +797,7 @@ class ArmNaviPlugin:
                 w, h = int(self._intrinsics.width), int(self._intrinsics.height)
             if not (w and h) and self._depth_map is not None:
                 h, w = int(self._depth_map.shape[0]), int(self._depth_map.shape[1])
+        payload_units = str((payload or {}).get("bbox_units") or "").strip().lower()
         for obj in objects:
             if not isinstance(obj, dict) or obj.get("bbox_norm"):
                 continue
@@ -802,7 +810,8 @@ class ArmNaviPlugin:
                 continue
             if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
                 continue
-            if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.05:
+            units = str(obj.get("bbox_units") or payload_units).strip().lower()
+            if units in ("norm", "normalized"):
                 obj["bbox_norm"] = [
                     max(0.0, min(1.0, x1)),
                     max(0.0, min(1.0, y1)),
@@ -810,6 +819,8 @@ class ArmNaviPlugin:
                     max(0.0, min(1.0, y2)),
                 ]
             elif w > 0 and h > 0:
+                # VOP `bbox` contract is pixel coordinates `[x1, y1, x2, y2]` whenever
+                # frame dimensions are known; never guess units from numeric magnitude.
                 obj["bbox_norm"] = [
                     max(0.0, min(1.0, x1 / w)),
                     max(0.0, min(1.0, y1 / h)),

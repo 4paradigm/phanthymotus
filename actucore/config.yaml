@@ -462,7 +462,7 @@ plugins:
     min_confidence: 0.35
     sustain_confidence: 0.15
     gate_radius_m: 0.15
-    max_coast_s: 1.0
+    max_coast_s: 1.5
     acquire_timeout_s: 8.0
     stuck_timeout_s: 5.0
     max_obs_age_ms: 1500

@@ -74,35 +74,35 @@ class Config:
     Defaults below are conservative engineering estimates (pending real-machine tuning).
     """
 
-    # Motion speed & tapering
-    max_linear_speed_m_s: float = 0.12
-    max_angular_speed_rad_s: float = 0.65
-    insert_speed_m_s: float = 0.06
-    retreat_speed_m_s: float = 0.12
-    slow_distance_m: float = 0.12
-    min_linear_speed_m_s: float = 0.02
+    # Motion speed & tapering (all conservative engineering estimates, clamped by downstream descriptor)
+    max_linear_speed_m_s: float = 0.12     # estimated: 12 cm/s visual approach cap
+    max_angular_speed_rad_s: float = 0.65  # estimated: ~37 deg/s wrist reorientation cap
+    insert_speed_m_s: float = 0.06         # estimated: 6 cm/s final contact-zone insertion cap
+    retreat_speed_m_s: float = 0.12        # estimated: 12 cm/s post-grasp lift/retreat cap
+    slow_distance_m: float = 0.12          # estimated: linear taper zone before arrival
+    min_linear_speed_m_s: float = 0.02     # estimated: minimum crawl speed near goal
 
-    # Safe transit arc above tabletop before horizontal translation
+    # Safe transit arc above tabletop before horizontal translation (estimated)
     transit_clearance_m: float = 0.06
     transit_trigger_xy_m: float = 0.12
     transit_exit_xy_m: float = 0.04
     transit_z_tol_m: float = 0.02
 
-    # Arrival tolerances (checked on LIVE measured TCP pose, never commanded pose)
+    # Arrival tolerances (estimated; checked on LIVE measured TCP pose, never commanded pose)
     pos_tolerance_m: float = 0.015
     rot_tolerance_rad: float = 0.08
     settle_s: float = 0.20
 
-    # Command anchor re-sync threshold against live measured TCP pose
+    # Command anchor re-sync threshold against live measured TCP pose (estimated)
     reanchor_pos_m: float = 0.06
     reanchor_rot_rad: float = 0.35
 
-    # Safety guards (base_link / torso_link coordinates)
-    min_table_z_m: float = 0.02
+    # Safety guards (base_link / torso_link coordinates; all margins estimated pending machine tuning)
+    min_table_z_m: float = 0.02            # estimated floor fallback when auto_table_avoidance has no depth plane
     auto_table_avoidance: bool = True
     obstacle_avoidance: bool = True
-    table_margin_m: float = 0.02
-    obstacle_margin_m: float = 0.03
+    table_margin_m: float = 0.02           # estimated 2 cm vertical/front clearance above/before detected table
+    obstacle_margin_m: float = 0.03        # estimated 3 cm radial clearance around clustered obstacles
     workspace_lower: tuple[float, float, float] = (-1.2, -1.2, -0.4)
     workspace_upper: tuple[float, float, float] = (1.2, 1.2, 1.5)
     max_reach_m: float = 0.0  # 0 = disabled; adopted from ik workspace if declared
@@ -117,12 +117,12 @@ class Config:
     # head torso_mount ~11.5 Hz, joint feedback ~27 Hz -> 1500 ms accommodates
     # 2x-3x missed VOP frames without false blind dropouts while `max_eef_age_ms`
     # stays tight (500 ms, clamped toward driver rate).
-    max_obs_age_ms: int = 1500
-    max_eef_age_ms: int = 500
-    acquire_timeout_s: float = 8.0
-    stuck_timeout_s: float = 5.0
-    stuck_min_progress_m: float = 0.005
-    stuck_min_progress_rad: float = 0.02
+    max_obs_age_ms: int = 1500             # measured basis: Tianyi 2.0 VOP/depth/mount cadence
+    max_eef_age_ms: int = 500              # estimated (clamped toward driver watchdog)
+    acquire_timeout_s: float = 8.0         # estimated
+    stuck_timeout_s: float = 5.0           # estimated
+    stuck_min_progress_m: float = 0.005    # estimated
+    stuck_min_progress_rad: float = 0.02   # estimated
 
     # Tracking parameters
     min_confidence: float = 0.35
