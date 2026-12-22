@@ -201,6 +201,13 @@ class BuildResult:
     # the build's identity, not a detail of it: one job can produce two
     # perception images, and only this tells them apart.
     variant: str = ""
+    # Git tree hash of the source this image was built from. Two runs of the
+    # same PR get different merge commits (a fresh `git merge` each time) but
+    # the same tree when nothing changed, which is what makes a build reusable.
+    source_tree: str = ""
+    # Set when this result was taken from an earlier identical build rather
+    # than built in this job: the id of the job that built it.
+    reused_from: str = ""
     # Wall clock for the whole script invocation, None while still building.
     # Recorded because "was it slow or was it stuck?" is the first question
     # asked of a long build, and reading it off log timestamps is tedious.
@@ -254,6 +261,15 @@ class TestResult:
     # a failing suite.
     timeout_kind: str = ""
     skip_reason: str = ""
+    # Failing ids that fail on the base branch too, from re-running the same
+    # paths there. A red that main already has is not this PR's finding; the
+    # local reviews always made that check by hand.
+    preexisting_ids: list[str] = field(default_factory=list)
+    # Failing ids that passed when re-run alone on the PR's code — flaky.
+    flaky_ids: list[str] = field(default_factory=list)
+    # Extra deterministic checks run alongside (driver suites: the repo's
+    # scripts/check_service_yml.py), as "name: ok" / "name: FAILED …" lines.
+    checks: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         return f"{self.component} tests"
@@ -404,9 +420,9 @@ def normalize_jp_version(raw: str) -> str | None:
 def parse_trigger_command(comment_body: str) -> dict | None:
     """Parse a `/request_bot_review` command out of a comment body.
 
-    Returns {"skip_build", "build_only", "skip_tests", "force", "force_targets",
-    "perception_variants", "help"}, or None when the comment does not contain
-    the trigger.
+    Returns {"skip_build", "build_only", "skip_tests", "review", "force",
+    "force_targets", "perception_variants", "help"}, or None when the comment
+    does not contain the trigger.
     """
     if not comment_body:
         return None
@@ -423,6 +439,7 @@ def parse_trigger_command(comment_body: str) -> dict | None:
             "skip_build": False,
             "build_only": False,
             "skip_tests": False,
+            "review": False,
             "force": False,
             "force_targets": [],
             "perception_variants": [],
@@ -437,6 +454,10 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 result["build_only"] = True
             elif lowered == "skip-tests":
                 result["skip_tests"] = True
+            elif lowered in ("review", "--review", "-r"):
+                # Run the tests and the LLM review too. Without it the job only
+                # builds (see trigger.create_job_from_comment).
+                result["review"] = True
             elif lowered in ("force", "--force", "-f"):
                 # Re-review a commit that was already reviewed.
                 result["force"] = True

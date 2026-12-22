@@ -17,6 +17,13 @@ Repeat-trigger policy, keyed on the commit rather than the PR:
   timed out, or errored) → allowed. Those delivered nothing, so refusing would
   leave the commit permanently un-reviewable.
 - **`/request_bot_review force`** → re-review regardless.
+- **Build first, review on request.** A bare trigger builds; `review` adds the
+  tests and the LLM review (`REVIEW_BY_DEFAULT` flips that).
+- **`review` never needs `force`.** Reviews are requested by hand, so asking
+  for one is the decision to run it — on a commit that was already reviewed
+  too. Only a job already in flight for the same commit stops it. The
+  "already done" skip now guards only repeated bare (build) triggers, and
+  identical builds are reused rather than rebuilt anyway.
 
 The check reads SQLite, not the in-memory queue, because the queue is empty
 after a restart and would let a completed review be redone unnoticed.
@@ -53,6 +60,14 @@ async def create_job_from_comment(
 
     Returns the enqueued job, or None if the comment was ignored or skipped.
     """
+    # The agent's own comments quote the command — the skip notice, the test
+    # results footer, and the build-only "next step" comment, which carries
+    # `/request_bot_review review` on a line of its own and so parses as a real
+    # trigger. It posts under the same account people use, so the account
+    # cannot tell them apart; the marker can. Without this, every build-only
+    # job requested its own review.
+    if comments.BOT_MARKER in (comment_body or ""):
+        return None
     trigger = parse_trigger_command(comment_body)
     if trigger is None:
         return None
@@ -79,6 +94,15 @@ async def create_job_from_comment(
         return None
 
     if pr_info.get("state") != "open":
+        # Said on the PR: silently ignoring it left the requester waiting for
+        # an eyes reaction that never came (#806 after it merged).
+        try:
+            await github_client.add_reaction(repo_full_name, comment_id, "confused")
+            await github_client.post_comment(
+                repo_full_name, pr_number,
+                comments.format_skipped_not_open(pr_info.get("merged_at") is not None))
+        except Exception as e:
+            logger.warning(f"Failed to post not-open notice: {e}")
         logger.info(f"Skipping {repo_full_name}#{pr_number}: PR is not open")
         return None
 
@@ -88,9 +112,14 @@ async def create_job_from_comment(
     # tell the comment was seen.
     await github_client.add_reaction(repo_full_name, comment_id, "eyes")
 
+    # `skip-build` has only ever meant "just review", so it asks for a review.
+    wants_review = (trigger["review"] or trigger["skip_build"]
+                    or config.review_by_default) and not trigger["build_only"]
+
     if not trigger["force"]:
         skip = await _should_skip(
-            repo_full_name, pr_number, head_sha, job_queue, store
+            repo_full_name, pr_number, head_sha, job_queue, store,
+            wants_review=wants_review,
         )
         if skip is not None:
             logger.info(
@@ -117,8 +146,10 @@ async def create_job_from_comment(
         requester=requester,
         source=source,
         skip_build=trigger["skip_build"],
-        build_only=trigger["build_only"],
-        skip_tests=trigger["skip_tests"],
+        build_only=not wants_review,
+        # Tests belong to the review: a build-only trigger is an author
+        # iterating, and the suites are review context.
+        skip_tests=trigger["skip_tests"] or not wants_review,
         force_targets=trigger["force_targets"],
         perception_variants=trigger["perception_variants"],
     )
@@ -153,7 +184,8 @@ async def create_job_from_comment(
 
 
 async def _should_skip(
-    repo: str, pr_number: int, head_sha: str, job_queue, store
+    repo: str, pr_number: int, head_sha: str, job_queue, store,
+    wants_review: bool = True,
 ) -> tuple[str, str] | None:
     """Decide whether to skip this trigger. Returns (reason, comment) or None.
 
@@ -189,6 +221,9 @@ async def _should_skip(
     # cancelled, timed out, or errored delivered nothing, so re-triggering is
     # the right response — otherwise a restart or an infrastructure failure
     # would leave that commit permanently un-reviewable.
+    if wants_review:
+        # An explicit `review` is the decision to run one; no `force` needed.
+        return None
     conclusive = [j for j in prior if j["status"] in CONCLUSIVE_STATUSES]
     if not conclusive:
         logger.info(

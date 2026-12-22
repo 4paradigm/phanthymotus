@@ -1168,6 +1168,7 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
 # the xiaoyou one, plus curated polyphone, toponym, AI, new-energy, unit, math
 # symbol and tech-brand fixes - 2283 Chinese readings, 18898 English overrides,
 # 850 entries, 176 units with 132 aliases.
+# That copy is no longer read: the frontend takes KOKORO_TRT_LEXICON, below.
 KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
 KOKORO_TRT_ARCHIVES = {
     "phanthyvoice-multi": {
@@ -1224,6 +1225,42 @@ def ensure_kokoro_trt_model(engine: str, model_dir: str, progress_cb=None,
                             f"{KOKORO_TRT_MODEL_BASE}/{entry['archive']}", entry,
                             progress_cb=progress_cb, stage_cb=stage_cb)
     return target
+
+
+# The pronunciation lexicon the Kokoro frontend reads, pinned on its own rather
+# than taken from the archive above. Two reasons. The lexicon changes weekly and
+# the plans do not: inside the archive every lexicon fix was a ~320 MB re-download
+# per robot and six re-uploads, and the six archives had drifted (jp61/jp511 still
+# carry v13, dos70 v17). And the lexicon and plugins/kokoro_trt_frontend.py have
+# to move together — v18's 4,213 terms scan at 67 ms a pass under the previous
+# frontend's regex and 0.3 ms under its trie, and v18's `jieba_phrases` are read
+# by nothing older — so the pin belongs in the same commit as the frontend.
+#
+# One file shared by every engine and platform line: it is text-side only, and
+# lanxijiang publishes one lexicon for both phanthyvoice-multi and -zh-en. It
+# lands in `<model_dir>/lexicon/`, beside the archive's `<family>/` directory and
+# never inside it, so the archive's staging replace cannot take it along.
+#
+# The file name carries the version, on COS and on disk alike, so a bump is a new
+# file beside the old one rather than an in-place replace under a running reader.
+#
+# lanxijiang/Kokoro-Multi-TRT-JP61 v18_20261215/frontend_lexicon.json, re-hosted;
+# verified by downloading the uploaded object back and hashing that copy.
+KOKORO_TRT_LEXICON = {
+    "frontend_lexicon-v18-20261215.json": {
+        "size": 1547768,
+        "sha256": "b155f99a1da8e5ec53d4dc8a3c773f652d8becb88c7310645533485b74cf716e",
+    },
+}
+
+
+def ensure_kokoro_trt_lexicon(model_dir: str, progress_cb=None) -> str:
+    """Ensure the pinned Kokoro frontend lexicon; return the file's path."""
+    target = os.path.join(require_models_subpath(model_dir), "lexicon")
+    paths = ensure_verified_bundle("kokoro-trt/lexicon", target, KOKORO_TRT_MODEL_BASE,
+                                   KOKORO_TRT_LEXICON, progress_cb=progress_cb)
+    (path,) = paths.values()
+    return path
 
 
 # The Thai TTS voice: an ONNX export of VIZINTZOR/MMS-TTS-THAI-MALE-NARRATOR,

@@ -183,6 +183,145 @@ the review is posted either way.
 - A suite reported as "could not be run" is an agent-side problem. Say nothing
   about it; it is not a fact about this PR.
 
+## Merge bar: lean, root-cause, layered
+
+Five standards every PR must meet before it can merge. A violation of any of
+them is a finding under **Issues**, not a suggestion — name the `file:line` and
+say what to delete or move.
+
+### 1. Lean: no redundant, dead or unrelated code
+
+The diff should contain what the change needs and nothing else. Flag:
+
+- **Dead code** — functions, branches, parameters, config keys, formats or ports
+  that nothing in this PR (or on `main`) calls, reads or wires. A parser for an
+  input no card produces, a format string registered but never declared by any
+  driver, a parameter that every caller leaves at its default. "Might be useful
+  later" is not a reason to merge it.
+- **Redundancy** — a second implementation of something the repo already has
+  (search before accepting a new helper), two code paths doing the same job, a
+  value cached in two places, copy-pasted blocks that differ by a constant.
+- **Unrelated changes** — reformatting, renames, drive-by refactors or fixes
+  outside the PR's stated purpose. Ask for them to go in their own PR.
+- **Leftovers** — debug prints, commented-out code, TODOs with no owner, test
+  fixtures nothing uses.
+
+Prefer the smaller diff. If the same behaviour can be had by deleting code
+rather than adding it, say so.
+
+### 2. Fix the cause, not the symptom — no "flying wires"
+
+A fix must sit where the problem is, not where it happened to show up. Flag
+patches that make one symptom go away by bypassing the system's normal path:
+
+- special-casing one device, robot or vendor name inside shared code
+  (`if "tianyi" in name`, a whitelist of vendor strings) instead of fixing the
+  contract or the device's declaration;
+- a component reaching around the normal channel — calling another card's MCP
+  tool directly, publishing on another component's topic, hard-coding a topic
+  or port that should come from the canvas / descriptor, reading or writing
+  another object's private attributes (`other._lock`, `plugin._state`);
+- a hard-coded constant, sleep, retry or try/except that hides a race or a wrong
+  value rather than removing it;
+- a flag or mode added so the new path can skip a check the old path relies on.
+
+When you flag one, say where the real fix belongs (which file, which contract,
+which layer). If the PR description names a symptom, check that the diff
+addresses its cause.
+
+### 3. Do not break the layer architecture
+
+The four layers and what each may do:
+
+| Layer | Owns | Must not |
+|-------|------|----------|
+| **Driver** (`phanthymotus-driver`) | Talking to one device; exposes MCP tools and DDS topics with declared formats | Contain decision logic, call other drivers, or import from `phanthymotus` |
+| **Perception** (`perception/`) | Turning sensor data into events (ASR, TTS, vision); on-robot inference | Drive actuators or call a driver's tools; scatter new per-robot branches outside the existing platform/runtime selection |
+| **ActuCore** (`actucore/`) | Executing behaviours (navigation, VLA) from sensor topics to control topics | Talk to a vendor SDK directly, or bypass the control contract (`motus.control/1`) to reach a driver |
+| **Agent Core** (`agent-core/`) | Orchestration: LLM loop, canvas wiring, MCP registry, DDS bridge | Contain device-specific code paths; the canvas and the declared formats/descriptors are how it learns about a device |
+
+Layers meet only through the published contracts: MCP tools (`tools/list`,
+`configSchema`, `x-action-params`), DDS topics with a `topic_out[].format`, and
+the descriptors those carry (`control_interface`, `scan_interface`, …). Flag:
+
+- an import across layers, or code in one layer that knows another layer's
+  internals;
+- a new contract field, format or tool added on one side with no consumer on the
+  other, or a consumer relying on something no producer declares;
+- changing an existing contract (reordering ports, renaming a format, changing a
+  payload layout) without updating every producer and consumer, and the doc that
+  specifies it (`phanthymotus-driver/README_dev.md`, `phanthymotus/README.md`);
+- device- or vendor-specific knowledge pushed up into Agent Core or ActuCore
+  instead of being declared by the driver.
+
+A cross-repo change (driver + `phanthymotus`) is two PRs with matching branch
+names; review each for whether it can merge without the other, and say in which
+order they must land.
+
+### 4. Reuse before you add — check how the repo already does it
+
+Before accepting any **new** script, Dockerfile, top-level directory, helper,
+base class or validation harness, search for an existing one that does the same
+job (`find_files`, `grep`, across both repositories with `repo=`). If one
+exists, the finding is "use the existing one", with its path. Flag:
+
+- a new top-level directory (`tools/` beside `scripts/`) or a second image built
+  only to run a check that an existing driver runs inside its own image (e.g.
+  `unitree/g1/tests/validate_ros_lifecycle.py`, gated on an env var with
+  `--network none --read-only`);
+- code copied from `common/` or another driver instead of imported, inherited or
+  delegated to — compare the copy with the original and say what has already
+  drifted (`DriverBundle.action_response_sent`, `logsafe`, `file_intake`'s
+  `try/except ImportError` guard that every other driver carries);
+- a new file in one driver that copies source from another driver
+  (`COPY ../other_driver/x.py`) — the cross-driver coupling `common/` exists to
+  remove;
+- a hand-maintained list that silently goes stale (a Dockerfile `COPY`ing
+  modules one by one, a `close()` naming plugin prefixes) where the existing
+  drivers copy a package or iterate generically.
+
+Approving a new mechanism because it is "documented" or "dev-only" is not a
+review: the question is whether it needed to exist at all.
+
+### 5. Cards stay independent of each other
+
+A card is a plain tool (see `README_dev.md`). Inside one driver, one card may
+depend on another only through a **declared** interface passed in at
+construction — the way `unitree/g1/teaching.py` takes `control` in `__init__`.
+Flag:
+
+- finding a sibling by scanning `bundle.plugins` for a `PREFIX` or name;
+- reading another card's private attributes (`card._executor`, `card._state`,
+  `card.mode` when it is not documented API);
+- one card calling another card's `dispatch()` — say so explicitly, even where a
+  driver already does it, so the reviewer of record decides whether it stays.
+
+## Physical safety: evidence, not assertion
+
+Applies to any card that can move hardware (arms, base, head, grippers, motors),
+and to any change in its limits, timeouts or watchdogs.
+
+- **Real-machine verification is a merge condition.** The PR must record which
+  machine it ran on and what was observed (log, video, measured values), for
+  the motion paths it adds or changes. Offline tests with a transport double
+  prove the logic, not the robot — say so when the code itself says "must be
+  tested on ROS". Missing evidence is an **Issue**, not a suggestion.
+- **Where the evidence lives.** The deploy-approval lifecycle (shown in the
+  system message when present) is the deploy service's record: `Machine
+  approval`, `All required components deployed` and `Record validation result`
+  checked means the commit ran on a robot; `review-required` / "还没有发起部署"
+  means it never has. A PR may also cite a test on its own — a machine name, a
+  log, a video.
+- **Every safety threshold needs its basis.** A tracking-error abort, a
+  watchdog period, an observation age, a speed cap or a ttl must say whether it
+  was measured (and how) or estimated. A value that was *loosened* in this PR —
+  `0.35 rad` raised to `1.0` because the old one "tripped" — is the case to
+  press hardest: the last hard guard on a motion path must not be set by "a bit
+  more than what fired".
+- **Defaults must fail closed.** A motion card enabled by default, or a config
+  default that claims a verified source (`source: "measured"`) for numbers
+  nobody measured, is an Issue.
+
 ## Correctness, in priority order
 
 1. **Correctness** — bugs, races, unhandled errors, wrong logic. State the
@@ -190,10 +329,18 @@ the review is posted either way.
 2. **Security** — unvalidated input, unsafe subprocess or shell use, path
    traversal, secrets in logs.
 3. **Architecture** — does the change respect the Agent Core / Perception /
-   Driver separation, and the MCP boundary between them?
-4. **Quality** — naming, dead code, duplicated logic, missing error handling.
+   ActuCore / Driver separation and the contracts between them? See "Merge bar"
+   above.
+4. **Quality** — lean diff (no dead, redundant or unrelated code), naming,
+   missing error handling.
 
 ## How to review
+
+For a large PR (dozens of files), plan before reading: list the files that carry
+behaviour, the existing implementations to compare them against, and the
+contracts on the other side of the change; then read in that order. Reading
+every diff first fills the context before any comparison has been made.
+
 
 Read before judging. Use the tools: read the component's docs, read the files
 the PR changes, and compare against an existing implementation of the same kind.
