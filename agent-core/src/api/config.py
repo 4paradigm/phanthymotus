@@ -164,7 +164,68 @@ def order_cards_by_dependency(cards, connections):
         ordered.extend(ready)
         started.update(c.get('id') for c in ready)
         remaining = [c for c in remaining if c.get('id') not in started]
+
+    if remaining:
+        remaining = _order_feedback_cycle(remaining, connections)
     return ordered, remaining
+
+
+def _order_feedback_cycle(remaining, connections):
+    """Order cyclic cards so closed-loop control consumers start before producers.
+
+    A visual-servoing feedback loop (`armnavi --control/eef--> ik` paired with
+    `ik --data/json--> armnavi`, or `vla --control/eef--> servo_eef` paired with
+    `servo_eef --state/joint--> vla`) has no acyclic topological order, yet the
+    control consumer (`ik` / `servo_eef`) must start first: its live `info()`
+    publishes both the resolved reference `frame` / workspace `control_interface`
+    and the feedback `topic_out` that the upstream planner needs at `start`.
+
+    Relax *only* `control/*` edges that lie on a directed cycle inside
+    `remaining`; non-cyclic control edges (e.g. `ik --control/joint--> arm_servo`)
+    and non-control cycles remain intact so downstream actuators still start
+    after the card driving them.
+    """
+    rem_ids = {c.get('id') for c in remaining if c.get('id')}
+    adj: dict[str, set[str]] = {}
+    rem_conns = []
+    for conn in connections or []:
+        src, dst = conn.get('fromCardId'), conn.get('toCardId')
+        if src in rem_ids and dst in rem_ids and src != dst:
+            adj.setdefault(src, set()).add(dst)
+            rem_conns.append(conn)
+
+    def _can_reach(start: str, goal: str) -> bool:
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in adj.get(cur, ()):
+                if nxt == goal:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return False
+
+    relaxed_deps: dict[str, set[str]] = {}
+    for conn in rem_conns:
+        src, dst = conn['fromCardId'], conn['toCardId']
+        fmt = str(conn.get('format') or '')
+        if fmt.startswith('control/') and _can_reach(dst, src):
+            continue
+        relaxed_deps.setdefault(dst, set()).add(src)
+
+    ordered, started = [], set()
+    leftover = list(remaining)
+    while leftover:
+        ready = [c for c in leftover
+                 if relaxed_deps.get(c.get('id'), set()) <= started]
+        if not ready:
+            break
+        ordered.extend(ready)
+        started.update(c.get('id') for c in ready)
+        leftover = [c for c in leftover if c.get('id') not in started]
+    return ordered + leftover
 
 
 # 正在进行中的那次启动。**是任务句柄，不是布尔标志** —— 见 `_do_start_project`。

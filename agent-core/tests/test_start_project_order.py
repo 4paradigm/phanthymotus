@@ -150,3 +150,34 @@ def test_a_connection_from_a_deleted_card_does_not_strand_the_survivor():
 
 def test_no_cards_and_no_connections():
     assert order_cards_by_dependency([], []) == ([], [])
+
+
+def test_feedback_control_cycle_starts_ik_before_armnavi_and_arm_servo():
+    """Closed-loop armnavi <-> ik -> arm_servo must start ik first regardless of layout order."""
+    cards = [
+        card('arm_servo', 'arm_servo'),
+        card('armnavi', 'armnavi'),
+        card('ik', 'ik'),
+        card('vop', 'vop'),
+        card('depth', 'camera_depth'),
+        card('cam', 'camera_head'),
+        card('joints', 'joints'),
+        card('hand', 'hand'),
+    ]
+    conns = [
+        {**conn('cam', 'vop', '/cam/rgb'), 'format': 'image/jpeg'},
+        {**conn('vop', 'armnavi', '/cam/rgb/vop'), 'format': 'data/json'},
+        {**conn('depth', 'armnavi', '/cam/depth'), 'format': 'image/depth-zlib'},
+        {**conn('joints', 'ik', '/joints'), 'format': 'sensor/skeleton'},
+        {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'data/json'},
+        {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    full = [c['toolName'] for c in ordered + cyclic]
+    assert sorted(c['toolName'] for c in ordered) == [
+        'camera_depth', 'camera_head', 'hand', 'joints', 'vop'
+    ]
+    assert [c['toolName'] for c in cyclic][0] == 'ik'
+    assert full.index('hand') < full.index('ik') < full.index('armnavi')
+    assert full.index('ik') < full.index('arm_servo')

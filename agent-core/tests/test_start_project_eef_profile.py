@@ -124,3 +124,113 @@ def test_start_project_forwards_standalone_hand_eef_profile_only_to_control_eef_
     # Unrelated cards (camera, vop, depth, servo, hand) are NOT polluted with `eef_profile`
     for other in (CAM, VOP, DEPTH, SERVO, HAND):
         assert 'eef_profile' not in starts[other]
+
+
+def test_start_project_closed_loop_armnavi_ik_receives_live_frame_and_eef_profile(monkeypatch):
+    """Even when `armnavi` appears before `ik` in canvas layout, the feedback cycle
+    `armnavi --control/eef--> ik` + `ik --data/json--> armnavi` starts `ik` first
+    so `armnavi` sees `ik`'s live post-start `torso_link` control_interface."""
+    starts = {}
+    start_order = []
+    ik_started = {'running': False}
+    JOINTS = 'card-joints'
+
+    topic_outs = {
+        CAM: [{'topic': '/cam/rgb', 'format': 'image/jpeg'}],
+        VOP: [{'topic': '/cam/objects', 'format': 'data/json'}],
+        DEPTH: [{'topic': '/cam/depth', 'format': 'image/depth-zlib'}],
+        JOINTS: [{'topic': '/robot/joints', 'format': 'sensor/skeleton'}],
+        ARMNAVI: [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}],
+        IK: [
+            {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+            {'topic': '/actucore/ik/eef_pose', 'format': 'data/json'},
+        ],
+        SERVO: [],
+        HAND: [],
+    }
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            start_order.append(cid)
+            if cid == IK:
+                ik_started['running'] = True
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'running' if cid in starts else 'idle', 'topic_out': topic_outs.get(cid, [])}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+            if cid == SERVO:
+                data['control_interface'] = {
+                    'control_interface': 'motus.control/1',
+                    'mode': 'joint_position',
+                    'dof': 14,
+                    'frame': 'torso_link',
+                }
+            if cid == IK:
+                # Before `ik` starts it only knows default `base_link`; after starting it
+                # knows `torso_link` adopted from `arm_servo`.
+                data['control_interface'] = {
+                    'control_interface': 'motus.control/1',
+                    'mode': 'eef_pose',
+                    'dof': 7,
+                    'frame': 'torso_link' if ik_started['running'] else 'base_link',
+                }
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        # Worst-case layout order: arm_servo & armnavi placed BEFORE ik!
+        'cards': [
+            _card(SERVO, 'arm_servo'),
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(HAND, 'hand'),
+            _card(JOINTS, 'joints'),
+            _card(CAM, 'camera_head'),
+            _card(VOP, 'vop'),
+            _card(DEPTH, 'camera_depth'),
+        ],
+        'connections': [
+            _conn(CAM, VOP, 'image/jpeg', '/cam/rgb'),
+            _conn(VOP, ARMNAVI, 'data/json', '/cam/objects'),
+            _conn(DEPTH, ARMNAVI, 'image/depth-zlib', '/cam/depth'),
+            _conn(JOINTS, IK, 'sensor/skeleton', '/robot/joints'),
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '0', 'format': 'data/json', 'fromTopic': '/actucore/ik/eef_pose'},
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    assert start_order.index(HAND) < start_order.index(IK) < start_order.index(ARMNAVI)
+    assert start_order.index(IK) < start_order.index(SERVO)
+    assert starts[ARMNAVI]['control_interface']['frame'] == 'torso_link'
+    assert starts[ARMNAVI]['eef_profile'] == EEF_PROFILE
+    assert starts[IK]['eef_profile'] == EEF_PROFILE
+    assert '/actucore/ik/eef_pose' in starts[ARMNAVI]['input_topics']
+    assert '/actucore/armnavi/cmd' in starts[IK]['input_topics']

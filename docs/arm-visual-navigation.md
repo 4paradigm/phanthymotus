@@ -7,18 +7,17 @@
 ## 一、核心分层与画布连线
 
 ```text
-camera (motus.camera/1: 内参 K/FOV + 手眼外参 extrinsics / body_mount)
+camera (motus.camera/1: 内参 K/FOV + 手眼外参 extrinsics / vendor.mounts / body_mount)
   ├─→ vop (data/json 检测+bbox) ─────────┐
   └─→ depth (image/depth-zlib) ──────────┼─→ actucore: armnavi (通用 3D 抵近/对准/回退)
                                          │        │ output 0: control/eef (motus.control/1 eef_pose)
 actucore: ik (PR #544) ──(eef_pose)──────┘        ↓
-   │  (或直接连驱动侧 servo_eef)           actucore: ik (CLIK + 自碰撞 + 末端工具包络)
-   └─(control/joint)─→ driver: arm servo          │
-                          └─(state/joint / sensor/skeleton)─┘
+   ↑  (sensor/skeleton ← driver: joints)   actucore: ik (CLIK + 自碰撞 + 末端工具包络)
+   └─(control/joint)─→ driver: arm_servo / servo
 
-driver: hand / gripper (独立卡片，如 linkerhand/l20、revo2、二指夹爪)
-  ├─ 在 info() 声明 eef_profile (`motus.eef_profile/1`)
-  └─ 负责手型号专属动作：pre_shape / adaptive_grasp / hold / release
+driver: hand / gripper (独立卡片，如天轶 Inspire 手、linkerhand/l20、revo2、二指夹爪)
+  ├─ 在 info() 声明 eef_profile (`motus.eef_profile/1`)，由 agent-core 自动透传给 armnavi 与 ik
+  └─ 负责手型号专属动作：prepare_grasp / grasp / hold / release
 ```
 
 这条切分避免了两类工程死胡同：
