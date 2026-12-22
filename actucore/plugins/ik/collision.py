@@ -28,8 +28,10 @@ from .solver import (
 
 DEFAULT_ARM_LINK_RADIUS_M = 0.040
 DEFAULT_BODY_LINK_RADIUS_M = 0.095
+DEFAULT_FINGER_LINK_RADIUS_M = 0.012
 DEFAULT_SAFETY_MARGIN_M = 0.010
 _BODY_KEYWORDS = ("torso", "waist", "chest", "pelvis", "base", "head", "neck", "body", "leg", "knee")
+_FINGER_KEYWORDS = ("finger", "thumb", "index", "middle", "ring", "little", "pinky", "distal", "phalanx")
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,8 @@ def segment_distance(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndar
 
 def _default_radius_for_link(link_name: str, arm_radius: float, body_radius: float) -> float:
     low = link_name.lower()
+    if any(k in low for k in _FINGER_KEYWORDS):
+        return min(arm_radius, DEFAULT_FINGER_LINK_RADIUS_M)
     if any(k in low for k in _BODY_KEYWORDS):
         return body_radius
     return arm_radius
@@ -361,8 +365,8 @@ class SelfCollisionChecker:
                 pi + Ri @ ci.local_a, pi + Ri @ ci.local_b,
                 pj + Rj @ cj.local_a, pj + Rj @ cj.local_b,
             )
-            # 零位已穿透或贴合的静态相邻结构自动豁免
-            if dist > ci.radius + cj.radius + self._margin * 0.5:
+            # 零位已穿透或低于安全余量的静态相邻结构自动豁免，避免静止构型自误报
+            if dist > ci.radius + cj.radius + self._margin + 1e-4:
                 active_pairs.append((i, j))
 
         self._pairs = tuple(active_pairs)

@@ -227,7 +227,15 @@ def tracker_config_from(config: Config) -> TrackerConfig:
     )
 
 
-def adopt_descriptor(config: Config, descriptor: dict | None) -> list[str]:
+_GROUND_FRAMES = frozenset({"base_link", "base_footprint", "world", "odom", "map"})
+
+
+def adopt_descriptor(
+    config: Config,
+    descriptor: dict | None,
+    *,
+    explicit_min_table_z: bool = False,
+) -> list[str]:
     """Adopt workspace bounds, velocity ceilings, and observation budgets from downstream descriptor."""
     notes: list[str] = []
     if not isinstance(descriptor, dict) or not descriptor:
@@ -246,6 +254,22 @@ def adopt_descriptor(config: Config, descriptor: dict | None) -> list[str]:
     ):
         config.workspace_lower = (float(lower[0]), float(lower[1]), float(lower[2]))
         config.workspace_upper = (float(upper[0]), float(upper[1]), float(upper[2]))
+        frame = str(descriptor.get("frame") or "").strip().lower()
+        # Upper-body frames (e.g. torso_link, waist_yaw_link) place Z=0 at chest/waist
+        # level, so tabletop targets naturally sit at negative Z. Relax the default
+        # tabletop-frame Z=0.02 guard to the workspace floor unless explicitly set.
+        if (
+            not explicit_min_table_z
+            and frame
+            and frame not in _GROUND_FRAMES
+            and config.workspace_lower[2] < -0.15
+            and config.min_table_z_m > config.workspace_lower[2]
+        ):
+            config.min_table_z_m = config.workspace_lower[2]
+            notes.append(
+                f"下游参考系为上身坐标系 {descriptor.get('frame')!r}，未手动指定 min_table_z_m，"
+                f"Z 下界自动对齐至工作空间下沿 {config.min_table_z_m:.2f} m"
+            )
 
     max_vel = limits.get("max_velocity")
     if isinstance(max_vel, (list, tuple)) and len(max_vel) >= 4 and is_finite_seq(max_vel[:4]):
@@ -885,11 +909,15 @@ def step(
             state.transit_done = True
             state.transit_z_m = None
         else:
-            # Stage 1a: lift vertically keeping current orientation (rotating a long
-            # gripper/hand before clearing the tabletop swings the wrist/fingers and
-            # can knock neighbours or spike flange reach); Stage 1b: translate and
-            # orient smoothly at safe transit height.
-            if live_tcp[2] < state.transit_z_m - config.transit_z_tol_m:
+            # Stage 1a (top_down): lift vertically keeping current orientation first so
+            # a downward-pointing gripper clears tabletop clutter before translating in XY.
+            # For side/front/direct approaches (e.g. humanoid dexterous hand rising from
+            # a relaxed side posture), locking a downward rest wrist while lifting in place
+            # jams wrist pitch; smoothly raise & orient directly toward the transit waypoint.
+            if (
+                state.profile.approach_mode == "top_down"
+                and live_tcp[2] < state.transit_z_m - config.transit_z_tol_m
+            ):
                 transit_goal = (
                     live_tcp[0],
                     live_tcp[1],

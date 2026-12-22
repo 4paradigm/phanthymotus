@@ -435,7 +435,10 @@ class ArmNaviPlugin:
 
         # Rebuild effective policy config from base cfg + downstream limits
         cfg = self._build_policy_config()
-        limit_notes = policy_mod.adopt_descriptor(cfg, descriptor)
+        explicit_min_z = self._cfg.get("min_table_z_m") is not None and (
+            float(self._cfg.get("min_table_z_m")) != policy_mod.Config.min_table_z_m
+        )
+        limit_notes = policy_mod.adopt_descriptor(cfg, descriptor, explicit_min_table_z=explicit_min_z)
         expected_frame = str(descriptor.get("frame") or self._cfg.get("frame") or "base_link").strip() or "base_link"
 
         # Adopt end-effector profile: canvas/driver declaration > card config > preset
@@ -723,15 +726,16 @@ class ArmNaviPlugin:
         target = str(args.get("target") or "").strip()
         if not target:
             return self._error("approach 需要 target —— 一个 vop 认得的目标名或 key")
+        arm = str(args.get("arm") or "").strip()
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
-            base_profile = self._profile
+            base_profile = self._profile.for_arm(arm)
 
         # Build per-call profile (merging optional profile / standoff_m / approach_mode)
         try:
             eff_profile = (
-                profile_mod.parse_profile(args["profile"], base=base_profile, default_source="action_override")
+                profile_mod.parse_profile(args["profile"], base=base_profile, default_source="action_override").for_arm(arm)
                 if args.get("profile") is not None
                 else base_profile
             )
@@ -751,7 +755,6 @@ class ArmNaviPlugin:
             return self._error("缺少相机手眼外参，无法执行 3D 视觉抵近")
 
         self._cancel_active_acp("被新的 approach 任务替代")
-        arm = str(args.get("arm") or "").strip()
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
             prev_handoff = self._state.last_handoff
@@ -787,10 +790,11 @@ class ArmNaviPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
-            eff_profile = self._profile
             last_handoff = self._state.last_handoff
             last_target = self._state.target
             last_target_base = self._state.last_target_base
+            arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
+            eff_profile = self._profile.for_arm(arm)
 
         insert_depth = (
             float(args["insert_depth_m"])
@@ -817,7 +821,6 @@ class ArmNaviPlugin:
             return self._error(f"rot_tcp 必须是 3 维有限数组 [droll, dpitch, dyaw]，收到 {raw_rot!r}")
 
         self._cancel_active_acp("被新的 align_and_insert 任务替代")
-        arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
         refine_visual = bool(args.get("refine_visual", True))
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
@@ -853,8 +856,9 @@ class ArmNaviPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
-            eff_profile = self._profile
             last_handoff = self._state.last_handoff
+            arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
+            eff_profile = self._profile.for_arm(arm)
 
         dist = float(args["distance_m"]) if args.get("distance_m") is not None else eff_profile.retreat_m
         if not math.isfinite(dist) or dist <= 0.0:
@@ -864,7 +868,6 @@ class ArmNaviPlugin:
             return self._error(f"direction 必须为 'up' 或 'axial'，收到 {direction!r}")
 
         self._cancel_active_acp("被新的 retreat 任务替代")
-        arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
             self._state = policy_mod.State(

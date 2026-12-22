@@ -886,18 +886,42 @@ class IKPlugin:
 
         tcp_offset = self._cfg.get("tool_tcp_offset")
         radius_m = self._cfg.get("tool_envelope_radius_m")
-        if tcp_offset is None and isinstance(eef_profile, dict):
-            tcp_offset = eef_profile.get("tcp_offset")
-            if radius_m is None:
-                radius_m = eef_profile.get("envelope_radius_m")
-        if isinstance(tcp_offset, (list, tuple)) and len(tcp_offset) >= 3:
-            rad = float(radius_m) if radius_m is not None else float(
-                self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)
+        arm_profiles = (
+            eef_profile.get("arms")
+            if isinstance(eef_profile, dict) and isinstance(eef_profile.get("arms"), dict)
+            else {}
+        )
+        default_tcp = tcp_offset if tcp_offset is not None else (
+            eef_profile.get("tcp_offset") if isinstance(eef_profile, dict) else None
+        )
+        default_rad = radius_m if radius_m is not None else (
+            eef_profile.get("envelope_radius_m") if isinstance(eef_profile, dict) else None
+        )
+        for arm_name, solver in solvers.items():
+            arm_override = arm_profiles.get(arm_name)
+            if not isinstance(arm_override, dict):
+                low = arm_name.lower()
+                if low.endswith("_l") or "left" in low:
+                    arm_override = arm_profiles.get("left") or arm_profiles.get("arm_l")
+                elif low.endswith("_r") or "right" in low:
+                    arm_override = arm_profiles.get("right") or arm_profiles.get("arm_r")
+            arm_tcp = (
+                arm_override.get("tcp_offset")
+                if isinstance(arm_override, dict) and arm_override.get("tcp_offset") is not None
+                else default_tcp
             )
-            for arm_name, solver in solvers.items():
+            arm_rad = (
+                arm_override.get("envelope_radius_m")
+                if isinstance(arm_override, dict) and arm_override.get("envelope_radius_m") is not None
+                else default_rad
+            )
+            if isinstance(arm_tcp, (list, tuple)) and len(arm_tcp) >= 3:
+                rad = float(arm_rad) if arm_rad is not None else float(
+                    self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)
+                )
                 out.append({
                     "link": solver.tip_link,
-                    "tcp_offset": list(tcp_offset[:3]),
+                    "tcp_offset": list(arm_tcp[:3]),
                     "radius_m": rad,
                     "label": f"{arm_name}:tool",
                 })
@@ -1658,7 +1682,7 @@ class IKPlugin:
                 aligned = [name_map[n] for n in target_names]
             else:
                 aligned = list(name_map.values())
-            stamp_ms = int(payload.get("stamp_ms") or now_ms)
+            stamp_ms = int(payload.get("stamp_ms") or payload.get("timestamp_ms") or now_ms)
             with self._obs_lock:
                 self._full_joint_map = name_map
                 self._joint_state = aligned
@@ -1675,7 +1699,7 @@ class IKPlugin:
                 return
             if not all(math.isfinite(v) for v in parsed):
                 return
-            stamp_ms = int(payload.get("stamp_ms") or now_ms)
+            stamp_ms = int(payload.get("stamp_ms") or payload.get("timestamp_ms") or now_ms)
             with self._obs_lock:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms

@@ -51,6 +51,31 @@ class EEFProfile:
     preferred_orientation: tuple[float, float, float, float] | None = None
     roll_rad: float = 0.0
     source: str = "preset"
+    # Optional per-arm profile overrides for mirrored dual-arm hands (e.g. left vs right dexterous hands).
+    arms: tuple[tuple[str, "EEFProfile"], ...] = ()
+
+    def for_arm(self, arm: str = "") -> "EEFProfile":
+        """Resolve per-arm override if declared (supports exact name and left/right aliases)."""
+        if not self.arms or not arm:
+            return self
+        arm_map = dict(self.arms)
+        req = str(arm).strip()
+        if req in arm_map:
+            return arm_map[req]
+        low = req.lower()
+        left_aliases = {"left", "l", "arm_l", "left_arm", "arm_left", "左", "左臂", "左手"}
+        right_aliases = {"right", "r", "arm_r", "right_arm", "arm_right", "右", "右臂", "右手"}
+        if low in left_aliases or low.endswith("_l") or "left" in low:
+            for key, prof in self.arms:
+                kl = key.lower()
+                if kl in left_aliases or kl.endswith("_l") or "left" in kl:
+                    return prof
+        if low in right_aliases or low.endswith("_r") or "right" in low:
+            for key, prof in self.arms:
+                kl = key.lower()
+                if kl in right_aliases or kl.endswith("_r") or "right" in kl:
+                    return prof
+        return self
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -60,6 +85,10 @@ class EEFProfile:
             data["approach_dir"] = list(self.approach_dir)
         if self.preferred_orientation is not None:
             data["preferred_orientation"] = list(self.preferred_orientation)
+        if self.arms:
+            data["arms"] = {k: v.to_dict() for k, v in self.arms}
+        else:
+            data.pop("arms", None)
         return data
 
 
@@ -268,6 +297,38 @@ def parse_profile(
 
     source = str(raw.get("source") or default_source).strip() or default_source
 
+    base_profile = EEFProfile(
+        name=name,
+        tcp_offset=tcp_offset,
+        approach_mode=approach_mode,
+        approach_dir=approach_dir,
+        approach_tilt_rad=tilt,
+        standoff_m=standoff_m,
+        insert_depth_m=insert_depth_m,
+        retreat_m=retreat_m,
+        envelope_radius_m=envelope_radius_m,
+        finger_length_m=finger_length_m,
+        orientation_mode=orientation_mode,
+        preferred_orientation=preferred_orientation,
+        roll_rad=roll_rad,
+        source=source,
+    )
+
+    raw_arms = raw.get("arms")
+    if raw_arms is None:
+        return base_profile
+    if not isinstance(raw_arms, dict):
+        raise ProfileError("eef_profile.arms 必须是按臂名映射的对象")
+    parsed_arms: list[tuple[str, EEFProfile]] = []
+    for arm_key, arm_raw in raw_arms.items():
+        key = str(arm_key or "").strip()
+        if not key:
+            continue
+        if not isinstance(arm_raw, dict):
+            raise ProfileError(f"eef_profile.arms[{key!r}] 必须是对象")
+        arm_clean = {k: v for k, v in arm_raw.items() if k != "arms"}
+        arm_prof = parse_profile(arm_clean, base=base_profile, default_source=source)
+        parsed_arms.append((key, arm_prof))
     return EEFProfile(
         name=name,
         tcp_offset=tcp_offset,
@@ -283,4 +344,5 @@ def parse_profile(
         preferred_orientation=preferred_orientation,
         roll_rad=roll_rad,
         source=source,
+        arms=tuple(parsed_arms),
     )

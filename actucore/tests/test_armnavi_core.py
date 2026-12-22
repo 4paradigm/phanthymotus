@@ -377,3 +377,70 @@ def test_policy_align_and_insert_and_retreat_blind_zone_safe():
     retreated_tcp = G.flange_to_tcp(live_flange, prof.tcp_offset)
     assert retreated_tcp[2] == pytest.approx(0.26, abs=0.015)
     assert G.quat_angle(retreated_tcp[3:7], inserted_tcp[3:7]) < 0.02
+
+
+def test_adopt_descriptor_relaxes_min_table_z_for_upper_body_frame():
+    cfg = P.Config()
+    notes = P.adopt_descriptor(cfg, {
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.6, -0.8, -0.6, -1, -1, -1, -1],
+            "upper": [0.6, 0.8, 0.5, 1, 1, 1, 1],
+            "max_velocity": [0.10, 0.10, 0.10, 0.5, 0.5, 0.5, 0.5],
+        },
+        "arms": {
+            "arm_l": {"workspace": {"shoulder_origin_m": [0.0, 0.22, -0.02], "max_reach_m": 0.54}},
+            "arm_r": {"workspace": {"shoulder_origin_m": [0.0, -0.22, -0.02], "max_reach_m": 0.54}},
+        },
+    })
+    assert cfg.max_linear_speed_m_s == pytest.approx(0.10)
+    assert cfg.max_angular_speed_rad_s == pytest.approx(0.50)
+    assert cfg.min_table_z_m == pytest.approx(-0.6)
+    assert "arm_l" in cfg.arm_workspaces and "arm_r" in cfg.arm_workspaces
+    assert any("上身坐标系" in n for n in notes)
+
+
+def test_profile_per_arm_overrides_and_camera_multi_mount_lookup():
+    prof = Prof.parse_profile({
+        "schema": "motus.eef_profile/1",
+        "name": "dual_hand",
+        "tcp_offset": [0.03, 0.0, -0.095, 1.0, 0.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "arms": {
+            "arm_l": {"tcp_offset": [0.03, 0.0, -0.095, 0.0, 1.0, 0.0, 0.0]},
+            "arm_r": {"tcp_offset": [0.03, 0.0, -0.095, 1.0, 0.0, 0.0, 0.0]},
+        },
+    })
+    assert prof.for_arm("arm_l").tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+    assert prof.for_arm("left").tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+    assert prof.for_arm("arm_r").tcp_offset[3:] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert prof.for_arm("right").tcp_offset[3:] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+    decl = {
+        "schema": "motus.camera/1",
+        "topic": "/cam/depth",
+        "id": "demo/cam/depth",
+        "vendor": {
+            "body_mount": {
+                "schema": "motus.camera_mount/1",
+                "topic": "/cam/body_mount",
+                "parent_frame": "base_link",
+                "mode": "dynamic",
+                "length_unit": "m",
+                "transform_direction": "body_from_camera",
+            },
+            "mounts": [
+                {
+                    "schema": "motus.camera_mount/1",
+                    "topic": "/cam/torso_mount",
+                    "parent_frame": "torso_link",
+                    "mode": "dynamic",
+                    "length_unit": "m",
+                    "transform_direction": "body_from_camera",
+                },
+            ],
+        },
+    }
+    assert C.body_mount_topic(decl, expected_parent_frame="base_link") == "/cam/body_mount"
+    assert C.body_mount_topic(decl, expected_parent_frame="torso_link") == "/cam/torso_mount"
+    assert C.body_mount_topic(decl, expected_parent_frame="unknown_link") is None

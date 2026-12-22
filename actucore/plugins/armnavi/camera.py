@@ -285,14 +285,7 @@ def extract_declared_extrinsics(declaration: dict | None) -> tuple[Extrinsics | 
         return None, str(exc)
 
 
-def body_mount_topic(declaration: dict | None, *, expected_parent_frame: str = "") -> str | None:
-    """Return dynamic/static `motus.camera_mount/1` topic if compatible with `expected_parent_frame`."""
-    if not isinstance(declaration, dict):
-        return None
-    vendor = declaration.get("vendor")
-    if not isinstance(vendor, dict):
-        return None
-    mount = vendor.get("body_mount")
+def _valid_mount_topic(mount, *, expected_parent_frame: str = "") -> str | None:
     if (
         not isinstance(mount, dict)
         or mount.get("schema") != "motus.camera_mount/1"
@@ -308,6 +301,30 @@ def body_mount_topic(declaration: dict | None, *, expected_parent_frame: str = "
     if expected_parent_frame and parent and parent != expected_parent_frame:
         return None
     return topic.strip()
+
+
+def body_mount_topic(declaration: dict | None, *, expected_parent_frame: str = "") -> str | None:
+    """Return dynamic/static `motus.camera_mount/1` topic compatible with `expected_parent_frame`.
+
+    Checks `vendor["body_mount"]` first (preserving existing base-navigation declarations),
+    then searches optional `vendor["mounts"]` (list of additional `motus.camera_mount/1`
+    declarations for other parent frames such as `torso_link` or `waist_yaw_link`).
+    """
+    if not isinstance(declaration, dict):
+        return None
+    vendor = declaration.get("vendor")
+    if not isinstance(vendor, dict):
+        return None
+    direct = _valid_mount_topic(vendor.get("body_mount"), expected_parent_frame=expected_parent_frame)
+    if direct:
+        return direct
+    extra_mounts = vendor.get("mounts")
+    if isinstance(extra_mounts, (list, tuple)):
+        for candidate in extra_mounts:
+            matched = _valid_mount_topic(candidate, expected_parent_frame=expected_parent_frame)
+            if matched:
+                return matched
+    return None
 
 
 def parse_body_mount_sample(sample: dict, *, expected_parent_frame: str = "") -> tuple[int, Extrinsics] | None:
