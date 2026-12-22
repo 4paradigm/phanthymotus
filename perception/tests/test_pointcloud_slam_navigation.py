@@ -484,3 +484,30 @@ def test_visual_keyframes_disk_cache_roundtrip(tmp_path, monkeypatch):
     for (p1, d1), (p2, d2) in zip(first, second):
         assert np.allclose(p1, p2)
         assert np.array_equal(d1, d2)
+
+
+def test_reference_levels_each_node_z_independently_of_global_z_drift(tmp_path, monkeypatch):
+    import sqlite3
+    from plugins import pointcloud_slam_navigation as nav_mod
+
+    db = tmp_path / 'zdrift.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE Data(id INTEGER PRIMARY KEY, scan BLOB, scan_info BLOB)')
+        for nid in (1, 2, 3):
+            conn.execute('INSERT INTO Data(id, scan, scan_info) VALUES (?, ?, ?)',
+                         (nid, f's{nid}'.encode(), b'x' * 40))
+
+    # Node 1 at z=0.0, nodes 2 & 3 drifted to z=-1.6 (median height=-1.6).
+    p1 = np.eye(4, dtype=float)
+    p2 = np.eye(4, dtype=float); p2[:3, 3] = [10.0, 0.0, -1.6]
+    p3 = np.eye(4, dtype=float); p3[:3, 3] = [20.0, 0.0, -1.6]
+    monkeypatch.setattr(nav_mod, '_optimized_poses', lambda conn: {1: p1, 2: p2, 3: p3})
+    monkeypatch.setattr(nav_mod, '_matrix', lambda blob: np.eye(4, dtype=float))
+    # Every node observes a wall point at body z=1.0.
+    monkeypatch.setattr(nav_mod, '_unpack', lambda blob: np.array([[2.0, 0.0, 1.0]], dtype=np.float32))
+
+    ref, height = nav_mod._reference(db)
+    assert height == pytest.approx(-1.6)
+    # All three nodes' wall points must stay at local body z=1.0 (not shifted +1.6m to z=2.6!).
+    assert len(ref) == 3
+    assert np.allclose(ref[:, 2], 1.0, atol=1e-4)

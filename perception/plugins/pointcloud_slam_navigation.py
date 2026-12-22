@@ -398,12 +398,15 @@ def _reference(database):
             if mount is not None and sensor is not None:
                 body = _scan(_transform(sensor, mount))
                 if len(body):
-                    points.append(_transform(body, poses[node_id]))
+                    # Level each node's scan to its own floor height (z=0) so planar
+                    # localization is immune to multi-meter vertical drift across large maps.
+                    pose_flat = poses[node_id].copy()
+                    pose_flat[2, 3] = 0.0
+                    points.append(_transform(body, pose_flat))
     if not points:
         raise ValueError('saved optimized graph has no XYZ scans')
     height = float(np.median([p[2, 3] for i, p in poses.items() if i > 0]))
     reference = _voxel(np.concatenate(points), .09)
-    reference[:, 2] -= height  # Search relative to the body height of this floor.
     return reference, height
 
 
