@@ -139,6 +139,9 @@ def test_single_point_fk_ik_roundtrip():
     assert ws["dof"] == 7
     assert ws["max_reach_m"] == pytest.approx(0.78, abs=1e-3)
     assert ws["shoulder_origin_m"] == [0.0, 0.0, 0.3]
+    assert set(ws["reachable_bounds_m"]) == {"x", "y", "z"}
+    assert set(ws["reference_points_m"]) == {"forward_max", "left_max", "right_max", "up_max"}
+    assert ws["reachable_bounds_m"]["z"][1] > 0.8
 
 
 def test_extra_joints_affect_fk_and_ik():

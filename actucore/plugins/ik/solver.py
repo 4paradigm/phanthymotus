@@ -567,6 +567,7 @@ class IKSolver:
         self._rot_tol = float(rotation_tolerance)
         self._max_step = float(max_step)
         self._nullspace_gain = float(nullspace_gain)
+        self._workspace_cache: dict | None = None
 
     def _fk_and_jacobian(
         self, q: np.ndarray, extra_joints: dict[str, float] | None = None
@@ -612,8 +613,51 @@ class IKSolver:
         qx, qy, qz, qw = matrix_to_quat(R)
         return (float(p[0]), float(p[1]), float(p[2]), qx, qy, qz, qw)
 
+    def _sample_workspace(self, extra_joints: dict[str, float] | None = None, samples: int = 400) -> tuple[dict, dict]:
+        """在关节限位内做固定种子 FK 采样，计算 base_link 系下的真实可达边界与极值参考点。"""
+        low = np.array([
+            -math.pi if not math.isfinite(lo) else lo for lo in self.lower
+        ], dtype=np.float64)
+        high = np.array([
+            math.pi if not math.isfinite(hi) else hi for hi in self.upper
+        ], dtype=np.float64)
+
+        rng = np.random.default_rng(42)
+        qs = rng.uniform(low, high, size=(samples, self.dof))
+        # 额外加入中点及各单轴极端位形，保证伸展极值被覆盖
+        mid = 0.5 * (low + high)
+        extras = [mid, low, high]
+        for i in range(self.dof):
+            q_lo = mid.copy()
+            q_lo[i] = low[i]
+            q_hi = mid.copy()
+            q_hi[i] = high[i]
+            extras.extend([q_lo, q_hi])
+        all_q = np.vstack([qs, np.array(extras, dtype=np.float64)])
+
+        pts = np.empty((len(all_q), 3), dtype=np.float64)
+        for k, q in enumerate(all_q):
+            _, p, _ = self._fk_and_jacobian(q, extra_joints)
+            pts[k] = p
+
+        bounds = {
+            "x": [round(float(pts[:, 0].min()), 3), round(float(pts[:, 0].max()), 3)],
+            "y": [round(float(pts[:, 1].min()), 3), round(float(pts[:, 1].max()), 3)],
+            "z": [round(float(pts[:, 2].min()), 3), round(float(pts[:, 2].max()), 3)],
+        }
+        refs = {
+            "forward_max": [round(float(v), 3) for v in pts[int(np.argmax(pts[:, 0]))]],
+            "left_max": [round(float(v), 3) for v in pts[int(np.argmax(pts[:, 1]))]],
+            "right_max": [round(float(v), 3) for v in pts[int(np.argmin(pts[:, 1]))]],
+            "up_max": [round(float(v), 3) for v in pts[int(np.argmax(pts[:, 2]))]],
+        }
+        return bounds, refs
+
     def workspace_summary(self, extra_joints: dict[str, float] | None = None) -> dict:
-        """基于 URDF 链路几何返回粗略可达包络摘要（首活跃关节原点与最大连杆伸展半径）。"""
+        """基于 URDF 链路几何与限位采样返回可达包络摘要（已含肩部偏移）。"""
+        if not extra_joints and self._workspace_cache is not None:
+            return dict(self._workspace_cache)
+
         R = np.eye(3, dtype=np.float64)
         p = np.zeros(3, dtype=np.float64)
         shoulder_origin = None
@@ -639,15 +683,26 @@ class IKSolver:
                     p = p + R @ (self._axis_vec[idx] * val)
         if shoulder_origin is None:
             shoulder_origin = [0.0, 0.0, 0.0]
-        return {
+
+        bounds, refs = self._sample_workspace(extra_joints=extra_joints)
+        summary = {
             "base_link": self.base_link,
             "tip_link": self.tip_link,
             "dof": self.dof,
             "joint_names": list(self.joint_names),
             "shoulder_origin_m": shoulder_origin,
             "max_reach_m": round(max_reach, 4),
-            "hint": "调用 solve 或 solve_sequence 可在不移动机械臂的前提下精确验证目标位姿或轨迹是否可达",
+            "reachable_bounds_m": bounds,
+            "reference_points_m": refs,
+            "hint": (
+                "reachable_bounds_m 与 reference_points_m 均为 base_link 系下的真实可达坐标（已含肩部偏移）。"
+                "要让手臂自然伸直平举，目标点距 shoulder_origin_m 建议取 80%~95% 的 max_reach_m；"
+                "距肩部过近会自动屈肘折叠。不限手腕朝向时优先传 3 维 [x,y,z]。"
+            ),
         }
+        if not extra_joints:
+            self._workspace_cache = dict(summary)
+        return summary
 
     def solve(
         self,
