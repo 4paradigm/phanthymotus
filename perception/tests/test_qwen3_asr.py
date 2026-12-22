@@ -74,9 +74,9 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     monkeypatch.setattr(subprocess, "run", extract)
 
     worker = install.ensure_release(tmp_path, jp, on_status=statuses.append)
-    assert worker == tmp_path / ("jp" + jp) / "bin/qwen3_asr_worker"
+    # The ELF, not the release's shell launcher: its env is set only in Python.
+    assert worker == tmp_path / ("jp" + jp) / "bin/qwen3_asr_worker.native"
     assert worker.stat().st_mode & 0o111
-    assert worker.with_name("qwen3_asr_worker.native").stat().st_mode & 0o111
     assert (tmp_path / install.MODEL_FILE).read_bytes() == b"data"
     assert not (tmp_path / ("jp61" if jp == "511" else "jp511")).exists()
     assert len(extractions) == 1
@@ -107,9 +107,14 @@ def test_sources_prefer_cos_then_public_modelscope(monkeypatch):
 def test_invalid_jetpack_fails_before_cache_creation(tmp_path):
     with pytest.raises(RuntimeError, match="JetPack"):
         install.ensure_release(tmp_path / "unused", "dos70")
-    # DRIVE OS images do not set QWEN3_ASR_JP_VERSION at all.
-    with pytest.raises(RuntimeError, match="not on a non-JetPack image; choose another ASR model"):
-        install.ensure_release(tmp_path / "unused", "")
+    assert not (tmp_path / "unused").exists()
+
+
+def test_runtime_family_comes_from_the_host_not_an_env(tmp_path, monkeypatch):
+    from utils import tensorrt_runtime
+    monkeypatch.setattr(tensorrt_runtime, "tensorrt_family", lambda: "dos70")
+    with pytest.raises(RuntimeError, match="only on Jetson Orin.*choose another ASR model"):
+        install.ensure_release(tmp_path / "unused")
     assert not (tmp_path / "unused").exists()
 
 
@@ -398,7 +403,7 @@ def test_worker_env_exposes_private_cuda_runtime_for_jp5_and_jp6(
 ):
     import subprocess
     runtime = tmp_path / ("jp" + jp)
-    worker = runtime / "bin" / "qwen3_asr_worker"
+    worker = runtime / "bin" / "qwen3_asr_worker.native"
     worker.parent.mkdir(parents=True)
     cuda_root = runtime / "cuda-runtime" / "usr" / "local" / "cuda-11.8"
     compat_dir = cuda_root / "compat"
@@ -513,31 +518,3 @@ def test_language_fields_follow_asr_model_and_come_from_rows():
     start = keys.index("asr_model") + 1
     assert keys[start:start + len(own)] == own
 
-
-def test_release_launcher_keeps_unrestricted_lid(tmp_path, monkeypatch):
-    """The shipped launcher defaults QWEN3_LID8 to 1 when it is unset."""
-    monkeypatch.delenv("QWEN3_LID8", raising=False)
-    bindir = tmp_path / "jp511" / "bin"
-    bindir.mkdir(parents=True)
-    seen = tmp_path / "lid8"
-    native = bindir / "qwen3_asr_worker.native"
-    native.write_text(
-        "#!/bin/sh\n"
-        f"printf '%s' \"$QWEN3_LID8\" > {seen}\n"
-        "echo '{\"ready\": true, \"gpu\": true}'\n"
-        "cat > /dev/null\n")
-    launcher = bindir / "qwen3_asr_worker"
-    # Same default as the c2d880ab release's jp511/jp61 launchers.
-    launcher.write_text(
-        "#!/bin/sh\n"
-        'export QWEN3_LID8="${QWEN3_LID8:-1}"\n'
-        'exec "$(dirname "$0")/qwen3_asr_worker.native" "$@"\n')
-    native.chmod(0o755)
-    launcher.chmod(0o755)
-    adapter = Qwen3ASRAdapter(str(tmp_path))
-    adapter._worker = launcher
-    try:
-        adapter.prepare()
-        assert seen.read_text() == "0"
-    finally:
-        adapter.release()

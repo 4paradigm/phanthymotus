@@ -33,16 +33,28 @@ def _sources():
     return [os.environ.get("QWEN3_ASR_MODEL_BASE_URL") or COS_URL, BASE_URL, API_URL]
 
 
-def ensure_release(model_dir, jetpack, on_status=None):
-    """Install one JetPack runtime; serialize shared-cache first use."""
-    if jetpack not in ("511", "61"):
-        # Only an sm_87 (Jetson Orin) runtime is published. Thor (JetPack 7) and
-        # DRIVE OS images reach here with another value or none at all.
-        platform = "JetPack " + jetpack if jetpack else "a non-JetPack image"
+# The release ships an Orin (sm_87) runtime only.
+RUNTIMES = ("jp511", "jp61")
+# The ELF itself, not the release's jp*/bin/qwen3_asr_worker shell launcher: the
+# launcher re-exports its own defaults (QWEN3_LID8=1 among them), which would
+# make it a second place the worker's environment is decided.
+WORKER = "qwen3_asr_worker.native"
+
+
+def ensure_release(model_dir, family=None, on_status=None):
+    """Install the runtime for this host's family; serialize shared-cache first use.
+
+    The family comes from select_bundle_family() — the importable TensorRT and
+    the kernel — like every other per-JetPack bundle; `family` overrides it.
+    """
+    from utils.model_downloader import select_bundle_family
+
+    try:
+        prefix = select_bundle_family(dict.fromkeys(RUNTIMES), family)
+    except RuntimeError as exc:
         raise RuntimeError(
-            "Qwen3-ASR Q5 runs only on Jetson Orin with JetPack 5.1.1 or 6.1, "
-            f"not on {platform}; choose another ASR model"
-        )
+            "Qwen3-ASR Q5 runs only on Jetson Orin with JetPack 5.1.1 or 6.1; "
+            f"choose another ASR model ({exc})") from exc
     # qwen3_asr_worker.native links libtranscribe/libggml statically (no
     # jp*/lib/*.so.* files in the release), while dpkg-deb -x preserves the
     # internal SONAME symlinks inside cuda-runtime/.
@@ -50,11 +62,11 @@ def ensure_release(model_dir, jetpack, on_status=None):
         "qwen3-asr",
         "Qwen3-ASR",
         model_dir,
-        "jp" + jetpack,
+        prefix,
         _sources(),
         MANIFEST_SIZE,
         MANIFEST_SHA256,
-        "qwen3_asr_worker",
+        WORKER,
         [MODEL_FILE, "LICENSE.qwen3-asr", "LICENSE.transcribe.cpp", "MODEL_CARD.json"],
         on_status=on_status,
     )

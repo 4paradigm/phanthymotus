@@ -87,7 +87,6 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
     BACKEND_NAME = "Qwen3-ASR"
     DEVICE_LABEL = "Qwen3-ASR Q5"
     MODEL_FILE = MODEL_FILE
-    JP_ENV_VAR = "QWEN3_ASR_JP_VERSION"
     TEMP_PREFIX = "qwen3-asr-"
     LANGUAGE_OPTIONS = LANGUAGE_OPTIONS
 
@@ -96,7 +95,7 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
         self._warmed = False
 
     def _ensure_worker(self, on_status=None):
-        return ensure_release(self._root, self._jetpack, on_status)
+        return ensure_release(self._root, on_status=on_status)
 
     def _worker_args(self):
         return [
@@ -127,10 +126,10 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
         env["CUDA_MODULE_LOADING"] = "LAZY"
         env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
         env["QWEN3_FAST_LID"] = "1"
-        # Explicit "0", not unset: the release's jp*/bin/qwen3_asr_worker
-        # launcher does `QWEN3_LID8="${QWEN3_LID8:-1}"`, so an unset variable
-        # comes back as 1 and auto LID silently stays on the 8-language set
-        # (measured on Orin 5: ko tagged ru/th, yue tagged zh).
+        # Off, so auto LID covers all 30 languages. This method is the only
+        # place the worker's environment is set: install_qwen3_asr starts the
+        # ELF directly, not the release launcher that defaulted this to 1
+        # (measured on Orin 5 with it on: ko tagged ru/th, yue tagged zh).
         env["QWEN3_LID8"] = "0"
         env["QWEN3_MIN_KV"] = "512"
         return env

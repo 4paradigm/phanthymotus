@@ -32,12 +32,11 @@ class WhisperTurboAdapter(PersistentWorkerAdapter):
     BACKEND_NAME = "Whisper Turbo"
     DEVICE_LABEL = "Whisper Turbo Q5"
     MODEL_FILE = MODEL_FILE
-    JP_ENV_VAR = "WHISPER_TURBO_JP_VERSION"
     TEMP_PREFIX = "whisper-turbo-"
     LANGUAGE_OPTIONS = LANGUAGE_OPTIONS
 
     def _ensure_worker(self, on_status=None):
-        return ensure_release(self._root, self._jetpack, on_status)
+        return ensure_release(self._root, on_status=on_status)
 
     def _worker_env(self):
         env = dict(os.environ)

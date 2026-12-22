@@ -33,7 +33,6 @@ class PersistentWorkerAdapter(ASRAdapter):
     BACKEND_NAME = ""
     DEVICE_LABEL = ""
     MODEL_FILE = ""
-    JP_ENV_VAR = ""
     TEMP_PREFIX = "asr-worker-"
     # {code: label}, "auto" first; each backend declares the languages it decodes.
     LANGUAGE_OPTIONS: dict[str, str] = {}
@@ -45,7 +44,6 @@ class PersistentWorkerAdapter(ASRAdapter):
             raise ValueError(f"{self.DEVICE_LABEL} requires CUDA")
         self._root = Path(model_dir)
         self._model = self._root / self.MODEL_FILE
-        self._jetpack = os.environ.get(self.JP_ENV_VAR, "")
         self._num_threads = max(1, int(num_threads))
         self._worker = None        # set by the first prepare(), once verified
         self._lock = threading.RLock()

@@ -38,7 +38,7 @@ API_URL = ("https://modelscope.cn/api/v1/models/"
 OVERRIDES_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
                  "public/whisper-turbo/de38ee8-sticky-20261210")
 OVERRIDES = {
-    "61": {
+    "jp61": {
         "jp61/lib/libwhisper.so.1.8.3": {
             "size": 560264,
             "sha256": "7aee2c1dec5998c3569cf6a3165868b5f5d21e978eb065eb060f605f5a4227ed"},
@@ -46,7 +46,7 @@ OVERRIDES = {
             "size": 224912,
             "sha256": "e066206afe9eab8df0b0978d6a57087ef0f746dea6eb6a12134ce055f78dc504"},
     },
-    "511": {
+    "jp511": {
         "jp511/lib/libwhisper.so.1.8.3": {
             "size": 563256,
             "sha256": "8591cd888b77c7b8a611282144fa464ee18a6a369137eb580f9148903b2ca52e"},
@@ -109,13 +109,20 @@ def _whisper_post_install(root, runtime):
             link.symlink_to(real.name)
 
 
-def ensure_release(model_dir, jetpack, on_status=None):
-    """Install one JetPack runtime; serialize shared-cache first use."""
-    if jetpack not in ("511", "61", "dos70"):
-        raise RuntimeError("Whisper Turbo requires JetPack 5.1.1 / 6.1 or DRIVE OS 7; "
-                           "WHISPER_TURBO_JP_VERSION must be 511, 61 or dos70")
-    prefix = "dos70" if jetpack == "dos70" else "jp" + jetpack
-    extra_bundles = (("whisper-turbo-dos70", DOS70_URL, DOS70_RUNTIME),) if jetpack == "dos70" else ()
+# Runtime families this release (plus OVERRIDES / DOS70_RUNTIME) covers.
+RUNTIMES = ("jp511", "jp61", "dos70")
+
+
+def ensure_release(model_dir, family=None, on_status=None):
+    """Install the runtime for this host's family; serialize shared-cache first use.
+
+    The family comes from select_bundle_family() — the importable TensorRT and
+    the kernel — like every other per-JetPack bundle; `family` overrides it.
+    """
+    from utils.model_downloader import select_bundle_family
+
+    prefix = select_bundle_family(dict.fromkeys(RUNTIMES), family)
+    extra_bundles = (("whisper-turbo-dos70", DOS70_URL, DOS70_RUNTIME),) if prefix == "dos70" else ()
     return ensure_cuda_bundle(
         "whisper-turbo",
         "Whisper Turbo",
@@ -127,10 +134,10 @@ def ensure_release(model_dir, jetpack, on_status=None):
         "whisper_turbo_worker",
         [MODEL_FILE, "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"],
         extra_prefixes=("lora/",),
-        overrides=OVERRIDES.get(jetpack) or None,
+        overrides=OVERRIDES.get(prefix) or None,
         overrides_url=OVERRIDES_URL,
         extra_bundles=extra_bundles,
-        require_manifest_worker=(jetpack != "dos70"),
+        require_manifest_worker=(prefix != "dos70"),
         post_install=_whisper_post_install,
         on_status=on_status,
     )
