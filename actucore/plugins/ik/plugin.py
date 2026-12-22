@@ -112,65 +112,19 @@ def _collect_input_topics(args: dict) -> tuple[list[str], str]:
     return topics, ""
 
 
-def _resolve_arm_slice(descriptor: dict, arm_group: str) -> tuple[dict | None, str]:
-    """从下游 motus.control/1 descriptor 解析活跃机械臂关节段与限位。"""
-    dof = int(descriptor.get("dof") or 0)
-    if dof <= 0:
-        return None, f"下游 descriptor.dof 无效：{dof}"
-
-    joint_names = list(descriptor.get("joint_names") or [])
-    if len(joint_names) != dof:
-        return None, (
-            f"下游 descriptor.joint_names 长度（{len(joint_names)}）"
-            f"与 dof（{dof}）不一致"
-        )
-
+def _make_slice(descriptor: dict, dof: int, joint_names: list, offset: int, count: int, name: str, tip_link: str = "") -> dict:
     limits = descriptor.get("limits") or {}
     lower = limits.get("lower")
     upper = limits.get("upper")
     max_vel = limits.get("max_velocity")
     max_delta = limits.get("max_delta_per_step")
-
-    groups = descriptor.get("groups") or []
-    offset, count = 0, dof
-    selected_name = ""
-    if arm_group:
-        if not groups:
-            return None, f"配置指定了 arm_group={arm_group!r}，但下游 descriptor 未声明 groups"
-        matched = [g for g in groups if isinstance(g, dict) and g.get("name") == arm_group]
-        if not matched:
-            avail = [g.get("name") for g in groups if isinstance(g, dict)]
-            return None, f"下游 descriptor.groups 中不存在 {arm_group!r}（可选：{avail}）"
-        g = matched[0]
-        offset = int(g.get("offset", 0))
-        count = int(g.get("count", 0))
-        selected_name = arm_group
-    elif groups:
-        # 未指定 arm_group 时，若只有一个角度（rad）段则自动选中，否则要求显式指定
-        rad_groups = [
-            g for g in groups
-            if isinstance(g, dict) and str(g.get("unit") or "").lower() in ("rad", "deg", "")
-            and not g.get("advisory")
-        ]
-        if len(rad_groups) == 1:
-            offset = int(rad_groups[0].get("offset", 0))
-            count = int(rad_groups[0].get("count", 0))
-            selected_name = str(rad_groups[0].get("name") or "")
-        elif len(rad_groups) > 1:
-            names = [g.get("name") for g in rad_groups]
-            return None, (
-                f"下游包含多个机械臂关节段（{names}），请在卡片配置中指定 arm_group"
-            )
-
-    if count <= 0 or offset < 0 or offset + count > dof:
-        return None, f"无效的关节段范围：offset={offset}, count={count}, dof={dof}"
-
     sl = slice(offset, offset + count)
     return {
         "dof": dof,
         "offset": offset,
         "count": count,
-        "group_name": selected_name,
+        "group_name": name,
+        "tip_link": tip_link,
         "joint_names": joint_names[sl],
         "lower": [float(v) for v in lower[sl]] if isinstance(lower, list) and len(lower) == dof else None,
         "upper": [float(v) for v in upper[sl]] if isinstance(upper, list) and len(upper) == dof else None,
@@ -186,7 +140,56 @@ def _resolve_arm_slice(descriptor: dict, arm_group: str) -> tuple[dict | None, s
         ),
         "all_lower": [float(v) for v in lower] if isinstance(lower, list) and len(lower) == dof else None,
         "all_upper": [float(v) for v in upper] if isinstance(upper, list) and len(upper) == dof else None,
-    }, ""
+    }
+
+
+def _resolve_arm_slices(descriptor: dict, arm_group: str) -> tuple[list[dict], str]:
+    """从下游 motus.control/1 descriptor 解析一条或多条活跃机械臂关节段。"""
+    dof = int(descriptor.get("dof") or 0)
+    if dof <= 0:
+        return [], f"下游 descriptor.dof 无效：{dof}"
+
+    joint_names = list(descriptor.get("joint_names") or [])
+    if len(joint_names) != dof:
+        return [], (
+            f"下游 descriptor.joint_names 长度（{len(joint_names)}）"
+            f"与 dof（{dof}）不一致"
+        )
+
+    groups = descriptor.get("groups") or []
+    selected: list[tuple[int, int, str, str]] = []
+    if arm_group:
+        if not groups:
+            return [], f"配置指定了 arm_group={arm_group!r}，但下游 descriptor 未声明 groups"
+        matched = [g for g in groups if isinstance(g, dict) and g.get("name") == arm_group]
+        if not matched:
+            avail = [g.get("name") for g in groups if isinstance(g, dict)]
+            return [], f"下游 descriptor.groups 中不存在 {arm_group!r}（可选：{avail}）"
+        g = matched[0]
+        selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), arm_group, str(g.get("tip_link") or "")))
+    elif groups:
+        # 留空时自动选中全部机械臂段（角度单位、非 advisory、自由度 >= 3，跳过夹爪和 2-DoF 头部）
+        rad_groups = [
+            g for g in groups
+            if isinstance(g, dict)
+            and str(g.get("unit") or "").lower() in ("rad", "deg", "")
+            and not g.get("advisory")
+        ]
+        arm_groups = [g for g in rad_groups if int(g.get("count", 0)) >= 3] or rad_groups
+        for idx, g in enumerate(arm_groups):
+            name = str(g.get("name") or f"arm_{idx}")
+            selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), name, str(g.get("tip_link") or "")))
+    else:
+        selected.append((0, dof, "default", ""))
+
+    slices: list[dict] = []
+    for offset, count, name, tip_link in selected:
+        if count <= 0 or offset < 0 or offset + count > dof:
+            return [], f"无效的关节段范围：name={name!r}, offset={offset}, count={count}, dof={dof}"
+        slices.append(_make_slice(descriptor, dof, joint_names, offset, count, name, tip_link))
+    if not slices:
+        return [], "下游 descriptor 中未找到可用的机械臂关节段"
+    return slices, ""
 
 
 class IKPlugin:
@@ -205,6 +208,11 @@ class IKPlugin:
         self._obs_lock = threading.RLock()
 
         self._descriptor: dict = {}
+        self._arm_slices: dict[str, dict] = {}
+        self._solvers: dict[str, IKSolver] = {}
+        self._trackers: dict[str, StreamTracker] = {}
+        self._default_arm: str = ""
+        # 指向默认臂（兼容单臂访问）
         self._arm_slice: dict = {}
         self._solver: IKSolver | None = None
         self._tracker: StreamTracker | None = None
@@ -227,6 +235,7 @@ class IKPlugin:
 
         # 待下发的定频关节轨迹队列（move_to / execute_sequence）
         self._queue: list[tuple[float, ...]] = []
+        self._queue_arm: str = ""
         self._queue_index = 0
         self._queue_obs_ms = 0
 
@@ -283,6 +292,10 @@ class IKPlugin:
                         "items": {"type": "number"},
                         "description": "可选关节角列表（用于 get_pose 离线正解查询；缺省使用当前实时关节角）",
                     },
+                    "arm": {
+                        "type": "string",
+                        "description": "可选臂段名（双臂机型如 arm_l / arm_r；缺省为默认臂）",
+                    },
                     "pose": {
                         "type": "array",
                         "items": {"type": "number"},
@@ -317,23 +330,23 @@ class IKPlugin:
                 "required": ["action"],
                 "x-action-params": {
                     "get_pose": {
-                        "params": [],
+                        "params": ["arm"],
                         "description": "查询当前末端 7 维位姿 [x,y,z,qx,qy,qz,qw] 及可达工作空间摘要（不动真机）",
                     },
                     "solve": {
-                        "params": ["pose", "seed"],
+                        "params": ["pose", "arm", "seed"],
                         "description": "单点逆解查询（只计算返回关节角与残差，不动真机）",
                     },
                     "solve_sequence": {
-                        "params": ["poses", "seed"],
+                        "params": ["poses", "arm", "seed"],
                         "description": "连续位姿序列逆解查询（返回完整连续关节轨迹，不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose"],
+                        "params": ["pose", "arm"],
                         "description": "平滑插值并将机械臂末端移动到指定 7 维位姿",
                     },
                     "execute_sequence": {
-                        "params": ["poses"],
+                        "params": ["poses", "arm"],
                         "description": "连续执行一组末端位姿序列（任意点不收敛或跳变则整条拒收）",
                     },
                     "interrupt": {
@@ -351,24 +364,9 @@ class IKPlugin:
             "configSchema": {
                 "type": "object",
                 "properties": {
-                    "urdf_path": {"type": "string", "default": "", "scope": "shared"},
-                    "tip_link": {"type": "string", "default": "", "scope": "shared"},
-                    "base_link": {"type": "string", "default": "", "scope": "shared"},
                     "arm_group": {"type": "string", "default": "", "scope": "instance"},
-                    "topic": {"type": "string", "default": DEFAULT_TOPIC, "scope": "instance"},
-                    "pose_topic": {"type": "string", "default": DEFAULT_POSE_TOPIC, "scope": "instance"},
-                    "pose_rate_hz": {"type": "number", "default": DEFAULT_POSE_RATE_HZ, "scope": "instance"},
-                    "rate_hz": {"type": "number", "scope": "instance"},
-                    "priority": {"type": "integer", "default": 50, "scope": "instance"},
-                    "max_pos_step_m": {"type": "number", "default": DEFAULT_MAX_POS_STEP, "scope": "shared"},
-                    "max_rot_step_rad": {"type": "number", "default": DEFAULT_MAX_ROT_STEP, "scope": "shared"},
-                    "max_joint_jump_rad": {"type": "number", "default": DEFAULT_MAX_JOINT_JUMP, "scope": "shared"},
-                    "position_tolerance_m": {"type": "number", "default": POSITION_TOLERANCE, "scope": "shared"},
-                    "rotation_tolerance_rad": {"type": "number", "default": ROTATION_TOLERANCE, "scope": "shared"},
-                    "damping": {"type": "number", "default": DAMPING_BASE, "scope": "shared"},
-                    "damping_singular": {"type": "number", "default": DAMPING_SINGULAR, "scope": "shared"},
-                    "nullspace_gain": {"type": "number", "default": NULLSPACE_GAIN, "scope": "shared"},
-                    "max_iterations": {"type": "integer", "default": MAX_ITERATIONS, "scope": "shared"},
+                    "tip_link": {"type": "string", "default": "", "scope": "shared"},
+                    "urdf_path": {"type": "string", "default": "", "scope": "shared"},
                 },
                 "required": [],
             },
@@ -453,14 +451,8 @@ class IKPlugin:
                 pass
         return received[0] if received else ""
 
-    def _build_solver(self, *, urdf_xml: str | None = None, arm_slice: dict | None = None) -> IKSolver:
-        tip_link = str(self._cfg.get("tip_link") or "").strip()
-        if not tip_link:
-            raise KinematicsError("未配置 tip_link（请在 config 中指定末端 link 名称）")
-        base_link = str(self._cfg.get("base_link") or "").strip() or (
-            str(self._descriptor.get("frame") or "").strip() or None
-        )
-        xml_text = urdf_xml or self._cfg.get("urdf_xml") or None
+    def _resolve_urdf_xml(self, explicit_urdf_xml: str | None = None) -> tuple[str | None, str | None]:
+        xml_text = explicit_urdf_xml or self._cfg.get("urdf_xml") or None
         urdf_path = str(self._cfg.get("urdf_path") or "").strip() or None
         if xml_text is None and not urdf_path:
             urdf_topic = str(
@@ -473,13 +465,31 @@ class IKPlugin:
                         f"在 {URDF_FETCH_TIMEOUT_S:.1f}s 内未从 {urdf_topic!r} 收到 URDF 模型"
                     )
                 xml_text = fetched
+        return xml_text, urdf_path
 
+    def _build_solver(
+        self,
+        *,
+        urdf_xml: str | None = None,
+        urdf_path: str | None = None,
+        arm_slice: dict | None = None,
+    ) -> IKSolver:
+        if urdf_xml is None and urdf_path is None:
+            urdf_xml, urdf_path = self._resolve_urdf_xml()
+        base_link = str(self._cfg.get("base_link") or "").strip() or (
+            str(self._descriptor.get("frame") or "").strip() or None
+        )
         joint_names = (arm_slice or {}).get("joint_names") or self._cfg.get("joint_names") or None
         lower = (arm_slice or {}).get("lower")
         upper = (arm_slice or {}).get("upper")
 
+        # tip_link 优先级：用户手填（仅单臂场景生效） > descriptor.groups[].tip_link > URDF 自动推导
+        cfg_tip = str(self._cfg.get("tip_link") or "").strip()
+        slice_tip = str((arm_slice or {}).get("tip_link") or "").strip()
+        tip_link = cfg_tip or slice_tip or None
+
         return IKSolver(
-            urdf_xml=xml_text,
+            urdf_xml=urdf_xml,
             urdf_path=urdf_path,
             tip_link=tip_link,
             base_link=base_link,
@@ -502,16 +512,16 @@ class IKPlugin:
                 "连到一张驱动的关节控制（servo）卡片"
             )
 
-        # 1. 解析并校验下游关节段
+        # 1. 解析并校验下游一条或多条机械臂关节段
         arm_group = str(self._cfg.get("arm_group") or "").strip()
-        arm_slice, slice_err = _resolve_arm_slice(descriptor, arm_group)
-        if slice_err or arm_slice is None:
+        arm_slices, slice_err = _resolve_arm_slices(descriptor, arm_group)
+        if slice_err or not arm_slices:
             return self._error(slice_err or "无法解析下游关节空间")
 
         # 2. 用通用 control_stream.negotiate 核对动作空间、总维度和频率
         capabilities = {
             "control_mode": "joint_position",
-            "action_dim": arm_slice["dof"],
+            "action_dim": arm_slices[0]["dof"],
             "control_hz": self._cfg.get("rate_hz") or (descriptor.get("rate") or {}).get("expected_hz") or 30.0,
         }
         problems = negotiate.check(capabilities, descriptor, label="IK 卡片")
@@ -523,38 +533,63 @@ class IKPlugin:
         if topic_err:
             return self._error(topic_err)
 
-        # 4. 构建运动学求解器与流式跟踪器
+        # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
         ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
 
         prev_descriptor = self._descriptor
         self._descriptor = dict(descriptor)
         try:
-            solver = self._build_solver(
-                urdf_xml=args.get("urdf_xml"),
-                arm_slice=arm_slice,
-            )
+            xml_text, urdf_path = self._resolve_urdf_xml(args.get("urdf_xml"))
+            solvers: dict[str, IKSolver] = {}
+            trackers: dict[str, StreamTracker] = {}
+            slices_map: dict[str, dict] = {}
+            # 多臂自动加载时，仅当配置显式限定单条 arm_group 才用全局 tip_link 覆盖
+            for sl in arm_slices:
+                arm_name = sl["group_name"]
+                if len(arm_slices) > 1 and not arm_group:
+                    sl_for_build = {**sl}
+                    saved_tip = self._cfg.get("tip_link")
+                    self._cfg["tip_link"] = ""
+                    try:
+                        solver = self._build_solver(
+                            urdf_xml=xml_text, urdf_path=urdf_path, arm_slice=sl_for_build
+                        )
+                    finally:
+                        if saved_tip is not None:
+                            self._cfg["tip_link"] = saved_tip
+                else:
+                    solver = self._build_solver(
+                        urdf_xml=xml_text, urdf_path=urdf_path, arm_slice=sl
+                    )
+                solvers[arm_name] = solver
+                slices_map[arm_name] = sl
+                trackers[arm_name] = StreamTracker(
+                    solver,
+                    max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
+                    max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
+                    max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
+                    max_delta_per_step=sl["max_delta"],
+                    anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
+                )
         except KinematicsError as exc:
             self._descriptor = prev_descriptor
             return self._error(f"初始化 IK 求解器失败：{exc}")
 
-        tracker = StreamTracker(
-            solver,
-            max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
-            max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
-            max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-            max_delta_per_step=arm_slice["max_delta"],
-            anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
-        )
+        default_arm = arm_slices[0]["group_name"]
 
         # 先清理旧实例（锁外）
         self._stop()
 
         with self._lock:
             self._descriptor = dict(descriptor)
-            self._arm_slice = arm_slice
-            self._solver = solver
-            self._tracker = tracker
+            self._arm_slices = slices_map
+            self._solvers = solvers
+            self._trackers = trackers
+            self._default_arm = default_arm
+            self._arm_slice = slices_map[default_arm]
+            self._solver = solvers[default_arm]
+            self._tracker = trackers[default_arm]
             self._rate_hz = rate_hz
             self._ttl_ms = ttl_ms
             self._seq = 0
@@ -563,6 +598,7 @@ class IKPlugin:
             self._last_reject_reason = ""
             self._last_error = ""
             self._queue = []
+            self._queue_arm = default_arm
             self._queue_index = 0
 
         # 5. 建立 ROS 节点、发布器、订阅器，最后再挂到 executor
@@ -575,16 +611,21 @@ class IKPlugin:
         with self._lock:
             self._running = True
 
+        default_solver = solvers[default_arm]
         return {
             "state": "running",
             "topic": self._topic,
             "rate_hz": self._rate_hz,
             "ttl_ms": self._ttl_ms,
-            "base_link": solver.base_link,
-            "tip_link": solver.tip_link,
-            "joint_names": list(solver.joint_names),
-            "dof": arm_slice["dof"],
-            "arm_group": arm_slice["group_name"],
+            "base_link": default_solver.base_link,
+            "tip_link": default_solver.tip_link,
+            "joint_names": list(default_solver.joint_names),
+            "dof": arm_slices[0]["dof"],
+            "arm_group": default_arm,
+            "arms": {
+                name: {"tip_link": s.tip_link, "joint_names": list(s.joint_names)}
+                for name, s in solvers.items()
+            },
             "input_topics": topics,
         }
 
@@ -623,8 +664,8 @@ class IKPlugin:
             self._running = False
             self._queue = []
             self._queue_index = 0
-            if self._tracker is not None:
-                self._tracker.reset()
+            for tr in self._trackers.values():
+                tr.reset()
 
         if node is not None:
             if self._executor is not None:
@@ -646,8 +687,8 @@ class IKPlugin:
         with self._lock:
             self._queue = []
             self._queue_index = 0
-            if self._tracker is not None:
-                self._tracker.reset()
+            for tr in self._trackers.values():
+                tr.reset()
         with self._obs_lock:
             self._stream_eef_pose = None
             self._last_stream_eef_seq = self._stream_eef_seq
@@ -675,7 +716,28 @@ class IKPlugin:
                 self._pose_rate_hz = float(self._cfg["pose_rate_hz"])
         return {"status": "ok", "updated": updated}
 
-    def _current_pose_payload(self, solver: IKSolver, *, explicit_joints=None, extra_joints=None) -> dict | None:
+    def _select_arm(self, args: dict) -> tuple[str, IKSolver | None, dict, str]:
+        requested = str((args or {}).get("arm") or "").strip()
+        with self._lock:
+            if self._solvers:
+                arm_name = requested or self._default_arm
+                if arm_name not in self._solvers:
+                    return "", None, {}, f"未知的臂段 {arm_name!r}（可选：{list(self._solvers)}）"
+                return arm_name, self._solvers[arm_name], self._arm_slices[arm_name], ""
+        try:
+            solver = self._build_solver(urdf_xml=(args or {}).get("urdf_xml"))
+            return requested or "default", solver, {}, ""
+        except KinematicsError as exc:
+            return "", None, {}, str(exc)
+
+    def _current_pose_payload(
+        self,
+        solver: IKSolver,
+        *,
+        arm_slice: dict | None = None,
+        explicit_joints=None,
+        extra_joints=None,
+    ) -> dict | None:
         if explicit_joints is not None:
             arm_q = [float(v) for v in explicit_joints]
             stamp_ms = int(time.time() * 1000)
@@ -685,8 +747,9 @@ class IKPlugin:
                 stamp_ms = self._joint_state_ms or int(time.time() * 1000)
             if state is None:
                 return None
-            offset = int(self._arm_slice.get("offset", 0))
-            count = int(self._arm_slice.get("count", solver.dof))
+            sl = arm_slice if arm_slice is not None else self._arm_slice
+            offset = int(sl.get("offset", 0))
+            count = int(sl.get("count", solver.dof))
             if len(state) < offset + count:
                 return None
             arm_q = [float(v) for v in state[offset:offset + count]]
@@ -704,6 +767,8 @@ class IKPlugin:
     def _info(self) -> dict:
         with self._lock:
             solver = self._solver
+            solvers_copy = dict(self._solvers)
+            slices_copy = dict(self._arm_slices)
             payload = {
                 "state": "running" if self._running else "idle",
                 "topic": self._topic,
@@ -718,11 +783,12 @@ class IKPlugin:
                 "base_link": solver.base_link if solver else "",
                 "tip_link": solver.tip_link if solver else str(self._cfg.get("tip_link") or ""),
                 "joint_names": list(solver.joint_names) if solver else [],
+                "arms": list(solvers_copy),
             }
         if solver is not None:
             payload["workspace"] = solver.workspace_summary()
             try:
-                cur = self._current_pose_payload(solver)
+                cur = self._current_pose_payload(solver, arm_slice=slices_copy.get(self._default_arm))
             except KinematicsError:
                 cur = None
             if cur is not None:
@@ -730,12 +796,13 @@ class IKPlugin:
         return payload
 
     def _get_pose_action(self, args: dict) -> dict:
-        solver, err = self._ensure_solver(args)
+        arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")
         try:
             data = self._current_pose_payload(
                 solver,
+                arm_slice=arm_slice,
                 explicit_joints=args.get("joints"),
                 extra_joints=args.get("extra_joints"),
             )
@@ -743,21 +810,29 @@ class IKPlugin:
             return self._error(str(exc))
         if data is None:
             return self._error("尚未收到实时关节状态（state/joint），且未传入 joints 参数")
-        return {"ok": True, **data}
+        result = {"ok": True, "arm": arm_name, **data}
+        # 多臂且未指定 arm 时，顺带返回全部臂的当前末端位姿
+        if not args.get("arm") and len(self._solvers) > 1 and args.get("joints") is None:
+            arms_data = {}
+            for name, s in self._solvers.items():
+                try:
+                    p = self._current_pose_payload(s, arm_slice=self._arm_slices.get(name), extra_joints=args.get("extra_joints"))
+                except KinematicsError:
+                    p = None
+                if p is not None:
+                    arms_data[name] = p
+            if arms_data:
+                result["arms"] = arms_data
+        return result
 
     # ── 求解与执行动作 ───────────────────────────────────────────────────────
 
-    def _ensure_solver(self, args: dict) -> tuple[IKSolver | None, str]:
-        with self._lock:
-            if self._solver is not None:
-                return self._solver, ""
-        try:
-            solver = self._build_solver(urdf_xml=args.get("urdf_xml"))
-            return solver, ""
-        except KinematicsError as exc:
-            return None, str(exc)
-
-    def _current_arm_seed(self, solver: IKSolver, explicit_seed=None) -> tuple[tuple[float, ...] | None, str]:
+    def _current_arm_seed(
+        self,
+        solver: IKSolver,
+        explicit_seed=None,
+        arm_slice: dict | None = None,
+    ) -> tuple[tuple[float, ...] | None, str]:
         if explicit_seed is not None:
             if not isinstance(explicit_seed, (list, tuple)) or len(explicit_seed) != solver.dof:
                 return None, f"seed 长度必须为 {solver.dof}"
@@ -765,11 +840,11 @@ class IKPlugin:
         with self._obs_lock:
             state = list(self._joint_state) if self._joint_state is not None else None
         if state is not None:
-            offset = int(self._arm_slice.get("offset", 0))
-            count = int(self._arm_slice.get("count", solver.dof))
+            sl = arm_slice if arm_slice is not None else self._arm_slice
+            offset = int(sl.get("offset", 0))
+            count = int(sl.get("count", solver.dof))
             if len(state) >= offset + count:
                 return tuple(float(v) for v in state[offset:offset + count]), ""
-        # 纯离线求解未接 state/joint 时，允许以限位中点为默认 seed；在线控臂由调用方检查
         return tuple(
             0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
             for lo, hi in zip(solver.lower, solver.upper)
@@ -780,13 +855,13 @@ class IKPlugin:
             return self._joint_state is not None
 
     def _solve_action(self, args: dict) -> dict:
-        solver, err = self._ensure_solver(args)
+        arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")
         pose = args.get("pose")
         if pose is None:
             return self._error("缺少必填参数 pose")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"))
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
         try:
@@ -795,6 +870,7 @@ class IKPlugin:
             return self._error(str(exc))
         return {
             "ok": res.converged,
+            "arm": arm_name,
             "converged": res.converged,
             "joints": list(res.joints),
             "joint_names": list(solver.joint_names),
@@ -805,17 +881,17 @@ class IKPlugin:
         }
 
     def _solve_sequence_action(self, args: dict) -> dict:
-        solver, err = self._ensure_solver(args)
+        arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")
         poses = args.get("poses")
         if not isinstance(poses, list) or not poses:
             return self._error("缺少必填参数 poses（非空位姿列表）")
-        seed, seed_err = self._current_arm_seed(solver, args.get("seed"))
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
-        max_vel = self._arm_slice.get("max_velocity") or [1.0] * solver.dof
+        max_vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
         seq = solve_sequence(
             solver,
             poses,
@@ -831,6 +907,7 @@ class IKPlugin:
         if not seq.ok:
             return {
                 "ok": False,
+                "arm": arm_name,
                 "error": seq.reason,
                 "failed_index": seq.failed_index,
                 "max_position_error_m": seq.max_position_error_m,
@@ -839,6 +916,7 @@ class IKPlugin:
             }
         return {
             "ok": True,
+            "arm": arm_name,
             "joint_names": list(solver.joint_names),
             "waypoints": [list(q) for q in seq.waypoints],
             "trajectory": [list(q) for q in seq.trajectory],
@@ -849,26 +927,29 @@ class IKPlugin:
         }
 
     def _move_to_action(self, args: dict) -> dict:
-        if not self._running or self._solver is None:
+        if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 move_to")
+        arm_name, solver, arm_slice, err = self._select_arm(args)
+        if err or solver is None:
+            return self._error(err or "求解器未初始化")
         pose = args.get("pose")
         if pose is None:
             return self._error("缺少必填参数 pose")
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划 move_to")
-        seed, seed_err = self._current_arm_seed(self._solver, args.get("seed"))
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
         seq = solve_point_path(
-            self._solver,
+            solver,
             pose,
             seed,
             max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=self._arm_slice.get("max_velocity"),
+            max_velocity=arm_slice.get("max_velocity"),
             extra_joints=args.get("extra_joints"),
         )
         if not seq.ok:
@@ -877,10 +958,12 @@ class IKPlugin:
         now_ms = int(time.time() * 1000)
         with self._lock:
             self._queue = list(seq.trajectory)
+            self._queue_arm = arm_name
             self._queue_index = 0
             self._queue_obs_ms = self._joint_state_ms or now_ms
         return {
             "ok": True,
+            "arm": arm_name,
             "accepted": True,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
@@ -890,32 +973,36 @@ class IKPlugin:
         }
 
     def _execute_sequence_action(self, args: dict) -> dict:
-        if not self._running or self._solver is None:
+        if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 execute_sequence")
+        arm_name, solver, arm_slice, err = self._select_arm(args)
+        if err or solver is None:
+            return self._error(err or "求解器未初始化")
         poses = args.get("poses")
         if not isinstance(poses, list) or not poses:
             return self._error("缺少必填参数 poses（非空位姿列表）")
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划序列")
-        seed, seed_err = self._current_arm_seed(self._solver, args.get("seed"))
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
         seq = solve_sequence(
-            self._solver,
+            solver,
             poses,
             seed,
             max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=self._arm_slice.get("max_velocity"),
+            max_velocity=arm_slice.get("max_velocity"),
             extra_joints=args.get("extra_joints"),
             connect_from_current=bool(args.get("connect_from_current", True)),
         )
         if not seq.ok:
             return {
                 "ok": False,
+                "arm": arm_name,
                 "error": seq.reason,
                 "failed_index": seq.failed_index,
                 "max_position_error_m": seq.max_position_error_m,
@@ -926,10 +1013,12 @@ class IKPlugin:
         now_ms = int(time.time() * 1000)
         with self._lock:
             self._queue = list(seq.trajectory)
+            self._queue_arm = arm_name
             self._queue_index = 0
             self._queue_obs_ms = self._joint_state_ms or now_ms
         return {
             "ok": True,
+            "arm": arm_name,
             "accepted": True,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
@@ -987,11 +1076,12 @@ class IKPlugin:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
 
-    def _assemble_full_command(self, arm_joints: tuple[float, ...]) -> list[float]:
+    def _assemble_full_command(self, arm_joints: tuple[float, ...], arm_name: str = "") -> list[float]:
         """将活跃臂关节角填回下游完整的 dof 向量（非 IK 段保持当前实测或安全中位）。"""
-        dof = int(self._arm_slice.get("dof", len(arm_joints)))
-        offset = int(self._arm_slice.get("offset", 0))
-        count = int(self._arm_slice.get("count", len(arm_joints)))
+        sl = self._arm_slices.get(arm_name) or self._arm_slice
+        dof = int(sl.get("dof", len(arm_joints)))
+        offset = int(sl.get("offset", 0))
+        count = int(sl.get("count", len(arm_joints)))
 
         with self._obs_lock:
             state = list(self._joint_state) if self._joint_state is not None else None
@@ -999,8 +1089,8 @@ class IKPlugin:
         if state is not None and len(state) >= dof:
             full = list(state[:dof])
         else:
-            all_lo = self._arm_slice.get("all_lower")
-            all_hi = self._arm_slice.get("all_upper")
+            all_lo = sl.get("all_lower")
+            all_hi = sl.get("all_upper")
             if all_lo and all_hi:
                 full = [
                     0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
@@ -1014,19 +1104,20 @@ class IKPlugin:
 
     def next_command(self) -> dict | None:
         """产出下一拍 motus.control/1 指令字典；无可发指令或求解失败返回 None（静默）。"""
-        if not self._running or self._solver is None:
+        if not self._running or not self._solvers:
             return None
 
         now_ms = int(time.time() * 1000)
         arm_joints: tuple[float, ...] | None = None
+        active_arm = self._default_arm
         obs_ms = now_ms
 
         # 优先消费队列轨迹（move_to / execute_sequence）
         with self._lock:
             if self._queue_index < len(self._queue):
                 arm_joints = self._queue[self._queue_index]
+                active_arm = self._queue_arm or self._default_arm
                 self._queue_index += 1
-                # 队列中每拍以当前观测时间戳（或发布时刻）作为新鲜基准
                 obs_ms = now_ms
                 if self._queue_index >= len(self._queue):
                     self._queue = []
@@ -1044,7 +1135,7 @@ class IKPlugin:
                 eef_seq = self._stream_eef_seq
                 live_state = list(self._joint_state) if self._joint_state is not None else None
 
-            if target_pose is None or self._tracker is None:
+            if target_pose is None or self._tracker is None or self._solver is None:
                 return None
 
             offset = int(self._arm_slice.get("offset", 0))
@@ -1065,9 +1156,10 @@ class IKPlugin:
                     self._last_reject_reason = reason
                 return None
             arm_joints = solved
+            active_arm = self._default_arm
             obs_ms = eef_ms or now_ms
 
-        full_values = self._assemble_full_command(arm_joints)
+        full_values = self._assemble_full_command(arm_joints, arm_name=active_arm)
         with self._lock:
             self._seq += 1
             seq = self._seq

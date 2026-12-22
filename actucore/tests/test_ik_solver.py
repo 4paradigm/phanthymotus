@@ -112,7 +112,13 @@ def _make_solver(**kwargs) -> IKSolver:
 
 
 def test_single_point_fk_ik_roundtrip():
-    solver = _make_solver()
+    # 不显式传 tip_link 时自动从末关节 j7 推导 ee_link
+    solver = IKSolver(
+        urdf_xml=SEVEN_DOF_URDF,
+        base_link="base_link",
+        joint_names=ARM_JOINTS,
+    )
+    assert solver.tip_link == "ee_link"
     q_true = [0.25, 0.45, -0.30, 0.85, 0.20, -0.50, 0.40]
     target_pose = solver.forward(q_true)
 

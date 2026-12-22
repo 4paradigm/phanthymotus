@@ -360,6 +360,63 @@ def parse_urdf_chain(urdf_xml: str, *, tip_link: str, base_link: str | None = No
     return cur, chain
 
 
+def infer_tip_link(urdf_xml: str, joint_names: list[str] | tuple[str, ...]) -> str:
+    """从最后一个活跃关节的 child link 沿 fixed 关节自动推导末端 tip_link。"""
+    if not joint_names:
+        raise KinematicsError("无法自动推导 tip_link：缺少 joint_names")
+    if not isinstance(urdf_xml, str) or not urdf_xml.strip():
+        raise KinematicsError("URDF 内容为空")
+    upper_xml = urdf_xml.upper()
+    if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+        raise KinematicsError("拒绝包含 DOCTYPE/ENTITY 声明的 URDF")
+    try:
+        root = ET.fromstring(urdf_xml)
+    except ET.ParseError as exc:
+        raise KinematicsError(f"URDF XML 解析失败：{exc}") from exc
+
+    last_joint = str(joint_names[-1])
+    joint_child: dict[str, str] = {}
+    fixed_children: dict[str, list[str]] = {}
+    for el in root.findall("joint"):
+        name = el.get("name") or ""
+        jtype = (el.get("type") or "").strip().lower()
+        p_el = el.find("parent")
+        c_el = el.find("child")
+        if not name or p_el is None or c_el is None:
+            continue
+        parent = p_el.get("link") or ""
+        child = c_el.get("link") or ""
+        if not parent or not child:
+            continue
+        joint_child[name] = child
+        if jtype == "fixed":
+            fixed_children.setdefault(parent, []).append(child)
+
+    if last_joint not in joint_child:
+        raise KinematicsError(f"URDF 中找不到末关节 {last_joint!r}，无法自动推导 tip_link")
+
+    cur = joint_child[last_joint]
+    visited = {cur}
+    while True:
+        children = [c for c in fixed_children.get(cur, []) if c not in visited]
+        if not children:
+            return cur
+        # 优先选择标准末端命名（跳过 *_1 / *_2 等辅助子 frame）
+        preferred = [
+            c for c in children
+            if any(tok in c.lower() for tok in ("end_effector", "tool0", "tcp", "ee_link", "hand_tcp"))
+            and not c[-2:].startswith("_")
+        ]
+        if preferred:
+            return preferred[0]
+        if len(children) == 1:
+            cur = children[0]
+            visited.add(cur)
+            continue
+        # 多个 fixed 分支且无明显末端命名时，停在当前末关节 link
+        return cur
+
+
 # ── 通用 CLIK 求解器 ──────────────────────────────────────────────────────────
 
 class IKSolver:
@@ -370,7 +427,7 @@ class IKSolver:
         *,
         urdf_xml: str | None = None,
         urdf_path: str | None = None,
-        tip_link: str,
+        tip_link: str | None = None,
         base_link: str | None = None,
         joint_names: list[str] | tuple[str, ...] | None = None,
         lower_limits: list[float] | tuple[float, ...] | None = None,
@@ -392,11 +449,15 @@ class IKSolver:
             with open(urdf_path, "r", encoding="utf-8") as fh:
                 urdf_xml = fh.read()
 
+        resolved_tip = (tip_link or "").strip()
+        if not resolved_tip:
+            resolved_tip = infer_tip_link(urdf_xml, joint_names or ())
+
         resolved_base, chain = parse_urdf_chain(
-            urdf_xml, tip_link=tip_link, base_link=base_link
+            urdf_xml, tip_link=resolved_tip, base_link=base_link
         )
         self.base_link = resolved_base
-        self.tip_link = tip_link
+        self.tip_link = resolved_tip
         self._chain = tuple(chain)
 
         # 预先缓存每个关节的固定 origin 变换矩阵与单位轴向量，热路径零重复三角计算

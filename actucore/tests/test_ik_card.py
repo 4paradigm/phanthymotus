@@ -400,3 +400,90 @@ def test_start_fetches_urdf_from_downstream_urdf_topic(monkeypatch):
     assert res["tip_link"] == "ee_link"
     assert any(t == "/kuavo/arm_servo/urdf" and q.durability == "transient_local" for t, q in sub_qos)
     card.dispatch("ik", {"action": "stop"})
+
+
+def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
+    """不填 arm_group、不填 tip_link，双臂机器人直接启动并支持分别控制左右臂。"""
+    def _arm_xml(side: str, y_sign: float) -> str:
+        return f"""
+        <link name="zarm_{side}1_link"/><link name="zarm_{side}2_link"/><link name="zarm_{side}3_link"/>
+        <link name="zarm_{side}4_link"/><link name="zarm_{side}5_link"/><link name="zarm_{side}6_link"/>
+        <link name="zarm_{side}7_link"/><link name="zarm_{side}7_end_effector"/>
+        <joint name="zarm_{side}1_joint" type="revolute">
+          <parent link="waist_yaw_link"/><child link="zarm_{side}1_link"/>
+          <origin xyz="0 {0.2 * y_sign} 0.2" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.8" upper="2.8"/>
+        </joint>
+        <joint name="zarm_{side}2_joint" type="revolute">
+          <parent link="zarm_{side}1_link"/><child link="zarm_{side}2_link"/>
+          <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="1 0 0"/><limit lower="-2.2" upper="2.2"/>
+        </joint>
+        <joint name="zarm_{side}3_joint" type="revolute">
+          <parent link="zarm_{side}2_link"/><child link="zarm_{side}3_link"/>
+          <origin xyz="0 0 -0.25" rpy="0 0 0"/><axis xyz="0 0 1"/><limit lower="-2.8" upper="2.8"/>
+        </joint>
+        <joint name="zarm_{side}4_joint" type="revolute">
+          <parent link="zarm_{side}3_link"/><child link="zarm_{side}4_link"/>
+          <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.4" upper="2.4"/>
+        </joint>
+        <joint name="zarm_{side}5_joint" type="revolute">
+          <parent link="zarm_{side}4_link"/><child link="zarm_{side}5_link"/>
+          <origin xyz="0 0 -0.25" rpy="0 0 0"/><axis xyz="0 0 1"/><limit lower="-2.8" upper="2.8"/>
+        </joint>
+        <joint name="zarm_{side}6_joint" type="revolute">
+          <parent link="zarm_{side}5_link"/><child link="zarm_{side}6_link"/>
+          <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.2" upper="2.2"/>
+        </joint>
+        <joint name="zarm_{side}7_joint" type="revolute">
+          <parent link="zarm_{side}6_link"/><child link="zarm_{side}7_link"/>
+          <origin xyz="0 0 -0.1" rpy="0 0 0"/><axis xyz="0 0 1"/><limit lower="-3.14" upper="3.14"/>
+        </joint>
+        <joint name="zarm_{side}7_end_effector_joint" type="fixed">
+          <parent link="zarm_{side}7_link"/><child link="zarm_{side}7_end_effector"/>
+          <origin xyz="0 0 -0.05" rpy="0 0 0"/>
+        </joint>"""
+
+    urdf_text = f'<robot name="dual_arm"><link name="waist_yaw_link"/>{_arm_xml("l", 1.0)}{_arm_xml("r", -1.0)}</robot>'
+    names = [f"zarm_{s}{i}_joint" for s in ("l", "r") for i in range(1, 8)]
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 14,
+        "joint_names": names,
+        "units": {"angle": "rad", "time": "s"},
+        "frame": "waist_yaw_link",
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 7, "unit": "rad", "resource": "arm_l"},
+            {"name": "arm_r", "offset": 7, "count": 7, "unit": "rad", "resource": "arm_r"},
+        ],
+        "limits": {
+            "lower": [-3.0] * 14,
+            "upper": [3.0] * 14,
+            "max_velocity": [1.0] * 14,
+            "max_delta_per_step": [0.05] * 14,
+        },
+        "rate": {"expected_hz": 20.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+    }
+    # 完全零配置（不填 arm_group / tip_link / urdf_path）
+    card = IKPlugin({}, executor=None)
+    assert set(card.get_tools()[0]["configSchema"]["properties"]) == {"arm_group", "tip_link", "urdf_path"}
+
+    res = card.dispatch("ik", {"action": "start", "control_interface": desc, "urdf_xml": urdf_text})
+    assert res["state"] == "running"
+    assert res["arms"]["arm_l"]["tip_link"] == "zarm_l7_end_effector"
+    assert res["arms"]["arm_r"]["tip_link"] == "zarm_r7_end_effector"
+
+    # 注入 14 维实时状态，验证 get_pose 一次返回左右双臂
+    q_state = [0.1, 0.2, 0.0, -0.8, 0.0, 0.3, 0.0, 0.1, -0.2, 0.0, -0.8, 0.0, 0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": 3000})))
+    gp = card.dispatch("ik", {"action": "get_pose"})
+    assert gp["ok"] is True
+    assert set(gp["arms"]) == {"arm_l", "arm_r"}
+
+    # 控右臂 arm_r 时，左臂 0..6 严格保持原值
+    p_r = list(gp["arms"]["arm_r"]["pose"])
+    p_r[0] += 0.02
+    mv = card.dispatch("ik", {"action": "move_to", "arm": "arm_r", "pose": p_r})
+    assert mv["ok"] is True and mv["arm"] == "arm_r"
+    cmd = card.next_command()
+    assert cmd is not None
+    assert cmd["values"][0:7] == pytest.approx(q_state[0:7])
