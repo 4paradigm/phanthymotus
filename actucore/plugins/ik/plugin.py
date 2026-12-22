@@ -254,6 +254,7 @@ class IKPlugin:
         self._queues: dict[str, list[tuple[float, ...]]] = {}
         self._queue_indices: dict[str, int] = {}
         self._queue_events: dict[str, tuple[threading.Event, list[str]]] = {}
+        self._last_sent_arm: dict[str, tuple[tuple[float, ...], float]] = {}
         self._queue_obs_ms = 0
 
         # 实时观测（由 ROS 订阅回调更新）
@@ -739,6 +740,7 @@ class IKPlugin:
             self._last_error = ""
             self._queues = {}
             self._queue_indices = {}
+            self._last_sent_arm = {}
 
         # 5. 建立 ROS 节点、发布器、订阅器，最后再挂到 executor
         try:
@@ -804,6 +806,7 @@ class IKPlugin:
             self._running = False
             self._queues = {}
             self._queue_indices = {}
+            self._last_sent_arm = {}
             for ev, box in self._queue_events.values():
                 box[0] = "interrupted"
                 ev.set()
@@ -838,6 +841,7 @@ class IKPlugin:
             if target_arm and target_arm in self._solvers:
                 self._queues.pop(target_arm, None)
                 self._queue_indices.pop(target_arm, None)
+                self._last_sent_arm.pop(target_arm, None)
                 item = self._queue_events.pop(target_arm, None)
                 if item is not None:
                     item[1][0] = "interrupted"
@@ -847,6 +851,7 @@ class IKPlugin:
             else:
                 self._queues = {}
                 self._queue_indices = {}
+                self._last_sent_arm = {}
                 for ev, box in self._queue_events.values():
                     box[0] = "interrupted"
                     ev.set()
@@ -1070,12 +1075,32 @@ class IKPlugin:
                         return tuple(float(v) for v in frame), ""
         with self._obs_lock:
             state = list(self._joint_state) if self._joint_state is not None else None
+        measured_arm: tuple[float, ...] | None = None
         if state is not None:
             sl = arm_slice if arm_slice is not None else self._arm_slice
             offset = int(sl.get("offset", 0))
             count = int(sl.get("count", solver.dof))
             if len(state) >= offset + count:
-                return tuple(float(v) for v in state[offset:offset + count]), ""
+                measured_arm = tuple(float(v) for v in state[offset:offset + count])
+        # 若刚播完上一段轨迹（< 0.5s，下游 watchdog 未过期）且实测滞后在 anchor_drift 内，
+        # 无缝衔接上次末帧，避免首帧与下游 ControlSink 产生超步长跳变
+        if arm_name:
+            with self._lock:
+                last_item = self._last_sent_arm.get(arm_name)
+            if last_item is not None:
+                last_frame, last_mono = last_item
+                anchor_drift = float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT))
+                if (
+                    len(last_frame) == solver.dof
+                    and (time.monotonic() - last_mono) < 0.5
+                    and (
+                        measured_arm is None
+                        or max(abs(a - b) for a, b in zip(last_frame, measured_arm)) <= anchor_drift
+                    )
+                ):
+                    return last_frame, ""
+        if measured_arm is not None:
+            return measured_arm, ""
         return tuple(
             0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
             for lo, hi in zip(solver.lower, solver.upper)
@@ -1172,6 +1197,8 @@ class IKPlugin:
         base_jmap: dict[str, float] = {}
         all_names = list(self._descriptor.get("joint_names") or [])
         with self._obs_lock:
+            if self._full_joint_map:
+                base_jmap.update(self._full_joint_map)
             state = list(self._joint_state) if self._joint_state is not None else None
         if state is not None and len(state) >= len(all_names):
             for n, v in zip(all_names, state):
@@ -2221,12 +2248,15 @@ class IKPlugin:
         obs_ms = now_ms
 
         # 1. 合并消费所有活跃臂的轨迹队列（支持双臂同步并发执行）
+        now_mono = time.monotonic()
         with self._lock:
             finished: list[str] = []
             for arm_name, traj in list(self._queues.items()):
                 idx = self._queue_indices.get(arm_name, 0)
                 if idx < len(traj):
-                    arm_updates[arm_name] = traj[idx]
+                    frame = traj[idx]
+                    arm_updates[arm_name] = frame
+                    self._last_sent_arm[arm_name] = (frame, now_mono)
                     idx += 1
                     self._queue_indices[arm_name] = idx
                     if idx >= len(traj):
@@ -2240,6 +2270,11 @@ class IKPlugin:
                 if item is not None:
                     item[1][0] = "completed"
                     item[0].set()
+        if arm_updates:
+            with self._obs_lock:
+                live_obs_ms = self._joint_state_ms
+            if live_obs_ms > 0:
+                obs_ms = live_obs_ms
 
         # 2. 若无队列任务，处理在线流式 control/eef
         if not arm_updates:

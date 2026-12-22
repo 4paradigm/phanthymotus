@@ -916,3 +916,38 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     assert res_mixed["arms"]["arm_l"]["motion_mode"] == "arc"
     assert res_mixed["arms"]["arm_r"]["motion_mode"] == "linear"
     assert res_mixed["arms"]["arm_l"]["steps"] == res_mixed["arms"]["arm_r"]["steps"]
+
+
+def test_queued_command_preserves_live_obs_stamp_and_back_to_back_seed_continuity():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q0,
+        "stamp_ms": 1700000123456,
+    })))
+
+    # 1. 队列下发的 obs_stamp_ms 必须反映真实关节观测时间戳，不能伪造为 now_ms
+    res1 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}, "wait": False})
+    assert res1["ok"] is True, res1
+    last_cmd = None
+    for _ in range(200):
+        cmd = card.next_command()
+        if cmd is None:
+            break
+        assert cmd["obs_stamp_ms"] == 1700000123456
+        last_cmd = cmd
+    assert last_cmd is not None
+
+    # 2. 刚播完第一段轨迹（< 0.5s）紧接着下发第二段，且实测关节仍滞后 0.08 rad：
+    #    新轨迹首帧应无缝衔接上一拍末帧 last_cmd["values"]，避免撞上下游 max_delta_per_step
+    res2 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}, "wait": False})
+    assert res2["ok"] is True, res2
+    first_of_second = card.next_command()
+    assert first_of_second is not None
+    assert first_of_second["values"] == pytest.approx(last_cmd["values"], abs=1e-6)
