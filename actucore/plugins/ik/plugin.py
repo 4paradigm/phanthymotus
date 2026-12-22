@@ -984,8 +984,8 @@ class IKPlugin:
         else:
             with self._obs_lock:
                 state = list(self._joint_state) if self._joint_state is not None else None
-                stamp_ms = self._joint_state_ms or int(time.time() * 1000)
-            if state is None:
+                stamp_ms = self._joint_state_ms
+            if state is None or stamp_ms <= 0:
                 return None
             sl = arm_slice if arm_slice is not None else self._arm_slice
             offset = int(sl.get("offset", 0))
@@ -1545,7 +1545,7 @@ class IKPlugin:
     ) -> dict:
         if not arms_spec:
             return self._error("arms 参数不能为空字典")
-        if args.get("seed") is None and not self._has_live_joint_state():
+        if not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划多臂运动")
         speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
         if scale_err:
@@ -1994,7 +1994,7 @@ class IKPlugin:
             arms_spec = args["arms"]
             if not arms_spec:
                 return self._error("arms 参数不能为空字典")
-            if args.get("seed") is None and not self._has_live_joint_state():
+            if not self._has_live_joint_state():
                 return self._error("尚未收到实时关节状态（sensor/skeleton），拒绝盲目规划 move_joints")
             sync_duration = bool(args.get("sync_duration", True))
             planned_raw: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]] = {}
@@ -2488,7 +2488,21 @@ class IKPlugin:
         rate_cfg = self._descriptor.get("rate") or {}
         max_obs_age_ms = int(rate_cfg.get("max_obs_age_ms") or rate_cfg.get("watchdog_ms") or 0)
         obs_age_ms = int((time.monotonic() - live_recv_mono) * 1000.0) if live_recv_mono > 0.0 else 0
-        if max_obs_age_ms <= 0 or (live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms):
+        if max_obs_age_ms <= 0:
+            acp_missing: list[tuple[str, dict]] = []
+            with self._lock:
+                if self._queues:
+                    self._queues.clear()
+                    self._queue_indices.clear()
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        "下游 descriptor 未声明 rate.max_obs_age_ms 或 rate.watchdog_ms，fail-closed 停止下发"
+                    )
+                    acp_missing = self._drain_acp_actions_locked(reason="missing_rate_guard")
+            for aid, res in acp_missing:
+                self._fire_acp_async(aid, "failed", res)
+            return None
+        if live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms:
             acp_stale: list[tuple[str, dict]] = []
             with self._lock:
                 if self._queues:

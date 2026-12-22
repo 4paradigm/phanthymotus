@@ -30,6 +30,7 @@ def post_acp(
     if not action_id:
         return False
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    # Agent Core's local HTTPS server uses a self-signed certificate on localhost (see README_dev).
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
