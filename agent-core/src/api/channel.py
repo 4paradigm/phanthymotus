@@ -17,7 +17,7 @@ api/channel.py — Channel 管理 REST API。
 import asyncio
 
 import fastapi
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from channel.manager import (
     manager, get_channel_config, add_channel_config,
@@ -29,6 +29,7 @@ import config
 import auth
 
 router = fastapi.APIRouter(prefix='/channel', tags=['channel'])
+_IMAGE_SWITCH = AliasChoices('read_context_images', 'read_all_context_images')
 
 
 # ── Channel CRUD ─────────────────────────────────────────────────────────────
@@ -47,7 +48,7 @@ class AddChannelReq(BaseModel):
     trusted_bots: list[dict] = Field(default_factory=list)
     chat_only: bool = False  # Channel policy: may only reply to its own chat
     context_message_limit: int = Field(default=15, ge=1, le=50, strict=True)
-    read_context_images: bool = True
+    read_context_images: bool = Field(default=True, validation_alias=_IMAGE_SWITCH)
 
 
 @router.post('/add')
@@ -95,7 +96,7 @@ class UpdateChannelReq(BaseModel):
     trusted_bots: list[dict] | None = None
     chat_only: bool | None = None
     context_message_limit: int | None = Field(default=None, ge=1, le=50, strict=True)
-    read_context_images: bool | None = None
+    read_context_images: bool | None = Field(default=None, validation_alias=_IMAGE_SWITCH)
 
 
 @router.put('/{channel_id}')

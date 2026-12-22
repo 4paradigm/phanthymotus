@@ -2689,10 +2689,11 @@ class Event:
                 print(f'[decision] subagents: {_sa_summary}')
 
         # 广播触发事件到前端
+        activity_text = trigger_event.get('_activity_text', trigger_event.get('text', ''))
         await push_event({
             'type':    'trigger',
             'mcp_id':  trigger_event.get('source', ''),
-            'payload': {'text': _activity_text(trigger_event.get('text', ''))},
+            'payload': {'text': _activity_text(activity_text)},
         })
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）

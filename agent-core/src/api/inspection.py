@@ -63,6 +63,14 @@ def _push_factory(topic: str):
     """Create a push callback for a topic that fans out to all WS consumers."""
     _push_count = [0]
     async def _push(data: bytes, msg_fmt: str):
+        # DDS 原文供决策核心使用。看板订阅和重连快照都无需图片上下文。
+        if topic.startswith('/channel/request/') and b'"message_context"' in data:
+            try:
+                payload = json.loads(data)
+                payload.pop('message_context', None)
+                data = json.dumps(payload, ensure_ascii=False).encode()
+            except (ValueError, TypeError, AttributeError):
+                return
         # Cache latest frame for snapshot push on new connections
         _last_frame[topic] = data
         queues = _topic_queues.get(topic, [])
@@ -82,7 +90,6 @@ def _push_factory(topic: str):
         # 处理 perf_span 类型消息（来自 perception TTS 等组件）
         if topic == '/perception/perf_spans':
             try:
-                import json
                 text = data.decode('utf-8') if isinstance(data, bytes) else data
                 span_data = json.loads(text)
                 if span_data.get('type') == 'perf_span':

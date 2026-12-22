@@ -83,10 +83,10 @@ function _renderChannels(channels) {
             Trusted Bots: ${(ch.trusted_bots || []).length}
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="read-context-images">
-            上文读图：${ch.read_context_images !== false ? '开启' : '关闭'}
+            群聊读图：${ch.read_context_images !== false ? '开启' : '关闭'}
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="context-limit">
-            上文消息：${Number(ch.context_message_limit) || 15} 条
+            图片上限：${Number(ch.context_message_limit) || 15} 张
           </button>` : ''}
         ${ch.platform === 'qq' ? `
           <button class="btn-ghost btn-sm" data-channel-action="qq-group">
@@ -161,14 +161,14 @@ function _showAddForm() {
         </label>
       </div>
       <div class="channel-form-row hidden" id="channel-form-read-context-images-row">
-        <label title="读取上文条数范围内的全部图片，并由 Agent 逐张查看">
-          <input type="checkbox" id="channel-form-read-context-images" checked /> 读取上文中的全部图片
+        <label title="支持先发图再 @，也可以先 @ 再单独发图">
+          <input type="checkbox" id="channel-form-read-context-images" checked /> 群聊读图
         </label>
       </div>
       <div class="channel-form-row hidden" id="channel-form-context-limit-row">
-        <label for="channel-form-context-limit">上文消息条数</label>
+        <label for="channel-form-context-limit">图片上限（张）</label>
         <input type="number" id="channel-form-context-limit" value="15" min="1" max="50" step="1" />
-        <span class="channel-users-hint">限定群聊 @ 之前的上文范围，不扫描群的全部历史。</span>
+        <span class="channel-users-hint">只计独立图片。未指定前后时先等新图，超时再找旧图。</span>
       </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
@@ -243,6 +243,13 @@ function _showAddForm() {
   document.getElementById('channel-form-cancel').addEventListener('click', () => form.remove());
 }
 
+function _imageLimit(value) {
+  const limit = Number(value);
+  if (Number.isInteger(limit) && limit >= 1 && limit <= 50) return limit;
+  alert('图片上限需为 1 到 50 的整数。');
+  return null;
+}
+
 async function _submitAdd(formEl) {
   const submitBtn = document.getElementById('channel-form-submit');
   if (submitBtn.disabled) return;  // 防止重复提交
@@ -258,14 +265,9 @@ async function _submitAdd(formEl) {
   const enabled = document.getElementById('channel-form-enabled').checked;
   const botToBotEnabled = platform === 'feishu'
     && document.getElementById('channel-form-bot-to-bot').checked;
-  const contextLimit = platform === 'feishu'
-    ? Number(document.getElementById('channel-form-context-limit').value) : undefined;
-  const readAllContextImages = platform === 'feishu'
-    && document.getElementById('channel-form-read-context-images').checked;
-  if (platform === 'feishu' && (!Number.isInteger(contextLimit) || contextLimit < 1 || contextLimit > 50)) {
-    alert('上文消息条数需为 1 到 50 的整数。');
-    return;
-  }
+  const imageLimit = platform === 'feishu'
+    ? _imageLimit(document.getElementById('channel-form-context-limit').value) : undefined;
+  if (imageLimit === null) return;
 
   if (!id) { alert('ID is required'); return; }
 
@@ -305,8 +307,8 @@ async function _submitAdd(formEl) {
         enabled,
         bot_to_bot_enabled: botToBotEnabled,
         ...(platform === 'feishu' ? {
-          context_message_limit: contextLimit,
-          read_context_images: readAllContextImages,
+          context_message_limit: imageLimit,
+          read_context_images: document.getElementById('channel-form-read-context-images').checked,
         } : {}),
       }),
     });
@@ -387,21 +389,18 @@ async function _updateFeishuContext(channel, btn, updates, label) {
 function _setContextImageReading(channel, btn) {
   return _updateFeishuContext(channel, btn, {
     read_context_images: channel.read_context_images === false,
-  }, '上文读图设置');
+  }, '群聊读图设置');
 }
 
 function _setContextLimit(channel, btn) {
-  const value = prompt('群聊 @ 时读取之前多少条消息？（1–50，文字和图片都计数）',
+  const value = prompt('每次群聊指令最多读取多少张图片？（1–50，只计独立图片）',
     String(channel.context_message_limit ?? 15));
   if (value === null) return;
-  const limit = Number(value);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-    alert('上文消息条数需为 1 到 50 的整数。');
-    return;
-  }
+  const limit = _imageLimit(value);
+  if (limit === null) return;
   return _updateFeishuContext(channel, btn, {
     context_message_limit: limit,
-  }, '上文消息条数');
+  }, '图片上限');
 }
 
 async function _channelSetBotToBot(id, enabled, btn) {

@@ -2,6 +2,7 @@
 channel/store.py — 入站媒体文件的持久化存储。
 
 落盘位置：`./resource/channel_files/{channel_id}/{YYYYMMDD}/{ts}_{rand}_{name}`
+按资源键复用的附件保存在同一渠道的 cache 目录，沿用统一清理策略。
 `./resource` 在部署时挂载为宿主持久卷（deploy/docker-compose.yml:
 `/opt/phanthy-motus/data:/work/resource`），因此容器重建后文件仍在。
 
@@ -69,7 +70,7 @@ def is_inbound_media(path: str | pathlib.Path) -> bool:
 
 def cached_path(channel_id: str, resource_key: str, name: str, fallback_ext: str = '') -> pathlib.Path:
     """平台资源键决定稳定路径；同一图片在多次上文中只保留一份。"""
-    d = dir_for(channel_id)
+    d = _ROOT / _safe_name(channel_id) / 'cache'
     filename = _safe_name(resource_key) + '_' + _safe_name(name, fallback_ext)
     if len(filename) > 180:
         filename = filename[:180]
@@ -81,12 +82,12 @@ def attachment_from_path(path: str | pathlib.Path, *, kind: str, name: str = '',
     """读取已缓存的平台附件；清理任务删除文件后自动回源下载。"""
     try:
         p = pathlib.Path(path)
-        size = p.stat().st_size
-        if not p.is_file():
+        stat = p.stat()
+        if not stat.st_size or not p.is_file() or stat.st_mtime < time.time() - _MAX_AGE_DAYS * 86400:
             return None
     except OSError:
         return None
-    return Attachment(kind=kind, path=str(p.resolve()), name=name or p.name, mime=mime, size=size)
+    return Attachment(kind=kind, path=str(p.resolve()), name=name or p.name, mime=mime, size=stat.st_size)
 
 
 def save_bytes(channel_id: str, data: bytes, *, kind: str, name: str = '',
@@ -97,6 +98,8 @@ def save_bytes(channel_id: str, data: bytes, *, kind: str, name: str = '',
         dir_for(channel_id)
         / f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
     ).resolve()
+    if path is not None:
+        p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, 'wb') as f:
         f.write(data)
     maybe_prune()

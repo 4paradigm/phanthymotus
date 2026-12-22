@@ -30,6 +30,15 @@ KIND_FILE  = 'file'
 _DEDUP_MAX = 512
 
 
+def context_image_settings(config: dict) -> dict:
+    """保留旧渠道的读图开关和数量字段，计数单位为独立图片。"""
+    return {
+        'context_message_limit': config.get('context_message_limit', 15),
+        'read_context_images': config.get(
+            'read_context_images', config.get('read_all_context_images', True)),
+    }
+
+
 @dataclass
 class Attachment:
     """一个媒体文件（入站已落盘 / 出站待上传）。"""
@@ -175,8 +184,9 @@ class ChannelAdapter(ABC):
         """返回 (是否连通, 失败原因)。默认只看 _running，子类应重写为真实探测。"""
         return (self._running, '' if self._running else 'adapter not running')
 
-    async def get_message_context(self, msg: InboundMessage) -> dict:
-        """权限检查通过后按需读取本次消息的上文；默认无需平台历史。"""
+    async def get_message_context(self, msg: InboundMessage, *,
+                                  can_read: Callable[[], bool] | None = None) -> dict:
+        """按需收集上下文。若等待后才读取，须再次调用 can_read 确认权限。"""
         return {}
 
     def should_auto_reconnect(self) -> bool:
