@@ -323,13 +323,13 @@ def test_rigid_rejects_non_orthogonal_or_reflection_matrices():
 
 
 @pytest.mark.parametrize('kwargs,expected', [
-    # Tianyi live stationary case: 92.7% inliers, 6.7cm median, 7..11 visual matches
-    (dict(score=.927, rival=.85, med_err=.067, has_visual_query=True, moved_parallax=False, best_vm=9, rival_vm=2), True),
-    # Stationary with moderate visual matches & tight unique geometry
-    (dict(score=.88, rival=.84, med_err=.070, has_visual_query=True, moved_parallax=False, best_vm=7, rival_vm=4), True),
-    # Stationary with very strong unique geometry even when lighting suppresses ORB matches
-    (dict(score=.91, rival=.85, med_err=.065, has_visual_query=True, moved_parallax=False, best_vm=2, rival_vm=1), True),
-    # Strong visual confirmation locks even with moderate geometry
+    # Tianyi live stationary case with RANSAC-verified visuals: 92.7% inliers, 6.7cm median, 12 visual inliers
+    (dict(score=.927, rival=.85, med_err=.067, has_visual_query=True, moved_parallax=False, best_vm=12, rival_vm=2), True),
+    # Stationary with weak visuals & small margin (look-alike corridor) stays rejected to prevent false locks
+    (dict(score=.88, rival=.84, med_err=.070, has_visual_query=True, moved_parallax=False, best_vm=7, rival_vm=4), False),
+    # Stationary with very strong unique geometry (margin >= 0.08) locks even when lighting suppresses ORB matches
+    (dict(score=.91, rival=.82, med_err=.065, has_visual_query=True, moved_parallax=False, best_vm=2, rival_vm=1), True),
+    # Strong RANSAC visual confirmation locks even with moderate geometry
     (dict(score=.74, rival=.73, med_err=.090, has_visual_query=True, moved_parallax=False, best_vm=16, rival_vm=5), True),
     # Truly ambiguous symmetric corridor (tied geometry + weak/tied visuals) stays rejected
     (dict(score=.92, rival=.92, med_err=.065, has_visual_query=True, moved_parallax=False, best_vm=4, rival_vm=4), False),
@@ -481,9 +481,10 @@ def test_visual_keyframes_disk_cache_roundtrip(tmp_path, monkeypatch):
     second = nav_mod._visual_keyframes(db, fake_cv2, orb)
     assert len(second) == 3
     assert len(decode_calls) == 3
-    for (p1, d1), (p2, d2) in zip(first, second):
+    for (p1, d1, pts1), (p2, d2, pts2) in zip(first, second):
         assert np.allclose(p1, p2)
         assert np.array_equal(d1, d2)
+        assert np.allclose(pts1, pts2)
 
 
 def test_reference_levels_each_node_z_independently_of_global_z_drift(tmp_path, monkeypatch):

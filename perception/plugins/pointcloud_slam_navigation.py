@@ -53,9 +53,10 @@ def _scan(points):
 
 
 _GRID_CACHE_VERSION = 4
-_VKF_CACHE_VERSION = 2
+_VKF_CACHE_VERSION = 3
 _MIN_VISUAL_KEYFRAMES = 120
 _MAX_VISUAL_KEYFRAMES = 1000
+_ORB_MAX_HAMMING_DIST = 45
 
 
 def _gpu_visual_match_counts(pairs, kf_idx, kf_poses, *, max_dist=_GPU_CROSS_KF_MAX_DIST, ratio=.75):
@@ -103,13 +104,15 @@ def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_paral
                 and med_err <= _GLOBAL_ACCEPT_MEDIAN)
     if med_err > _GLOBAL_ACCEPT_MEDIAN:
         return False
+    # With RANSAC-verified visual inliers, false office-texture aliases collapse to ~0-4,
+    # allowing fast, high-recall stationary locks without risking look-alike corridors.
     visual_confirmed = (
-        best_vm >= 15
-        and best_vm >= max(int(rival_vm * 1.5), rival_vm + 5)
+        best_vm >= 12
+        and best_vm >= max(int(rival_vm * 1.5), rival_vm + 4)
     )
     if visual_confirmed:
-        if (best_vm >= 22
-                and best_vm >= max(int(rival_vm * 1.8), rival_vm + 8)
+        if (best_vm >= 18
+                and best_vm >= max(int(rival_vm * 1.8), rival_vm + 6)
                 and score >= .65):
             return True
         return score >= _GLOBAL_ACCEPT_INLIER
@@ -117,23 +120,13 @@ def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_paral
     # achieve >0.95 inlier fraction on small map patches; require visual confirmation.
     if scan_points is not None and scan_points < 300:
         return False
-    visual_supported = (
-        score >= .82
-        and med_err <= .085
-        and best_vm >= 6
-        and score >= rival
-        and (best_vm >= rival_vm + 3
-             or (best_vm >= rival_vm + 2 and (score - rival) >= .03)
-             or (score >= .88 and med_err <= .075 and best_vm >= rival_vm))
-    )
-    if visual_supported:
+    # Without strong visual confirmation, require clear geometric uniqueness (margin >= 0.08)
+    # or multi-view parallax so narrow-FOV views of straight corridors do not false-lock.
+    if score >= .90 and med_err <= .07 and (score - rival) >= .08:
         return True
-    if score >= .90 and med_err <= .07 and (score - rival) >= .02:
+    if moved_parallax and score >= .78 and (score - rival) >= .08:
         return True
-    if score >= .85 and med_err <= .08 and (score - rival) >= .04:
-        return True
-    margin = .08 if moved_parallax else .10
-    return score >= .78 and (score - rival) >= margin
+    return score >= .82 and (score - rival) >= .12
 
 
 def _grid(database, *, stop_event=None, timeout_s=30.):
@@ -402,10 +395,10 @@ def _reference(database):
             if mount is not None and sensor is not None:
                 body = _scan(_transform(sensor, mount))
                 if len(body):
-                    # Level each node's scan to its own floor height (z=0) so planar
-                    # localization is immune to multi-meter vertical drift across large maps.
-                    pose_flat = poses[node_id].copy()
-                    pose_flat[2, 3] = 0.0
+                    # Level each node's scan to pure planar (x, y, yaw) at z=0 so planar
+                    # localization is immune to both Z drift and roll/pitch tilt in legacy 6-DoF maps.
+                    p = poses[node_id]
+                    pose_flat = _planar(float(p[0, 3]), float(p[1, 3]), _yaw(p))
                     points.append(_transform(body, pose_flat))
     if not points:
         raise ValueError('saved optimized graph has no XYZ scans')
@@ -477,27 +470,44 @@ def _decode_gray(image_or_bytes, cv2):
     return gray
 
 
-def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
+def _orb_features(image_or_bytes, cv2, orb, *, orb_gpu=None):
+    """Extract ORB 2D keypoints (float32 Nx2) and descriptors (uint8 Nx32)."""
     if image_or_bytes is None or (orb is None and orb_gpu is None):
-        return None
+        return None, None
     gray = _decode_gray(image_or_bytes, cv2)
     if gray is None:
-        return None
+        return None, None
     if orb_gpu is not None and gray.shape[0] >= 64 and gray.shape[1] >= 64:
         try:
             gpu_gray = cv2.cuda_GpuMat()
             gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
-            _, gpu_des = orb_gpu.detectAndComputeAsync(gpu_gray, None)
+            gpu_kp, gpu_des = orb_gpu.detectAndComputeAsync(gpu_gray, None)
             if gpu_des is None or gpu_des.empty():
-                return None
+                return None, None
             des = gpu_des.download()
-            return des if des is not None and len(des) >= 8 else None
+            if des is None or len(des) < 8:
+                return None, None
+            kps = orb_gpu.convert(gpu_kp)
+            if kps is None or len(kps) != len(des):
+                return None, None
+            pts = np.asarray([kp.pt for kp in kps], dtype=np.float32)
+            return pts, np.ascontiguousarray(des, dtype=np.uint8)
         except Exception:
             pass
     if orb is None:
-        return None
-    _, des = orb.detectAndCompute(gray, None)
-    return des if des is not None and len(des) >= 8 else None
+        return None, None
+    kps, des = orb.detectAndCompute(gray, None)
+    if des is None or len(des) < 8:
+        return None, None
+    pts = None
+    if kps is not None and len(kps) == len(des) and all(hasattr(kp, 'pt') for kp in kps):
+        pts = np.asarray([kp.pt for kp in kps], dtype=np.float32)
+    return pts, np.ascontiguousarray(des, dtype=np.uint8)
+
+
+def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
+    _, des = _orb_features(image_or_bytes, cv2, orb, orb_gpu=orb_gpu)
+    return des
 
 
 def _dynamic_max_keyframes(distinct_poses):
@@ -531,10 +541,13 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
                             and int(cached.get('use_gpu', -1)) == use_gpu_flag):
                         poses_arr = np.asarray(cached['poses'], dtype=float)
                         des_flat = np.asarray(cached['des'], dtype=np.uint8)
+                        pts_flat = np.asarray(cached['pts'], dtype=np.float32)
                         offsets = np.asarray(cached['offsets'], dtype=np.int64)
-                        if len(poses_arr) + 1 == len(offsets):
+                        if len(poses_arr) + 1 == len(offsets) and len(pts_flat) == len(des_flat):
                             return [
-                                (poses_arr[i].copy(), np.ascontiguousarray(des_flat[offsets[i]:offsets[i + 1]]))
+                                (poses_arr[i].copy(),
+                                 np.ascontiguousarray(des_flat[offsets[i]:offsets[i + 1]]),
+                                 np.ascontiguousarray(pts_flat[offsets[i]:offsets[i + 1]]))
                                 for i in range(len(poses_arr))
                                 if offsets[i + 1] > offsets[i]
                             ]
@@ -579,18 +592,20 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
             ):
                 if not blob:
                     continue
-                des = _orb_descriptors(blob, cv2, orb, orb_gpu=orb_gpu)
+                pts, des = _orb_features(blob, cv2, orb, orb_gpu=orb_gpu)
                 time.sleep(0)
                 if des is not None:
-                    keyframes.append((planar_by_id[node_id], des))
+                    pts_arr = pts if pts is not None else np.zeros((len(des), 2), dtype=np.float32)
+                    keyframes.append((planar_by_id[node_id], des, pts_arr))
     except sqlite3.Error:
         return []
     if cache_path is not None and db_stat is not None and keyframes:
         try:
-            poses_arr = np.asarray([p for p, _ in keyframes], dtype=float)
-            des_flat = np.ascontiguousarray(np.vstack([d for _, d in keyframes]), dtype=np.uint8)
+            poses_arr = np.asarray([k[0] for k in keyframes], dtype=float)
+            des_flat = np.ascontiguousarray(np.vstack([k[1] for k in keyframes]), dtype=np.uint8)
+            pts_flat = np.ascontiguousarray(np.vstack([k[2] for k in keyframes]), dtype=np.float16)
             offsets = np.zeros(len(keyframes) + 1, dtype=np.int64)
-            np.cumsum([len(d) for _, d in keyframes], out=offsets[1:])
+            np.cumsum([len(k[1]) for k in keyframes], out=offsets[1:])
             tmp = cache_path.with_name(f'.{cache_path.name}.{os.getpid()}.tmp.npz')
             np.savez(
                 tmp,
@@ -600,6 +615,7 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
                 use_gpu=np.int32(use_gpu_flag),
                 poses=poses_arr,
                 des=des_flat,
+                pts=pts_flat,
                 offsets=offsets,
             )
             os.replace(tmp, cache_path)
@@ -608,11 +624,32 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
     return keyframes
 
 
-def _orb_match_count(des_q, des_kf, bf):
+def _orb_match_count(des_q, des_kf, bf, *, pts_q=None, pts_kf=None, cv2=None,
+                     max_dist=_ORB_MAX_HAMMING_DIST):
+    """Count Lowe-ratio + Hamming-bounded ORB matches, geometrically verified with RANSAC when keypoints exist."""
     if des_q is None or des_kf is None or len(des_q) < 2 or len(des_kf) < 2:
         return 0
     pairs = bf.knnMatch(des_q, des_kf, k=2)
-    return sum(1 for pair in pairs if len(pair) == 2 and pair[0].distance < .75 * pair[1].distance)
+    good = [
+        pair[0] for pair in pairs
+        if len(pair) == 2 and pair[0].distance <= max_dist and pair[0].distance < .75 * pair[1].distance
+    ]
+    if (pts_q is None or pts_kf is None or cv2 is None
+            or not hasattr(cv2, 'findFundamentalMat') or len(good) < 8):
+        return len(good)
+    src = np.asarray([pts_q[m.queryIdx] for m in good], dtype=np.float32)
+    dst = np.asarray([pts_kf[m.trainIdx] for m in good], dtype=np.float32)
+    # Reject degenerate all-collinear/duplicate points safely.
+    if float(np.std(src[:, 0]) + np.std(src[:, 1])) < 1.0 or float(np.std(dst[:, 0]) + np.std(dst[:, 1])) < 1.0:
+        return 0
+    try:
+        flag = getattr(cv2, 'FM_RANSAC', 8)
+        _, mask = cv2.findFundamentalMat(src, dst, flag, 3.0, 0.99)
+        if mask is None:
+            return 0
+        return int(np.count_nonzero(mask))
+    except Exception:
+        return len(good)
 
 
 class SavedMapNavigation:
@@ -691,12 +728,12 @@ class SavedMapNavigation:
                 if self._bf_gpu is not None and self._visual_keyframes:
                     try:
                         all_des = np.ascontiguousarray(
-                            np.vstack([des for _, des in self._visual_keyframes]),
+                            np.vstack([kf[1] for kf in self._visual_keyframes]),
                             dtype=np.uint8,
                         )
                         kf_idx = np.concatenate([
-                            np.full(len(des), i, dtype=np.int32)
-                            for i, (_, des) in enumerate(self._visual_keyframes)
+                            np.full(len(kf[1]), i, dtype=np.int32)
+                            for i, kf in enumerate(self._visual_keyframes)
                         ])
                         all_gpu = cv2.cuda_GpuMat()
                         all_gpu.upload(all_des)
@@ -910,7 +947,7 @@ class SavedMapNavigation:
 
     def _visual_scores_with_des(self, rgb_image):
         if rgb_image is None or not self._visual_keyframes or self._orb is None or self._bf is None:
-            return [], None
+            return [], None, None
         import cv2
         if (self._orb_gpu is not None and self._bf_gpu is not None
                 and self._visual_all_des_gpu is not None and self._visual_kf_idx is not None):
@@ -919,25 +956,42 @@ class SavedMapNavigation:
                 try:
                     gpu_gray = cv2.cuda_GpuMat()
                     gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
-                    _, gpu_des = self._orb_gpu.detectAndComputeAsync(gpu_gray, None)
+                    gpu_kp, gpu_des = self._orb_gpu.detectAndComputeAsync(gpu_gray, None)
                     if gpu_des is None or gpu_des.empty() or gpu_des.size()[1] < 8:
-                        return [], None
+                        return [], None, None
                     pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 4)
                     counts = _gpu_visual_match_counts(
-                        pairs, self._visual_kf_idx, [kf_pose for kf_pose, _ in self._visual_keyframes]
+                        pairs, self._visual_kf_idx, [kf[0] for kf in self._visual_keyframes]
                     )
                     des_q = gpu_des.download()
-                    return ([(int(counts[i]), self._visual_keyframes[i][0])
+                    kps = self._orb_gpu.convert(gpu_kp)
+                    pts_q = (np.asarray([kp.pt for kp in kps], dtype=np.float32)
+                             if kps is not None and len(kps) == len(des_q) else None)
+                    # Geometrically verify Top-12 coarse GPU keyframes with RANSAC so
+                    # repetitive office textures cannot outrank true visual matches.
+                    verified = np.zeros(len(self._visual_keyframes), dtype=np.int32)
+                    top_ids = np.argsort(counts)[::-1][:12]
+                    for idx in top_ids:
+                        if counts[idx] < 6:
+                            break
+                        kf = self._visual_keyframes[int(idx)]
+                        kf_pts = kf[2] if len(kf) >= 3 else None
+                        verified[int(idx)] = _orb_match_count(
+                            des_q, kf[1], self._bf, pts_q=pts_q, pts_kf=kf_pts, cv2=cv2,
+                        )
+                    return ([(int(verified[i]), self._visual_keyframes[i][0])
                              for i in range(len(self._visual_keyframes))],
-                            des_q)
+                            des_q, pts_q)
                 except Exception:
                     pass
-        des_q = _orb_descriptors(rgb_image, cv2, self._orb)
+        pts_q, des_q = _orb_features(rgb_image, cv2, self._orb)
         if des_q is None:
-            return [], None
-        return ([(_orb_match_count(des_q, des_kf, self._bf), kf_pose)
-                 for kf_pose, des_kf in self._visual_keyframes],
-                des_q)
+            return [], None, None
+        return ([(_orb_match_count(des_q, kf[1], self._bf,
+                                   pts_q=pts_q, pts_kf=(kf[2] if len(kf) >= 3 else None), cv2=cv2),
+                  kf[0])
+                 for kf in self._visual_keyframes],
+                des_q, pts_q)
 
     def _visual_scores(self, rgb_image):
         return self._visual_scores_with_des(rgb_image)[0]
@@ -971,8 +1025,8 @@ class SavedMapNavigation:
             return None, 0., 0., 1., 0
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0., 1., 0
-        vis_matches, des_q = (self._visual_scores_with_des(rgb_image)
-                              if has_visual_query else ([], None))
+        vis_matches, des_q, pts_q = (self._visual_scores_with_des(rgb_image)
+                                     if has_visual_query else ([], None, None))
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
         if len(scans) == 1:
             sampled = _voxel(scans[0], .17)
@@ -1001,7 +1055,7 @@ class SavedMapNavigation:
                 if not any(_near(anchor_guess, other) for other in candidates):
                     candidates.append(anchor_guess)
                     added += 1
-                    if added == 2:
+                    if added == 4:
                         break
         if not candidates:
             return None, 0., 0., 1., 0
@@ -1019,13 +1073,18 @@ class SavedMapNavigation:
                     if count > best_m:
                         best_m = count
                     nearby.append((dist / 2.5 + dyaw / math.radians(50), idx))
-            # Direct 1-to-1 ORB verification against the closest local keyframes avoids
-            # cross-building Lowe ratio suppression on large multi-room maps.
+            # Direct 1-to-1 RANSAC-verified ORB check against the closest local keyframes
+            # avoids cross-building Lowe ratio suppression on large multi-room maps.
             if des_q is not None and self._bf is not None and nearby:
+                import cv2
                 nearby.sort(key=lambda item: item[0])
                 for _, idx in nearby[:3]:
                     if idx < len(self._visual_keyframes):
-                        local_m = _orb_match_count(des_q, self._visual_keyframes[idx][1], self._bf)
+                        kf = self._visual_keyframes[idx]
+                        kf_pts = kf[2] if len(kf) >= 3 else None
+                        local_m = _orb_match_count(
+                            des_q, kf[1], self._bf, pts_q=pts_q, pts_kf=kf_pts, cv2=cv2,
+                        )
                         if local_m > best_m:
                             best_m = local_m
             return min(1., best_m / 30.), best_m
@@ -1194,9 +1253,9 @@ class SavedMapNavigation:
         # Avoid ratcheting along a repeated wall on stationary scans, while still
         # allowing ICP to pull back small odometry drift (>= 4 mm error reduction).
         reacquire_min = _GLOBAL_ACCEPT_INLIER if has_visual_query else .78
-        track_min = .55 if has_visual_query else .64
+        track_min = .55 if has_visual_query else .58
         if (stayed_still and not odom_gap and self._last_mapped is not None
-                and predicted_fraction >= track_min and predicted_error <= .18):
+                and predicted_fraction >= track_min and predicted_error <= .16):
             refined, fraction, error = predicted, predicted_fraction, predicted_error
         elif (predicted_fraction >= reacquire_min
                 and fraction < predicted_fraction + .015
@@ -1204,16 +1263,17 @@ class SavedMapNavigation:
             refined, fraction, error = predicted, predicted_fraction, predicted_error
         result['inlier_fraction'] = fraction
         result['median_error'] = error
-        # A global window can match earlier views even when the current scan has left the map.
-        reacquiring = (self._correction is None or reacquiring or long_gap
-                       or previous_stamp != self._match_stamp)
+        # While self._correction is still valid within the odom-bridging window, a single
+        # missed scan (e.g. transient occlusion or blank wall) must NOT escalate the local
+        # tracking threshold to reacquire_min (0.78) and starve drift correction.
+        reacquiring = (self._correction is None or reacquiring or long_gap)
         min_inlier = reacquire_min if reacquiring else track_min
         if reacquiring and fraction < min_inlier:
             refined = self._refine(sampled[::2], predicted)
             fraction, error = self._validation(sampled[1::2], refined)
             result['inlier_fraction'] = fraction
             result['median_error'] = error
-        max_med = .14 if reacquiring else .18
+        max_med = .14 if reacquiring else .16
         if fraction < min_inlier or error > max_med or not _near(refined, predicted):
             return result
         if odom_gap and not self._verify_after_odom_gap(sampled[::2], sampled[1::2], refined, fraction):
