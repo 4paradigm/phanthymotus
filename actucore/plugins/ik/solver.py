@@ -173,6 +173,40 @@ def log3(rot: np.ndarray) -> np.ndarray:
     ], dtype=np.float64)
 
 
+def validate_target(target) -> tuple[tuple[float, ...], bool]:
+    """校验目标：支持 3 维 [x, y, z]（仅位置）或 7 维 [x, y, z, qx, qy, qz, qw]（完整位姿）。
+
+    返回 `(normalized_tuple, position_only)`。
+    """
+    if not isinstance(target, (list, tuple, np.ndarray)):
+        raise KinematicsError(
+            f"目标位姿必须为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]，收到 {type(target).__name__}"
+        )
+    if len(target) == 3:
+        vals = [float(v) for v in target]
+        if not all(math.isfinite(v) for v in vals):
+            raise KinematicsError("目标位置包含 NaN 或 Inf")
+        return (vals[0], vals[1], vals[2]), True
+    if len(target) == 7:
+        return validate_pose(target), False
+    raise KinematicsError(
+        f"目标位姿必须为 3 维 [x,y,z]（仅位置）或 7 维 [x,y,z,qx,qy,qz,qw]（完整位姿），收到 {len(target)} 维"
+    )
+
+
+def interpolate_position(pos_a, pos_b, *, max_pos_step: float = 0.02, include_start: bool = False) -> list[tuple[float, float, float]]:
+    """在 R^3 上按最大步长均匀线性细分。"""
+    p0 = np.array([float(pos_a[0]), float(pos_a[1]), float(pos_a[2])], dtype=np.float64)
+    p1 = np.array([float(pos_b[0]), float(pos_b[1]), float(pos_b[2])], dtype=np.float64)
+    dist = float(np.linalg.norm(p1 - p0))
+    steps = max(1, int(math.ceil(dist / max_pos_step))) if max_pos_step > 0 else 1
+    start_i = 0 if include_start else 1
+    out = []
+    for i in range(start_i, steps + 1):
+        alpha = i / steps
+        p = (1.0 - alpha) * p0 + alpha * p1
+        out.append((float(p[0]), float(p[1]), float(p[2])))
+    return out
 def validate_pose(pose) -> tuple[float, ...]:
     """校验标准 7 维位姿 [x, y, z, qx, qy, qz, qw]，并归一化单位四元数。"""
     if not isinstance(pose, (list, tuple, np.ndarray)) or len(pose) != 7:
@@ -623,35 +657,43 @@ class IKSolver:
         extra_joints: dict[str, float] | None = None,
         q_nominal=None,
     ) -> SolveResult:
-        """单点逆解：从 seed 出发做自适应阻尼 CLIK（冗余臂带零空间正则化）。"""
-        pose = validate_pose(target_pose)
+        """单点逆解：支持 3 维 [x,y,z]（仅位置）或 7 维 [x,y,z,qx,qy,qz,qw]（完整位姿）。"""
+        target, position_only = validate_target(target_pose)
         q = self._clamp(self._validate_joints(seed))
-        target_p = np.array(pose[:3], dtype=np.float64)
-        target_R = quat_to_matrix(pose[3:7])
+        target_p = np.array(target[:3], dtype=np.float64)
+        target_R = None if position_only else quat_to_matrix(target[3:7])
 
         nominal = (
             self._validate_joints(q_nominal)
             if q_nominal is not None
             else self._default_nominal
         )
-        use_nullspace = self.dof > 6 and self._nullspace_gain > 0.0
-        eye6 = np.eye(6, dtype=np.float64)
+        task_dim = 3 if position_only else 6
+        use_nullspace = self.dof > task_dim and self._nullspace_gain > 0.0
+        eye_task = np.eye(task_dim, dtype=np.float64)
         eye_n = np.eye(self.dof, dtype=np.float64) if use_nullspace else None
 
         iterations = 0
         manip = 0.0
         for iterations in range(1, self._max_iterations + 1):
-            cur_R, cur_p, J = self._fk_and_jacobian(q, extra_joints)
+            cur_R, cur_p, J_full = self._fk_and_jacobian(q, extra_joints)
             pos_err = target_p - cur_p
-            rot_err = log3(target_R @ cur_R.T)
             pos_norm = float(np.linalg.norm(pos_err))
-            rot_norm = float(np.linalg.norm(rot_err))
+            if position_only:
+                rot_norm = 0.0
+                J = J_full[0:3, :]
+                err = pos_err
+            else:
+                rot_err = log3(target_R @ cur_R.T)
+                rot_norm = float(np.linalg.norm(rot_err))
+                J = J_full
+                err = np.concatenate([pos_err, rot_err])
 
             jjt = J @ J.T
             det = float(np.linalg.det(jjt))
             manip = math.sqrt(max(0.0, det))
 
-            if pos_norm < self._pos_tol and rot_norm < self._rot_tol:
+            if pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol):
                 return SolveResult(
                     joints=tuple(float(v) for v in q),
                     position_error_m=pos_norm,
@@ -666,14 +708,13 @@ class IKSolver:
                 ratio = 1.0 - manip / self._manip_thresh
                 lam2 += (self._damping_singular * ratio) ** 2
 
-            A = jjt + lam2 * eye6
-            err = np.concatenate([pos_err, rot_err])
+            A = jjt + lam2 * eye_task
             if use_nullspace:
                 # 阻尼伪逆的 (I - J_damped^+ J) 在极小残差处存在阻尼泄漏，会与主任务
                 # 平衡在 ~1mm 附近；只在粗收敛阶段施加零空间回归，精收敛阶段纯主任务。
-                j_pinv = J.T @ np.linalg.solve(A, eye6)
+                j_pinv = J.T @ np.linalg.solve(A, eye_task)
                 dq = j_pinv @ err
-                if pos_norm > 5.0 * self._pos_tol or rot_norm > 5.0 * self._rot_tol:
+                if pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol):
                     null_proj = eye_n - j_pinv @ J
                     dq = dq + null_proj @ (self._nullspace_gain * (nominal - q))
             else:
@@ -682,11 +723,12 @@ class IKSolver:
             dq = np.clip(dq, -self._max_step, self._max_step)
             q = self._clamp(q + dq)
 
-        cur_R, cur_p, J = self._fk_and_jacobian(q, extra_joints)
+        cur_R, cur_p, J_full = self._fk_and_jacobian(q, extra_joints)
         pos_norm = float(np.linalg.norm(target_p - cur_p))
-        rot_norm = float(np.linalg.norm(log3(target_R @ cur_R.T)))
+        rot_norm = 0.0 if position_only else float(np.linalg.norm(log3(target_R @ cur_R.T)))
+        J = J_full[0:3, :] if position_only else J_full
         manip = math.sqrt(max(0.0, float(np.linalg.det(J @ J.T))))
-        converged = pos_norm < self._pos_tol and rot_norm < self._rot_tol
+        converged = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
         return SolveResult(
             joints=tuple(float(v) for v in q),
             position_error_m=pos_norm,

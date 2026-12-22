@@ -140,7 +140,12 @@ def test_offline_solve_and_solve_sequence_work_without_start():
 
     res_seq = card.dispatch("ik", {"action": "solve_sequence", "poses": [p0, p1], "seed": q_ref})
     assert res_seq["ok"] is True
-    assert len(res_seq["trajectory"]) >= 2
+    assert res_seq["steps"] >= 2
+    assert "trajectory" not in res_seq  # 默认只返回精简摘要，节省 LLM 上下文
+    res_seq_full = card.dispatch("ik", {
+        "action": "solve_sequence", "poses": [p0, p1], "seed": q_ref, "include_trajectory": True,
+    })
+    assert len(res_seq_full["trajectory"]) == res_seq["steps"]
 
 
 def test_move_to_and_execute_sequence_emit_motus_control_v1():
@@ -487,3 +492,27 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     cmd = card.next_command()
     assert cmd is not None
     assert cmd["values"][0:7] == pytest.approx(q_state[0:7])
+
+    # 验证动态 enum 与自然别名（left / 右臂）
+    arm_schema = card.get_tools()[0]["inputSchema"]["properties"]["arm"]
+    assert arm_schema["enum"] == ["arm_l", "arm_r"]
+    assert card.dispatch("ik", {"action": "get_pose", "arm": "左臂"})["arm"] == "arm_l"
+    assert card.dispatch("ik", {"action": "get_pose", "arm": "right"})["arm"] == "arm_r"
+
+    # 验证 3 维仅位置模式 + 双臂同步并发执行（两队列互不覆盖、同帧合并输出）
+    card.dispatch("ik", {"action": "interrupt"})
+    p_l_3d = [gp["arms"]["arm_l"]["pose"][0] + 0.06, gp["arms"]["arm_l"]["pose"][1], gp["arms"]["arm_l"]["pose"][2] + 0.05]
+    p_r_3d = [gp["arms"]["arm_r"]["pose"][0] + 0.06, gp["arms"]["arm_r"]["pose"][1], gp["arms"]["arm_r"]["pose"][2] + 0.05]
+    mv_l = card.dispatch("ik", {"action": "move_to", "arm": "left", "pose": p_l_3d})
+    mv_r = card.dispatch("ik", {"action": "move_to", "arm": "right", "pose": p_r_3d})
+    assert mv_l["ok"] is True and mv_r["ok"] is True
+    last_cmd = None
+    while True:
+        c = card.next_command()
+        if c is None:
+            break
+        last_cmd = c
+    assert last_cmd is not None
+    # 两臂均从初始角度发生真实位移（没有互相覆盖）
+    assert any(abs(a - b) > 1e-3 for a, b in zip(last_cmd["values"][0:7], q_state[0:7]))
+    assert any(abs(a - b) > 1e-3 for a, b in zip(last_cmd["values"][7:14], q_state[7:14]))

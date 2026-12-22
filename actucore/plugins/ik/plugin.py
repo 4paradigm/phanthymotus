@@ -233,10 +233,9 @@ class IKPlugin:
         self._last_reject_reason = ""
         self._last_error = ""
 
-        # 待下发的定频关节轨迹队列（move_to / execute_sequence）
-        self._queue: list[tuple[float, ...]] = []
-        self._queue_arm: str = ""
-        self._queue_index = 0
+        # 待下发的按臂独立定频关节轨迹队列（支持双臂同步并发执行）
+        self._queues: dict[str, list[tuple[float, ...]]] = {}
+        self._queue_indices: dict[str, int] = {}
         self._queue_obs_ms = 0
 
         # 实时观测（由 ROS 订阅回调更新）
@@ -268,13 +267,25 @@ class IKPlugin:
         return [default_res] if default_res else ["arm"]
 
     def get_tools(self) -> list:
+        arm_names = list(self._solvers)
+        arm_prop: dict = {
+            "type": "string",
+            "description": (
+                f"机械臂名称（当前可用：{arm_names}；也支持 left/right/左臂/右臂，缺省为默认臂）"
+                if arm_names
+                else "可选臂段名（移动前先无参调用 get_pose 获取全部可用机械臂名称；也支持 left/right/左臂/右臂）"
+            ),
+        }
+        if arm_names:
+            arm_prop["enum"] = arm_names
         return [{
             "name": "ik",
             "type": "processor",
             "multiInstance": False,
             "description": (
-                "通用机械臂逆运动学（IK）卡片：支持末端单点与连续位姿序列求解，"
-                "输出 motus.control/1 关节位置流到现有驱动 servo 卡片"
+                "通用机械臂逆运动学（IK）卡片：支持 3 维仅位置 [x,y,z] 或 7 维完整位姿 "
+                "[x,y,z,qx,qy,qz,qw] 的单点与连续序列求解，支持双臂并发执行；"
+                "移动前建议先无参调用 get_pose 查看全部机械臂名称、当前末端位姿与可达范围。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -292,19 +303,19 @@ class IKPlugin:
                         "items": {"type": "number"},
                         "description": "可选关节角列表（用于 get_pose 离线正解查询；缺省使用当前实时关节角）",
                     },
-                    "arm": {
-                        "type": "string",
-                        "description": "可选臂段名（双臂机型如 arm_l / arm_r；缺省为默认臂）",
-                    },
+                    "arm": arm_prop,
                     "pose": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "目标末端位姿 [x, y, z, qx, qy, qz, qw]（米 + 单位四元数）",
+                        "description": (
+                            "目标末端位姿：3 维 [x,y,z]（仅约束位置，不限手腕朝向，推荐用于抬手/平举/伸手）"
+                            "或 7 维 [x,y,z,qx,qy,qz,qw]（米 + 单位四元数，精确约束姿态）"
+                        ),
                     },
                     "poses": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "number"}},
-                        "description": "目标末端位姿序列，每项为 [x, y, z, qx, qy, qz, qw]",
+                        "description": "目标末端位姿序列，每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]",
                     },
                     "seed": {
                         "type": "array",
@@ -319,6 +330,10 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "序列执行时是否先从当前末端平滑过渡到序列首点（默认 true）",
                     },
+                    "include_trajectory": {
+                        "type": "boolean",
+                        "description": "solve_sequence 是否返回完整轨迹关节数组（默认 false，只返回摘要以节省上下文）",
+                    },
                     "input_topic": {"type": "string"},
                     "input_topics": {
                         "type": "array",
@@ -331,27 +346,27 @@ class IKPlugin:
                 "x-action-params": {
                     "get_pose": {
                         "params": ["arm"],
-                        "description": "查询当前末端 7 维位姿 [x,y,z,qx,qy,qz,qw] 及可达工作空间摘要（不动真机）",
+                        "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
                     },
                     "solve": {
                         "params": ["pose", "arm", "seed"],
-                        "description": "单点逆解查询（只计算返回关节角与残差，不动真机）",
+                        "description": "单点逆解预检（支持 3 维仅位置或 7 维完整位姿，不动真机）",
                     },
                     "solve_sequence": {
                         "params": ["poses", "arm", "seed"],
-                        "description": "连续位姿序列逆解查询（返回完整连续关节轨迹，不动真机）",
+                        "description": "连续位姿序列逆解预检（默认返回摘要，不动真机）",
                     },
                     "move_to": {
                         "params": ["pose", "arm"],
-                        "description": "平滑插值并将机械臂末端移动到指定 7 维位姿",
+                        "description": "平滑插值将指定臂移动到 3 维 [x,y,z] 或 7 维位姿（双臂可并发调用）",
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm"],
-                        "description": "连续执行一组末端位姿序列（任意点不收敛或跳变则整条拒收）",
+                        "description": "连续执行指定臂的一组 3 维或 7 维位姿序列（双臂可并发调用）",
                     },
                     "interrupt": {
-                        "params": [],
-                        "description": "立即停止当前轨迹下发并保持",
+                        "params": ["arm"],
+                        "description": "立即停止当前轨迹下发并保持（不传 arm 停止全部臂）",
                     },
                 },
                 "x-hooks": {
@@ -414,7 +429,7 @@ class IKPlugin:
         if action == "execute_sequence":
             return self._execute_sequence_action(args)
         if action == "interrupt":
-            return self._interrupt()
+            return self._interrupt(args)
         return self._error(f"未知动作：{action!r}")
 
     # ── 生命周期 ─────────────────────────────────────────────────────────────
@@ -597,9 +612,8 @@ class IKPlugin:
             self._reject_count = 0
             self._last_reject_reason = ""
             self._last_error = ""
-            self._queue = []
-            self._queue_arm = default_arm
-            self._queue_index = 0
+            self._queues = {}
+            self._queue_indices = {}
 
         # 5. 建立 ROS 节点、发布器、订阅器，最后再挂到 executor
         try:
@@ -656,17 +670,23 @@ class IKPlugin:
     def _stop(self) -> dict:
         with self._lock:
             node = self._node
+            timer = self._timer
             self._node = None
             self._publisher = None
             self._pose_publisher = None
             self._timer = None
             self._subscriptions = []
             self._running = False
-            self._queue = []
-            self._queue_index = 0
+            self._queues = {}
+            self._queue_indices = {}
             for tr in self._trackers.values():
                 tr.reset()
 
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:          # noqa: BLE001
+                pass
         if node is not None:
             if self._executor is not None:
                 try:
@@ -683,15 +703,23 @@ class IKPlugin:
     def stop(self):
         self._stop()
 
-    def _interrupt(self) -> dict:
+    def _interrupt(self, args: dict | None = None) -> dict:
+        target_arm = str((args or {}).get("arm") or "").strip()
         with self._lock:
-            self._queue = []
-            self._queue_index = 0
-            for tr in self._trackers.values():
-                tr.reset()
+            if target_arm and target_arm in self._solvers:
+                self._queues.pop(target_arm, None)
+                self._queue_indices.pop(target_arm, None)
+                if target_arm in self._trackers:
+                    self._trackers[target_arm].reset()
+            else:
+                self._queues = {}
+                self._queue_indices = {}
+                for tr in self._trackers.values():
+                    tr.reset()
         with self._obs_lock:
-            self._stream_eef_pose = None
-            self._last_stream_eef_seq = self._stream_eef_seq
+            if not target_arm:
+                self._stream_eef_pose = None
+                self._last_stream_eef_seq = self._stream_eef_seq
         return {"state": "running" if self._running else "idle", "interrupted": True}
 
     def _config(self, args: dict) -> dict:
@@ -716,13 +744,31 @@ class IKPlugin:
                 self._pose_rate_hz = float(self._cfg["pose_rate_hz"])
         return {"status": "ok", "updated": updated}
 
+    @staticmethod
+    def _match_arm_alias(requested: str, available: list[str]) -> str | None:
+        """将常见自然别名（left/左臂、right/右臂等）映射到唯一匹配的臂段名。"""
+        low = requested.strip().lower()
+        left_aliases = {"left", "l", "left_arm", "arm_left", "左", "左臂", "左手"}
+        right_aliases = {"right", "r", "right_arm", "arm_right", "右", "右臂", "右手"}
+        if low in left_aliases:
+            hits = [a for a in available if a.lower().endswith("_l") or "left" in a.lower()]
+            return hits[0] if len(hits) == 1 else None
+        if low in right_aliases:
+            hits = [a for a in available if a.lower().endswith("_r") or "right" in a.lower()]
+            return hits[0] if len(hits) == 1 else None
+        return None
+
     def _select_arm(self, args: dict) -> tuple[str, IKSolver | None, dict, str]:
         requested = str((args or {}).get("arm") or "").strip()
         with self._lock:
             if self._solvers:
                 arm_name = requested or self._default_arm
                 if arm_name not in self._solvers:
-                    return "", None, {}, f"未知的臂段 {arm_name!r}（可选：{list(self._solvers)}）"
+                    aliased = self._match_arm_alias(arm_name, list(self._solvers))
+                    if aliased is not None:
+                        arm_name = aliased
+                    else:
+                        return "", None, {}, f"未知的臂段 {arm_name!r}（可选：{list(self._solvers)}）"
                 return arm_name, self._solvers[arm_name], self._arm_slices[arm_name], ""
         try:
             solver = self._build_solver(urdf_xml=(args or {}).get("urdf_xml"))
@@ -779,7 +825,10 @@ class IKPlugin:
                 "reject_count": self._reject_count,
                 "last_reject_reason": self._last_reject_reason,
                 "error": self._last_error,
-                "queue_remaining": max(0, len(self._queue) - self._queue_index),
+                "queue_remaining": sum(
+                    max(0, len(q) - self._queue_indices.get(name, 0))
+                    for name, q in self._queues.items()
+                ),
                 "base_link": solver.base_link if solver else "",
                 "tip_link": solver.tip_link if solver else str(self._cfg.get("tip_link") or ""),
                 "joint_names": list(solver.joint_names) if solver else [],
@@ -914,17 +963,22 @@ class IKPlugin:
                 "max_rotation_error_rad": seq.max_rotation_error_rad,
                 "max_joint_step_rad": seq.max_joint_step_rad,
             }
-        return {
+        out = {
             "ok": True,
             "arm": arm_name,
             "joint_names": list(solver.joint_names),
-            "waypoints": [list(q) for q in seq.waypoints],
-            "trajectory": [list(q) for q in seq.trajectory],
+            "steps": len(seq.trajectory),
+            "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "rate_hz": self._rate_hz,
+            "final_joints": list(seq.trajectory[-1]) if seq.trajectory else [],
             "max_position_error_m": seq.max_position_error_m,
             "max_rotation_error_rad": seq.max_rotation_error_rad,
             "max_joint_step_rad": seq.max_joint_step_rad,
         }
+        if args.get("include_trajectory"):
+            out["waypoints"] = [list(q) for q in seq.waypoints]
+            out["trajectory"] = [list(q) for q in seq.trajectory]
+        return out
 
     def _move_to_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
@@ -957,9 +1011,8 @@ class IKPlugin:
 
         now_ms = int(time.time() * 1000)
         with self._lock:
-            self._queue = list(seq.trajectory)
-            self._queue_arm = arm_name
-            self._queue_index = 0
+            self._queues[arm_name] = list(seq.trajectory)
+            self._queue_indices[arm_name] = 0
             self._queue_obs_ms = self._joint_state_ms or now_ms
         return {
             "ok": True,
@@ -1012,9 +1065,8 @@ class IKPlugin:
 
         now_ms = int(time.time() * 1000)
         with self._lock:
-            self._queue = list(seq.trajectory)
-            self._queue_arm = arm_name
-            self._queue_index = 0
+            self._queues[arm_name] = list(seq.trajectory)
+            self._queue_indices[arm_name] = 0
             self._queue_obs_ms = self._joint_state_ms or now_ms
         return {
             "ok": True,
@@ -1076,12 +1128,10 @@ class IKPlugin:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
 
-    def _assemble_full_command(self, arm_joints: tuple[float, ...], arm_name: str = "") -> list[float]:
-        """将活跃臂关节角填回下游完整的 dof 向量（非 IK 段保持当前实测或安全中位）。"""
-        sl = self._arm_slices.get(arm_name) or self._arm_slice
-        dof = int(sl.get("dof", len(arm_joints)))
-        offset = int(sl.get("offset", 0))
-        count = int(sl.get("count", len(arm_joints)))
+    def _assemble_full_command(self, arm_updates: dict[str, tuple[float, ...]]) -> list[float]:
+        """将一条或多条活跃臂的关节角合并填回下游完整 dof 向量（其余保持实测值）。"""
+        ref_sl = self._arm_slice or next(iter(self._arm_slices.values()), {})
+        dof = int(ref_sl.get("dof", sum(len(v) for v in arm_updates.values())))
 
         with self._obs_lock:
             state = list(self._joint_state) if self._joint_state is not None else None
@@ -1089,8 +1139,8 @@ class IKPlugin:
         if state is not None and len(state) >= dof:
             full = list(state[:dof])
         else:
-            all_lo = sl.get("all_lower")
-            all_hi = sl.get("all_upper")
+            all_lo = ref_sl.get("all_lower")
+            all_hi = ref_sl.get("all_upper")
             if all_lo and all_hi:
                 full = [
                     0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
@@ -1099,7 +1149,11 @@ class IKPlugin:
             else:
                 full = [0.0] * dof
 
-        full[offset:offset + count] = [float(v) for v in arm_joints]
+        for arm_name, joints in arm_updates.items():
+            sl = self._arm_slices.get(arm_name) or ref_sl
+            offset = int(sl.get("offset", 0))
+            count = int(sl.get("count", len(joints)))
+            full[offset:offset + count] = [float(v) for v in joints]
         return full
 
     def next_command(self) -> dict | None:
@@ -1108,23 +1162,28 @@ class IKPlugin:
             return None
 
         now_ms = int(time.time() * 1000)
-        arm_joints: tuple[float, ...] | None = None
-        active_arm = self._default_arm
+        arm_updates: dict[str, tuple[float, ...]] = {}
         obs_ms = now_ms
 
-        # 优先消费队列轨迹（move_to / execute_sequence）
+        # 1. 合并消费所有活跃臂的轨迹队列（支持双臂同步并发执行）
         with self._lock:
-            if self._queue_index < len(self._queue):
-                arm_joints = self._queue[self._queue_index]
-                active_arm = self._queue_arm or self._default_arm
-                self._queue_index += 1
-                obs_ms = now_ms
-                if self._queue_index >= len(self._queue):
-                    self._queue = []
-                    self._queue_index = 0
+            finished: list[str] = []
+            for arm_name, traj in list(self._queues.items()):
+                idx = self._queue_indices.get(arm_name, 0)
+                if idx < len(traj):
+                    arm_updates[arm_name] = traj[idx]
+                    idx += 1
+                    self._queue_indices[arm_name] = idx
+                    if idx >= len(traj):
+                        finished.append(arm_name)
+                else:
+                    finished.append(arm_name)
+            for arm_name in finished:
+                self._queues.pop(arm_name, None)
+                self._queue_indices.pop(arm_name, None)
 
-        # 否则处理在线流式 control/eef
-        if arm_joints is None:
+        # 2. 若无队列任务，处理在线流式 control/eef
+        if not arm_updates:
             with self._obs_lock:
                 has_new = (
                     self._stream_eef_pose is not None
@@ -1155,11 +1214,10 @@ class IKPlugin:
                     self._reject_count += 1
                     self._last_reject_reason = reason
                 return None
-            arm_joints = solved
-            active_arm = self._default_arm
+            arm_updates[self._default_arm] = solved
             obs_ms = eef_ms or now_ms
 
-        full_values = self._assemble_full_command(arm_joints, arm_name=active_arm)
+        full_values = self._assemble_full_command(arm_updates)
         with self._lock:
             self._seq += 1
             seq = self._seq

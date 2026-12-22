@@ -17,8 +17,10 @@ import numpy as np
 from .solver import (
     IKSolver,
     KinematicsError,
+    interpolate_position,
     interpolate_se3,
     validate_pose,
+    validate_target,
 )
 
 DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm)
@@ -89,12 +91,13 @@ def solve_point_path(
     max_velocity: list[float] | tuple[float, ...] | None = None,
     extra_joints: dict[str, float] | None = None,
 ) -> SequenceResult:
-    """单点目标：从当前关节角对应的末端位姿出发，SE(3) 细分链式求解到目标位姿。"""
+    """单点目标：支持 3 维 [x,y,z]（仅位置）或 7 维完整位姿，细分链式求解到位。"""
+    target, pos_only = validate_target(target_pose)
     start_pose = solver.forward(seed_joints, extra_joints=extra_joints)
-    target = validate_pose(target_pose)
+    start_wp = start_pose[:3] if pos_only else start_pose
     return solve_sequence(
         solver,
-        [start_pose, target],
+        [start_wp, target],
         seed_joints,
         max_pos_step=max_pos_step,
         max_rot_step=max_rot_step,
@@ -133,10 +136,10 @@ def solve_sequence(
             reason="位姿序列不能为空",
         )
 
-    validated = []
+    validated: list[tuple[tuple[float, ...], bool]] = []
     for idx, pose in enumerate(poses):
         try:
-            validated.append(validate_pose(pose))
+            validated.append(validate_target(pose))
         except KinematicsError as exc:
             return SequenceResult(
                 ok=False, waypoints=(), trajectory=(),
@@ -154,21 +157,23 @@ def solve_sequence(
     max_rot_err = 0.0
     max_step = 0.0
 
-    # 构建 (所属原始 waypoint 下标, 起点位姿, 终点位姿) 段列表
-    segments: list[tuple[int, tuple[float, ...], tuple[float, ...]]] = []
+    # 构建 (所属原始 waypoint 下标, 起点, 终点, 是否仅位置) 段列表
+    segments: list[tuple[int, tuple[float, ...], tuple[float, ...], bool]] = []
+    wp0, pos_only0 = validated[0]
     if connect_from_current:
-        segments.append((0, current_pose, validated[0]))
+        segments.append((0, current_pose[:3] if pos_only0 else current_pose, wp0, pos_only0))
     else:
         # 第 0 点直接从 seed 求解
-        res0 = solver.solve(validated[0], prev_q, extra_joints=extra_joints, q_nominal=q_nominal)
+        res0 = solver.solve(wp0, prev_q, extra_joints=extra_joints, q_nominal=q_nominal)
         if not res0.converged:
+            hint = "" if pos_only0 else "（若不限制手腕朝向，可改传 3 维 [x,y,z] 仅位置目标）"
             return SequenceResult(
                 ok=False, waypoints=(), trajectory=(),
                 max_position_error_m=res0.position_error_m,
                 max_rotation_error_rad=res0.rotation_error_rad,
                 max_joint_step_rad=0.0, failed_index=0,
                 reason=(f"第 0 个位姿未收敛（位置残差 {res0.position_error_m * 1000:.2f} mm，"
-                        f"姿态残差 {res0.rotation_error_rad:.4f} rad）"),
+                        f"姿态残差 {res0.rotation_error_rad:.4f} rad）{hint}"),
             )
         jump0 = _max_abs_diff(res0.joints, prev_q)
         if jump0 > max_joint_jump:
@@ -186,15 +191,29 @@ def solve_sequence(
         max_step = max(max_step, jump0)
 
     for idx in range(len(validated) - 1):
-        segments.append((idx + 1, validated[idx], validated[idx + 1]))
+        wp_a, _ = validated[idx]
+        wp_b, pos_only_b = validated[idx + 1]
+        if pos_only_b:
+            segments.append((idx + 1, wp_a[:3], wp_b, True))
+        else:
+            start_a = wp_a if len(wp_a) == 7 else solver.forward(prev_q, extra_joints=extra_joints)
+            segments.append((idx + 1, start_a, wp_b, False))
 
-    for wp_idx, pose_a, pose_b in segments:
-        sub_poses = interpolate_se3(
-            pose_a, pose_b,
-            max_pos_step=max_pos_step,
-            max_rot_step=max_rot_step,
-            include_start=False,
-        )
+    for wp_idx, pose_a, pose_b, pos_only in segments:
+        if pos_only:
+            sub_poses = interpolate_position(
+                pose_a, pose_b,
+                max_pos_step=max_pos_step,
+                include_start=False,
+            )
+        else:
+            start_7 = pose_a if len(pose_a) == 7 else solver.forward(prev_q, extra_joints=extra_joints)
+            sub_poses = interpolate_se3(
+                start_7, pose_b,
+                max_pos_step=max_pos_step,
+                max_rot_step=max_rot_step,
+                include_start=False,
+            )
         for sub_pose in sub_poses:
             res = solver.solve(
                 sub_pose, prev_q,
@@ -202,6 +221,7 @@ def solve_sequence(
                 q_nominal=q_nominal,
             )
             if not res.converged:
+                hint = "" if pos_only else "（若不限制手腕朝向，可改传 3 维 [x,y,z] 仅位置目标）"
                 return SequenceResult(
                     ok=False, waypoints=(), trajectory=(),
                     max_position_error_m=max(max_pos_err, res.position_error_m),
@@ -210,7 +230,7 @@ def solve_sequence(
                     failed_index=wp_idx,
                     reason=(f"第 {wp_idx} 个位姿段求解未收敛（位置残差 "
                             f"{res.position_error_m * 1000:.2f} mm，"
-                            f"姿态残差 {res.rotation_error_rad:.4f} rad）"),
+                            f"姿态残差 {res.rotation_error_rad:.4f} rad）{hint}"),
                 )
             jump = _max_abs_diff(res.joints, prev_q)
             if jump > max_joint_jump:
