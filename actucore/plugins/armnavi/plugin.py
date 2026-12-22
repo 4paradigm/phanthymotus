@@ -119,10 +119,13 @@ class ArmNaviPlugin:
         self._extrinsics_ms: int = 0
         self._dynamic_mount_topic: str = ""
         self._expected_frame: str = "base_link"
+        self._objects_frame: tuple[int, int] = (0, 0)
         self._limit_notes: list[str] = []
         self._camera_notes: list[str] = []
         self._profile_notes: list[str] = []
         self._binding: dict = {}
+        self._approach_profile_base: profile_mod.EEFProfile | None = None
+        self._approach_overrides: dict = {}
 
         # Live observations (guarded by _obs_lock)
         self._objects: dict | None = None
@@ -222,7 +225,8 @@ class ArmNaviPlugin:
                     },
                     "arm": {
                         "type": "string",
-                        "description": "可选机械臂名（双臂场景如 arm_l / arm_r / left / right；单臂留空）",
+                        "default": "auto",
+                        "description": "目标机械臂：auto（默认，双臂按目标左右自动选最近臂）或 arm_l / arm_r / left / right",
                     },
                     "standoff_m": {
                         "type": "number",
@@ -230,8 +234,9 @@ class ArmNaviPlugin:
                     },
                     "approach_mode": {
                         "type": "string",
-                        "enum": list(profile_mod.APPROACH_MODES),
-                        "description": "可选抵近模式覆盖：top_down（俯抓）/ side（侧抓）/ front / direct / custom",
+                        "enum": ["auto", *profile_mod.APPROACH_MODES],
+                        "default": "auto",
+                        "description": "抵近模式：auto（默认，沿用 eef_profile 声明）/ side（侧抓）/ top_down（俯抓）/ front / direct / custom",
                     },
                     "profile": {
                         "description": (
@@ -366,10 +371,9 @@ class ArmNaviPlugin:
                 },
             ],
             "topic_in": [
-                {"format": "data/json", "desc": "vop 检测结果、ik 末端位姿（eef_pose）或相机外参（body_mount）"},
-                {"format": "image/depth-zlib", "desc": "对齐深度图（uint16 mm zlib）"},
-                {"format": "state/joint", "desc": "末端位姿反馈（servo_eef 输出含 eef 字段时可选）"},
-                {"format": "image/jpeg", "desc": "原始相机画面（可选，用于 view 叠加图）"},
+                {"format": "data/json", "desc": "vop 检测结果与 ik 末端位姿反馈（eef_pose）"},
+                {"format": "image/jpeg", "desc": "原始相机画面（可选，用于 /view 调试叠加图）"},
+                {"format": "image/depth-zlib", "desc": "对齐深度图（uint16 mm zlib，附带内参与动态外参）"},
             ],
         }]
 
@@ -634,13 +638,55 @@ class ArmNaviPlugin:
                 return msg
             notes.append(msg)
 
+        obj_w = int(objects_decl.get("width") or intr.width or 0)
+        obj_h = int(objects_decl.get("height") or intr.height or 0)
         with self._obs_lock:
             self._intrinsics = intr
+            self._objects_frame = (obj_w, obj_h)
             self._extrinsics = extrinsics
             self._extrinsics_ms = int(time.time() * 1000) if extrinsics is not None else 0
             self._dynamic_mount_topic = dynamic_topic
         self._camera_notes = notes
         return ""
+
+    def _normalise_boxes(self, payload: dict) -> dict:
+        """Convert VOP pixel `bbox` [x1, y1, x2, y2] into normalized `bbox_norm` in [0, 1]."""
+        objects = (payload or {}).get("objects")
+        if not isinstance(objects, list):
+            return payload
+        with self._obs_lock:
+            w, h = self._objects_frame
+            if not (w and h) and self._intrinsics is not None:
+                w, h = int(self._intrinsics.width), int(self._intrinsics.height)
+            if not (w and h) and self._depth_map is not None:
+                h, w = int(self._depth_map.shape[0]), int(self._depth_map.shape[1])
+        for obj in objects:
+            if not isinstance(obj, dict) or obj.get("bbox_norm"):
+                continue
+            box = obj.get("bbox")
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            try:
+                x1, y1, x2, y2 = (float(v) for v in box)
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+                continue
+            if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.05:
+                obj["bbox_norm"] = [
+                    max(0.0, min(1.0, x1)),
+                    max(0.0, min(1.0, y1)),
+                    max(0.0, min(1.0, x2)),
+                    max(0.0, min(1.0, y2)),
+                ]
+            elif w > 0 and h > 0:
+                obj["bbox_norm"] = [
+                    max(0.0, min(1.0, x1 / w)),
+                    max(0.0, min(1.0, y1 / h)),
+                    max(0.0, min(1.0, x2 / w)),
+                    max(0.0, min(1.0, y2 / h)),
+                ]
+        return payload
 
     # ── Actions ──────────────────────────────────────────────────────────────
 
@@ -676,7 +722,7 @@ class ArmNaviPlugin:
                     depth_map,
                     intr,
                     min_depth_m=self._config.min_depth_m,
-                    max_depth_m=self._config.max_depth_m,
+                    max_depth_m=max(self._config.max_depth_m, 5.0),
                 )
                 if sample is not None:
                     entry["depth_m"] = sample.depth_m
@@ -688,6 +734,17 @@ class ArmNaviPlugin:
                             )
                             entry["position_base"] = [round(float(v), 4) for v in p_base]
                             entry["frame"] = self._expected_frame
+                            best_arm = policy_mod.select_best_arm(p_base, self._config)
+                            sh, reach = policy_mod._arm_reach_spec(self._config, best_arm)
+                            if reach > 1e-6:
+                                d_sh = math.sqrt(
+                                    (float(p_base[0]) - sh[0]) ** 2
+                                    + (float(p_base[1]) - sh[1]) ** 2
+                                    + (float(p_base[2]) - sh[2]) ** 2
+                                )
+                                entry["reachable"] = bool(d_sh <= reach + self._profile.standoff_m + 0.08)
+                                if best_arm:
+                                    entry["suggested_arm"] = best_arm
                         except camera_mod.CameraGeometryError:
                             pass
             out.append(entry)
@@ -726,24 +783,29 @@ class ArmNaviPlugin:
         target = str(args.get("target") or "").strip()
         if not target:
             return self._error("approach 需要 target —— 一个 vop 认得的目标名或 key")
-        arm = str(args.get("arm") or "").strip()
+        raw_arm = str(args.get("arm") or "").strip()
+        arm = "" if raw_arm.lower() == "auto" else raw_arm
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
-            base_profile = self._profile.for_arm(arm)
+            if not arm and len(self._config.arm_workspaces) == 1:
+                arm = next(iter(self._config.arm_workspaces))
+            root_profile = self._profile
 
         # Build per-call profile (merging optional profile / standoff_m / approach_mode)
         try:
-            eff_profile = (
-                profile_mod.parse_profile(args["profile"], base=base_profile, default_source="action_override").for_arm(arm)
+            call_base = (
+                profile_mod.parse_profile(args["profile"], base=root_profile, default_source="action_override")
                 if args.get("profile") is not None
-                else base_profile
+                else root_profile
             )
             overrides = {}
             if args.get("standoff_m") is not None:
                 overrides["standoff_m"] = args["standoff_m"]
-            if args.get("approach_mode") is not None:
-                overrides["approach_mode"] = args["approach_mode"]
+            raw_mode = str(args.get("approach_mode") or "").strip().lower()
+            if raw_mode and raw_mode != "auto":
+                overrides["approach_mode"] = raw_mode
+            eff_profile = call_base.for_arm(arm)
             if overrides:
                 eff_profile = profile_mod.parse_profile(overrides, base=eff_profile, default_source="action_override")
         except profile_mod.ProfileError as exc:
@@ -758,6 +820,8 @@ class ArmNaviPlugin:
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
             prev_handoff = self._state.last_handoff
+            self._approach_profile_base = call_base
+            self._approach_overrides = dict(overrides)
             self._state = policy_mod.State(
                 mode=policy_mod.MODE_APPROACH,
                 target=target,
@@ -773,14 +837,14 @@ class ArmNaviPlugin:
 
         log.info(
             "armnavi approach: target=%r arm=%r profile=%s standoff=%.3fm mode=%s",
-            target, arm, eff_profile.name, eff_profile.standoff_m, eff_profile.approach_mode,
+            target, arm or "auto", eff_profile.name, eff_profile.standoff_m, eff_profile.approach_mode,
         )
         return {
             "state": "running",
             "action": "approach",
             "action_id": action_id,
             "target": target,
-            "arm": arm,
+            "arm": arm or "auto",
             "topic": self._topic,
             "profile": eff_profile.to_dict(),
             "degraded": self._degradations(),
@@ -1233,6 +1297,7 @@ class ArmNaviPlugin:
 
         # 2. VOP detections
         if isinstance(payload.get("objects"), list):
+            payload = self._normalise_boxes(payload)
             raw_ts = payload.get("image_stamp") or payload.get("timestamp")
             obs_ms = ts_ms
             if isinstance(raw_ts, (int, float)) and math.isfinite(float(raw_ts)) and raw_ts > 0:
@@ -1406,6 +1471,35 @@ class ArmNaviPlugin:
             candidates_3d, obs_ms, has_extr = self._build_candidates_3d(
                 target=target, live_flange=live_flange, now_ms=ts_ms
             )
+
+        # Dual-arm auto-selection: once we see a 3D target and `arm` wasn't fixed,
+        # pick the nearest arm (e.g. arm_l for +Y, arm_r for -Y), switch to that arm's
+        # mirrored `eef_profile`, and fetch that arm's live flange pose so we never drive
+        # one arm with the opposite arm's TCP offset.
+        if (
+            mode == policy_mod.MODE_APPROACH
+            and not arm
+            and candidates_3d
+            and len(self._config.arm_workspaces) > 1
+        ):
+            chosen_arm = policy_mod.select_best_arm(candidates_3d[0].position_base, self._config)
+            if chosen_arm:
+                with self._lock:
+                    self._state.arm = chosen_arm
+                    base_prof = self._approach_profile_base or self._profile
+                    resolved_prof = base_prof.for_arm(chosen_arm)
+                    if self._approach_overrides:
+                        resolved_prof = profile_mod.parse_profile(
+                            self._approach_overrides, base=resolved_prof, default_source="action_override"
+                        )
+                    self._state.profile = resolved_prof
+                    arm = chosen_arm
+                with self._obs_lock:
+                    live_flange = self._live_flange_pose_locked(arm, now_ms=ts_ms)
+                log.info(
+                    "armnavi auto-selected arm=%s for target=%r at y=%+.3fm (profile=%s)",
+                    arm, target, float(candidates_3d[0].position_base[1]), self._state.profile.name,
+                )
 
         with self._lock:
             decision = policy_mod.step(

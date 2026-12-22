@@ -443,8 +443,8 @@ plugins:
     min_table_z_m: 0.02
     camera_mount: auto
     # 速度与安全过渡参数（会被下游 descriptor.limits.max_velocity 夹住）
-    max_linear_speed_m_s: 0.15
-    max_angular_speed_rad_s: 0.80
+    max_linear_speed_m_s: 0.12
+    max_angular_speed_rad_s: 0.65
     insert_speed_m_s: 0.06
     retreat_speed_m_s: 0.12
     slow_distance_m: 0.12
@@ -463,7 +463,7 @@ plugins:
     max_coast_s: 1.0
     acquire_timeout_s: 8.0
     stuck_timeout_s: 5.0
-    max_obs_age_ms: 500
+    max_obs_age_ms: 1500
     max_eef_age_ms: 500
     min_depth_m: 0.12
     max_depth_m: 3.0

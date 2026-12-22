@@ -758,3 +758,49 @@ def test_move_j_and_move_arc_primitives():
     })
     assert res_collinear["ok"] is False
     assert "共线" in res_collinear["error"]
+
+
+def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_obs():
+    """Verify streaming IK:
+    1. Keeps stepping on 30 Hz ticks between 15 Hz `control/eef` updates while converging.
+    2. Caps per-tick joint step to 0.85 * max_velocity / rate_hz (timer-jitter headroom)
+       using proportional scaling so Cartesian direction is preserved.
+    3. Reports fresh command/joint timestamp rather than a 500 ms-old raw vision `obs_stamp_ms`.
+    """
+    import time
+
+    card = _make_card()
+    desc = _single_arm_descriptor(30.0)
+    desc["limits"]["max_velocity"] = [0.5] * 7
+    desc["limits"]["max_delta_per_step"] = [0.5 / 30.0] * 7
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+
+    now_ms = int(time.time() * 1000)
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    p0 = list(card._solver.forward(q0))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": now_ms - 10})))
+
+    # Send a single control/eef setpoint 4 cm ahead with a 500 ms-old vision obs_stamp_ms
+    p1 = [p0[0] + 0.04, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p1,
+        "stamp_ms": now_ms,
+        "obs_stamp_ms": now_ms - 500,
+        "ttl_ms": 200,
+    })))
+
+    cmd1 = card.next_command()
+    assert cmd1 is not None
+    assert (now_ms - cmd1["obs_stamp_ms"]) < 100
+    step1 = max(abs(a - b) for a, b in zip(cmd1["values"], q0))
+    assert step1 <= (0.5 / 30.0) * 0.85 + 1e-6
+
+    # Second 30 Hz tick with NO new control/eef message still continues converging
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": cmd1["values"], "stamp_ms": now_ms + 30})))
+    cmd2 = card.next_command()
+    assert cmd2 is not None
+    step2 = max(abs(a - b) for a, b in zip(cmd2["values"], cmd1["values"]))
+    assert 0.0 < step2 <= (0.5 / 30.0) * 0.85 + 1e-6
+

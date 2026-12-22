@@ -260,6 +260,8 @@ class IKPlugin:
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_arm: str = ""
         self._stream_eef_ms = 0
+        self._stream_eef_recv_ms = 0
+        self._stream_eef_ttl_ms = 250
         self._stream_eef_seq = 0
         self._last_stream_eef_seq = 0
 
@@ -663,12 +665,24 @@ class IKPlugin:
                     )
                 solvers[arm_name] = solver
                 slices_map[arm_name] = sl
+                # 预留 15% 定时抖动裕量：真实 30 Hz ROS 回调周期常落在 28~33 ms，
+                # 按 1.0× max_velocity / rate_hz 满载步进时轻微提前到达就会被下游 ControlSink 判超速拒收。
+                vel_delta = [
+                    max(1e-4, float(v) / max(rate_hz, 1.0))
+                    for v in sl["max_velocity"]
+                ]
+                raw_delta = (
+                    [min(float(a), float(b)) for a, b in zip(sl["max_delta"], vel_delta)]
+                    if sl["max_delta"] is not None
+                    else vel_delta
+                )
+                stream_max_delta = [d * 0.85 for d in raw_delta]
                 trackers[arm_name] = StreamTracker(
                     solver,
                     max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
                     max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
                     max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-                    max_delta_per_step=sl["max_delta"],
+                    max_delta_per_step=stream_max_delta,
                     anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
                 )
             tool_envelopes = self._resolve_tool_envelopes(solvers, args.get("eef_profile"))
@@ -1899,12 +1913,16 @@ class IKPlugin:
                         self._reject_count += 1
                         self._last_reject_reason = str(exc)
                     return
-                stamp_ms = int(payload.get("obs_stamp_ms") or payload.get("stamp_ms") or now_ms)
+                stamp_ms = int(payload.get("stamp_ms") or payload.get("obs_stamp_ms") or now_ms)
+                raw_ttl = payload.get("ttl_ms")
+                ttl_ms = int(raw_ttl) if isinstance(raw_ttl, (int, float)) and raw_ttl > 0 else 250
                 target_arm = str(payload.get("arm") or "").strip()
                 with self._obs_lock:
                     self._stream_eef_pose = pose
                     self._stream_eef_arm = target_arm
                     self._stream_eef_ms = stamp_ms
+                    self._stream_eef_recv_ms = now_ms
+                    self._stream_eef_ttl_ms = max(120, min(1000, ttl_ms))
                     self._stream_eef_seq += 1
             return
 
@@ -2046,11 +2064,17 @@ class IKPlugin:
                     self._stream_eef_pose is not None
                     and self._stream_eef_seq != self._last_stream_eef_seq
                 )
-                target_pose = self._stream_eef_pose if has_new else None
-                requested_arm = self._stream_eef_arm if has_new else ""
+                stream_fresh = (
+                    self._stream_eef_pose is not None
+                    and self._stream_eef_recv_ms > 0
+                    and (now_ms - self._stream_eef_recv_ms) <= max(250, self._stream_eef_ttl_ms * 2)
+                )
+                target_pose = self._stream_eef_pose if (has_new or stream_fresh) else None
+                requested_arm = self._stream_eef_arm if (has_new or stream_fresh) else ""
                 eef_ms = self._stream_eef_ms
                 eef_seq = self._stream_eef_seq
                 live_state = list(self._joint_state) if self._joint_state is not None else None
+                live_state_ms = self._joint_state_ms
 
             if target_pose is None or not self._solvers:
                 return None
@@ -2081,10 +2105,21 @@ class IKPlugin:
             if live_state is None or len(live_state) < offset + count:
                 with self._lock:
                     self._reject_count += 1
-                    self._last_reject_reason = "在线流模式缺少实时关节状态（state/joint），静默保持"
+                    self._last_reject_reason = "在线流模式缺少实时关节状态（sensor/skeleton），静默保持"
                 return None
 
             measured_arm = live_state[offset:offset + count]
+            # Between upstream 15 Hz control/eef updates, continue stepping at 30 Hz ONLY
+            # while the arm is still converging toward the active target_pose.
+            if not has_new:
+                cur_q = tracker._last_q if tracker._last_q is not None else measured_arm
+                cur_pose = solver.forward(cur_q)
+                p_err = math.sqrt(sum((cur_pose[i] - target_pose[i]) ** 2 for i in range(3)))
+                q_dot = abs(sum(cur_pose[3 + i] * target_pose[3 + i] for i in range(4)))
+                r_err = 2.0 * math.acos(max(0.0, min(1.0, q_dot)))
+                if p_err <= 1e-3 and r_err <= 5e-3:
+                    return None
+
             solved, reason = tracker.step(target_pose, measured_arm)
             with self._obs_lock:
                 self._last_stream_eef_seq = eef_seq
@@ -2102,7 +2137,9 @@ class IKPlugin:
                         self._last_reject_reason = col.reason
                     return None
             arm_updates[arm_name] = solved
-            obs_ms = eef_ms or now_ms
+            # Report IK's own live joint/command observation age to downstream ControlSink
+            # (not a 400 ms-old raw camera capture timestamp from upstream VOP/depth).
+            obs_ms = min(now_ms, max(live_state_ms or now_ms, eef_ms or now_ms))
 
         full_values = self._assemble_full_command(arm_updates)
         with self._lock:

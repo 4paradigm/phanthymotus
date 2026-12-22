@@ -444,3 +444,21 @@ def test_profile_per_arm_overrides_and_camera_multi_mount_lookup():
     assert C.body_mount_topic(decl, expected_parent_frame="base_link") == "/cam/body_mount"
     assert C.body_mount_topic(decl, expected_parent_frame="torso_link") == "/cam/torso_mount"
     assert C.body_mount_topic(decl, expected_parent_frame="unknown_link") is None
+
+
+def test_adopt_descriptor_keeps_vision_age_budget_and_selects_nearest_arm():
+    cfg = P.Config()
+    P.adopt_descriptor(cfg, {
+        "frame": "torso_link",
+        "rate": {"expected_hz": 15, "max_hz": 30, "max_obs_age_ms": 300},
+        "arms": {
+            "arm_l": {"workspace": {"shoulder_origin_m": [0.0, 0.21, 0.02], "max_reach_m": 0.54}},
+            "arm_r": {"workspace": {"shoulder_origin_m": [0.0, -0.21, 0.02], "max_reach_m": 0.54}},
+        },
+    })
+    # Downstream 300 ms joint-servo age limit must NOT crush 10 Hz VOP+depth vision budget
+    assert cfg.max_obs_age_ms >= 1000
+    assert cfg.max_eef_age_ms >= 400
+    assert P.select_best_arm((0.40, -0.18, -0.10), cfg) == "arm_r"
+    assert P.select_best_arm((0.40, +0.18, -0.10), cfg) == "arm_l"
+

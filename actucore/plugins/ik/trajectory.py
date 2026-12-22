@@ -546,13 +546,27 @@ class StreamTracker:
         )
 
         q = seed
+        stream_pos_tol = max(float(getattr(self._solver, "_pos_tol", 0.001)), 0.003)
+        stream_rot_tol = max(float(getattr(self._solver, "_rot_tol", 0.005)), 0.025)
         for sub_pose in sub_poses:
             res = self._solver.solve(
                 sub_pose, q,
                 extra_joints=extra_joints,
                 q_nominal=self._nominal_q,
             )
-            if not res.converged:
+            if not res.converged and self._nominal_q is not None:
+                # Near wrist/elbow limits, the initial resting nullspace pull can stall
+                # convergence by ~1-2 mm; retry without nominal bias before rejecting.
+                res_free = self._solver.solve(sub_pose, q, extra_joints=extra_joints, q_nominal=None)
+                if (
+                    res_free.converged
+                    or res_free.position_error_m < res.position_error_m
+                ):
+                    res = res_free
+            if not (
+                res.converged
+                or (res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol)
+            ):
                 return None, (
                     f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
                     f"姿态残差 {res.rotation_error_rad:.4f} rad）"
@@ -564,11 +578,18 @@ class StreamTracker:
                 )
             q = res.joints
 
-        # 按单拍最大允许步长做速率平滑限幅，对齐下游 ControlSink
+        # 按单拍最大允许步长做**等比例**速率限幅，对齐下游 ControlSink：
+        # 绝不能逐关节独立 np.clip——肩关节力臂是肘关节的 2 倍以上，独立截断会破坏
+        # 关节速度比例、把末端笛卡尔运动方向拉反（例如从下垂位抬臂时把腕部拉到肩后）。
         if self._max_delta is not None:
             prev_arr = np.array(seed, dtype=np.float64)
             target_arr = np.array(q, dtype=np.float64)
-            delta = np.clip(target_arr - prev_arr, -self._max_delta, self._max_delta)
+            raw_delta = target_arr - prev_arr
+            max_ratio = float(np.max(np.abs(raw_delta) / np.maximum(self._max_delta, 1e-9)))
+            if max_ratio > 1.0:
+                delta = raw_delta / max_ratio
+            else:
+                delta = raw_delta
             q = tuple(float(v) for v in (prev_arr + delta))
 
         self._last_q = q

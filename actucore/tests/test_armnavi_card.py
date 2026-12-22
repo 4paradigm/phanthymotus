@@ -614,6 +614,7 @@ def test_eye_in_hand_closed_loop_approach_with_moving_wrist_camera():
         assert dec.status != "failed", dec.reason
 
     assert arrived is not None and arrived.handoff is not None
+
     # Verify list_visible_objects reports 3D base coordinates
     listed = armnavi.dispatch("armnavi", {"action": "list_visible_objects"})
     assert listed["count"] == 1
@@ -792,5 +793,99 @@ def test_armnavi_with_ik_fed_by_sensor_skeleton_full_body():
         assert dec.status != "failed", dec.reason
 
     assert arrived is not None and arrived.handoff is not None
+
+
+def test_armnavi_canvas_schema_pixel_bbox_auto_approach_and_auto_arm():
+    """Regression suite for real-robot findings:
+    1. `topic_in` exposes 3 clean ports (no unused `state/joint` dot).
+    2. `approach_mode` enum starts with `'auto'` so canvas `<select>` never overrides `eef_profile`.
+    3. Pixel-only VOP `bbox` (without `bbox_norm`) is normalised using camera dimensions.
+    4. `arm='auto'` automatically picks the nearest arm and applies its mirrored `tcp_offset`.
+    """
+    card = ArmNaviPlugin({}, executor=None)
+    tool = card.get_tools()[0]
+    in_formats = [p["format"] for p in tool["topic_in"]]
+    assert in_formats == ["data/json", "image/jpeg", "image/depth-zlib"]
+    assert tool["inputSchema"]["properties"]["approach_mode"]["enum"][0] == "auto"
+    assert tool["inputSchema"]["properties"]["arm"]["default"] == "auto"
+
+    # Start with dual-arm descriptor (mirrored left/right TCP offsets) & side approach profile
+    dual_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "base_link",
+        "rate": {"expected_hz": 15, "max_hz": 30, "max_obs_age_ms": 300},
+        "limits": {
+            "lower": [-0.8, -0.8, 0.0, -1, -1, -1, -1],
+            "upper": [0.8, 0.8, 1.0, 1, 1, 1, 1],
+            "max_velocity": [0.15, 0.15, 0.15, 0.8, 0.8, 0.8, 0.8],
+        },
+        "arms": {
+            "arm_l": {"workspace": {"shoulder_origin_m": [0.0, 0.20, 0.40], "max_reach_m": 0.54}},
+            "arm_r": {"workspace": {"shoulder_origin_m": [0.0, -0.20, 0.40], "max_reach_m": 0.54}},
+        },
+    }
+    mirrored_profile = {
+        "schema": Prof.SCHEMA,
+        "name": "dual_inspire",
+        "tcp_offset": [0.03, 0.0, -0.095, 1.0, 0.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "standoff_m": 0.12,
+        "arms": {
+            "arm_l": {"tcp_offset": [0.03, 0.0, -0.095, 0.0, 1.0, 0.0, 0.0]},
+            "arm_r": {"tcp_offset": [0.03, 0.0, -0.095, 1.0, 0.0, 0.0, 0.0]},
+        },
+    }
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": dual_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(cam_pos_base=(0.40, 0.0, 1.00)),
+        "eef_profile": mirrored_profile,
+    })
+    assert res["state"] == "running", res
+
+    now_ms = int(time.time() * 1000)
+    with card._obs_lock:
+        card._depth_map = np.full((480, 640), 0.70, dtype=np.float32)
+        card._depth_ms = now_ms
+    # Pixel-only VOP bbox (real VOP wire format) placed on the LEFT side (u=190 -> y_base > 0)
+    vop_pixel_msg = {
+        "objects": [{"name": "bottle", "confidence": 0.90, "bbox": [165.0, 210.0, 215.0, 270.0]}],
+    }
+    card.ingest_json(vop_pixel_msg, now_ms=now_ms)
+    card.ingest_json(vop_pixel_msg, now_ms=now_ms + 50)
+    # Feed dual-arm FK snapshot
+    card.ingest_json({
+        "arm": "arm_l",
+        "frame": "base_link",
+        "pose": [0.20, 0.20, 0.35, 0.0, 0.0, 0.0, 1.0],
+        "arms": {
+            "arm_l": {"frame": "base_link", "pose": [0.20, 0.20, 0.35, 0.0, 0.0, 0.0, 1.0]},
+            "arm_r": {"frame": "base_link", "pose": [0.20, -0.20, 0.35, 0.0, 0.0, 0.0, 1.0]},
+        },
+        "stamp_ms": now_ms,
+    }, now_ms=now_ms)
+
+    assert card._objects["objects"][0]["bbox_norm"][0] == pytest.approx(165.0 / 640.0, abs=1e-3)
+    vis = card.dispatch("armnavi", {"action": "list_visible_objects"})
+    assert vis["objects"], vis
+    b = vis["objects"][0]
+    # Overhead camera has optical +X = -Y_base, so u=190 (< cx=320) maps to +Y_base (~+0.15 m, arm_l)
+    assert b["position_base"][1] > 0.10
+    assert b["suggested_arm"] == "arm_l"
+    assert b["reachable"] is True
+
+    # Canvas sends approach_mode='auto' and arm='auto' -> preserves 'side' and picks arm_l's tcp_offset
+    ap = card.dispatch("armnavi", {"action": "approach", "target": "bottle", "arm": "auto", "approach_mode": "auto"})
+    assert ap["state"] == "running"
+    assert card._state.profile.approach_mode == "side"
+    for k in range(3):
+        card.ingest_json(vop_pixel_msg, now_ms=now_ms + 100 + k * 50)
+        cmd, dec = card.next_command(now_ms=now_ms + 100 + k * 50, dt=0.05)
+    assert card._state.arm == "arm_l"
+    assert card._state.profile.tcp_offset[3:] == pytest.approx((0.0, 1.0, 0.0, 0.0))
+
 
 

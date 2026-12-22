@@ -69,8 +69,8 @@ class Config:
     """Tunable parameters for `armnavi`. Hardware limits are adopted from downstream descriptor."""
 
     # Motion speed & tapering
-    max_linear_speed_m_s: float = 0.15
-    max_angular_speed_rad_s: float = 0.80
+    max_linear_speed_m_s: float = 0.12
+    max_angular_speed_rad_s: float = 0.65
     insert_speed_m_s: float = 0.06
     retreat_speed_m_s: float = 0.12
     slow_distance_m: float = 0.12
@@ -102,7 +102,7 @@ class Config:
     arm_workspaces: dict[str, dict] = field(default_factory=dict)
 
     # Observation freshness & timeouts
-    max_obs_age_ms: int = 500
+    max_obs_age_ms: int = 1500
     max_eef_age_ms: int = 500
     acquire_timeout_s: float = 8.0
     stuck_timeout_s: float = 5.0
@@ -275,11 +275,14 @@ def adopt_descriptor(
     if isinstance(max_vel, (list, tuple)) and len(max_vel) >= 4 and is_finite_seq(max_vel[:4]):
         lin_cap = min(abs(float(v)) for v in max_vel[:3] if float(v) > 0) if any(float(v) > 0 for v in max_vel[:3]) else None
         ang_cap = abs(float(max_vel[3])) if float(max_vel[3]) > 0 else None
-        if lin_cap is not None and config.max_linear_speed_m_s > lin_cap:
-            notes.append(
-                f"max_linear_speed_m_s {config.max_linear_speed_m_s:g} 超过下游上限 {lin_cap:g} m/s，已压回"
-            )
-            config.max_linear_speed_m_s = lin_cap
+        if lin_cap is not None:
+            if config.max_linear_speed_m_s > lin_cap:
+                notes.append(
+                    f"max_linear_speed_m_s {config.max_linear_speed_m_s:g} 超过下游上限 {lin_cap:g} m/s，已压回"
+                )
+                config.max_linear_speed_m_s = lin_cap
+            config.insert_speed_m_s = min(config.insert_speed_m_s, lin_cap)
+            config.retreat_speed_m_s = min(config.retreat_speed_m_s, lin_cap)
         if ang_cap is not None and config.max_angular_speed_rad_s > ang_cap:
             notes.append(
                 f"max_angular_speed_rad_s {config.max_angular_speed_rad_s:g} 超过下游上限 {ang_cap:g} rad/s，已压回"
@@ -316,12 +319,33 @@ def adopt_descriptor(
     rate = descriptor.get("rate") or {}
     obs_budget = rate.get("max_obs_age_ms")
     if not isinstance(obs_budget, bool) and isinstance(obs_budget, (int, float)) and float(obs_budget) > 0:
-        budget_ms = int(float(obs_budget))
-        if budget_ms < config.max_obs_age_ms:
-            config.max_obs_age_ms = budget_ms
-            notes.append(f"观测新鲜度上限按驱动要求收紧到 {budget_ms} ms")
+        # Downstream joint servos often declare 200-300 ms for 30 Hz joint telemetry;
+        # never crush 5-15 Hz RGB-D + VOP visual perception down to 300 ms. Only cap
+        # fast EEF pose feedback with a safe floor (>= 400 ms).
+        eef_budget = max(400, int(float(obs_budget)))
+        if eef_budget < config.max_eef_age_ms:
+            config.max_eef_age_ms = eef_budget
+            notes.append(f"末端位姿反馈新鲜度上限按驱动要求收紧到 {eef_budget} ms")
 
     return notes
+
+
+def select_best_arm(target_pos_base: np.ndarray | tuple[float, float, float], config: Config) -> str:
+    """Pick the arm whose shoulder origin is closest to `target_pos_base` (empty if single/unknown)."""
+    if not config.arm_workspaces:
+        return ""
+    if len(config.arm_workspaces) == 1:
+        return next(iter(config.arm_workspaces))
+    tx, ty, tz = float(target_pos_base[0]), float(target_pos_base[1]), float(target_pos_base[2])
+    best_arm = ""
+    best_dist = float("inf")
+    for arm_name, entry in config.arm_workspaces.items():
+        sh = entry.get("shoulder_origin", config.shoulder_origin)
+        dist = math.sqrt((tx - sh[0]) ** 2 + (ty - sh[1]) ** 2 + (tz - sh[2]) ** 2)
+        if dist < best_dist:
+            best_dist = dist
+            best_arm = arm_name
+    return best_arm
 
 
 # ── Target name / colour matching (consistent with `navi/policy.py`) ─────────
@@ -696,17 +720,49 @@ def _drive_toward_goal(
             rotation_error_rad=round(rot_err, 5),
         )
 
-    anchor = _sync_command_anchor(state, live_tcp, config)
-    speed = _tapered_linear_speed(pos_err, max_linear_speed, config)
-    step_lin = max(1e-4, speed * max(dt, 1e-3))
-    step_ang = max(1e-4, config.max_angular_speed_rad_s * max(dt, 1e-3))
-    next_tcp = step_pose_toward(
-        anchor,
-        goal_tcp,
-        max_linear_step_m=step_lin,
-        max_angular_step_rad=step_ang,
-    )
-    next_flange = tcp_to_flange(next_tcp, state.profile.tcp_offset)
+    # Check arrival & drive smoothly toward goal.
+    # For large-range APPROACH / TRANSIT motions, interpolate in FLANGE space with
+    # angular progress synchronized to linear progress: on humanoid arms starting
+    # straight down at their sides, rotating a 10 cm TCP offset 90° faster than
+    # translation pulls the wrist flange backward behind the shoulder (-X) and traps
+    # CLIK in an elbow-behind-back branch. For precision INSERTING / RETREATING,
+    # keep strict linear TCP-space stepping so fingertips travel straight along +Z.
+    live_flange = tcp_to_flange(live_tcp, state.profile.tcp_offset)
+    if state.mode == MODE_APPROACH:
+        anchor_flange = (
+            tcp_to_flange(state.cmd_tcp_pose, state.profile.tcp_offset)
+            if state.cmd_tcp_pose is not None
+            else live_flange
+        )
+        flange_drift_p, flange_drift_r = pose_distance(anchor_flange, live_flange)
+        if flange_drift_p > config.reanchor_pos_m or flange_drift_r > config.reanchor_rot_rad:
+            anchor_flange = live_flange
+        flange_err_p, flange_err_r = pose_distance(anchor_flange, goal_flange)
+        speed = _tapered_linear_speed(max(pos_err, flange_err_p), max_linear_speed, config)
+        step_lin = max(1e-4, speed * max(dt, 1e-3))
+        step_ang = max(1e-4, config.max_angular_speed_rad_s * max(dt, 1e-3))
+        if flange_err_p > 0.02:
+            steps_lin = flange_err_p / step_lin
+            step_ang = min(step_ang, max(0.015, flange_err_r / max(1.0, steps_lin)))
+        next_flange = step_pose_toward(
+            anchor_flange,
+            goal_flange,
+            max_linear_step_m=step_lin,
+            max_angular_step_rad=step_ang,
+        )
+        next_tcp = flange_to_tcp(next_flange, state.profile.tcp_offset)
+    else:
+        anchor = _sync_command_anchor(state, live_tcp, config)
+        speed = _tapered_linear_speed(pos_err, max_linear_speed, config)
+        step_lin = max(1e-4, speed * max(dt, 1e-3))
+        step_ang = max(1e-4, config.max_angular_speed_rad_s * max(dt, 1e-3))
+        next_tcp = step_pose_toward(
+            anchor,
+            goal_tcp,
+            max_linear_step_m=step_lin,
+            max_angular_step_rad=step_ang,
+        )
+        next_flange = tcp_to_flange(next_tcp, state.profile.tcp_offset)
     step_violation = _check_pose_safety(next_tcp, next_flange, state.profile, config, arm=state.arm)
     if step_violation:
         state.failed_reason = step_violation
@@ -781,7 +837,7 @@ def step(
             goal_tcp=state.goal_tcp_pose,
             status=RETREATING,
             reason=f"沿 {state.retreat_direction} 方向回退 {state.retreat_distance_m:.2f} m",
-            max_linear_speed=min(config.retreat_speed_m_s, config.max_linear_speed_m_s),
+            max_linear_speed=config.retreat_speed_m_s,
             config=config,
             dt=dt,
             allow_arrival=True,
@@ -828,7 +884,7 @@ def step(
             goal_tcp=state.goal_tcp_pose,
             status=INSERTING,
             reason=f"精对准并沿 +Z_tcp 推进 {state.insert_depth_m * 1000:.0f} mm",
-            max_linear_speed=min(config.insert_speed_m_s, config.max_linear_speed_m_s),
+            max_linear_speed=config.insert_speed_m_s,
             config=config,
             dt=dt,
             allow_arrival=True,
@@ -883,13 +939,22 @@ def step(
     if not state.transit_done and state.transit_z_m is None:
         if horiz_dist <= config.transit_trigger_xy_m:
             state.transit_done = True
+        elif (
+            state.profile.approach_mode != "top_down"
+            and live_tcp[2] <= approach_tcp[2] + config.transit_z_tol_m
+        ):
+            # Side / front / direct approaches starting below target height (e.g. humanoid
+            # arms resting at their sides) rise smoothly directly toward `approach_tcp`
+            # rather than over-lifting above the target and folding the elbow into the upper arm.
+            state.transit_done = True
         else:
             approach_flange = tcp_to_flange(approach_tcp, state.profile.tcp_offset)
             flange_above_tcp = max(0.0, approach_flange[2] - approach_tcp[2])
             max_safe_tcp_z = config.workspace_upper[2] - flange_above_tcp - 0.03
+            clearance = config.transit_clearance_m if state.profile.approach_mode == "top_down" else 0.0
             desired_transit_z = min(
                 max_safe_tcp_z,
-                max(live_tcp[2], approach_tcp[2]) + config.transit_clearance_m,
+                max(live_tcp[2], approach_tcp[2]) + clearance,
             )
             candidate_lift = (live_tcp[0], live_tcp[1], desired_transit_z, *approach_tcp[3:7])
             candidate_over = (approach_tcp[0], approach_tcp[1], desired_transit_z, *approach_tcp[3:7])
