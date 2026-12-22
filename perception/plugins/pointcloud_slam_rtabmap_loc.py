@@ -215,6 +215,25 @@ class RtabmapNativeLocalizer:
                     self._height = int(h_raw)
             except Exception:
                 pass
+        if self._K is None and self._has_rgb and self._source_db.is_file():
+            try:
+                from .pointcloud_slam_navigation import _parse_rtabmap_calibration
+                import sqlite3
+                with sqlite3.connect(f'file:{self._source_db}?mode=ro', uri=True) as con:
+                    row = con.execute(
+                        'SELECT calibration FROM Data WHERE calibration IS NOT NULL LIMIT 1'
+                    ).fetchone()
+                if row and row[0]:
+                    K_db, _ = _parse_rtabmap_calibration(row[0])
+                    if K_db is not None and np.isfinite(K_db).all() and K_db[0, 0] > 0:
+                        self._K = np.asarray(K_db, dtype=float).reshape(3, 3)
+                        self._width = int(round(self._K[0, 2] * 2.0)) or 640
+                        self._height = int(round(self._K[1, 2] * 2.0)) or 480
+            except Exception:
+                pass
+        if self._has_rgb and self._K is None:
+            log.warning('[saved_nav] native RTAB-Map localizer has no camera K; falling back to scan-only')
+            self._has_rgb = False
         cfd = self._camera.get('color_from_depth')
         if cfd is not None:
             try:
@@ -384,12 +403,13 @@ class RtabmapNativeLocalizer:
         data.laser_scan_max_range = 0.0
         data.laser_scan_local_transform.rotation.w = 1.0
 
-        if self._has_rgb and rgb_bytes and self._K is not None and self._width > 0 and self._height > 0:
+        if self._has_rgb and rgb_bytes and self._K is not None:
             try:
                 import cv2
                 bgr = cv2.imdecode(np.frombuffer(rgb_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-                if bgr is not None and bgr.shape[0] == self._height and bgr.shape[1] == self._width:
-                    depth_m = project_depth(pts_cloud, self._color_from_depth, self._K, self._width, self._height)
+                if bgr is not None and bgr.ndim == 3 and bgr.shape[0] >= 64 and bgr.shape[1] >= 64:
+                    img_h, img_w = int(bgr.shape[0]), int(bgr.shape[1])
+                    depth_m = project_depth(pts_cloud, self._color_from_depth, self._K, img_w, img_h)
                     valid = np.isfinite(depth_m) & (depth_m > 0.0)
                     scaled = np.where(valid, np.rint(depth_m * np.float32(1000.0)), np.float32(0.0))
                     np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
@@ -397,18 +417,18 @@ class RtabmapNativeLocalizer:
 
                     left, right = Image(), Image()
                     left.header = data.header
-                    left.height, left.width = self._height, self._width
-                    left.encoding, left.step = 'bgr8', self._width * 3
+                    left.height, left.width = img_h, img_w
+                    left.encoding, left.step = 'bgr8', img_w * 3
                     left.data = _uint8_array(bgr)
 
                     right.header = data.header
-                    right.height, right.width = self._height, self._width
-                    right.encoding, right.step = '16UC1', self._width * 2
+                    right.height, right.width = img_h, img_w
+                    right.encoding, right.step = '16UC1', img_w * 2
                     right.data = _uint8_array(depth_mm)
 
                     cinfo = CameraInfo()
                     cinfo.header = data.header
-                    cinfo.height, cinfo.width = self._height, self._width
+                    cinfo.height, cinfo.width = img_h, img_w
                     cinfo.distortion_model = 'plumb_bob'
                     cinfo.d = [0.0] * 5
                     cinfo.k = self._K.reshape(-1).tolist()

@@ -67,6 +67,17 @@ class SavedNavigationNode(Node):
                        for fmt in ('state/odom', 'sensor/pointcloud2'))
         self._settings, self._contract = settings, contract
         self._camera = declarations.get(cloud) or {}
+        if not self._camera.get('K'):
+            rgb_decl = next((declarations.get(t) for t, f in topics.items()
+                             if f == 'image/jpeg' and isinstance(declarations.get(t), dict)
+                             and declarations.get(t).get('K')), None)
+            if rgb_decl is not None:
+                self._camera = dict(rgb_decl, **self._camera)
+            else:
+                any_decl = next((v for v in declarations.values()
+                                 if isinstance(v, dict) and v.get('K')), None)
+                if any_decl is not None:
+                    self._camera = dict(any_decl, **self._camera)
         self._registry = registry
         self._first_pose = None
         if contract or all(settings.get(k) is not None for k in ('cloud_frame', 'child_frame', 'clock_id')):
