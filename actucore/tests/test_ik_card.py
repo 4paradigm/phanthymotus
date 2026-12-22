@@ -696,3 +696,61 @@ def test_accepts_sensor_skeleton_and_named_full_body_joint_state():
     gp2 = card.dispatch("ik", {"action": "get_pose"})
     assert gp2["ok"] is True
     assert gp2["joints"] == pytest.approx(expected2)
+
+
+def test_move_j_and_move_arc_primitives():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q0,
+        "stamp_ms": 1700000001000,
+    })))
+    p0 = list(card._solver.forward(q0))
+
+    # 1. MoveJ 显式关节空间点到点
+    res_j = card.dispatch("ik", {
+        "action": "move_to",
+        "pose": [p0[0] - 0.04, p0[1] + 0.05, p0[2] - 0.03],
+        "mode": "joint",
+    })
+    assert res_j["ok"] is True, res_j
+    assert res_j["motion_mode"] == "joint"
+    assert len(res_j["end_pose"]) == 3
+    assert res_j["steps"] >= 2
+
+    # 2. MoveC 圆心+半径画圆（YZ 身前平面）
+    card.dispatch("ik", {"action": "interrupt"})
+    res_circle = card.dispatch("ik", {
+        "action": "move_arc",
+        "center": [p0[0], p0[1], p0[2]],
+        "radius": 0.03,
+        "plane": "yz",
+        "angle_deg": 360,
+    })
+    assert res_circle["ok"] is True, res_circle
+    assert res_circle["motion_mode"] == "arc"
+    assert res_circle["arc_points"] >= 16
+
+    # 3. MoveC 三点定弧（via + target）及共线拒收
+    card.dispatch("ik", {"action": "interrupt"})
+    res_3pt = card.dispatch("ik", {
+        "action": "move_arc",
+        "via": [p0[0], p0[1] + 0.03, p0[2] + 0.03],
+        "target": [p0[0], p0[1] + 0.06, p0[2]],
+    })
+    assert res_3pt["ok"] is True, res_3pt
+    assert res_3pt["motion_mode"] == "arc"
+
+    res_collinear = card.dispatch("ik", {
+        "action": "move_arc",
+        "via": [p0[0], p0[1] + 0.02, p0[2]],
+        "target": [p0[0], p0[1] + 0.04, p0[2]],
+    })
+    assert res_collinear["ok"] is False
+    assert "共线" in res_collinear["error"]

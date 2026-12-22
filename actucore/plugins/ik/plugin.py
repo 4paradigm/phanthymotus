@@ -49,6 +49,9 @@ from .trajectory import (
     DEFAULT_MAX_POS_STEP,
     DEFAULT_MAX_ROT_STEP,
     StreamTracker,
+    generate_circle_waypoints,
+    generate_three_point_arc_waypoints,
+    solve_joint_space_point,
     solve_point_path,
     solve_sequence,
 )
@@ -307,7 +310,7 @@ class IKPlugin:
                         "type": "string",
                         "enum": [
                             "start", "stop", "info", "config",
-                            "get_pose", "move_to", "move_by", "execute_sequence", "interrupt",
+                            "get_pose", "move_to", "move_by", "move_arc", "execute_sequence", "interrupt",
                         ],
                     },
                     "joints": {
@@ -355,12 +358,50 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "序列执行时是否先从当前末端平滑过渡到序列首点（默认 true）",
                     },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "linear", "joint"],
+                        "description": "move_to 规划模式：auto（默认，优先笛卡尔直线 MoveL，遇奇异或自碰自动切关节空间 MoveJ）、linear（严格直线 MoveL）、joint（大跨度关节空间 MoveJ）",
+                    },
+                    "center": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "move_arc 圆心 [x,y,z]（米，与 radius 配合画圆/圆弧）",
+                    },
+                    "radius": {
+                        "type": "number",
+                        "description": "move_arc 半径（米，如 0.12）",
+                    },
+                    "plane": {
+                        "type": "string",
+                        "enum": ["yz", "xy", "xz"],
+                        "description": "move_arc 画圆所在平面：yz（默认，身前竖直画布）、xy（水平桌面）、xz（侧面竖直面）",
+                    },
+                    "angle_deg": {
+                        "type": "number",
+                        "description": "move_arc 圆心角（度，默认 360 整圆，正逆时针/负顺时针，支持 180 半圆、720 两圈）",
+                    },
+                    "start_angle_deg": {
+                        "type": "number",
+                        "description": "move_arc 起始相位角（度，默认 0）",
+                    },
+                    "via": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "move_arc 三点定弧途经点 [x,y,z]（与 target 配合，从当前末端经 via 弧线到达 target）",
+                    },
+                    "target": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "move_arc 三点定弧终点 [x,y,z]",
+                    },
                     "arms": {
                         "type": "object",
                         "description": (
                             "多臂同步目标字典（推荐用于双臂同时运动，一次调用即可同拍同步起跑并做双臂互碰联合预检）："
                             "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]}；"
-                            "execute_sequence 时为 {\"arm_l\": [[...],...], \"arm_r\": [[...],...]}"
+                            "execute_sequence 时为 {\"arm_l\": [[...],...], \"arm_r\": [[...],...]}；"
+                            "move_arc 时为 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, \"arm_r\": {...}}"
                         ),
                     },
                     "wait": {
@@ -382,12 +423,16 @@ class IKPlugin:
                         "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose", "arm", "arms", "wait"],
-                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认等播完返回）；双臂同步优先直接传 arms={\"arm_l\": ..., \"arm_r\": ...}；大范围动作可直接用 get_pose 返回的 recommended_poses_m，勿拆成多次 move_by",
+                        "params": ["pose", "arm", "arms", "mode", "wait"],
+                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}；大范围动作可直接用 get_pose 返回的 recommended_poses_m，勿拆成多次 move_by",
                     },
                     "move_by": {
                         "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
                         "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，内部先预检后执行，默认等播完返回）；大跨度目标请直接一次调用 move_to",
+                    },
+                    "move_arc": {
+                        "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "wait"],
+                        "description": "标准圆弧/整圆轨迹（MoveC，自动按 2cm 弧长采样并做自碰撞与 S 曲线平滑，勿用 execute_sequence 手算圆周点）：画圆/半圆传 center+radius（可选 plane 默认 yz 身前平面、angle_deg 默认 360）；绕障三点弧传 via+target；双臂同步画圆传 arms",
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm", "arms", "wait"],
@@ -453,6 +498,8 @@ class IKPlugin:
             return self._move_to_action(args)
         if action == "move_by":
             return self._move_by_action(args)
+        if action == "move_arc":
+            return self._move_arc_action(args)
         if action == "execute_sequence":
             return self._execute_sequence_action(args)
         if action == "interrupt":
@@ -1091,12 +1138,120 @@ class IKPlugin:
                 return False, res.min_clearance_m, f"同步双臂轨迹第 {idx} 步{res.reason}"
         return True, min_clear, ""
 
+    def _plan_move_to(
+        self,
+        arm_name: str,
+        solver: IKSolver,
+        arm_slice: dict,
+        pose,
+        seed,
+        *,
+        mode: str = "auto",
+        extra=None,
+        check_single_collision: bool = True,
+    ):
+        """统一规划 move_to（支持 linear=MoveL、joint=MoveJ、auto=优先 MoveL 自动回退 MoveJ）。"""
+        mode_key = str(mode or "auto").strip().lower()
+        if mode_key not in ("auto", "linear", "joint"):
+            return None, mode_key, f"mode 仅支持 auto / linear / joint，收到 {mode!r}"
+
+        max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
+        max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
+        max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
+        max_vel = arm_slice.get("max_velocity")
+
+        def _try_linear():
+            seq = solve_point_path(
+                solver, pose, seed,
+                max_pos_step=max_pos_step,
+                max_rot_step=max_rot_step,
+                max_joint_jump=max_joint_jump,
+                rate_hz=self._rate_hz,
+                max_velocity=max_vel,
+                extra_joints=extra,
+            )
+            if not seq.ok:
+                return None, seq.reason
+            if check_single_collision:
+                col_ok, _, col_reason = self._check_trajectory_collision(
+                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
+                )
+                if not col_ok:
+                    return None, col_reason
+            return seq, ""
+
+        def _try_joint():
+            seq = solve_joint_space_point(
+                solver, pose, seed,
+                rate_hz=self._rate_hz,
+                max_velocity=max_vel,
+                extra_joints=extra,
+            )
+            if not seq.ok:
+                return None, seq.reason
+            if check_single_collision:
+                col_ok, _, col_reason = self._check_trajectory_collision(
+                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
+                )
+                if not col_ok:
+                    return None, col_reason
+            return seq, ""
+
+        if mode_key == "linear":
+            seq, err = _try_linear()
+            return seq, "linear", err
+        if mode_key == "joint":
+            seq, err = _try_joint()
+            return seq, "joint", err
+
+        # auto: 优先直线 MoveL，遇中间奇异/自碰自动回退 MoveJ
+        seq, lin_err = _try_linear()
+        if seq is not None:
+            return seq, "linear", ""
+        seq_j, jnt_err = _try_joint()
+        if seq_j is not None:
+            return seq_j, "joint", ""
+        return None, "auto", f"{lin_err}（自动回退 MoveJ 亦失败：{jnt_err}）"
+
+    def _build_arc_waypoints(
+        self,
+        solver: IKSolver,
+        seed,
+        spec: dict,
+        *,
+        extra=None,
+    ) -> tuple[list[tuple[float, float, float]] | None, str]:
+        max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
+        try:
+            if spec.get("center") is not None and spec.get("radius") is not None:
+                pts = generate_circle_waypoints(
+                    spec["center"],
+                    spec["radius"],
+                    plane=str(spec.get("plane") or "yz"),
+                    angle_deg=float(spec.get("angle_deg", 360.0)),
+                    start_angle_deg=float(spec.get("start_angle_deg", 0.0)),
+                    max_arc_step=max_pos_step,
+                )
+                return pts, ""
+            via = spec.get("via")
+            target = spec.get("target") if spec.get("target") is not None else spec.get("pose")
+            if via is not None and target is not None:
+                start_xyz = solver.forward(seed, extra_joints=extra)[:3]
+                pts = generate_three_point_arc_waypoints(
+                    start_xyz, via, target, max_arc_step=max_pos_step
+                )
+                return pts, ""
+        except (KinematicsError, TypeError, ValueError) as exc:
+            return None, str(exc)
+        return None, "move_arc 需要提供 (center + radius) 画圆/圆弧，或 (via + target) 三点定弧"
+
     def _execute_multi_arm_action(
         self,
         arms_spec: dict,
         *,
         is_sequence: bool,
         args: dict,
+        is_arc: bool = False,
     ) -> dict:
         if not arms_spec:
             return self._error("arms 参数不能为空字典")
@@ -1108,6 +1263,7 @@ class IKPlugin:
         max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
         extra = args.get("extra_joints")
         connect_from_current = bool(args.get("connect_from_current", True))
+        mode = str(args.get("mode") or "auto")
 
         planned: dict[str, tuple[IKSolver, tuple[tuple[float, ...], ...]]] = {}
         arm_summaries: dict[str, dict] = {}
@@ -1122,7 +1278,27 @@ class IKPlugin:
             if seed_err or seed is None:
                 return self._error(f"{arm_name} seed 无效：{seed_err}")
 
-            if is_sequence:
+            used_mode = "linear"
+            if is_arc:
+                if not isinstance(target_spec, dict):
+                    return self._error(f"arms[{raw_arm!r}] 必须为圆弧参数字典（center+radius 或 via+target）")
+                arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
+                if arc_err or not arc_pts:
+                    return self._error(f"{arm_name} 圆弧参数无效：{arc_err}")
+                seq = solve_sequence(
+                    solver,
+                    arc_pts,
+                    seed,
+                    max_pos_step=max_pos_step,
+                    max_rot_step=max_rot_step,
+                    max_joint_jump=max_joint_jump,
+                    rate_hz=self._rate_hz,
+                    max_velocity=arm_slice.get("max_velocity"),
+                    extra_joints=extra,
+                    connect_from_current=True,
+                )
+                used_mode = "arc"
+            elif is_sequence:
                 if not isinstance(target_spec, list) or not target_spec:
                     return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表")
                 seq = solve_sequence(
@@ -1138,17 +1314,12 @@ class IKPlugin:
                     connect_from_current=connect_from_current,
                 )
             else:
-                seq = solve_point_path(
-                    solver,
-                    target_spec,
-                    seed,
-                    max_pos_step=max_pos_step,
-                    max_rot_step=max_rot_step,
-                    max_joint_jump=max_joint_jump,
-                    rate_hz=self._rate_hz,
-                    max_velocity=arm_slice.get("max_velocity"),
-                    extra_joints=extra,
+                seq, used_mode, plan_err = self._plan_move_to(
+                    arm_name, solver, arm_slice, target_spec, seed,
+                    mode=mode, extra=extra, check_single_collision=False,
                 )
+                if seq is None:
+                    return {"ok": False, "arm": arm_name, "error": f"{arm_name} 规划失败：{plan_err}"}
 
             if not seq.ok:
                 return {
@@ -1166,6 +1337,7 @@ class IKPlugin:
                 for v in solver.forward(seq.trajectory[-1], extra_joints=extra)[:3]
             ] if seq.trajectory else []
             arm_summaries[arm_name] = {
+                "motion_mode": used_mode,
                 "end_pose": end_xyz,
                 "steps": len(seq.trajectory),
                 "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
@@ -1273,29 +1445,23 @@ class IKPlugin:
         if pose is None:
             return self._error("缺少必填参数 pose")
         if args.get("seed") is None and not self._has_live_joint_state():
-            return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划 move_to")
+            return self._error("尚未收到实时关节状态（sensor/skeleton），拒绝盲目规划 move_to")
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
-        seq = solve_point_path(
+        seq, used_mode, plan_err = self._plan_move_to(
+            arm_name,
             solver,
+            arm_slice,
             pose,
             seed,
-            max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
-            max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
-            max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-            rate_hz=self._rate_hz,
-            max_velocity=arm_slice.get("max_velocity"),
-            extra_joints=args.get("extra_joints"),
+            mode=str(args.get("mode") or "auto"),
+            extra=args.get("extra_joints"),
+            check_single_collision=True,
         )
-        if not seq.ok:
-            return self._error(seq.reason)
-        col_ok, min_clear, col_reason = self._check_trajectory_collision(
-            arm_name, seq.trajectory, solver=solver, extra_joints=args.get("extra_joints")
-        )
-        if not col_ok:
-            return self._error(col_reason)
+        if seq is None:
+            return self._error(plan_err)
 
         wait_meta = self._enqueue_and_maybe_wait(
             arm_name, seq.trajectory, wait=bool(args.get("wait", True))
@@ -1307,9 +1473,78 @@ class IKPlugin:
         return {
             "ok": True,
             "arm": arm_name,
+            "motion_mode": used_mode,
             "accepted": True,
             "self_collision": False,
             **wait_meta,
+            "end_pose": end_xyz,
+            "steps": len(seq.trajectory),
+            "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
+            "max_position_error_m": seq.max_position_error_m,
+            "max_rotation_error_rad": seq.max_rotation_error_rad,
+            "max_joint_step_rad": seq.max_joint_step_rad,
+        }
+
+    def _move_arc_action(self, args: dict) -> dict:
+        if not self._running or not self._solvers:
+            return self._error("IK 卡片尚未启动，无法执行 move_arc")
+        if isinstance(args.get("arms"), dict):
+            return self._execute_multi_arm_action(args["arms"], is_sequence=False, args=args, is_arc=True)
+        arm_name, solver, arm_slice, err = self._select_arm(args)
+        if err or solver is None:
+            return self._error(err or "求解器未初始化")
+        if args.get("seed") is None and not self._has_live_joint_state():
+            return self._error("尚未收到实时关节状态（sensor/skeleton），拒绝盲目规划 move_arc")
+        seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
+        if seed_err or seed is None:
+            return self._error(seed_err or "无效的 seed")
+
+        extra = args.get("extra_joints")
+        arc_pts, arc_err = self._build_arc_waypoints(solver, seed, args, extra=extra)
+        if arc_err or not arc_pts:
+            return self._error(arc_err)
+
+        seq = solve_sequence(
+            solver,
+            arc_pts,
+            seed,
+            max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
+            max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
+            max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
+            rate_hz=self._rate_hz,
+            max_velocity=arm_slice.get("max_velocity"),
+            extra_joints=extra,
+            connect_from_current=True,
+        )
+        if not seq.ok:
+            return self._error(seq.reason)
+        col_ok, min_clear, col_reason = self._check_trajectory_collision(
+            arm_name, seq.trajectory, solver=solver, extra_joints=extra
+        )
+        if not col_ok:
+            return {
+                "ok": False,
+                "arm": arm_name,
+                "self_collision": True,
+                "error": col_reason,
+                "min_clearance_m": round(min_clear, 4),
+            }
+
+        wait_meta = self._enqueue_and_maybe_wait(
+            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
+        )
+        end_xyz = [
+            round(float(v), 4)
+            for v in solver.forward(seq.trajectory[-1], extra_joints=extra)[:3]
+        ] if seq.trajectory else []
+        return {
+            "ok": True,
+            "arm": arm_name,
+            "motion_mode": "arc",
+            "accepted": True,
+            "self_collision": False,
+            **wait_meta,
+            "arc_points": len(arc_pts),
             "end_pose": end_xyz,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
