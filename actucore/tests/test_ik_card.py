@@ -780,6 +780,7 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     assert gp["ok"] is True
     assert set(gp["joints_deg"]) == set(ARM_JOINTS)
     assert set(gp["joint_limits_deg"]) == set(ARM_JOINTS)
+    assert set(gp["joint_axes"]) == set(ARM_JOINTS)
     assert gp["joints_deg"]["j4"] == pytest.approx(round(math.degrees(0.5), 1))
 
     # 相对增量微调单关节（度）

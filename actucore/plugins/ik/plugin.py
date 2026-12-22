@@ -969,6 +969,10 @@ class IKPlugin:
             ]
             for name, lo, hi in zip(solver.joint_names, solver.lower, solver.upper)
         }
+        joint_axes = {
+            name: list(ax)
+            for name, ax in zip(solver.joint_names, solver.joint_axes)
+        }
         return {
             "frame": solver.base_link,
             "tip_link": solver.tip_link,
@@ -977,6 +981,7 @@ class IKPlugin:
             "joints": arm_q,
             "joints_deg": joints_deg,
             "joint_names": list(solver.joint_names),
+            "joint_axes": joint_axes,
             "joint_limits_deg": joint_limits_deg,
             "workspace": workspace,
             "stamp_ms": stamp_ms,

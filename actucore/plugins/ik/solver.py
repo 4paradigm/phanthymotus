@@ -516,6 +516,10 @@ class IKSolver:
                 )
 
         self.joint_names: tuple[str, ...] = active_names
+        self.joint_axes: tuple[tuple[float, float, float], ...] = tuple(
+            tuple(round(float(v), 3) for v in movable_by_name[n].axis)
+            for n in active_names
+        )
         self._active_slot: dict[str, int] = {n: i for i, n in enumerate(active_names)}
         self.dof = len(active_names)
 
