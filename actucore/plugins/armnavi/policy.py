@@ -36,6 +36,7 @@ from .geometry import (
     validate_pose7,
 )
 from .profile import EEFProfile, PRESETS
+from .scene import ObstacleSphere, SceneSnapshot, segment_to_point_distance
 from .track import (
     COASTING,
     CONFIRMED,
@@ -96,8 +97,12 @@ class Config:
     reanchor_pos_m: float = 0.06
     reanchor_rot_rad: float = 0.35
 
-    # Safety guards (base_link coordinates)
+    # Safety guards (base_link / torso_link coordinates)
     min_table_z_m: float = 0.02
+    auto_table_avoidance: bool = True
+    obstacle_avoidance: bool = True
+    table_margin_m: float = 0.02
+    obstacle_margin_m: float = 0.03
     workspace_lower: tuple[float, float, float] = (-1.2, -1.2, -0.4)
     workspace_upper: tuple[float, float, float] = (1.2, 1.2, 1.5)
     max_reach_m: float = 0.0  # 0 = disabled; adopted from ik workspace if declared
@@ -181,6 +186,8 @@ class State:
     phase: str = IDLE
     pre_lift_done: bool = False
     pre_lift_flange: tuple[float, ...] | None = None
+    bypass_tcp: tuple[float, ...] | None = None
+    bypass_reason: str = ""
     transit_done: bool = False
     transit_z_m: float | None = None
     cmd_tcp_pose: tuple[float, ...] | None = None
@@ -486,6 +493,183 @@ def _min_clearance_z(tcp_pose: tuple[float, ...], profile: EEFProfile) -> float:
     return min(tcp_z, fingertip_z)
 
 
+def _hand_clearance_radius(profile: EEFProfile, config: Config) -> float:
+    return max(0.03, min(float(profile.envelope_radius_m), 0.075)) + float(config.obstacle_margin_m)
+
+
+def _segment_blocking_obstacle(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    scene: SceneSnapshot | None,
+    clearance_r: float,
+) -> ObstacleSphere | None:
+    if scene is None or not scene.obstacles:
+        return None
+    worst: ObstacleSphere | None = None
+    worst_pen = 0.0
+    for obs in scene.obstacles:
+        c = np.array(obs.center, dtype=np.float64)
+        d = segment_to_point_distance(p0, p1, c)
+        pen = (obs.radius_m + clearance_r) - d
+        if pen > worst_pen:
+            worst_pen = pen
+            worst = obs
+    return worst
+
+
+def _segment_hits_table_prism(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    scene: SceneSnapshot | None,
+    config: Config,
+) -> bool:
+    if not config.auto_table_avoidance or scene is None or scene.table is None:
+        return False
+    tbl = scene.table
+    front_x = tbl.front_x_m - 0.04
+    min_z = tbl.z_m + config.table_margin_m
+    for s in (0.2, 0.4, 0.6, 0.8, 1.0):
+        pt = p0 + s * (p1 - p0)
+        if pt[0] >= front_x and pt[2] < min_z:
+            return True
+    return False
+
+
+def _plan_obstacle_bypass(
+    *,
+    live_tcp: tuple[float, ...],
+    goal_tcp: tuple[float, ...],
+    blocking: ObstacleSphere,
+    scene: SceneSnapshot,
+    profile: EEFProfile,
+    config: Config,
+    arm: str,
+) -> tuple[tuple[float, ...] | None, str]:
+    """Synthesize a safe single-waypoint detour (over-top or lateral) around `blocking`."""
+    p0 = np.array(live_tcp[:3], dtype=np.float64)
+    p1 = np.array(goal_tcp[:3], dtype=np.float64)
+    oc = np.array(blocking.center, dtype=np.float64)
+    clearance_r = _hand_clearance_radius(profile, config)
+    min_clear = blocking.radius_m + clearance_r
+    # Apex of a single-waypoint triangle must sit > sqrt(2) * min_clear from the sphere center
+    # so the diagonal chords `p0 -> wp` and `wp -> p1` do not clip the sphere's shoulders.
+    pad_apex = min_clear * 1.50 + 0.03
+    pad_direct = min_clear + 0.045
+
+    sh, _ = arm_reach_spec(config, arm)
+    side_sign = 1.0 if sh[1] >= 0.0 else -1.0
+
+    # Lateral unit vector perpendicular to XY path (pointing outward toward shoulder side first)
+    dxy = np.array([p1[0] - p0[0], p1[1] - p0[1]], dtype=np.float64)
+    nxy = float(np.linalg.norm(dxy))
+    if nxy > 1e-4:
+        lat = np.array([-dxy[1] / nxy, dxy[0] / nxy], dtype=np.float64)
+    else:
+        lat = np.array([0.0, side_sign], dtype=np.float64)
+    if lat[1] * side_sign < 0.0:
+        lat = -lat
+
+    mid = 0.5 * (p0 + p1)
+    top_z_apex = max(oc[2] + pad_apex, p0[2] + 0.08, p1[2] + 0.08)
+    top_z_lift = max(oc[2] + pad_direct, p0[2] + 0.08, p1[2] + 0.08)
+    if scene.table is not None:
+        floor_z = scene.table.z_m + config.table_margin_m + 0.08
+        top_z_apex = max(top_z_apex, floor_z)
+        top_z_lift = max(top_z_lift, floor_z)
+    safe_z = max(
+        oc[2],
+        0.5 * (p0[2] + p1[2]),
+        (scene.table.z_m + config.table_margin_m + 0.06) if scene.table is not None else -10.0,
+    )
+
+    candidates: list[tuple[np.ndarray, str]] = [
+        # 1. Straight vertical lift above start XY then clear over top of obstacle
+        (np.array([p0[0], p0[1], top_z_lift], dtype=np.float64), f"先抬高再越过障碍物({blocking.label})"),
+        # 2. High over-top apex above obstacle / path midpoint
+        (np.array([oc[0], oc[1], top_z_apex], dtype=np.float64), f"抬高越过障碍物({blocking.label})"),
+        (np.array([mid[0], mid[1], top_z_apex], dtype=np.float64), f"中段抬高绕过障碍物({blocking.label})"),
+        # 3. Outward shoulder-side lateral detour (apex radius clears both chords)
+        (np.array([oc[0] + lat[0] * pad_apex, oc[1] + lat[1] * pad_apex, safe_z], dtype=np.float64), f"外侧绕过障碍物({blocking.label})"),
+        # 4. Inward lateral detour
+        (np.array([oc[0] - lat[0] * pad_apex, oc[1] - lat[1] * pad_apex, safe_z], dtype=np.float64), f"内侧绕过障碍物({blocking.label})"),
+        # 5. Combined lifted + outward/inward detour
+        (np.array([oc[0] + lat[0] * pad_direct, oc[1] + lat[1] * pad_direct, top_z_lift], dtype=np.float64), f"高外侧绕过障碍物({blocking.label})"),
+        (np.array([oc[0] - lat[0] * pad_direct, oc[1] - lat[1] * pad_direct, top_z_lift], dtype=np.float64), f"高内侧绕过障碍物({blocking.label})"),
+    ]
+
+    # Pass 1: single-waypoint direct detours (`p0 -> wp -> p1`)
+    for wp_xyz, desc in candidates:
+        wp_tcp = (float(wp_xyz[0]), float(wp_xyz[1]), float(wp_xyz[2]), *goal_tcp[3:7])
+        wp_flange = tcp_to_flange(wp_tcp, profile.tcp_offset)
+        if _check_pose_safety(
+            wp_tcp,
+            wp_flange,
+            profile,
+            config,
+            arm=arm,
+            allow_table_z_recovery_from=live_tcp,
+            scene=scene,
+            check_obstacles=True,
+        ):
+            continue
+        if _segment_blocking_obstacle(p0, wp_xyz, scene, clearance_r) is not None:
+            continue
+        if _segment_blocking_obstacle(wp_xyz, p1, scene, clearance_r) is not None:
+            continue
+        if _segment_hits_table_prism(p0, wp_xyz, scene, config):
+            continue
+        if _segment_hits_table_prism(wp_xyz, p1, scene, config):
+            continue
+        return wp_tcp, desc
+
+    # Pass 2: 2-corner box arch (`p0 -> wp1 -> wp2 -> p1`) for obstacles close to `p0`
+    # (e.g. vertical lift at `p0.xy`, horizontal glide over obstacle to `p1.xy`, descend to `p1`).
+    arch_candidates: list[tuple[np.ndarray, np.ndarray, str]] = [
+        (
+            np.array([p0[0], p0[1], top_z_lift], dtype=np.float64),
+            np.array([p1[0], p1[1], top_z_lift], dtype=np.float64),
+            f"拱形抬高越过障碍物({blocking.label})",
+        ),
+        (
+            np.array([p0[0] + lat[0] * pad_direct, p0[1] + lat[1] * pad_direct, safe_z], dtype=np.float64),
+            np.array([p1[0] + lat[0] * pad_direct, p1[1] + lat[1] * pad_direct, safe_z], dtype=np.float64),
+            f"双段外侧绕过障碍物({blocking.label})",
+        ),
+        (
+            np.array([p0[0] - lat[0] * pad_direct, p0[1] - lat[1] * pad_direct, safe_z], dtype=np.float64),
+            np.array([p1[0] - lat[0] * pad_direct, p1[1] - lat[1] * pad_direct, safe_z], dtype=np.float64),
+            f"双段内侧绕过障碍物({blocking.label})",
+        ),
+    ]
+    for wp1_xyz, wp2_xyz, desc in arch_candidates:
+        wp1_tcp = (float(wp1_xyz[0]), float(wp1_xyz[1]), float(wp1_xyz[2]), *goal_tcp[3:7])
+        wp2_tcp = (float(wp2_xyz[0]), float(wp2_xyz[1]), float(wp2_xyz[2]), *goal_tcp[3:7])
+        if _check_pose_safety(
+            wp1_tcp, tcp_to_flange(wp1_tcp, profile.tcp_offset), profile, config,
+            arm=arm, allow_table_z_recovery_from=live_tcp, scene=scene, check_obstacles=True,
+        ):
+            continue
+        if _check_pose_safety(
+            wp2_tcp, tcp_to_flange(wp2_tcp, profile.tcp_offset), profile, config,
+            arm=arm, allow_table_z_recovery_from=live_tcp, scene=scene, check_obstacles=True,
+        ):
+            continue
+        if (
+            _segment_blocking_obstacle(p0, wp1_xyz, scene, clearance_r) is not None
+            or _segment_blocking_obstacle(wp1_xyz, wp2_xyz, scene, clearance_r) is not None
+            or _segment_blocking_obstacle(wp2_xyz, p1, scene, clearance_r) is not None
+        ):
+            continue
+        if (
+            _segment_hits_table_prism(p0, wp1_xyz, scene, config)
+            or _segment_hits_table_prism(wp1_xyz, wp2_xyz, scene, config)
+            or _segment_hits_table_prism(wp2_xyz, p1, scene, config)
+        ):
+            continue
+        return wp1_tcp, desc
+    return None, ""
+
+
 def _check_pose_safety(
     tcp_pose: tuple[float, ...],
     flange_pose: tuple[float, ...],
@@ -494,6 +678,8 @@ def _check_pose_safety(
     arm: str = "",
     *,
     allow_table_z_recovery_from: tuple[float, ...] | None = None,
+    scene: SceneSnapshot | None = None,
+    check_obstacles: bool = False,
 ) -> str:
     """Return an empty string if safe, or a human-readable violation message."""
     # 1. Workspace bounding box on flange (which is what IK actually solves for)
@@ -516,7 +702,7 @@ def _check_pose_safety(
                 f"目标法兰距肩部 {dist:.3f} m，超出机械臂最大可达半径 {max_reach:.3f} m"
             )
 
-    # 3. Table / floor Z clearance guard on TCP and protruding fingertips
+    # 3. Static table / floor Z clearance guard on TCP and protruding fingertips
     min_z = _min_clearance_z(tcp_pose, profile)
     if min_z < config.min_table_z_m:
         if allow_table_z_recovery_from is not None:
@@ -527,6 +713,56 @@ def _check_pose_safety(
             f"目标末端最低高度 {min_z:.3f} m 低于桌面安全高度限制 "
             f"min_table_z_m={config.min_table_z_m:.3f} m"
         )
+
+    # 4. Depth-detected tabletop & under-table exclusion prism (only forward of front edge)
+    if config.auto_table_avoidance and scene is not None and scene.table is not None:
+        tbl = scene.table
+        eff_table_z = tbl.z_m + config.table_margin_m
+        front_x = tbl.front_x_m - 0.04
+        in_table_x = max(float(tcp_pose[0]), float(flange_pose[0])) >= front_x
+        if in_table_x and min_z < eff_table_z:
+            if allow_table_z_recovery_from is not None:
+                live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile)
+                # Allow strictly rising or retreating back behind the table edge
+                if live_min_z < eff_table_z and (
+                    min_z > live_min_z + 1e-4 or float(tcp_pose[0]) < float(allow_table_z_recovery_from[0]) - 1e-4
+                ):
+                    pass
+                else:
+                    return (
+                        f"目标末端 (x={tcp_pose[0]:.2f}, z={min_z:.3f} m) 侵入深度检测桌面禁区 "
+                        f"(table_z={tbl.z_m:.3f} m, front_x={tbl.front_x_m:.2f} m)"
+                    )
+            else:
+                return (
+                    f"目标末端 (x={tcp_pose[0]:.2f}, z={min_z:.3f} m) 侵入深度检测桌面禁区 "
+                    f"(table_z={tbl.z_m:.3f} m, front_x={tbl.front_x_m:.2f} m)"
+                )
+
+    # 5. Depth / VOP non-target obstacle sphere clearance
+    if check_obstacles and config.obstacle_avoidance and scene is not None and scene.obstacles:
+        hand_r = _hand_clearance_radius(profile, config)
+        p_tcp = np.array(tcp_pose[:3], dtype=np.float64)
+        p_flg = np.array(flange_pose[:3], dtype=np.float64)
+        p_live = (
+            np.array(allow_table_z_recovery_from[:3], dtype=np.float64)
+            if allow_table_z_recovery_from is not None
+            else None
+        )
+        for obs in scene.obstacles:
+            oc = np.array(obs.center, dtype=np.float64)
+            min_allowed = obs.radius_m + hand_r
+            d_tcp = float(np.linalg.norm(p_tcp - oc))
+            d_flg = float(np.linalg.norm(p_flg - oc))
+            d_min = min(d_tcp, d_flg)
+            if d_min < min_allowed:
+                if p_live is not None:
+                    d_live = float(np.linalg.norm(p_live - oc))
+                    if d_live < min_allowed and d_tcp > d_live + 1e-4:
+                        continue
+                return (
+                    f"目标末端与环境障碍物 {obs.label!r} 过近（距离 {d_min:.3f} m < 安全阈值 {min_allowed:.3f} m）"
+                )
     return ""
 
 
@@ -688,10 +924,21 @@ def _drive_toward_goal(
     allow_arrival: bool = True,
     target_pos_base: tuple[float, float, float] | None = None,
     approach_dir: tuple[float, float, float] | None = None,
+    scene: SceneSnapshot | None = None,
+    check_obstacles: bool = False,
 ) -> Decision:
     # Convert goal TCP -> flange and verify safety BEFORE moving a millimetre.
     goal_flange = tcp_to_flange(goal_tcp, state.profile.tcp_offset)
-    violation = _check_pose_safety(goal_tcp, goal_flange, state.profile, config, arm=state.arm)
+    violation = _check_pose_safety(
+        goal_tcp,
+        goal_flange,
+        state.profile,
+        config,
+        arm=state.arm,
+        allow_table_z_recovery_from=live_tcp,
+        scene=scene,
+        check_obstacles=check_obstacles,
+    )
     if violation:
         state.failed_reason = violation
         state.phase = FAILED
@@ -813,6 +1060,8 @@ def _drive_toward_goal(
         config,
         arm=state.arm,
         allow_table_z_recovery_from=live_tcp,
+        scene=scene,
+        check_obstacles=check_obstacles,
     )
     if step_violation:
         state.failed_reason = step_violation
@@ -846,6 +1095,7 @@ def step(
     config: Config,
     state: State,
     dt: float,
+    scene: SceneSnapshot | None = None,
 ) -> Decision:
     """Execute one control tick and return a `Decision`."""
     dt = max(1e-4, float(dt))
@@ -891,6 +1141,8 @@ def step(
             config=config,
             dt=dt,
             allow_arrival=True,
+            scene=scene,
+            check_obstacles=False,
         )
 
     # ── Mode 2: ALIGN_AND_INSERT (fine TCP offset + axial insert along +Z_tcp) ──
@@ -939,6 +1191,8 @@ def step(
             dt=dt,
             allow_arrival=True,
             target_pos_base=state.last_target_base,
+            scene=scene,
+            check_obstacles=False,
         )
 
     # ── Mode 3: APPROACH (visual 3D tracking -> safe transit -> TCP standoff pre-grasp) ──
@@ -986,27 +1240,34 @@ def step(
     # Pre-lift stage for side-mounted humanoid arms starting well below the target/table
     # (e.g. hanging straight down beside a table at z=-0.55 m while the target sits on a
     # tabletop at z=-0.10 m): instead of driving a diagonal straight up through the underside
-    # of the table, first abduct slightly to the shoulder side (staying behind the table edge)
-    # and lift above target/table height, then glide forward horizontally to `approach_tcp`.
+    # of the table, first abduct slightly to the shoulder side (staying behind the measured
+    # table front edge when available) and lift above target/table height, then glide forward.
     horiz_dist = math.hypot(approach_tcp[0] - live_tcp[0], approach_tcp[1] - live_tcp[1])
     approach_flange = tcp_to_flange(approach_tcp, state.profile.tcp_offset)
+    tbl = scene.table if (config.auto_table_avoidance and scene is not None) else None
     if not state.pre_lift_done:
         if state.pre_lift_flange is None:
-            sh, max_reach = _arm_reach_spec(config, state.arm)
+            sh, max_reach = arm_reach_spec(config, state.arm)
+            below_table = tbl is not None and live_flange_pose[2] < (tbl.z_m + 0.04)
+            below_target = live_flange_pose[2] < approach_flange[2] - 0.14
             if (
                 max_reach > 1e-6
                 and abs(sh[1]) > 0.08
-                and live_flange_pose[2] < approach_flange[2] - 0.14
+                and (below_table or below_target)
                 and horiz_dist > 0.18
-                and approach_flange[0] > sh[0] + 0.18
+                and approach_flange[0] > sh[0] + 0.16
             ):
                 side_sign = 1.0 if sh[1] >= 0.0 else -1.0
-                lift_x = max(sh[0] + 0.08, min(approach_flange[0] - 0.14, sh[0] + 0.26 * max_reach))
+                max_safe_x = approach_flange[0] - 0.14
+                if tbl is not None:
+                    # Keep wrist strictly behind the depth-measured table front edge while rising!
+                    max_safe_x = min(max_safe_x, tbl.front_x_m - 0.08)
+                lift_x = max(sh[0] + 0.06, min(max_safe_x, sh[0] + 0.26 * max_reach))
                 lift_y = sh[1] + side_sign * (0.42 * max_reach)
-                lift_z = min(
-                    config.workspace_upper[2] - 0.05,
-                    approach_flange[2] + max(0.06, config.transit_clearance_m),
-                )
+                min_clear_z = approach_flange[2] + max(0.06, config.transit_clearance_m)
+                if tbl is not None:
+                    min_clear_z = max(min_clear_z, tbl.z_m + config.table_margin_m + max(0.08, config.transit_clearance_m))
+                lift_z = min(config.workspace_upper[2] - 0.05, min_clear_z)
                 dv = np.array([lift_x - sh[0], lift_y - sh[1], lift_z - sh[2]], dtype=np.float64)
                 dnorm = float(np.linalg.norm(dv))
                 if dnorm > 0.80 * max_reach:
@@ -1020,7 +1281,14 @@ def step(
                 cand_flange = (lift_x, lift_y, lift_z, *approach_flange[3:7])
                 cand_tcp = flange_to_tcp(cand_flange, state.profile.tcp_offset)
                 if not _check_pose_safety(
-                    cand_tcp, cand_flange, state.profile, config, arm=state.arm, allow_table_z_recovery_from=live_tcp
+                    cand_tcp,
+                    cand_flange,
+                    state.profile,
+                    config,
+                    arm=state.arm,
+                    allow_table_z_recovery_from=live_tcp,
+                    scene=scene,
+                    check_obstacles=False,
                 ):
                     state.pre_lift_flange = cand_flange
                 else:
@@ -1040,13 +1308,19 @@ def step(
                     live_tcp=live_tcp,
                     goal_tcp=pre_tcp,
                     status=TRANSIT,
-                    reason=f"先在身侧抬臂越过桌面高度（z={state.pre_lift_flange[2]:.2f} m）再前伸",
+                    reason=(
+                        f"在实测桌沿(x={tbl.front_x_m:.2f}m)后方先抬臂越过桌面高度(z={state.pre_lift_flange[2]:.2f}m)"
+                        if tbl is not None
+                        else f"先在身侧抬臂越过桌面高度（z={state.pre_lift_flange[2]:.2f} m）再前伸"
+                    ),
                     max_linear_speed=config.max_linear_speed_m_s,
                     config=config,
                     dt=dt,
                     allow_arrival=False,
                     target_pos_base=target_tuple,
                     approach_dir=approach_dir,
+                    scene=scene,
+                    check_obstacles=False,
                 )
 
     # Compute safe transit height ONCE upon entering transit so lifting does not
@@ -1127,6 +1401,74 @@ def step(
                 approach_dir=approach_dir,
             )
 
+    # Active obstacle bypass: when a non-target obstacle blocks `live -> approach_tcp`,
+    # lock a safe over-top or lateral detour waypoint with hysteresis until cleared.
+    if config.obstacle_avoidance and scene is not None and scene.obstacles:
+        p_live = np.array(live_tcp[:3], dtype=np.float64)
+        p_goal = np.array(approach_tcp[:3], dtype=np.float64)
+        clearance_r = _hand_clearance_radius(state.profile, config)
+        blocking = _segment_blocking_obstacle(p_live, p_goal, scene, clearance_r)
+        if state.bypass_tcp is not None:
+            p_bp = np.array(state.bypass_tcp[:3], dtype=np.float64)
+            if float(np.linalg.norm(p_live - p_bp)) <= 0.055 or blocking is None:
+                state.bypass_tcp = None
+                state.bypass_reason = ""
+            else:
+                return _drive_toward_goal(
+                    state=state,
+                    live_tcp=live_tcp,
+                    goal_tcp=state.bypass_tcp,
+                    status=TRANSIT,
+                    reason=state.bypass_reason or "绕行环境障碍物中",
+                    max_linear_speed=config.max_linear_speed_m_s,
+                    config=config,
+                    dt=dt,
+                    allow_arrival=False,
+                    target_pos_base=target_tuple,
+                    approach_dir=approach_dir,
+                    scene=scene,
+                    check_obstacles=True,
+                )
+        if blocking is not None and float(np.linalg.norm(p_live - p_goal)) > 0.06:
+            wp_tcp, wp_reason = _plan_obstacle_bypass(
+                live_tcp=live_tcp,
+                goal_tcp=approach_tcp,
+                blocking=blocking,
+                scene=scene,
+                profile=state.profile,
+                config=config,
+                arm=state.arm,
+            )
+            if wp_tcp is None:
+                state.failed_reason = (
+                    f"前方障碍物 {blocking.label!r} 阻挡抵近路径且无安全无碰绕行航点（已安全停止）"
+                )
+                state.phase = FAILED
+                return Decision(
+                    flange_pose=None,
+                    status=FAILED,
+                    reason=state.failed_reason,
+                    tcp_pose_goal=approach_tcp,
+                    target_pos_base=target_tuple,
+                )
+            state.bypass_tcp = wp_tcp
+            state.bypass_reason = wp_reason
+            return _drive_toward_goal(
+                state=state,
+                live_tcp=live_tcp,
+                goal_tcp=wp_tcp,
+                status=TRANSIT,
+                reason=wp_reason,
+                max_linear_speed=config.max_linear_speed_m_s,
+                config=config,
+                dt=dt,
+                allow_arrival=False,
+                target_pos_base=target_tuple,
+                approach_dir=approach_dir,
+                scene=scene,
+                check_obstacles=True,
+            )
+
     # Arrival MUST be backed by a live confirmed observation, never a coasting prediction.
     allow_arrival = state.tracker.is_live_confirmed
     status_note = (
@@ -1146,4 +1488,6 @@ def step(
         allow_arrival=allow_arrival,
         target_pos_base=target_tuple,
         approach_dir=approach_dir,
+        scene=scene,
+        check_obstacles=True,
     )

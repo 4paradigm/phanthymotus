@@ -229,11 +229,12 @@ def _order_feedback_cycle(remaining, connections):
             left = [c for c in left if c.get('id') not in done]
         return out, left
 
-    # Pass 1: relax only cyclic `control/eef` edges (preserves actuator order `ik -> arm_servo`).
+    # Pass 1: relax cyclic `control/eef` and `control/grasp` edges so `ik` and `eef_grasp`
+    # start before `armnavi` (while keeping actuator order `ik -> arm_servo` intact).
     pass1_conns = [
         conn for conn in rem_conns
         if not (
-            str(conn.get('format') or '') == 'control/eef'
+            str(conn.get('format') or '') in ('control/eef', 'control/grasp')
             and _can_reach(conn['toCardId'], conn['fromCardId'], adj)
         )
     ]
@@ -1131,6 +1132,15 @@ async def _do_start_project_impl():
         """
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
             prof = (resolved_info.get(conn.get('fromCardId')) or {}).get('eef_profile')
+            if isinstance(prof, dict) and prof:
+                return prof, ''
+        # Direct outbound `control/grasp` wire (e.g. `armnavi --control/grasp--> eef_grasp`):
+        # when the hand card already started (feedback cycle relaxed), read its profile directly.
+        for conn in [
+            c for c in connections
+            if c.get('fromCardId') == card_id and str(c.get('format') or '') == 'control/grasp'
+        ]:
+            prof = (resolved_info.get(conn.get('toCardId')) or {}).get('eef_profile')
             if isinstance(prof, dict) and prof:
                 return prof, ''
         uses_eef = any(

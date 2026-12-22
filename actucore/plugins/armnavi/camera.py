@@ -382,6 +382,21 @@ def pixel_norm_to_camera_3d(
     return np.array([x_c, y_c, float(depth_m)], dtype=np.float64)
 
 
+def resolve_body_from_camera(
+    extrinsics: Extrinsics,
+    *,
+    flange_matrix_base: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return 4x4 `T_base_from_camera` for either `eye_to_hand` or `eye_in_hand`."""
+    if extrinsics.mount == "eye_to_hand":
+        return extrinsics.matrix
+    if extrinsics.mount == "eye_in_hand":
+        if flange_matrix_base is None:
+            raise CameraGeometryError("eye_in_hand 模式缺少当前机械臂末端法兰位姿，无法转到基坐标系")
+        return flange_matrix_base @ extrinsics.matrix
+    raise CameraGeometryError(f"不支持的安装方式：{extrinsics.mount!r}")
+
+
 def camera_to_base_3d(
     point_cam: Sequence[float],
     extrinsics: Extrinsics,

@@ -639,6 +639,48 @@ class StreamTracker:
 
         if accept_fn is not None:
             ok, reject_reason = accept_fn(q)
+            if not ok and self._solver.dof > 6:
+                # Exact Jacobian nullspace self-motion fallback for redundant (>=7-DoF) arms:
+                # only runs when the nominal solution trips collision (0 ms overhead on
+                # collision-free ticks). Sweeps along the true kinematic nullspace vectors
+                # `vh[6:, :]` so the elbow swivels out of the table/obstacle on ANY URDF
+                # joint convention while tracking the exact same EEF target pose.
+                base_arr = np.array(q, dtype=np.float64)
+                lo = self._solver.lower
+                hi = self._solver.upper
+                null_basis = self._solver.nullspace_basis(base_arr, extra_joints=extra_joints)
+                for n_vec in null_basis:
+                    for alpha in (0.25, -0.25, 0.45, -0.45, 0.65, -0.65, 0.85, -0.85):
+                        nom = np.clip(base_arr + alpha * n_vec, lo, hi)
+                        nom_t = tuple(float(v) for v in nom)
+                        alt = self._solver.solve(
+                            sub_poses[-1],
+                            nom_t,
+                            extra_joints=extra_joints,
+                            q_nominal=nom_t,
+                        )
+                        if not (
+                            alt.converged
+                            or (alt.position_error_m <= stream_pos_tol and alt.rotation_error_rad <= stream_rot_tol)
+                        ):
+                            continue
+                        cand_q = alt.joints
+                        if _max_abs_diff(cand_q, seed) > self._max_joint_jump:
+                            continue
+                        if self._max_delta is not None:
+                            prev_arr = np.array(seed, dtype=np.float64)
+                            raw_delta = np.array(cand_q, dtype=np.float64) - prev_arr
+                            max_ratio = float(np.max(np.abs(raw_delta) / np.maximum(self._max_delta, 1e-9)))
+                            cand_q = tuple(
+                                float(v) for v in (prev_arr + (raw_delta / max_ratio if max_ratio > 1.0 else raw_delta))
+                            )
+                        alt_ok, _ = accept_fn(cand_q)
+                        if alt_ok:
+                            q = cand_q
+                            ok = True
+                            break
+                    if ok:
+                        break
             if not ok:
                 return None, str(reject_reason or "候选关节角被安全校验拒绝")
 

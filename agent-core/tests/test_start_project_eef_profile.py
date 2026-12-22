@@ -466,3 +466,97 @@ def test_start_project_merges_bimanual_standalone_hand_eef_profiles(monkeypatch)
     assert merged['arms']['arm_l']['tcp_offset'] == LEFT_PROFILE['tcp_offset']
     assert merged['arms']['arm_r']['approach_mode'] == 'top_down'
     assert starts[IK]['eef_profile'] == merged
+
+
+def test_start_project_wired_armnavi_eef_grasp_feedback_loop(monkeypatch):
+    """When `armnavi --control/grasp--> eef_grasp` and `eef_grasp --state/grasp--> armnavi`
+    are wired as a feedback loop, `eef_grasp` starts BEFORE `armnavi` without a false cycle
+    warning, `eef_grasp` receives `/actucore/armnavi/grasp_cmd`, and `armnavi` receives
+    `eef_grasp`'s `state/grasp` topic and `eef_profile` directly over the wire."""
+    starts = {}
+    start_order = []
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            start_order.append(cid)
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'running' if cid in starts else 'idle', 'topic_out': []}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+                data['topic_out'] = [{'topic': '/tianyi/eef_grasp/state', 'format': 'state/grasp'}]
+            elif cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7, 'frame': 'torso_link'}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [
+                    {'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'},
+                    {'topic': '/actucore/armnavi/view', 'format': 'image/jpeg'},
+                    {'topic': '/actucore/armnavi/grasp_cmd', 'format': 'control/grasp'},
+                ]
+            elif cid == VOP:
+                data['topic_out'] = [{'topic': '/cam/objects', 'format': 'data/json'}]
+            elif cid == DEPTH:
+                data['topic_out'] = [{'topic': '/cam/depth', 'format': 'image/depth-zlib'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'),
+            _card(HAND, 'eef_grasp'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'arm_servo'),
+            _card(VOP, 'vop'),
+            _card(DEPTH, 'camera_depth'),
+        ],
+        'connections': [
+            _conn(VOP, ARMNAVI, 'data/json', '/cam/objects'),
+            _conn(DEPTH, ARMNAVI, 'image/depth-zlib', '/cam/depth'),
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+            {'fromCardId': ARMNAVI, 'toCardId': HAND, 'fromPortIdx': '2',
+             'toPortIdx': '0', 'format': 'control/grasp', 'fromTopic': '/actucore/armnavi/grasp_cmd'},
+            {'fromCardId': HAND, 'toCardId': ARMNAVI, 'fromPortIdx': '0',
+             'toPortIdx': '4', 'format': 'state/grasp', 'fromTopic': '/tianyi/eef_grasp/state'},
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    assert start_order.index(HAND) < start_order.index(ARMNAVI)
+    assert start_order.index(IK) < start_order.index(ARMNAVI)
+    assert starts[HAND]['input_topic'] == '/actucore/armnavi/grasp_cmd'
+    assert '/tianyi/eef_grasp/state' in starts[ARMNAVI]['input_topics']
+    assert starts[ARMNAVI]['eef_profile'] == EEF_PROFILE
+    assert starts[IK]['eef_profile'] == EEF_PROFILE

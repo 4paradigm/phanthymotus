@@ -21,6 +21,8 @@ from .camera import Extrinsics, Intrinsics, base_to_pixel
 _CASING = (20, 20, 20)
 _TARGET_BOX = (80, 220, 255)
 _APPROACH_RETICLE = (120, 255, 120)
+_TABLE_EDGE = (255, 220, 60)
+_OBSTACLE = (40, 140, 255)
 _WARN = (80, 120, 255)
 _TEXT = (255, 255, 255)
 
@@ -56,6 +58,7 @@ def render(
     intrinsics: Intrinsics | None,
     extrinsics: Extrinsics | None,
     flange_matrix_base: np.ndarray | None = None,
+    scene=None,
     blend: float = 0.35,
     width: int = 640,
     height: int = 480,
@@ -92,9 +95,46 @@ def render(
         cv2.rectangle(frame, (x1, y1), (x2, y2), _CASING, 5)
         cv2.rectangle(frame, (x1, y1), (x2, y2), _TARGET_BOX, 2)
 
-    # Project 3D target and TCP approach goal into the view when geometry is known
+    # Project 3D target, scene table/obstacles, and TCP approach goal into the view
     if intrinsics is not None and extrinsics is not None:
         scaled_intr = intrinsics.scaled_to(width, height)
+
+        # Render depth-detected tabletop front edge and obstacle spheres
+        if scene is not None:
+            tbl = getattr(scene, "table", None)
+            if tbl is not None:
+                p_l = base_to_pixel(
+                    (tbl.front_x_m, tbl.min_y_m, tbl.z_m),
+                    extrinsics,
+                    scaled_intr,
+                    flange_matrix_base=flange_matrix_base,
+                )
+                p_r = base_to_pixel(
+                    (tbl.front_x_m, tbl.max_y_m, tbl.z_m),
+                    extrinsics,
+                    scaled_intr,
+                    flange_matrix_base=flange_matrix_base,
+                )
+                if p_l is not None and p_r is not None:
+                    pt1 = (int(round(p_l[0])), int(round(p_l[1])))
+                    pt2 = (int(round(p_r[0])), int(round(p_r[1])))
+                    cv2.line(frame, pt1, pt2, _CASING, 4, cv2.LINE_AA)
+                    cv2.line(frame, pt1, pt2, _TABLE_EDGE, 2, cv2.LINE_AA)
+                    mid_x = max(8, min(width - 140, (pt1[0] + pt2[0]) // 2))
+                    mid_y = max(24, min(height - 24, (pt1[1] + pt2[1]) // 2 - 6))
+                    _text(frame, f"TABLE z={tbl.z_m:+.2f} x={tbl.front_x_m:.2f}", (mid_x, mid_y), _TABLE_EDGE, 0.42)
+            for obs in getattr(scene, "obstacles", ()) or ():
+                p_obs = base_to_pixel(
+                    obs.center, extrinsics, scaled_intr, flange_matrix_base=flange_matrix_base
+                )
+                if p_obs is not None:
+                    ou, ov, oz = int(round(p_obs[0])), int(round(p_obs[1])), max(0.2, float(p_obs[2]))
+                    if 0 <= ou < width and 0 <= ov < height:
+                        rad_px = max(6, min(48, int(round(obs.radius_m * scaled_intr.fx / oz))))
+                        cv2.circle(frame, (ou, ov), rad_px, _CASING, 3, cv2.LINE_AA)
+                        cv2.circle(frame, (ou, ov), rad_px, _OBSTACLE, 2, cv2.LINE_AA)
+                        _text(frame, f"OBS:{obs.label[:8]}", (ou + 4, max(18, ov - rad_px - 2)), _OBSTACLE, 0.38)
+
         target_3d = decision.target_pos_base if decision is not None else None
         goal_tcp = decision.tcp_pose_goal if decision is not None else None
 
@@ -137,6 +177,13 @@ def render(
     top_line = f"profile={profile_name}  track={tr_state}"
     if tr_pos:
         top_line += f"  obj=[{tr_pos[0]:+.2f},{tr_pos[1]:+.2f},{tr_pos[2]:+.2f}]m"
+    if scene is not None:
+        tbl = getattr(scene, "table", None)
+        n_obs = len(getattr(scene, "obstacles", ()) or ())
+        if tbl is not None:
+            top_line += f"  tbl={tbl.z_m:+.2f}m"
+        if n_obs:
+            top_line += f"  obs={n_obs}"
     _text(frame, top_line, (8, 22), _TEXT, 0.5)
 
     # Bottom-left HUD: status + live TCP error

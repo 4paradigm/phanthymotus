@@ -41,15 +41,21 @@ from . import depth as depth_mod
 from . import geometry as geom_mod
 from . import policy as policy_mod
 from . import profile as profile_mod
+from . import scene as scene_mod
 from . import view as view_mod
 from .track import Observation3D, TargetTracker3D
 
 log = logging.getLogger(__name__)
 
 DEFAULT_TOPIC = "/actucore/armnavi/cmd"
+DEFAULT_GRASP_TOPIC = "/actucore/armnavi/grasp_cmd"
 CONTROL_MODE = "eef_pose"
 ACTION_DIM = 7
 TOPIC_FORMAT = "control/eef"
+GRASP_TOPIC_FORMAT = "control/grasp"
+GRASP_STATE_FORMAT = "state/grasp"
+GRASP_SCHEMA = "motus.grasp/1"
+_GRASP_OP_TIMEOUT_S = 10.0
 
 _ACP_CALLBACK_TIMEOUT_S = 5.0
 
@@ -78,6 +84,10 @@ class ArmNaviPlugin:
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = str(self._cfg.get("topic") or DEFAULT_TOPIC)
+        self._grasp_topic = str(
+            self._cfg.get("grasp_topic")
+            or (self._topic.rsplit("/", 1)[0] + "/grasp_cmd")
+        )
         self._view_topic = str(
             self._cfg.get("view_topic")
             or (self._topic.rsplit("/", 1)[0] + "/view")
@@ -91,6 +101,7 @@ class ArmNaviPlugin:
         self._descriptor: dict = {}
         self._node = None
         self._publisher = None
+        self._grasp_publisher = None
         self._view_publisher = None
         self._timer = None
         self._running = False
@@ -144,6 +155,28 @@ class ArmNaviPlugin:
         self._eef_frame: str = ""
         self._eef_ms: int = 0
         self._eef_recv_ms: int = 0
+
+        # Depth scene perception (auto tabletop + above-table obstacles with short-term memory)
+        self._scene_estimator = scene_mod.SceneEstimator(
+            stride=int(self._cfg.get("scene_stride", 12)),
+            min_depth_m=float(self._cfg.get("min_depth_m", 0.15)),
+            max_depth_m=min(2.4, float(self._cfg.get("max_depth_m", 2.2))),
+        )
+        self._last_scene: scene_mod.SceneSnapshot | None = None
+        self._last_scene_depth_ms: int = 0
+
+        # End-to-end `pick` orchestration over optional `control/grasp` <-> `state/grasp` wire
+        self._pick_active: bool = False
+        self._pick_stage: str = ""
+        self._pick_req_id: str = ""
+        self._pick_req_sent_mono: float = 0.0
+        self._pick_opts: dict = {}
+        self._pick_handoff: dict | None = None
+        self._pick_grasp_result: dict | None = None
+        self._last_pick_acp_meta: dict | None = None
+        self._pending_grasp_cmds: deque[dict] = deque(maxlen=8)
+        self._grasp_events: dict[str, dict] = {}
+        self._last_grasp_state: dict | None = None
 
         # Background view renderer (never blocks control tick)
         self._view_next_at = 0.0
@@ -214,6 +247,7 @@ class ArmNaviPlugin:
                             "approach",
                             "align_and_insert",
                             "retreat",
+                            "pick",
                             "stop_motion",
                             "set_profile",
                             "pause",
@@ -276,6 +310,18 @@ class ArmNaviPlugin:
                         "enum": ["up", "axial"],
                         "description": "retreat 方向：up（垂直向上，默认）或 axial（沿 -Z_tcp 轴向退回）",
                     },
+                    "retreat_m": {
+                        "type": "number",
+                        "description": "pick 抓稳后自动垂直抬升的高度（米），默认取当前 eef_profile.retreat_m",
+                    },
+                    "grasp_type": {
+                        "type": "string",
+                        "description": "pick 透传给末端抓取卡的抓取手型提示（如 auto / power / pinch / wide）",
+                    },
+                    "force_level": {
+                        "type": "string",
+                        "description": "pick 透传给末端抓取卡的力度档位（gentle / medium / firm）",
+                    },
                     "control_interface": {"type": "object"},
                     "camera_info": {"type": "object"},
                     "eef_profile": {"type": "object"},
@@ -305,6 +351,14 @@ class ArmNaviPlugin:
                         "params": ["distance_m", "direction", "arm"],
                         "description": "保持当前抓握姿态安全抬升（up）或沿接近轴后撤（axial）",
                     },
+                    "pick": {
+                        "params": ["target", "arm", "standoff_m", "approach_mode", "retreat_m", "grasp_type", "force_level"],
+                        "description": (
+                            "一键闭环抓取（需在画布上将 armnavi 的 control/grasp 与 eef_grasp 的 state/grasp 互联）："
+                            "自动串行完成视觉抵近（带深度桌面/障碍避障）→ 预张手形 → 精细推进 → 抓握校验 → 安全抬升，"
+                            "一次 ACP 回调返回完整结果，无需 decision_core 分步微操。"
+                        ),
+                    },
                     "set_profile": {
                         "params": ["profile"],
                         "description": "切换或更新当前末端执行器几何配置（preset 名或 motus.eef_profile/1 对象）",
@@ -314,8 +368,8 @@ class ArmNaviPlugin:
                     "resume": {"params": [], "description": "恢复已暂停的运动"},
                 },
                 "x-completion": {
-                    "actions": ["approach", "align_and_insert", "retreat"],
-                    "timeout": 120,
+                    "actions": ["approach", "align_and_insert", "retreat", "pick"],
+                    "timeout": 180,
                 },
                 "x-hooks": {
                     "on_interrupt_all": {"action": "stop_motion"},
@@ -360,6 +414,18 @@ class ArmNaviPlugin:
                         "description": "相机安装方式（优先采纳 camera_info.extrinsics 声明）",
                         "scope": "instance",
                     },
+                    "auto_table_avoidance": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否启用深度图自动桌面高度与桌沿前沿检测（防撞桌、免手填）",
+                        "scope": "instance",
+                    },
+                    "obstacle_avoidance": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否启用桌上非目标障碍物检测与自动抬高/侧绕避障",
+                        "scope": "instance",
+                    },
                 },
                 "required": [],
             },
@@ -372,7 +438,12 @@ class ArmNaviPlugin:
                 {
                     "topic": self._view_topic,
                     "format": "image/jpeg",
-                    "desc": "3D 目标与 TCP 抵近位调试叠加画面（只给人看）",
+                    "desc": "3D 目标、桌面检测、障碍物与 TCP 抵近位调试叠加画面（只给人看）",
+                },
+                {
+                    "topic": self._grasp_topic,
+                    "format": GRASP_TOPIC_FORMAT,
+                    "desc": "可选：通用抓取指令（motus.grasp/1，接入 eef_grasp 等手/夹爪驱动实现一键 pick）",
                 },
             ],
             "topic_in": [
@@ -380,6 +451,7 @@ class ArmNaviPlugin:
                 {"format": "image/jpeg", "desc": "原始相机画面（可选，用于 /view 调试叠加图）"},
                 {"format": "image/depth-zlib", "desc": "对齐深度图（uint16 mm zlib，附带内参与动态外参）"},
                 {"format": "state/eef", "desc": "机械臂末端位姿反馈（连接 ik 的 state/eef 输出，实时闭环跟踪）"},
+                {"format": GRASP_STATE_FORMAT, "desc": "可选：末端执行器抓取反馈（连接 eef_grasp 的 state/grasp 输出）"},
             ],
         }]
 
@@ -397,6 +469,8 @@ class ArmNaviPlugin:
             return self._align_and_insert(args or {})
         if action == "retreat":
             return self._retreat(args or {})
+        if action == "pick":
+            return self._pick(args or {})
         if action == "stop_motion":
             return self._stop_motion()
         if action == "set_profile":
@@ -844,6 +918,7 @@ class ArmNaviPlugin:
         self._cancel_active_acp("被新的 approach 任务替代")
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
+            self._clear_pick_locked()
             prev_handoff = self._state.last_handoff
             self._approach_profile_base = call_base
             self._approach_overrides = dict(overrides)
@@ -919,6 +994,7 @@ class ArmNaviPlugin:
         refine_visual = bool(args.get("refine_visual", True))
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
+            self._clear_pick_locked()
             ins_tracker = TargetTracker3D(policy_mod.tracker_config_from(self._config))
             if refine_visual and last_handoff is not None:
                 # Seed confirmed track at approach handoff so tick 1 can fuse live detections
@@ -983,6 +1059,7 @@ class ArmNaviPlugin:
         self._cancel_active_acp("被新的 retreat 任务替代")
         action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
         with self._lock:
+            self._clear_pick_locked()
             self._state_gen += 1
             self._state = policy_mod.State(
                 mode=policy_mod.MODE_RETREAT,
@@ -1006,11 +1083,90 @@ class ArmNaviPlugin:
             "direction": direction,
         }
 
+    def _clear_pick_locked(self) -> None:
+        self._pick_active = False
+        self._pick_stage = ""
+        self._pick_req_id = ""
+        self._pick_req_sent_mono = 0.0
+        self._pick_opts = {}
+        self._pick_handoff = None
+        self._pick_grasp_result = None
+
+    def pop_pending_grasp_command(self) -> dict | None:
+        """Pop one queued `motus.grasp/1` command (used by ROS `_tick` and ROS-free tests)."""
+        with self._lock:
+            if not self._pending_grasp_cmds:
+                return None
+            return self._pending_grasp_cmds.popleft()
+
+    def _pick(self, args: dict) -> dict:
+        target = str(args.get("target") or "").strip()
+        if not target:
+            return self._error("pick 需要 target —— 一个 vop 认得的目标名或 key")
+        with self._lock:
+            if not self._running:
+                return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
+            if not self._binding.get("grasp_state"):
+                return self._error(
+                    "一键 pick 需要将 armnavi 的 control/grasp 与 eef_grasp 的 state/grasp 互联"
+                    "（若未连线，请分步调用 armnavi.approach + eef_grasp.grasp）"
+                )
+        raw_retreat = args.get("retreat_m")
+        retreat_m = None
+        if raw_retreat is not None:
+            if type(raw_retreat) is bool:
+                return self._error(f"retreat_m 不接受布尔值，收到 {raw_retreat!r}")
+            try:
+                retreat_m = float(raw_retreat)
+            except (TypeError, ValueError):
+                return self._error(f"retreat_m 必须为正数，收到 {raw_retreat!r}")
+            if not math.isfinite(retreat_m) or retreat_m <= 0.0:
+                return self._error(f"retreat_m 必须为正数，收到 {raw_retreat!r}")
+
+        # Start with visual approach (reusing full profile/arm/extrinsics validation)
+        ap = self._approach(args)
+        if ap.get("state") != "running":
+            return ap
+
+        with self._lock:
+            self._pick_active = True
+            self._pick_stage = "approach"
+            self._pick_req_id = ""
+            self._pick_req_sent_mono = 0.0
+            self._pick_handoff = None
+            self._pick_grasp_result = None
+            self._pick_opts = {
+                "target": target,
+                "arm": str(args.get("arm") or "auto").strip(),
+                "retreat_m": retreat_m,
+                "grasp_type": str(args.get("grasp_type") or "auto").strip(),
+                "force_level": str(args.get("force_level") or "medium").strip(),
+            }
+            self._acp_action_name = "pick"
+            action_id = self._acp_action_id
+
+        log.info(
+            "armnavi pick: target=%r arm=%r grasp_type=%s force=%s",
+            target, ap.get("arm"), self._pick_opts["grasp_type"], self._pick_opts["force_level"],
+        )
+        return {
+            "state": "running",
+            "action": "pick",
+            "stage": "approach",
+            "action_id": action_id,
+            "target": target,
+            "arm": ap.get("arm", "auto"),
+            "grasp_topic": self._grasp_topic,
+            "profile": ap.get("profile"),
+            "degraded": ap.get("degraded", []),
+        }
+
     def _stop_motion(self) -> dict:
         self._cancel_active_acp("收到 stop_motion 指令")
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            self._clear_pick_locked()
             prev_handoff = self._state.last_handoff
             prev_arm = self._state.arm
             self._state_gen += 1
@@ -1036,11 +1192,17 @@ class ArmNaviPlugin:
             was_running = self._running
             self._running = False
             self._paused = False
+            self._clear_pick_locked()
+            self._pending_grasp_cmds.clear()
             self._state_gen += 1
             node, self._node = self._node, None
             timer, self._timer = self._timer, None
             self._publisher = None
+            self._grasp_publisher = None
             self._view_publisher = None
+            self._scene_estimator.reset()
+            self._last_scene = None
+            self._last_scene_depth_ms = 0
         if not was_running and node is None:
             return {"state": "idle"}
         self._stop_view_thread()
@@ -1074,8 +1236,9 @@ class ArmNaviPlugin:
             "min_depth_m", "max_depth_m", "max_obs_age_ms", "max_eef_age_ms",
             "confirm_hits", "confirm_window", "max_coast_s",
         }
-        nonneg_cfg_keys = {"transit_clearance_m", "transit_trigger_xy_m", "min_confidence", "sustain_confidence"}
-        allowed_policy_scalars = positive_cfg_keys | nonneg_cfg_keys | {"min_table_z_m"}
+        nonneg_cfg_keys = {"transit_clearance_m", "transit_trigger_xy_m", "min_confidence", "sustain_confidence", "table_margin_m", "obstacle_margin_m"}
+        bool_cfg_keys = {"auto_table_avoidance", "obstacle_avoidance"}
+        allowed_policy_scalars = positive_cfg_keys | nonneg_cfg_keys | bool_cfg_keys | {"min_table_z_m"}
         try:
             # Validate before mutating any live config (atomic update)
             pending_cfg: dict = {}
@@ -1128,6 +1291,11 @@ class ArmNaviPlugin:
                     continue
                 if isinstance(value, bool) and field.type not in ("bool", bool):
                     return self._error(f"配置项 {key} 不接受布尔值")
+                if key in bool_cfg_keys:
+                    if not isinstance(value, bool):
+                        return self._error(f"配置项 {key} 必须为布尔值")
+                    pending_cfg[key] = value
+                    continue
                 val = float(value) if field.type in ("float", float) else int(value) if field.type in ("int", int) else value
                 if isinstance(val, float) and not math.isfinite(val):
                     return self._error(f"配置项 {key} 必须是有限数值")
@@ -1205,9 +1373,11 @@ class ArmNaviPlugin:
                 "topic_out": [
                     {"topic": self._topic, "format": TOPIC_FORMAT},
                     {"topic": self._view_topic, "format": "image/jpeg"},
+                    {"topic": self._grasp_topic, "format": GRASP_TOPIC_FORMAT},
                 ],
                 "mode": self._state.mode,
                 "phase": self._state.phase,
+                "pick_stage": self._pick_stage if self._pick_active else "",
                 "target": self._state.target,
                 "arm": self._state.arm,
                 "frame": self._expected_frame,
@@ -1217,6 +1387,7 @@ class ArmNaviPlugin:
                 "inputs": dict(self._binding),
                 "degraded": self._degradations(),
                 "track": self._state.tracker.describe(),
+                "scene": self._last_scene.to_wire_dict() if self._last_scene is not None else None,
                 "last": (
                     {
                         "status": decision.status,
@@ -1262,11 +1433,13 @@ class ArmNaviPlugin:
 
         node = Node("actucore_armnavi")
         pub = node.create_publisher(String, self._topic, _sensor_qos())
+        grasp_pub = node.create_publisher(String, self._grasp_topic, _sensor_qos())
         view_pub = node.create_publisher(CompressedImage, self._view_topic, _sensor_qos())
         timer = node.create_timer(1.0 / self._rate_hz, self._tick)
         with self._lock:
             self._node = node
             self._publisher = pub
+            self._grasp_publisher = grasp_pub
             self._view_publisher = view_pub
             self._timer = timer
         if register_executor:
@@ -1280,6 +1453,8 @@ class ArmNaviPlugin:
             return "image"
         if fmt in ("state/eef", "state/joint") or low.endswith(("/eef_pose", "/servo_eef/state", "/joint_state", "/joints")):
             return "eef_state"
+        if fmt == GRASP_STATE_FORMAT or low.endswith(("/eef_grasp/state", "/grasp/state", "/grasp_state")):
+            return "grasp_state"
         if low.endswith(("/objects", "/vop")):
             return "objects"
         if "mount" in low:
@@ -1320,7 +1495,7 @@ class ArmNaviPlugin:
             else:
                 # Subscribe ALL data/json & state/joint inputs through unified JSON dispatcher
                 # so ordering never matters (vop objects, ik eef_pose, servo_eef state, body_mount).
-                if role in ("objects", "eef_state", "camera_mount"):
+                if role in ("objects", "eef_state", "camera_mount", "grasp_state"):
                     binding[role] = topic
                 json_topics.append(topic)
                 if self._node is not None:
@@ -1416,6 +1591,18 @@ class ArmNaviPlugin:
         # 1. Dynamic camera_mount sample
         if payload.get("schema") == "motus.camera_mount/1":
             return "camera_mount" if self._ingest_mount_payload(payload) else "ignored"
+
+        # 1b. End-effector grasp feedback (`motus.grasp/1` over `state/grasp`)
+        if payload.get("schema") == GRASP_SCHEMA and "status" in payload:
+            req_id = str(payload.get("req_id") or "").strip()
+            with self._obs_lock:
+                self._last_grasp_state = dict(payload)
+                if req_id:
+                    self._grasp_events[req_id] = dict(payload)
+                    if len(self._grasp_events) > 32:
+                        oldest = next(iter(self._grasp_events))
+                        self._grasp_events.pop(oldest, None)
+            return "grasp_state"
 
         # 2. VOP detections
         if isinstance(payload.get("objects"), list):
@@ -1592,6 +1779,134 @@ class ArmNaviPlugin:
             stamps.append(extr_ms)
         return out, min(stamps), True
 
+    def _maybe_update_scene(
+        self,
+        *,
+        target: str,
+        arm: str,
+        live_flange: tuple[float, ...] | None,
+        now_ms: int,
+    ) -> scene_mod.SceneSnapshot | None:
+        """Update depth tabletop & above-table obstacle model only when a new depth frame arrives."""
+        if not (self._config.auto_table_avoidance or self._config.obstacle_avoidance):
+            return None
+        with self._obs_lock:
+            depth_map = self._depth_map
+            depth_ms = self._depth_ms
+            objects = self._objects
+            intr = self._intrinsics
+            extr = self._extrinsics
+            eef_poses = dict(self._eef_poses)
+        if depth_map is None or intr is None or extr is None or depth_ms <= 0:
+            return self._last_scene
+        if depth_ms == self._last_scene_depth_ms and self._last_scene is not None:
+            return self._last_scene
+
+        import numpy as np
+
+        flange_mat = geom_mod.pose_to_matrix(live_flange) if live_flange is not None else None
+
+        # Build self-arm capsules so depth points on the robot's own arms/hands are ignored
+        self_segs: list[tuple[np.ndarray, np.ndarray, float]] = []
+        hand_r = max(0.08, self._profile.envelope_radius_m + 0.05)
+        arm_entries: list[tuple[str, tuple[float, ...]]] = []
+        if eef_poses:
+            arm_entries.extend(eef_poses.items())
+        elif live_flange is not None:
+            arm_entries.append((arm, live_flange))
+        for a_name, fpose in arm_entries:
+            sh, _ = policy_mod.arm_reach_spec(self._config, a_name)
+            p_sh = np.array(sh, dtype=np.float64)
+            p_fl = np.array(fpose[:3], dtype=np.float64)
+            self_segs.append((p_sh, p_fl, 0.11))
+            tcp_p = geom_mod.flange_to_tcp(fpose, self._profile.for_arm(a_name).tcp_offset)
+            self_segs.append((p_fl, np.array(tcp_p[:3], dtype=np.float64), hand_r))
+
+        with self._lock:
+            raw_tgt = (
+                self._state.tracker.position
+                if self._state.tracker.position is not None
+                else self._state.last_target_base
+            )
+            tgt_pos = np.array(raw_tgt, dtype=np.float64) if raw_tgt is not None else None
+            tgt_ext = (
+                self._state.tracker.extent_m
+                if self._state.tracker.extent_m is not None
+                else (self._state.last_handoff.target_extent_m if self._state.last_handoff is not None else None)
+            )
+            goal_tcp = self._state.last_approach_tcp
+            ws_lo = self._config.workspace_lower
+            ws_hi = self._config.workspace_upper
+            frame = self._expected_frame
+        clear_r = 0.09
+        if tgt_ext is not None:
+            clear_r = max(0.085, 0.60 * max(float(tgt_ext[0]), float(tgt_ext[1])) + 0.03)
+
+        # Sample non-target VOP objects as semantic obstacles (skip table/desk labels)
+        vop_obs: list[tuple[np.ndarray, float, str]] = []
+        if objects and isinstance(objects.get("objects"), list):
+            wanted = (target or "").strip().lower()
+            for obj in objects["objects"]:
+                if not isinstance(obj, dict):
+                    continue
+                conf = float(obj.get("confidence") or 0.0)
+                if conf < self._config.min_confidence:
+                    continue
+                name = str(obj.get("name") or "").strip()
+                low_name = name.lower()
+                if low_name in ("table", "desk", "counter", "dining table", "surface"):
+                    continue
+                if wanted and (
+                    policy_mod.object_key(obj).lower() == wanted
+                    or low_name == wanted
+                    or wanted in low_name
+                ):
+                    continue
+                sample = depth_mod.sample_target(
+                    obj,
+                    depth_map,
+                    intr,
+                    min_depth_m=self._config.min_depth_m,
+                    max_depth_m=min(2.4, self._config.max_depth_m),
+                )
+                if sample is None:
+                    continue
+                try:
+                    p_base = camera_mod.camera_to_base_3d(
+                        sample.point_cam, extr, flange_matrix_base=flange_mat
+                    )
+                except camera_mod.CameraGeometryError:
+                    continue
+                rad = max(0.04, min(0.18, 0.55 * max(sample.extent_m[0], sample.extent_m[1])))
+                vop_obs.append((p_base, rad, name or "object"))
+
+        corridor_p0 = np.array(live_flange[:3], dtype=np.float64) if live_flange is not None else None
+        corridor_p1 = (
+            np.array(goal_tcp[:3], dtype=np.float64)
+            if goal_tcp is not None
+            else tgt_pos
+        )
+        snap = self._scene_estimator.update(
+            depth_m=depth_map,
+            intrinsics=intr,
+            extrinsics=extr,
+            frame=frame,
+            workspace_lower=ws_lo,
+            workspace_upper=ws_hi,
+            stamp_ms=depth_ms,
+            now_s=now_ms / 1000.0,
+            flange_matrix_base=flange_mat,
+            self_arm_segments=self_segs,
+            target_pos_base=tgt_pos,
+            target_clear_radius_m=clear_r,
+            non_target_vop_obstacles=vop_obs,
+            corridor_p0=corridor_p0,
+            corridor_p1=corridor_p1,
+        )
+        self._last_scene = snap
+        self._last_scene_depth_ms = depth_ms
+        return snap
+
     def next_command(self, *, now_ms: int | None = None, dt: float | None = None) -> tuple[dict | None, policy_mod.Decision]:
         """Compute one control tick. Returns `(motus_control_message_or_None, Decision)`."""
         cmd, decision, _ = self._step_tick(now_ms=now_ms, dt=dt)
@@ -1677,9 +1992,13 @@ class ArmNaviPlugin:
                             arm, target, float(best_cand.position_base[1]), best_cand.confidence, self._state.profile.name,
                         )
 
+        # Update depth tabletop & obstacle scene model (only when a new depth frame arrives)
+        active_scene = self._maybe_update_scene(
+            target=target, arm=arm, live_flange=live_flange, now_ms=ts_ms
+        )
+
+        # Handle `pick` wait stages (`prepare_grasp` / `grasp`) before stepping motion policy
         with self._lock:
-            # Re-verify lifecycle & task generation so a concurrent pause/stop/task-switch
-            # cannot mix old-target candidates into a new task or emit after pause/stop.
             if not self._running or self._paused or self._state_gen != gen:
                 dec = policy_mod.Decision(
                     flange_pose=None,
@@ -1687,6 +2006,129 @@ class ArmNaviPlugin:
                     reason="状态已切换，跳过旧拍计算",
                 )
                 return None, dec, None
+            if self._pick_active and self._pick_stage in ("prepare_grasp", "grasp"):
+                stage = self._pick_stage
+                req_id = self._pick_req_id
+                with self._obs_lock:
+                    ack = self._grasp_events.get(req_id)
+                elapsed = time.monotonic() - self._pick_req_sent_mono
+                if ack is None:
+                    if elapsed > _GRASP_OP_TIMEOUT_S:
+                        reason = f"pick 在 {stage} 阶段等待末端执行器反馈超时（>{_GRASP_OP_TIMEOUT_S:.0f}s）"
+                        dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
+                        self._last_decision = dec
+                        completed_acp = (
+                            self._acp_action_id,
+                            self._acp_action_name,
+                            self._state.target,
+                            self._state.profile.name,
+                            self._state.arm,
+                        )
+                        self._acp_action_id = ""
+                        self._acp_action_name = ""
+                        self._clear_pick_locked()
+                        return None, dec, completed_acp
+                    dec = policy_mod.Decision(
+                        flange_pose=None,
+                        status=policy_mod.TRANSIT,
+                        reason=f"pick 等待末端执行器完成 {stage}（req={req_id}）",
+                    )
+                    self._last_decision = dec
+                    return None, dec, None
+
+                if ack.get("status") == "error":
+                    reason = f"末端执行器 {stage} 失败：{ack.get('error') or 'unknown error'}"
+                    dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
+                    self._last_decision = dec
+                    completed_acp = (
+                        self._acp_action_id,
+                        self._acp_action_name,
+                        self._state.target,
+                        self._state.profile.name,
+                        self._state.arm,
+                    )
+                    self._acp_action_id = ""
+                    self._acp_action_name = ""
+                    self._clear_pick_locked()
+                    return None, dec, completed_acp
+
+                if stage == "prepare_grasp":
+                    ins = ack.get("align_and_insert") if isinstance(ack.get("align_and_insert"), dict) else {}
+                    eff_prof = self._profile.for_arm(self._state.arm)
+                    ins_depth = float(ins.get("insert_depth_m", eff_prof.insert_depth_m))
+                    raw_off = ins.get("offset_tcp")
+                    off_tcp = (
+                        (float(raw_off[0]), float(raw_off[1]), float(raw_off[2]))
+                        if isinstance(raw_off, (list, tuple)) and len(raw_off) == 3
+                        else (0.0, 0.0, 0.0)
+                    )
+                    raw_rot = ins.get("rot_tcp")
+                    rot_tcp = (
+                        (float(raw_rot[0]), float(raw_rot[1]), float(raw_rot[2]))
+                        if isinstance(raw_rot, (list, tuple)) and len(raw_rot) == 3
+                        else (0.0, 0.0, 0.0)
+                    )
+                    refine_vis = bool(ins.get("refine_visual", True))
+                    prev_handoff = self._state.last_handoff
+                    prev_target = self._state.target
+                    prev_target_base = self._state.last_target_base
+                    prev_arm = self._state.arm
+                    ins_tracker = TargetTracker3D(policy_mod.tracker_config_from(self._config))
+                    if refine_vis and prev_handoff is not None:
+                        ins_tracker.seed_confirmed(
+                            prev_handoff.target_position_base, extent_m=prev_handoff.target_extent_m
+                        )
+                    self._state = policy_mod.State(
+                        mode=policy_mod.MODE_ALIGN_INSERT,
+                        target=prev_target,
+                        arm=prev_arm,
+                        frame=self._expected_frame,
+                        profile=eff_prof,
+                        tracker=ins_tracker,
+                        insert_depth_m=max(0.0, ins_depth),
+                        insert_offset_tcp=off_tcp,
+                        insert_rot_tcp=rot_tcp,
+                        refine_visual=refine_vis,
+                        last_target_base=prev_target_base,
+                        last_handoff=prev_handoff,
+                    )
+                    self._pick_stage = "align_and_insert"
+                    self._pick_req_id = ""
+                elif stage == "grasp":
+                    self._pick_grasp_result = dict(ack)
+                    if ack.get("held") is False:
+                        reason = f"抓取反馈显示空抓（grasp_status={ack.get('grasp_status', 'closed_empty')}），取消抬升"
+                        dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
+                        self._last_decision = dec
+                        completed_acp = (
+                            self._acp_action_id,
+                            self._acp_action_name,
+                            self._state.target,
+                            self._state.profile.name,
+                            self._state.arm,
+                        )
+                        self._acp_action_id = ""
+                        self._acp_action_name = ""
+                        self._clear_pick_locked()
+                        return None, dec, completed_acp
+                    eff_prof = self._profile.for_arm(self._state.arm)
+                    ret_dist = self._pick_opts.get("retreat_m") or eff_prof.retreat_m
+                    prev_handoff = self._state.last_handoff
+                    prev_arm = self._state.arm
+                    prev_target = self._state.target
+                    self._state = policy_mod.State(
+                        mode=policy_mod.MODE_RETREAT,
+                        target=prev_target,
+                        arm=prev_arm,
+                        frame=self._expected_frame,
+                        profile=eff_prof,
+                        retreat_distance_m=float(ret_dist),
+                        retreat_direction="up",
+                        last_handoff=prev_handoff,
+                    )
+                    self._pick_stage = "retreat"
+                    self._pick_req_id = ""
+
             decision = policy_mod.step(
                 candidates_3d=candidates_3d,
                 live_flange_pose=live_flange,
@@ -1694,19 +2136,74 @@ class ArmNaviPlugin:
                 config=self._config,
                 state=self._state,
                 dt=dt_val,
+                scene=active_scene,
             )
             self._last_decision = decision
             completed_acp = None
-            if decision.status in (policy_mod.ARRIVED, policy_mod.FAILED) and self._acp_action_id:
-                completed_acp = (
-                    self._acp_action_id,
-                    self._acp_action_name,
-                    self._state.target,
-                    self._state.profile.name,
-                    self._state.arm,
-                )
-                self._acp_action_id = ""
-                self._acp_action_name = ""
+
+            if self._pick_active and decision.status == policy_mod.ARRIVED:
+                if self._pick_stage == "approach":
+                    self._pick_handoff = decision.handoff
+                    req_id = f"g_{uuid.uuid4().hex[:10]}"
+                    self._pick_stage = "prepare_grasp"
+                    self._pick_req_id = req_id
+                    self._pick_req_sent_mono = time.monotonic()
+                    self._pending_grasp_cmds.append({
+                        "schema": GRASP_SCHEMA,
+                        "req_id": req_id,
+                        "op": "prepare_grasp",
+                        "side": "auto",
+                        "grasp_type": self._pick_opts.get("grasp_type", "auto"),
+                        "force_level": self._pick_opts.get("force_level", "medium"),
+                        "handoff": self._pick_handoff,
+                        "stamp_ms": ts_ms,
+                    })
+                    # Keep pick running — do not complete ACP yet
+                elif self._pick_stage == "align_and_insert":
+                    req_id = f"g_{uuid.uuid4().hex[:10]}"
+                    self._pick_stage = "grasp"
+                    self._pick_req_id = req_id
+                    self._pick_req_sent_mono = time.monotonic()
+                    self._pending_grasp_cmds.append({
+                        "schema": GRASP_SCHEMA,
+                        "req_id": req_id,
+                        "op": "grasp",
+                        "side": "auto",
+                        "grasp_type": self._pick_opts.get("grasp_type", "auto"),
+                        "force_level": self._pick_opts.get("force_level", "medium"),
+                        "handoff": self._pick_handoff,
+                        "stamp_ms": ts_ms,
+                    })
+                elif self._pick_stage == "retreat":
+                    self._last_pick_acp_meta = {
+                        "handoff": self._pick_handoff,
+                        "grasp": dict(self._pick_grasp_result) if isinstance(self._pick_grasp_result, dict) else None,
+                    }
+                    if self._acp_action_id:
+                        completed_acp = (
+                            self._acp_action_id,
+                            self._acp_action_name,
+                            self._state.target,
+                            self._state.profile.name,
+                            self._state.arm,
+                        )
+                        self._acp_action_id = ""
+                        self._acp_action_name = ""
+                    self._clear_pick_locked()
+            elif decision.status in (policy_mod.ARRIVED, policy_mod.FAILED):
+                if self._pick_active and decision.status == policy_mod.FAILED:
+                    self._clear_pick_locked()
+                if self._acp_action_id:
+                    completed_acp = (
+                        self._acp_action_id,
+                        self._acp_action_name,
+                        self._state.target,
+                        self._state.profile.name,
+                        self._state.arm,
+                    )
+                    self._acp_action_id = ""
+                    self._acp_action_name = ""
+
             if not decision.publishes:
                 return None, decision, completed_acp
             self._seq += 1
@@ -1725,12 +2222,15 @@ class ArmNaviPlugin:
             )
             if arm:
                 msg["arm"] = arm
+            if active_scene is not None and (active_scene.table is not None or active_scene.obstacles):
+                msg["scene"] = active_scene.to_wire_dict(max_obstacles=12)
             return msg, decision, completed_acp
 
     def _tick(self):
         cmd, decision, completed_acp = self._step_tick()
         with self._lock:
             pub = self._publisher
+            grasp_pub = self._grasp_publisher
             running = self._running
         if cmd is not None and pub is not None and running:
             from std_msgs.msg import String
@@ -1742,6 +2242,21 @@ class ArmNaviPlugin:
                     pub.publish(m)
             except Exception:  # noqa: BLE001
                 log.debug("armnavi publisher.publish skipped during teardown", exc_info=True)
+        # Flush any queued `motus.grasp/1` command to the wired hand/gripper card
+        if grasp_pub is not None and running:
+            while True:
+                gcmd = self.pop_pending_grasp_command()
+                if gcmd is None:
+                    break
+                from std_msgs.msg import String
+
+                gm = String()
+                gm.data = json.dumps(gcmd, separators=(",", ":"))
+                try:
+                    if self._running:
+                        grasp_pub.publish(gm)
+                except Exception:  # noqa: BLE001
+                    log.debug("armnavi grasp_pub.publish skipped during teardown", exc_info=True)
         if completed_acp is not None:
             self._deliver_acp(decision, completed_acp)
         self._maybe_publish_view(decision)
@@ -1772,6 +2287,17 @@ class ArmNaviPlugin:
         }
         if decision.handoff is not None:
             result["handoff"] = decision.handoff
+        if action_name == "pick":
+            with self._lock:
+                pick_meta, self._last_pick_acp_meta = self._last_pick_acp_meta, None
+            if isinstance(pick_meta, dict):
+                if pick_meta.get("handoff") is not None and "handoff" not in result:
+                    result["handoff"] = pick_meta["handoff"]
+                grasp_info = pick_meta.get("grasp")
+                if isinstance(grasp_info, dict):
+                    result["held"] = grasp_info.get("held")
+                    result["grasp_status"] = grasp_info.get("grasp_status")
+                    result["side"] = grasp_info.get("side")
         threading.Thread(
             target=self._post_acp, args=(action_id, status, result), daemon=True, name="armnavi_acp"
         ).start()
@@ -1821,6 +2347,7 @@ class ArmNaviPlugin:
             state_track = self._state.tracker.describe()
             state_profile_name = self._state.profile.name
             state_box = self._state.tracker.last_bbox
+            scene_snap = self._last_scene
         with self._obs_lock:
             flange = self._live_flange_pose_locked(state_arm)
             snapshot = {
@@ -1833,6 +2360,7 @@ class ArmNaviPlugin:
                 "intrinsics": self._intrinsics,
                 "extrinsics": self._extrinsics,
                 "flange_matrix_base": geom_mod.pose_to_matrix(flange) if flange is not None else None,
+                "scene": scene_snap,
                 "blend": self._view_blend,
             }
         try:

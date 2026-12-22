@@ -269,6 +269,9 @@ class IKPlugin:
         self._stream_eef_ttl_ms = 250
         self._stream_eef_seq = 0
         self._last_stream_eef_seq = 0
+        self._stream_scene: dict | None = None
+        self._stream_scene_recv_ms = 0
+        self._arm_link_sets: dict[str, set[str]] = {}
 
     # ── 工具 schema ──────────────────────────────────────────────────────────
 
@@ -827,7 +830,11 @@ class IKPlugin:
                 box[0] = "interrupted"
                 ev.set()
             self._queue_events = {}
+            self._arm_link_sets = {}
             trackers_to_reset = list(self._trackers.values())
+        with self._obs_lock:
+            self._stream_scene = None
+            self._stream_scene_recv_ms = 0
         with self._tracker_lock:
             for tr in trackers_to_reset:
                 tr.reset()
@@ -2341,6 +2348,8 @@ class IKPlugin:
                     else 250
                 )
                 target_arm = str(payload.get("arm") or "").strip()
+                raw_scene = payload.get("scene")
+                valid_scene = raw_scene if isinstance(raw_scene, dict) and (raw_scene.get("table") or raw_scene.get("obstacles")) else None
                 with self._obs_lock:
                     self._stream_eef_pose = pose
                     self._stream_eef_arm = target_arm
@@ -2349,6 +2358,9 @@ class IKPlugin:
                     self._stream_eef_recv_ms = now_ms
                     self._stream_eef_ttl_ms = max(120, min(1000, ttl_ms))
                     self._stream_eef_seq += 1
+                    if valid_scene is not None:
+                        self._stream_scene = valid_scene
+                        self._stream_scene_recv_ms = now_ms
             return
 
         # 2. 实时关节状态（兼容 sensor/skeleton、带 names 的 state/joint、以及纯数组 state/joint）
@@ -2517,6 +2529,12 @@ class IKPlugin:
                 live_state_ms = self._joint_state_ms
                 live_state_recv_ms = self._joint_state_recv_ms
                 stream_extra = dict(self._full_joint_map) if self._full_joint_map else None
+                scene_fresh = (
+                    self._stream_scene is not None
+                    and self._stream_scene_recv_ms > 0
+                    and (now_ms - self._stream_scene_recv_ms) <= 2500
+                )
+                active_scene = dict(self._stream_scene) if scene_fresh else None
 
             if target_pose is None or not self._solvers:
                 return None
@@ -2565,6 +2583,17 @@ class IKPlugin:
                 return None
 
             measured_arm = live_state[offset:offset + count]
+            arm_links = self._arm_link_sets.get(arm_name)
+            if arm_links is None and self._collision_checker is not None:
+                arm_links = self._collision_checker.arm_links_for_joints(
+                    solver.joint_names, solver.tip_link
+                )
+                self._arm_link_sets[arm_name] = arm_links
+            measured_jmap = (
+                self._build_joint_map(arm_name, tuple(measured_arm), solver=solver, extra_joints=stream_extra)
+                if (self._collision_checker is not None and active_scene is not None)
+                else None
+            )
 
             def _accept_collision_free(cand_q: tuple[float, ...]) -> tuple[bool, str]:
                 if self._collision_checker is None:
@@ -2573,6 +2602,17 @@ class IKPlugin:
                 col = self._collision_checker.check(jmap)
                 if col.colliding:
                     return False, col.reason
+                if active_scene is not None:
+                    env_col = self._collision_checker.check_environment(
+                        jmap,
+                        base_link=solver.base_link,
+                        active_links=arm_links,
+                        table=active_scene.get("table"),
+                        obstacles=active_scene.get("obstacles"),
+                        recovery_from_joint_map=measured_jmap,
+                    )
+                    if env_col.colliding:
+                        return False, env_col.reason
                 return True, ""
 
             with self._tracker_lock:

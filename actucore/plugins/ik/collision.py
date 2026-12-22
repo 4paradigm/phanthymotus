@@ -513,3 +513,168 @@ class SelfCollisionChecker:
             min_clearance_m=min_clearance,
             pair=worst_pair,
         )
+
+    def arm_links_for_joints(
+        self,
+        joint_names: tuple[str, ...] | list[str],
+        tip_link: str = "",
+    ) -> set[str]:
+        """返回给定机械臂关节链覆盖的所有运动连杆及末端工具包络 link 集合。"""
+        jset = set(joint_names)
+        links: set[str] = set()
+        for j in self._joints:
+            if j.name in jset:
+                links.add(j.child)
+        if tip_link:
+            links.add(tip_link)
+        # Include any fixed/child links hanging off the arm (e.g. hand/tool capsules)
+        changed = True
+        while changed:
+            changed = False
+            for j in self._joints:
+                if j.parent in links and j.child not in links:
+                    links.add(j.child)
+                    changed = True
+        return links
+
+    def check_environment(
+        self,
+        joint_map: dict[str, float],
+        *,
+        base_link: str = "",
+        active_links: set[str] | None = None,
+        table: dict | None = None,
+        obstacles: list[dict] | None = None,
+        margin_m: float | None = None,
+        recovery_from_joint_map: dict[str, float] | None = None,
+    ) -> CollisionCheckResult:
+        """检查运动机械臂全链胶囊体（上臂/肘/前臂/手腕/末端包络）与外部环境（桌面禁区 + 障碍球）的碰撞。
+
+        耗时 ~0.1–0.2 ms，可直接在 30 Hz 流式 IK 门禁中运行。
+        若 `recovery_from_joint_map` 已处于碰撞边缘，允许严格远离碰撞（clearance 严格增大）的脱困步。
+        """
+        if not table and not obstacles:
+            return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
+
+        eff_margin = self._margin if margin_m is None else float(margin_m)
+
+        def _eval_clearance(jmap: dict[str, float]) -> tuple[float, tuple[str, str] | None, str]:
+            poses = self._tree_fk(jmap)
+            if not poses:
+                return math.inf, None, ""
+            if base_link and base_link in poses:
+                Rb, pb = poses[base_link]
+                Rb_t = Rb.T
+            else:
+                Rb_t = None
+                pb = None
+
+            min_c = math.inf
+            worst_pair: tuple[str, str] | None = None
+            worst_reason = ""
+
+            tbl_z = None
+            tbl_front_x = None
+            tbl_min_y = None
+            tbl_max_y = None
+            if isinstance(table, dict) and table.get("z_m") is not None:
+                try:
+                    tbl_z = float(table["z_m"])
+                    tbl_front_x = float(table.get("front_x_m", -10.0))
+                    tbl_min_y = float(table["min_y_m"]) if table.get("min_y_m") is not None else None
+                    tbl_max_y = float(table["max_y_m"]) if table.get("max_y_m") is not None else None
+                except (TypeError, ValueError):
+                    tbl_z = None
+
+            parsed_obs: list[tuple[np.ndarray, float, str]] = []
+            for obs in obstacles or ():
+                if not isinstance(obs, dict):
+                    continue
+                c_raw = obs.get("center")
+                r_raw = obs.get("radius_m")
+                if not isinstance(c_raw, (list, tuple)) or len(c_raw) < 3 or r_raw is None:
+                    continue
+                try:
+                    oc = np.array([float(c_raw[0]), float(c_raw[1]), float(c_raw[2])], dtype=np.float64)
+                    rad = float(r_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (np.all(np.isfinite(oc)) and math.isfinite(rad) and rad > 0):
+                    continue
+                parsed_obs.append((oc, rad, str(obs.get("label") or "obstacle")))
+
+            for cap in self._capsules:
+                if active_links is not None and cap.link not in active_links:
+                    continue
+                pose = poses.get(cap.link)
+                if pose is None:
+                    continue
+                R, p = pose
+                a = p + R @ cap.local_a
+                b = p + R @ cap.local_b
+                if Rb_t is not None and pb is not None:
+                    a = Rb_t @ (a - pb)
+                    b = Rb_t @ (b - pb)
+
+                # 1. Check against tabletop + under-table exclusion prism (forward of front_x)
+                if tbl_z is not None and tbl_front_x is not None:
+                    x_gate = tbl_front_x - 0.03
+                    for s in (0.0, 0.25, 0.5, 0.75, 1.0):
+                        pt = a + s * (b - a)
+                        if float(pt[0]) + cap.radius < x_gate:
+                            continue
+                        if tbl_min_y is not None and float(pt[1]) + cap.radius < tbl_min_y - 0.08:
+                            continue
+                        if tbl_max_y is not None and float(pt[1]) - cap.radius > tbl_max_y + 0.08:
+                            continue
+                        clr = (float(pt[2]) - cap.radius) - (tbl_z + eff_margin)
+                        if clr < min_c:
+                            min_c = clr
+                            worst_pair = (cap.label, "table")
+                            worst_reason = (
+                                f"检测到手臂连杆 {cap.label} 侵入桌面禁区"
+                                f"（余量 {clr * 1000:.1f} mm, table_z={tbl_z:.3f} m）"
+                            )
+
+                # 2. Check against environment obstacle spheres (exact point-to-segment distance)
+                if parsed_obs:
+                    ab = b - a
+                    ab_sq = float(np.dot(ab, ab))
+                    for oc, orad, olabel in parsed_obs:
+                        if ab_sq <= 1e-12:
+                            dist = float(np.linalg.norm(oc - a))
+                        else:
+                            t = max(0.0, min(1.0, float(np.dot(oc - a, ab)) / ab_sq))
+                            dist = float(np.linalg.norm(oc - (a + t * ab)))
+                        clr = dist - (cap.radius + orad + eff_margin)
+                        if clr < min_c:
+                            min_c = clr
+                            worst_pair = (cap.label, olabel)
+                            worst_reason = (
+                                f"检测到手臂连杆 {cap.label} 与环境障碍物 {olabel!r} 碰撞风险"
+                                f"（余量 {clr * 1000:.1f} mm）"
+                            )
+
+            return min_c, worst_pair, worst_reason
+
+        min_clearance, worst_pair, worst_reason = _eval_clearance(joint_map)
+        if min_clearance < 0.0 and worst_pair is not None:
+            if recovery_from_joint_map is not None:
+                prev_c, _, _ = _eval_clearance(recovery_from_joint_map)
+                if prev_c < 0.0 and min_clearance > prev_c + 1e-4:
+                    return CollisionCheckResult(
+                        colliding=False,
+                        min_clearance_m=min_clearance,
+                        pair=worst_pair,
+                    )
+            return CollisionCheckResult(
+                colliding=True,
+                min_clearance_m=min_clearance,
+                pair=worst_pair,
+                reason=worst_reason,
+            )
+        return CollisionCheckResult(
+            colliding=False,
+            min_clearance_m=min_clearance,
+            pair=worst_pair,
+        )

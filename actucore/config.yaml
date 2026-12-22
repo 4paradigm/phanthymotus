@@ -441,6 +441,8 @@ plugins:
     profile_preset: parallel_gripper
     standoff_m: 0.10
     min_table_z_m: 0.02
+    auto_table_avoidance: true
+    obstacle_avoidance: true
     camera_mount: auto
     # 速度与安全过渡参数（会被下游 descriptor.limits.max_velocity 夹住）
     max_linear_speed_m_s: 0.12

@@ -589,6 +589,20 @@ class IKSolver:
     def default_nominal(self) -> np.ndarray:
         return self._default_nominal
 
+    def nullspace_basis(
+        self,
+        joints: Sequence[float],
+        *,
+        extra_joints: dict[str, float] | None = None,
+    ) -> np.ndarray:
+        """返回给定关节角处 6×dof 雅可比矩阵的正交零空间基 `(k, dof)`（用于冗余臂避障/避肘）。"""
+        if self.dof <= 6:
+            return np.zeros((0, self.dof), dtype=np.float64)
+        q_arr = np.asarray(joints, dtype=np.float64)
+        _, _, J = self._fk_and_jacobian(q_arr, extra_joints=extra_joints)
+        _, _, vh = np.linalg.svd(J, full_matrices=True)
+        return vh[6:, :]
+
     def _fk_and_jacobian(
         self,
         q: np.ndarray,

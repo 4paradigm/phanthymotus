@@ -1,0 +1,459 @@
+"""Unit & closed-loop tests for:
+1. Fast depth tabletop (`table_z_m`, `table_front_x_m`) & above-table obstacle perception (`scene.py`)
+2. Self-arm filtering, 2.5 s short-term occupancy memory, and real-time latency benchmark
+3. Automatic table-prism avoidance & active obstacle bypass in `armnavi/policy.py`
+4. Whole-arm environment collision checking & 7-DoF nullspace elbow avoidance in `ik`
+5. End-to-end `armnavi.pick` <-> `eef_grasp` (`control/grasp` + `state/grasp`) closed loop
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from ik_fixtures import ARM_JOINTS, SEVEN_DOF_URDF, single_arm_descriptor
+from plugins.armnavi import ArmNaviPlugin
+from plugins.armnavi import camera as cam_mod
+from plugins.armnavi import geometry as geom_mod
+from plugins.armnavi import policy as policy_mod
+from plugins.armnavi import profile as prof_mod
+from plugins.armnavi import scene as scene_mod
+from plugins.armnavi import view as view_mod
+from plugins.armnavi.track import Observation3D, TargetTracker3D
+from plugins.ik import IKPlugin
+from plugins.ik.collision import SelfCollisionChecker
+from plugins.ik.solver import IKSolver
+from plugins.ik.trajectory import StreamTracker
+
+
+def _overhead_camera(cam_pos=(0.35, 0.0, 0.65), frame="torso_link"):
+    """Downward-looking head camera tilted down onto a table in `frame`."""
+    intr = cam_mod.Intrinsics(fx=520.0, fy=520.0, cx=320.0, cy=240.0, width=640, height=480, source="test")
+    # Camera optical +Z looks straight down (-Z_base); optical +X -> -Y_base, +Y -> -X_base
+    R = np.array([
+        [0.0, -1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+    ], dtype=np.float64)
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = R
+    T[:3, 3] = np.array(cam_pos, dtype=np.float64)
+    extr = cam_mod.Extrinsics(
+        mount="eye_to_hand",
+        parent_frame=frame,
+        child_frame="head_optical",
+        matrix=T,
+        source="measured",
+    )
+    return intr, extr
+
+
+def _synthesize_table_depth(
+    intr: cam_mod.Intrinsics,
+    extr: cam_mod.Extrinsics,
+    *,
+    table_z: float = -0.20,
+    table_front_x: float = 0.30,
+    table_back_x: float = 0.78,
+    obstacles: list[tuple[tuple[float, float, float], float]] = (),
+) -> np.ndarray:
+    """Render a synthetic 640x480 depth image of a horizontal table + 3D spheres."""
+    h, w = intr.height, intr.width
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
+    # Ray directions in camera frame (unit z=1)
+    dx = (xs - intr.cx) / intr.fx
+    dy = (ys - intr.cy) / intr.fy
+    dz = np.ones_like(dx)
+    R = extr.matrix[:3, :3]
+    t = extr.matrix[:3, 3]
+    # Transform rays into base frame: ray_base = R @ ray_cam
+    rx = R[0, 0] * dx + R[0, 1] * dy + R[0, 2] * dz
+    ry = R[1, 0] * dx + R[1, 1] * dy + R[1, 2] * dz
+    rz = R[2, 0] * dx + R[2, 1] * dy + R[2, 2] * dz
+
+    depth = np.full((h, w), np.nan, dtype=np.float32)
+    # Intersect with horizontal plane z = table_z -> t[2] + s * rz = table_z
+    valid_ray = rz < -1e-4
+    s = np.where(valid_ray, (table_z - t[2]) / np.where(valid_ray, rz, -1.0), np.nan)
+    px = t[0] + s * rx
+    py = t[1] + s * ry
+    on_table = valid_ray & (s > 0.15) & (s < 2.2) & (px >= table_front_x) & (px <= table_back_x) & (np.abs(py) <= 0.45)
+    depth[on_table] = s[on_table].astype(np.float32)
+
+    # Stamp spherical obstacles/target/arm blobs onto the depth map
+    for (cx, cy, cz), rad in obstacles:
+        proj = cam_mod.base_to_pixel((cx, cy, cz), extr, intr)
+        if proj is None:
+            continue
+        pu, pv, pz = proj
+        rad_px = max(8, int(round(rad * intr.fx / max(0.2, pz))))
+        u0, u1 = max(0, int(pu) - rad_px), min(w, int(pu) + rad_px + 1)
+        v0, v1 = max(0, int(pv) - rad_px), min(h, int(pv) + rad_px + 1)
+        if u1 <= u0 or v1 <= v0:
+            continue
+        yy, xx = np.mgrid[v0:v1, u0:u1]
+        inside = (xx - pu) ** 2 + (yy - pv) ** 2 <= rad_px ** 2
+        z_front = float(max(0.18, pz - rad * 0.5))
+        sub = depth[v0:v1, u0:u1]
+        sub[inside] = np.minimum(np.where(np.isfinite(sub[inside]), sub[inside], 9.9), z_front)
+        depth[v0:v1, u0:u1] = sub
+
+    return depth
+
+
+def test_scene_estimator_detects_table_obstacles_self_filters_and_runs_fast():
+    intr, extr = _overhead_camera(cam_pos=(0.48, 0.0, 0.55), frame="torso_link")
+    target_pos = np.array([0.50, 0.18, -0.10], dtype=np.float64)
+    obstacle_pos = np.array([0.46, -0.08, -0.08], dtype=np.float64)
+    own_hand_pos = np.array([0.36, 0.22, -0.05], dtype=np.float64)
+
+    depth = _synthesize_table_depth(
+        intr,
+        extr,
+        table_z=-0.20,
+        table_front_x=0.30,
+        table_back_x=0.78,
+        obstacles=[
+            (tuple(target_pos), 0.045),
+            (tuple(obstacle_pos), 0.055),
+            (tuple(own_hand_pos), 0.050),
+        ],
+    )
+    est = scene_mod.SceneEstimator(stride=12)
+    self_segs = [(np.array([0.0, 0.22, -0.02]), own_hand_pos, 0.11)]
+
+    snap = est.update(
+        depth_m=depth,
+        intrinsics=intr,
+        extrinsics=extr,
+        frame="torso_link",
+        workspace_lower=(0.0, -0.65, -0.55),
+        workspace_upper=(0.75, 0.65, 0.50),
+        stamp_ms=1000,
+        now_s=10.0,
+        self_arm_segments=self_segs,
+        target_pos_base=target_pos,
+        target_clear_radius_m=0.09,
+    )
+
+    assert snap.table is not None
+    assert snap.table.z_m == pytest.approx(-0.20, abs=0.02)
+    assert snap.table.front_x_m == pytest.approx(0.30, abs=0.04)
+    assert snap.compute_ms < 25.0  # fast pure-NumPy (< ~1-2 ms typical)
+
+    # Neighboring obstacle MUST be detected; target and own hand MUST be excluded!
+    assert len(snap.obstacles) >= 1
+    assert any(
+        math.dist(obs.center, tuple(obstacle_pos)) < 0.10
+        for obs in snap.obstacles
+    ), f"Expected obstacle near {obstacle_pos}, got {snap.obstacles}"
+    assert all(math.dist(obs.center, tuple(target_pos)) > 0.08 for obs in snap.obstacles)
+    assert all(math.dist(obs.center, tuple(own_hand_pos)) > 0.08 for obs in snap.obstacles)
+
+    # Short-term occupancy memory: when obstacle is briefly occluded (0.8 s later),
+    # it stays in memory so the approaching arm doesn't sweep through it!
+    depth_occluded = _synthesize_table_depth(
+        intr, extr, table_z=-0.20, table_front_x=0.30, table_back_x=0.78, obstacles=[]
+    )
+    snap2 = est.update(
+        depth_m=depth_occluded,
+        intrinsics=intr,
+        extrinsics=extr,
+        frame="torso_link",
+        workspace_lower=(0.0, -0.65, -0.55),
+        workspace_upper=(0.75, 0.65, 0.50),
+        stamp_ms=1800,
+        now_s=10.8,
+        self_arm_segments=self_segs,
+        target_pos_base=target_pos,
+        target_clear_radius_m=0.09,
+    )
+    assert any(math.dist(obs.center, tuple(obstacle_pos)) < 0.10 for obs in snap2.obstacles)
+
+    # After TTL (> 2.5 s), obstacle expires cleanly
+    snap3 = est.update(
+        depth_m=depth_occluded,
+        intrinsics=intr,
+        extrinsics=extr,
+        frame="torso_link",
+        workspace_lower=(0.0, -0.65, -0.55),
+        workspace_upper=(0.75, 0.65, 0.50),
+        stamp_ms=5000,
+        now_s=14.0,
+        self_arm_segments=self_segs,
+        target_pos_base=target_pos,
+        target_clear_radius_m=0.09,
+    )
+    assert len(snap3.obstacles) == 0
+
+
+def test_policy_auto_table_prism_prelift_and_active_obstacle_bypass():
+    """Without any manual `min_table_z_m`, `torso_link` arm automatically uses the
+    depth-detected table front edge to pre-lift behind the table AND actively detours
+    around an obstacle blocking `live -> approach_tcp`."""
+    cfg = policy_mod.Config(
+        max_linear_speed_m_s=0.15,
+        settle_s=0.05,
+        confirm_hits=1,
+        confirm_window=2,
+        workspace_lower=(-0.10, -0.65, -0.60),
+        workspace_upper=(0.75, 0.65, 0.55),
+        min_table_z_m=-0.60,  # unconfigured torso_link default (workspace floor!)
+        arm_workspaces={
+            "arm_l": {"shoulder_origin": (0.0, 0.22, -0.02), "max_reach_m": 0.58},
+        },
+    )
+    prof = prof_mod.PRESETS["dexterous_hand"]
+    # 1. Hanging arm below detected table (`table_z=-0.20`, `front_x=0.34`): pre-lift must
+    # stay behind `front_x - 0.08 = 0.26` and rise above `table_z`!
+    table = scene_mod.TableSurface(
+        z_m=-0.20, front_x_m=0.34, back_x_m=0.80, min_y_m=-0.45, max_y_m=0.45, inliers=200, confidence=0.95
+    )
+    scene_tbl = scene_mod.SceneSnapshot(frame="torso_link", table=table, obstacles=(), stamp_ms=1000)
+    state = policy_mod.State(
+        mode=policy_mod.MODE_APPROACH,
+        target="cup",
+        arm="arm_l",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(policy_mod.tracker_config_from(cfg)),
+    )
+    live_flange = (0.05, 0.24, -0.50, 0.0, 0.0, 0.0, 1.0)
+    cand = [Observation3D(position_base=np.array([0.48, 0.16, -0.10]), depth_m=0.7, extent_m=(0.06, 0.12), confidence=0.95)]
+    dec = policy_mod.step(
+        candidates_3d=cand, live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=state, dt=0.05, scene=scene_tbl
+    )
+    assert dec.status == policy_mod.TRANSIT
+    assert state.pre_lift_flange is not None
+    assert state.pre_lift_flange[0] <= table.front_x_m - 0.07
+    assert state.pre_lift_flange[2] >= table.z_m + 0.08
+
+    # 2. Direct obstacle sitting squarely on horizontal approach path -> active bypass detour!
+    obs = scene_mod.ObstacleSphere(center=(0.30, 0.20, 0.00), radius_m=0.06, label="blocker")
+    scene_obs = scene_mod.SceneSnapshot(frame="torso_link", table=table, obstacles=(obs,), stamp_ms=1000)
+    state2 = policy_mod.State(
+        mode=policy_mod.MODE_APPROACH,
+        target="cup",
+        arm="arm_l",
+        frame="torso_link",
+        profile=prof_mod.PRESETS["parallel_gripper"],
+        tracker=TargetTracker3D(policy_mod.tracker_config_from(cfg)),
+        pre_lift_done=True,
+        transit_done=True,
+    )
+    # Place hand already above table at (0.14, 0.20, 0.00), target at (0.48, 0.20, -0.10)
+    start_tcp = (0.14, 0.20, 0.00, 0.0, 1.0, 0.0, 0.0)
+    start_flange = geom_mod.tcp_to_flange(start_tcp, state2.profile.tcp_offset)
+    cand2 = [Observation3D(position_base=np.array([0.48, 0.20, -0.10]), depth_m=0.7, extent_m=(0.06, 0.10), confidence=0.95)]
+    dec2 = policy_mod.step(
+        candidates_3d=cand2, live_flange_pose=start_flange, has_extrinsics=True, config=cfg, state=state2, dt=0.05, scene=scene_obs
+    )
+    assert dec2.status == policy_mod.TRANSIT, dec2.reason
+    assert state2.bypass_tcp is not None
+    assert "绕过障碍物" in dec2.reason or "越过障碍物" in dec2.reason
+    # Bypass waypoint must be safely clear of the blocking obstacle
+    assert math.dist(state2.bypass_tcp[:3], obs.center) > obs.radius_m + 0.06
+
+
+def test_ik_whole_arm_environment_collision_and_7dof_nullspace_elbow_avoidance():
+    checker = SelfCollisionChecker(SEVEN_DOF_URDF)
+    solver = IKSolver(urdf_xml=SEVEN_DOF_URDF, base_link="base_link", tip_link="ee_link", joint_names=ARM_JOINTS)
+    arm_links = checker.arm_links_for_joints(ARM_JOINTS, "ee_link")
+    assert "link4" in arm_links and "ee_link" in arm_links
+
+    q0 = (0.0, 0.45, 0.0, 1.15, 0.0, 0.55, 0.0)
+    jmap = dict(zip(ARM_JOINTS, q0))
+    # Table placed high above elbow -> check_environment MUST flag collision on arm link!
+    col_table = checker.check_environment(
+        jmap,
+        base_link="base_link",
+        active_links=arm_links,
+        table={"z_m": 0.40, "front_x_m": -0.50},
+    )
+    assert col_table.colliding is True
+    assert "桌面禁区" in col_table.reason
+
+    # Obstacle placed directly on forearm link -> check_environment flags it;
+    # 7-DoF StreamTracker nullspace fallback tries alternative elbow postures!
+    poses = checker._tree_fk(jmap)
+    elbow_pt = poses["link4"][1]
+    obs_near_elbow = [{"center": [float(elbow_pt[0]), float(elbow_pt[1]) + 0.08, float(elbow_pt[2])], "radius_m": 0.06, "label": "bottle"}]
+    col_obs = checker.check_environment(
+        jmap,
+        base_link="base_link",
+        active_links=arm_links,
+        obstacles=obs_near_elbow,
+    )
+    assert col_obs.colliding is True
+    assert "bottle" in col_obs.reason
+
+    # Now run StreamTracker toward a nearby EEF pose with the obstacle sitting right on the nominal elbow;
+    # the 7-DoF nullspace elbow-avoidance fallback must find a collision-free posture!
+    target_pose = list(solver.forward(q0))
+    target_pose[0] += 0.015
+    tracker = StreamTracker(solver, max_pos_step=0.04, max_rot_step=0.20, max_joint_jump=0.6)
+
+    def _accept(cand_q):
+        cm = dict(zip(ARM_JOINTS, cand_q))
+        c1 = checker.check(cm)
+        if c1.colliding:
+            return False, c1.reason
+        c2 = checker.check_environment(cm, base_link="base_link", active_links=arm_links, obstacles=obs_near_elbow)
+        return (not c2.colliding), c2.reason
+
+    solved, reason = tracker.step(target_pose, q0, accept_fn=_accept)
+    assert solved is not None, f"7-DoF nullspace avoidance failed to clear elbow obstacle: {reason}"
+    # Verify solved EEF still matches target within tight tolerance AND clears obstacle!
+    solved_pose = solver.forward(solved)
+    assert math.dist(solved_pose[:3], target_pose[:3]) < 0.005
+    assert _accept(solved)[0] is True
+
+
+def test_end_to_end_pick_closed_loop_with_control_grasp_and_state_grasp():
+    """Full ROS-free closed loop: `armnavi.pick` drives `ik` -> approach -> emits
+    `control/grasp` prepare_grasp -> receives `state/grasp` -> align_and_insert ->
+    emits `control/grasp` grasp -> receives `held: true` -> retreat -> completes!"""
+    desc = single_arm_descriptor(expected_hz=20.0)
+    ik = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "rate_hz": 20.0, "max_pos_step_m": 0.04, "max_rot_step_rad": 0.20}, executor=None)
+    assert ik.dispatch("ik", {"action": "start", "control_interface": desc, "input_topics": ["/robot/joints"]})["state"] == "running"
+    ik_info = ik.dispatch("ik", {"action": "info"})
+
+    intr, extr = _overhead_camera(cam_pos=(0.35, 0.0, 1.10), frame="base_link")
+    cam_decl = {
+        "schema": "motus.camera/1",
+        "intrinsics": {"fx": intr.fx, "fy": intr.fy, "cx": intr.cx, "cy": intr.cy, "width": intr.width, "height": intr.height},
+        "extrinsics": {
+            "schema": "motus.camera_extrinsics/1",
+            "mount": "eye_to_hand",
+            "parent_frame": "base_link",
+            "child_frame": "head_optical",
+            "transform_direction": "body_from_camera",
+            "matrix": extr.matrix.tolist(),
+        },
+    }
+    armnavi = ArmNaviPlugin(
+        {
+            "rate_hz": 20.0,
+            "max_linear_speed_m_s": 0.18,
+            "max_angular_speed_rad_s": 0.90,
+            "insert_speed_m_s": 0.12,
+            "retreat_speed_m_s": 0.18,
+            "settle_s": 0.05,
+            "min_table_z_m": 0.05,
+        },
+        executor=None,
+    )
+    res = armnavi.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": ik_info["control_interface"],
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose", "/tianyi/eef_grasp/state"],
+        "input_bindings": [
+            {"topic": "/cam/objects", "format": "data/json"},
+            {"topic": "/cam/depth", "format": "image/depth-zlib"},
+            {"topic": "/actucore/ik/eef_pose", "format": "state/eef"},
+            {"topic": "/tianyi/eef_grasp/state", "format": "state/grasp"},
+        ],
+        "camera_info": {"/cam/objects": cam_decl, "/cam/depth": cam_decl},
+        "eef_profile": {
+            "schema": prof_mod.SCHEMA,
+            "name": "test_gripper",
+            "tcp_offset": [0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 1.0],
+            "approach_mode": "top_down",
+            "standoff_m": 0.08,
+            "insert_depth_m": 0.04,
+            "retreat_m": 0.06,
+            "envelope_radius_m": 0.05,
+        },
+    })
+    assert res["state"] == "running", res
+
+    q_sim = [0.0, 0.45, 0.0, 1.15, 0.0, 0.60, 0.0]
+    target_base = np.array([0.32, 0.04, 0.28], dtype=np.float64)
+    now_ms = int(time.time() * 1000)
+
+    def _sync(t_ms: int):
+        ik._on_json_input(SimpleNamespace(data=json.dumps({"names": ARM_JOINTS, "values": q_sim, "stamp_ms": t_ms})))
+        pose_res = ik.dispatch("ik", {"action": "get_pose"})
+        armnavi.ingest_json({"arm": pose_res["arm"], "frame": pose_res["frame"], "pose": pose_res["pose"], "stamp_ms": t_ms}, now_ms=t_ms)
+        proj = cam_mod.base_to_pixel(target_base, armnavi._extrinsics, armnavi._intrinsics)
+        assert proj is not None
+        u_n, v_n, z_cam = proj[0] / 640.0, proj[1] / 480.0, proj[2]
+        with armnavi._obs_lock:
+            armnavi._depth_map = np.full((480, 640), z_cam, dtype=np.float32)
+            armnavi._depth_ms = t_ms
+        armnavi.ingest_json({
+            "objects": [{"name": "cup", "confidence": 0.94, "bbox_norm": [u_n - 0.05, v_n - 0.05, u_n + 0.05, v_n + 0.05]}],
+            "timestamp": t_ms / 1000.0,
+        }, now_ms=t_ms)
+
+    _sync(now_ms)
+    pick_res = armnavi.dispatch("armnavi", {"action": "pick", "target": "cup", "retreat_m": 0.05})
+    assert pick_res["state"] == "running" and pick_res["action"] == "pick"
+
+    seen_ops: list[str] = []
+    finished_acp = None
+    for tick in range(260):
+        now_ms = max(now_ms + 50, int(time.time() * 1000))
+        _sync(now_ms)
+        cmd, dec, completed_acp = armnavi._step_tick(now_ms=now_ms, dt=0.05)
+        if cmd is not None:
+            ik._on_json_input(SimpleNamespace(data=json.dumps(cmd)))
+            jcmd = ik.next_command()
+            assert jcmd is not None, f"IK rejected at tick {tick}: {ik._last_reject_reason}"
+            q_sim = list(jcmd["values"])
+        gcmd = armnavi.pop_pending_grasp_command()
+        if gcmd is not None:
+            seen_ops.append(gcmd["op"])
+            if gcmd["op"] == "prepare_grasp":
+                armnavi.ingest_json({
+                    "schema": "motus.grasp/1",
+                    "req_id": gcmd["req_id"],
+                    "op": "prepare_grasp",
+                    "status": "done",
+                    "side": "right",
+                    "align_and_insert": {"insert_depth_m": 0.04, "offset_tcp": [0.0, 0.0, 0.0], "refine_visual": False},
+                    "stamp_ms": now_ms,
+                })
+            elif gcmd["op"] == "grasp":
+                armnavi.ingest_json({
+                    "schema": "motus.grasp/1",
+                    "req_id": gcmd["req_id"],
+                    "op": "grasp",
+                    "status": "done",
+                    "side": "right",
+                    "held": True,
+                    "grasp_status": "held",
+                    "stamp_ms": now_ms,
+                })
+        if completed_acp is not None:
+            finished_acp = (dec, completed_acp)
+            break
+        assert dec.status != policy_mod.FAILED, dec.reason
+
+    assert seen_ops == ["prepare_grasp", "grasp"]
+    assert finished_acp is not None
+    assert finished_acp[0].status == policy_mod.ARRIVED
+    assert finished_acp[1][1] == "pick"
+    assert armnavi._last_pick_acp_meta["grasp"]["held"] is True
+
+    # Verify debug view renders cleanly with scene table + obstacle overlay
+    pytest.importorskip("cv2")
+    tbl = scene_mod.TableSurface(z_m=0.18, front_x_m=0.22, back_x_m=0.60, min_y_m=-0.3, max_y_m=0.3, inliers=100, confidence=0.9)
+    obs = scene_mod.ObstacleSphere(center=(0.35, -0.12, 0.26), radius_m=0.05, label="bottle")
+    frame = view_mod.render(
+        depth_m=np.full((480, 640), 0.80, dtype=np.float32),
+        rgb_jpeg=None,
+        decision=finished_acp[0],
+        track=armnavi._state.tracker.describe(),
+        profile_name="test_gripper",
+        box=(0.45, 0.45, 0.55, 0.55),
+        intrinsics=intr,
+        extrinsics=extr,
+        scene=scene_mod.SceneSnapshot(frame="base_link", table=tbl, obstacles=(obs,), stamp_ms=now_ms),
+    )
+    assert frame.shape == (480, 640, 3)
