@@ -67,6 +67,8 @@ DEFAULT_TOPIC = "/actucore/ik/cmd"
 DEFAULT_POSE_TOPIC = "/actucore/ik/eef_pose"
 DEFAULT_POSE_RATE_HZ = 5.0
 URDF_FETCH_TIMEOUT_S = 3.0
+# auto 模式下目标距离超过约半臂展（估计值 0.45 m）时优先自然快速的 MoveJ，中短距离优先精确直线 MoveL
+MOVEJ_AUTO_DIST_M = 0.45
 _ACP_TIMEOUT_S = 180
 _ACP_CALLBACK_TIMEOUT_S = 5.0
 _RESTART_ONLY_CONFIG_KEYS = frozenset({
@@ -191,11 +193,11 @@ def _resolve_arm_slices(descriptor: dict, arm_group: str) -> tuple[list[dict], s
         g = matched[0]
         selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), arm_group))
     elif groups:
-        # 留空时自动选中全部机械臂段（角度单位、非 advisory、自由度 >= 3，跳过夹爪和 2-DoF 头部）
+        # 留空时自动选中全部机械臂段（弧度单位、非 advisory、自由度 >= 3，跳过夹爪、2-DoF 头部与未换算的 deg 段）
         rad_groups = [
             g for g in groups
             if isinstance(g, dict)
-            and str(g.get("unit") or "").lower() in ("rad", "deg", "")
+            and str(g.get("unit") or "").lower() in ("rad", "")
             and not g.get("advisory")
         ]
         arm_groups = [g for g in rad_groups if int(g.get("count", 0)) >= 3]
@@ -564,7 +566,10 @@ class IKPlugin:
     # ── 生命周期 ─────────────────────────────────────────────────────────────
 
     def _fetch_urdf_from_topic(self, urdf_topic: str, timeout_s: float = URDF_FETCH_TIMEOUT_S) -> str:
-        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML。"""
+        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML。
+
+        Note: 仅在 `start` 阶段执行一次有界阻塞等待（默认 <= 3.0s，受 `_starting` 态覆盖）。
+        """
         if not urdf_topic or not urdf_topic.startswith("/") or self._executor is None:
             return ""
         from rclpy.node import Node
@@ -851,10 +856,22 @@ class IKPlugin:
         self._stop()
 
     def _interrupt(self, args: dict | None = None) -> dict:
-        target_arm = str((args or {}).get("arm") or "").strip()
+        raw_arm = str((args or {}).get("arm") or "").strip()
         acp_to_fail: list[tuple[str, dict]] = []
         with self._lock:
-            if target_arm and target_arm in self._solvers:
+            target_arm = ""
+            if raw_arm:
+                if raw_arm in self._solvers:
+                    target_arm = raw_arm
+                else:
+                    aliased = self._match_arm_alias(raw_arm, list(self._solvers))
+                    if aliased is not None:
+                        target_arm = aliased
+                    else:
+                        return self._error(
+                            f"未知的臂段 {raw_arm!r}（请使用下游 descriptor.groups[].name 声明的标准臂名：{list(self._solvers)}）"
+                        )
+            if target_arm:
                 self._queues.pop(target_arm, None)
                 self._queue_indices.pop(target_arm, None)
                 self._last_sent_arm.pop(target_arm, None)
@@ -1255,24 +1272,31 @@ class IKPlugin:
             for n, v in extra_joints.items():
                 base_jmap[str(n)] = float(v)
 
-        stride = max(1, max_len // 60)
-        indices = list(range(0, max_len, stride))
-        if indices[-1] != max_len - 1:
-            indices.append(max_len - 1)
+        # 逐帧检查同步多臂全轨迹，不抽帧跳过（防止瞬时双臂互碰漏检）
+        def _iter_jmaps():
+            for idx in range(max_len):
+                jmap = dict(base_jmap)
+                for _, (solver, traj) in arm_plans.items():
+                    if not traj:
+                        continue
+                    q = traj[min(idx, len(traj) - 1)]
+                    for n, v in zip(solver.joint_names, q):
+                        jmap[n] = float(v)
+                yield idx, jmap
 
+        return self._evaluate_collision_stream(_iter_jmaps(), prefix="同步双臂轨迹")
+
+    def _evaluate_collision_stream(self, step_jmaps, *, prefix: str = "") -> tuple[bool, float, str]:
+        """逐帧执行自碰撞检测：若起点已在安全余量内，允许不加深穿透且终点完全脱离余量（end_clear >= 0）的脱困轨迹。"""
+        checker = self._collision_checker
+        if checker is None:
+            return True, math.inf, ""
         min_clear = math.inf
-        start_clear = None
+        start_clear: float | None = None
         escaped = False
         end_clear = math.inf
-        for pos_i, idx in enumerate(indices):
-            jmap = dict(base_jmap)
-            for _, (solver, traj) in arm_plans.items():
-                if not traj:
-                    continue
-                q = traj[min(idx, len(traj) - 1)]
-                for n, v in zip(solver.joint_names, q):
-                    jmap[n] = float(v)
-            res = self._collision_checker.check(jmap)
+        for pos_i, (step_idx, jmap) in enumerate(step_jmaps):
+            res = checker.check(jmap)
             c = res.min_clearance_m
             if c < min_clear:
                 min_clear = c
@@ -1285,12 +1309,12 @@ class IKPlugin:
             if not res.colliding:
                 escaped = True
                 continue
-            # 起点已在安全余量内（如重力下垂/转头导致第 0 步余量 -4mm）：允许不加深穿透的逃逸轨迹，禁止继续顶入或脱离后再撞
-            if start_clear is not None and start_clear < 0.0 and not escaped and c >= start_clear - 0.002:
+            # 起点已在安全余量内（如重力下垂/转头轻擦）：允许非加深穿透的脱困过程，但禁止继续顶入或脱离后再撞
+            if start_clear is not None and start_clear < 0.0 and not escaped and c >= start_clear:
                 continue
-            return False, c, f"同步双臂轨迹第 {idx} 步{res.reason}"
-        if start_clear is not None and start_clear < 0.0 and not (end_clear >= 0.0 or end_clear > start_clear + 0.002):
-            return False, end_clear, f"同步双臂轨迹未能脱离初始自碰撞余量（终点余量 {end_clear * 1000:.1f} mm）"
+            return False, c, f"{prefix}第 {step_idx} 步{res.reason}"
+        if start_clear is not None and start_clear < 0.0 and end_clear < 0.0:
+            return False, end_clear, f"{prefix}轨迹未能脱离初始自碰撞余量（终点余量 {end_clear * 1000:.1f} mm）"
         return True, min_clear, ""
 
     @staticmethod
@@ -1359,8 +1383,19 @@ class IKPlugin:
         )
         init_vel = self._current_arm_velocity(arm_name, solver.dof)
 
+        def _validate_plan(seq):
+            if not seq.ok:
+                return None, seq.reason
+            if check_single_collision:
+                col_ok, _, col_reason = self._check_trajectory_collision(
+                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
+                )
+                if not col_ok:
+                    return None, col_reason
+            return seq, ""
+
         def _try_linear():
-            seq = solve_point_path(
+            return _validate_plan(solve_point_path(
                 solver, pose, seed,
                 max_pos_step=max_pos_step,
                 max_rot_step=max_rot_step,
@@ -1372,19 +1407,10 @@ class IKPlugin:
                 collision_checker=col_checker,
                 collision_joint_map=col_jmap,
                 initial_velocity=init_vel,
-            )
-            if not seq.ok:
-                return None, seq.reason
-            if check_single_collision:
-                col_ok, _, col_reason = self._check_trajectory_collision(
-                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
-                )
-                if not col_ok:
-                    return None, col_reason
-            return seq, ""
+            ))
 
         def _try_joint():
-            seq = solve_joint_space_point(
+            return _validate_plan(solve_joint_space_point(
                 solver, pose, seed,
                 rate_hz=self._rate_hz,
                 max_velocity=max_vel,
@@ -1393,16 +1419,7 @@ class IKPlugin:
                 collision_checker=col_checker,
                 collision_joint_map=col_jmap,
                 initial_velocity=init_vel,
-            )
-            if not seq.ok:
-                return None, seq.reason
-            if check_single_collision:
-                col_ok, _, col_reason = self._check_trajectory_collision(
-                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
-                )
-                if not col_ok:
-                    return None, col_reason
-            return seq, ""
+            ))
 
         if mode_key == "linear":
             seq, err = _try_linear()
@@ -1411,8 +1428,8 @@ class IKPlugin:
             seq, err = _try_joint()
             return seq, "joint", err
 
-        # auto: 大跨度到位（> 0.45m，如从垂臂抬到胸前/高举）优先自然快速的 MoveJ，
-        # 中短距离（<= 0.45m）优先精确直线 MoveL，遇奇异或自碰自动互为回退。
+        # auto: 大跨度到位（> MOVEJ_AUTO_DIST_M，如从垂臂抬到胸前/高举）优先自然快速的 MoveJ，
+        # 中短距离优先精确直线 MoveL，遇奇异或自碰自动互为回退。
         dist_m = 0.0
         if isinstance(pose, (list, tuple)) and len(pose) >= 3:
             try:
@@ -1425,7 +1442,7 @@ class IKPlugin:
             except (KinematicsError, TypeError, ValueError):
                 dist_m = 0.0
 
-        if dist_m > 0.45:
+        if dist_m > MOVEJ_AUTO_DIST_M:
             seq_j, jnt_err = _try_joint()
             if seq_j is not None:
                 return seq_j, "joint", ""
@@ -1547,7 +1564,8 @@ class IKPlugin:
             init_vel = self._current_arm_velocity(arm_name, solver.dof)
 
             used_mode = "linear"
-            if is_arc:
+            if is_arc or (is_sequence and isinstance(target_spec, dict)):
+                # 支持 move_arc.arms 以及 execute_sequence.arms 混合传参（某臂传圆弧字典、另臂传折线列表）
                 if not isinstance(target_spec, dict):
                     return self._error(f"arms[{raw_arm!r}] 必须为圆弧参数字典（center+radius 或 via+target）")
                 arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
@@ -1570,28 +1588,7 @@ class IKPlugin:
                 )
                 used_mode = "arc"
             elif is_sequence:
-                if isinstance(target_spec, dict):
-                    # 允许 execute_sequence.arms 混合传参：某臂传圆弧字典、另臂传折线列表，实现异构双臂同起同落
-                    arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
-                    if arc_err or not arc_pts:
-                        return self._error(f"{arm_name} 圆弧参数无效：{arc_err}")
-                    seq = solve_sequence(
-                        solver,
-                        arc_pts,
-                        seed,
-                        max_pos_step=max_pos_step,
-                        max_rot_step=max_rot_step,
-                        max_joint_jump=max_joint_jump,
-                        rate_hz=self._rate_hz,
-                        max_velocity=scaled_vel,
-                        extra_joints=extra,
-                        connect_from_current=True,
-                        collision_checker=col_checker,
-                        collision_joint_map=col_jmap,
-                        initial_velocity=init_vel,
-                    )
-                    used_mode = "arc"
-                elif isinstance(target_spec, list) and target_spec:
+                if isinstance(target_spec, list) and target_spec:
                     seq = solve_sequence(
                         solver,
                         target_spec,
@@ -1737,35 +1734,13 @@ class IKPlugin:
         extra_joints: dict[str, float] | None = None,
     ) -> tuple[bool, float, str]:
         """对整条关节轨迹逐帧做自碰撞检测。返回 (ok, min_clearance_m, reason)。"""
-        checker = self._collision_checker
-        if checker is None or not trajectory:
+        if self._collision_checker is None or not trajectory:
             return True, math.inf, ""
-        min_clear = math.inf
-        start_clear = None
-        escaped = False
-        end_clear = math.inf
-        for step_idx, q in enumerate(trajectory):
-            jmap = self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints)
-            col = checker.check(jmap)
-            c = col.min_clearance_m
-            if c < min_clear:
-                min_clear = c
-            end_clear = c
-            if step_idx == 0:
-                start_clear = c
-                if not col.colliding:
-                    escaped = True
-                continue
-            if not col.colliding:
-                escaped = True
-                continue
-            # 起点已在安全余量内（如重力下垂/转头导致第 0 步轻擦）：允许不加深穿透且向安全区退出的逃逸动作，避免死锁
-            if start_clear is not None and start_clear < 0.0 and not escaped and c >= start_clear - 0.002:
-                continue
-            return False, c, f"第 {step_idx} 步{col.reason}"
-        if start_clear is not None and start_clear < 0.0 and not (end_clear >= 0.0 or end_clear > start_clear + 0.002):
-            return False, end_clear, f"轨迹未能脱离初始自碰撞余量（终点余量 {end_clear * 1000:.1f} mm）"
-        return True, min_clear, ""
+        step_jmaps = (
+            (step_idx, self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints))
+            for step_idx, q in enumerate(trajectory)
+        )
+        return self._evaluate_collision_stream(step_jmaps)
 
     def _move_to_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
@@ -2319,7 +2294,9 @@ class IKPlugin:
                         self._reject_count += 1
                         self._last_reject_reason = str(exc)
                     return
-                stamp_ms = _parse_obs_stamp(payload.get("obs_stamp_ms") or payload.get("stamp_ms"))
+                stamp_ms = _parse_obs_stamp(
+                    payload.get("obs_stamp_ms") or payload.get("stamp_ms") or payload.get("timestamp_ms")
+                )
                 if stamp_ms <= 0:
                     with self._lock:
                         self._reject_count += 1
@@ -2386,7 +2363,9 @@ class IKPlugin:
                 aligned = [name_map[n] for n in target_names]
             else:
                 aligned = list(name_map.values())
-            stamp_ms = _parse_obs_stamp(payload.get("stamp_ms") or payload.get("obs_stamp_ms"))
+            stamp_ms = _parse_obs_stamp(
+                payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
+            )
             if stamp_ms <= 0:
                 with self._lock:
                     self._reject_count += 1
@@ -2408,7 +2387,9 @@ class IKPlugin:
                 return
             if not all(math.isfinite(v) for v in parsed):
                 return
-            stamp_ms = _parse_obs_stamp(payload.get("stamp_ms") or payload.get("obs_stamp_ms"))
+            stamp_ms = _parse_obs_stamp(
+                payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
+            )
             if stamp_ms <= 0:
                 with self._lock:
                     self._reject_count += 1
@@ -2454,6 +2435,23 @@ class IKPlugin:
                 if has_pending:
                     self._reject_count += 1
                     self._last_reject_reason = "缺少实时关节状态（sensor/skeleton），拒绝下发未观测的关节指令"
+            return None
+
+        now_ms = int(time.time() * 1000)
+        max_obs_age_ms = int((self._descriptor.get("rate") or {}).get("max_obs_age_ms") or 0)
+        if max_obs_age_ms > 0 and (now_ms - live_obs_ms) > max_obs_age_ms:
+            acp_stale: list[tuple[str, dict]] = []
+            with self._lock:
+                if self._queues:
+                    self._queues.clear()
+                    self._queue_indices.clear()
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        f"实时关节状态过期（age={now_ms - live_obs_ms}ms > max_obs_age_ms={max_obs_age_ms}ms），fail-closed 停止下发"
+                    )
+                    acp_stale = self._drain_acp_actions_locked(reason="stale_joint_state")
+            for aid, res in acp_stale:
+                self._fire_acp_async(aid, "failed", res)
             return None
 
         arm_updates: dict[str, tuple[float, ...]] = {}

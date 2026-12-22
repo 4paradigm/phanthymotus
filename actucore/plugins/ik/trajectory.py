@@ -33,6 +33,8 @@ DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变�
 DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定
 DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长，消除极短轨迹的机械冲击
 DEFAULT_SMOOTH_PASSES = 2         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
+# 起手到序列首点距离超过此估计阈值（约半臂展）时，首段改用 MoveJ 自然过渡，避免长直线 MoveL 折肘擦身
+APPROACH_MOVEJ_DIST_M = 0.35
 
 
 @dataclass(frozen=True)
@@ -268,7 +270,7 @@ def solve_sequence(
             + (current_pose[1] - wp0[1]) ** 2
             + (current_pose[2] - wp0[2]) ** 2
         )
-        if approach_dist > 0.35 and len(validated) > 1:
+        if approach_dist > APPROACH_MOVEJ_DIST_M and len(validated) > 1:
             # 起手到序列首点跨度较大（如垂臂直接起手画图）：首段改用 MoveJ 双种子择优自然抬到首点，
             # 避免长达 1m 的直线 MoveL 折肘擦腰/腿，到达首点后再严格按 2cm 笛卡尔直线绘制后续图形。
             approach = solve_joint_space_point(

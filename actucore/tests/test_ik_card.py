@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import types
 
 import pytest
 
 from plugins.ik import IKPlugin
 from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
+
+
+def _now_ms(offset_ms: int = 0) -> int:
+    return int(time.time() * 1000) + offset_ms
 
 
 def _single_arm_descriptor(expected_hz: float = 30.0) -> dict:
@@ -138,7 +143,7 @@ def test_move_to_and_execute_sequence_fail_closed_before_enqueue():
     q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q0,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     p0 = list(card._solver.forward(q0))
     unreachable = [p0[0] + 5.0, p0[1], p0[2]]
@@ -171,7 +176,7 @@ def test_move_to_and_execute_sequence_emit_motus_control_v1():
     # 注入 state/joint 观测后再执行 move_to
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q0,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     res_move = card.dispatch("ik", {"action": "move_to", "pose": p1})
     assert res_move["ok"] is True
@@ -213,7 +218,7 @@ def test_multigroup_servo_preserves_non_ik_joints():
     full_state = q_arm_l + [0.75] + q_arm_r + [0.25]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": full_state,
-        "stamp_ms": 1700000000100,
+        "stamp_ms": _now_ms(),
     })))
 
     p0 = list(card._solver.forward(q_arm_l))
@@ -238,7 +243,8 @@ def test_streaming_eef_input_and_fail_closed_silence():
     })
     q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
     p0 = list(card._solver.forward(q0))
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": 1000})))
+    t0 = _now_ms(-50)
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": t0})))
 
     # 正常流式 eef_pose
     p1 = [p0[0] + 0.02, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
@@ -246,12 +252,12 @@ def test_streaming_eef_input_and_fail_closed_silence():
         "schema": "motus.control/1",
         "mode": "eef_pose",
         "values": p1,
-        "obs_stamp_ms": 1020,
+        "obs_stamp_ms": t0 + 20,
     })))
     cmd = card.next_command()
     assert cmd is not None
     # 流式模式取 min(eef_ms, joint_ms)，不隐藏陈旧关节观测
-    assert cmd["obs_stamp_ms"] == 1000
+    assert cmd["obs_stamp_ms"] == t0
 
     # 不可达流式 eef_pose → 静默不发并记入 reject_count
     bad = [p0[0] + 5.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
@@ -259,7 +265,7 @@ def test_streaming_eef_input_and_fail_closed_silence():
         "schema": "motus.control/1",
         "mode": "eef_pose",
         "values": bad,
-        "obs_stamp_ms": 1050,
+        "obs_stamp_ms": t0 + 40,
     })))
     assert card.next_command() is None
     info = card.dispatch("ik", {"action": "info"})
@@ -484,7 +490,7 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
 
     # 注入 14 维实时状态，验证 get_pose 一次返回左右双臂
     q_state = [0.1, 0.2, 0.0, -0.8, 0.0, 0.3, 0.0, 0.1, -0.2, 0.0, -0.8, 0.0, 0.3, 0.0]
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": 3000})))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     gp = card.dispatch("ik", {"action": "get_pose"})
     assert gp["ok"] is True
     assert set(gp["arms"]) == {"arm_l", "arm_r"}
@@ -585,7 +591,7 @@ def test_move_to_is_always_non_blocking_and_has_no_wait_param():
     q_state = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q_state,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     p0 = card._solver.forward(q_state)
     target = [p0[0] + 0.04, p0[1], p0[2]]
@@ -611,7 +617,7 @@ def test_preempting_move_to_uses_active_command_seed():
     q_state = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q_state,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     p0 = card._solver.forward(q_state)
 
@@ -902,10 +908,11 @@ def test_queued_command_preserves_live_obs_stamp_and_back_to_back_seed_continuit
         "input_topic": "/robot/state/joints",
     })["state"] == "running"
     q0 = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
+    obs_ts = _now_ms(-30)
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "names": ARM_JOINTS,
         "positions": q0,
-        "stamp_ms": 1700000123456,
+        "stamp_ms": obs_ts,
     })))
 
     # 1. 队列下发的 obs_stamp_ms 必须反映真实关节观测时间戳，不能伪造为 now_ms
@@ -916,7 +923,7 @@ def test_queued_command_preserves_live_obs_stamp_and_back_to_back_seed_continuit
         cmd = card.next_command()
         if cmd is None:
             break
-        assert cmd["obs_stamp_ms"] == 1700000123456
+        assert cmd["obs_stamp_ms"] == obs_ts
         last_cmd = cmd
     assert last_cmd is not None
 
@@ -1098,7 +1105,7 @@ def test_x_completion_non_blocking_acp_callbacks():
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "names": ARM_JOINTS,
         "positions": [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0],
-        "stamp_ms": 1700000005000,
+        "stamp_ms": _now_ms(),
     })))
 
     # 1. 正常播完触发 completed
@@ -1153,14 +1160,15 @@ def test_fail_closed_without_live_joint_state_never_fabricates_obs_stamp_or_join
     assert card._reject_count >= 1
 
     # 注入真实关节观测后，恢复下发且 obs_stamp_ms 严格等于实测时间戳
+    live_ts = _now_ms(-25)
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "names": ARM_JOINTS,
         "positions": seed,
-        "stamp_ms": 1700000099999,
+        "stamp_ms": live_ts,
     })))
     cmd = card.next_command()
     assert cmd is not None
-    assert cmd["obs_stamp_ms"] == 1700000099999
+    assert cmd["obs_stamp_ms"] == live_ts
 
 
 def test_config_rejects_restart_only_keys_while_running():
@@ -1225,3 +1233,144 @@ def test_on_json_input_strict_eef_schema_and_missing_joint_diagnostics():
         "values": [0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
     })))
     assert card._stream_eef_pose is None
+
+
+def test_multi_arm_collision_checks_every_frame_without_striding():
+    """多臂长轨迹（>120 帧）逐帧预检，中间单帧碰撞不可被抽帧跳过。"""
+    card = _make_card()
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+
+    visited = []
+
+    class _PinpointChecker:
+        def check(self, jmap):
+            step = int(round(jmap["j1"] * 1000))
+            visited.append(step)
+            if step == 73:
+                return types.SimpleNamespace(colliding=True, min_clearance_m=-0.015, reason="第73帧互碰")
+            return types.SimpleNamespace(colliding=False, min_clearance_m=0.05, reason="")
+
+    card._collision_checker = _PinpointChecker()
+    traj = tuple((i / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for i in range(180))
+    ok, _, reason = card._check_multi_trajectory_collision({"arm_l": (card._solver, traj)})
+    assert ok is False
+    assert "73" in reason
+    assert len(visited) == 74  # checked 0..73 continuously with zero striding
+
+
+def test_interrupt_with_arm_alias_preserves_other_arm_queue_and_acp():
+    """interrupt 传入别名（如 left）只停左臂，不得误停右臂队列与右臂 ACP。"""
+    import threading
+
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_alias">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.5] * 6,
+            "upper": [2.5] * 6,
+            "max_velocity": [1.5] * 6,
+        },
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+        "rate": {"expected_hz": 30.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "force_torque": None,
+    }
+    card = IKPlugin({"urdf_xml": dual_urdf, "self_collision_check": False}, executor=None)
+    events: list[tuple[str, str, dict]] = []
+    ev = threading.Event()
+
+    def _capture(aid, status, result):
+        events.append((aid, status, result))
+        ev.set()
+
+    card._post_acp = _capture
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.0] * 6,
+        "stamp_ms": _now_ms(),
+    })))
+
+    res_l = card.dispatch("ik", {"action": "move_joints", "arm": "arm_l", "deltas_deg": {"l1": 15.0}})
+    res_r = card.dispatch("ik", {"action": "move_joints", "arm": "arm_r", "deltas_deg": {"r1": 15.0}})
+    assert res_l["ok"] and res_r["ok"]
+
+    # 传入别名 "left" 只停 arm_l，arm_r 队列和 ACP 必须完好保留
+    ev.clear()
+    int_res = card.dispatch("ik", {"action": "interrupt", "arm": "left"})
+    assert int_res["interrupted"] is True
+    assert ev.wait(timeout=2.0)
+    assert events[-1][0] == res_l["action_id"] and events[-1][1] == "failed"
+    assert "arm_l" not in card._queues
+    assert "arm_r" in card._queues
+    assert res_r["action_id"] in card._acp_actions
+
+
+def test_stale_joint_state_aborts_queue_and_fails_acp():
+    """关节观测超过 max_obs_age_ms 时，必须停止消耗队列并回报 ACP failed(stale_joint_state)。"""
+    import threading
+
+    card = _make_card()
+    events: list[tuple[str, str, dict]] = []
+    ev = threading.Event()
+
+    def _capture(aid, status, result):
+        events.append((aid, status, result))
+        ev.set()
+
+    card._post_acp = _capture
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0],
+        "stamp_ms": _now_ms(),
+    })))
+    res = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 10.0}})
+    assert res["ok"] is True
+
+    # 模拟上游 joints 卡片停流（观测时间戳距今 5 秒，远超 max_obs_age_ms=300ms）
+    card._joint_state_ms = _now_ms(-5000)
+    ev.clear()
+    assert card.next_command() is None
+    assert ev.wait(timeout=2.0)
+    assert events[-1][0] == res["action_id"]
+    assert events[-1][1] == "failed"
+    assert events[-1][2]["reason"] == "stale_joint_state"
+    assert not card._queues
