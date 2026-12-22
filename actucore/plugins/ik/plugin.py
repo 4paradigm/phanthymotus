@@ -391,7 +391,7 @@ class IKPlugin:
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm", "arms", "wait"],
-                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完返回，+X前/+Y左/-Y右/+Z上）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值，勿手算密集点；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
+                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完并返回 end_pose）；ROS REP-103 坐标系 +X前/-X后、+Y左/-Y右、+Z上/-Z下，身前画图/摆动应在 Y-Z 平面（固定 x，变化 y 左右和 z 上下，勿把 x 当左右）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -1161,7 +1161,12 @@ class IKPlugin:
                     "max_joint_step_rad": seq.max_joint_step_rad,
                 }
             planned[arm_name] = (solver, seq.trajectory)
+            end_xyz = [
+                round(float(v), 4)
+                for v in solver.forward(seq.trajectory[-1], extra_joints=extra)[:3]
+            ] if seq.trajectory else []
             arm_summaries[arm_name] = {
+                "end_pose": end_xyz,
                 "steps": len(seq.trajectory),
                 "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
                 "max_position_error_m": seq.max_position_error_m,
@@ -1295,12 +1300,17 @@ class IKPlugin:
         wait_meta = self._enqueue_and_maybe_wait(
             arm_name, seq.trajectory, wait=bool(args.get("wait", True))
         )
+        end_xyz = [
+            round(float(v), 4)
+            for v in solver.forward(seq.trajectory[-1], extra_joints=args.get("extra_joints"))[:3]
+        ] if seq.trajectory else []
         return {
             "ok": True,
             "arm": arm_name,
             "accepted": True,
             "self_collision": False,
             **wait_meta,
+            "end_pose": end_xyz,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
@@ -1379,6 +1389,10 @@ class IKPlugin:
         wait_meta = self._enqueue_and_maybe_wait(
             arm_name, seq.trajectory, wait=bool(args.get("wait", True))
         )
+        end_xyz = [
+            round(float(v), 4)
+            for v in solver.forward(seq.trajectory[-1], extra_joints=extra)[:3]
+        ] if seq.trajectory else []
         return {
             "ok": True,
             "arm": arm_name,
@@ -1386,6 +1400,7 @@ class IKPlugin:
             "self_collision": False,
             **wait_meta,
             "target_pose": target_pose,
+            "end_pose": end_xyz,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
@@ -1447,11 +1462,16 @@ class IKPlugin:
         wait_meta = self._enqueue_and_maybe_wait(
             arm_name, seq.trajectory, wait=bool(args.get("wait", True))
         )
+        end_xyz = [
+            round(float(v), 4)
+            for v in solver.forward(seq.trajectory[-1], extra_joints=args.get("extra_joints"))[:3]
+        ] if seq.trajectory else []
         return {
             "ok": True,
             "arm": arm_name,
             "accepted": True,
             **wait_meta,
+            "end_pose": end_xyz,
             "steps": len(seq.trajectory),
             "duration_s": round(len(seq.trajectory) / self._rate_hz, 3),
             "max_position_error_m": seq.max_position_error_m,
