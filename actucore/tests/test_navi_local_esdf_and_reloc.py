@@ -68,3 +68,38 @@ def test_active_head_pan_scan_sweeps_level_during_relocalization_and_reverses():
     )
     assert h2.mode == "scan"
     assert h2.values is not None and h2.values[5] < -0.1
+
+
+def test_mppi_curves_smoothly_around_front_obstacle_and_returns_none_on_dead_end():
+    esdf = LocalEsdf(decay_s=2.5)
+    # Centered obstacle 0.75 m ahead with open space on both sides.
+    ys = np.linspace(-0.18, 0.18, 8)
+    pts = np.column_stack((np.full_like(ys, 0.75), ys))
+    esdf.update(pts, now_s=1.0)
+    cmd1 = esdf.mppi_step(
+        goal_dist_m=2.0, goal_yaw_rad=0.0,
+        vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
+        prev_vx=0.25, prev_wz=0.0,
+    )
+    assert cmd1 is not None
+    vx1, wz1 = cmd1
+    assert vx1 > 0.08
+    assert abs(wz1) > 0.15  # actively curves around centered obstacle
+
+    # Consecutive warm-started tick preserves consistent steering direction (no oscillation).
+    cmd2 = esdf.mppi_step(
+        goal_dist_m=1.9, goal_yaw_rad=0.0,
+        vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
+        prev_vx=vx1, prev_wz=wz1,
+    )
+    assert cmd2 is not None
+    assert (cmd2[1] > 0) == (wz1 > 0)
+
+    # Full dead-end wall across [-1.5, 1.5] at x=0.40 m -> returns None cleanly.
+    esdf_wall = LocalEsdf(decay_s=2.5)
+    wall_y = np.linspace(-1.4, 1.4, 60)
+    esdf_wall.update(np.column_stack((np.full_like(wall_y, 0.40), wall_y)), now_s=1.0)
+    assert esdf_wall.mppi_step(
+        goal_dist_m=2.0, goal_yaw_rad=0.0,
+        vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
+    ) is None

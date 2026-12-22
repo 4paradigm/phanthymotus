@@ -47,6 +47,7 @@ class SavedNavigationNode(Node):
         self._generation = 0
         self._miss_streak = 0
         self._latest_rgb = None
+        self._has_rgb_sub = False
         self._last_localized_pose = None
         self._last_localized_anchor = None
         self._last_diag = {}
@@ -92,6 +93,7 @@ class SavedNavigationNode(Node):
             try:
                 from sensor_msgs.msg import CompressedImage
                 self.create_subscription(CompressedImage, rgb_topic, self._rgb, _QOS)
+                self._has_rgb_sub = True
             except Exception:
                 pass
 
@@ -370,12 +372,98 @@ class SavedNavigationNode(Node):
                           pose_age_ms=max(0, int(round(age_odom * 1000))),
                           match_age_ms=max(0, int(round(age_scan * 1000))))
 
+    def _on_native_localized(self, stamp_ns, map_from_body, odom_at_match, received_mono, diag):
+        with self._condition:
+            if self._inactive() or self._latest is None:
+                return
+            prev_state = self._status.get('state')
+            prev_anchor = self._anchor
+            self._miss_streak = 0
+            self._last_diag = dict(diag)
+            self._anchor = (stamp_ns, map_from_body, odom_at_match, received_mono)
+            self._last_localized_pose = (time.monotonic(), map_from_body.copy())
+            self._last_localized_anchor = (stamp_ns, map_from_body.copy(), odom_at_match.copy(), time.monotonic())
+            self._publish_current()
+            if prev_state != 'localized' and self._status.get('state') == 'localized':
+                log.info('[saved_nav] native RTAB-Map localized: loop=%s prox=%s inliers=%s xy=(%.2f,%.2f)',
+                         diag.get('loop_closure_id'), diag.get('proximity_detection_id'),
+                         diag.get('visual_inliers'), float(map_from_body[0, 3]), float(map_from_body[1, 3]))
+            elif prev_anchor is not None:
+                shift = float(np.linalg.norm(map_from_body[:2, 3] - prev_anchor[1][:2, 3]))
+                if shift >= 0.15:
+                    log.info('[saved_nav] native RTAB-Map corrected pose by %.2fm (loop=%s prox=%s inliers=%s)',
+                             shift, diag.get('loop_closure_id'), diag.get('proximity_detection_id'),
+                             diag.get('visual_inliers'))
+
+    def _on_native_info(self, stamp_ns, diag):
+        with self._condition:
+            if self._inactive():
+                return
+            self._last_diag = dict(diag)
+            if self._status.get('state') != 'localized':
+                now_log = time.monotonic()
+                if now_log - self._last_diag_log >= 3.0:
+                    self._last_diag_log = now_log
+                    log.info('[saved_nav] %s (native RTAB-Map): %s', self._status.get('state'), diag)
+
     def _run(self):
         matcher = None
+        native_loc = None
         try:
-            from .pointcloud_slam_navigation import SavedMapNavigation, SubprocessSavedMapNavigation
+            from .pointcloud_slam_navigation import SavedMapNavigation, SubprocessSavedMapNavigation, _grid
+            from .pointcloud_slam_rtabmap_loc import RtabmapNativeLocalizer, native_localization_available
             ident = self._identity
             database = navigation_database(self._root, ident['map_id'], ident['revision'], ident['segment_id'])
+
+            # Prefer native C++ RTAB-Map localization mode (BoW Bayes filter + 3D-2D PnP + ICP)
+            # whenever the pinned runtime binary is available; fall back to local matcher otherwise.
+            if native_localization_available() and getattr(SavedMapNavigation, '_supports_subprocess', False):
+                try:
+                    grid = _grid(database, stop_event=self._stop_event)
+                    if grid['width'] * grid['height'] > 16 * 1024 * 1024:
+                        raise ValueError('navigation grid exceeds 16 million cells')
+                    packed = base64.b64encode(zlib.compress(grid['data'].astype('int8').tobytes())).decode('ascii')
+                    with self._condition:
+                        if self._inactive():
+                            return
+                        self._grid = dict(width=grid['width'], height=grid['height'],
+                                          resolution_m=grid['resolution'],
+                                          origin=dict(x=grid['origin_x'], y=grid['origin_y'], yaw=0.),
+                                          cells=packed)
+                        self._publish_grid()
+                    native_loc = RtabmapNativeLocalizer(
+                        self, database, camera_info=getattr(self, '_camera', None),
+                        has_rgb=self._has_rgb_sub,
+                        on_localized=self._on_native_localized,
+                        on_info=self._on_native_info,
+                    )
+                    if native_loc.start(stop_event=self._stop_event):
+                        generation = self._generation
+                        while True:
+                            with self._condition:
+                                self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                                if self._inactive():
+                                    return
+                                item, self._pending = self._pending, None
+                                now_mono = time.monotonic()
+                                rgb_bytes = (self._latest_rgb[1] if (self._latest_rgb is not None
+                                             and now_mono - self._latest_rgb[0] <= 1.5) else None)
+                            epoch, stamp, points, matrix, odom, received, _, _ = item
+                            if generation != epoch:
+                                native_loc.reset_odom_cache()
+                                generation = epoch
+                            if not native_loc.is_alive():
+                                raise RuntimeError('native RTAB-Map localizer exited unexpectedly')
+                            native_loc.submit(stamp, points, matrix, odom,
+                                              received_mono=received, rgb_bytes=rgb_bytes)
+                    else:
+                        return
+                except Exception as exc:
+                    log.warning('[saved_nav] native RTAB-Map localizer unavailable (%s); falling back to local matcher', exc)
+                    if native_loc is not None:
+                        native_loc.close()
+                        native_loc = None
+
             if getattr(SavedMapNavigation, '_supports_subprocess', False):
                 matcher = SubprocessSavedMapNavigation(database, stop_event=self._stop_event)
             elif getattr(SavedMapNavigation, '_accepts_stop_event', False):
@@ -484,6 +572,8 @@ class SavedNavigationNode(Node):
                     self._anchor = None
                     self._pose_status('lost', 0, reason=str(error))
         finally:
+            if native_loc is not None:
+                native_loc.close()
             if matcher is not None and hasattr(matcher, 'close'):
                 matcher.close()
 

@@ -1588,19 +1588,35 @@ class NaviPlugin:
             # A missing mount or another local safety veto must brake the
             # previous packet on this tick too.
             decision.values = stop
-        elif any(decision.values):
-            # When an obstacle is within 1.4 m in the rolling local ESDF during
-            # normal forward approach (and policy did not brake), let the vectorized
-            # curvature-regulated arc planner smoothly curve around it in advance.
-            if (decision.status == policy_mod.APPROACHING
-                    and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
-                    and not self._state.reactive.front_blocked
-                    and distance > 0.45 and abs(yaw_err) <= math.radians(75)
-                    and decision.place_body_points is not None and len(decision.place_body_points) > 0
-                    and float(esdf_grid[:, esdf_grid.shape[1] // 2:].min()) < 1.35):
-                arc = route.local_esdf.best_smooth_arc(
+        else:
+            # Unified MPPI continuous obstacle avoidance over the rolling local ESDF:
+            # engages both during normal forward approach when an obstacle is within
+            # 1.35 m AND when reactive front-braking fired despite side clearance,
+            # replacing abrupt stop-then-turn state flips with smooth curving motion.
+            front_brake_avoidable = (
+                decision.status == policy_mod.AVOIDING
+                and self._state.reactive.front_blocked
+                and not any(decision.values)
+                and distance > 0.45
+                and abs(yaw_err) <= math.radians(85)
+                and decision.place_body_points is not None and len(decision.place_body_points) > 0
+            )
+            forward_near_obs = (
+                decision.status == policy_mod.APPROACHING
+                and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
+                and not self._state.reactive.front_blocked
+                and distance > 0.45 and abs(yaw_err) <= math.radians(75)
+                and decision.place_body_points is not None and len(decision.place_body_points) > 0
+                and float(esdf_grid[:, esdf_grid.shape[1] // 2:].min()) < 1.35
+            )
+            if forward_near_obs or front_brake_avoidable:
+                mppi_vx_max = (
+                    min(self._config.vx_max, float(decision.values[0]))
+                    if forward_near_obs else self._config.vx_max * 0.75
+                )
+                mppi_cmd = route.local_esdf.mppi_step(
                     distance, yaw_err,
-                    vx_max=min(self._config.vx_max, float(decision.values[0])),
+                    vx_max=mppi_vx_max,
                     wz_max=self._config.wz_max,
                     floor_vx=self._config.floor_vx,
                     floor_wz_moving=self._config.floor_wz_moving,
@@ -1609,8 +1625,13 @@ class NaviPlugin:
                     prev_vx=float(self._published_twist[0]),
                     prev_wz=float(self._published_twist[2]),
                 )
-                if arc is not None and clear_live((arc[0], 0.0, arc[1])):
-                    decision.values[0], decision.values[5] = arc[0], arc[1]
+                if mppi_cmd is not None and clear_live((mppi_cmd[0], 0.0, mppi_cmd[1])):
+                    if front_brake_avoidable:
+                        decision.values = [0.] * ACTION_DIM
+                        decision.status = policy_mod.APPROACHING
+                        decision.reason = "局部 MPPI 平滑绕障"
+                    decision.values[0], decision.values[5] = mppi_cmd[0], mppi_cmd[1]
+        if decision.publishes and any(decision.values):
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
             # from being silently zeroed out, and prevent chattering around 0 deg.
