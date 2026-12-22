@@ -253,6 +253,7 @@ class IKPlugin:
         # 实时观测（由 ROS 订阅回调更新）
         self._joint_state: list[float] | None = None
         self._joint_state_ms = 0
+        self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_ms = 0
         self._stream_eef_seq = 0
@@ -427,6 +428,7 @@ class IKPlugin:
             ],
             "topic_in": [
                 {"format": "state/joint", "desc": "实时关节状态（seed 与实测锚点）"},
+                {"format": "sensor/skeleton", "desc": "全身关节骨架状态（自动按关节名对齐）"},
                 {"format": "control/eef", "desc": "在线末端位姿流（可选）"},
             ],
         }]
@@ -1211,6 +1213,8 @@ class IKPlugin:
         jmap: dict[str, float] = {}
         all_names = list(self._descriptor.get("joint_names") or [])
         with self._obs_lock:
+            if self._full_joint_map:
+                jmap.update(self._full_joint_map)
             state = list(self._joint_state) if self._joint_state is not None else None
         if state is not None and len(state) >= len(all_names):
             for n, v in zip(all_names, state):
@@ -1489,7 +1493,64 @@ class IKPlugin:
                     self._stream_eef_seq += 1
             return
 
-        # 2. 实时关节状态（state/joint）
+        # 2. 实时关节状态（兼容 sensor/skeleton、带 names 的 state/joint、以及纯数组 state/joint）
+        name_map: dict[str, float] | None = None
+        if isinstance(payload.get("joints"), list):
+            if payload.get("valid") is False:
+                return
+            parsed_map: dict[str, float] = {}
+            for item in payload["joints"]:
+                if not isinstance(item, dict):
+                    continue
+                jname = item.get("name")
+                jval = item.get("q") if "q" in item else item.get("position")
+                if not jname or jval is None:
+                    continue
+                try:
+                    fv = float(jval)
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(fv):
+                    return
+                parsed_map[str(jname)] = fv
+            if parsed_map:
+                name_map = parsed_map
+        else:
+            raw_names = payload.get("names")
+            if not isinstance(raw_names, list):
+                raw_names = payload.get("joint_names")
+            raw_vals = payload.get("values")
+            if not isinstance(raw_vals, list):
+                raw_vals = payload.get("positions")
+            if not isinstance(raw_vals, list):
+                raw_vals = payload.get("q")
+            if isinstance(raw_names, list) and isinstance(raw_vals, list) and raw_names and len(raw_names) == len(raw_vals):
+                parsed_map = {}
+                for jname, jval in zip(raw_names, raw_vals):
+                    try:
+                        fv = float(jval)
+                    except (TypeError, ValueError):
+                        return
+                    if not math.isfinite(fv):
+                        return
+                    parsed_map[str(jname)] = fv
+                name_map = parsed_map
+
+        if name_map is not None:
+            target_names = list(self._descriptor.get("joint_names") or [])
+            if target_names:
+                if not all(n in name_map for n in target_names):
+                    return
+                aligned = [name_map[n] for n in target_names]
+            else:
+                aligned = list(name_map.values())
+            stamp_ms = int(payload.get("stamp_ms") or now_ms)
+            with self._obs_lock:
+                self._full_joint_map = name_map
+                self._joint_state = aligned
+                self._joint_state_ms = stamp_ms
+            return
+
         values = payload.get("values")
         if not isinstance(values, list):
             values = payload.get("positions")

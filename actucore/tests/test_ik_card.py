@@ -654,3 +654,44 @@ def test_preempting_move_to_uses_active_command_seed():
     next_cmd = card.next_command()
     assert next_cmd is not None
     assert all(abs(a - b) < 1e-6 for a, b in zip(next_cmd["values"], sent))
+
+
+def test_accepts_sensor_skeleton_and_named_full_body_joint_state():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+
+    # 1. sensor/skeleton（valid=False 应被忽略）
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "valid": False,
+        "joints": [{"name": n, "q": 0.0} for n in ARM_JOINTS],
+    })))
+    assert card.dispatch("ik", {"action": "get_pose"})["ok"] is False
+
+    # 2. sensor/skeleton（乱序全身关节 + 额外腿/头关节，应按 joint_names 精确对齐）
+    expected = [0.1, 0.2, -0.1, 0.4, 0.05, -0.2, 0.15]
+    shuffled = [{"name": "leg_1_joint", "q": 0.9}] + [
+        {"name": n, "q": v} for n, v in reversed(list(zip(ARM_JOINTS, expected)))
+    ] + [{"name": "head_yaw_joint", "q": -0.3}]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "valid": True,
+        "joints": shuffled,
+        "stamp_ms": 1700000001000,
+    })))
+    gp = card.dispatch("ik", {"action": "get_pose"})
+    assert gp["ok"] is True
+    assert gp["joints"] == pytest.approx(expected)
+
+    # 3. 带 names + positions 的全身 state/joint
+    expected2 = [0.2, 0.3, 0.0, 0.5, -0.1, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["waist_joint", *reversed(ARM_JOINTS)],
+        "positions": [0.11, *reversed(expected2)],
+        "stamp_ms": 1700000002000,
+    })))
+    gp2 = card.dispatch("ik", {"action": "get_pose"})
+    assert gp2["ok"] is True
+    assert gp2["joints"] == pytest.approx(expected2)
