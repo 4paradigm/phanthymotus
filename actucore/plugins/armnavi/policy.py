@@ -120,7 +120,7 @@ class Config:
     confirm_hits: int = 3
     confirm_window: int = 5
     gate_radius_m: float = 0.15
-    max_coast_s: float = 1.0
+    max_coast_s: float = 1.5
     min_depth_m: float = 0.12
     max_depth_m: float = 3.0
 
@@ -174,6 +174,8 @@ class State:
 
     # Transit & phase tracking
     phase: str = IDLE
+    pre_lift_done: bool = False
+    pre_lift_flange: tuple[float, ...] | None = None
     transit_done: bool = False
     transit_z_m: float | None = None
     cmd_tcp_pose: tuple[float, ...] | None = None
@@ -972,9 +974,74 @@ def step(
     state.last_approach_tcp = approach_tcp
     state.last_approach_dir = approach_dir
 
+    # Pre-lift stage for side-mounted humanoid arms starting well below the target/table
+    # (e.g. hanging straight down beside a table at z=-0.55 m while the target sits on a
+    # tabletop at z=-0.10 m): instead of driving a diagonal straight up through the underside
+    # of the table, first abduct slightly to the shoulder side (staying behind the table edge)
+    # and lift above target/table height, then glide forward horizontally to `approach_tcp`.
+    horiz_dist = math.hypot(approach_tcp[0] - live_tcp[0], approach_tcp[1] - live_tcp[1])
+    approach_flange = tcp_to_flange(approach_tcp, state.profile.tcp_offset)
+    if not state.pre_lift_done:
+        if state.pre_lift_flange is None:
+            sh, max_reach = _arm_reach_spec(config, state.arm)
+            if (
+                max_reach > 1e-6
+                and abs(sh[1]) > 0.08
+                and live_flange_pose[2] < approach_flange[2] - 0.14
+                and horiz_dist > 0.18
+                and approach_flange[0] > sh[0] + 0.18
+            ):
+                side_sign = 1.0 if sh[1] >= 0.0 else -1.0
+                lift_x = max(sh[0] + 0.08, min(approach_flange[0] - 0.14, sh[0] + 0.26 * max_reach))
+                lift_y = sh[1] + side_sign * (0.42 * max_reach)
+                lift_z = min(
+                    config.workspace_upper[2] - 0.05,
+                    approach_flange[2] + max(0.06, config.transit_clearance_m),
+                )
+                dv = np.array([lift_x - sh[0], lift_y - sh[1], lift_z - sh[2]], dtype=np.float64)
+                dnorm = float(np.linalg.norm(dv))
+                if dnorm > 0.80 * max_reach:
+                    dv = dv * (0.80 * max_reach / dnorm)
+                    lift_x = float(sh[0] + dv[0])
+                    lift_y = float(sh[1] + dv[1])
+                    lift_z = float(sh[2] + dv[2])
+                lift_x = max(config.workspace_lower[0] + 0.02, min(config.workspace_upper[0] - 0.02, lift_x))
+                lift_y = max(config.workspace_lower[1] + 0.02, min(config.workspace_upper[1] - 0.02, lift_y))
+                lift_z = max(config.workspace_lower[2] + 0.02, min(config.workspace_upper[2] - 0.02, lift_z))
+                cand_flange = (lift_x, lift_y, lift_z, *approach_flange[3:7])
+                cand_tcp = flange_to_tcp(cand_flange, state.profile.tcp_offset)
+                if not _check_pose_safety(
+                    cand_tcp, cand_flange, state.profile, config, arm=state.arm, allow_table_z_recovery_from=live_tcp
+                ):
+                    state.pre_lift_flange = cand_flange
+                else:
+                    state.pre_lift_done = True
+            else:
+                state.pre_lift_done = True
+
+        if not state.pre_lift_done and state.pre_lift_flange is not None:
+            if live_flange_pose[2] >= state.pre_lift_flange[2] - 0.04:
+                state.pre_lift_done = True
+                state.pre_lift_flange = None
+                state.transit_done = True
+            else:
+                pre_tcp = flange_to_tcp(state.pre_lift_flange, state.profile.tcp_offset)
+                return _drive_toward_goal(
+                    state=state,
+                    live_tcp=live_tcp,
+                    goal_tcp=pre_tcp,
+                    status=TRANSIT,
+                    reason=f"先在身侧抬臂越过桌面高度（z={state.pre_lift_flange[2]:.2f} m）再前伸",
+                    max_linear_speed=config.max_linear_speed_m_s,
+                    config=config,
+                    dt=dt,
+                    allow_arrival=False,
+                    target_pos_base=target_tuple,
+                    approach_dir=approach_dir,
+                )
+
     # Compute safe transit height ONCE upon entering transit so lifting does not
     # ratchet `transit_z_m` upward on every tick.
-    horiz_dist = math.hypot(approach_tcp[0] - live_tcp[0], approach_tcp[1] - live_tcp[1])
     if not state.transit_done and state.transit_z_m is None:
         if horiz_dist <= config.transit_trigger_xy_m:
             state.transit_done = True

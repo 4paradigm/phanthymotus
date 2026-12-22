@@ -666,7 +666,15 @@ class IKPlugin:
 
         # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
-        ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
+        raw_ttl = negotiate.ttl_ms(rate_hz, descriptor)
+        watchdog_ms = int((descriptor.get("rate") or {}).get("watchdog_ms") or 0)
+        # Cross-container DDS + socket-bridge latency on Jetson regularly reaches 65-80 ms;
+        # keep ttl_ms >= 150 ms (strictly below watchdog_ms when declared) so valid 30 Hz
+        # frames are not dropped at 68 ms and falsely trigger watchdog holds.
+        if watchdog_ms > 0:
+            ttl_ms = min(max(raw_ttl, 150), max(raw_ttl, watchdog_ms - 20))
+        else:
+            ttl_ms = max(raw_ttl, 150)
 
         prev_descriptor = self._descriptor
         self._descriptor = dict(descriptor)
