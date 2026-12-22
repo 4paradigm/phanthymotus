@@ -53,9 +53,9 @@ def _scan(points):
 
 
 _GRID_CACHE_VERSION = 3
-_VKF_CACHE_VERSION = 1
+_VKF_CACHE_VERSION = 2
 _MIN_VISUAL_KEYFRAMES = 120
-_MAX_VISUAL_KEYFRAMES = 800
+_MAX_VISUAL_KEYFRAMES = 1000
 
 
 def _gpu_visual_match_counts(pairs, kf_idx, kf_poses, *, max_dist=_GPU_CROSS_KF_MAX_DIST, ratio=.75):
@@ -108,6 +108,10 @@ def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_paral
         and best_vm >= max(int(rival_vm * 1.5), rival_vm + 5)
     )
     if visual_confirmed:
+        if (best_vm >= 22
+                and best_vm >= max(int(rival_vm * 1.8), rival_vm + 8)
+                and score >= .65):
+            return True
         return score >= _GLOBAL_ACCEPT_INLIER
     visual_supported = (
         score >= .82
@@ -548,8 +552,8 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
             for nid in avail_ids:
                 pose = poses[nid]
                 planar = _planar(float(pose[0, 3]), float(pose[1, 3]), _yaw(pose))
-                if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .75
-                       and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(22)
+                if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .45
+                       and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(14)
                        for _, prev in distinct):
                     continue
                 distinct.append((nid, planar))
