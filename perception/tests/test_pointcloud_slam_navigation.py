@@ -393,27 +393,27 @@ def test_saved_navigation_relaxes_inplace_turn_dyaw_and_keeps_translation_bound(
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # Up to 155 deg in-place with fresh odom stays localized.
+        # Up to 170 deg with fresh odom stays localized.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.10, 155.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(.10, 170.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # Beyond 160 deg in-place still expires to lost.
+        # Beyond 175 deg still expires to lost.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.10, 165.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(.10, 178.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
-        # During translation (dist >= 0.25 m), strict 95 deg yaw bound still applies.
-        node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.30, 100.), 'body', now)
+        # With stale odom (>= 0.3 s), stricter 120 deg yaw bound applies.
+        node._anchor = (1_000_000_000, eye, eye, now - 0.5)
+        node._latest = (1_200_000_000, pose_with(.30, 125.), 'body', now - 0.5)
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
-        # Stale odom (age_odom >= 0.3 s) keeps strict 95 deg yaw bound even in-place.
+        # Stale odom (age_odom >= 0.3 s) keeps stricter 120 deg yaw bound even in-place.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.10, 112.), 'body', now - 0.5)
+        node._latest = (1_200_000_000, pose_with(.10, 125.), 'body', now - 0.5)
         node._publish_current()
         assert node.status()['state'] == 'lost'
     finally:

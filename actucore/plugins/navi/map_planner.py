@@ -177,6 +177,7 @@ class NavigationMap:
         cells = np.frombuffer(raw, dtype=np.int8).reshape(self.height, self.width)
         if not ((cells == -1) | (cells == 0) | (cells == 100)).all():
             raise ValueError("invalid occupancy value")
+        self._cells = cells
         self._blocked = cells != 0
         self._edt_sq = _edt_sq(self._blocked, max_radius=max(self._preferred_radius, self._radius))
         places = payload.get("places")
@@ -205,22 +206,24 @@ class NavigationMap:
         return (self._x + self.resolution * (self._cos*x - self._sin*y),
                 self._y + self.resolution * (self._sin*x + self._cos*y))
 
-    def _clear(self, a, b, radius, points=None):
-        """Check a whole swept disk against closed unit cells in grid coordinates."""
+    def _clear(self, a, b, radius, points=None, *, static_map=True):
+        """Check a whole swept disk against closed unit cells and/or live points in grid coordinates."""
         ax, ay = a
         bx, by = b
         r = radius
         xmin, xmax = min(ax, bx), max(ax, bx)
         ymin, ymax = min(ay, by), max(ay, by)
-        if xmin <= r or ymin <= r or xmax >= self.width-r or ymax >= self.height-r:
+        if static_map and (xmin <= r or ymin <= r or xmax >= self.width-r or ymax >= self.height-r):
             return False
         dx, dy = bx-ax, by-ay
         length2 = dx*dx + dy*dy
-        if points is not None:
+        if points is not None and len(points):
             x, y = points[:, 0]-ax, points[:, 1]-ay
             t = np.clip((x*dx + y*dy) / length2, 0., 1.) if length2 else 0.
             if (((x-t*dx)**2 + (y-t*dy)**2) <= r*r).any():
                 return False
+        if not static_map:
+            return True
         left, bottom = math.ceil(xmin-r)-1, math.ceil(ymin-r)-1
         row, col = np.nonzero(self._blocked[bottom:math.floor(ymax+r)+1,
                                             left:math.floor(xmax+r)+1])
@@ -242,7 +245,7 @@ class NavigationMap:
                 return False
         return True
 
-    def _rectangle_clear(self, a, b, heading, extra=0., points=None):
+    def _rectangle_clear(self, a, b, heading, extra=0., points=None, *, static_map=True):
         """Sweep a fixed rectangle along a chord, with isotropic clearance.
 
         The swept polygon's separating axes are the grid axes, the chassis
@@ -258,20 +261,26 @@ class NavigationMap:
         bx, by = b
         xmin, xmax = min(ax, bx)-rx, max(ax, bx)+rx
         ymin, ymax = min(ay, by)-ry, max(ay, by)+ry
-        if xmin <= 0 or ymin <= 0 or xmax >= self.width or ymax >= self.height:
-            return False
-        left, bottom = math.ceil(xmin)-1, math.ceil(ymin)-1
-        rows, cols = np.nonzero(self._blocked[bottom:math.floor(ymax)+1,
-                                              left:math.floor(xmax)+1])
-        cx, cy = cols + (left + .5), rows + (bottom + .5)
-        half_cell = .5
-        if points is not None:
+        if static_map:
+            if xmin <= 0 or ymin <= 0 or xmax >= self.width or ymax >= self.height:
+                return False
+            left, bottom = math.ceil(xmin)-1, math.ceil(ymin)-1
+            rows, cols = np.nonzero(self._blocked[bottom:math.floor(ymax)+1,
+                                                  left:math.floor(xmax)+1])
+            cx, cy = cols + (left + .5), rows + (bottom + .5)
+            half_cell = .5
+        else:
+            cx = np.empty(0, dtype=np.float64)
+            cy = np.empty(0, dtype=np.float64)
+            half_cell = 0.
+        if points is not None and len(points):
             px, py = points.T
             near = (px >= xmin) & (px <= xmax) & (py >= ymin) & (py <= ymax)
             if near.any():
                 # Depth samples have no grid quantization. Preserve their actual
                 # position through narrow openings and include the same padding.
-                half_cell = np.r_[np.full(len(cx), .5), np.zeros(near.sum())]
+                if static_map:
+                    half_cell = np.r_[np.full(len(cx), .5), np.zeros(near.sum())]
                 cx, cy = np.r_[cx, px[near]], np.r_[cy, py[near]]
         if not len(cx):
             return True
@@ -286,7 +295,7 @@ class NavigationMap:
             overlap &= abs(cx*nx + cy*ny) <= limit
         return not overlap.any()
 
-    def _motion_clear(self, pos, heading, vx, vy, wz, duration, waypoint=None, points=None):
+    def _motion_clear(self, pos, heading, vx, vy, wz, duration, waypoint=None, points=None, *, static_map=True):
         # Each interval uses the exact constant-twist endpoint. Bound the
         # centre arc's deviation from its chord by max_acceleration * dt² / 8,
         # and the corner rotation about the midpoint yaw by its chord length.
@@ -300,17 +309,17 @@ class NavigationMap:
             mid = heading + half_turn
             c, s = math.cos(mid), math.sin(mid)
             end = (pos[0] + chord_time*(vx*c - vy*s), pos[1] + chord_time*(vx*s + vy*c))
-            clear = self._clear(pos, end, self._radius + sagitta, points)
+            clear = self._clear(pos, end, self._radius + sagitta, points, static_map=static_map)
             if not clear and self._rect is not None:
-                clear = self._rectangle_clear(pos, end, mid, sagitta + corner, points)
+                clear = self._rectangle_clear(pos, end, mid, sagitta + corner, points, static_map=static_map)
             if not clear:
                 return False
             pos, heading = end, heading + 2*half_turn
-        return (waypoint is None or (vx == 0 and vy == 0)
+        return (not static_map or waypoint is None or (vx == 0 and vy == 0)
                 or self._approach_clear(pos, waypoint, heading))
 
-    def motion_clear(self, pose, twist, duration_s, *, waypoint=None, body_points=None):
-        """Sweep the held twist against the map and body-frame (forward, left) points."""
+    def motion_clear(self, pose, twist, duration_s, *, waypoint=None, body_points=None, static_map=True):
+        """Sweep the held twist against the map and/or body-frame (forward, left) points."""
         x, y, yaw = pose
         vx, vy, wz = (_number(v) for v in twist)
         if _number(duration_s) < 0:
@@ -322,7 +331,8 @@ class NavigationMap:
             points = body_points @ np.array([[c, s], [-s, c]]) / self.resolution + pos
         return self._motion_clear(pos, heading,
                                   vx/self.resolution, vy/self.resolution, wz, duration_s,
-                                  self._grid(waypoint) if waypoint is not None else None, points)
+                                  self._grid(waypoint) if waypoint is not None else None, points,
+                                  static_map=static_map)
 
     def _approach_clear(self, a, b, heading):
         if self._clear(a, b, self._radius):
@@ -726,3 +736,194 @@ class NavigationMap:
             return end, index
         fraction = distance_m / length
         return tuple(a + fraction*(b-a) for a, b in zip(position, end)), index
+
+    @staticmethod
+    def _simplify_polyline(points, eps_m):
+        """Douglas-Peucker simplification preserving exact start and end points."""
+        if len(points) <= 2 or eps_m <= 0:
+            return list(points)
+        keep = [False] * len(points)
+        keep[0] = keep[-1] = True
+        stack = [(0, len(points) - 1)]
+        eps2 = eps_m * eps_m
+        while stack:
+            i0, i1 = stack.pop()
+            if i1 <= i0 + 1:
+                continue
+            ax, ay = points[i0]
+            bx, by = points[i1]
+            dx, dy = bx - ax, by - ay
+            len2 = dx * dx + dy * dy
+            best_d2 = -1.0
+            best_i = -1
+            for i in range(i0 + 1, i1):
+                px, py = points[i]
+                if len2 > 1e-12:
+                    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len2))
+                    cx, cy = ax + t * dx, ay + t * dy
+                else:
+                    cx, cy = ax, ay
+                d2 = (px - cx) ** 2 + (py - cy) ** 2
+                if d2 > best_d2:
+                    best_d2 = d2
+                    best_i = i
+            if best_d2 > eps2 and best_i > 0:
+                keep[best_i] = True
+                stack.append((i0, best_i))
+                stack.append((best_i, i1))
+        return [p for p, k in zip(points, keep) if k]
+
+    def _plan_soft(self, start, goal):
+        """Soft-cost A* reference trajectory when strict static clearance is pinched.
+
+        Treats the saved map as a soft guidance field (free corridor center = 1x,
+        narrow free clearance = up to 6x, unknown = 12x, static occupied = 80x)
+        so local live RGB-D / LiDAR avoidance governs actual passability.
+        """
+        a = self._grid(start)
+        b = self._grid(goal)
+        sx = min(self.width - 1, max(0, int(math.floor(a[0]))))
+        sy = min(self.height - 1, max(0, int(math.floor(a[1]))))
+        gx = min(self.width - 1, max(0, int(math.floor(b[0]))))
+        gy = min(self.height - 1, max(0, int(math.floor(b[1]))))
+        source = (sx, sy)
+        target = (gx, gy)
+        if source == target:
+            return [tuple(start), tuple(goal)]
+
+        cells = self._cells
+        edt = self._edt_sq
+        rad = max(1e-3, self._radius)
+        pref = max(rad, self._preferred_radius)
+        rad_sq = rad * rad
+        pref_sq = pref * pref
+        band = max(1e-6, pref - rad)
+
+        def cell_penalty(x, y):
+            v = int(cells[y, x])
+            if v >= 50:
+                return 80.0
+            if v < 0:
+                return 12.0
+            d2 = float(edt[y, x])
+            if d2 >= pref_sq:
+                return 1.0
+            d = math.sqrt(max(0.0, d2))
+            if d < rad:
+                return 2.0 + 4.0 * (1.0 - d / rad)
+            closeness = max(0.0, min(1.0, (pref - d) / band))
+            return 1.0 + 2.0 * closeness * closeness
+
+        costs = {source: 0.0}
+        parents = {}
+        queue = [(math.hypot(gx - sx, gy - sy), 0.0, source)]
+        max_expansions = min(self.width * self.height, 250_000)
+        expanded = 0
+        found = False
+        while queue and expanded < max_expansions:
+            _, cost, node = heapq.heappop(queue)
+            if node == target:
+                found = True
+                break
+            if cost != costs[node]:
+                continue
+            expanded += 1
+            x, y = node
+            for dx, dy in _STEPS:
+                nx, ny = x + dx, y + dy
+                if not (0 <= nx < self.width and 0 <= ny < self.height):
+                    continue
+                nxt = (nx, ny)
+                step = (math.sqrt(2) if dx and dy else 1.0) * cell_penalty(nx, ny)
+                new_cost = cost + step
+                if new_cost >= costs.get(nxt, math.inf):
+                    continue
+                costs[nxt] = new_cost
+                parents[nxt] = node
+                hx, hy = abs(nx - gx), abs(ny - gy)
+                heuristic = max(hx, hy) + (math.sqrt(2) - 1.0) * min(hx, hy)
+                heapq.heappush(queue, (new_cost + heuristic, new_cost, nxt))
+
+        if not found:
+            return [tuple(start), tuple(goal)]
+        nodes = [target]
+        while nodes[-1] != source:
+            nodes.append(parents[nodes[-1]])
+        nodes.reverse()
+        world_pts = [tuple(start)] + [self._world((nx + .5, ny + .5)) for nx, ny in nodes[1:-1]] + [tuple(goal)]
+        return self._simplify_polyline(world_pts, max(0.15, 1.5 * self.resolution))
+
+    def plan_reference(self, start, goal, start_yaw=None):
+        """Plan a global reference trajectory, falling back to soft-cost guidance.
+
+        Returns `(path, used_soft_fallback)`. Prefers strict static-map clearance
+        when available, then widens to a 1.5 m escape entry, and finally uses
+        soft-cost A* so stale static obstacles or narrow doorways never hard-abort
+        navigation that live sensors can safely execute.
+        """
+        heading = None if start_yaw is None else _number(start_yaw) - self._yaw
+        try:
+            return self.plan(start, goal, start_yaw=start_yaw), False
+        except ValueError:
+            pass
+        escaped = self.find_escape_entry(start, goal, max_escape_m=1.5, heading=heading)
+        if escaped is not None:
+            entry, path = escaped
+            if math.hypot(entry[0] - start[0], entry[1] - start[1]) > 1e-3:
+                return [tuple(start)] + list(path), True
+            return list(path), True
+        return self._plan_soft(start, goal), True
+
+    def lookahead_geometric(self, position, path, index, distance_m):
+        """Pure-Pursuit geometric lookahead along `path` without static-map veto.
+
+        Projects `position` onto nearby forward segments of `path`, walks ahead
+        by `distance_m`, and returns `(target_xy, new_index, cross_track_m)`.
+        """
+        if _number(distance_m) <= 0 or not 0 <= index < len(path):
+            raise ValueError("invalid path lookahead")
+        px, py = _number(position[0]), _number(position[1])
+        if len(path) == 1:
+            end = path[0]
+            return end, 0, math.hypot(end[0] - px, end[1] - py)
+
+        # Search a forward window of segments around `index` to avoid jumping across loops.
+        seg_start = max(0, index - 1)
+        seg_end = min(len(path) - 2, max(seg_start, index + 8))
+        best_d2 = math.inf
+        best_seg = seg_start
+        best_t = 0.0
+        best_pt = path[seg_start]
+        for seg in range(seg_start, seg_end + 1):
+            ax, ay = path[seg]
+            bx, by = path[seg + 1]
+            dx, dy = bx - ax, by - ay
+            len2 = dx * dx + dy * dy
+            if len2 > 1e-12:
+                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len2))
+            else:
+                t = 0.0
+            cx, cy = ax + t * dx, ay + t * dy
+            d2 = (px - cx) ** 2 + (py - cy) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_seg = seg
+                best_t = t
+                best_pt = (cx, cy)
+
+        cross_track = math.sqrt(best_d2)
+        # Walk forward along the polyline by `distance_m` from `best_pt`.
+        remaining = distance_m
+        cur = best_pt
+        cur_seg = best_seg
+        while cur_seg < len(path) - 1:
+            nxt = path[cur_seg + 1]
+            seg_rem = math.hypot(nxt[0] - cur[0], nxt[1] - cur[1])
+            if seg_rem >= remaining and seg_rem > 1e-9:
+                frac = remaining / seg_rem
+                target = (cur[0] + frac * (nxt[0] - cur[0]), cur[1] + frac * (nxt[1] - cur[1]))
+                return target, cur_seg + 1, cross_track
+            remaining -= seg_rem
+            cur = nxt
+            cur_seg += 1
+        return path[-1], len(path) - 1, cross_track

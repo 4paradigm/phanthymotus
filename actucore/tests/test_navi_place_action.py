@@ -337,7 +337,7 @@ def test_expired_geometry_cannot_complete_action_at_goal(place_card):
     s.depth()
     action = s.start()["action_id"]
     s.card._tick()
-    s.now[0] += (max(8000, s.card._config.max_obs_age_ms) + 10) / 1000.
+    s.now[0] += (max(15000, s.card._config.max_obs_age_ms) + 10) / 1000.
     s.depth()
     s.pose(x=3., last_match_stamp_ms=1000000)
     s.card._tick()
@@ -669,6 +669,13 @@ def test_real_depth_pivot_vetoed_with_rear_corner_inside_doorway(place_card, mon
     def record(**kwargs):
         result = decide(**kwargs)
         local.append((result.values[5], result.checked_pivot_wz))
+        # Simulate live-observed doorway jambs beside the robot at world y = +/-0.45 m
+        # (rear corner protection is governed by live/remembered body points, not static cells).
+        jambs = np.array([[-0.20, 0.45 - y], [-0.20, -0.45 - y], [0.0, 0.45 - y], [0.0, -0.45 - y]])
+        if result.place_body_points is not None and len(result.place_body_points):
+            result.place_body_points = np.vstack([result.place_body_points, jambs])
+        else:
+            result.place_body_points = jambs
         return result
 
     monkeypatch.setattr(plugin.policy_mod, "decide_command", record)
@@ -763,7 +770,23 @@ def test_place_checks_driver_limited_reversal_after_pose_correction(place_card):
     s.now[0] += .1
     s.pose(x=0., yaw=.1)
     s.depth()
-    s.card._tick()
+    # Provide the left jamb at world (0.36, 0.36) in body frame at pose (0, 0, yaw=0.1)
+    # as a live-observed obstacle point so driver-limited reversal checks protect against it.
+    import math
+    c, sn = math.cos(-.1), math.sin(-.1)
+    jx, jy = 0.36 * c - 0.36 * sn, 0.36 * sn + 0.36 * c
+    orig_decide = plugin.policy_mod.decide_command
+
+    def with_jamb(**kw):
+        dec = orig_decide(**kw)
+        dec.place_body_points = np.array([[jx, jy]])
+        return dec
+
+    plugin.policy_mod.decide_command = with_jamb
+    try:
+        s.card._tick()
+    finally:
+        plugin.policy_mod.decide_command = orig_decide
     # A right arc clears the jamb, but the sink still applies a left turn
     # (+.34 rad/s). The checked pivot releases forward speed immediately.
     assert s.packets[-1]["values"][0] == 0. and s.packets[-1]["values"][5] < 0.
@@ -808,8 +831,8 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     s.pose()
     assert s.start()["action_id"]
     if older == "geometry":
-        # The propagated body pose is current, its last scan approaches the 8000 ms match budget.
-        s.now[0] += 7.95
+        # The propagated body pose is current, its last scan approaches the 15000 ms match budget.
+        s.now[0] += 14.95
         s.pose(last_match_stamp_ms=1_000_000)
         s.depth()
     else:
@@ -820,7 +843,7 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     motion = s.packets[-1]
     assert any(motion["values"])
     if older == "geometry":
-        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 8000
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 15000
     else:
         assert motion["obs_stamp_ms"] == 1_000_000
         assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 475
@@ -948,12 +971,13 @@ def test_short_delivery_from_slow_sweep_preserves_prior_limiter_state(place_card
     s.now[0] += .1
     s.pose()
     s.depth()
+    s.card._config.max_depth_age_ms = 200
     decide = s.card._place_decision
 
     def slow_decision(*args):
         decision = decide(*args)
         assert any(decision.values)
-        s.now[0] += .05  # Observations stay fresh, but delivery TTL shrinks below _ttl_ms.
+        s.now[0] += .05  # Observation approaches max_depth_age_ms, shortening delivery TTL below _ttl_ms.
         return decision
 
     monkeypatch.setattr(s.card, "_place_decision", slow_decision)
@@ -1034,7 +1058,7 @@ def test_sweep_rejection_scales_down_speed_before_full_brake(place_card, monkeyp
 
     def propose(**kwargs):
         return plugin.policy_mod.Decision([.40, 0., 0., 0., 0., .30], "approaching",
-                                          checked_pivot_wz=0., place_body_points=np.empty((0, 2)))
+                                          checked_pivot_wz=0., place_body_points=np.array([[2.0, 0.0]]))
 
     monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
     # Full speed and pure straight fail, but 0.6x scaled arc clears.
@@ -1055,7 +1079,7 @@ def test_sweep_rejection_tries_reduced_wz_and_floor_vx_fallbacks(place_card, mon
 
     def propose(**kwargs):
         return plugin.policy_mod.Decision([.35, 0., 0., 0., 0., .60], "approaching",
-                                          checked_pivot_wz=0., place_body_points=np.empty((0, 2)))
+                                          checked_pivot_wz=0., place_body_points=np.array([[2.0, 0.0]]))
 
     monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
     # 0.6x and 0.35x vx fall below floor_vx (0.25), pure straight fails,
@@ -1176,19 +1200,17 @@ def test_place_escapes_occupied_start_cell_under_live_depth_then_hands_over(plac
     s.pose(x=-.05, y=0., yaw=math.pi)
     res = s.start()
     assert res["state"] == "running"
-    assert s.card._place_route.escape_target is not None
     # First tick: robot turns in place toward free space (+x) instead of failing or freezing.
     s.now[0] += .1
     s.depth(distance=2.0)
     s.pose(x=-.05, y=0., yaw=math.pi)
     s.card._tick()
     assert abs(s.packets[-1]["values"][5]) > 0.
-    # Once robot moves into clear free space (x=0.65, yaw=0), escape hands over to normal map tracking.
+    # Once robot moves into clear free space (x=0.65, yaw=0), continues driving smoothly along path.
     s.now[0] += .1
     s.depth(distance=2.0)
     s.pose(x=.65, y=0., yaw=0.)
     s.card._tick()
-    assert s.card._place_route.escape_target is None
     assert s.packets[-1]["values"][0] > 0.
 
 
@@ -1294,13 +1316,11 @@ def test_place_snapped_start_sets_escape_target_instead_of_replan_loop(place_car
     assert res["state"] == "running"
     route = s.card._place_route
     assert route is not None
-    assert math.hypot(route.path[0][0] - 0.55, route.path[0][1] - 0.) > 1e-3
-    assert route.escape_target == route.path[0]
     s.now[0] += .1
     s.depth(distance=2.5)
     s.pose(x=0.55, y=0., yaw=0.)
     s.card._tick()
-    # Must actively drive toward escape_target instead of triggering an infinite replan loop.
+    # Must actively drive along the reference trajectory instead of triggering a replan loop.
     assert route.recovery == ""
     assert s.packets[-1]["values"][0] > 0.
 
@@ -1315,22 +1335,17 @@ def test_place_escape_does_not_stall_near_boundary_and_replan_resets_timer(place
     s.pose(x=0.55, y=0., yaw=0.)
     assert s.start()["state"] == "running"
     route = s.card._place_route
-    assert route is not None and route.escape_target is not None
-    ex, ey = route.escape_target
-    # Place robot 8 cm short of escape_target (still inside the inflated wall so lookahead fails,
-    # distance ~0.085 m < 0.15 m) with a lateral offset: must drive through at healthy speed
-    # toward route.path[route.index] instead of braking to ~0.05 m/s or spinning.
+    assert route is not None
+    # Even near the static wall boundary with a lateral offset, geometric lookahead
+    # drives smoothly at healthy speed under live depth guard without stalling.
     s.now[0] += .1
     s.depth(distance=2.5)
-    s.pose(x=ex - 0.08, y=ey + 0.03, yaw=0.)
+    s.pose(x=0.60, y=0.03, yaw=0.)
     s.card._tick()
-    assert route.escape_target is not None
     assert s.packets[-1]["values"][0] >= 0.15
-    # Mid-run replan assigning a new escape_target must reset accumulated escape_s.
+    # Mid-run replan resets accumulated escape_s and succeeds cleanly.
     route.escape_s = 12.0
-    route.escape_target = (ex - 0.5, ey)
     s.card._replan_place(route, (0.55, 0., 0.))
-    assert route.escape_target == route.path[0]
     assert route.escape_s == 0.
 
 
@@ -1383,16 +1398,16 @@ def test_place_sweep_fallback_prefers_forward_arc_over_inplace_pivot(place_card,
         lambda **kw: policy_mod.Decision(
             [0.25, 0., 0., 0., 0., 0.45], policy_mod.APPROACHING, "test",
             distance_m=2.0, bearing=0.1, checked_pivot_wz=0.45,
-            place_body_points=np.empty((0, 2), dtype=float),
+            place_body_points=np.array([[2.0, 0.0]], dtype=float),
         ),
     )
     orig_clear = route.grid.motion_clear
 
-    def fake_motion_clear(pose, twist, duration_s, *, waypoint=None, body_points=None):
+    def fake_motion_clear(pose, twist, duration_s, *, waypoint=None, body_points=None, static_map=True):
         vx, vy, wz = twist
         if vx > 0. and wz >= 0.40:
             return False
-        return orig_clear(pose, twist, duration_s, waypoint=waypoint, body_points=body_points)
+        return orig_clear(pose, twist, duration_s, waypoint=waypoint, body_points=body_points, static_map=static_map)
 
     monkeypatch.setattr(route.grid, "motion_clear", fake_motion_clear)
     s.now[0] += .1
@@ -1576,23 +1591,27 @@ def test_place_deadlock_allows_lateral_sidestep_below_pivot_floor_checked_by_sta
     vx, vy, *_, wz = s.packets[-1]["values"]
     assert vx == 0.0 and wz == 0.0 and vy == pytest.approx(0.12)
 
-    # Now place a static wall immediately on the LEFT (y >= 0.30 m) with the low
-    # obstacle dead-center (f=0.08, r=0.0): clear() must veto left sidestep and
-    # fall back to the checked right sidestep (vy == -0.12).
-    cells = np.zeros((60, 80), dtype=np.int8)
-    cells[33:, :] = 100  # origin y=-3.0, res=0.1 -> row 33 is y=+0.30 m
-    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
-           places=[{"name": "P0", "x": 3.0, "y": 0.}])
-    s.now[0] += .1
-    s.depth(distance=2.5)
-    s.pose(x=0., y=0., yaw=0.)
+    # Now add a live-observed obstacle on the LEFT (y = +0.27 m in body frame)
+    # alongside the low obstacle dead-center (f=0.08, r=0.0): clear_live() must veto
+    # left sidestep and fall back to the checked right sidestep (vy == -0.12).
     assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})["state"] == "running"
     s.card._state.reactive.near_points = np.array([[0.08, 0.0, float("nan"), 0.0]])
     s.card._state.reactive.side = 1  # prefers left first
     s.now[0] += .1
     s.depth(distance=2.5)
     s.pose(x=0., y=0., yaw=0.)
-    s.card._tick()
+    orig_decide = plugin.policy_mod.decide_command
+
+    def with_left_wall(**kw):
+        dec = orig_decide(**kw)
+        dec.place_body_points = np.array([[0.0, 0.27]])
+        return dec
+
+    plugin.policy_mod.decide_command = with_left_wall
+    try:
+        s.card._tick()
+    finally:
+        plugin.policy_mod.decide_command = orig_decide
     vx2, vy2, *_, wz2 = s.packets[-1]["values"]
     assert vx2 == 0.0 and wz2 == 0.0 and vy2 == pytest.approx(-0.12)
 
@@ -1673,3 +1692,43 @@ def test_place_static_map_guarded_reverse_escape_without_lidar_bounded_and_safe(
         s.pose(x=0., y=0., yaw=0.)
         s.card._tick()
         assert s.packets[-1]["values"][0] == 0.0
+
+
+@pytest.mark.parametrize("place_card", ["door"], indirect=True)
+def test_place_rgbd_only_soft_guidance_and_full_ttl_without_lidar(place_card, monkeypatch):
+    """Without 2D LiDAR, stale static obstacles must not hard-refuse start/motion,
+    and full negotiated TTL + downstream max_obs_age_ms must prevent stutter brakes."""
+    s = place_card
+    # Simulate a pinched/stale static map where start and goal are surrounded by unknown/noise cells.
+    cells = np.full((60, 80), -1, dtype=np.int8)
+    cells[25:35, 22:55] = 0
+    cells[28:32, 35:37] = 100  # Stale obstacle pinching the corridor in the saved map.
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "P0", "x": 3.0, "y": 0.}])
+    # Downstream driver declares max_obs_age_ms=1000, NO LiDAR connected.
+    s.card._descriptor["rate"]["max_obs_age_ms"] = 1000
+    s.card._config.max_depth_age_ms = None
+    s.depth(distance=3.0)
+    s.odom(0.0)
+    s.pose(x=0.0, y=0.0, yaw=0.0)
+    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})
+    assert res["state"] == "running", res
+
+    # Simulate 600 ms depth age (odom continuous, no LiDAR!) + 60 ms tick compute time:
+    # must still emit forward velocity with full negotiated ttl_ms (not shrunk or braked).
+    for _ in range(3):
+        s.now[0] += 0.20
+        s.odom(0.0)
+    s.pose(x=0.1, y=0.0, yaw=0.0)
+    decide = s.card._place_decision
+
+    def slow_tick(*args):
+        out = decide(*args)
+        s.now[0] += 0.06
+        return out
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_tick)
+    s.card._tick()
+    pkt = s.packets[-1]
+    assert pkt["values"][0] > 0.0
+    assert pkt["ttl_ms"] == s.card._ttl_ms

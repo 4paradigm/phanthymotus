@@ -48,6 +48,7 @@ class SavedNavigationNode(Node):
         self._miss_streak = 0
         self._latest_rgb = None
         self._last_localized_pose = None
+        self._last_localized_anchor = None
         self._last_diag = {}
         self._last_diag_log = 0.
         self._origin = self._origin_stamp = None
@@ -134,12 +135,16 @@ class SavedNavigationNode(Node):
 
     def _expire_pose(self):
         with self._condition:
-            if (not self._inactive() and self._anchor is not None and self._latest is not None
-                    and time.monotonic() - min(self._latest[3], self._anchor[3]) > self._stream.max_age_s):
-                # Missing observations revoke driving permission. Keep the old
-                # geometric hypothesis as a guess for the next measured scan.
-                self._pose_status('lost', self._anchor[0])
-                self._anchor = None
+            if not self._inactive() and self._anchor is not None and self._latest is not None:
+                now = time.monotonic()
+                max_match_age_s = max(self._stream.max_age_s, 15.0)
+                if (now - self._latest[3] > self._stream.max_age_s
+                        or now - self._anchor[3] > max_match_age_s):
+                    # Missing odometry or exceeding the dead-reckoning bridge window
+                    # revokes driving permission. Keep the old geometric hypothesis
+                    # as a guess for the next measured scan.
+                    self._pose_status('lost', self._anchor[0])
+                    self._anchor = None
 
     def status(self):
         with self._condition:
@@ -176,6 +181,7 @@ class SavedNavigationNode(Node):
         self._generation += 1
         self._miss_streak = 0
         self._pending = self._anchor = self._latest = None
+        self._last_localized_anchor = None
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         if had_origin and self._status['state'] in ('localized', 'lost'):
@@ -338,19 +344,20 @@ class SavedNavigationNode(Node):
                               pose_age_ms=scan_age_ms, match_age_ms=scan_age_ms)
             return
         delta = np.linalg.solve(odom_at_match, odom)
-        # Bound dead reckoning between map corrections, including stalled scans.
+        # Bound dead reckoning between map corrections using continuous odometry.
+        # Short-to-medium sensor occlusions (blank walls, glass, people) are bridged
+        # smoothly by odometry instead of forcing an abrupt lost-localization stop;
+        # every incoming scan continues attempting local registration to correct drift.
         age_odom = now - received
         age_scan = now - scan_received
         dist = float(np.linalg.norm(delta[:2, 3]))
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
-        max_match_age_s = max(self._stream.max_age_s, 4.0)
-        # Normal ~180 deg in-place turn-arounds can exceed 95 deg before the next
-        # scan matches; relax yaw expiry for in-place turns with fresh odometry
-        # while preserving the strict 95 deg bound during translation.
-        max_dyaw_rad = math.radians(160) if (dist < 0.25 and age_odom < 0.3) else math.radians(95)
+        max_match_age_s = max(self._stream.max_age_s, 15.0)
+        max_dist_m = 4.0
+        max_dyaw_rad = math.radians(175) if age_odom < 0.3 else math.radians(120)
         if (stamp < matched or stamp - matched > max_match_age_s * 1e9
                 or age_odom > self._stream.max_age_s or age_scan > max_match_age_s
-                or dist > 1.0 or dyaw > max_dyaw_rad):
+                or dist > max_dist_m or dyaw > max_dyaw_rad):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
                      (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))
             self._anchor = None
@@ -396,9 +403,20 @@ class SavedNavigationNode(Node):
                     now_mono = time.monotonic()
                     rgb_bytes = (self._latest_rgb[1] if (reacquiring and self._latest_rgb is not None
                                  and now_mono - self._latest_rgb[0] <= 2.0) else None)
-                    prior_pose = (self._last_localized_pose[1]
-                                  if (reacquiring and self._last_localized_pose is not None
-                                      and now_mono - self._last_localized_pose[0] <= 30.0) else None)
+                    prior_pose = None
+                    if reacquiring:
+                        if (self._last_localized_anchor is not None and self._latest is not None
+                                and now_mono - self._last_localized_anchor[3] <= 30.0):
+                            try:
+                                a_pose, a_odom = self._last_localized_anchor[1], self._last_localized_anchor[2]
+                                delta_p = np.linalg.solve(a_odom, self._latest[1])
+                                if float(np.linalg.norm(delta_p[:2, 3])) <= 8.0:
+                                    prior_pose = a_pose @ delta_p
+                            except np.linalg.LinAlgError:
+                                prior_pose = None
+                        if (prior_pose is None and self._last_localized_pose is not None
+                                and now_mono - self._last_localized_pose[0] <= 30.0):
+                            prior_pose = self._last_localized_pose[1]
                 epoch, stamp, points, matrix, odom, received, stationary_since, gap = item
                 if generation != epoch:
                     matcher.reset()
@@ -433,6 +451,7 @@ class SavedNavigationNode(Node):
                         self._anchor = (stamp, result['pose'], odom, received)
                         if diag['inlier_fraction'] >= .80 and (diag['median_error'] or 1.) <= .08:
                             self._last_localized_pose = (time.monotonic(), result['pose'].copy())
+                            self._last_localized_anchor = (stamp, result['pose'].copy(), odom.copy(), time.monotonic())
                         self._publish_current()
                         if prev_state != 'localized' and self._status.get('state') == 'localized':
                             log.info('[saved_nav] localized: inlier=%.3f med=%s glob=%s vmatch=%s pts=%s',
@@ -441,8 +460,13 @@ class SavedNavigationNode(Node):
                                      diag['scan_points'])
                     elif self._status['state'] == 'localized':
                         self._miss_streak += 1
-                        if self._miss_streak < 3 and self._anchor is not None and self._latest is not None:
+                        if self._anchor is not None and self._latest is not None:
+                            # Keep propagating continuously via odometry within the
+                            # physical drift/time budget enforced by _publish_current().
                             self._publish_current()
+                            if self._miss_streak in (3, 10, 25):
+                                log.info('[saved_nav] odom-bridging after %d missed scans: %s',
+                                         self._miss_streak, diag)
                         else:
                             self._anchor = None
                             self._pose_status('lost', stamp)

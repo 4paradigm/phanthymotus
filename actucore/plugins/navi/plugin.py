@@ -1114,19 +1114,11 @@ class NaviPlugin:
                 suffix = f"；当前可用地点：{available}" if available else "；当前地图暂无地点标记"
                 raise ValueError(f"当前地图没有地点标记 {name!r}{suffix}")
             goal = grid.places[name]
-            try:
-                path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
-                if math.hypot(path[0][0] - x, path[0][1] - y) > 1e-3:
-                    escape_target = path[0]
-            except ValueError as err:
-                escaped = grid.find_escape_entry((x, y), (goal["x"], goal["y"]), heading=yaw)
-                if escaped is None:
-                    raise err
-                escape_target, path = escaped
-                log.info("navi: start (%.2f, %.2f) outside static free space; "
-                         "escaping %.2f m to clear entry (%.2f, %.2f) under live depth guard",
-                         x, y, math.hypot(escape_target[0] - x, escape_target[1] - y),
-                         escape_target[0], escape_target[1])
+            path, used_soft = grid.plan_reference((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
+            if used_soft:
+                log.info("navi: using soft-guided reference trajectory to %r from (%.2f, %.2f) "
+                         "under live sensor guard (%d waypoints)",
+                         name, x, y, len(path))
         except ValueError as error:
             return self._error(str(error))
         with self._lock:
@@ -1166,8 +1158,8 @@ class NaviPlugin:
         #   skew when same-process monotonic ages are absent.
         obs_ms = int(self._config.max_obs_age_ms)
         if monotonic_ages:
-            return max(1500, obs_ms), max(4000, obs_ms)
-        return max(5000, obs_ms), max(8000, obs_ms)
+            return max(1500, obs_ms), max(15000, obs_ms)
+        return max(5000, obs_ms), max(15000, obs_ms)
 
     def _localized_xyyaw(self, snapshot, now_ms):
         pose = self._map_pose
@@ -1281,19 +1273,14 @@ class NaviPlugin:
 
     def _replan_place(self, route, pose):
         escape_target = None
+        reason = None
         try:
-            path = route.grid.plan(pose[:2], route.path[-1], start_yaw=pose[2])
+            path, used_soft = route.grid.plan_reference(pose[:2], route.path[-1], start_yaw=pose[2])
+            if used_soft:
+                log.info("navi: replan using soft-guided reference trajectory from (%.2f, %.2f) (%d waypoints)",
+                         pose[0], pose[1], len(path))
         except ValueError as error:
-            try:
-                path = route.grid.plan(pose[:2], route.path[-1], start_yaw=None)
-            except ValueError:
-                escaped = route.grid.find_escape_entry(pose[:2], route.path[-1], heading=pose[2])
-                if escaped is not None:
-                    escape_target, path = escaped
-                else:
-                    path, reason = None, str(error)
-        if path is not None and escape_target is None and math.hypot(path[0][0] - pose[0], path[0][1] - pose[1]) > 1e-3:
-            escape_target = path[0]
+            path, reason = None, str(error)
         with self._lock:
             if self._place_route is not route or self._state.failed_reason:
                 return
@@ -1490,18 +1477,16 @@ class NaviPlugin:
                     )
                 return decision
         else:
-            try:
-                target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
-            except ValueError:
-                try:
-                    target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=None)
-                except ValueError:
-                    # Local depth avoidance or a recovered pose can place the base
-                    # around a corner from the current leg; replan before failing.
-                    route.recovery = "planning"
-                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                     daemon=True, name="navi_place_replan").start()
-                    return wait_for_route("正在重新规划路径")
+            target, route.index, cross_track = route.grid.lookahead_geometric(
+                (x, y), route.path, route.index, lookahead_m,
+            )
+            if cross_track > 1.5:
+                # Robot detoured substantially off the reference trajectory around a
+                # real obstacle; asynchronously refresh the global reference path.
+                route.recovery = "planning"
+                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                 daemon=True, name="navi_place_replan").start()
+                return wait_for_route("偏离参考轨迹较远，正在重新规划路径")
         was_recovering = bool(route.recovery)
         if was_recovering:
             route.near_goal_best_m = None
@@ -1539,13 +1524,22 @@ class NaviPlugin:
                                    for axis, base in zip(("vx", "vy", "wz"), prior or (0., 0., 0.)))
                              for prior in origins)
 
-        def clear(twist, onward=None):
+        def clear(twist, onward=None, *, static_map=True):
             # The requested curvature and the driver's per-axis limited
             # curvature can differ, even in sign during a reversal.
             candidates = dict.fromkeys([twist] + [self._limited_step(twist, prior) for prior in origins])
             return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
-                                               body_points=decision.place_body_points)
+                                               body_points=decision.place_body_points,
+                                               static_map=static_map)
                        for candidate in candidates)
+
+        def clear_live(twist):
+            # Fast live-sensor-only rear-corner/body-sweep guard (no static-map
+            # veto). Protects narrow-FOV RGB-D robots from swinging a rear corner
+            # into an unmapped or remembered doorjamb even without 2D LiDAR.
+            if decision.place_body_points is None or not len(decision.place_body_points):
+                return True
+            return clear(twist, onward=None, static_map=False)
 
         if need_goal_align:
             if decision.status == policy_mod.BLIND:
@@ -1580,13 +1574,16 @@ class NaviPlugin:
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
             # from being silently zeroed out, and prevent chattering around 0 deg.
+            # Live RGB-D (+ optional LiDAR) inside policy_mod.decide_command governs
+            # real-time collision safety; do not veto open real-world motion on stale
+            # static-map cells here.
             if vx > 0. and wz == 0. and self._config.floor_wz_moving > 0.:
                 enter_rad = math.radians(10)
                 exit_rad = math.radians(5)
                 if abs(yaw_err) >= enter_rad or (route.turn_sign != 0 and abs(yaw_err) >= exit_rad
                                                  and (yaw_err > 0) == (route.turn_sign > 0)):
                     wz_boost = math.copysign(self._config.floor_wz_moving, yaw_err)
-                    if clear((vx, vy, wz_boost), onward):
+                    if clear_live((vx, vy, wz_boost)):
                         wz = wz_boost
                         decision.values[5] = wz_boost
                         route.turn_sign = 1 if wz_boost > 0 else -1
@@ -1594,10 +1591,10 @@ class NaviPlugin:
                     route.turn_sign = 0
             elif wz != 0.:
                 route.turn_sign = 1 if wz > 0 else -1
-            if not clear((vx, vy, wz), onward):
+            if not clear_live((vx, vy, wz)):
                 if (vx == 0. and wz == 0. and vy != 0.
                         and decision.checked_alt_vy
-                        and clear((0., decision.checked_alt_vy, 0.), onward)):
+                        and clear_live((0., decision.checked_alt_vy, 0.))):
                     alt_twist = [0.] * ACTION_DIM
                     alt_twist[1] = decision.checked_alt_vy
                     decision = policy_mod.Decision(
@@ -1636,14 +1633,14 @@ class NaviPlugin:
                                     or (svy and abs(svy) < self._config.floor_vy)
                                     or (swz and abs(swz) < self._config.floor_wz_moving)):
                                 continue
-                            if clear((svx, svy, swz), onward):
+                            if clear_live((svx, svy, swz)):
                                 stop[0], stop[1], stop[5] = svx, svy, swz
                                 found_forward = True
                                 break
-                    if not found_forward and pivot and clear((0., 0., pivot)):
+                    if not found_forward and pivot and clear_live((0., 0., pivot)):
                         stop[5] = pivot
                     decision = policy_mod.Decision(
-                        stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
+                        stop, policy_mod.AVOIDING, "近场实时障碍限制车身扫掠",
                         distance_m=decision.distance_m, bearing=decision.bearing,
                         place_body_points=decision.place_body_points,
                         static_reverse_candidate=decision.static_reverse_candidate,
@@ -3255,19 +3252,22 @@ class NaviPlugin:
                 pose_ms + pose_max_age_ms,
                 self._map_pose_received_ms + int(self._config.max_obs_age_ms),
             )
-        depth_age = (self._config.max_depth_age_ms or self._config.max_obs_age_ms) + (500 if lidar_fresh else 0)
         # Downstream ControlSink drops non-zero motion packets whose
-        # (now_ms - obs_stamp_ms) > max_obs_age_ms. Mirror navigate_to's +500 ms
-        # LiDAR freshness allowance up to the downstream descriptor's max_obs_age_ms.
+        # (now_ms - obs_stamp_ms) > max_obs_age_ms. Respect the downstream
+        # descriptor's declared max_obs_age_ms (works both with and without LiDAR),
+        # and also mirror navigate_to's +500 ms allowance when verified LiDAR is fresh.
         desc_max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
         sink_budget = int(self._config.max_obs_age_ms)
-        if lidar_fresh:
-            expanded = sink_budget + 500
-            if (isinstance(desc_max_age, (int, float))
-                    and not isinstance(desc_max_age, bool) and desc_max_age > 0):
-                sink_budget = max(sink_budget, min(int(desc_max_age), expanded))
-            else:
-                sink_budget = expanded
+        if (isinstance(desc_max_age, (int, float))
+                and not isinstance(desc_max_age, bool) and desc_max_age > 0):
+            sink_budget = max(sink_budget, min(int(desc_max_age), sink_budget + 500))
+        elif lidar_fresh:
+            sink_budget = sink_budget + 500
+        depth_age = (
+            int(self._config.max_depth_age_ms)
+            if self._config.max_depth_age_ms
+            else sink_budget
+        ) + (500 if lidar_fresh else 0)
         sink_obs_deadline = obs_ms + sink_budget
         obs_deadline = min(match_deadline, sink_obs_deadline, safety_ms + int(depth_age))
         return obs_ms, match_deadline, obs_deadline
@@ -3302,17 +3302,18 @@ class NaviPlugin:
                 obs_ms, match_deadline, obs_deadline = self._place_freshness_deadlines(
                     safety_ms, lidar_fresh,
                 )
-                # Expensive sweep checks must not extend the original command lease
-                # or authorize a turn from a limiter baseline the watchdog has reset.
-                nominal_deadline = now_ms + ttl_ms
-                deadline = min(obs_deadline, nominal_deadline)
-                remaining_ms = deadline - sent_ms
+                # Mirror navigate_to: issue the full negotiated TTL from send time
+                # as long as the observation remains within its freshness deadline,
+                # so normal tick compute jitter never shrinks TTL below one 10 Hz
+                # period and triggers spurious downstream watchdog brakes.
+                remaining_ms = obs_deadline - sent_ms
                 min_fresh_ms = self._place_min_freshness_ms()
                 twist = tuple(decision.values[i] for i in (0, 1, 5))
-                steps, _ = self._limiter_transition(twist, now, min(ttl_ms, remaining_ms))
+                eff_ttl = min(ttl_ms, remaining_ms)
+                steps, _ = self._limiter_transition(twist, now, eff_ttl)
                 limiter_ready = steps and self._step_origins(sent_at) == self._step_origins(now)
                 if remaining_ms >= min_fresh_ms and sent_at >= now and limiter_ready:
-                    ttl_ms = min(ttl_ms, remaining_ms)
+                    ttl_ms = eff_ttl
                 else:
                     # Planning itself may consume the final observation budget, or
                     # map_pose may be in a brief >max_obs_age_ms pause within the

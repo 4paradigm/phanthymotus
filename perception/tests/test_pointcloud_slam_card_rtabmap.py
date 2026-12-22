@@ -1539,12 +1539,14 @@ def test_fresh_odom_and_duplicate_scan_cannot_extend_map_match(navigation_inputs
     f.clock.now += 1.5
     f.odom(1100)
     assert f.pose()['last_match_stamp_ms'] == 1000
-    f.clock.now += .6
+    # Exceed the 15 s odom-assisted bridge window while odom stays fresh: duplicate scan cannot extend match.
+    f.clock.now += 14.0
+    f.odom(1150)
     f.cloud(1000)
     f.node._expire_pose()
     assert (f.pose()['status'], f.pose()['stamp_ms']) == ('lost', 1000)
-    f.cloud(1100)
-    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1100)
+    f.cloud(1150)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1150)
 
 
 def test_new_gauge_keeps_its_first_aligned_scan_and_excludes_old_scans(navigation_inputs):
@@ -1763,32 +1765,32 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
             m[0, 3] = x
             return m
 
-        # 80 deg + 0.8 m stays localized (within 95 deg / 1.0 m).
+        # 80 deg + 3.5 m stays localized (within 4.0 m odom-assisted bridge).
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.8, 80.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(3.5, 80.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # 96 deg during translation (>= 0.25 m) drops to lost (strict 95 deg bound).
-        node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.30, 96.), 'body', now)
+        # Stale odom (>= 0.3 s) enforces the stricter 120 deg yaw bound.
+        node._anchor = (1_000_000_000, eye, eye, now - 0.5)
+        node._latest = (1_200_000_000, pose_with(.30, 125.), 'body', now - 0.5)
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
-        # In-place turn (< 0.25 m, fresh odom) stays localized up to 160 deg and drops beyond.
+        # Fresh odom stays localized up to 175 deg and drops beyond.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.14, 140.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(.14, 165.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(0., 165.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(0., 178.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
-        # 1.05 m drops to lost.
+        # Beyond 4.0 m translation drops to lost.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(1.05, 0.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(4.1, 0.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
     finally:
