@@ -300,6 +300,47 @@ def test_workspace_summary_includes_recommended_poses():
     for pt in rec.values():
         assert len(pt) == 3
         assert all(math.isfinite(v) for v in pt)
+    assert set(ws["rest_joints_deg"]) == set(ARM_JOINTS)
+    assert all(v == 0.0 for v in ws["rest_joints_deg"].values())
+
+
+def test_deterministic_recommended_poses_and_nullspace_posture_relaxation():
+    # 1. 左右镜像限位的双臂各自独立求解器，其 recommended_poses_m 应精确镜像对称（无随机漂移）
+    def _arm_xml(side: str, y_sign: float) -> str:
+        lo2, hi2 = (-0.3, 2.5) if y_sign > 0 else (-2.5, 0.3)
+        return f"""
+        <link name="{side}1"/><link name="{side}2"/><link name="{side}3"/><link name="{side}4"/><link name="{side}ee"/>
+        <joint name="{side}j1" type="revolute"><parent link="base"/><child link="{side}1"/>
+          <origin xyz="0 {0.25 * y_sign} 0.2"/><axis xyz="0 1 0"/><limit lower="-2.8" upper="2.0"/></joint>
+        <joint name="{side}j2" type="revolute"><parent link="{side}1"/><child link="{side}2"/>
+          <origin xyz="0 0 0"/><axis xyz="1 0 0"/><limit lower="{lo2}" upper="{hi2}"/></joint>
+        <joint name="{side}j3" type="revolute"><parent link="{side}2"/><child link="{side}3"/>
+          <origin xyz="0 0 -0.25"/><axis xyz="0 0 1"/><limit lower="-1.8" upper="1.8"/></joint>
+        <joint name="{side}j4" type="revolute"><parent link="{side}3"/><child link="{side}4"/>
+          <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.4" upper="0.0"/></joint>
+        <joint name="{side}tip" type="fixed"><parent link="{side}4"/><child link="{side}ee"/>
+          <origin xyz="0 0 -0.25"/></joint>
+        """
+
+    urdf = f"""<?xml version="1.0"?><robot name="sym"><link name="base"/>
+    {_arm_xml('l', 1.0)}{_arm_xml('r', -1.0)}</robot>"""
+    sl = IKSolver(urdf_xml=urdf, base_link="base", tip_link="lee", joint_names=["lj1", "lj2", "lj3", "lj4"])
+    sr = IKSolver(urdf_xml=urdf, base_link="base", tip_link="ree", joint_names=["rj1", "rj2", "rj3", "rj4"])
+    rl = sl.workspace_summary()["recommended_poses_m"]
+    rr = sr.workspace_summary()["recommended_poses_m"]
+    for key in ("down_rest", "front_extend", "side_extend", "up_extend"):
+        assert rl[key][0] == pytest.approx(rr[key][0], abs=1e-3), (key, rl[key], rr[key])
+        assert rl[key][1] == pytest.approx(-rr[key][1], abs=1e-3), (key, rl[key], rr[key])
+        assert rl[key][2] == pytest.approx(rr[key][2], abs=1e-3), (key, rl[key], rr[key])
+
+    # 2. 冗余臂 3D 求解时，零空间放松应逐步消除拧偏的手腕残留，且不损害末端精度
+    solver = _make_solver()
+    q_twisted = [0.1, 0.5, -0.1, 0.9, 0.2, -0.4, 1.2]
+    target_xyz = solver.forward(q_twisted)[:3]
+    res = solver.solve(target_xyz, q_twisted)
+    assert res.converged
+    assert res.position_error_m < 1e-3
+    assert abs(res.joints[-1]) < abs(q_twisted[-1]) - 0.05
 
 
 def test_resample_joint_trajectory_scurve_ease_in_out_and_velocity_bound():

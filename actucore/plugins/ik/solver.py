@@ -715,13 +715,55 @@ class IKSolver:
             v = sh + ratio * (np.array(pt, dtype=np.float64) - sh)
             return [round(float(x), 3) for x in v]
 
-        # 88% 安全直达伸展参考点：避开 99% 奇异边界，同时保证手臂自然伸直而非屈肘折叠
-        side_key = "right_max" if shoulder_origin[1] < -0.03 else "left_max"
+        low = np.array([
+            -math.pi if not math.isfinite(lo) else lo for lo in self.lower
+        ], dtype=np.float64)
+        high = np.array([
+            math.pi if not math.isfinite(hi) else hi for hi in self.upper
+        ], dtype=np.float64)
+        mid = 0.5 * (low + high)
+        span = high - low
+        q25 = low + 0.25 * span
+        q75 = low + 0.75 * span
+        even_mask = (np.arange(self.dof) % 2) == 0
+        probe_seeds = (
+            self._default_nominal,
+            mid,
+            q25,
+            q75,
+            np.where(even_mask, q25, q75),
+            np.where(even_mask, q75, q25),
+        )
+
+        def _probe_cardinal(direction: np.ndarray, fallback_pt: list[float], ratio: float = 0.88) -> list[float]:
+            """沿标准主轴方向做确定性 IK 探测，消除随机采样噪声；不可达时取最近可达点或回退采样极值。"""
+            if max_reach <= 1e-6:
+                return _shrink(fallback_pt, ratio)
+            cand = sh + (ratio * max_reach) * direction
+            best_res = None
+            for seed_q in probe_seeds:
+                res = self.solve(cand, seed_q, extra_joints=extra_joints)
+                if res.converged:
+                    return [round(float(x), 3) for x in cand]
+                if best_res is None or res.position_error_m < best_res.position_error_m:
+                    best_res = res
+            if best_res is not None and best_res.position_error_m < 0.15 * max_reach:
+                reached = self.forward(best_res.joints, extra_joints=extra_joints)[:3]
+                return [round(float(x), 3) for x in reached]
+            return _shrink(fallback_pt, ratio)
+
+        # 88% 确定性安全伸展参考点：避开 99% 奇异边界，消除随机采样导致的不对称与偏移
+        side_sign = -1.0 if shoulder_origin[1] < -0.03 else 1.0
+        side_key = "right_max" if side_sign < 0 else "left_max"
         recommended = {
-            "side_extend": _shrink(refs[side_key], 0.88),
-            "front_extend": _shrink(refs["forward_max"], 0.88),
-            "up_extend": _shrink(refs["up_max"], 0.88),
-            "down_rest": _shrink(down_max, 0.88),
+            "side_extend": _probe_cardinal(np.array([0.0, side_sign, 0.0]), refs[side_key], 0.88),
+            "front_extend": _probe_cardinal(np.array([1.0, 0.0, 0.0]), refs["forward_max"], 0.88),
+            "up_extend": _probe_cardinal(np.array([0.0, 0.0, 1.0]), refs["up_max"], 0.88),
+            "down_rest": _probe_cardinal(np.array([0.0, 0.0, -1.0]), down_max, 0.88),
+        }
+        rest_joints_deg = {
+            name: round(math.degrees(float(v)), 1)
+            for name, v in zip(self.joint_names, self._default_nominal)
         }
         summary = {
             "base_link": self.base_link,
@@ -733,9 +775,11 @@ class IKSolver:
             "reachable_bounds_m": bounds,
             "reference_points_m": refs,
             "recommended_poses_m": recommended,
+            "rest_joints_deg": rest_joints_deg,
             "hint": (
-                "recommended_poses_m 为可直接传给 move_to 的 88% 安全伸直参考点"
-                "（side_extend 侧平举、front_extend 前平举、up_extend 高举、down_rest 自然下垂）。"
+                "recommended_poses_m 为可直接传给 move_to 的 88% 确定性安全伸直参考点"
+                "（side_extend 侧平举、front_extend 前平举、up_extend 高举、down_rest 下垂点）；"
+                "完全复位/自然下垂推荐直接用 move_joints 传 targets_deg=rest_joints_deg（各关节精确归零对称）。"
                 "注意：坐标原点在 base_link（人形机器人通常在腰部/骨盆，不是地面），自然下垂时 z 常为负值，请以 reachable_bounds_m 与 recommended_poses_m 为准，勿把 z=0 当成最低点。"
                 "大范围动作直接一次调用 move_to 到目标点即可，内部已自动做 S 曲线平滑插值，切勿拆成多次小步 move_by。"
                 "不限手腕朝向时优先传 3 维 [x,y,z]。"
@@ -779,10 +823,15 @@ class IKSolver:
         )
         task_dim = 3 if position_only else 6
         use_elbow = elbow_target is not None and self.dof > task_dim and self.dof >= 4
-        use_nullspace = (self.dof > task_dim and self._nullspace_gain > 0.0) or use_elbow
+        use_posture_relax = (not use_elbow) and self.dof > task_dim and self._nullspace_gain > 0.0
+        use_nullspace = use_posture_relax or use_elbow
         eye_task = np.eye(task_dim, dtype=np.float64)
         eye_n = np.eye(self.dof, dtype=np.float64) if use_nullspace else None
         elbow_iters_budget = min(45, max(20, self._max_iterations // 2))
+        # 每步最多做 4 轮限幅零空间姿态放松（单步 <= 0.03 rad），在不触发分支跳变门禁的前提下
+        # 持续消除前序动作残留的腕/肘扭转，并在放松结束后自动做纯主任务精修保证 < 1mm 精度。
+        relax_budget = 4
+        relax_used = 0
 
         iterations = 0
         manip = 0.0
@@ -812,7 +861,8 @@ class IKSolver:
 
             primary_ok = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
             apply_elbow = use_elbow and elbow_p is not None and iterations <= elbow_iters_budget
-            if primary_ok and not apply_elbow:
+            apply_relax = use_posture_relax and relax_used < relax_budget
+            if primary_ok and not apply_elbow and not apply_relax:
                 return SolveResult(
                     joints=tuple(float(v) for v in q),
                     position_error_m=pos_norm,
@@ -831,19 +881,23 @@ class IKSolver:
             coarse = pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol)
             if use_nullspace:
                 # 阻尼伪逆的 (I - J_damped^+ J) 在极小残差处存在阻尼泄漏，会与主任务
-                # 平衡在 ~1mm 附近；常规零空间回归只在粗收敛阶段施加，肘部次级任务在预算内完成后再纯主任务精修。
+                # 平衡在 ~1mm 附近；零空间次级任务（肘部引导或自然姿态放松）在预算内完成后再纯主任务精修。
                 j_pinv = J.T @ np.linalg.solve(A, eye_task)
                 dq = j_pinv @ err
                 null_vec = None
                 if apply_elbow:
                     el_grad = 1.8 * (J_elbow.T @ (elbow_target - elbow_p))
                     null_vec = el_grad + (self._nullspace_gain * (nominal - q) if coarse else 0.0)
-                elif coarse and self._nullspace_gain > 0.0:
+                elif apply_relax:
                     null_vec = self._nullspace_gain * (nominal - q)
                 if null_vec is not None:
                     null_proj = eye_n - j_pinv @ J
                     dq_null = null_proj @ null_vec
-                    if primary_ok and apply_elbow and float(np.linalg.norm(dq_null)) < 2e-3:
+                    if apply_relax:
+                        dq_null = np.clip(dq_null, -0.03, 0.03)
+                        if primary_ok:
+                            relax_used += 1
+                    if primary_ok and (apply_elbow or apply_relax) and float(np.linalg.norm(dq_null)) < 2e-3:
                         return SolveResult(
                             joints=tuple(float(v) for v in q),
                             position_error_m=pos_norm,

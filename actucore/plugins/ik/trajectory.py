@@ -140,12 +140,10 @@ def solve_point_path(
     smooth_passes: int = DEFAULT_SMOOTH_PASSES,
 ) -> SequenceResult:
     """单点目标：支持 3 维 [x,y,z]（仅位置）或 7 维完整位姿，细分链式求解到位。"""
-    target, pos_only = validate_target(target_pose)
-    start_pose = solver.forward(seed_joints, extra_joints=extra_joints)
-    start_wp = start_pose[:3] if pos_only else start_pose
+    target, _ = validate_target(target_pose)
     return solve_sequence(
         solver,
-        [start_wp, target],
+        [target],
         seed_joints,
         max_pos_step=max_pos_step,
         max_rot_step=max_rot_step,
@@ -153,7 +151,7 @@ def solve_point_path(
         rate_hz=rate_hz,
         max_velocity=max_velocity,
         extra_joints=extra_joints,
-        connect_from_current=False,
+        connect_from_current=True,
         elbow_pose=elbow_pose,
         min_duration_s=min_duration_s,
         smooth_passes=smooth_passes,
