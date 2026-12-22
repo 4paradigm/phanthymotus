@@ -378,15 +378,15 @@ class IKPlugin:
                     },
                     "move_to": {
                         "params": ["pose", "arm"],
-                        "description": "平滑插值将指定臂移动到 3 维 [x,y,z] 或 7 维位姿（双臂可并发调用）",
+                        "description": "S 曲线平滑插值一步到位移动到 3 维 [x,y,z] 或 7 维位姿；大范围动作（如平举/前伸/高举/放下）优先直接一次调用（可直接用 get_pose 返回的 recommended_poses_m），勿拆成多次 move_by（双臂可并发）",
                     },
                     "move_by": {
                         "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation"],
-                        "description": "相对当前末端位置/姿态平滑移动（米/弧度，+X前/+Y左/+Z上；双臂可并发调用）",
+                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上）；大跨度目标请直接一次调用 move_to（双臂可并发）",
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm"],
-                        "description": "连续执行指定臂的一组 3 维或 7 维位姿序列（双臂可并发调用）",
+                        "description": "单次连续平滑执行指定臂的一组 3 维或 7 维位姿序列（无需拆成多次 move_to/move_by，双臂可并发）",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -841,13 +841,21 @@ class IKPlugin:
                 return None
             arm_q = [float(v) for v in state[offset:offset + count]]
         pose = solver.forward(arm_q, extra_joints=extra_joints)
+        workspace = solver.workspace_summary(extra_joints=extra_joints)
+        sh = workspace.get("shoulder_origin_m") or [0.0, 0.0, 0.0]
+        max_reach = float(workspace.get("max_reach_m") or 0.0)
+        dist = math.sqrt(
+            (pose[0] - sh[0]) ** 2 + (pose[1] - sh[1]) ** 2 + (pose[2] - sh[2]) ** 2
+        )
+        reach_ratio = round(dist / max_reach, 3) if max_reach > 1e-6 else 0.0
         return {
             "frame": solver.base_link,
             "tip_link": solver.tip_link,
             "pose": list(pose),
+            "reach_ratio": reach_ratio,
             "joints": arm_q,
             "joint_names": list(solver.joint_names),
-            "workspace": solver.workspace_summary(extra_joints=extra_joints),
+            "workspace": workspace,
             "stamp_ms": stamp_ms,
         }
 

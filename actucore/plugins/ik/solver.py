@@ -653,7 +653,8 @@ class IKSolver:
             "right_max": [round(float(v), 3) for v in pts[int(np.argmin(pts[:, 1]))]],
             "up_max": [round(float(v), 3) for v in pts[int(np.argmax(pts[:, 2]))]],
         }
-        return bounds, refs
+        down_max = [round(float(v), 3) for v in pts[int(np.argmin(pts[:, 2]))]]
+        return bounds, refs, down_max
 
     def workspace_summary(self, extra_joints: dict[str, float] | None = None) -> dict:
         """基于 URDF 链路几何与限位采样返回可达包络摘要（已含肩部偏移）。"""
@@ -686,7 +687,21 @@ class IKSolver:
         if shoulder_origin is None:
             shoulder_origin = [0.0, 0.0, 0.0]
 
-        bounds, refs = self._sample_workspace(extra_joints=extra_joints)
+        bounds, refs, down_max = self._sample_workspace(extra_joints=extra_joints)
+        sh = np.array(shoulder_origin, dtype=np.float64)
+
+        def _shrink(pt: list[float], ratio: float = 0.88) -> list[float]:
+            v = sh + ratio * (np.array(pt, dtype=np.float64) - sh)
+            return [round(float(x), 3) for x in v]
+
+        # 88% 安全直达伸展参考点：避开 99% 奇异边界，同时保证手臂自然伸直而非屈肘折叠
+        side_key = "right_max" if shoulder_origin[1] < -0.03 else "left_max"
+        recommended = {
+            "side_extend": _shrink(refs[side_key], 0.88),
+            "front_extend": _shrink(refs["forward_max"], 0.88),
+            "up_extend": _shrink(refs["up_max"], 0.88),
+            "down_rest": _shrink(down_max, 0.88),
+        }
         summary = {
             "base_link": self.base_link,
             "tip_link": self.tip_link,
@@ -696,10 +711,12 @@ class IKSolver:
             "max_reach_m": round(max_reach, 4),
             "reachable_bounds_m": bounds,
             "reference_points_m": refs,
+            "recommended_poses_m": recommended,
             "hint": (
-                "reachable_bounds_m 与 reference_points_m 均为 base_link 系下的真实可达坐标（已含肩部偏移）。"
-                "要让手臂自然伸直平举，目标点距 shoulder_origin_m 建议取 80%~95% 的 max_reach_m；"
-                "距肩部过近会自动屈肘折叠。不限手腕朝向时优先传 3 维 [x,y,z]。"
+                "recommended_poses_m 为可直接传给 move_to 的 88% 安全伸直参考点"
+                "（side_extend 侧平举、front_extend 前平举、up_extend 高举、down_rest 自然下垂）。"
+                "大范围动作直接一次调用 move_to 到目标点即可，内部已自动做 S 曲线平滑插值，切勿拆成多次小步 move_by。"
+                "不限手腕朝向时优先传 3 维 [x,y,z]。"
             ),
         }
         if not extra_joints:
@@ -766,16 +783,37 @@ class IKSolver:
                 lam2 += (self._damping_singular * ratio) ** 2
 
             A = jjt + lam2 * eye_task
+            coarse = pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol)
             if use_nullspace:
                 # 阻尼伪逆的 (I - J_damped^+ J) 在极小残差处存在阻尼泄漏，会与主任务
                 # 平衡在 ~1mm 附近；只在粗收敛阶段施加零空间回归，精收敛阶段纯主任务。
                 j_pinv = J.T @ np.linalg.solve(A, eye_task)
                 dq = j_pinv @ err
-                if pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol):
+                if coarse:
                     null_proj = eye_n - j_pinv @ J
                     dq = dq + null_proj @ (self._nullspace_gain * (nominal - q))
             else:
                 dq = J.T @ np.linalg.solve(A, err)
+
+            # 活跃集限位屏蔽：若部分关节已顶在限位墙上且仍试图向限位外推，
+            # 将其雅可比列置零并由其余自由关节接管，避免 7-DoF 臂在可达点处被锁死在限位墙。
+            blocked = (~self._is_continuous) & (
+                ((q <= self._lower_arr + 1e-6) & (dq < -1e-9))
+                | ((q >= self._upper_arr - 1e-6) & (dq > 1e-9))
+            )
+            if np.any(blocked) and not np.all(blocked):
+                J_eff = J.copy()
+                J_eff[:, blocked] = 0.0
+                A_eff = J_eff @ J_eff.T + lam2 * eye_task
+                if use_nullspace:
+                    j_pinv_eff = J_eff.T @ np.linalg.solve(A_eff, eye_task)
+                    dq = j_pinv_eff @ err
+                    if coarse:
+                        null_proj_eff = eye_n - j_pinv_eff @ J_eff
+                        dq = dq + null_proj_eff @ (self._nullspace_gain * (nominal - q))
+                else:
+                    dq = J_eff.T @ np.linalg.solve(A_eff, err)
+                dq[blocked] = 0.0
 
             dq = np.clip(dq, -self._max_step, self._max_step)
             q = self._clamp(q + dq)

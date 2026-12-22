@@ -53,31 +53,58 @@ def resample_joint_trajectory(
     rate_hz: float,
     max_velocity: list[float] | tuple[float, ...],
 ) -> list[tuple[float, ...]]:
-    """按各关节最大速度和目标控制频率，对连续关节路径做定频线性重采样。
+    """按各关节最大速度和目标控制频率，对连续关节路径做 S 曲线（Minimum-Jerk）定频重采样。
 
-    保证相邻两个下发拍之间，每个关节的增量严格不超过 max_velocity[i] / rate_hz。
+    使用整条路径统一的时间代价弧长参数化 + 五次多项式时间缩放：
+        tau(u) = 10 u^3 - 15 u^4 + 6 u^5,  u in [0, 1]
+    - 起步与刹停的速度、加速度均为 0，消除启停顿挫；
+    - 中间细分节点无缝连续通过，避免段间速度跳变；
+    - 由中值定理 tau'(u) <= 1.875，总时长取 1.875 * T_linear，严格保证相邻两帧
+      每关节增量不超过 max_velocity[i] / rate_hz。
     """
     if not joint_path:
         return []
-    if len(joint_path) == 1 or rate_hz <= 0:
-        return list(joint_path)
+    pts = [tuple(float(v) for v in p) for p in joint_path]
+    if len(pts) == 1 or rate_hz <= 0:
+        return pts
 
     dt = 1.0 / float(rate_hz)
     vel = [max(1e-6, float(v)) for v in max_velocity]
-    out: list[tuple[float, ...]] = [tuple(float(v) for v in joint_path[0])]
 
-    for prev, nxt in zip(joint_path[:-1], joint_path[1:]):
-        seg_time = max(
-            abs(float(b) - float(a)) / v
+    cum_t: list[float] = [0.0]
+    for prev, nxt in zip(pts[:-1], pts[1:]):
+        seg_t = max(
+            abs(b - a) / v
             for a, b, v in zip(prev, nxt, vel)
         )
-        steps = max(1, int(math.ceil(seg_time / dt)))
-        for k in range(1, steps + 1):
-            alpha = k / steps
-            out.append(tuple(
-                float((1.0 - alpha) * a + alpha * b)
-                for a, b in zip(prev, nxt)
-            ))
+        cum_t.append(cum_t[-1] + seg_t)
+
+    total_linear_t = cum_t[-1]
+    if total_linear_t <= 1e-9:
+        return [pts[0], pts[-1]] if pts[0] != pts[-1] else [pts[0]]
+
+    # 五次多项式一阶导峰值 1.875；按此放大总时长即可严格满足峰值速度 <= max_velocity
+    total_t = 1.875 * total_linear_t
+    steps = max(1, int(math.ceil(total_t / dt)))
+
+    out: list[tuple[float, ...]] = [pts[0]]
+    seg_idx = 0
+    last_seg = len(pts) - 2
+    for k in range(1, steps + 1):
+        u = k / steps
+        tau = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        target_s = tau * total_linear_t
+        while seg_idx < last_seg and cum_t[seg_idx + 1] < target_s:
+            seg_idx += 1
+        s0 = cum_t[seg_idx]
+        s1 = cum_t[seg_idx + 1]
+        alpha = 1.0 if s1 <= s0 + 1e-12 else max(0.0, min(1.0, (target_s - s0) / (s1 - s0)))
+        p0 = pts[seg_idx]
+        p1 = pts[seg_idx + 1]
+        out.append(tuple(
+            float((1.0 - alpha) * a + alpha * b)
+            for a, b in zip(p0, p1)
+        ))
     return out
 
 

@@ -16,6 +16,7 @@ from plugins.ik.solver import (
 )
 from plugins.ik.trajectory import (
     StreamTracker,
+    resample_joint_trajectory,
     solve_point_path,
     solve_sequence,
 )
@@ -289,6 +290,55 @@ def test_interpolate_se3_respects_step_bounds():
         dp, dr = pose_distance(a, b)
         assert dp <= 0.02 + 1e-6
         assert dr <= 0.1 + 1e-6
+
+
+def test_workspace_summary_includes_recommended_poses():
+    solver = _make_solver()
+    ws = solver.workspace_summary()
+    rec = ws["recommended_poses_m"]
+    assert set(rec) == {"side_extend", "front_extend", "up_extend", "down_rest"}
+    for pt in rec.values():
+        assert len(pt) == 3
+        assert all(math.isfinite(v) for v in pt)
+
+
+def test_resample_joint_trajectory_scurve_ease_in_out_and_velocity_bound():
+    path = [(0.0, 0.0), (0.5, -0.3), (1.0, -0.6)]
+    max_vel = [1.0, 1.0]
+    rate_hz = 20.0
+    traj = resample_joint_trajectory(path, rate_hz=rate_hz, max_velocity=max_vel)
+    assert len(traj) > 10
+    assert traj[0] == path[0]
+    assert all(abs(a - b) < 1e-9 for a, b in zip(traj[-1], path[-1]))
+    deltas = [
+        max(abs(b - a) for a, b in zip(p0, p1))
+        for p0, p1 in zip(traj[:-1], traj[1:])
+    ]
+    # 任意相邻帧严格满足速度上限
+    assert max(deltas) <= 1.0 / rate_hz + 1e-6
+    # 起步与刹停平滑缓起缓停（显著小于中段峰值速度）
+    mid = deltas[len(deltas) // 2]
+    assert deltas[0] < mid * 0.2
+    assert deltas[-1] < mid * 0.2
+
+
+def test_active_set_joint_limit_masking_converges_from_clamped_seed():
+    solver = _make_solver()
+    q_target = [0.2, 0.4, -0.2, 0.6, 0.1, -0.3, 0.1]
+    target_pos = solver.forward(q_target)[:3]
+    # 把多个关节人为顶死在限位边界上作为 seed，验证活跃集限位屏蔽仍可收敛
+    clamped_seed = [
+        solver.lower[0],
+        solver.upper[1],
+        0.0,
+        solver.lower[3],
+        0.0,
+        solver.upper[5],
+        solver.lower[6],
+    ]
+    res = solver.solve(target_pos, clamped_seed)
+    assert res.converged, f"position_error={res.position_error_m}"
+    assert res.position_error_m < 1e-3
 
 
 def test_realman_rm75_urdf_if_present():
