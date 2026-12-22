@@ -525,6 +525,19 @@ range 读出来是 `d0/cos θ`。形状本身就是答案，而且如果是 rang
 `policy.py` 和 `depth.py` 不碰 ROS 是有意的：这样「目标被人挡住的同时左边还有
 个障碍会怎样」是一条测试，而不是一下午的真机调试。
 
+## `ik` 卡片
+
+`ik` 是通用机械臂逆运动学与关节轨迹控制卡片，负责把单点位姿、相对微调、圆弧、折线序列或在线 `control/eef` 流转为 `motus.control/1` `joint_position` 关节位置指令流，直接复用下游驱动 `servo` 卡片与 `ControlSink` 安全门禁。
+
+- **输入与 URDF 发现**：
+  - 订阅驱动 `joints` 卡片的 `sensor/skeleton`（必须携带有效 `stamp_ms`，缺时间戳或无实时关节状态时严格 fail-closed 拒绝下发）；可选接入 `control/eef`（`schema="motus.control/1", mode="eef_pose"`）在线跟踪，流式模式下 `obs_stamp_ms = min(eef_ms, joint_ms)`。
+  - 从下游 `control_interface.urdf_topic`（驱动通过 `TRANSIENT_LOCAL` QoS 发布的完整 URDF）自动拉取模型并按 `descriptor.groups` 零配置初始化一条或多条活跃机械臂（也可通过配置 `urdf_path` 指定本地 URDF）。
+- **动作与非阻塞 ACP**：
+  - 提供 `get_pose`、`move_to`、`move_by`、`move_arc`、`move_joints`、`execute_sequence`、`interrupt`。
+  - 声明 `x-completion`，所有运动动作均为非阻塞：入队即返回 `action_id`，播完、被 `interrupt` / 抢占或 `stop` 时通过共享 `plugins/acp.py` 后台线程回调 Agent Core `/api/acp/complete`。
+- **自碰撞预检**：
+  - `collision.py` 解析整棵 URDF 运动学树生成连杆胶囊体（优先使用 URDF `<collision>` 几何体；无 `<collision>` 时使用 `config.yaml` 中的保守估计兜底半径），所有轨迹入队前全程预检，碰撞即 fail-closed 拒绝。
+
 ## 构建与运行
 
 只有 Jetson GPU 版 —— 执行模型（VLA、抓取策略、locomotion）都要 GPU，没有 CPU 变体。

@@ -250,7 +250,8 @@ def test_streaming_eef_input_and_fail_closed_silence():
     })))
     cmd = card.next_command()
     assert cmd is not None
-    assert cmd["obs_stamp_ms"] == 1020
+    # 流式模式取 min(eef_ms, joint_ms)，不隐藏陈旧关节观测
+    assert cmd["obs_stamp_ms"] == 1000
 
     # 不可达流式 eef_pose → 静默不发并记入 reject_count
     bad = [p0[0] + 5.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
@@ -568,11 +569,14 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     assert "自碰撞" in mv_col["error"] or "未收敛" in mv_col["error"]
 
 
-def test_move_to_waits_for_completion_and_wakes_on_interrupt():
-    import threading
-    import time
-
+def test_move_to_is_always_non_blocking_and_has_no_wait_param():
     card = _make_card()
+    card._post_acp = lambda *a, **kw: None
+    tool = card.get_tools()[0]
+    assert "wait" not in tool["inputSchema"]["properties"]
+    for spec in tool["inputSchema"]["x-action-params"].values():
+        assert "wait" not in spec["params"]
+
     assert card.dispatch("ik", {
         "action": "start",
         "control_interface": _single_arm_descriptor(),
@@ -586,43 +590,14 @@ def test_move_to_waits_for_completion_and_wakes_on_interrupt():
     p0 = card._solver.forward(q_state)
     target = [p0[0] + 0.04, p0[1], p0[2]]
 
-    # 模拟在线定时器存在：显式 wait=True 阻塞直到队列播完
+    # 即使在线定时器存在且传入 wait=True，也不阻塞 dispatch，立即返回 action_id
     card._timer = object()
-    result_box: dict = {}
-
-    def _run_move():
-        result_box["res"] = card.dispatch("ik", {"action": "move_to", "pose": target, "wait": True})
-
-    t = threading.Thread(target=_run_move)
-    t.start()
-    # 等待入队
-    deadline = time.monotonic() + 1.0
-    while not card._queues and time.monotonic() < deadline:
-        time.sleep(0.005)
-    assert card._queues, "move_to should have enqueued trajectory"
-    # 消费全部帧后应唤醒返回 completed=True
-    for _ in range(500):
-        if card.next_command() is None:
-            break
-    t.join(timeout=2.0)
-    assert not t.is_alive()
-    assert result_box["res"]["ok"] is True
-    assert result_box["res"]["completed"] is True
-    assert result_box["res"]["status"] == "completed"
-
-    # 测试 interrupt 立即唤醒等待中的 move_to
-    result_box.clear()
-    t2 = threading.Thread(target=_run_move)
-    t2.start()
-    deadline = time.monotonic() + 1.0
-    while not card._queues and time.monotonic() < deadline:
-        time.sleep(0.005)
+    res = card.dispatch("ik", {"action": "move_to", "pose": target, "wait": True})
+    assert res["ok"] is True
+    assert res["status"] == "running"
+    assert res["action_id"].startswith("ik_")
+    assert card._queues
     card.dispatch("ik", {"action": "interrupt"})
-    t2.join(timeout=2.0)
-    assert not t2.is_alive()
-    assert result_box["res"]["ok"] is True
-    assert result_box["res"]["interrupted"] is True
-    assert result_box["res"]["status"] == "interrupted"
     card._timer = None
 
 
@@ -1235,3 +1210,18 @@ def test_on_json_input_strict_eef_schema_and_missing_joint_diagnostics():
     info = card.dispatch("ik", {"action": "info"})
     assert info["reject_count"] >= 1
     assert "j7" in info["last_reject_reason"]
+
+    # 缺少时间戳的关节与 eef 消息必须 fail-closed 丢弃，不能伪造为 now_ms
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": [0.0] * 7,
+    })))
+    assert card._joint_state is None
+    assert "时间戳" in card.dispatch("ik", {"action": "info"})["last_reject_reason"]
+
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": [0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    })))
+    assert card._stream_eef_pose is None

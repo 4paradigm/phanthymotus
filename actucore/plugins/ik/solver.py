@@ -640,7 +640,9 @@ class IKSolver:
         qx, qy, qz, qw = matrix_to_quat(R)
         return (float(p[0]), float(p[1]), float(p[2]), qx, qy, qz, qw)
 
-    def _sample_workspace(self, extra_joints: dict[str, float] | None = None, samples: int = 400) -> tuple[dict, dict]:
+    def _sample_workspace(
+        self, extra_joints: dict[str, float] | None = None, samples: int = 400
+    ) -> tuple[dict, dict, dict]:
         """在关节限位内做固定种子 FK 采样，计算 base_link 系下的真实可达边界与极值参考点。"""
         low = np.array([
             -math.pi if not math.isfinite(lo) else lo for lo in self.lower
