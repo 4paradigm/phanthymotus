@@ -1637,7 +1637,7 @@ class _TTSNode(Node):
     def _text_cb(self, msg: String):
         if self.state != "running": return
         try:
-            text = json.loads(msg.data).get("text", "")
+            text = json.loads(msg.data).get("text","")
         except Exception:
             text = msg.data.strip()
         if text:

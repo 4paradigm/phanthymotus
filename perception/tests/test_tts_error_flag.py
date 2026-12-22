@@ -121,7 +121,8 @@ class _FakeSherpaAdapter:
 def test_sherpa_worker_carries_the_error_flag_to_the_hook(monkeypatch):
     """_TTSNode's own worker is the kokoro/phanthyvoice speaking path: its
     on_speaking must carry {"error": true} exactly like the vits2 twin does,
-    and the utterance still closes with on_idle."""
+    and the utterance still closes with on_idle. A normal utterance after it
+    fires the hook without params — the flag does not leak."""
     fired, completed = [], []
     monkeypatch.setattr(tts, "fire_hook",
                         lambda name, params=None: fired.append((name, params)))
@@ -134,6 +135,10 @@ def test_sherpa_worker_carries_the_error_flag_to_the_hook(monkeypatch):
         {"engine": "kokoro-multi", "device": "gpu", "speed": 1.0}, _FakeExecutor())
 
     plugin.dispatch("tts", {"action": "speak", "text": "联网查天气失败了", "error": True})
+    plugin.dispatch("tts", {"action": "speak", "text": "好了"})
 
-    assert _wait_until(lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)])
-    assert completed, "the speak action still got its ACP completion"
+    assert _wait_until(lambda: fired == [
+        ("on_speaking", {"error": True}), ("on_idle", None),
+        ("on_speaking", None), ("on_idle", None),
+    ])
+    assert len(completed) == 2, "both speak actions got their ACP completion"
