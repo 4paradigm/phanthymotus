@@ -586,12 +586,12 @@ def test_move_to_waits_for_completion_and_wakes_on_interrupt():
     p0 = card._solver.forward(q_state)
     target = [p0[0] + 0.04, p0[1], p0[2]]
 
-    # 模拟在线定时器存在：move_to 默认阻塞直到队列播完
+    # 模拟在线定时器存在：显式 wait=True 阻塞直到队列播完
     card._timer = object()
     result_box: dict = {}
 
     def _run_move():
-        result_box["res"] = card.dispatch("ik", {"action": "move_to", "pose": target})
+        result_box["res"] = card.dispatch("ik", {"action": "move_to", "pose": target, "wait": True})
 
     t = threading.Thread(target=_run_move)
     t.start()
@@ -1095,3 +1095,143 @@ def test_collision_escape_from_step0_margin_allowed_while_deeper_blocked():
     res_deeper = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j1": -20.0}})
     assert res_deeper["ok"] is False
     assert res_deeper.get("self_collision") is True
+
+
+def test_x_completion_non_blocking_acp_callbacks():
+    """默认非阻塞运动返回 action_id，播完/中断/抢占时异步回调 ACP。"""
+    import threading
+
+    card = _make_card()
+    tool = card.get_tools()[0]
+    xcomp = tool["inputSchema"]["x-completion"]
+    assert set(xcomp["actions"]) == {"move_to", "move_by", "move_arc", "move_joints", "execute_sequence"}
+    assert xcomp["timeout"] >= 60
+
+    events: list[tuple[str, str, dict]] = []
+    ev_done = threading.Event()
+
+    def _capture(action_id: str, status: str, result: dict):
+        events.append((action_id, status, result))
+        ev_done.set()
+
+    card._post_acp = _capture
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0],
+        "stamp_ms": 1700000005000,
+    })))
+
+    # 1. 正常播完触发 completed
+    res1 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}})
+    assert res1["ok"] is True
+    assert res1["status"] == "running"
+    aid1 = res1["action_id"]
+    assert aid1.startswith("ik_")
+    ev_done.clear()
+    for _ in range(300):
+        if card.next_command() is None:
+            break
+    assert ev_done.wait(timeout=2.0)
+    assert events[-1][0] == aid1 and events[-1][1] == "completed"
+
+    # 2. 中途 interrupt 触发 failed(interrupted)
+    res2 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}})
+    aid2 = res2["action_id"]
+    ev_done.clear()
+    card.dispatch("ik", {"action": "interrupt"})
+    assert ev_done.wait(timeout=2.0)
+    assert events[-1][0] == aid2 and events[-1][1] == "failed"
+    assert events[-1][2]["reason"] == "interrupted"
+
+    # 3. 抢占触发旧 action failed(preempted)
+    res3 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}})
+    aid3 = res3["action_id"]
+    ev_done.clear()
+    res4 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": -5.0}})
+    assert res4["action_id"] != aid3
+    assert ev_done.wait(timeout=2.0)
+    assert events[-1][0] == aid3 and events[-1][1] == "failed"
+    assert events[-1][2]["reason"] == "preempted"
+
+
+def test_fail_closed_without_live_joint_state_never_fabricates_obs_stamp_or_joints():
+    """无实时关节状态时，即使显式传 seed，next_command 必须 fail-closed（不伪造 obs_stamp_ms 或非活跃关节）。"""
+    card = _make_card()
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+
+    seed = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    res = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}, "seed": seed})
+    assert res["ok"] is True
+    # 无实时观测 → next_command 必须返回 None，绝不伪造 obs_stamp_ms 或填充默认关节
+    assert card.next_command() is None
+    assert card._published == 0
+    assert card._reject_count >= 1
+
+    # 注入真实关节观测后，恢复下发且 obs_stamp_ms 严格等于实测时间戳
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": seed,
+        "stamp_ms": 1700000099999,
+    })))
+    cmd = card.next_command()
+    assert cmd is not None
+    assert cmd["obs_stamp_ms"] == 1700000099999
+
+
+def test_config_rejects_restart_only_keys_while_running():
+    """运行中禁止热改 restart-only 字段，且不污染 info.topic；stop 后允许修改。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    orig_topic = card.dispatch("ik", {"action": "info"})["topic"]
+
+    bad = card.dispatch("ik", {"action": "config", "topic": "/fake/new_topic", "rate_hz": 100.0})
+    assert bad["ok"] is False
+    assert card.dispatch("ik", {"action": "info"})["topic"] == orig_topic
+
+    # 运行中允许热改非重启项（如 pose_rate_hz）
+    ok_hot = card.dispatch("ik", {"action": "config", "pose_rate_hz": 10.0})
+    assert ok_hot["status"] == "ok"
+
+    # stop 后允许修改 topic
+    card.dispatch("ik", {"action": "stop"})
+    ok_stopped = card.dispatch("ik", {"action": "config", "topic": "/custom/ik/cmd"})
+    assert ok_stopped["status"] == "ok"
+    assert card.dispatch("ik", {"action": "info"})["topic"] == "/custom/ik/cmd"
+
+
+def test_on_json_input_strict_eef_schema_and_missing_joint_diagnostics():
+    """裸 pose 字段不得误触发 control/eef；skeleton 缺关节时记录具体缺失关节名。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+
+    # 裸 pose 字段（无 motus.control/1 + eef_pose）应被忽略
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "pose": [0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    })))
+    assert card._stream_eef_pose is None
+
+    # 缺少部分下游声明关节的 skeleton 帧应记录缺失关节名
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "joints": [{"name": "j1", "q": 0.0}, {"name": "j2", "q": 0.0}],
+    })))
+    info = card.dispatch("ik", {"action": "info"})
+    assert info["reject_count"] >= 1
+    assert "j7" in info["last_reject_reason"]
