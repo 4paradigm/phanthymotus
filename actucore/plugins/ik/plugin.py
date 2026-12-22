@@ -409,7 +409,7 @@ class IKPlugin:
                         "description": (
                             "多臂同步目标字典（推荐用于双臂同时运动，一次调用即可同拍同步起跑并做双臂互碰联合预检）："
                             "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]}；"
-                            "execute_sequence 时为 {\"arm_l\": [[...],...], \"arm_r\": [[...],...]}；"
+                            "execute_sequence 时每条臂可传位姿列表 [[...],...] 或圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\",\"angle_deg\":360}（支持一边画圆一边画方同起同落，无需手算圆周点）；"
                             "move_arc 时为 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, \"arm_r\": {...}}；"
                             "move_joints 时为 {\"arm_l\": {\"deltas_deg\": {...}}, \"arm_r\": {\"targets_deg\": {...}}}"
                         ),
@@ -470,7 +470,7 @@ class IKPlugin:
                     },
                     "execute_sequence": {
                         "params": ["poses", "arm", "arms", "sync_duration", "wait"],
-                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完并返回 end_pose）；ROS REP-103 坐标系 +X前/-X后、+Y左/-Y右、+Z上/-Z下，身前画图/摆动应在 Y-Z 平面（固定 x，变化 y 左右和 z 上下，勿把 x 当左右）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值并做拐角平滑；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
+                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完并返回 end_pose）；ROS REP-103 坐标系 +X前/-X后、+Y左/-Y右、+Z上/-Z下，身前画图/摆动应在 Y-Z 平面（固定 x，变化 y 左右和 z 上下，勿把 x 当左右）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值并做拐角平滑；双臂同步直接传 arms（支持混合传参：一条臂传圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\"}、另一条臂传折线顶点列表 [[...],...]，一次调用同起同落，切勿用脚本手算圆周点）",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -1270,7 +1270,29 @@ class IKPlugin:
             seq, err = _try_joint()
             return seq, "joint", err
 
-        # auto: 优先直线 MoveL，遇中间奇异/自碰自动回退 MoveJ
+        # auto: 大跨度到位（> 0.45m，如从垂臂抬到胸前/高举）优先自然快速的 MoveJ，
+        # 中短距离（<= 0.45m）优先精确直线 MoveL，遇奇异或自碰自动互为回退。
+        dist_m = 0.0
+        if isinstance(pose, (list, tuple)) and len(pose) >= 3:
+            try:
+                cur_xyz = solver.forward(seed, extra_joints=extra)[:3]
+                dist_m = math.sqrt(
+                    (float(pose[0]) - cur_xyz[0]) ** 2
+                    + (float(pose[1]) - cur_xyz[1]) ** 2
+                    + (float(pose[2]) - cur_xyz[2]) ** 2
+                )
+            except (KinematicsError, TypeError, ValueError):
+                dist_m = 0.0
+
+        if dist_m > 0.45:
+            seq_j, jnt_err = _try_joint()
+            if seq_j is not None:
+                return seq_j, "joint", ""
+            seq, lin_err = _try_linear()
+            if seq is not None:
+                return seq, "linear", ""
+            return None, "auto", f"{jnt_err}（自动回退 MoveL 亦失败：{lin_err}）"
+
         seq, lin_err = _try_linear()
         if seq is not None:
             return seq, "linear", ""
@@ -1391,24 +1413,43 @@ class IKPlugin:
                 )
                 used_mode = "arc"
             elif is_sequence:
-                if not isinstance(target_spec, list) or not target_spec:
-                    return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表")
-                seq = solve_sequence(
-                    solver,
-                    target_spec,
-                    seed,
-                    max_pos_step=max_pos_step,
-                    max_rot_step=max_rot_step,
-                    max_joint_jump=max_joint_jump,
-                    rate_hz=self._rate_hz,
-                    max_velocity=arm_slice.get("max_velocity"),
-                    extra_joints=extra,
-                    connect_from_current=connect_from_current,
-                )
+                if isinstance(target_spec, dict):
+                    # 允许 execute_sequence.arms 混合传参：某臂传圆弧字典、另臂传折线列表，实现异构双臂同起同落
+                    arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
+                    if arc_err or not arc_pts:
+                        return self._error(f"{arm_name} 圆弧参数无效：{arc_err}")
+                    seq = solve_sequence(
+                        solver,
+                        arc_pts,
+                        seed,
+                        max_pos_step=max_pos_step,
+                        max_rot_step=max_rot_step,
+                        max_joint_jump=max_joint_jump,
+                        rate_hz=self._rate_hz,
+                        max_velocity=arm_slice.get("max_velocity"),
+                        extra_joints=extra,
+                        connect_from_current=True,
+                    )
+                    used_mode = "arc"
+                elif isinstance(target_spec, list) and target_spec:
+                    seq = solve_sequence(
+                        solver,
+                        target_spec,
+                        seed,
+                        max_pos_step=max_pos_step,
+                        max_rot_step=max_rot_step,
+                        max_joint_jump=max_joint_jump,
+                        rate_hz=self._rate_hz,
+                        max_velocity=arm_slice.get("max_velocity"),
+                        extra_joints=extra,
+                        connect_from_current=connect_from_current,
+                    )
+                else:
+                    return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表或圆弧参数字典")
             else:
                 seq, used_mode, plan_err = self._plan_move_to(
                     arm_name, solver, arm_slice, target_spec, seed,
-                    mode=mode, extra=extra, check_single_collision=False,
+                    mode=mode, extra=extra, check_single_collision=True,
                 )
                 if seq is None:
                     return {"ok": False, "arm": arm_name, "error": f"{arm_name} 规划失败：{plan_err}"}

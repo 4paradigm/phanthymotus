@@ -889,3 +889,30 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     assert res_async["ok"] is True, res_async
     assert res_async["sync_duration"] is False
     assert res_async["arms"]["arm_l"]["steps"] < res_async["arms"]["arm_r"]["steps"]
+
+    # 3. execute_sequence.arms 异构同步：左臂圆弧字典 + 右臂折线列表，同起同落
+    dual_card.dispatch("ik", {"action": "interrupt"})
+    q_init = [-0.6, 0.3, -0.8, -0.6, -0.3, -0.8]
+    dual_card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": dual_joints,
+        "positions": q_init,
+        "stamp_ms": 1700000003000,
+    })))
+    pl = list(dual_card._solvers["arm_l"].forward(q_init[:3])[:3])
+    pr = list(dual_card._solvers["arm_r"].forward(q_init[3:])[:3])
+    res_mixed = dual_card.dispatch("ik", {
+        "action": "execute_sequence",
+        "arms": {
+            "arm_l": {"center": [pl[0], pl[1], pl[2]], "radius": 0.03, "plane": "yz", "angle_deg": 360},
+            "arm_r": [
+                [pr[0], pr[1] - 0.03, pr[2]],
+                [pr[0], pr[1] - 0.03, pr[2] + 0.03],
+                [pr[0], pr[1], pr[2] + 0.03],
+                [pr[0], pr[1], pr[2]],
+            ],
+        },
+    })
+    assert res_mixed["ok"] is True, res_mixed
+    assert res_mixed["arms"]["arm_l"]["motion_mode"] == "arc"
+    assert res_mixed["arms"]["arm_r"]["motion_mode"] == "linear"
+    assert res_mixed["arms"]["arm_l"]["steps"] == res_mixed["arms"]["arm_r"]["steps"]
