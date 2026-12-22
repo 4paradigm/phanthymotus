@@ -300,13 +300,21 @@ the Python it actually ships:
         elif t.status == "skipped":
             body += f"\n> `{t.component}` not run — {t.skip_reason}\n"
 
+    for t in tests:
+        for check in t.checks:
+            if "FAILED" in check:
+                body += f"\n> :x: `{t.component}`: {check.splitlines()[0]}\n"
     failing = [(t, t.failing_ids) for t in tests if t.failing_ids]
     if failing:
         body += "\n<details>\n<summary>Failing tests</summary>\n\n"
         for t, ids in failing:
             body += f"**{t.component}**\n\n"
+            flaky, pre = set(t.flaky_ids), set(t.preexisting_ids)
             for test_id in ids[:MAX_LISTED_FAILING_TESTS]:
-                body += f"- `{test_id}`\n"
+                note = (" — passed when re-run (flaky)" if test_id in flaky
+                        else " — also fails on the base branch" if test_id in pre
+                        else "")
+                body += f"- `{test_id}`{note}\n"
             if len(ids) > MAX_LISTED_FAILING_TESTS:
                 body += f"- … and {len(ids) - MAX_LISTED_FAILING_TESTS} more\n"
             body += "\n"
@@ -507,6 +515,26 @@ Once this PR is approved, the version becomes installable from the web console.
     return out
 
 
+def format_review_next_step(head_sha: str) -> str:
+    """Closing comment for a build-only job: test it, report it, then ask for review."""
+    return f"""{BOT_MARKER}
+## PR Review Agent — 下一步
+
+`{head_sha[:7]}` 已完成构建，本次**没有**运行测试和代码评审。
+
+如果你用上面的镜像在真机上测试成功了：
+
+1. 在本 PR 里评论你的测试结果：在哪台机器上测的、测了什么、结果如何（日志、截图或视频都可以）。
+2. 然后评论下面这条命令，运行测试用例和代码评审：
+
+```
+/request_bot_review review
+```
+
+评审会把你的真机测试结果作为依据之一；会动硬件的改动，没有真机结果通常不能合并。
+"""
+
+
 def format_no_build_needed(head_sha: str) -> str:
     """No buildable changes detected — proceeding straight to review."""
     return f"""{BOT_MARKER}
@@ -680,8 +708,8 @@ def format_interrupted(head_sha: str, was_running: bool) -> str:
 ## PR Review Agent — Interrupted
 
 Review of `{head_sha[:7]}` {what} because the agent was stopped or restarted.
-
-Comment `/request_bot_review` again to retrigger.
+It is queued again and will run from the start when the agent is back — no need
+to retrigger.
 """
 
 
@@ -708,6 +736,16 @@ Push a new commit to review the change, or use
 """
 
 
+def format_skipped_not_open(merged: bool) -> str:
+    """A trigger on a PR that is closed or already merged."""
+    state = "已合并" if merged else "已关闭"
+    return f"""{BOT_MARKER}
+## PR Review Agent — 未执行
+
+这个 PR {state}，不再构建或评审。需要的话请在新的 PR 上触发。
+"""
+
+
 def format_skipped_already_reviewed(
     head_sha: str, status: str, finished_at: float | None
 ) -> str:
@@ -719,13 +757,14 @@ def format_skipped_already_reviewed(
         when = f" on {ts.strftime('%Y-%m-%d %H:%M')} UTC"
 
     return f"""{BOT_MARKER}
-## PR Review Agent — Already reviewed
+## PR Review Agent — Already built
 
-`{head_sha[:7]}` was already reviewed{when} (result: `{status}`). This request
-was skipped rather than rebuilding an unchanged commit.
+`{head_sha[:7]}` was already built{when} (result: `{status}`). This request was
+skipped rather than rebuilding an unchanged commit.
 
-- Pushed a fix? The new commit will be reviewed when you trigger again.
-- Want this commit re-reviewed anyway? Use `/request_bot_review force`.
+- Want the tests and the code review? Comment `/request_bot_review review` — it
+  always runs, no `force` needed.
+- Need a fresh build of this same commit? Use `/request_bot_review force`.
 """
 
 
@@ -810,7 +849,11 @@ def format_help_message() -> str:
 ```
 /request_bot_review
 ```
-Triggers a full build and review of the current PR head commit.
+Builds the current PR head commit and posts the image references. It does not
+run the tests or the code review — ask for those with `review`:
+```
+/request_bot_review review
+```
 
 ### Options
 
@@ -819,9 +862,17 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review help
   ```
 
-- **`force`** — Re-review a commit that was already reviewed
+- **`force`** — Rebuild a commit that was already built. Not needed with
+  `review`: asking for a review always runs one.
   ```
   /request_bot_review force
+  ```
+
+- **`review`** — Also run the test suites and the code review (slow: several
+  minutes per PR). Runs even if this commit was reviewed before — no `force`
+  needed. Combine with anything below, e.g. `review jp61`.
+  ```
+  /request_bot_review review
   ```
 
 - **`skip-build`** — Skip the build step, only run the review (requires cached build)
@@ -829,14 +880,14 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review skip-build
   ```
 
-- **`build-only`** — Only build, skip the review step
+- **`build-only`** — Only build (the default; kept for old habits)
   ```
   /request_bot_review build-only
   ```
 
-- **`skip-tests`** — Skip running `agent-core/tests` / `perception/tests` /
-  `actucore/tests` in the images this job builds. They run by default, do not
-  block the review, and are fed to the reviewer as context.
+- **`skip-tests`** — With `review`, skip the test suites (agent-core,
+  perception, actucore and the driver's own tests) that otherwise run in the
+  images this job builds and are fed to the reviewer as context.
   ```
   /request_bot_review skip-tests
   ```
@@ -869,7 +920,7 @@ Triggers a full build and review of the current PR head commit.
 ```
 
 ### Notes
-- Only one review runs at a time per commit. Repeat triggers on the same commit are skipped unless `force` is specified.
+- Only one job runs at a time per commit. A repeated bare trigger on an already-built commit is skipped unless `force` is specified; `review` always runs.
 - Build artifacts are cached, so `skip-build` works only after a successful build.
 - Reviews typically take 15-25 minutes depending on the PR size and build targets.
 """

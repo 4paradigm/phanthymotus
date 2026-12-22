@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .config import Config
 from .github_client import GitHubClient
+from .comments import BOT_MARKER
 from .trigger import create_job_from_comment
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class Poller:
         self._job_queue = job_queue
         self._store = store
         self._task: asyncio.Task | None = None
+        self._backfill_task: asyncio.Task | None = None
         self._state_path = Path(config.data_dir) / "poller_state.json"
 
         # repo_full_name -> ISO8601 timestamp of last successful check
@@ -93,6 +95,11 @@ class Poller:
         """Load state and start the polling loop."""
         self._load_state()
         self._task = asyncio.create_task(self._loop(), name="poller")
+        # Its own task, not a step of the poll cycle: listing closed PRs takes
+        # 70-100 s from the build host, and inline it stopped trigger polling
+        # for that long every five minutes ("Last poll 1m ago · STALE").
+        self._backfill_task = asyncio.create_task(
+            self._backfill_loop(), name="merge-backfill")
         logger.info(
             f"Poller started (interval={self._config.poll_interval_seconds}s, "
             f"repos={list(self._config.repos)})"
@@ -100,13 +107,14 @@ class Poller:
 
     async def stop(self):
         """Stop the polling loop and persist state."""
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        for task in (self._task, self._backfill_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._task = self._backfill_task = None
         self._save_state()
 
     # ── Polling loop ──────────────────────────────────────────────────────────
@@ -140,15 +148,25 @@ class Poller:
         self.last_poll_at = _now_iso()
         self._save_state()
 
-        # Piggybacks on the same loop rather than owning a task: it shares the
-        # repo list and the client, and runs far less often than it.
-        if time.monotonic() - self._last_backfill >= MERGE_BACKFILL_INTERVAL_SECONDS:
+    async def _backfill_loop(self):
+        """Record merge commits every MERGE_BACKFILL_INTERVAL_SECONDS, apart from polling.
+
+        The first pass runs at start, which catches PRs merged while the agent
+        was down.
+        """
+        while True:
             self._last_backfill = time.monotonic()
             for repo in self._config.repos:
                 try:
                     await self._backfill_merge_commits(repo)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     logger.warning(f"Merge backfill failed for {repo}: {e}")
+            try:
+                await asyncio.sleep(MERGE_BACKFILL_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                break
 
     async def _backfill_merge_commits(self, repo: str):
         """Record the merge commit of PRs that have been reviewed and merged.
@@ -237,6 +255,12 @@ class Poller:
 
         body = comment.get("body") or ""
         if "/request_bot_review" not in body:
+            return
+        # The agent's own comments quote the command; they are never triggers
+        # (trigger.create_job_from_comment enforces it too). Dropped here so
+        # they do not count as triggers or fill the log.
+        if BOT_MARKER in body:
+            self._mark_processed(comment_id)
             return
 
         pr_number = _extract_pr_number(comment)

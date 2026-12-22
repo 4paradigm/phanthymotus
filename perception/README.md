@@ -784,6 +784,20 @@ listing only what its model has, and changing either reloads nothing. Adding a t
   the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
   business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
   audit-only by its own policy and is left out.
+- **Lexicon.** The archives' `frontend_lexicon.json` is no longer read. The frontend
+  takes `KOKORO_TRT_LEXICON` (`utils/model_downloader.py`) instead: one 1.5 MB file
+  for both engines and every platform line, on COS as
+  `kokoro-trt/frontend_lexicon-v<N>-<date>.json`, pinned by size and SHA256 and
+  downloaded to `<model_dir>/lexicon/`. It is pinned apart from the plans for two
+  reasons. It changes weekly and the plans do not, so in the archive every fix cost
+  each robot a ~320 MB download, and the six archives had drifted: v13 on JP6/JP5,
+  v17 on DRIVE OS. And it has to ship with `kokoro_trt_frontend.py`: v18's 4,213
+  terms take 67 ms per scan with the older regex frontend and 0.3 ms with the trie,
+  and its `jieba_phrases` are read only by the current frontend. To update it,
+  upload the new file under a new versioned name, verify a downloaded copy, and
+  change the pin in the same commit as any frontend change it needs. Currently v18
+  (lanxijiang/Kokoro-Multi-TRT-JP61 `v18_20261215`): 4,213 entries, 6,160 English
+  overrides, 5,414 Chinese readings, 1,786 jieba phrases and 412 units.
 - **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
   source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
   computes them from the acoustic stage's F0. The runtime recognises the variant by
@@ -2033,8 +2047,14 @@ Topics, all by naming convention — nothing new to wire on the canvas:
 |---|---|---|
 | `<input>/robot_voice` | in | from echo_cancellation, see § Echo Cancellation. Never arriving is fine: the session then runs on utterances alone, and `info().dialogue.robot_voice_note` says so |
 | `<asr>/dialogue_control` | in | `{"op": "end", "session_id"?}` — ends the session (`control`); a `session_id` that is not the current one is ignored. BEST_EFFORT reader |
-| `<asr>/asr_session` | out | `{"event": "start"\|"end", "session_id", "opened_by": "wake"\|"robot_speech", "reason" (end only: timeout\|control\|config\|stop\|rewake), "t"}`. RELIABLE |
 | `<asr>` | out | wake utterances: the usual payload with `kws_triggered: true` plus `session_id`, `session_opened_by`, `robot_speaking`. In-session non-wake: the same plus `dialogue: true`, `kws_triggered: false`, `priority: 1` |
+
+Session state has no topic of its own. Which session an utterance belongs to
+travels on the utterance itself, and that is all agent-core reads
+(`collector.py`, `steer_judge.py`). There was an `<asr>/asr_session` topic of
+start/end events; nothing ever subscribed to it, so it was removed. The
+transitions are logged (`[asr] dialogue session start|end`) and the last 20 are
+in `info().dialogue.recent_session_events`.
 
 `robot_speaking` is true when the utterance's speech overlaps an interval in
 which `robot_voice` said the robot was audible. Expiry and the end of the grace
@@ -4718,7 +4738,6 @@ Three rules that follow, each with a reason:
 | Input (mic) | `/{namespace}/mic/audio` or `/{namespace}/ext_mic/{id}/audio` | `audio/pcm-16k` |
 | Output (ASR result) | `{input_topic}/asr` | `data/json` |
 | Output (ASR overheard) | `{input_topic}/asr_background` | `data/json` |
-| Output (ASR dialogue session) | `{input_topic}/asr/asr_session` | `data/json` |
 | Input (ASR dialogue control) | `{input_topic}/asr/dialogue_control` | `data/json` |
 | Output (echo_cancellation) | `{input_topic}/clean` | `audio/pcm-16k` |
 | Output (robot voice window) | `{input_topic}/clean/robot_voice` | `data/json` |
