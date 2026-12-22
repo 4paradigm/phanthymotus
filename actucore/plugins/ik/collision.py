@@ -471,3 +471,77 @@ class SelfCollisionChecker:
             min_clearance_m=min_clearance,
             pair=worst_pair,
         )
+
+    def repulsion_gradient(
+        self,
+        joint_map: dict[str, float],
+        active_joint_names: tuple[str, ...] | list[str],
+        *,
+        influence_distance_m: float = 0.04,
+        eps: float = 1e-3,
+    ) -> tuple[float, np.ndarray]:
+        """当最接近连杆对的余量小于 influence_distance_m 时，计算提升安全余量的关节梯度。
+
+        仅在逼近躯干/头部/对侧臂（余量 < 4 cm）时触发，只对最接近的少数连杆对做局部中心差分，
+        用于 IK 零空间避碰阻尼，使肘部/前臂平滑绕开身体而不破坏末端精度。
+        """
+        dof = len(active_joint_names)
+        grad = np.zeros(dof, dtype=np.float64)
+        if not self._pairs or dof == 0:
+            return math.inf, grad
+
+        poses = self._tree_fk(joint_map)
+        world_segs: list[tuple[np.ndarray, np.ndarray] | None] = []
+        for c in self._capsules:
+            pose = poses.get(c.link)
+            world_segs.append(None if pose is None else (pose[1] + pose[0] @ c.local_a, pose[1] + pose[0] @ c.local_b))
+
+        near_pairs: list[tuple[float, int, int]] = []
+        min_clear = math.inf
+        for i, j in self._pairs:
+            si, sj = world_segs[i], world_segs[j]
+            if si is None or sj is None:
+                continue
+            ci, cj = self._capsules[i], self._capsules[j]
+            clear = segment_distance(si[0], si[1], sj[0], sj[1]) - (ci.radius + cj.radius + self._margin)
+            if clear < min_clear:
+                min_clear = clear
+            if clear < influence_distance_m:
+                near_pairs.append((clear, i, j))
+
+        if not near_pairs:
+            return min_clear, grad
+
+        # 仅取最危险的前 3 对连杆，保持每步求解 < 0.1 ms
+        near_pairs.sort(key=lambda item: item[0])
+        top_pairs = [(i, j) for _, i, j in near_pairs[:3]]
+
+        def _eval_subset(jmap: dict[str, float]) -> float:
+            ps = self._tree_fk(jmap)
+            best = math.inf
+            for i, j in top_pairs:
+                ci, cj = self._capsules[i], self._capsules[j]
+                pi, pj = ps.get(ci.link), ps.get(cj.link)
+                if pi is None or pj is None:
+                    continue
+                d = segment_distance(
+                    pi[1] + pi[0] @ ci.local_a, pi[1] + pi[0] @ ci.local_b,
+                    pj[1] + pj[0] @ cj.local_a, pj[1] + pj[0] @ cj.local_b,
+                )
+                c_val = d - (ci.radius + cj.radius + self._margin)
+                if c_val < best:
+                    best = c_val
+            return best
+
+        work = dict(joint_map)
+        for idx, jname in enumerate(active_joint_names):
+            base_v = float(work.get(jname, 0.0))
+            work[jname] = base_v + eps
+            c_plus = _eval_subset(work)
+            work[jname] = base_v - eps
+            c_minus = _eval_subset(work)
+            work[jname] = base_v
+            if math.isfinite(c_plus) and math.isfinite(c_minus):
+                grad[idx] = (c_plus - c_minus) / (2.0 * eps)
+
+        return min_clear, grad

@@ -797,11 +797,15 @@ class IKSolver:
         extra_joints: dict[str, float] | None = None,
         q_nominal=None,
         elbow_pose=None,
+        collision_checker=None,
+        collision_joint_map: dict[str, float] | None = None,
     ) -> SolveResult:
         """单点逆解：支持 3 维 [x,y,z]（仅位置）或 7 维 [x,y,z,qx,qy,qz,qw]（完整位姿）。
 
-        可选 `elbow_pose`（[ex, ey, ez]）：作为冗余零空间次级任务，在不牺牲末端精度的前提下
-        将肘关节拉向目标方向（例如抬肘敬礼、外展避障）。
+        - 可选 `elbow_pose`（[ex, ey, ez]）：作为冗余零空间次级任务，在不牺牲末端精度的前提下
+          将肘关节拉向目标方向（例如抬肘敬礼、外展避障）。
+        - 可选 `collision_checker` + `collision_joint_map`：当连杆逼近躯干/头部/对侧臂（余量 < 4 cm）时，
+          在零空间施加平滑避碰势场梯度，让手臂自动绕开身体，避免贴身动作频繁碰壁。
         """
         target, position_only = validate_target(target_pose)
         q = self._clamp(self._validate_joints(seed))
@@ -823,8 +827,9 @@ class IKSolver:
         )
         task_dim = 3 if position_only else 6
         use_elbow = elbow_target is not None and self.dof > task_dim and self.dof >= 4
+        use_collision = collision_checker is not None and self.dof > task_dim
         use_posture_relax = (not use_elbow) and self.dof > task_dim and self._nullspace_gain > 0.0
-        use_nullspace = use_posture_relax or use_elbow
+        use_nullspace = use_posture_relax or use_elbow or use_collision
         eye_task = np.eye(task_dim, dtype=np.float64)
         eye_n = np.eye(self.dof, dtype=np.float64) if use_nullspace else None
         elbow_iters_budget = min(45, max(20, self._max_iterations // 2))
@@ -832,6 +837,10 @@ class IKSolver:
         # 持续消除前序动作残留的腕/肘扭转，并在放松结束后自动做纯主任务精修保证 < 1mm 精度。
         relax_budget = 4
         relax_used = 0
+        col_budget = 12
+        col_used = 0
+        col_influence_m = 0.04
+        col_work_map = dict(collision_joint_map) if (use_collision and collision_joint_map is not None) else ({} if use_collision else None)
 
         iterations = 0
         manip = 0.0
@@ -862,7 +871,21 @@ class IKSolver:
             primary_ok = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
             apply_elbow = use_elbow and elbow_p is not None and iterations <= elbow_iters_budget
             apply_relax = use_posture_relax and relax_used < relax_budget
-            if primary_ok and not apply_elbow and not apply_relax:
+            col_grad = None
+            col_clear = math.inf
+            if use_collision and col_work_map is not None and col_used < col_budget:
+                for jname, jv in zip(self.joint_names, q):
+                    col_work_map[jname] = float(jv)
+                col_clear, raw_grad = collision_checker.repulsion_gradient(
+                    col_work_map, self.joint_names, influence_distance_m=col_influence_m
+                )
+                if col_clear < col_influence_m and float(np.linalg.norm(raw_grad)) > 1e-6:
+                    # 越接近碰撞面斥力越强，平滑推离身体
+                    weight = min(2.5, (col_influence_m - col_clear) / col_influence_m * 2.0 + 0.3)
+                    col_grad = weight * (raw_grad / (float(np.linalg.norm(raw_grad)) + 1e-6))
+            apply_col = col_grad is not None
+
+            if primary_ok and not apply_elbow and not apply_relax and not apply_col:
                 return SolveResult(
                     joints=tuple(float(v) for v in q),
                     position_error_m=pos_norm,
@@ -881,7 +904,7 @@ class IKSolver:
             coarse = pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol)
             if use_nullspace:
                 # 阻尼伪逆的 (I - J_damped^+ J) 在极小残差处存在阻尼泄漏，会与主任务
-                # 平衡在 ~1mm 附近；零空间次级任务（肘部引导或自然姿态放松）在预算内完成后再纯主任务精修。
+                # 平衡在 ~1mm 附近；零空间次级任务（肘部引导、避碰斥力或姿态放松）在预算内完成后再纯主任务精修。
                 j_pinv = J.T @ np.linalg.solve(A, eye_task)
                 dq = j_pinv @ err
                 null_vec = None
@@ -890,14 +913,20 @@ class IKSolver:
                     null_vec = el_grad + (self._nullspace_gain * (nominal - q) if coarse else 0.0)
                 elif apply_relax:
                     null_vec = self._nullspace_gain * (nominal - q)
+                if apply_col:
+                    null_vec = col_grad if null_vec is None else (null_vec + col_grad)
                 if null_vec is not None:
                     null_proj = eye_n - j_pinv @ J
                     dq_null = null_proj @ null_vec
-                    if apply_relax:
+                    if apply_col:
+                        dq_null = np.clip(dq_null, -0.06, 0.06)
+                        if primary_ok:
+                            col_used += 1
+                    elif apply_relax:
                         dq_null = np.clip(dq_null, -0.03, 0.03)
                         if primary_ok:
                             relax_used += 1
-                    if primary_ok and (apply_elbow or apply_relax) and float(np.linalg.norm(dq_null)) < 2e-3:
+                    if primary_ok and (apply_elbow or apply_relax or apply_col) and float(np.linalg.norm(dq_null)) < 2e-3:
                         return SolveResult(
                             joints=tuple(float(v) for v in q),
                             position_error_m=pos_norm,

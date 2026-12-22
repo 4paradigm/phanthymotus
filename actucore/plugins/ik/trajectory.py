@@ -56,16 +56,18 @@ def resample_joint_trajectory(
     max_velocity: list[float] | tuple[float, ...],
     min_duration_s: float = 0.0,
     smooth_passes: int = 0,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
+    lower_limits: list[float] | tuple[float, ...] | None = None,
+    upper_limits: list[float] | tuple[float, ...] | None = None,
 ) -> list[tuple[float, ...]]:
     """按各关节最大速度和目标控制频率，对连续关节路径做 S 曲线（Minimum-Jerk）定频重采样。
 
     使用整条路径统一的时间代价弧长参数化 + 五次多项式时间缩放：
         tau(u) = 10 u^3 - 15 u^4 + 6 u^5,  u in [0, 1]
-    - 起步与刹停的速度、加速度均为 0，消除启停顿挫；
+    - 支持非零初速度 `initial_velocity`（运动中途在线改道时通过解析 C² 边界项
+      `(v0 * T) * u * (1 - u)^3 * (1 + 3u)` 无缝衔接当前速度，零加速度跳变，同时严格校验限速与限位）；
     - 中间细分节点无缝连续通过，并可选做零相位二项平滑（[0.25, 0.5, 0.25]）圆滑折线拐角；
-    - 由中值定理 tau'(u) <= 1.875，总时长取 max(1.875 * T_linear, min_duration_s)，
-      严格保证相邻两帧每关节增量不超过 max_velocity[i] / rate_hz，且短距离微调也有足够缓冲时长；
-    - 零相位凸组合平滑严格保界（不越关节限位）且步长非增（不超 max_velocity），起终点严格锁定。
+    - 严格保证相邻两帧每关节增量不超过 max_velocity[i] / rate_hz，且短距离微调也有足够缓冲时长。
     """
     if not joint_path:
         return []
@@ -75,6 +77,7 @@ def resample_joint_trajectory(
 
     dt = 1.0 / float(rate_hz)
     vel = [max(1e-6, float(v)) for v in max_velocity]
+    dof = len(pts[0])
 
     cum_t: list[float] = [0.0]
     for prev, nxt in zip(pts[:-1], pts[1:]):
@@ -92,6 +95,7 @@ def resample_joint_trajectory(
     # 同时支持 min_duration_s（用于短距离缓冲或多臂时长同步）
     total_t = max(1.875 * total_linear_t, max(0.0, float(min_duration_s)))
     steps = max(1, int(math.ceil(total_t / dt - 1e-9)))
+    actual_t = steps * dt
 
     out: list[tuple[float, ...]] = [pts[0]]
     seg_idx = 0
@@ -111,6 +115,40 @@ def resample_joint_trajectory(
             float((1.0 - alpha) * a + alpha * b)
             for a, b in zip(p0, p1)
         ))
+
+    # 非零初速度 C² 边界平滑衔接：q_new(u) = q(u) + (v0 * T) * u * (1-u)^3 * (1+3u)
+    if initial_velocity is not None and len(initial_velocity) == dof and len(out) >= 3:
+        v0 = np.array([float(v) for v in initial_velocity], dtype=np.float64)
+        vel_arr = np.array(vel, dtype=np.float64)
+        if np.all(np.isfinite(v0)) and float(np.max(np.abs(v0))) > 1e-4:
+            v0 = np.clip(v0, -vel_arr, vel_arr)
+            base_arr = np.array(out, dtype=np.float64)
+            u_grid = np.linspace(0.0, 1.0, len(out), dtype=np.float64)
+            basis = u_grid * ((1.0 - u_grid) ** 3) * (1.0 + 3.0 * u_grid)
+            delta_v = (actual_t * basis[:, None]) * v0[None, :]
+            max_step_allowed = vel_arr * dt + 1e-9
+            lo_arr = np.array(lower_limits, dtype=np.float64) if lower_limits is not None else None
+            hi_arr = np.array(upper_limits, dtype=np.float64) if upper_limits is not None else None
+            # 若叠加初速项导致超速或越界，二分缩小混合比例确保硬约束 100% 满足
+            scale = 1.0
+            for _ in range(8):
+                cand = base_arr + scale * delta_v
+                step_ok = bool(np.all(np.abs(np.diff(cand, axis=0)) <= max_step_allowed[None, :]))
+                lim_ok = True
+                if lo_arr is not None:
+                    finite_lo = np.isfinite(lo_arr)
+                    if np.any(finite_lo) and bool(np.any(cand[:, finite_lo] < lo_arr[finite_lo] - 1e-6)):
+                        lim_ok = False
+                if hi_arr is not None:
+                    finite_hi = np.isfinite(hi_arr)
+                    if np.any(finite_hi) and bool(np.any(cand[:, finite_hi] > hi_arr[finite_hi] + 1e-6)):
+                        lim_ok = False
+                if step_ok and lim_ok:
+                    out = [tuple(float(v) for v in row) for row in cand]
+                    out[0] = pts[0]
+                    out[-1] = pts[-1]
+                    break
+                scale *= 0.5
 
     passes = max(0, int(smooth_passes))
     if passes > 0 and len(out) >= 3:
@@ -138,6 +176,9 @@ def solve_point_path(
     elbow_pose=None,
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
     smooth_passes: int = DEFAULT_SMOOTH_PASSES,
+    collision_checker=None,
+    collision_joint_map: dict[str, float] | None = None,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
 ) -> SequenceResult:
     """单点目标：支持 3 维 [x,y,z]（仅位置）或 7 维完整位姿，细分链式求解到位。"""
     target, _ = validate_target(target_pose)
@@ -155,6 +196,9 @@ def solve_point_path(
         elbow_pose=elbow_pose,
         min_duration_s=min_duration_s,
         smooth_passes=smooth_passes,
+        collision_checker=collision_checker,
+        collision_joint_map=collision_joint_map,
+        initial_velocity=initial_velocity,
     )
 
 
@@ -173,6 +217,9 @@ def solve_sequence(
     elbow_pose=None,
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
     smooth_passes: int = DEFAULT_SMOOTH_PASSES,
+    collision_checker=None,
+    collision_joint_map: dict[str, float] | None = None,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
 ) -> SequenceResult:
     """批量末端位姿序列的连续 IK 求解（fail-closed）。
 
@@ -273,6 +320,8 @@ def solve_sequence(
                 extra_joints=extra_joints,
                 q_nominal=q_nominal,
                 elbow_pose=elbow_pose,
+                collision_checker=collision_checker,
+                collision_joint_map=collision_joint_map,
             )
             if not res.converged:
                 hint = "" if pos_only else "（若不限制手腕朝向，可改传 3 维 [x,y,z] 仅位置目标）"
@@ -310,6 +359,9 @@ def solve_sequence(
         max_velocity=vel,
         min_duration_s=min_duration_s,
         smooth_passes=smooth_passes if len(solved_waypoints) > 2 else 0,
+        initial_velocity=initial_velocity,
+        lower_limits=solver.lower,
+        upper_limits=solver.upper,
     )
     return SequenceResult(
         ok=True,
@@ -331,26 +383,55 @@ def solve_joint_space_point(
     extra_joints: dict[str, float] | None = None,
     elbow_pose=None,
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
+    collision_checker=None,
+    collision_joint_map: dict[str, float] | None = None,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
 ) -> SequenceResult:
-    """MoveJ：先求终点 IK，再在关节空间做 S 曲线平滑直达（绕过中间笛卡尔奇异区）。"""
+    """MoveJ：双种子择优求终点 IK（消除大跨度翻转解支），再在关节空间做 S 曲线平滑直达。"""
     target, pos_only = validate_target(target_pose)
     seed_q = tuple(float(v) for v in seed_joints)
+    seed_arr = np.array(seed_q, dtype=np.float64)
+    nom_arr = solver._default_nominal
 
-    res = solver.solve(target, seed_q, extra_joints=extra_joints, elbow_pose=elbow_pose)
-    if not res.converged:
-        # 起点位于 180° 对侧奇异构型时（如从垂臂直指头顶），用中位与屈肘多组种子重试终点 IK
+    # 双种子择优：同时尝试当前位形与自然零位，避免从极端高举回落时把 ~180° 翻转构型一路带下来
+    candidates = []
+    for init_q in (seed_q, nom_arr):
+        cand = solver.solve(
+            target, init_q,
+            extra_joints=extra_joints,
+            elbow_pose=elbow_pose,
+            collision_checker=collision_checker,
+            collision_joint_map=collision_joint_map,
+        )
+        if cand.converged:
+            candidates.append(cand)
+
+    if candidates:
+        def _branch_cost(r) -> float:
+            q_arr = np.array(r.joints, dtype=np.float64)
+            return float(np.linalg.norm(q_arr - seed_arr) + 0.5 * np.linalg.norm(q_arr - nom_arr))
+
+        res = min(candidates, key=_branch_cost)
+    else:
+        res = solver.solve(
+            target, seed_q,
+            extra_joints=extra_joints,
+            elbow_pose=elbow_pose,
+            collision_checker=collision_checker,
+            collision_joint_map=collision_joint_map,
+        )
         low = np.array([-math.pi if not math.isfinite(lo) else lo for lo in solver.lower], dtype=np.float64)
         high = np.array([math.pi if not math.isfinite(hi) else hi for hi in solver.upper], dtype=np.float64)
         mid = 0.5 * (low + high)
         span = high - low
-        fallback_seeds = (
-            solver._default_nominal,
-            mid,
-            low + 0.25 * span,
-            low + 0.75 * span,
-        )
-        for fb in fallback_seeds:
-            alt = solver.solve(target, fb, extra_joints=extra_joints, elbow_pose=elbow_pose)
+        for fb in (mid, low + 0.25 * span, low + 0.75 * span):
+            alt = solver.solve(
+                target, fb,
+                extra_joints=extra_joints,
+                elbow_pose=elbow_pose,
+                collision_checker=collision_checker,
+                collision_joint_map=collision_joint_map,
+            )
             if alt.converged:
                 res = alt
                 break
@@ -372,6 +453,9 @@ def solve_joint_space_point(
         rate_hz=rate_hz,
         max_velocity=vel,
         min_duration_s=min_duration_s,
+        initial_velocity=initial_velocity,
+        lower_limits=solver.lower,
+        upper_limits=solver.upper,
     )
     return SequenceResult(
         ok=True,

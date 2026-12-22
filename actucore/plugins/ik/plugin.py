@@ -1251,6 +1251,22 @@ class IKPlugin:
         base = arm_slice.get("max_velocity") or [1.0] * dof
         return [float(v) * speed_scale for v in base]
 
+    def _current_arm_velocity(self, arm_name: str | None, dof: int) -> tuple[float, ...] | None:
+        """若该臂正处于轨迹运动中途，估算当前指令关节速度（rad/s）用于非零初速 C² 在线改道。"""
+        if not arm_name:
+            return None
+        with self._lock:
+            active_traj = self._queues.get(arm_name)
+            active_idx = self._queue_indices.get(arm_name, 0)
+            if not active_traj or active_idx < 2:
+                return None
+            i1 = min(active_idx - 1, len(active_traj) - 1)
+            i0 = max(0, i1 - 1)
+            if i1 == i0 or len(active_traj[i1]) != dof or len(active_traj[i0]) != dof:
+                return None
+            f0, f1 = active_traj[i0], active_traj[i1]
+        return tuple((float(b) - float(a)) * self._rate_hz for a, b in zip(f0, f1))
+
     def _plan_move_to(
         self,
         arm_name: str,
@@ -1274,6 +1290,13 @@ class IKPlugin:
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
         max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
         max_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
+        col_checker = self._collision_checker
+        col_jmap = (
+            self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+            if col_checker is not None
+            else None
+        )
+        init_vel = self._current_arm_velocity(arm_name, solver.dof)
 
         def _try_linear():
             seq = solve_point_path(
@@ -1285,6 +1308,9 @@ class IKPlugin:
                 max_velocity=max_vel,
                 extra_joints=extra,
                 elbow_pose=elbow_pose,
+                collision_checker=col_checker,
+                collision_joint_map=col_jmap,
+                initial_velocity=init_vel,
             )
             if not seq.ok:
                 return None, seq.reason
@@ -1303,6 +1329,9 @@ class IKPlugin:
                 max_velocity=max_vel,
                 extra_joints=extra,
                 elbow_pose=elbow_pose,
+                collision_checker=col_checker,
+                collision_joint_map=col_jmap,
+                initial_velocity=init_vel,
             )
             if not seq.ok:
                 return None, seq.reason
@@ -1963,6 +1992,9 @@ class IKPlugin:
             rate_hz=self._rate_hz,
             max_velocity=vel,
             min_duration_s=DEFAULT_MIN_DURATION_S,
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
+            lower_limits=solver.lower,
+            upper_limits=solver.upper,
         ))
         col_ok, min_clear, col_reason = self._check_trajectory_collision(
             arm_name, traj, solver=solver, extra_joints=extra
@@ -2056,6 +2088,13 @@ class IKPlugin:
             rate_hz=self._rate_hz,
             max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=extra,
+            collision_checker=self._collision_checker,
+            collision_joint_map=(
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+                if self._collision_checker is not None
+                else None
+            ),
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
         )
         if not seq.ok:
             return self._error(seq.reason)
