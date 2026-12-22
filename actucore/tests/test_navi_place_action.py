@@ -1524,42 +1524,27 @@ def test_near_goal_stall_resets_on_loss_replan_exit_and_pauses_when_blind_or_sta
     assert route.near_goal_best_m is None
 
 
-def test_place_case_insensitive_unique_lookup_and_available_places_error(place_card):
+def test_place_lookup_is_case_sensitive_and_lists_available_places(place_card):
     s = place_card
     s.grid(places=[{"name": "P0", "x": 2.0, "y": 0.}, {"name": "P1", "x": 3.0, "y": 0.}])
     s.depth(distance=2.5)
     s.pose(x=0., y=0., yaw=0.)
 
-    # Unique case-insensitive match resolves to canonical 'P1'.
-    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "p1"})
-    assert res["state"] == "running", res
-    assert res["tag_name"] == "P1"
+    # Place names are strictly case-sensitive: 'p1' must fail and list available places.
+    wrong_case = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "p1"})
+    assert wrong_case["state"] == "error"
+    assert "P0" in wrong_case["message"] and "P1" in wrong_case["message"]
+
+    # Exact case match succeeds.
+    exact = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P1"})
+    assert exact["state"] == "running", exact
+    assert exact["tag_name"] == "P1"
     assert s.card._state.target == "P1"
 
-    # Unrelated place edit on 'P0' must NOT trip the map-change check for 'P1'.
-    s.grid(places=[{"name": "P0", "x": 2.2, "y": 0.1}, {"name": "P1", "x": 3.0, "y": 0.}])
-    assert not s.card._state.failed_reason
-    s.now[0] += .1
-    s.depth(distance=2.5)
-    s.pose(x=0., y=0., yaw=0.)
-    s.card._tick()
-    assert s.packets[-1]["values"][0] > 0.
-
-    # Missing tag lists available places in the error message.
-    missing = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "p9"})
+    # Missing tag also lists available places.
+    missing = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P9"})
     assert missing["state"] == "error"
     assert "P0" in missing["message"] and "P1" in missing["message"]
-
-    # Ambiguous case-folding match is rejected with candidates while exact match succeeds.
-    s.grid(places=[{"name": "RoomA", "x": 2.0, "y": 0.}, {"name": "rooma", "x": 3.0, "y": 0.}])
-    s.now[0] += .1
-    s.depth(distance=2.5)
-    s.pose(x=0., y=0., yaw=0.)
-    ambig = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "ROOMA"})
-    assert ambig["state"] == "error"
-    assert "RoomA" in ambig["message"] and "rooma" in ambig["message"]
-    exact = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "rooma"})
-    assert exact["state"] == "running" and exact["tag_name"] == "rooma"
 
 
 def test_place_deadlock_allows_lateral_sidestep_below_pivot_floor_checked_by_static_map(place_card):

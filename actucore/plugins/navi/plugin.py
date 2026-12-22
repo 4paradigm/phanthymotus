@@ -1110,18 +1110,9 @@ class NaviPlugin:
                                      half_length_m=nav_half_length, half_width_m=nav_half_width)
                 built_new_grid = True
             if name not in grid.places:
-                folded = name.casefold()
-                matches = [place_name for place_name in grid.places if place_name.casefold() == folded]
                 available = ", ".join(repr(k) for k in sorted(grid.places))
-                if len(matches) == 1:
-                    log.info("navi: resolved place tag %r -> %r (case-insensitive)", name, matches[0])
-                    name = matches[0]
-                elif len(matches) > 1:
-                    cand = ", ".join(repr(k) for k in sorted(matches))
-                    raise ValueError(f"地点标记 {name!r} 忽略大小写匹配不唯一（候选：{cand}；可用地点：{available}）")
-                else:
-                    suffix = f"；当前可用地点：{available}" if available else "；当前地图暂无地点标记"
-                    raise ValueError(f"当前地图没有地点标记 {name!r}{suffix}")
+                suffix = f"；当前可用地点：{available}" if available else "；当前地图暂无地点标记"
+                raise ValueError(f"当前地图没有地点标记 {name!r}{suffix}")
             goal = grid.places[name]
             try:
                 path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
