@@ -371,6 +371,23 @@ def test_mixed_3d_to_7d_sequence_uses_live_orientation_for_slerp():
     assert seq_mixed.max_rotation_error_rad < 1e-3
 
 
+def test_elbow_pose_nullspace_steers_elbow_without_degrading_tip_accuracy():
+    solver = _make_solver()
+    q0 = [0.1, 0.5, -0.1, 0.9, 0.1, -0.4, 0.0]
+    target_pos = solver.forward(q0)[:3]
+
+    res_pos_y = solver.solve(target_pos, q0, elbow_pose=[0.2, 0.5, 0.4])
+    res_neg_y = solver.solve(target_pos, q0, elbow_pose=[0.2, -0.5, 0.4])
+    assert res_pos_y.converged and res_neg_y.converged
+    assert res_pos_y.position_error_m < 1e-3
+    assert res_neg_y.position_error_m < 1e-3
+
+    _, _, _, el_pos, _ = solver._fk_and_jacobian(np.array(res_pos_y.joints), include_elbow=True)
+    _, _, _, el_neg, _ = solver._fk_and_jacobian(np.array(res_neg_y.joints), include_elbow=True)
+    # 同一个末端目标点下，elbow_pose 应把肘部朝不同方向拉开，同时末端精度不受影响
+    assert el_pos[1] > el_neg[1] + 0.05
+
+
 def test_realman_rm75_urdf_if_present():
     """若同级工作区存在 RM75 URDF，额外验证真实机械臂模型的单点与序列连续 IK。"""
     import os

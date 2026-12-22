@@ -685,6 +685,10 @@ def test_accepts_sensor_skeleton_and_named_full_body_joint_state():
     gp = card.dispatch("ik", {"action": "get_pose"})
     assert gp["ok"] is True
     assert gp["joints"] == pytest.approx(expected)
+    assert "body_landmarks_m" in gp
+    assert "shoulder" in gp["body_landmarks_m"]
+    assert "elbow" in gp["body_landmarks_m"]
+    assert "eef" in gp["body_landmarks_m"]
 
     # 3. 带 names + positions 的全身 state/joint
     expected2 = [0.2, 0.3, 0.0, 0.5, -0.1, -0.3, 0.0]

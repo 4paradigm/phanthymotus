@@ -119,6 +119,7 @@ def solve_point_path(
     rate_hz: float = 30.0,
     max_velocity: list[float] | tuple[float, ...] | None = None,
     extra_joints: dict[str, float] | None = None,
+    elbow_pose=None,
 ) -> SequenceResult:
     """单点目标：支持 3 维 [x,y,z]（仅位置）或 7 维完整位姿，细分链式求解到位。"""
     target, pos_only = validate_target(target_pose)
@@ -135,6 +136,7 @@ def solve_point_path(
         max_velocity=max_velocity,
         extra_joints=extra_joints,
         connect_from_current=False,
+        elbow_pose=elbow_pose,
     )
 
 
@@ -150,6 +152,7 @@ def solve_sequence(
     max_velocity: list[float] | tuple[float, ...] | None = None,
     extra_joints: dict[str, float] | None = None,
     connect_from_current: bool = True,
+    elbow_pose=None,
 ) -> SequenceResult:
     """批量末端位姿序列的连续 IK 求解（fail-closed）。
 
@@ -249,6 +252,7 @@ def solve_sequence(
                 sub_pose, prev_q,
                 extra_joints=extra_joints,
                 q_nominal=q_nominal,
+                elbow_pose=elbow_pose,
             )
             if not res.converged:
                 hint = "" if pos_only else "（若不限制手腕朝向，可改传 3 维 [x,y,z] 仅位置目标）"
@@ -299,12 +303,13 @@ def solve_joint_space_point(
     rate_hz: float = 30.0,
     max_velocity: list[float] | tuple[float, ...] | None = None,
     extra_joints: dict[str, float] | None = None,
+    elbow_pose=None,
 ) -> SequenceResult:
     """MoveJ：先求终点 IK，再在关节空间做 S 曲线平滑直达（绕过中间笛卡尔奇异区）。"""
     target, pos_only = validate_target(target_pose)
     seed_q = tuple(float(v) for v in seed_joints)
 
-    res = solver.solve(target, seed_q, extra_joints=extra_joints)
+    res = solver.solve(target, seed_q, extra_joints=extra_joints, elbow_pose=elbow_pose)
     if not res.converged:
         # 起点位于 180° 对侧奇异构型时（如从垂臂直指头顶），用中位与屈肘多组种子重试终点 IK
         low = np.array([-math.pi if not math.isfinite(lo) else lo for lo in solver.lower], dtype=np.float64)
@@ -318,7 +323,7 @@ def solve_joint_space_point(
             low + 0.75 * span,
         )
         for fb in fallback_seeds:
-            alt = solver.solve(target, fb, extra_joints=extra_joints)
+            alt = solver.solve(target, fb, extra_joints=extra_joints, elbow_pose=elbow_pose)
             if alt.converged:
                 res = alt
                 break

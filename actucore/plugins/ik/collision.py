@@ -394,6 +394,81 @@ class SelfCollisionChecker:
             poses[j.child] = (R, p)
         return poses
 
+    def body_landmarks(
+        self,
+        joint_map: dict[str, float],
+        *,
+        base_link: str = "",
+        arm_chains: dict[str, tuple[str, ...]] | None = None,
+    ) -> dict[str, list[float]]:
+        """计算整机主要身体部位在 base_link 系下的实时 3D 坐标（米，跨机型通用）。
+
+        仅输出当前 URDF 中实际存在的部位，体积精简（~10 项），用于帮助 Agent 理解
+        头、肩、肘、末端与底座的相对空间比例。
+        """
+        poses = self._tree_fk(joint_map)
+        if not poses:
+            return {}
+
+        if base_link and base_link in poses:
+            Rb, pb = poses[base_link]
+            Rb_t = Rb.T
+            pts = {lk: Rb_t @ (p - pb) for lk, (_, p) in poses.items()}
+        else:
+            pts = {lk: p for lk, (_, p) in poses.items()}
+
+        def _fmt(v: np.ndarray) -> list[float]:
+            return [round(float(v[0]), 3), round(float(v[1]), 3), round(float(v[2]), 3)]
+
+        landmarks: dict[str, list[float]] = {}
+        if base_link and base_link in pts:
+            landmarks[base_link] = _fmt(pts[base_link])
+
+        # 头部（优先主 head 连杆，否则取含 head 的最高连杆）
+        head_links = [
+            lk for lk in pts
+            if "head" in lk.lower() and not any(k in lk.lower() for k in ("optical", "depth", "color", "rgb", "ir"))
+        ]
+        if head_links:
+            best_head = max(head_links, key=lambda lk: float(pts[lk][2]))
+            landmarks["head"] = _fmt(pts[best_head])
+
+        # 胸/躯干（若与 base_link 不同且距离 > 5cm）
+        torso_links = [
+            lk for lk in pts
+            if lk != base_link and any(k in lk.lower() for k in ("chest", "torso"))
+        ]
+        if torso_links:
+            best_torso = max(torso_links, key=lambda lk: float(pts[lk][2]))
+            if float(np.linalg.norm(pts[best_torso])) > 0.05:
+                landmarks["torso"] = _fmt(pts[best_torso])
+
+        # 最低结构（底盘/脚底，若低于 base_link 超过 15cm 则输出，让 Agent 明确 z=0 不是地面）
+        lowest_lk = min(pts, key=lambda lk: float(pts[lk][2]))
+        if float(pts[lowest_lk][2]) < -0.15:
+            landmarks["base_bottom"] = _fmt(pts[lowest_lk])
+
+        # 按活跃机械臂链动态提取肩、肘、末端实时 3D 坐标
+        joint_child = {j.name: j.child for j in self._joints}
+        for arm_name, info in (arm_chains or {}).items():
+            if not info:
+                continue
+            jnames = info[:-1]
+            tip_lk = info[-1]
+            prefix = f"{arm_name}_" if arm_name and arm_name != "default" else ""
+            if jnames:
+                sh_lk = joint_child.get(jnames[0], "")
+                if sh_lk in pts:
+                    landmarks[f"{prefix}shoulder"] = _fmt(pts[sh_lk])
+                if len(jnames) >= 4:
+                    el_lk = joint_child.get(jnames[len(jnames) // 2], "")
+                    if el_lk in pts:
+                        landmarks[f"{prefix}elbow"] = _fmt(pts[el_lk])
+            if tip_lk in pts:
+                landmarks[f"{prefix}eef"] = _fmt(pts[tip_lk])
+
+        return landmarks
+
     def check(self, joint_map: dict[str, float]) -> CollisionCheckResult:
         """检查给定全机关节角字典是否存在自碰撞。"""
         if not self._pairs:
