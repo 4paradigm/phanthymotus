@@ -127,7 +127,11 @@ class Qwen3ASRAdapter(PersistentWorkerAdapter):
         env["CUDA_MODULE_LOADING"] = "LAZY"
         env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
         env["QWEN3_FAST_LID"] = "1"
-        env.pop("QWEN3_LID8", None)
+        # Explicit "0", not unset: the release's jp*/bin/qwen3_asr_worker
+        # launcher does `QWEN3_LID8="${QWEN3_LID8:-1}"`, so an unset variable
+        # comes back as 1 and auto LID silently stays on the 8-language set
+        # (measured on Orin 5: ko tagged ru/th, yue tagged zh).
+        env["QWEN3_LID8"] = "0"
         env["QWEN3_MIN_KV"] = "512"
         return env
 

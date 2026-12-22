@@ -256,7 +256,7 @@ def test_worker_protocol_env_flags_and_languages(tmp_path, monkeypatch):
         adapter.prepare()
         pid = adapter._process.pid
         env = json.loads(env_file.read_text())
-        assert env == {"cgraph": "1", "fast_lid": "1", "lid8": None, "min_kv": "512", "lazy": "LAZY"}
+        assert env == {"cgraph": "1", "fast_lid": "1", "lid8": "0", "min_kv": "512", "lazy": "LAZY"}
         assert adapter.transcribe_rich(speech) == ("auto", {"lang": "zh"})
         assert adapter.transcribe_rich(speech, "fr-FR") == ("bonjour", {"lang": "fr"})
         assert adapter.transcribe_rich(speech, "zh-CN") == ("你好", {"lang": "zh"})
@@ -512,3 +512,32 @@ def test_language_fields_follow_asr_model_and_come_from_rows():
     assert sorted(own) == ["qwen3_language", "whisper_language"]
     start = keys.index("asr_model") + 1
     assert keys[start:start + len(own)] == own
+
+
+def test_release_launcher_keeps_unrestricted_lid(tmp_path, monkeypatch):
+    """The shipped launcher defaults QWEN3_LID8 to 1 when it is unset."""
+    monkeypatch.delenv("QWEN3_LID8", raising=False)
+    bindir = tmp_path / "jp511" / "bin"
+    bindir.mkdir(parents=True)
+    seen = tmp_path / "lid8"
+    native = bindir / "qwen3_asr_worker.native"
+    native.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' \"$QWEN3_LID8\" > {seen}\n"
+        "echo '{\"ready\": true, \"gpu\": true}'\n"
+        "cat > /dev/null\n")
+    launcher = bindir / "qwen3_asr_worker"
+    # Same default as the c2d880ab release's jp511/jp61 launchers.
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'export QWEN3_LID8="${QWEN3_LID8:-1}"\n'
+        'exec "$(dirname "$0")/qwen3_asr_worker.native" "$@"\n')
+    native.chmod(0o755)
+    launcher.chmod(0o755)
+    adapter = Qwen3ASRAdapter(str(tmp_path))
+    adapter._worker = launcher
+    try:
+        adapter.prepare()
+        assert seen.read_text() == "0"
+    finally:
+        adapter.release()
