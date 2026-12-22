@@ -481,10 +481,10 @@ def test_visual_keyframes_disk_cache_roundtrip(tmp_path, monkeypatch):
     second = nav_mod._visual_keyframes(db, fake_cv2, orb)
     assert len(second) == 3
     assert len(decode_calls) == 3
-    for (p1, d1, pts1), (p2, d2, pts2) in zip(first, second):
-        assert np.allclose(p1, p2)
-        assert np.array_equal(d1, d2)
-        assert np.allclose(pts1, pts2)
+    for k1, k2 in zip(first, second):
+        assert np.allclose(k1[0], k2[0])
+        assert np.array_equal(k1[1], k2[1])
+        assert np.allclose(k1[2], k2[2])
 
 
 def test_reference_levels_each_node_z_independently_of_global_z_drift(tmp_path, monkeypatch):

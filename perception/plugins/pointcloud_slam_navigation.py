@@ -53,7 +53,7 @@ def _scan(points):
 
 
 _GRID_CACHE_VERSION = 4
-_VKF_CACHE_VERSION = 3
+_VKF_CACHE_VERSION = 4
 _MIN_VISUAL_KEYFRAMES = 120
 _MAX_VISUAL_KEYFRAMES = 1000
 _ORB_MAX_HAMMING_DIST = 45
@@ -522,6 +522,68 @@ def _dynamic_max_keyframes(distinct_poses):
     return min(_MAX_VISUAL_KEYFRAMES, budget)
 
 
+def _unpack_rtabmap_calibration(blob, img_w, img_h):
+    """Parse RTAB-Map Data.calibration (fx, fy, cx, cy + 3x4 local_transform)."""
+    import struct
+    if not blob or len(blob) < 64:
+        return None, None
+    # RTAB-Map DBDriverSqlite3 writes either 4*f32 + 12*f32 (64B) or
+    # 2*i32 (w,h) + 4*f32 + 12*f32 (72B) per camera model.
+    for offset in (0, 8):
+        if len(blob) < offset + 64:
+            continue
+        fx, fy, cx, cy = struct.unpack_from('<ffff', blob, offset)
+        if not (50.0 < fx < 4000.0 and 50.0 < fy < 4000.0
+                and 0.0 < cx < max(img_w, 1) * 1.1 and 0.0 < cy < max(img_h, 1) * 1.1):
+            continue
+        vals = np.frombuffer(blob, dtype='<f4', count=12, offset=offset + 16).reshape(3, 4).astype(float)
+        if not np.isfinite(vals).all():
+            continue
+        rot = vals[:3, :3]
+        if float(np.max(np.abs(rot.T @ rot - np.eye(3)))) > 0.05:
+            continue
+        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        tf = np.eye(4, dtype=np.float64)
+        tf[:3, :] = vals
+        return K, tf
+    return None, None
+
+
+def _keyframe_pts3d(pts_2d, depth_blob, cal_blob, img_w, img_h, cv2):
+    """Back-project keyframe 2D ORB keypoints into body-frame 3D using Data.depth + calibration."""
+    if pts_2d is None or not len(pts_2d) or not depth_blob or not cal_blob:
+        return None, None, None
+    K, local_tf = _unpack_rtabmap_calibration(cal_blob, img_w, img_h)
+    if K is None or local_tf is None:
+        return None, None, None
+    try:
+        arr = np.frombuffer(depth_blob, dtype=np.uint8)
+        depth = cv2.imdecode(arr, getattr(cv2, 'IMREAD_UNCHANGED', -1))
+    except Exception:
+        return None, None, None
+    if depth is None or depth.ndim != 2 or depth.size == 0:
+        return None, None, None
+    dh, dw = depth.shape
+    scale_x = dw / float(max(img_w, 1))
+    scale_y = dh / float(max(img_h, 1))
+    us = np.clip(np.rint(pts_2d[:, 0] * scale_x).astype(int), 0, dw - 1)
+    vs = np.clip(np.rint(pts_2d[:, 1] * scale_y).astype(int), 0, dh - 1)
+    raw_z = depth[vs, us].astype(np.float64)
+    z_m = raw_z * 0.001 if depth.dtype == np.uint16 else raw_z
+    pts3d = np.full((len(pts_2d), 3), np.nan, dtype=np.float32)
+    valid = np.isfinite(z_m) & (z_m >= 0.25) & (z_m <= 5.5)
+    if int(np.count_nonzero(valid)) < 8:
+        return None, None, None
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    zv = z_m[valid]
+    xv = (pts_2d[valid, 0] - cx) * zv / fx
+    yv = (pts_2d[valid, 1] - cy) * zv / fy
+    cam_pts = np.column_stack((xv, yv, zv))
+    body_pts = _transform(cam_pts, local_tf)
+    pts3d[valid] = body_pts.astype(np.float32)
+    return pts3d, K, local_tf
+
+
 def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
     if (orb is None and orb_gpu is None) or not hasattr(cv2, 'imdecode'):
         return []
@@ -542,15 +604,24 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
                         poses_arr = np.asarray(cached['poses'], dtype=float)
                         des_flat = np.asarray(cached['des'], dtype=np.uint8)
                         pts_flat = np.asarray(cached['pts'], dtype=np.float32)
+                        pts3d_flat = np.asarray(cached['pts3d'], dtype=np.float32) if 'pts3d' in cached else None
+                        ks_arr = np.asarray(cached['Ks'], dtype=float) if 'Ks' in cached else None
+                        tfs_arr = np.asarray(cached['local_tfs'], dtype=float) if 'local_tfs' in cached else None
                         offsets = np.asarray(cached['offsets'], dtype=np.int64)
                         if len(poses_arr) + 1 == len(offsets) and len(pts_flat) == len(des_flat):
-                            return [
-                                (poses_arr[i].copy(),
-                                 np.ascontiguousarray(des_flat[offsets[i]:offsets[i + 1]]),
-                                 np.ascontiguousarray(pts_flat[offsets[i]:offsets[i + 1]]))
-                                for i in range(len(poses_arr))
-                                if offsets[i + 1] > offsets[i]
-                            ]
+                            out = []
+                            for i in range(len(poses_arr)):
+                                if offsets[i + 1] <= offsets[i]:
+                                    continue
+                                s, e = int(offsets[i]), int(offsets[i + 1])
+                                p3 = np.ascontiguousarray(pts3d_flat[s:e]) if pts3d_flat is not None else None
+                                K_i = ks_arr[i].copy() if ks_arr is not None and np.isfinite(ks_arr[i]).all() and ks_arr[i, 0, 0] > 0 else None
+                                tf_i = tfs_arr[i].copy() if tfs_arr is not None and np.isfinite(tfs_arr[i]).all() and K_i is not None else None
+                                out.append((poses_arr[i].copy(),
+                                            np.ascontiguousarray(des_flat[s:e]),
+                                            np.ascontiguousarray(pts_flat[s:e]),
+                                            p3, K_i, tf_i))
+                            return out
         except Exception:
             pass
     keyframes = []
@@ -559,6 +630,7 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
             cols = {row[1] for row in conn.execute('PRAGMA table_info(Data)')}
             if 'image' not in cols:
                 return []
+            has_depth_cal = ('depth' in cols) and ('calibration' in cols)
             poses = _optimized_poses(conn)
             if not poses:
                 return []
@@ -586,17 +658,29 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
                 return []
             planar_by_id = {nid: planar for nid, planar in distinct}
             placeholders = ','.join('?' for _ in distinct)
-            for node_id, blob in conn.execute(
-                f'SELECT id, image FROM Data WHERE id IN ({placeholders}) ORDER BY id',
+            sel_cols = 'id, image, depth, calibration' if has_depth_cal else 'id, image'
+            for row in conn.execute(
+                f'SELECT {sel_cols} FROM Data WHERE id IN ({placeholders}) ORDER BY id',
                 [nid for nid, _ in distinct],
             ):
+                node_id = row[0]
+                blob = row[1]
+                depth_blob = row[2] if has_depth_cal else None
+                cal_blob = row[3] if has_depth_cal else None
                 if not blob:
                     continue
-                pts, des = _orb_features(blob, cv2, orb, orb_gpu=orb_gpu)
+                gray = _decode_gray(blob, cv2)
+                if gray is None:
+                    continue
+                pts, des = _orb_features(gray, cv2, orb, orb_gpu=orb_gpu)
                 time.sleep(0)
                 if des is not None:
                     pts_arr = pts if pts is not None else np.zeros((len(des), 2), dtype=np.float32)
-                    keyframes.append((planar_by_id[node_id], des, pts_arr))
+                    p3, K_i, tf_i = (
+                        _keyframe_pts3d(pts, depth_blob, cal_blob, gray.shape[1], gray.shape[0], cv2)
+                        if (pts is not None and has_depth_cal) else (None, None, None)
+                    )
+                    keyframes.append((planar_by_id[node_id], des, pts_arr, p3, K_i, tf_i))
     except sqlite3.Error:
         return []
     if cache_path is not None and db_stat is not None and keyframes:
@@ -604,6 +688,13 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
             poses_arr = np.asarray([k[0] for k in keyframes], dtype=float)
             des_flat = np.ascontiguousarray(np.vstack([k[1] for k in keyframes]), dtype=np.uint8)
             pts_flat = np.ascontiguousarray(np.vstack([k[2] for k in keyframes]), dtype=np.float16)
+            pts3d_list = [
+                (k[3] if k[3] is not None else np.full((len(k[1]), 3), np.nan, dtype=np.float32))
+                for k in keyframes
+            ]
+            pts3d_flat = np.ascontiguousarray(np.vstack(pts3d_list), dtype=np.float16)
+            ks_arr = np.asarray([k[4] if k[4] is not None else np.zeros((3, 3)) for k in keyframes], dtype=np.float32)
+            tfs_arr = np.asarray([k[5] if k[5] is not None else np.eye(4) for k in keyframes], dtype=np.float32)
             offsets = np.zeros(len(keyframes) + 1, dtype=np.int64)
             np.cumsum([len(k[1]) for k in keyframes], out=offsets[1:])
             tmp = cache_path.with_name(f'.{cache_path.name}.{os.getpid()}.tmp.npz')
@@ -616,6 +707,9 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
                 poses=poses_arr,
                 des=des_flat,
                 pts=pts_flat,
+                pts3d=pts3d_flat,
+                Ks=ks_arr,
+                local_tfs=tfs_arr,
                 offsets=offsets,
             )
             os.replace(tmp, cache_path)
@@ -624,32 +718,76 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=None):
     return keyframes
 
 
-def _orb_match_count(des_q, des_kf, bf, *, pts_q=None, pts_kf=None, cv2=None,
-                     max_dist=_ORB_MAX_HAMMING_DIST):
-    """Count Lowe-ratio + Hamming-bounded ORB matches, geometrically verified with RANSAC when keypoints exist."""
+def _orb_match_pnp(des_q, des_kf, bf, *, pts_q=None, pts_kf=None, pts3d_kf=None,
+                   K=None, local_tf=None, kf_pose=None, cv2=None,
+                   max_dist=_ORB_MAX_HAMMING_DIST):
+    """Count RANSAC-verified ORB matches, using 3D-2D solvePnPRansac when depth+K exist.
+
+    Returns `(inlier_count, metric_map_pose_or_None)`.
+    """
     if des_q is None or des_kf is None or len(des_q) < 2 or len(des_kf) < 2:
-        return 0
+        return 0, None
     pairs = bf.knnMatch(des_q, des_kf, k=2)
     good = [
         pair[0] for pair in pairs
         if len(pair) == 2 and pair[0].distance <= max_dist and pair[0].distance < .75 * pair[1].distance
     ]
-    if (pts_q is None or pts_kf is None or cv2 is None
-            or not hasattr(cv2, 'findFundamentalMat') or len(good) < 8):
-        return len(good)
+    if pts_q is None or pts_kf is None or cv2 is None or len(good) < 8:
+        return len(good), None
+    # Prefer metric 3D-2D solvePnPRansac when keyframe 3D body points + intrinsics are available.
+    if (pts3d_kf is not None and K is not None and local_tf is not None and kf_pose is not None
+            and hasattr(cv2, 'solvePnPRansac') and hasattr(cv2, 'Rodrigues')):
+        obj_list, img_list = [], []
+        for m in good:
+            p3 = pts3d_kf[m.trainIdx]
+            if np.isfinite(p3).all():
+                obj_list.append(p3)
+                img_list.append(pts_q[m.queryIdx])
+        if len(obj_list) >= 8:
+            obj_pts = np.asarray(obj_list, dtype=np.float64)
+            img_pts = np.asarray(img_list, dtype=np.float64)
+            try:
+                ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                    obj_pts, img_pts, K, None,
+                    iterationsCount=100, reprojectionError=6.0, confidence=0.99,
+                    flags=getattr(cv2, 'SOLVEPNP_EPNP', 1),
+                )
+                if ok and inliers is not None and len(inliers) >= 8:
+                    n_in = int(len(inliers))
+                    R_ck, _ = cv2.Rodrigues(rvec)
+                    cam_from_kf_body = np.eye(4, dtype=np.float64)
+                    cam_from_kf_body[:3, :3] = R_ck
+                    cam_from_kf_body[:3, 3] = tvec.ravel()
+                    # Map query body pose into map frame: map_from_q = kf_pose @ inv(cam_from_kf) @ inv(local_tf)
+                    rel_body = np.linalg.inv(cam_from_kf_body) @ np.linalg.inv(local_tf)
+                    if np.isfinite(rel_body).all() and float(np.linalg.norm(rel_body[:2, 3])) <= 6.0:
+                        q_map = kf_pose @ rel_body
+                        return n_in, _planar(float(q_map[0, 3]), float(q_map[1, 3]), _yaw(q_map))
+                    return n_in, None
+                return 0, None
+            except Exception:
+                pass
+    if not hasattr(cv2, 'findFundamentalMat'):
+        return len(good), None
     src = np.asarray([pts_q[m.queryIdx] for m in good], dtype=np.float32)
     dst = np.asarray([pts_kf[m.trainIdx] for m in good], dtype=np.float32)
-    # Reject degenerate all-collinear/duplicate points safely.
     if float(np.std(src[:, 0]) + np.std(src[:, 1])) < 1.0 or float(np.std(dst[:, 0]) + np.std(dst[:, 1])) < 1.0:
-        return 0
+        return 0, None
     try:
         flag = getattr(cv2, 'FM_RANSAC', 8)
         _, mask = cv2.findFundamentalMat(src, dst, flag, 3.0, 0.99)
         if mask is None:
-            return 0
-        return int(np.count_nonzero(mask))
+            return 0, None
+        return int(np.count_nonzero(mask)), None
     except Exception:
-        return len(good)
+        return len(good), None
+
+
+def _orb_match_count(des_q, des_kf, bf, *, pts_q=None, pts_kf=None, cv2=None,
+                     max_dist=_ORB_MAX_HAMMING_DIST):
+    return _orb_match_pnp(
+        des_q, des_kf, bf, pts_q=pts_q, pts_kf=pts_kf, cv2=cv2, max_dist=max_dist,
+    )[0]
 
 
 class SavedMapNavigation:
@@ -759,27 +897,36 @@ class SavedMapNavigation:
         self._stamp = 0
         self._match_stamp = 0
         self._match_odom = None
+        self._icp_sigma = 0.15
+        self._hypotheses = []
 
     def _nearest(self, points, *, checks=16):
         indices, squared = self._tree.knnSearch(np.ascontiguousarray(points, dtype=np.float32),
                                                 1, params=dict(checks=checks))
         return indices.ravel(), np.sqrt(squared.ravel())
 
-    def _refine(self, fit, pose, steps=16, *, checks=16):
-        # Fit XY/yaw around the predicted base centre. Preserve roll, pitch and height.
+    def _refine(self, fit, pose, steps=16, *, checks=16, adaptive_thresh=None):
+        # Fit XY/yaw around the predicted base centre using KISS-ICP-style adaptive
+        # correspondence cutoff + Geman-McClure robust kernel to reject dynamic obstacles.
         pose = pose.copy()
+        cutoff = float(adaptive_thresh) if adaptive_thresh is not None else .40
+        sigma = max(.05, cutoff / 3.0) if adaptive_thresh is not None else .14
+        kappa = sigma * sigma
         for _ in range(steps):
             moved = _transform(fit, pose)
             ids, distances = self._nearest(moved, checks=checks)
-            take = distances < .40
+            take = distances < cutoff
             if np.count_nonzero(take) < 15:
                 break
             arm = moved[take, :2] - pose[:2, 3]
             diff = self._reference[ids[take], :2] - moved[take, :2]
-            w = np.minimum(1., .12 / np.maximum(distances[take], 1e-7))
+            d2 = distances[take] * distances[take]
+            w = (kappa / (kappa + d2)) ** 2
             ax, ay = arm[:, 0], arm[:, 1]
             dx, dy = diff[:, 0], diff[:, 1]
             sw = float(np.sum(w))
+            if sw < 1e-9:
+                break
             wax = float(np.dot(w, ax))
             way = float(np.dot(w, ay))
             H = np.array([[sw, 0., -way],
@@ -967,19 +1114,30 @@ class SavedMapNavigation:
                     kps = self._orb_gpu.convert(gpu_kp)
                     pts_q = (np.asarray([kp.pt for kp in kps], dtype=np.float32)
                              if kps is not None and len(kps) == len(des_q) else None)
-                    # Geometrically verify Top-12 coarse GPU keyframes with RANSAC so
-                    # repetitive office textures cannot outrank true visual matches.
+                    # Geometrically verify Top-12 coarse GPU keyframes with 3D-2D PnP RANSAC
+                    # (falling back to 2D-2D Fundamental RANSAC) so repetitive office textures
+                    # cannot outrank true visual matches, and capture direct metric PnP poses.
                     verified = np.zeros(len(self._visual_keyframes), dtype=np.int32)
+                    pnp_poses = {}
                     top_ids = np.argsort(counts)[::-1][:12]
                     for idx in top_ids:
                         if counts[idx] < 6:
                             break
-                        kf = self._visual_keyframes[int(idx)]
+                        i_int = int(idx)
+                        kf = self._visual_keyframes[i_int]
                         kf_pts = kf[2] if len(kf) >= 3 else None
-                        verified[int(idx)] = _orb_match_count(
-                            des_q, kf[1], self._bf, pts_q=pts_q, pts_kf=kf_pts, cv2=cv2,
+                        kf_p3 = kf[3] if len(kf) >= 6 else None
+                        kf_K = kf[4] if len(kf) >= 6 else None
+                        kf_tf = kf[5] if len(kf) >= 6 else None
+                        n_in, pnp_pose = _orb_match_pnp(
+                            des_q, kf[1], self._bf,
+                            pts_q=pts_q, pts_kf=kf_pts, pts3d_kf=kf_p3,
+                            K=kf_K, local_tf=kf_tf, kf_pose=kf[0], cv2=cv2,
                         )
-                    return ([(int(verified[i]), self._visual_keyframes[i][0])
+                        verified[i_int] = n_in
+                        if pnp_pose is not None:
+                            pnp_poses[i_int] = pnp_pose
+                    return ([(int(verified[i]), pnp_poses.get(i, self._visual_keyframes[i][0]))
                              for i in range(len(self._visual_keyframes))],
                             des_q, pts_q)
                 except Exception:
@@ -987,11 +1145,19 @@ class SavedMapNavigation:
         pts_q, des_q = _orb_features(rgb_image, cv2, self._orb)
         if des_q is None:
             return [], None, None
-        return ([(_orb_match_count(des_q, kf[1], self._bf,
-                                   pts_q=pts_q, pts_kf=(kf[2] if len(kf) >= 3 else None), cv2=cv2),
-                  kf[0])
-                 for kf in self._visual_keyframes],
-                des_q, pts_q)
+        scored = []
+        for kf in self._visual_keyframes:
+            kf_pts = kf[2] if len(kf) >= 3 else None
+            kf_p3 = kf[3] if len(kf) >= 6 else None
+            kf_K = kf[4] if len(kf) >= 6 else None
+            kf_tf = kf[5] if len(kf) >= 6 else None
+            n_in, pnp_pose = _orb_match_pnp(
+                des_q, kf[1], self._bf,
+                pts_q=pts_q, pts_kf=kf_pts, pts3d_kf=kf_p3,
+                K=kf_K, local_tf=kf_tf, kf_pose=kf[0], cv2=cv2,
+            )
+            scored.append((n_in, pnp_pose if pnp_pose is not None else kf[0]))
+        return scored, des_q, pts_q
 
     def _visual_scores(self, rgb_image):
         return self._visual_scores_with_des(rgb_image)[0]
@@ -1136,6 +1302,22 @@ class SavedMapNavigation:
             rival_vm=rival_vm,
             scan_points=len(scans[-1]),
         )
+        if not accepted and score >= .78 and med_err <= _GLOBAL_ACCEPT_MEDIAN and len(checks) >= 2:
+            # Multi-hypothesis tracking: preserve up to 3 distinct ambiguous corridor
+            # candidates so subsequent motion/turns rapidly prune false aliases.
+            hyps = []
+            for sc, me, _, vm_c, cand_pose in checks:
+                if sc < .72 or me > .12:
+                    continue
+                if any(_near(cand_pose, existing[4]) for existing in hyps):
+                    continue
+                hyps.append([cand_pose @ inv, float(sc), int(vm_c), 1, cand_pose.copy()])
+                if len(hyps) == 3:
+                    break
+            if len(hyps) >= 2:
+                self._hypotheses = hyps
+        elif accepted:
+            self._hypotheses = []
         correction = best @ inv if accepted else None
         return correction, score, rival, med_err, best_vm
 
@@ -1204,6 +1386,41 @@ class SavedMapNavigation:
                     p_frac, p_err = self._validation(sampled_p[1::2], refined_p)
                     if p_frac >= .70 and p_err <= .11 and _near(refined_p, prior):
                         correction = refined_p @ np.linalg.inv(pose)
+        # Multi-hypothesis parallel tracking: propagate ambiguous corridor candidates
+        # with odometry and prune falsified hypotheses as soon as new geometry arrives.
+        if correction is None and self._hypotheses:
+            sampled_h = _voxel(scan, .17)
+            if len(sampled_h) >= 30:
+                surviving = []
+                for h_corr, h_mean, h_vm, h_n, h_anchor in self._hypotheses:
+                    pred_h = h_corr @ pose
+                    ref_h = self._refine(sampled_h[::2], pred_h, steps=6, checks=12)
+                    f_h, e_h = self._validation(sampled_h[1::2], ref_h)
+                    if f_h >= .52 and e_h <= .18 and _near(ref_h, pred_h):
+                        new_n = h_n + 1
+                        new_mean = (h_mean * h_n + f_h) / new_n
+                        surviving.append([ref_h @ np.linalg.inv(pose), new_mean, h_vm, new_n, h_anchor, f_h, e_h])
+                if not surviving:
+                    self._hypotheses = []
+                else:
+                    surviving.sort(key=lambda item: (item[1], item[5]), reverse=True)
+                    top = surviving[0]
+                    moved_from_seed = (
+                        np.linalg.norm((top[0] @ pose)[:2, 3] - top[4][:2, 3]) >= 2 * _RESOLUTION
+                        or abs(math.remainder(_yaw(top[0] @ pose) - _yaw(top[4]), 2 * math.pi)) >= math.radians(15)
+                    )
+                    converged = False
+                    if len(surviving) == 1 and moved_from_seed and top[5] >= .76 and top[6] <= .10:
+                        converged = True
+                    elif (len(surviving) >= 2 and moved_from_seed and top[3] >= 3
+                          and top[5] >= .78 and top[6] <= .10
+                          and (top[1] - surviving[1][1]) >= .10):
+                        converged = True
+                    if converged:
+                        correction = top[0]
+                        self._hypotheses = []
+                    else:
+                        self._hypotheses = [s[:5] for s in surviving]
         has_visual_query = bool(self._visual_keyframes) and rgb_image is not None
         if correction is None:
             if len(self._window) < _WINDOW:
@@ -1248,7 +1465,9 @@ class SavedMapNavigation:
         # Disjoint voxels from the current frame fit and independently check the update.
         sampled = _voxel(scan, .17)
         predicted_fraction, predicted_error = self._validation(sampled[1::2], predicted)
-        refined = self._refine(sampled[::2], predicted, steps=5)
+        track_cutoff = (min(.42, max(.20, 3.0 * self._icp_sigma))
+                        if self._correction is not None and not reacquiring else None)
+        refined = self._refine(sampled[::2], predicted, steps=5, adaptive_thresh=track_cutoff)
         fraction, error = self._validation(sampled[1::2], refined)
         # Avoid ratcheting along a repeated wall on stationary scans, while still
         # allowing ICP to pull back small odometry drift (>= 4 mm error reduction).
@@ -1282,6 +1501,8 @@ class SavedMapNavigation:
         self._match_stamp = stamp_ns
         self._correction = refined @ np.linalg.inv(pose)
         self._last_mapped = refined.copy()
+        self._icp_sigma = 0.8 * self._icp_sigma + 0.2 * max(.06, min(.25, float(error)))
+        self._hypotheses = []
         mapped = refined.copy()
         mapped[2, 3] += self._height
         result.update(status='localized', pose=mapped, last_match_stamp_ns=stamp_ns)

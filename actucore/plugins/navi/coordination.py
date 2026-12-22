@@ -284,7 +284,8 @@ def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired
 
 def step_head(*, decision, detections, depth, config, state, dt: float, odom=None,
               place_mode: bool = False, goal_distance_m: float | None = None,
-              route_yaw_error_rad: float | None = None):
+              route_yaw_error_rad: float | None = None,
+              relocalizing: bool = False):
     """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]`."""
     from . import policy as P
 
@@ -293,6 +294,31 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
 
     stop = _rotate_twist(0.0, 0.0)
     cam_yaw, cam_pitch = P._live_camera_yaw_pitch(depth)
+
+    # Active head pan-scan relocalization: when saved-map localization has been
+    # searching/lost for >= 2.5 s (e.g. facing a blank wall), sweep head yaw
+    # +/-49 deg smoothly while holding pitch level (0.0) to widen the 58-deg FOV
+    # to ~155 deg without moving the chassis.
+    if relocalizing and config.head_wz_max > 0.0 and cam_yaw is not None:
+        sweep_limit = min(0.85, max(0.35, config.head_search_sweep_rad))
+        scan_dir = getattr(state, "_reloc_pan_dir", 1.0)
+        if scan_dir > 0.0 and cam_yaw >= sweep_limit - 0.05:
+            scan_dir = -1.0
+        elif scan_dir < 0.0 and cam_yaw <= -sweep_limit + 0.05:
+            scan_dir = 1.0
+        state._reloc_pan_dir = scan_dir
+        speed = min(0.45, config.head_wz_max)
+        wz = _bounded_rate(scan_dir * speed, speed, config.head_floor_wz)
+        wy = 0.0
+        if (cam_pitch is not None and config.head_wy_max > 0.0
+                and abs(cam_pitch) > config.head_pitch_deadband_rad):
+            wy = _bounded_rate(config.head_k_pitch_rad * (0.0 - cam_pitch),
+                               config.head_wy_max, config.head_floor_wy)
+        return P.HeadDecision(
+            _rotate_twist(wy, wz), "scan",
+            f"主动头部扫视辅助重定位 (cam_yaw={cam_yaw:+.2f}, dir={scan_dir:+.0f})",
+            cam_yaw, cam_pitch, scan_dir * sweep_limit,
+        )
 
     if decision.status in (P.IDLE, P.ARRIVED, P.FAILED) or not state.target:
         return P.HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)

@@ -38,7 +38,7 @@ import queue
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
@@ -48,6 +48,7 @@ from . import lidar as lidar_mod
 from . import odom as odom_mod
 from . import policy as policy_mod
 from . import reactive as reactive_mod
+from .local_esdf import LocalEsdf
 from .map_planner import NavigationMap
 
 log = logging.getLogger(__name__)
@@ -160,6 +161,7 @@ class PlaceRoute:
     near_goal_stall_s: float = 0.
     last_goal_dist_m: float | None = None
     last_yaw_err_rad: float | None = None
+    local_esdf: LocalEsdf = field(default_factory=LocalEsdf)
 
 
 def _translates(descriptor: dict) -> bool:
@@ -1229,6 +1231,12 @@ class NaviPlugin:
                         return
                 self._map_pose = data
                 self._map_pose_received_ms = now_ms
+                status_val = data.get("status") if isinstance(data, dict) else None
+                if status_val == "localized":
+                    self._reloc_lost_since = None
+                elif status_val in ("searching", "lost"):
+                    if getattr(self, "_reloc_lost_since", None) is None:
+                        self._reloc_lost_since = time.monotonic()
                 try:
                     self._localized_xyyaw(self._navigation_map, now_ms)
                 except ValueError as error:
@@ -1566,11 +1574,43 @@ class NaviPlugin:
                                        distance_m=distance, bearing=0.)
 
         onward = route.path[route.index]
+        # Update the 3 m x 3 m rolling local ESDF with live RGB-D (+ optional LiDAR)
+        # points propagated by odometry so narrow-FOV robots retain side obstacles.
+        ovx = float(odom.get("vx") or 0.0) if isinstance(odom, dict) else float(self._published_twist[0])
+        ovy = float(odom.get("vy") or 0.0) if isinstance(odom, dict) else float(self._published_twist[1])
+        owz = float(odom.get("wz") or 0.0) if isinstance(odom, dict) else float(self._published_twist[2])
+        esdf_grid = route.local_esdf.update(
+            decision.place_body_points,
+            odom_delta=(ovx * max(0.0, dt), ovy * max(0.0, dt), owz * max(0.0, dt)),
+            now_s=now,
+        )
         if not decision.publishes:
             # A missing mount or another local safety veto must brake the
             # previous packet on this tick too.
             decision.values = stop
         elif any(decision.values):
+            # When an obstacle is within 1.4 m in the rolling local ESDF during
+            # normal forward approach (and policy did not brake), let the vectorized
+            # curvature-regulated arc planner smoothly curve around it in advance.
+            if (decision.status == policy_mod.APPROACHING
+                    and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
+                    and not self._state.reactive.front_blocked
+                    and distance > 0.45 and abs(yaw_err) <= math.radians(75)
+                    and decision.place_body_points is not None and len(decision.place_body_points) > 0
+                    and float(esdf_grid[:, esdf_grid.shape[1] // 2:].min()) < 1.35):
+                arc = route.local_esdf.best_smooth_arc(
+                    distance, yaw_err,
+                    vx_max=min(self._config.vx_max, float(decision.values[0])),
+                    wz_max=self._config.wz_max,
+                    floor_vx=self._config.floor_vx,
+                    floor_wz_moving=self._config.floor_wz_moving,
+                    radius_m=self._config.half_width_m,
+                    safety_margin_m=max(0.08, self._config.clearance_margin_m),
+                    prev_vx=float(self._published_twist[0]),
+                    prev_wz=float(self._published_twist[2]),
+                )
+                if arc is not None and clear_live((arc[0], 0.0, arc[1])):
+                    decision.values[0], decision.values[5] = arc[0], arc[1]
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
             # from being silently zeroed out, and prevent chattering around 0 deg.
@@ -3144,12 +3184,21 @@ class NaviPlugin:
             self._last_head_message = None
             return True
         place_route = getattr(self, "_place_route", None)
+        reloc_since = getattr(self, "_reloc_lost_since", None)
+        relocalizing = (
+            self._navigation_map is not None
+            and isinstance(self._map_pose, dict)
+            and self._map_pose.get("status") in ("searching", "lost")
+            and reloc_since is not None
+            and (time.monotonic() - reloc_since) >= 2.5
+        )
         head_dec = policy_mod.head_command(
             decision=decision, detections=detections, depth=depth,
             config=self._config, state=self._state, dt=dt, odom=odom,
             place_mode=place_route is not None,
             goal_distance_m=place_route.last_goal_dist_m if place_route is not None else None,
             route_yaw_error_rad=place_route.last_yaw_err_rad if place_route is not None else None,
+            relocalizing=relocalizing,
         )
         self._last_head_decision = head_dec
         if not head_dec.publishes:
