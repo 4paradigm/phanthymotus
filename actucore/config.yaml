@@ -435,3 +435,11 @@ plugins:
     collision_margin_m: 0.010
     # 可选工作台/底面安全高度下界（米，相对 base_link；固定桌面机械臂可设为 0.02 防止穿桌，人形机器人留空 null）
     workspace_z_min_m: null
+
+  armnavi:
+    # 通用 3D 视觉操作与闭环跟随卡片（输出 control/eef 接 ik 卡片；默认关闭 fail-closed）
+    enabled: false
+    eef_topic: /actucore/armnavi/eef_cmd
+    rate_hz: 20.0
+    ttl_ms: 200
+    obs_timeout_s: 1.5
