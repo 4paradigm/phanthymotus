@@ -892,7 +892,7 @@ RUN set -e; \
     rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 # ── Application code ───────────────────────────────────────────────
-ENV WHISPER_TURBO_JP_VERSION=${JP_VERSION}
+WORKDIR /work
 COPY perception/main.py    /work/main.py
 COPY perception/plugins/   /work/plugins/
 COPY perception/utils/     /work/utils/
