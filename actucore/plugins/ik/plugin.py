@@ -752,8 +752,12 @@ class IKPlugin:
                     solver.workspace_summary()
                     solvers[arm_name] = solver
                     slices_map[arm_name] = sl
+                    # Keep 0.78× headroom on per-tick joint delta so 26-28 ms timer/bridge
+                    # bursts stay strictly below ControlSink's declared max_velocity (measured
+                    # on Tianyi 2.0 10.100.129.72: 0.85× still produced occasional 0.501-0.56 rad/s
+                    # rejects against the 0.5 rad/s limit).
                     stream_max_delta = (
-                        [float(v) * 0.85 for v in sl["max_delta"]]
+                        [float(v) * 0.78 for v in sl["max_delta"]]
                         if sl["max_delta"] is not None
                         else None
                     )

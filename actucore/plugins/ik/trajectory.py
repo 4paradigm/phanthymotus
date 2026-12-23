@@ -750,8 +750,14 @@ class StreamTracker:
             sub_poses = sub_poses[:2]
 
         q = seed
-        stream_pos_tol = max(float(self._solver.position_tolerance), 0.003)
-        stream_rot_tol = max(float(self._solver.rotation_tolerance), 0.025)
+        # Aim for high precision (< 2 mm) in free space, but accept up to 10 mm / 0.06 rad
+        # in streaming mode so near-reach-boundary poses (measured on Tianyi 2.0 10.100.129.72:
+        # 3.98-4.31 mm residual at full arm extension with 0.01 deg orientation error) do not
+        # freeze armnavi's 15 mm approach/insert loop right before finger closure.
+        solve_pos_tol = max(float(self._solver.position_tolerance), 0.002)
+        solve_rot_tol = max(float(self._solver.rotation_tolerance), 0.015)
+        stream_pos_tol = max(solve_pos_tol, 0.010)
+        stream_rot_tol = max(solve_rot_tol, 0.06)
         stream_max_iters = min(int(self._solver.max_iterations), 20)
         solve_failed_reason = ""
         for sub_pose in sub_poses:
@@ -759,8 +765,8 @@ class StreamTracker:
                 sub_pose, q,
                 extra_joints=extra_joints,
                 q_nominal=self._nominal_q,
-                position_tolerance=stream_pos_tol,
-                rotation_tolerance=stream_rot_tol,
+                position_tolerance=solve_pos_tol,
+                rotation_tolerance=solve_rot_tol,
                 max_iterations=stream_max_iters,
             )
             ok_sub = res.converged or (
@@ -771,8 +777,8 @@ class StreamTracker:
                     sub_pose, q,
                     extra_joints=extra_joints,
                     q_nominal=None,
-                    position_tolerance=stream_pos_tol,
-                    rotation_tolerance=stream_rot_tol,
+                    position_tolerance=solve_pos_tol,
+                    rotation_tolerance=solve_rot_tol,
                     max_iterations=stream_max_iters,
                 )
                 if res_free.converged or res_free.position_error_m < res.position_error_m:
@@ -811,8 +817,8 @@ class StreamTracker:
                         q_seed,
                         extra_joints=extra_joints,
                         q_nominal=q_mid_t,
-                        position_tolerance=stream_pos_tol,
-                        rotation_tolerance=stream_rot_tol,
+                        position_tolerance=solve_pos_tol,
+                        rotation_tolerance=solve_rot_tol,
                         max_iterations=stream_max_iters,
                     )
                     if not (
@@ -866,8 +872,8 @@ class StreamTracker:
                             nom_t,
                             extra_joints=extra_joints,
                             q_nominal=nom_t,
-                            position_tolerance=stream_pos_tol,
-                            rotation_tolerance=stream_rot_tol,
+                            position_tolerance=solve_pos_tol,
+                            rotation_tolerance=solve_rot_tol,
                             max_iterations=stream_max_iters,
                         )
                         if not (

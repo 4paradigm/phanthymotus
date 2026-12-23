@@ -579,3 +579,29 @@ def test_stream_tracker_anti_windup_prevents_stall_overdrive_and_step_spikes():
         # Command lead relative to stuck measured joints must never exceed anchor_drift
         assert max(abs(a - b) for a, b in zip(q, q0)) <= anchor_drift + 1e-9
         prev = q
+
+
+def test_stream_tracker_accepts_sub_10mm_boundary_residual_and_rejects_far():
+    """Near full arm reach, a 4-5 mm position residual with tight orientation must be
+    accepted by streaming IK (within armnavi's 15 mm arrival tolerance) instead of
+    freezing the pick right before finger closure, while > 3 cm out-of-reach still fails."""
+    solver = _make_solver()
+    # Straight-out pose at maximum Z reach of the 7-DoF test arm
+    q_straight = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    p_max = solver.forward(q_straight)
+    tracker = StreamTracker(
+        solver,
+        max_pos_step=0.02,
+        max_rot_step=0.08,
+        max_joint_jump=0.35,
+        max_delta_per_step=[0.015] * 7,
+    )
+    # 5 mm past full straight reach: physically closest point has ~5 mm residual -> accepted
+    near_boundary = (p_max[0], p_max[1], p_max[2] + 0.005, *p_max[3:7])
+    q_ok, err_ok = tracker.step(near_boundary, q_straight)
+    assert q_ok is not None and err_ok == ""
+
+    # 4 cm past full straight reach: exceeds 10 mm streaming tolerance -> rejected
+    far_boundary = (p_max[0], p_max[1], p_max[2] + 0.04, *p_max[3:7])
+    q_bad, err_bad = tracker.step(far_boundary, q_straight)
+    assert q_bad is None and err_bad != ""
