@@ -243,6 +243,7 @@ def build_ik_tools(
             "type": "object",
             "properties": {
                 "arm_group": {"type": "string", "default": "", "scope": "instance"},
+                "workspace_z_min_m": {"type": ["number", "null"], "default": None, "scope": "instance"},
                 "tip_link": {"type": "string", "default": "", "scope": "shared"},
                 "urdf_path": {"type": "string", "default": "", "scope": "shared"},
             },

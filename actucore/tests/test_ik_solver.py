@@ -296,7 +296,7 @@ def test_workspace_summary_includes_recommended_poses():
     solver = _make_solver()
     ws = solver.workspace_summary()
     rec = ws["recommended_poses_m"]
-    assert set(rec) == {"side_extend", "front_extend", "up_extend", "down_rest"}
+    assert set(rec) == {"side_extend", "front_extend", "up_extend", "down_rest", "home_pose"}
     for pt in rec.values():
         assert len(pt) == 3
         assert all(math.isfinite(v) for v in pt)

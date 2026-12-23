@@ -690,10 +690,18 @@ class IKSolver:
         down_max = [round(float(v), 3) for v in pts[int(np.argmin(pts[:, 2]))]]
         return bounds, refs, down_max
 
-    def workspace_summary(self, extra_joints: dict[str, float] | None = None) -> dict:
+    def workspace_summary(
+        self,
+        extra_joints: dict[str, float] | None = None,
+        *,
+        min_z_m: float | None = None,
+    ) -> dict:
         """基于 URDF 链路几何与限位采样返回可达包络摘要（已含肩部偏移）。"""
-        if not extra_joints and self._workspace_cache is not None:
-            return dict(self._workspace_cache)
+        cache_key = None if extra_joints else min_z_m
+        if not extra_joints and self._workspace_cache is not None and self._workspace_cache.get("_cache_min_z_m") == cache_key:
+            out = dict(self._workspace_cache)
+            out.pop("_cache_min_z_m", None)
+            return out
 
         R = np.eye(3, dtype=np.float64)
         p = np.zeros(3, dtype=np.float64)
@@ -768,16 +776,35 @@ class IKSolver:
         # 88% 确定性安全伸展参考点：避开 99% 奇异边界，消除随机采样导致的不对称与偏移
         side_sign = -1.0 if shoulder_origin[1] < -0.03 else 1.0
         side_key = "right_max" if side_sign < 0 else "left_max"
-        recommended = {
+        if min_z_m is not None and "z" in bounds:
+            z_lo = round(max(float(bounds["z"][0]), float(min_z_m)), 3)
+            z_hi = max(z_lo, float(bounds["z"][1]))
+            bounds = {**bounds, "z": [z_lo, z_hi]}
+        home_xyz = self.forward(self._default_nominal, extra_joints=extra_joints)[:3]
+        down_pt = _probe_cardinal(np.array([0.0, 0.0, -1.0]), down_max, 0.88)
+        recommended: dict[str, list[float]] = {
             "side_extend": _probe_cardinal(np.array([0.0, side_sign, 0.0]), refs[side_key], 0.88),
             "front_extend": _probe_cardinal(np.array([1.0, 0.0, 0.0]), refs["forward_max"], 0.88),
             "up_extend": _probe_cardinal(np.array([0.0, 0.0, 1.0]), refs["up_max"], 0.88),
-            "down_rest": _probe_cardinal(np.array([0.0, 0.0, -1.0]), down_max, 0.88),
+            "home_pose": [round(float(x), 3) for x in home_xyz],
         }
+        # 若显式启用了工作台底面安全下界 workspace_z_min_m 且向下伸展点会逼近/低于底面，则不推荐 down_rest
+        if min_z_m is None or down_pt[2] >= float(min_z_m) + 0.05:
+            recommended["down_rest"] = down_pt
         rest_joints_deg = {
             name: round(math.degrees(float(v)), 1)
             for name, v in zip(self.joint_names, self._default_nominal)
         }
+        if min_z_m is not None:
+            floor_hint = (
+                f"已启用工作台底面安全门禁 z >= {float(min_z_m):.3f} m，禁止向桌面下方规划；"
+                "复位推荐用 move_joints 传 targets_deg=rest_joints_deg 或 move_to 到 home_pose。"
+            )
+        else:
+            floor_hint = (
+                "完全复位/自然下垂推荐直接用 move_joints 传 targets_deg=rest_joints_deg（各关节精确归零对称）或 move_to 到 home_pose。"
+                "注意：坐标原点在 base_link（人形机器人通常在腰部/骨盆，桌面机械臂通常在基座底面），请以 reachable_bounds_m 与 recommended_poses_m 为准。"
+            )
         summary = {
             "base_link": self.base_link,
             "tip_link": self.tip_link,
@@ -789,17 +816,16 @@ class IKSolver:
             "reference_points_m": refs,
             "recommended_poses_m": recommended,
             "rest_joints_deg": rest_joints_deg,
+            **({"workspace_z_min_m": round(float(min_z_m), 4)} if min_z_m is not None else {}),
             "hint": (
-                "recommended_poses_m 为可直接传给 move_to 的 88% 确定性安全伸直参考点"
-                "（side_extend 侧平举、front_extend 前平举、up_extend 高举、down_rest 下垂点）；"
-                "完全复位/自然下垂推荐直接用 move_joints 传 targets_deg=rest_joints_deg（各关节精确归零对称）。"
-                "注意：坐标原点在 base_link（人形机器人通常在腰部/骨盆，不是地面），自然下垂时 z 常为负值，请以 reachable_bounds_m 与 recommended_poses_m 为准，勿把 z=0 当成最低点。"
-                "大范围动作直接一次调用 move_to 到目标点即可，内部已自动做 S 曲线平滑插值，切勿拆成多次小步 move_by。"
+                "recommended_poses_m 为可直接传给 move_to 的 88% 确定性安全参考点；"
+                + floor_hint
+                + "大范围动作直接一次调用 move_to 到目标点即可，内部已自动做 S 曲线平滑插值，切勿拆成多次小步 move_by。"
                 "不限手腕朝向时优先传 3 维 [x,y,z]。"
             ),
         }
         if not extra_joints:
-            self._workspace_cache = dict(summary)
+            self._workspace_cache = {**summary, "_cache_min_z_m": cache_key}
         return summary
 
     def solve(

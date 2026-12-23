@@ -481,7 +481,7 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     }
     # 完全零配置（不填 arm_group / tip_link / urdf_path）
     card = IKPlugin({}, executor=None)
-    assert set(card.get_tools()[0]["configSchema"]["properties"]) == {"arm_group", "tip_link", "urdf_path"}
+    assert set(card.get_tools()[0]["configSchema"]["properties"]) == {"arm_group", "workspace_z_min_m", "tip_link", "urdf_path"}
 
     res = card.dispatch("ik", {"action": "start", "control_interface": desc, "urdf_xml": urdf_text})
     assert res["state"] == "running"
@@ -1740,4 +1740,25 @@ def test_review_hardening_resource_selection_config_and_box_envelope():
     bad_card = _make_card()
     bad_start = bad_card.dispatch("ik", {"action": "start", "control_interface": bad_desc})
     assert bad_start.get("ok") is False and "max_obs_age_ms" in bad_start.get("error", "")
+
+    # 6. 固定桌面机械臂泛化：workspace_z_min_m 桌面防撞拦截 + 自动用 home_pose 替代 down_rest
+    table_card = _make_card(workspace_z_min_m=0.05)
+    assert table_card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q_up = [0.0, 0.2, 0.0, 0.3, 0.0, 0.0, 0.0]
+    table_card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q_up, "stamp_ms": _now_ms(),
+    })))
+    gp_t = table_card.dispatch("ik", {"action": "get_pose"})
+    assert gp_t["ok"] is True
+    rec = gp_t["workspace"]["recommended_poses_m"]
+    assert "home_pose" in rec and "down_rest" not in rec
+    assert gp_t["workspace"]["reachable_bounds_m"]["z"][0] >= 0.05
+    # 试图规划到桌面以下（z=-0.05）必须被工作台底面门禁拦截
+    low_res = table_card.dispatch("ik", {"action": "move_to", "pose": [0.3, 0.0, -0.05]})
+    assert low_res["ok"] is False
+    assert low_res.get("self_collision") is True or "工作台" in low_res.get("error", "") or "未收敛" in low_res.get("error", "")
 

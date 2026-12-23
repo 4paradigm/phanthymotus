@@ -174,6 +174,7 @@ class SelfCollisionChecker:
         arm_link_radius_m: float = DEFAULT_ARM_LINK_RADIUS_M,
         body_link_radius_m: float = DEFAULT_BODY_LINK_RADIUS_M,
         safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
+        min_z_m: float | None = None,
     ):
         if not isinstance(urdf_xml, str) or not urdf_xml.strip():
             raise KinematicsError("URDF 内容为空")
@@ -188,6 +189,7 @@ class SelfCollisionChecker:
             raise KinematicsError(f"URDF XML 解析失败：{exc}") from exc
 
         self._margin = float(safety_margin_m)
+        self._min_z_m: float | None = None if min_z_m is None else float(min_z_m)
         children_by_parent: dict[str, list[_TreeJoint]] = {}
         parent_of: dict[str, str] = {}
         all_links: set[str] = set()
@@ -274,6 +276,7 @@ class SelfCollisionChecker:
         }
         self._joint_child: dict[str, str] = {j.name: j.child for j in ordered_joints}
         self._active_pairs_cache: dict[frozenset[str], tuple[tuple[int, int], ...]] = {}
+        self._floor_caps_cache: dict[tuple[str, ...], tuple[int, ...]] = {}
 
         # 构建每个 link 的胶囊体：优先使用 <collision> 基本几何体，否则用父→子连杆骨架线段
         capsules: list[_CapsuleSpec] = []
@@ -541,15 +544,57 @@ class SelfCollisionChecker:
         self._active_pairs_cache[key] = filtered
         return filtered
 
+    def set_min_z(self, min_z_m: float | None) -> None:
+        """热更新工作台/底面安全高度下界（米，None 表示关闭桌面底面检测）。"""
+        self._min_z_m = None if min_z_m is None else float(min_z_m)
+
+    def _floor_capsule_indices(
+        self,
+        active_joints: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None,
+    ) -> tuple[int, ...]:
+        """筛选需要做桌面/底面 Z 下界检查的活动连杆胶囊（跳过固连在底座/桌面的基座连杆）。"""
+        if isinstance(active_joints, (tuple, list)) and len(active_joints) >= 2:
+            key = tuple(active_joints[1:])
+            roots = [self._joint_child[jn] for jn in key if jn in self._joint_child]
+        elif active_joints:
+            key = tuple(sorted(active_joints))
+            roots = [self._joint_child[jn] for jn in key if jn in self._joint_child]
+        else:
+            key = ()
+            # 无 active_joints 时跳过根连杆及其直接子连杆（通常为固定在桌面的基座/第一旋转座）
+            roots = []
+            for child in self._children_links.get(self._root_link, ()):
+                roots.extend(self._children_links.get(child, ()))
+        cached = self._floor_caps_cache.get(key)
+        if cached is not None:
+            return cached
+        checked_links: set[str] = set()
+        stack = list(roots)
+        while stack:
+            lk = stack.pop()
+            if lk in checked_links:
+                continue
+            checked_links.add(lk)
+            for child in self._children_links.get(lk, ()):
+                if child not in checked_links:
+                    stack.append(child)
+        indices = tuple(
+            idx for idx, cap in enumerate(self._capsules)
+            if cap.link in checked_links or (cap.child_link and cap.child_link in checked_links)
+        )
+        self._floor_caps_cache[key] = indices
+        return indices
+
     def check(
         self,
         joint_map: dict[str, float],
         *,
         active_joints: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
     ) -> CollisionCheckResult:
-        """检查给定全机关节角字典是否存在自碰撞；传入 active_joints 时仅检查涉及活动子树的连杆对。"""
+        """检查给定全机关节角字典是否存在自碰撞或桌面/底面碰撞；传入 active_joints 时仅检查涉及活动子树。"""
         pairs = self._pairs_for_active_joints(active_joints)
-        if not pairs:
+        floor_indices = self._floor_capsule_indices(active_joints) if self._min_z_m is not None else ()
+        if not pairs and not floor_indices:
             return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
 
         poses = self._tree_fk(joint_map)
@@ -576,15 +621,34 @@ class SelfCollisionChecker:
                 min_clearance = clearance
                 worst_pair = (ci.label, cj.label)
 
+        if self._min_z_m is not None:
+            for idx in floor_indices:
+                seg = world_segs[idx]
+                if seg is None:
+                    continue
+                cap = self._capsules[idx]
+                lowest_z = min(float(seg[0][2]), float(seg[1][2])) - cap.radius
+                clearance = lowest_z - (self._min_z_m + self._margin)
+                if clearance < min_clearance:
+                    min_clearance = clearance
+                    worst_pair = (cap.label, "workspace_floor")
+
         if min_clearance < 0.0 and worst_pair is not None:
+            if worst_pair[1] == "workspace_floor" and self._min_z_m is not None:
+                reason = (
+                    f"检测到工作台/底面碰撞风险：{worst_pair[0]} 低于安全平面 "
+                    f"workspace_z_min_m={self._min_z_m:.3f}m（余量 {min_clearance * 1000:.1f} mm）"
+                )
+            else:
+                reason = (
+                    f"检测到自碰撞风险：{worst_pair[0]} 与 {worst_pair[1]} "
+                    f"安全余量 {min_clearance * 1000:.1f} mm"
+                )
             return CollisionCheckResult(
                 colliding=True,
                 min_clearance_m=min_clearance,
                 pair=worst_pair,
-                reason=(
-                    f"检测到自碰撞风险：{worst_pair[0]} 与 {worst_pair[1]} "
-                    f"安全余量 {min_clearance * 1000:.1f} mm"
-                ),
+                reason=reason,
             )
         return CollisionCheckResult(
             colliding=False,

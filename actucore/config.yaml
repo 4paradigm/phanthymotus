@@ -429,3 +429,5 @@ plugins:
     arm_link_radius_m: 0.040
     body_link_radius_m: 0.095
     collision_margin_m: 0.010
+    # 可选工作台/底面安全高度下界（米，相对 base_link；固定桌面机械臂可设为 0.02 防止穿桌，人形机器人留空 null）
+    workspace_z_min_m: null

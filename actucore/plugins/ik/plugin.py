@@ -59,7 +59,7 @@ URDF_FETCH_TIMEOUT_S = 3.0
 _ACP_TIMEOUT_S = 180
 _HOT_CONFIG_KEYS = frozenset({
     "pose_rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
-    "max_joint_jump_rad", "anchor_drift_rad", "resource",
+    "max_joint_jump_rad", "anchor_drift_rad", "resource", "workspace_z_min_m",
 })
 _ALL_CONFIG_KEYS = frozenset({
     "urdf_path", "urdf_xml", "urdf_topic", "tip_link", "base_link", "arm_group",
@@ -69,6 +69,7 @@ _ALL_CONFIG_KEYS = frozenset({
     "damping", "damping_singular", "nullspace_gain", "max_iterations",
     "anchor_drift_rad", "resource",
     "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
+    "workspace_z_min_m",
 })
 _RESTART_ONLY_CONFIG_KEYS = _ALL_CONFIG_KEYS - _HOT_CONFIG_KEYS
 
@@ -503,12 +504,15 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                 if xml_text is None and urdf_path:
                     with open(urdf_path, "r", encoding="utf-8") as fh:
                         xml_text = fh.read()
+                raw_min_z = self._cfg.get("workspace_z_min_m")
+                min_z_m = None if raw_min_z in (None, "") else float(raw_min_z)
                 collision_checker = (
                     SelfCollisionChecker(
                         xml_text,
                         arm_link_radius_m=float(self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)),
                         body_link_radius_m=float(self._cfg.get("body_link_radius_m", DEFAULT_BODY_LINK_RADIUS_M)),
                         safety_margin_m=float(self._cfg.get("collision_margin_m", DEFAULT_SAFETY_MARGIN_M)),
+                        min_z_m=min_z_m,
                     )
                     if xml_text and bool(self._cfg.get("self_collision_check", True))
                     else None
@@ -741,6 +745,13 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                 self._pose_topic = str(self._cfg["pose_topic"])
             if "pose_rate_hz" in updated:
                 self._pose_rate_hz = float(self._cfg["pose_rate_hz"])
+            if "workspace_z_min_m" in args:
+                raw_min_z = args["workspace_z_min_m"]
+                val = None if raw_min_z in (None, "") else float(raw_min_z)
+                self._cfg["workspace_z_min_m"] = val
+                updated["workspace_z_min_m"] = val
+                if self._collision_checker is not None:
+                    self._collision_checker.set_min_z(val)
             if self._tracker is not None:
                 self._tracker.configure(
                     max_pos_step=float(self._cfg["max_pos_step_m"]) if "max_pos_step_m" in updated else None,
@@ -821,8 +832,10 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
             if len(state) < offset + count:
                 return None
             arm_q = [float(v) for v in state[offset:offset + count]]
+        raw_min_z = self._cfg.get("workspace_z_min_m")
+        min_z_m = None if raw_min_z in (None, "") else float(raw_min_z)
         pose = solver.forward(arm_q, extra_joints=extra_joints)
-        workspace = solver.workspace_summary(extra_joints=extra_joints)
+        workspace = solver.workspace_summary(extra_joints=extra_joints, min_z_m=min_z_m)
         sh = workspace.get("shoulder_origin_m") or [0.0, 0.0, 0.0]
         max_reach = float(workspace.get("max_reach_m") or 0.0)
         dist = math.sqrt(
