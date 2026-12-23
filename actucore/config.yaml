@@ -398,6 +398,10 @@ plugins:
   ik:
     # 通用逆运动学（IK）卡片：把末端单点或连续位姿序列求解为 motus.control/1
     # 关节位置指令流，直接复用现有驱动的 servo 卡片与 ControlSink 安全检查链。
+    # 与 vla/navi 相同，此处 enabled: true 仅在画布注册卡片（容器重启保持 idle，绝不自动启动）：
+    #   1. 必须人工在画布连线到驱动 servo 卡片提供 control_interface 才能 start；
+    #   2. 必须收到带有效 stamp_ms 的实时 sensor/skeleton 观测（fail-closed）；
+    #   3. 所有运动须先通过 IK 全程自碰撞预检，再经驱动侧 ControlSink 安全检查链。
     enabled: true
     topic: /actucore/ik/cmd
     pose_topic: /actucore/ik/eef_pose

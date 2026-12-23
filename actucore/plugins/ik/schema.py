@@ -45,7 +45,11 @@ def build_ik_tools(
                 "joints": {
                     "type": "array",
                     "items": {"type": "number"},
-                    "description": "可选关节角列表（弧度，用于 get_pose 离线正解查询；缺省用当前实时角）",
+                    "description": "可选关节角列表（弧度，用于 get_pose 离线正解查询；缺省用当前实时角，与 at_stamp_ms 互斥）",
+                },
+                "at_stamp_ms": {
+                    "type": "integer",
+                    "description": "可选历史毫秒时间戳（用于 get_pose 在 256 帧实时关节历史环中线性插值对齐视觉曝光时刻，与 joints 互斥）",
                 },
                 "arm": arm_prop,
                 "pose": {
@@ -193,27 +197,27 @@ def build_ik_tools(
             "required": ["action"],
             "x-action-params": {
                 "get_pose": {
-                    "params": ["arm"],
-                    "description": "查询当前可用机械臂名、末端位姿、joints_deg、joint_axes、joint_limits_deg、recommended_poses_m、rest_joints_deg 及全身 3D 地标 body_landmarks_m（只读查询，不动真机）",
+                    "params": ["arm", "joints", "at_stamp_ms", "extra_joints"],
+                    "description": "查询当前可用机械臂名、末端位姿、joints_deg、joint_axes、joint_limits_deg、recommended_poses_m、rest_joints_deg 及全身 3D 地标 body_landmarks_m（只读查询，不动真机；可选传 joints 离线正解或 at_stamp_ms 曝光时刻插值）",
                 },
                 "move_to": {
-                    "params": ["pose", "arm", "arms", "mode", "elbow_pose", "speed_scale", "sync_duration"],
+                    "params": ["pose", "arm", "arms", "mode", "elbow_pose", "speed_scale", "sync_duration", "seed", "extra_joints"],
                     "description": "点到点平滑到位（预检失败不动真机，求解器自动避让躯干/头部）：大范围伸展可直接参考 get_pose 的 recommended_poses_m；需引导肘部姿态时可附加 elbow_pose；多臂同时到位可用 arms（默认同起同落）",
                 },
                 "move_by": {
-                    "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "speed_scale"],
+                    "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "speed_scale", "extra_joints"],
                     "description": "相对当前末端进行平移或旋转微调（+X前/+Y左/+Z上，单位米/弧度）",
                 },
                 "move_arc": {
-                    "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "speed_scale", "sync_duration"],
+                    "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "speed_scale", "sync_duration", "extra_joints"],
                     "description": "沿圆或空间三点弧平滑运动（内部自动 2cm 采样与 S 曲线平滑）：画圆传 center+radius（默认 plane=yz 身前竖直面）；绕障弧传 via+target；多臂同时画弧传 arms",
                 },
                 "move_joints": {
-                    "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "speed_scale", "sync_duration"],
+                    "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "speed_scale", "sync_duration", "extra_joints"],
                     "description": "按关节角直接控制（支持度 targets_deg/deltas_deg 与弧度 targets/deltas，自动做限位与自碰撞预检）：可用于单关节精确微调（参考 joints_deg/joint_axes/joint_limits_deg）或同步复位到 rest_joints_deg",
                 },
                 "execute_sequence": {
-                    "params": ["poses", "arm", "arms", "repeat", "ping_pong", "speed_scale", "sync_duration"],
+                    "params": ["poses", "arm", "arms", "repeat", "ping_pong", "connect_from_current", "speed_scale", "sync_duration", "seed", "extra_joints"],
                     "description": (
                         "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/图形只需传关键顶点；"
                         "重复多遍传 repeat=2~20，持续循环直到喊停传 repeat=-1（不阻塞对话，用户喊停时调 stop_motion 即可）；"

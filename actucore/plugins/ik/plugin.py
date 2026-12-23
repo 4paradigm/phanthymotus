@@ -485,14 +485,6 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
         # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
         ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
-        # 50-100 Hz 高频流下保留至少 120ms 的调度抖动余量（仍严格受下游 max_command_ttl_ms 与 watchdog_ms 封顶），
-        # 避免单帧 50-80ms OS/GC 抖动被 ControlSink 误判过期丢帧。
-        rate_desc = descriptor.get("rate") or {}
-        max_cmd_ttl = int(rate_desc.get("max_command_ttl_ms") or rate_desc.get("watchdog_ms") or ttl_ms)
-        watchdog_ms = int(rate_desc.get("watchdog_ms") or max_cmd_ttl)
-        ttl_cap = min(max_cmd_ttl, max(ttl_ms, watchdog_ms - 50)) if watchdog_ms > 50 else max_cmd_ttl
-        if ttl_cap > ttl_ms:
-            ttl_ms = min(ttl_cap, max(ttl_ms, 120))
 
         prev_descriptor = self._descriptor
         with self._lock:
