@@ -504,9 +504,10 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     assert cmd is not None
     assert cmd["values"][0:7] == pytest.approx(q_state[0:7])
 
-    # 验证动态 enum 与自然别名（left / 右臂）
+    # 验证动态可用臂名描述（不设 enum 以免画布下拉框强制选中、无法留空）与自然别名（left / 右臂）
     arm_schema = card.get_tools()[0]["inputSchema"]["properties"]["arm"]
-    assert arm_schema["enum"] == ["arm_l", "arm_r"]
+    assert "enum" not in arm_schema
+    assert "arm_l" in arm_schema["description"] and "arm_r" in arm_schema["description"]
     assert card.dispatch("ik", {"action": "get_pose", "arm": "左臂"})["arm"] == "arm_l"
     assert card.dispatch("ik", {"action": "get_pose", "arm": "right"})["arm"] == "arm_r"
 

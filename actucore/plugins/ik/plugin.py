@@ -329,8 +329,6 @@ class IKPlugin:
                 else "可选臂段名（移动前先无参调用 get_pose 获取全部可用机械臂名称；也支持 left/right/左臂/右臂）"
             ),
         }
-        if arm_names:
-            arm_prop["enum"] = arm_names
         return [{
             "name": "ik",
             "type": "processor",
