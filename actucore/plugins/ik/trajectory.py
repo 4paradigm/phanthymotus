@@ -333,6 +333,11 @@ def solve_sequence(
     for idx in range(len(validated) - 1):
         wp_a, _ = validated[idx]
         wp_b, pos_only_b = validated[idx + 1]
+        # 跳过相邻重复航点（如 Agent 传入 [A, B, B, C]），避免插入零长停顿段
+        if math.sqrt(sum((wp_b[k] - wp_a[k]) ** 2 for k in range(3))) < 1e-4 and (
+            pos_only_b or len(wp_a) < 7 or max(abs(wp_b[k] - wp_a[k]) for k in range(3, 7)) < 1e-4
+        ):
+            continue
         if pos_only_b:
             segments.append((idx + 1, wp_a[:3], wp_b, True))
         else:
@@ -393,26 +398,38 @@ def solve_sequence(
             max_step = max(max_step, jump)
 
     vel = max_velocity if max_velocity is not None else [1.0] * solver.dof
+    # 按控制频率自适应平滑轮数（50Hz 时 ~8 轮），消除 2cm 细分步间的冗余臂零空间折线抖动
+    eff_smooth = max(int(smooth_passes), int(round(float(rate_hz) / 6.0))) if smooth_passes > 0 else 0
     if approach_traj and len(solved_waypoints) > 2:
         # 起手过渡段与图形绘制段分开做 S 曲线，起手到位后平滑起笔绘制，避免高速冲入首拐角
         draw_waypoints = solved_waypoints[1:]
+        if len(draw_waypoints) >= 4 and eff_smooth > 0:
+            wp_arr = np.array(draw_waypoints, dtype=np.float64)
+            for _ in range(2):
+                wp_arr[1:-1] = 0.25 * wp_arr[:-2] + 0.5 * wp_arr[1:-1] + 0.25 * wp_arr[2:]
+            draw_waypoints = [tuple(float(v) for v in row) for row in wp_arr]
         draw_traj = resample_joint_trajectory(
             draw_waypoints,
             rate_hz=rate_hz,
             max_velocity=vel,
             min_duration_s=min_duration_s,
-            smooth_passes=smooth_passes if len(draw_waypoints) > 2 else 0,
+            smooth_passes=eff_smooth if len(draw_waypoints) > 2 else 0,
             lower_limits=solver.lower,
             upper_limits=solver.upper,
         )
         traj = list(approach_traj) + (list(draw_traj[1:]) if len(draw_traj) > 1 else [])
     else:
+        if len(solved_waypoints) >= 4 and eff_smooth > 0:
+            wp_arr = np.array(solved_waypoints, dtype=np.float64)
+            for _ in range(2):
+                wp_arr[1:-1] = 0.25 * wp_arr[:-2] + 0.5 * wp_arr[1:-1] + 0.25 * wp_arr[2:]
+            solved_waypoints = [tuple(float(v) for v in row) for row in wp_arr]
         traj = resample_joint_trajectory(
             solved_waypoints,
             rate_hz=rate_hz,
             max_velocity=vel,
             min_duration_s=min_duration_s,
-            smooth_passes=smooth_passes if len(solved_waypoints) > 2 else 0,
+            smooth_passes=eff_smooth if len(solved_waypoints) > 2 else 0,
             initial_velocity=initial_velocity,
             lower_limits=solver.lower,
             upper_limits=solver.upper,

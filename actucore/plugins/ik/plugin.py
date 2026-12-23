@@ -1408,9 +1408,12 @@ class IKPlugin:
             return 1.0, f"speed_scale 必须在 [0.1, 1.0] 范围内（仅允许减速不超限速），收到 {raw_scale!r}"
         return s, ""
 
-    @staticmethod
-    def _scaled_velocity(arm_slice: dict, dof: int, speed_scale: float) -> list[float]:
+    def _scaled_velocity(self, arm_slice: dict, dof: int, speed_scale: float) -> list[float]:
         base = arm_slice.get("max_velocity") or [1.0] * dof
+        max_delta = arm_slice.get("max_delta")
+        if isinstance(max_delta, list) and len(max_delta) == dof and self._rate_hz > 0:
+            # 规划速度不超过下游单帧步长上限（max_delta * rate_hz），避免正常运动触发下游硬限幅
+            base = [min(float(v), float(d) * self._rate_hz) for v, d in zip(base, max_delta)]
         return [float(v) * speed_scale for v in base]
 
     def _current_arm_velocity(self, arm_name: str | None, dof: int) -> tuple[float, ...] | None:
