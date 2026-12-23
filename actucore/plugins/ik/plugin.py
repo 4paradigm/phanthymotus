@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import math
@@ -290,6 +291,7 @@ class IKPlugin:
         self._joint_state: list[float] | None = None
         self._joint_state_ms = 0
         self._joint_state_recv_mono = 0.0
+        self._joint_history: deque[tuple[int, tuple[float, ...]]] = deque(maxlen=256)
         self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_ms = 0
@@ -749,6 +751,9 @@ class IKPlugin:
                     max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
                     max_delta_per_step=default_slice["max_delta"],
                     anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
+                    filter_min_cutoff=self._cfg.get("stream_filter_min_cutoff", 2.5),
+                    filter_beta=float(self._cfg.get("stream_filter_beta", 0.05)),
+                    max_extrapolate_s=float(self._cfg.get("stream_max_extrapolate_s", 0.08)),
                 )
             except (KinematicsError, OSError) as exc:
                 self._descriptor = prev_descriptor
@@ -1078,13 +1083,32 @@ class IKPlugin:
         arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")
+        explicit_joints = args.get("joints")
+        at_stamp_ms = args.get("at_stamp_ms")
+        if explicit_joints is None and at_stamp_ms is not None:
+            try:
+                query_ms = int(at_stamp_ms)
+            except (TypeError, ValueError):
+                return self._error("at_stamp_ms 必须为毫秒整数时间戳")
+            interp_full, interp_err = self._interpolate_joint_state(query_ms)
+            if interp_full is None:
+                return self._error(interp_err)
+            sl = arm_slice if arm_slice is not None else self._arm_slice
+            offset = int(sl.get("offset", 0))
+            count = int(sl.get("count", solver.dof))
+            if len(interp_full) < offset + count:
+                return self._error("历史关节快照维度不足，无法按 at_stamp_ms 插值")
+            explicit_joints = interp_full[offset:offset + count]
         try:
             data = self._current_pose_payload(
                 solver,
                 arm_slice=arm_slice,
-                explicit_joints=args.get("joints"),
+                explicit_joints=explicit_joints,
                 extra_joints=args.get("extra_joints"),
             )
+            if data is not None and at_stamp_ms is not None and args.get("joints") is None:
+                data["stamp_ms"] = int(at_stamp_ms)
+                data["interpolated"] = True
         except KinematicsError as exc:
             return self._error(str(exc))
         if data is None:
@@ -2457,6 +2481,7 @@ class IKPlugin:
                 self._joint_state = aligned
                 self._joint_state_ms = stamp_ms
                 self._joint_state_recv_mono = time.monotonic()
+                self._record_joint_history_locked(stamp_ms, aligned)
             return
 
         values = payload.get("values")
@@ -2490,6 +2515,53 @@ class IKPlugin:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
                 self._joint_state_recv_mono = time.monotonic()
+                self._record_joint_history_locked(stamp_ms, parsed)
+
+    def _record_joint_history_locked(self, stamp_ms: int, values: list[float]) -> None:
+        """在 _obs_lock 内记录带时间戳的关节环形历史（用于视觉曝光时刻插值）。"""
+        if stamp_ms <= 0 or not values:
+            return
+        if self._joint_history and stamp_ms < self._joint_history[-1][0]:
+            # 时钟回跳时清空旧历史，保持严格单调
+            self._joint_history.clear()
+        elif self._joint_history and stamp_ms == self._joint_history[-1][0]:
+            self._joint_history[-1] = (stamp_ms, tuple(values))
+            return
+        self._joint_history.append((stamp_ms, tuple(values)))
+
+    def _interpolate_joint_state(
+        self, at_stamp_ms: int, max_gap_ms: int = 200
+    ) -> tuple[list[float] | None, str]:
+        """按图像曝光时间戳在关节环形缓冲区做线性插值（超范围 fail-closed，不做盲目外推）。"""
+        with self._obs_lock:
+            hist = list(self._joint_history)
+        if not hist:
+            return None, "关节历史缓冲区为空，无法按 at_stamp_ms 插值"
+        oldest_ms, oldest_q = hist[0]
+        newest_ms, newest_q = hist[-1]
+        if at_stamp_ms < oldest_ms or at_stamp_ms > newest_ms:
+            return None, (
+                f"at_stamp_ms={at_stamp_ms} 超出关节历史范围 [{oldest_ms}, {newest_ms}]，fail-closed 拒绝外推"
+            )
+        if at_stamp_ms == oldest_ms:
+            return list(oldest_q), ""
+        if at_stamp_ms == newest_ms:
+            return list(newest_q), ""
+        # 二分查找包围区间 [t0, t1]
+        lo, hi = 0, len(hist) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if hist[mid][0] <= at_stamp_ms:
+                lo = mid
+            else:
+                hi = mid
+        t0, q0 = hist[lo]
+        t1, q1 = hist[hi]
+        gap = t1 - t0
+        if gap <= 0 or gap > max_gap_ms or len(q0) != len(q1):
+            return None, f"包围区间异常（gap={gap}ms > {max_gap_ms}ms），fail-closed 拒绝插值"
+        alpha = (at_stamp_ms - t0) / float(gap)
+        return [a + alpha * (b - a) for a, b in zip(q0, q1)], ""
 
     def _assemble_full_command(
         self,
@@ -2608,6 +2680,14 @@ class IKPlugin:
                 eef_ms = self._stream_eef_ms
                 eef_seq = self._stream_eef_seq
 
+            is_extrapolated = False
+            if target_pose is None and self._tracker is not None and eef_ms > 0:
+                # 15–30 Hz 视觉帧间隙有界速度前馈升频到 50–100 Hz，消除阶梯感
+                pred_pose = self._tracker.predict_target(now_mono)
+                if pred_pose is not None:
+                    target_pose = pred_pose
+                    is_extrapolated = True
+
             if target_pose is None or self._tracker is None or self._solver is None:
                 return None
 
@@ -2620,9 +2700,15 @@ class IKPlugin:
                 return None
 
             measured_arm = live_state[offset:offset + count]
-            solved, reason = self._tracker.step(target_pose, measured_arm)
-            with self._obs_lock:
-                self._last_stream_eef_seq = eef_seq
+            solved, reason = self._tracker.step(
+                target_pose,
+                measured_arm,
+                timestamp_s=now_mono,
+                is_extrapolated=is_extrapolated,
+            )
+            if not is_extrapolated:
+                with self._obs_lock:
+                    self._last_stream_eef_seq = eef_seq
             if solved is None:
                 with self._lock:
                     self._reject_count += 1

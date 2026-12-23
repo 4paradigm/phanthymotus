@@ -1543,3 +1543,38 @@ def test_finished_arm_holds_last_commanded_frame_and_hot_config_syncs_tracker():
         },
     })
     assert res_seq["ok"] is True, res_seq
+
+
+def test_get_pose_at_stamp_ms_interpolates_ring_buffer_and_fails_closed():
+    """视觉曝光时间戳 at_stamp_ms 在关节历史环形缓冲区线性插值，超范围 fail-closed 拒外推。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(50.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+
+    t0 = _now_ms() - 40
+    t1 = t0 + 20
+    q0 = [0.0, 0.2, 0.0, 0.4, 0.0, -0.2, 0.0]
+    q1 = [0.0, 0.4, 0.0, 0.6, 0.0, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q0, "stamp_ms": t0,
+    })))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q1, "stamp_ms": t1,
+    })))
+
+    mid_ms = t0 + 10
+    gp_mid = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": mid_ms})
+    assert gp_mid["ok"] is True, gp_mid
+    assert gp_mid["interpolated"] is True
+    assert gp_mid["stamp_ms"] == mid_ms
+    assert gp_mid["joints"][1] == pytest.approx(0.3, abs=1e-6)
+    assert gp_mid["joints"][3] == pytest.approx(0.5, abs=1e-6)
+
+    # 超出历史窗口（过旧或未来）必须 fail-closed
+    gp_old = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": t0 - 5})
+    assert gp_old["ok"] is False
+    gp_future = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": t1 + 5})
+    assert gp_future["ok"] is False

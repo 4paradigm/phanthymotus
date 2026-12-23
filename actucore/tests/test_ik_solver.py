@@ -550,3 +550,57 @@ def test_realman_rm75_urdf_if_present():
     assert seq.ok, seq.reason
     assert seq.max_position_error_m < 1e-3
     assert seq.max_rotation_error_rad < 1e-3
+
+
+def test_differential_ik_and_one_euro_filter_and_upsampling():
+    """高速视觉伺服：微分 DLS IK 精度与耗时、One-Euro Filter 抗抖、以及有界速度前馈升频。"""
+    import time as _time
+    from plugins.ik.trajectory import OneEuroFilter, StreamTracker
+
+    solver = IKSolver(urdf_xml=SEVEN_DOF_URDF, tip_link="ee_link", joint_names=[f"j{i}" for i in range(1, 8)])
+    q0 = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    p0 = solver.forward(q0)
+    target_7d = (p0[0] + 0.005, p0[1] - 0.004, p0[2] + 0.004, p0[3], p0[4], p0[5], p0[6])
+    target_3d = (p0[0] + 0.005, p0[1] - 0.004, p0[2] + 0.004)
+
+    t_start = _time.perf_counter()
+    res7 = solver.solve_differential(target_7d, q0, steps=4)
+    res3 = solver.solve_differential(target_3d, q0, steps=4)
+    elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
+    assert res7.position_error_m < 1e-3
+    assert res7.rotation_error_rad < 1e-3
+    assert res3.position_error_m < 1e-3
+    assert elapsed_ms < 20.0  # 纯 NumPy 单次亚毫秒级
+
+    # One-Euro Filter：静止高频噪声被明显抑制，四元数反号对齐不跳变
+    f = OneEuroFilter(min_cutoff=1.5, beta=0.05)
+    base_pose = np.array(p0, dtype=np.float64)
+    rng = np.random.default_rng(7)
+    outs = []
+    for k in range(30):
+        noisy = base_pose.copy()
+        noisy[:3] += rng.normal(0.0, 0.005, size=3)
+        if k % 2 == 1:
+            noisy[3:7] = -noisy[3:7]
+        outs.append(f.filter(noisy, k * 0.033))
+    out_arr = np.array(outs[5:])
+    assert float(np.std(out_arr[:, 0])) < 0.0035
+    assert abs(float(np.linalg.norm(out_arr[-1, 3:7])) - 1.0) < 1e-6
+
+    # StreamTracker：30Hz 视觉输入 -> 100Hz 间隙有界外推，超过 max_extrapolate_s 后 fail-closed 返回 None
+    tracker = StreamTracker(
+        solver,
+        max_delta_per_step=[0.02] * 7,
+        max_accel_per_step=[0.01] * 7,
+        filter_min_cutoff=2.5,
+        filter_beta=0.05,
+        max_extrapolate_s=0.08,
+    )
+    q1, err1 = tracker.step((p0[0] + 0.005, p0[1], p0[2]), q0, timestamp_s=1.00)
+    assert q1 is not None and err1 == ""
+    q2, err2 = tracker.step((p0[0] + 0.015, p0[1], p0[2]), q1, timestamp_s=1.033)
+    assert q2 is not None and err2 == ""
+    pred_ok = tracker.predict_target(1.043)
+    assert pred_ok is not None and pred_ok[0] > p0[0] + 0.005
+    # 超过 80ms 无新视觉帧必须停止外推
+    assert tracker.predict_target(1.20) is None

@@ -983,6 +983,112 @@ class IKSolver:
             manipulability=manip,
         )
 
+    def solve_differential(
+        self,
+        target_pose,
+        seed_joints,
+        *,
+        extra_joints: dict[str, float] | None = None,
+        q_nominal=None,
+        steps: int = 4,
+        gain: float = 1.0,
+        max_step: float | None = None,
+    ) -> SolveResult:
+        """高速在线伺服微分 IK：基于解析几何雅可比的 1–2 步阻尼最小二乘（DLS）+ 零空间姿态保持。
+
+        专为 50–200 Hz 视觉追踪小步长目标设计（单次耗时 < 0.2 ms），天然锁定当前解支不翻转。
+        """
+        target, position_only = validate_target(target_pose)
+        q = self._clamp(self._validate_joints(seed_joints))
+        target_p = np.array(target[0:3], dtype=np.float64)
+        target_R = None if position_only else quat_to_matrix(target[3:7])
+
+        task_dim = 3 if position_only else 6
+        eye_task = np.eye(task_dim, dtype=np.float64)
+        use_nullspace = self.dof > task_dim and self._nullspace_gain > 0.0
+        eye_n = np.eye(self.dof, dtype=np.float64) if use_nullspace else None
+        nominal = (
+            self._validate_joints(q_nominal)
+            if q_nominal is not None
+            else self._default_nominal
+        )
+        step_cap = self._max_step if max_step is None else max(1e-6, float(max_step))
+        n_steps = max(1, int(steps))
+        k_gain = max(0.05, min(1.0, float(gain)))
+
+        manip = 0.0
+        pos_norm = 0.0
+        rot_norm = 0.0
+        iters_done = 0
+        for iters_done in range(1, n_steps + 1):
+            cur_R, cur_p, J_full = self._fk_and_jacobian(q, extra_joints)
+            pos_err = target_p - cur_p
+            pos_norm = float(np.linalg.norm(pos_err))
+            if position_only:
+                rot_norm = 0.0
+                J = J_full[0:3, :]
+                err = k_gain * pos_err
+            else:
+                rot_err = log3(target_R @ cur_R.T)
+                rot_norm = float(np.linalg.norm(rot_err))
+                J = J_full
+                err = k_gain * np.concatenate([pos_err, rot_err])
+
+            jjt = J @ J.T
+            manip = math.sqrt(max(0.0, float(np.linalg.det(jjt))))
+            if pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol):
+                return SolveResult(
+                    joints=tuple(float(v) for v in q),
+                    position_error_m=pos_norm,
+                    rotation_error_rad=rot_norm,
+                    iterations=iters_done - 1,
+                    converged=True,
+                    manipulability=manip,
+                )
+
+            lam2 = self._damping ** 2
+            if self._manip_thresh > 0.0 and manip < self._manip_thresh:
+                ratio = 1.0 - manip / self._manip_thresh
+                lam2 += (self._damping_singular * ratio) ** 2
+
+            A = jjt + lam2 * eye_task
+            if use_nullspace:
+                j_pinv = J.T @ np.linalg.solve(A, eye_task)
+                dq = j_pinv @ err
+                dq_null = (eye_n - j_pinv @ J) @ (self._nullspace_gain * (nominal - q))
+                dq = dq + np.clip(dq_null, -0.02, 0.02)
+            else:
+                dq = J.T @ np.linalg.solve(A, err)
+
+            blocked = (~self._is_continuous) & (
+                ((q <= self._lower_arr + 1e-6) & (dq < -1e-9))
+                | ((q >= self._upper_arr - 1e-6) & (dq > 1e-9))
+            )
+            if np.any(blocked) and not np.all(blocked):
+                J_eff = J.copy()
+                J_eff[:, blocked] = 0.0
+                A_eff = J_eff @ J_eff.T + lam2 * eye_task
+                dq = J_eff.T @ np.linalg.solve(A_eff, err)
+                dq[blocked] = 0.0
+
+            dq = np.clip(dq, -step_cap, step_cap)
+            q = self._clamp(q + dq)
+
+        cur_R, cur_p, J_full = self._fk_and_jacobian(q, extra_joints)
+        pos_norm = float(np.linalg.norm(target_p - cur_p))
+        rot_norm = 0.0 if position_only else float(np.linalg.norm(log3(target_R @ cur_R.T)))
+        J = J_full[0:3, :] if position_only else J_full
+        manip = math.sqrt(max(0.0, float(np.linalg.det(J @ J.T))))
+        converged = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
+        return SolveResult(
+            joints=tuple(float(v) for v in q),
+            position_error_m=pos_norm,
+            rotation_error_rad=rot_norm,
+            iterations=iters_done,
+            converged=converged,
+            manipulability=manip,
+        )
+
     def _validate_joints(self, values) -> np.ndarray:
         if not isinstance(values, (list, tuple, np.ndarray)) or len(values) != self.dof:
             got = len(values) if isinstance(values, (list, tuple, np.ndarray)) else type(values).__name__

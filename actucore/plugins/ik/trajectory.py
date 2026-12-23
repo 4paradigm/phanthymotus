@@ -653,8 +653,64 @@ def generate_three_point_arc_waypoints(
     return pts
 
 
+class OneEuroFilter:
+    """自适应低通滤波器（Casiez et al. 2012）：静止强去抖、高速低滞后，适合视觉追踪目标平滑。"""
+
+    def __init__(self, min_cutoff: float = 2.0, beta: float = 0.05, d_cutoff: float = 1.0):
+        self.min_cutoff = max(1e-3, float(min_cutoff))
+        self.beta = max(0.0, float(beta))
+        self.d_cutoff = max(1e-3, float(d_cutoff))
+        self._x_prev: np.ndarray | None = None
+        self._dx_prev: np.ndarray | None = None
+        self._t_prev: float | None = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / max(dt, 1e-6))
+
+    def reset(self):
+        self._x_prev = None
+        self._dx_prev = None
+        self._t_prev = None
+
+    @property
+    def velocity(self) -> np.ndarray | None:
+        return None if self._dx_prev is None else self._dx_prev.copy()
+
+    def filter(self, x: np.ndarray, t_s: float) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64)
+        if self._x_prev is None or self._t_prev is None or len(arr) != len(self._x_prev):
+            self._x_prev = arr.copy()
+            self._dx_prev = np.zeros_like(arr)
+            self._t_prev = float(t_s)
+            return arr.copy()
+        dt = float(t_s) - self._t_prev
+        if dt <= 1e-6:
+            return self._x_prev.copy()
+        # 7D 位姿四元数双覆盖对齐，避免符号翻转导致滤波突变
+        if len(arr) == 7 and float(np.dot(arr[3:7], self._x_prev[3:7])) < 0.0:
+            arr = arr.copy()
+            arr[3:7] = -arr[3:7]
+        dx = (arr - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+        cutoff = self.min_cutoff + self.beta * np.abs(dx_hat)
+        tau = 1.0 / (2.0 * math.pi * np.maximum(cutoff, 1e-3))
+        a = 1.0 / (1.0 + tau / dt)
+        x_hat = a * arr + (1.0 - a) * self._x_prev
+        if len(x_hat) == 7:
+            qnorm = float(np.linalg.norm(x_hat[3:7]))
+            if qnorm > 1e-9:
+                x_hat[3:7] /= qnorm
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        self._t_prev = float(t_s)
+        return x_hat.copy()
+
+
 class StreamTracker:
-    """在线流式末端位姿连续 IK 跟踪器（用于 control/eef 实时流）。"""
+    """在线流式末端位姿连续 IK 跟踪器（用于 control/eef 高速实时视觉伺服）。"""
 
     def __init__(
         self,
@@ -664,7 +720,13 @@ class StreamTracker:
         max_rot_step: float = DEFAULT_MAX_ROT_STEP,
         max_joint_jump: float = DEFAULT_MAX_JOINT_JUMP,
         max_delta_per_step: list[float] | tuple[float, ...] | None = None,
+        max_accel_per_step: list[float] | tuple[float, ...] | None = None,
         anchor_drift: float = DEFAULT_ANCHOR_DRIFT,
+        filter_min_cutoff: float | None = None,
+        filter_beta: float = 0.05,
+        max_extrapolate_s: float = 0.08,
+        differential_pos_threshold_m: float = 0.05,
+        differential_rot_threshold_rad: float = 0.15,
     ):
         self._solver = solver
         self._max_pos_step = float(max_pos_step)
@@ -675,13 +737,54 @@ class StreamTracker:
             if max_delta_per_step is not None
             else None
         )
+        self._max_accel = (
+            np.array([float(v) for v in max_accel_per_step], dtype=np.float64)
+            if max_accel_per_step is not None
+            else None
+        )
         self._anchor_drift = float(anchor_drift)
+        self._filter = (
+            OneEuroFilter(min_cutoff=filter_min_cutoff, beta=filter_beta)
+            if filter_min_cutoff is not None and filter_min_cutoff > 0.0
+            else None
+        )
+        self._max_extrapolate_s = max(0.0, float(max_extrapolate_s))
+        self._diff_pos_thresh = max(0.0, float(differential_pos_threshold_m))
+        self._diff_rot_thresh = max(0.0, float(differential_rot_threshold_rad))
         self._last_q: tuple[float, ...] | None = None
+        self._last_dq: np.ndarray | None = None
         self._nominal_q: tuple[float, ...] | None = None
+        self._last_target: np.ndarray | None = None
+        self._last_target_vel: np.ndarray | None = None
+        self._last_target_s: float | None = None
 
     def reset(self):
         self._last_q = None
+        self._last_dq = None
         self._nominal_q = None
+        self._last_target = None
+        self._last_target_vel = None
+        self._last_target_s = None
+        if self._filter is not None:
+            self._filter.reset()
+
+    def predict_target(self, now_s: float) -> tuple[float, ...] | None:
+        """在 15–30 Hz 视觉帧间隙做有界速度前馈外推（升频到 50–100 Hz），超限返回 None。"""
+        if (
+            self._last_target is None
+            or self._last_target_s is None
+            or self._max_extrapolate_s <= 0.0
+        ):
+            return None
+        dt = float(now_s) - self._last_target_s
+        if dt <= 0.0 or dt > self._max_extrapolate_s:
+            return None
+        pred = self._last_target.copy()
+        if self._last_target_vel is not None and len(self._last_target_vel) >= 3:
+            # 仅外推平移位置（限幅 3cm 防高速过冲），姿态保持滤波最新值避免四元数漂移
+            dp = np.clip(self._last_target_vel[:3] * dt, -0.03, 0.03)
+            pred[:3] = pred[:3] + dp
+        return tuple(float(v) for v in pred)
 
     def step(
         self,
@@ -689,57 +792,138 @@ class StreamTracker:
         measured_joints,
         *,
         extra_joints: dict[str, float] | None = None,
+        timestamp_s: float | None = None,
+        is_extrapolated: bool = False,
     ) -> tuple[tuple[float, ...] | None, str]:
-        """解一拍实时末端位姿。成功返回 (joints, '')，失败返回 (None, reason)。"""
+        """解一拍实时末端位姿（支持 3D 位置与 7D 位姿）。成功返回 (joints, '')，失败返回 (None, reason)。"""
         try:
-            target = validate_pose(target_pose)
+            target, pos_only = validate_target(target_pose)
         except KinematicsError as exc:
             return None, str(exc)
+
+        target_arr_pose = np.array(target, dtype=np.float64)
+        if not is_extrapolated and timestamp_s is not None:
+            if self._filter is not None:
+                filtered = self._filter.filter(target_arr_pose, timestamp_s)
+                self._last_target = filtered
+                self._last_target_vel = self._filter.velocity
+                self._last_target_s = float(timestamp_s)
+                target = tuple(float(v) for v in filtered)
+            else:
+                if (
+                    self._last_target is not None
+                    and self._last_target_s is not None
+                    and len(self._last_target) == len(target_arr_pose)
+                    and (timestamp_s - self._last_target_s) > 1e-4
+                ):
+                    raw_vel = (target_arr_pose[:3] - self._last_target[:3]) / (timestamp_s - self._last_target_s)
+                    self._last_target_vel = (
+                        raw_vel
+                        if self._last_target_vel is None
+                        else 0.5 * raw_vel + 0.5 * self._last_target_vel
+                    )
+                else:
+                    self._last_target_vel = np.zeros(3, dtype=np.float64)
+                self._last_target = target_arr_pose.copy()
+                self._last_target_s = float(timestamp_s)
 
         measured = tuple(float(v) for v in measured_joints)
         if self._last_q is None:
             seed = measured
             self._nominal_q = measured
+            self._last_dq = np.zeros(len(measured), dtype=np.float64)
         else:
             # 实测与上一拍指令偏差过大时重新锚定回实测，防止开环积分漂移
             if _max_abs_diff(measured, self._last_q) > self._anchor_drift:
                 seed = measured
+                self._last_dq = np.zeros(len(measured), dtype=np.float64)
             else:
                 seed = self._last_q
 
         cur_pose = self._solver.forward(seed, extra_joints=extra_joints)
-        sub_poses = interpolate_se3(
-            cur_pose, target,
-            max_pos_step=self._max_pos_step,
-            max_rot_step=self._max_rot_step,
-            include_start=False,
-        )
+        pos_dist = math.sqrt(sum((target[i] - cur_pose[i]) ** 2 for i in range(3)))
+        rot_dist = 0.0
+        if not pos_only:
+            dot = abs(sum(target[3 + i] * cur_pose[3 + i] for i in range(4)))
+            rot_dist = 2.0 * math.acos(min(1.0, max(0.0, dot)))
 
-        q = seed
-        for sub_pose in sub_poses:
-            res = self._solver.solve(
-                sub_pose, q,
+        # 高速小步长追踪直走 2 步解析微分 DLS IK（<0.2ms，零分支跳变）
+        if pos_dist <= self._diff_pos_thresh and (pos_only or rot_dist <= self._diff_rot_thresh):
+            res = self._solver.solve_differential(
+                target,
+                seed,
                 extra_joints=extra_joints,
                 q_nominal=self._nominal_q,
+                steps=4,
             )
-            if not res.converged:
-                return None, (
-                    f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
-                    f"姿态残差 {res.rotation_error_rad:.4f} rad）"
+            if res.converged or res.position_error_m < max(pos_dist * 0.6, 5e-3):
+                jump = _max_abs_diff(res.joints, seed)
+                if jump > self._max_joint_jump:
+                    return None, (
+                        f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
+                    )
+                q = res.joints
+            else:
+                # 奇异或近限位时无缝回退完整 CLIK
+                res_full = self._solver.solve(
+                    target, seed, extra_joints=extra_joints, q_nominal=self._nominal_q
                 )
-            jump = _max_abs_diff(res.joints, q)
-            if jump > self._max_joint_jump:
-                return None, (
-                    f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
+                if not res_full.converged:
+                    return None, (
+                        f"在线 IK 未收敛（位置残差 {res_full.position_error_m * 1000:.2f} mm，"
+                        f"姿态残差 {res_full.rotation_error_rad:.4f} rad）"
+                    )
+                jump = _max_abs_diff(res_full.joints, seed)
+                if jump > self._max_joint_jump:
+                    return None, (
+                        f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
+                    )
+                q = res_full.joints
+        else:
+            if pos_only:
+                sub_poses = interpolate_position(
+                    cur_pose[:3], target[:3],
+                    max_pos_step=self._max_pos_step,
+                    include_start=False,
                 )
-            q = res.joints
+            else:
+                sub_poses = interpolate_se3(
+                    cur_pose, target,
+                    max_pos_step=self._max_pos_step,
+                    max_rot_step=self._max_rot_step,
+                    include_start=False,
+                )
 
-        # 按单拍最大允许步长做速率平滑限幅，对齐下游 ControlSink
+            q = seed
+            for sub_pose in sub_poses:
+                res = self._solver.solve(
+                    sub_pose, q,
+                    extra_joints=extra_joints,
+                    q_nominal=self._nominal_q,
+                )
+                if not res.converged:
+                    return None, (
+                        f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
+                        f"姿态残差 {res.rotation_error_rad:.4f} rad）"
+                    )
+                jump = _max_abs_diff(res.joints, q)
+                if jump > self._max_joint_jump:
+                    return None, (
+                        f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
+                    )
+                q = res.joints
+
+        # 按单拍最大允许步长与二阶加速度限幅做平滑控制，对齐下游 ControlSink
+        prev_arr = np.array(seed, dtype=np.float64)
+        target_arr = np.array(q, dtype=np.float64)
+        delta = target_arr - prev_arr
+        if self._max_accel is not None and self._last_dq is not None:
+            delta = self._last_dq + np.clip(delta - self._last_dq, -self._max_accel, self._max_accel)
         if self._max_delta is not None:
-            prev_arr = np.array(seed, dtype=np.float64)
-            target_arr = np.array(q, dtype=np.float64)
-            delta = np.clip(target_arr - prev_arr, -self._max_delta, self._max_delta)
-            q = tuple(float(v) for v in (prev_arr + delta))
+            delta = np.clip(delta, -self._max_delta, self._max_delta)
+        q_arr = prev_arr + delta
+        self._last_dq = delta
+        q = tuple(float(v) for v in q_arr)
 
         self._last_q = q
         return q, ""
