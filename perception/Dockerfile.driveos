@@ -35,7 +35,7 @@ ARG PYPI_MIRROR APT_MIRROR
 # already carries — a PyPI opencv would drag in a second numpy.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-opencv python3-requests python3-websockets python3-yaml \
-        python3-pil python3-jsonschema python3-setuptools \
+        python3-pil python3-jsonschema python3-setuptools python3-pytest \
         ffmpeg libvips42t64 espeak-ng libespeak-ng1 \
         python3-antlr4 python3-cffi python3-coloredlogs python3-colorlog \
         python3-flatbuffers python3-packaging python3-protobuf \

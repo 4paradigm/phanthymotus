@@ -285,6 +285,11 @@ class PerceptionBundle:
             self._plugins.append(ArucoPlugin(plugins_cfg["aruco"], executor))
             log.info("ArucoPlugin loaded")
 
+        if plugins_cfg.get("solver_runner", {}).get("enabled", False):
+            from plugins.solver_runner import SolverRunnerPlugin
+            self._plugins.append(SolverRunnerPlugin(plugins_cfg["solver_runner"], executor))
+            log.info("SolverRunnerPlugin loaded")
+
         # Standard library only (sqlite3 + zipfile): nothing to download, so the
         # constructor cannot fail on a machine without extra wheels. Lives here,
         # not in agent-core, because the files it hands out must be readable by

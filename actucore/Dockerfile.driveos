@@ -20,7 +20,7 @@ ARG PYPI_MIRROR APT_MIRROR
 
 # numpy is in the base; opencv for the camera frames the providers encode.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3-opencv python3-yaml python3-requests \
+        python3-opencv python3-yaml python3-requests python3-jsonschema python3-pytest \
     && rm -rf /var/lib/apt/lists/*
 
 COPY deploy/ros-base/audio_msgs/ /ros_ws/src/audio_msgs/
@@ -35,6 +35,7 @@ COPY actucore/config.yaml /work/config.yaml
 COPY perception/utils/logsafe.py /work/logsafe.py
 COPY perception/utils/model_downloader.py /work/model_downloader.py
 COPY perception/utils/model_progress.py /work/model_progress.py
+COPY perception/utils/solver_runtime.py /work/solver_runtime.py
 COPY actucore/tools/      /work/tools/
 COPY actucore/deploy/driveos/service.yml /deploy/service.yml
 
