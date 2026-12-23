@@ -563,8 +563,9 @@ class SelfCollisionChecker:
             key = ()
             # 无 active_joints 时跳过根连杆及其直接子连杆（通常为固定在桌面的基座/第一旋转座）
             roots = []
-            for child in self._children_links.get(self._root_link, ()):
-                roots.extend(self._children_links.get(child, ()))
+            for root_lk in self._roots:
+                for child in self._children_links.get(root_lk, ()):
+                    roots.extend(self._children_links.get(child, ()))
         cached = self._floor_caps_cache.get(key)
         if cached is not None:
             return cached

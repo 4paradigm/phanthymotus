@@ -1502,9 +1502,26 @@ def test_finished_arm_holds_last_commanded_frame_and_hot_config_syncs_tracker():
     card._post_acp = lambda *a, **kw: None
     assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
 
-    # 1. 热改 anchor_drift_rad 必须同步更新 StreamTracker
-    assert card.dispatch("ik", {"action": "config", "anchor_drift_rad": 0.3})["status"] == "ok"
-    assert card._tracker._anchor_drift == pytest.approx(0.3)
+    # 1. 运行中禁止热改安全门禁 anchor_drift_rad（必须 stop 后重启生效）；同时验证双臂按 arm 独立 control/eef 流式伺服
+    assert "error" in card.dispatch("ik", {"action": "config", "anchor_drift_rad": 0.3})
+    assert card.dispatch("ik", {"action": "config", "priority": 60})["status"] == "ok"
+
+    # 验证双臂 control/eef 传 arm="arm_r" 仅驱动右臂、保持左臂不动
+    q_init = [0.0, 0.2, 0.2, 0.0, 0.2, 0.2]
+    t_now = _now_ms()
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"], "positions": q_init, "stamp_ms": t_now,
+    })))
+    pr0 = list(card._solvers["arm_r"].forward(q_init[3:6]))
+    pr1 = [pr0[0] + 0.02, pr0[1], pr0[2], pr0[3], pr0[4], pr0[5], pr0[6]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1", "mode": "eef_pose", "arm": "arm_r", "values": pr1, "obs_stamp_ms": t_now,
+    })))
+    stream_cmd = card.next_command()
+    assert stream_cmd is not None
+    assert stream_cmd["values"][0:3] == pytest.approx(q_init[0:3], abs=1e-6)
+    assert stream_cmd["values"][3:6] != pytest.approx(q_init[3:6], abs=1e-4)
+    card.dispatch("ik", {"action": "stop_motion"})
 
     # 2. 离线 get_pose(joints=...) 不伪造 stamp_ms
     gp_off = card.dispatch("ik", {"action": "get_pose", "arm": "arm_l", "joints": [0.0, 0.0, 0.0]})
@@ -1710,20 +1727,18 @@ def test_review_hardening_resource_selection_config_and_box_envelope():
     assert card.dispatch("ik", {"action": "get_pose", "joints": q_preview})["ok"] is True
     assert len(build_calls) == 1
 
-    # 3. urdf_topic 支持配置（重启生效），运行中热更新 max_pos_step_m 通过 StreamTracker.configure() 生效
-    cfg_res = card.dispatch("ik", {"action": "config", "urdf_topic": "/robot/urdf"})
+    # 3. urdf_topic 与安全门禁（max_pos_step_m / anchor_drift_rad / workspace_z_min_m）均为重启生效，运行中禁止热改
+    cfg_res = card.dispatch("ik", {"action": "config", "urdf_topic": "/robot/urdf", "max_pos_step_m": 0.035})
     assert cfg_res["status"] == "ok" and cfg_res["updated"]["urdf_topic"] == "/robot/urdf"
     assert card.dispatch("ik", {
         "action": "start",
         "control_interface": _single_arm_descriptor(30.0),
         "input_topic": "/robot/state/joints",
     })["state"] == "running"
-    hot_res = card.dispatch("ik", {"action": "config", "max_pos_step_m": 0.035, "anchor_drift_rad": 0.2})
-    assert hot_res["status"] == "ok"
     assert card._tracker._max_pos_step == pytest.approx(0.035)
-    assert card._tracker._anchor_drift == pytest.approx(0.2)
-    blocked = card.dispatch("ik", {"action": "config", "urdf_topic": "/other/urdf"})
-    assert "error" in blocked
+    assert "error" in card.dispatch("ik", {"action": "config", "max_pos_step_m": 0.05})
+    assert "error" in card.dispatch("ik", {"action": "config", "workspace_z_min_m": None})
+    assert "error" in card.dispatch("ik", {"action": "config", "urdf_topic": "/other/urdf"})
 
     # 4. <box> 碰撞包络采用保守外接半对角线 0.5 * hypot(d0, d1)
     import xml.etree.ElementTree as ET

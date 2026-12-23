@@ -156,7 +156,7 @@ class _IKRuntimeMixin:
                 return 0
             return val if val > 0 else 0
 
-        # 1. 在线末端位姿流（严格匹配 motus.control/1 eef_pose）
+        # 1. 在线末端位姿流（严格匹配 motus.control/1 eef_pose，支持可选 arm 字段指定单臂/双臂独立伺服）
         if schema == "motus.control/1" and mode == "eef_pose":
             raw_pose = payload.get("pose") if "pose" in payload else payload.get("values")
             if isinstance(raw_pose, list) and len(raw_pose) >= 7:
@@ -175,10 +175,30 @@ class _IKRuntimeMixin:
                         self._reject_count += 1
                         self._last_reject_reason = "control/eef 缺少有效时间戳（obs_stamp_ms/stamp_ms），fail-closed 丢弃"
                     return
+                raw_arm = payload.get("arm")
+                if raw_arm:
+                    arm_name, _, _, arm_err = self._select_arm({"arm": raw_arm})
+                    if arm_err or not arm_name:
+                        with self._lock:
+                            self._reject_count += 1
+                            self._last_reject_reason = arm_err or f"control/eef 未知机械臂 {raw_arm!r}"
+                        return
+                else:
+                    arm_name = self._default_arm or "default"
                 with self._obs_lock:
-                    self._stream_eef_pose = pose
-                    self._stream_eef_ms = stamp_ms
-                    self._stream_eef_seq += 1
+                    entry = self._stream_eef_by_arm.get(arm_name)
+                    next_seq = (int(entry["seq"]) + 1) if entry is not None else 1
+                    last_seq = int(entry["last_seq"]) if entry is not None else 0
+                    self._stream_eef_by_arm[arm_name] = {
+                        "pose": pose,
+                        "ms": stamp_ms,
+                        "seq": next_seq,
+                        "last_seq": last_seq,
+                    }
+                    if arm_name == (self._default_arm or "default"):
+                        self._stream_eef_pose = pose
+                        self._stream_eef_ms = stamp_ms
+                        self._stream_eef_seq += 1
             return
 
         # 2. 实时关节状态（兼容 sensor/skeleton、带 names 的 state/joint、以及纯数组 state/joint）
@@ -449,67 +469,82 @@ class _IKRuntimeMixin:
         for aid, res in acp_completed:
             self._fire_acp_async(aid, "completed", res)
 
-        # 2. 若无队列任务，处理在线流式 control/eef
+        # 2. 若无队列任务，处理在线流式 control/eef（按臂独立 StreamTracker，支持双臂各自或同时视觉伺服）
         if not arm_updates:
             with self._obs_lock:
-                has_new = (
-                    self._stream_eef_pose is not None
-                    and self._stream_eef_seq != self._last_stream_eef_seq
-                )
-                target_pose = self._stream_eef_pose if has_new else None
-                eef_ms = self._stream_eef_ms
-                eef_seq = self._stream_eef_seq
-
-            is_extrapolated = False
-            if target_pose is None and self._tracker is not None and eef_ms > 0:
-                # 15–30 Hz 视觉帧间隙有界速度前馈升频到 50–100 Hz，消除阶梯感
-                pred_pose = self._tracker.predict_target(now_mono)
-                if pred_pose is not None:
-                    target_pose = pred_pose
-                    is_extrapolated = True
-
-            if target_pose is None or self._tracker is None or self._solver is None:
+                stream_snap = {k: dict(v) for k, v in self._stream_eef_by_arm.items()}
+            if not stream_snap:
                 return None
 
-            offset = int(self._arm_slice.get("offset", 0))
-            count = int(self._arm_slice.get("count", self._solver.dof))
-            if len(live_state) < offset + count:
-                with self._lock:
-                    self._reject_count += 1
-                    self._last_reject_reason = "在线流模式缺少实时关节状态（state/joint），静默保持"
-                return None
+            min_eef_ms: int | None = None
+            for arm_name, st in stream_snap.items():
+                tracker = self._trackers.get(arm_name)
+                slv = self._solvers.get(arm_name)
+                sl = self._arm_slices.get(arm_name)
+                if tracker is None or slv is None or sl is None:
+                    continue
+                has_new = st["pose"] is not None and st["seq"] != st["last_seq"]
+                target_pose = st["pose"] if has_new else None
+                eef_ms = int(st["ms"])
+                eef_seq = int(st["seq"])
 
-            measured_arm = live_state[offset:offset + count]
-            solved, reason = self._tracker.step(
-                target_pose,
-                measured_arm,
-                timestamp_s=now_mono,
-                is_extrapolated=is_extrapolated,
-            )
-            if not is_extrapolated:
-                with self._obs_lock:
-                    self._last_stream_eef_seq = eef_seq
-            if solved is None:
-                with self._lock:
-                    self._reject_count += 1
-                    self._last_reject_reason = reason
-                return None
-            if self._collision_checker is not None:
-                jmap = self._build_joint_map(self._default_arm, solved, solver=self._solver)
-                col = self._collision_checker.check(jmap, active_joints=self._solver.joint_names)
-                if col.colliding:
+                is_extrapolated = False
+                if target_pose is None and eef_ms > 0:
+                    # 15–30 Hz 视觉帧间隙有界速度前馈升频到 50–100 Hz，消除阶梯感
+                    pred_pose = tracker.predict_target(now_mono)
+                    if pred_pose is not None:
+                        target_pose = pred_pose
+                        is_extrapolated = True
+                if target_pose is None:
+                    continue
+
+                offset = int(sl.get("offset", 0))
+                count = int(sl.get("count", slv.dof))
+                if len(live_state) < offset + count:
                     with self._lock:
                         self._reject_count += 1
-                        self._last_reject_reason = col.reason
-                    return None
-            if eef_ms <= 0:
-                with self._lock:
-                    self._reject_count += 1
-                    self._last_reject_reason = "control/eef 缺少有效时间戳，静默保持"
+                        self._last_reject_reason = "在线流模式缺少实时关节状态（state/joint），静默保持"
+                    continue
+
+                measured_arm = live_state[offset:offset + count]
+                solved, reason = tracker.step(
+                    target_pose,
+                    measured_arm,
+                    timestamp_s=now_mono,
+                    is_extrapolated=is_extrapolated,
+                )
+                if not is_extrapolated:
+                    with self._obs_lock:
+                        cur_entry = self._stream_eef_by_arm.get(arm_name)
+                        if cur_entry is not None and cur_entry["seq"] == eef_seq:
+                            cur_entry["last_seq"] = eef_seq
+                        if arm_name == self._default_arm:
+                            self._last_stream_eef_seq = self._stream_eef_seq
+                if solved is None:
+                    with self._lock:
+                        self._reject_count += 1
+                        self._last_reject_reason = reason
+                    continue
+                if self._collision_checker is not None:
+                    jmap = self._build_joint_map(arm_name, solved, solver=slv)
+                    col = self._collision_checker.check(jmap, active_joints=slv.joint_names)
+                    if col.colliding:
+                        with self._lock:
+                            self._reject_count += 1
+                            self._last_reject_reason = col.reason
+                        continue
+                if eef_ms <= 0:
+                    with self._lock:
+                        self._reject_count += 1
+                        self._last_reject_reason = "control/eef 缺少有效时间戳，静默保持"
+                    continue
+                arm_updates[arm_name] = solved
+                min_eef_ms = eef_ms if min_eef_ms is None else min(min_eef_ms, eef_ms)
+
+            if not arm_updates or min_eef_ms is None:
                 return None
-            arm_updates[self._default_arm] = solved
             # 在线流式控制同时依赖实时关节角与目标末端位姿，取二者较旧时间戳以防隐藏陈旧观测
-            obs_ms = min(eef_ms, live_obs_ms)
+            obs_ms = min(min_eef_ms, live_obs_ms)
 
         full_values = self._assemble_full_command(arm_updates, live_state)
         if full_values is None:

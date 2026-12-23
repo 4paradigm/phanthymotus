@@ -257,3 +257,10 @@ def test_active_joints_filtering_isolates_moving_arm_from_stationary_arm_contact
     # Active-left-arm check STILL catches left arm swinging into torso
     jmap_l_hit = dict(jmap, lj1=-math.pi / 2.0)
     assert checker.check(jmap_l_hit, active_joints=("lj1", "lj2", "lj3", "lj4")).colliding is True
+
+    # Full-tree floor guard (active_joints=None) with min_z_m must work without AttributeError
+    floor_checker = SelfCollisionChecker(
+        dual_urdf, arm_link_radius_m=0.04, body_link_radius_m=0.095, safety_margin_m=0.01, min_z_m=0.38
+    )
+    res_floor = floor_checker.check({"lj1": 0.0, "lj2": 0.0, "lj3": 0.0, "lj4": 0.0, "rj1": 0.0, "rj2": 0.0, "rj3": 0.0, "rj4": 0.0})
+    assert res_floor.colliding is True and res_floor.pair is not None and res_floor.pair[1] == "workspace_floor"

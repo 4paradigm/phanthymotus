@@ -29,7 +29,7 @@ from .collision import (
     DEFAULT_SAFETY_MARGIN_M,
     SelfCollisionChecker,
 )
-from .planning import MOVEJ_AUTO_DIST_M, _IKPlanningMixin
+from .planning import _IKPlanningMixin
 from .runtime import _IKRuntimeMixin
 from .schema import build_ik_tools
 from .solver import (
@@ -57,9 +57,9 @@ DEFAULT_POSE_TOPIC = "/actucore/ik/eef_pose"
 DEFAULT_POSE_RATE_HZ = 5.0
 URDF_FETCH_TIMEOUT_S = 3.0
 _ACP_TIMEOUT_S = 180
+# 仅允许运行中热更新非安全门禁配置；涉及碰撞/步长/限位/底面门禁的键均要求 stop 后重启生效
 _HOT_CONFIG_KEYS = frozenset({
-    "pose_rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
-    "max_joint_jump_rad", "anchor_drift_rad", "resource", "workspace_z_min_m",
+    "pose_rate_hz", "priority", "resource",
 })
 _ALL_CONFIG_KEYS = frozenset({
     "urdf_path", "urdf_xml", "urdf_topic", "tip_link", "base_link", "arm_group",
@@ -255,6 +255,7 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
         self._arm_slice: dict = {}
         self._solver: IKSolver | None = None
         self._tracker: StreamTracker | None = None
+        self._trackers: dict[str, StreamTracker] = {}
 
         self._node = None
         self._publisher = None
@@ -292,6 +293,7 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
         self._stream_eef_ms = 0
         self._stream_eef_seq = 0
         self._last_stream_eef_seq = 0
+        self._stream_eef_by_arm: dict[str, dict] = {}
         self._preview_solver_cache: tuple[tuple, IKSolver] | None = None
 
     # ── 工具 schema ──────────────────────────────────────────────────────────
@@ -360,10 +362,7 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
     # ── 生命周期 ─────────────────────────────────────────────────────────────
 
     def _fetch_urdf_from_topic(self, urdf_topic: str, timeout_s: float = URDF_FETCH_TIMEOUT_S) -> str:
-        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML。
-
-        Note: 仅在 `start` 阶段执行一次有界阻塞等待（默认 <= 3.0s，受 `_starting` 态覆盖）。
-        """
+        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML（有界阻塞 <= URDF_FETCH_TIMEOUT_S）。"""
         if not urdf_topic or not urdf_topic.startswith("/") or self._executor is None:
             return ""
         from rclpy.node import Node
@@ -526,18 +525,21 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                     solvers[arm_name] = solver
                     slices_map[arm_name] = sl
                 default_arm = arm_slices[0]["group_name"]
-                default_slice = slices_map[default_arm]
-                default_tracker = StreamTracker(
-                    solvers[default_arm],
-                    max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
-                    max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
-                    max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-                    max_delta_per_step=default_slice["max_delta"],
-                    anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
-                    filter_min_cutoff=self._cfg.get("stream_filter_min_cutoff", 2.5),
-                    filter_beta=float(self._cfg.get("stream_filter_beta", 0.05)),
-                    max_extrapolate_s=float(self._cfg.get("stream_max_extrapolate_s", 0.08)),
-                )
+                trackers: dict[str, StreamTracker] = {}
+                for arm_name, slv in solvers.items():
+                    sl = slices_map[arm_name]
+                    trackers[arm_name] = StreamTracker(
+                        slv,
+                        max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
+                        max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
+                        max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
+                        max_delta_per_step=sl["max_delta"],
+                        anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
+                        filter_min_cutoff=self._cfg.get("stream_filter_min_cutoff", 2.5),
+                        filter_beta=float(self._cfg.get("stream_filter_beta", 0.05)),
+                        max_extrapolate_s=float(self._cfg.get("stream_max_extrapolate_s", 0.08)),
+                    )
+                default_tracker = trackers[default_arm]
             except (KinematicsError, OSError) as exc:
                 self._descriptor = prev_descriptor
                 return self._error(f"初始化 IK 求解器失败：{exc}")
@@ -565,6 +567,7 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                 self._arm_slice = slices_map[default_arm]
                 self._solver = solvers[default_arm]
                 self._tracker = default_tracker
+                self._trackers = trackers
                 self._rate_hz = rate_hz
                 self._ttl_ms = ttl_ms
                 self._seq = 0
@@ -637,8 +640,11 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
             self._loop_trajs = {}
             self._last_sent_arm = {}
             acp_to_fail = self._drain_acp_actions_locked(reason="stopped")
-            if self._tracker is not None:
-                self._tracker.reset()
+            for tr in self._trackers.values():
+                tr.reset()
+        with self._obs_lock:
+            self._stream_eef_pose = None
+            self._stream_eef_by_arm.clear()
 
         for aid, res in acp_to_fail:
             self._fire_acp_async(aid, "failed", res)
@@ -686,20 +692,27 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                 self._loop_trajs.pop(target_arm, None)
                 self._last_sent_arm.pop(target_arm, None)
                 acp_to_fail.extend(self._fail_acp_for_arms_locked([target_arm], reason=reason))
-                if target_arm == self._default_arm and self._tracker is not None:
-                    self._tracker.reset()
+                tr = self._trackers.get(target_arm)
+                if tr is not None:
+                    tr.reset()
             else:
                 self._queues = {}
                 self._queue_indices = {}
                 self._loop_trajs = {}
                 self._last_sent_arm = {}
                 acp_to_fail.extend(self._drain_acp_actions_locked(reason=reason))
-                if self._tracker is not None:
-                    self._tracker.reset()
+                for tr in self._trackers.values():
+                    tr.reset()
         for aid, res in acp_to_fail:
             self._fire_acp_async(aid, "failed", res)
         with self._obs_lock:
-            if not target_arm:
+            if target_arm:
+                self._stream_eef_by_arm.pop(target_arm, None)
+                if target_arm == self._default_arm:
+                    self._stream_eef_pose = None
+                    self._last_stream_eef_seq = self._stream_eef_seq
+            else:
+                self._stream_eef_by_arm.clear()
                 self._stream_eef_pose = None
                 self._last_stream_eef_seq = self._stream_eef_seq
         return {
@@ -721,7 +734,7 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
             if self._running:
                 blocked = sorted(
                     k for k, v in args.items()
-                    if k in _RESTART_ONLY_CONFIG_KEYS and v is not None
+                    if k in _RESTART_ONLY_CONFIG_KEYS and (v is not None or k == "workspace_z_min_m")
                 )
                 if blocked:
                     return self._error(
@@ -936,12 +949,16 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
         if data is None:
             return self._error("尚未收到实时关节状态（state/joint），且未传入 joints 参数")
         result = {"ok": True, "arm": arm_name, **data}
+        with self._lock:
+            solvers_snap = dict(self._solvers)
+            slices_snap = dict(self._arm_slices)
+            checker = self._collision_checker
         # 多臂且未指定 arm 时，顺带返回全部臂的当前末端位姿
-        if not args.get("arm") and len(self._solvers) > 1 and args.get("joints") is None:
+        if not args.get("arm") and len(solvers_snap) > 1 and args.get("joints") is None:
             arms_data = {}
-            for name, s in self._solvers.items():
+            for name, s in solvers_snap.items():
                 try:
-                    p = self._current_pose_payload(s, arm_slice=self._arm_slices.get(name), extra_joints=args.get("extra_joints"))
+                    p = self._current_pose_payload(s, arm_slice=slices_snap.get(name), extra_joints=args.get("extra_joints"))
                 except KinematicsError:
                     p = None
                 if p is not None:
@@ -949,15 +966,15 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
             if arms_data:
                 result["arms"] = arms_data
         # 附带全机关键部位实时 3D 坐标（头/肩/肘/末端/底盘），帮助 Agent 理解身体空间布局
-        if self._collision_checker is not None:
+        if checker is not None:
             jmap = self._build_joint_map(
                 arm_name, data["joints"], solver=solver, extra_joints=args.get("extra_joints")
             )
             arm_chains = {
                 name: (*s.joint_names, s.tip_link)
-                for name, s in self._solvers.items()
+                for name, s in solvers_snap.items()
             }
-            landmarks = self._collision_checker.body_landmarks(
+            landmarks = checker.body_landmarks(
                 jmap, base_link=solver.base_link, arm_chains=arm_chains
             )
             if landmarks:

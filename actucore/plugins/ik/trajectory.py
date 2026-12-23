@@ -23,7 +23,7 @@ from .solver import (
     validate_target,
 )
 
-# 以下连续性、缓冲与重锚定门禁均为保守估计值（estimated，已在 Kuavo 5-W #026 上实机验证）：
+# 以下连续性、缓冲与重锚定门禁均为保守估计值（estimated）：
 DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm, estimated)
 DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg, estimated)
 # 完全伸直奇异位形缩进 2 cm 时，物理几何必经约 0.35~0.45 rad 屈肘；

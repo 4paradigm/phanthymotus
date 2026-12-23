@@ -267,6 +267,6 @@ def build_ik_tools(
         ],
         "topic_in": [
             {"format": "sensor/skeleton", "desc": "全身实时关节状态（连接驱动 joints 卡片，自动按关节名对齐）"},
-            {"format": "control/eef", "desc": "在线末端位姿流（可选，默认驱动默认臂；多臂机型可通过 arm_group 绑定单臂）"},
+            {"format": "control/eef", "desc": "在线末端位姿流（可选，支持在载荷中传 arm 指定左/右臂，缺省驱动默认臂）"},
         ],
     }]
