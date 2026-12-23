@@ -157,19 +157,19 @@ class InputAdapterRegistry:
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
         from rclpy.node import Node
         from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-        if self._node is None:
-            self._node = Node('spatial_input_' + uuid.uuid4().hex[:8],
-                              context=getattr(self.executor, 'context', None))
-            self.executor.add_node(self._node)
-        # Humble can leave a callback group busy when a subscription is
-        # destroyed between scheduling and taking its message. Keep that
-        # group's lifetime scoped to one subscription.
+        from utils.ros_lifecycle import dispose_node
+        # Give each shared stream its own lightweight Node so releasing a single
+        # topic removes the node from the executor BEFORE destroying handles,
+        # preventing Humble MultiThreadedExecutor InvalidHandle spin loops.
+        stream_node = Node('spatial_input_' + uuid.uuid4().hex[:8],
+                           context=getattr(self.executor, 'context', None))
         qos = (QoSProfile(depth=POSE_QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
                if pose_input else qos_profile_sensor_data)
-        subscription = self._node.create_subscription(
+        stream_node.create_subscription(
             message_type, topic, callback, qos,
             callback_group=MutuallyExclusiveCallbackGroup())
-        return lambda: self._node.destroy_subscription(subscription)
+        self.executor.add_node(stream_node)
+        return lambda: dispose_node(self.executor, stream_node, label='spatial-input')
 
     def acquire(self, topic, message_type, declaration, consumer, *,
                 max_pending=None, readonly_payload=False):
@@ -322,13 +322,16 @@ class InputAdapterRegistry:
         return depth
 
     def _release(self, lease):
+        close_cb = None
         with self._lock:
             stream = lease.stream
             stream['leases'].discard(lease)
             if not stream['leases'] and stream['active']:
                 stream['active'] = False
                 self._streams.pop(stream['key'], None)
-                stream['close']()
+                close_cb = stream['close']
+        if close_cb is not None:
+            close_cb()
 
     def status(self):
         with self._lock:

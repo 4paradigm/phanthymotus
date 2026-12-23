@@ -1459,7 +1459,7 @@ class RgbdSession:
                 return dict(action='restart', calibration=calibration, reason=self.gate.reason)
             health = self._auxiliary_info(now_ns, now_s)
             in_segment_warm_relock = (
-                self.gate.state == 'tracking' and
+                self.gate.state != 'lost' and
                 getattr(self, 'fallback', None) is not None and
                 bool(self.fallback.get('recoverable')) and
                 self.imu is not None and self.imu.state == 'active'

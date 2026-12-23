@@ -210,19 +210,24 @@ def test_ros_subscriptions_isolate_callback_groups_across_one_topic_restart(monk
     from rclpy import node, qos
 
     default_group = object()
-    created, removed = [], []
+    created, nodes, events = [], [], []
 
     def subscribe(kind, topic, callback, profile, *, callback_group=None):
         sub = NS(topic=topic, group=callback_group or default_group)
         created.append(sub)
         return sub
 
-    ros_node = NS(create_subscription=subscribe, destroy_subscription=removed.append,
-                  destroy_node=lambda: None)
-    monkeypatch.setattr(node, 'Node', lambda *args, **kwargs: ros_node)
+    def make_node(name, *args, **kwargs):
+        n = NS(name=name, create_subscription=subscribe,
+               get_name=lambda: name,
+               destroy_node=lambda: events.append(('destroy', name)))
+        nodes.append(n)
+        return n
+
+    monkeypatch.setattr(node, 'Node', make_node)
     monkeypatch.setattr(qos, 'qos_profile_sensor_data', object(), raising=False)
     monkeypatch.setitem(sys.modules, 'rclpy.callback_groups', NS(MutuallyExclusiveCallbackGroup=object))
-    executor = NS(add_node=lambda node: None, remove_node=lambda node: None)
+    executor = NS(add_node=lambda n: None, remove_node=lambda n: events.append(('remove', n.name)))
     registry = InputAdapterRegistry(executor)
     consume = lambda *args: None
     try:
@@ -230,10 +235,11 @@ def test_ros_subscriptions_isolate_callback_groups_across_one_topic_restart(monk
         second = registry.acquire('/depth', object, {}, consume)
         registry.acquire('/rgb', object, {}, consume)
         assert len(created) == 2
+        assert len(nodes) == 2
         first.close()
-        assert not removed
+        assert not events
         second.close()
-        assert removed == created[:1]
+        assert events == [('remove', nodes[0].name), ('destroy', nodes[0].name)]
         registry.acquire('/depth', object, {}, consume)
         assert [sub.topic for sub in created] == ['/depth', '/rgb', '/depth']
         assert len({sub.group for sub in created}) == 3

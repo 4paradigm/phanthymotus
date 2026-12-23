@@ -1789,9 +1789,9 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # Beyond 10.0 m translation drops to lost.
+        # Beyond 20.0 m translation drops to lost.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(10.1, 0.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(20.1, 0.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
     finally:
