@@ -1610,3 +1610,23 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     # 轻微范数误差（0.986）自动归一化放行
     norm_ok = card.dispatch("ik", {"action": "move_to", "pose": [p0[0], p0[1], p0[2], 0, 0, 0.5, 0.85]})
     assert isinstance(norm_ok, dict) and "ok" in norm_ok
+
+    # repeat=-1 + ping_pong=True 无限往返循环（不返回阻塞 action_id），并由 stop_motion 干净停止
+    card.dispatch("ik", {"action": "stop_motion"})
+    loop_res = card.dispatch("ik", {
+        "action": "execute_sequence",
+        "poses": pts,
+        "repeat": -1,
+        "ping_pong": True,
+        "speed_scale": 0.5,
+    })
+    assert loop_res["ok"] is True, loop_res
+    assert loop_res.get("looping") is True
+    assert "action_id" not in loop_res
+    # 连续消费超过 3 个周期仍不断流
+    emitted = [card.next_command() for _ in range(120)]
+    assert all(c is not None for c in emitted)
+    # stop_motion 立即停止循环且不依赖 interrupt
+    stop_res = card.dispatch("ik", {"action": "stop_motion"})
+    assert stop_res["ok"] is True and stop_res.get("stopped") is True
+    assert card.next_command() is None
