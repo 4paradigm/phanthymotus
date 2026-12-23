@@ -116,8 +116,9 @@ class Config:
     # On Tianyi 2.0 Jetson (`10.100.129.72`), measured live rates are:
     # VOP ~4.3 Hz (~230 ms period, occasional bursts up to ~800 ms), depth ~8 Hz,
     # head torso_mount ~11.5 Hz, joint feedback ~27 Hz -> 1500 ms accommodates
-    # 2x-3x missed VOP frames without false blind dropouts while `max_eef_age_ms`
-    # stays tight (500 ms, clamped toward driver rate).
+    # 2x-3x missed VOP frames without false blind dropouts (at default 0.08 m/s,
+    # worst-case travel over 1.5 s is <= 12 cm, bounded by standoff_m and tight
+    # `max_eef_age_ms = 500` clamped toward the driver watchdog).
     max_obs_age_ms: int = 1500             # measured basis: Tianyi 2.0 VOP/depth/mount cadence
     max_eef_age_ms: int = 500              # estimated (clamped toward driver watchdog)
     acquire_timeout_s: float = 8.0         # estimated

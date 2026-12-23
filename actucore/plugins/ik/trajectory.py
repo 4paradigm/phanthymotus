@@ -589,30 +589,65 @@ class StreamTracker:
             max_rot_step=self._max_rot_step,
             include_start=False,
         )
+        # Fast O(1) reachability reject before slicing sub-poses so an unreachable
+        # distant target (e.g. +5 m away) fails closed immediately instead of creeping.
+        ws = self._solver.workspace_summary(extra_joints=extra_joints)
+        sh = ws.get("shoulder_origin_m")
+        max_reach = float(ws.get("max_reach_m") or 0.0)
+        if sh is not None and max_reach > 0.0:
+            dist_from_sh = math.sqrt(
+                (target[0] - float(sh[0])) ** 2
+                + (target[1] - float(sh[1])) ** 2
+                + (target[2] - float(sh[2])) ** 2
+            )
+            if dist_from_sh > max_reach + 0.03:
+                return None, (
+                    f"在线 IK 目标超出机械臂最大可达半径"
+                    f"（{dist_from_sh:.3f} m > {max_reach:.3f} m）"
+                )
+        # In rate-limited streaming mode (`_max_delta` active), each tick only executes
+        # ~1 step anyway; capping sub-steps to 2 keeps every reachable streaming tick
+        # strictly O(1) (< 5 ms on Jetson ARM64) instead of burning hundreds of ms.
+        if self._max_delta is not None and len(sub_poses) > 2:
+            sub_poses = sub_poses[:2]
 
         q = seed
         stream_pos_tol = max(float(self._solver.position_tolerance), 0.003)
         stream_rot_tol = max(float(self._solver.rotation_tolerance), 0.025)
+        stream_max_iters = min(int(self._solver.max_iterations), 20)
         solve_failed_reason = ""
         for sub_pose in sub_poses:
             res = self._solver.solve(
                 sub_pose, q,
                 extra_joints=extra_joints,
                 q_nominal=self._nominal_q,
+                position_tolerance=stream_pos_tol,
+                rotation_tolerance=stream_rot_tol,
+                max_iterations=stream_max_iters,
             )
-            if not res.converged and self._nominal_q is not None:
+            ok_sub = res.converged or (
+                res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol
+            )
+            if not ok_sub and self._nominal_q is not None:
                 # Near wrist/elbow limits, the initial resting nullspace pull can stall
-                # convergence by ~1-2 mm; retry without nominal bias before rejecting.
-                res_free = self._solver.solve(sub_pose, q, extra_joints=extra_joints, q_nominal=None)
+                # convergence; retry without nominal bias only when outside stream tolerance.
+                res_free = self._solver.solve(
+                    sub_pose, q,
+                    extra_joints=extra_joints,
+                    q_nominal=None,
+                    position_tolerance=stream_pos_tol,
+                    rotation_tolerance=stream_rot_tol,
+                    max_iterations=stream_max_iters,
+                )
                 if (
                     res_free.converged
                     or res_free.position_error_m < res.position_error_m
                 ):
                     res = res_free
-            if not (
-                res.converged
-                or (res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol)
-            ):
+                    ok_sub = res.converged or (
+                        res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol
+                    )
+            if not ok_sub:
                 solve_failed_reason = (
                     f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
                     f"姿态残差 {res.rotation_error_rad:.4f} rad）"

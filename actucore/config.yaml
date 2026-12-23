@@ -398,6 +398,8 @@ plugins:
   ik:
     # 通用逆运动学（IK）卡片：把末端单点或连续位姿序列求解为 motus.control/1
     # 关节位置指令流，直接复用现有驱动的 servo 卡片与 ControlSink 安全检查链。
+    # 注：与 vla/navi 一致，卡片 start() 默认惰性待命（不主动发运动指令），
+    # 仅在画布显式连线并收到目标动作（move_to/approach/pick）后才输出流控。
     enabled: true
     topic: /actucore/ik/cmd
     pose_topic: /actucore/ik/eef_pose
@@ -431,6 +433,7 @@ plugins:
     # 通用机械臂 3D 视觉抵近与对准卡片：
     # 消费 vop + 对齐深度图 + 相机外参 + 末端位姿反馈，按当前手/夹爪的 eef_profile
     # （TCP 偏移与接近模式）实时求解安全抵近位姿，输出 control/eef 给 ik 或 servo_eef。
+    # 注：与 vla/navi 一致，start() 默认惰性待命，不自动触发机械臂运动。
     enabled: true
     topic: /actucore/armnavi/cmd
     view_topic: /actucore/armnavi/view

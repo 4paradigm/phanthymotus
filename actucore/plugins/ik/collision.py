@@ -103,6 +103,48 @@ def segment_distance(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndar
     return float(np.linalg.norm(diff))
 
 
+def _segment_distances_batch(
+    a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray
+) -> np.ndarray:
+    """Vectorized Ericson segment-to-segment distances for `(N, 3)` endpoint arrays."""
+    u = a1 - a0
+    v = b1 - b0
+    w = a0 - b0
+    a = np.einsum("ij,ij->i", u, u)
+    b = np.einsum("ij,ij->i", u, v)
+    c = np.einsum("ij,ij->i", v, v)
+    d = np.einsum("ij,ij->i", u, w)
+    e = np.einsum("ij,ij->i", v, w)
+    eps = 1e-12
+
+    a_zero = a <= eps
+    c_zero = c <= eps
+    both_zero = a_zero & c_zero
+    denom = a * c - b * b
+    safe_a = np.where(a_zero, 1.0, a)
+    safe_c = np.where(c_zero, 1.0, c)
+    safe_denom = np.where(denom > eps, denom, 1.0)
+
+    s = np.where(denom > eps, np.clip((b * e - c * d) / safe_denom, 0.0, 1.0), 0.0)
+    t = (b * s + e) / safe_c
+    t_neg = t < 0.0
+    t_gt1 = t > 1.0
+    s = np.where(t_neg, np.clip(-d / safe_a, 0.0, 1.0), s)
+    t = np.where(t_neg, 0.0, t)
+    s = np.where(t_gt1, np.clip((b - d) / safe_a, 0.0, 1.0), s)
+    t = np.where(t_gt1, 1.0, t)
+
+    s = np.where(a_zero, 0.0, s)
+    t = np.where(a_zero & ~c_zero, np.clip(e / safe_c, 0.0, 1.0), t)
+    t = np.where(c_zero, 0.0, t)
+    s = np.where(c_zero & ~a_zero, np.clip(-d / safe_a, 0.0, 1.0), s)
+    s = np.where(both_zero, 0.0, s)
+    t = np.where(both_zero, 0.0, t)
+
+    diff = w + s[:, None] * u - t[:, None] * v
+    return np.linalg.norm(diff, axis=1)
+
+
 def _default_radius_for_link(link_name: str, arm_radius: float, body_radius: float) -> float:
     low = link_name.lower()
     if any(k in low for k in _FINGER_KEYWORDS):
@@ -370,6 +412,32 @@ class SelfCollisionChecker:
                 active_pairs.append((i, j))
 
         self._pairs = tuple(active_pairs)
+        self._pair_cache: dict[frozenset[str] | None, tuple[np.ndarray, np.ndarray, np.ndarray, tuple[tuple[int, int], ...]]] = {}
+
+    def _pair_arrays(
+        self, active_links: set[str] | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[tuple[int, int], ...]]:
+        key = frozenset(active_links) if active_links else None
+        cached = self._pair_cache.get(key)
+        if cached is not None:
+            return cached
+        if key is None:
+            pairs = self._pairs
+        else:
+            pairs = tuple(
+                (i, j)
+                for i, j in self._pairs
+                if self._capsules[i].link in key or self._capsules[j].link in key
+            )
+        idx_i = np.array([i for i, _ in pairs], dtype=np.intp)
+        idx_j = np.array([j for _, j in pairs], dtype=np.intp)
+        thresh = np.array(
+            [self._capsules[i].radius + self._capsules[j].radius + self._margin for i, j in pairs],
+            dtype=np.float64,
+        )
+        res = (idx_i, idx_j, thresh, pairs)
+        self._pair_cache[key] = res
+        return res
 
     def _tree_fk(self, joint_map: dict[str, float]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         poses: dict[str, tuple[np.ndarray, np.ndarray]] = {
@@ -469,34 +537,54 @@ class SelfCollisionChecker:
 
         return landmarks
 
-    def check(self, joint_map: dict[str, float]) -> CollisionCheckResult:
-        """检查给定全机关节角字典是否存在自碰撞。"""
+    def check(
+        self,
+        joint_map: dict[str, float],
+        *,
+        active_links: set[str] | None = None,
+    ) -> CollisionCheckResult:
+        """检查给定全机关节角字典是否存在自碰撞。
+
+        传入 `active_links` 时仅检查至少一端属于运动链的胶囊体对（跳过静止腿/躯干互检），
+        并使用 NumPy 向量化批量求线段距，在 Jetson ARM64 上可将单次耗时从 ~25 ms 压至 <1 ms。
+        """
         if not self._pairs:
             return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
 
-        poses = self._tree_fk(joint_map)
-        # 缓存每个胶囊体的世界坐标两端点
-        world_segs: list[tuple[np.ndarray, np.ndarray] | None] = []
-        for c in self._capsules:
-            pose = poses.get(c.link)
-            if pose is None:
-                world_segs.append(None)
-            else:
-                R, p = pose
-                world_segs.append((p + R @ c.local_a, p + R @ c.local_b))
+        idx_i, idx_j, thresh, pairs = self._pair_arrays(active_links)
+        if len(pairs) == 0:
+            return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
 
-        min_clearance = math.inf
-        worst_pair: tuple[str, str] | None = None
-        for i, j in self._pairs:
-            si, sj = world_segs[i], world_segs[j]
-            if si is None or sj is None:
-                continue
-            ci, cj = self._capsules[i], self._capsules[j]
-            dist = segment_distance(si[0], si[1], sj[0], sj[1])
-            clearance = dist - (ci.radius + cj.radius + self._margin)
-            if clearance < min_clearance:
-                min_clearance = clearance
-                worst_pair = (ci.label, cj.label)
+        poses = self._tree_fk(joint_map)
+        n_cap = len(self._capsules)
+        seg_a = np.empty((n_cap, 3), dtype=np.float64)
+        seg_b = np.empty((n_cap, 3), dtype=np.float64)
+        valid = np.zeros(n_cap, dtype=bool)
+        for k, c in enumerate(self._capsules):
+            pose = poses.get(c.link)
+            if pose is not None:
+                R, p = pose
+                seg_a[k] = p + R @ c.local_a
+                seg_b[k] = p + R @ c.local_b
+                valid[k] = True
+
+        mask = valid[idx_i] & valid[idx_j]
+        if not np.any(mask):
+            return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
+        if not np.all(mask):
+            vi = idx_i[mask]
+            vj = idx_j[mask]
+            vt = thresh[mask]
+            vpairs = [pairs[k] for k in np.flatnonzero(mask)]
+        else:
+            vi, vj, vt, vpairs = idx_i, idx_j, thresh, pairs
+
+        dists = _segment_distances_batch(seg_a[vi], seg_b[vi], seg_a[vj], seg_b[vj])
+        clearances = dists - vt
+        best_pos = int(np.argmin(clearances))
+        min_clearance = float(clearances[best_pos])
+        ci_idx, cj_idx = vpairs[best_pos]
+        worst_pair = (self._capsules[ci_idx].label, self._capsules[cj_idx].label)
 
         if min_clearance < 0.0 and worst_pair is not None:
             return CollisionCheckResult(

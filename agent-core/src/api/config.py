@@ -1209,9 +1209,9 @@ async def _do_start_project_impl():
         if not uses_eef:
             return {}, ''
 
-        # Probe any not-yet-started standalone actuator/hand cards (or `control/grasp`
-        # hand targets) lazily so `eef_profile` discovery is independent of canvas
-        # layout order without reordering or probing unrelated cards.
+        # Probe any not-yet-started actuator/hand cards (standalone or wired) lazily
+        # so `eef_profile` discovery is truly independent of canvas layout order
+        # without reordering or probing unrelated sensor/processor cards.
         grasp_targets = {
             c.get('toCardId') for c in connections
             if str(c.get('format') or '') == 'control/grasp' and c.get('toCardId')
@@ -1219,14 +1219,12 @@ async def _do_start_project_impl():
         to_probe = [
             c.get('id', '') for c in cards
             if c.get('id') and c.get('id') != card_id
-            and (
-                (c.get('id') not in wired_card_ids and _might_declare_eef_profile(c))
-                or c.get('id') in grasp_targets
-            )
+            and (_might_declare_eef_profile(c) or c.get('id') in grasp_targets)
             and c.get('id') not in resolved_info
             and c.get('id') not in standalone_info_cache
         ]
         if to_probe:
+            import asyncio
             await asyncio.gather(*(_probe_card_info(cid) for cid in to_probe))
 
         seen_cids: set[str] = set()

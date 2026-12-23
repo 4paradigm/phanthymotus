@@ -930,7 +930,13 @@ class ArmNaviPlugin:
             self._state.pre_lift_flange = None
             self._state.transit_z_m = None
             self._approach_profile_base = new_profile
-            self._profile_notes = []
+            if new_profile.source == "driver":
+                self._profile_notes = []
+            else:
+                self._profile_notes = [
+                    f"末端执行器配置已通过 set_profile 切换为 {new_profile.name!r} "
+                    f"（source={new_profile.source}, standoff={new_profile.standoff_m:g}m）"
+                ]
         return {"ok": True, "profile": new_profile.to_dict()}
 
     def _cancel_active_acp(self, reason: str) -> None:
@@ -1045,7 +1051,7 @@ class ArmNaviPlugin:
             last_target = self._state.target
             last_target_base = self._state.last_target_base
             arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
-            eff_profile = self._profile.for_arm(arm)
+            eff_profile = (self._approach_profile_base or self._profile).for_arm(arm)
 
         raw_depth = args.get("insert_depth_m")
         if raw_depth is None:
@@ -1134,7 +1140,7 @@ class ArmNaviPlugin:
                 return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
             last_handoff = self._state.last_handoff
             arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
-            eff_profile = self._profile.for_arm(arm)
+            eff_profile = (self._approach_profile_base or self._profile).for_arm(arm)
 
         raw_dist = args.get("distance_m")
         if raw_dist is None:
@@ -2382,10 +2388,28 @@ class ArmNaviPlugin:
                 msg["arm"] = arm
             if active_scene is not None and (active_scene.table is not None or active_scene.obstacles):
                 wire_scene = active_scene.to_wire_dict(max_obstacles=12)
-                # During precision insert/retreat, keep tabletop protection active in IK while
-                # omitting obstacle spheres so fingers can close cleanly around the target.
+                # During precision insert/retreat, keep tabletop protection AND unrelated
+                # background obstacles active in IK; only exempt spheres within the target
+                # grasp neighbourhood so fingers can close cleanly around the target.
                 if self._state.mode in (policy_mod.MODE_ALIGN_INSERT, policy_mod.MODE_RETREAT):
-                    wire_scene["obstacles"] = []
+                    tgt_pt = self._state.last_target_base
+                    if tgt_pt is not None:
+                        exempt_r = max(0.12, float(self._state.profile.envelope_radius_m) + 0.10)
+                        kept_obs = []
+                        for obs in wire_scene.get("obstacles") or ():
+                            c = obs.get("center") or ()
+                            if len(c) >= 3:
+                                d = math.sqrt(
+                                    (float(c[0]) - tgt_pt[0]) ** 2
+                                    + (float(c[1]) - tgt_pt[1]) ** 2
+                                    + (float(c[2]) - tgt_pt[2]) ** 2
+                                )
+                                if d <= exempt_r + float(obs.get("radius_m") or 0.0):
+                                    continue
+                            kept_obs.append(obs)
+                        wire_scene["obstacles"] = kept_obs
+                    else:
+                        wire_scene["obstacles"] = []
                 if wire_scene.get("table") or wire_scene.get("obstacles"):
                     msg["scene"] = wire_scene
             return msg, decision, completed_acp

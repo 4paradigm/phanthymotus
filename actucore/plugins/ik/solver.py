@@ -586,6 +586,10 @@ class IKSolver:
         return self._rot_tol
 
     @property
+    def max_iterations(self) -> int:
+        return self._max_iterations
+
+    @property
     def default_nominal(self) -> np.ndarray:
         return self._default_nominal
 
@@ -848,6 +852,9 @@ class IKSolver:
         extra_joints: dict[str, float] | None = None,
         q_nominal=None,
         elbow_pose=None,
+        position_tolerance: float | None = None,
+        rotation_tolerance: float | None = None,
+        max_iterations: int | None = None,
     ) -> SolveResult:
         """单点逆解：支持 3 维 [x,y,z]（仅位置）或 7 维 [x,y,z,qx,qy,qz,qw]（完整位姿）。
 
@@ -878,7 +885,10 @@ class IKSolver:
         use_nullspace = use_posture_relax or use_elbow
         eye_task = np.eye(task_dim, dtype=np.float64)
         eye_n = np.eye(self.dof, dtype=np.float64) if use_nullspace else None
-        elbow_iters_budget = min(45, max(20, self._max_iterations // 2))
+        pos_tol = self._pos_tol if position_tolerance is None else float(position_tolerance)
+        rot_tol = self._rot_tol if rotation_tolerance is None else float(rotation_tolerance)
+        max_iters = self._max_iterations if max_iterations is None else max(1, int(max_iterations))
+        elbow_iters_budget = min(45, max(20, max_iters // 2))
         # 每步最多做 4 轮限幅零空间姿态放松（单步 <= 0.03 rad），在不触发分支跳变门禁的前提下
         # 持续消除前序动作残留的腕/肘扭转，并在放松结束后自动做纯主任务精修保证 < 1mm 精度。
         relax_budget = 4
@@ -886,7 +896,7 @@ class IKSolver:
 
         iterations = 0
         manip = 0.0
-        for iterations in range(1, self._max_iterations + 1):
+        for iterations in range(1, max_iters + 1):
             if use_elbow:
                 cur_R, cur_p, J_full, elbow_p, J_elbow = self._fk_and_jacobian(
                     q, extra_joints, include_elbow=True
@@ -910,7 +920,7 @@ class IKSolver:
             det = float(np.linalg.det(jjt))
             manip = math.sqrt(max(0.0, det))
 
-            primary_ok = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
+            primary_ok = pos_norm < pos_tol and (position_only or rot_norm < rot_tol)
             apply_elbow = use_elbow and elbow_p is not None and iterations <= elbow_iters_budget
             apply_relax = use_posture_relax and relax_used < relax_budget
             if primary_ok and not apply_elbow and not apply_relax:
@@ -929,7 +939,7 @@ class IKSolver:
                 lam2 += (self._damping_singular * ratio) ** 2
 
             A = jjt + lam2 * eye_task
-            coarse = pos_norm > 5.0 * self._pos_tol or (not position_only and rot_norm > 5.0 * self._rot_tol)
+            coarse = pos_norm > 5.0 * pos_tol or (not position_only and rot_norm > 5.0 * rot_tol)
             if use_nullspace:
                 # 阻尼伪逆的 (I - J_damped^+ J) 在极小残差处存在阻尼泄漏，会与主任务
                 # 平衡在 ~1mm 附近；零空间次级任务（肘部引导或自然姿态放松）在预算内完成后再纯主任务精修。
@@ -989,7 +999,7 @@ class IKSolver:
         rot_norm = 0.0 if position_only else float(np.linalg.norm(log3(target_R @ cur_R.T)))
         J = J_full[0:3, :] if position_only else J_full
         manip = math.sqrt(max(0.0, float(np.linalg.det(J @ J.T))))
-        converged = pos_norm < self._pos_tol and (position_only or rot_norm < self._rot_tol)
+        converged = pos_norm < pos_tol and (position_only or rot_norm < rot_tol)
         return SolveResult(
             joints=tuple(float(v) for v in q),
             position_error_m=pos_norm,

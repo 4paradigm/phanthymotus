@@ -2599,7 +2599,11 @@ class IKPlugin:
                 if self._collision_checker is None:
                     return True, ""
                 jmap = self._build_joint_map(arm_name, cand_q, solver=solver, extra_joints=stream_extra)
-                col = self._collision_checker.check(jmap)
+                col = (
+                    self._collision_checker.check(jmap, active_links=arm_links)
+                    if isinstance(self._collision_checker, SelfCollisionChecker)
+                    else self._collision_checker.check(jmap)
+                )
                 if col.colliding:
                     return False, col.reason
                 if active_scene is not None:
@@ -2659,14 +2663,18 @@ class IKPlugin:
             seq = self._seq
             self._published += 1
 
+        # Stamp generation time AFTER solving so downstream ttl_ms measures transport age
+        # rather than pre-solve compute time, while `obs_stamp_ms` stays anchored to the
+        # actual input observation timestamps (`live_state_ms` / `eef_ms`).
+        pub_ms = int(time.time() * 1000)
         return build_message(
             seq=seq,
             values=full_values,
             mode="joint_position",
             dof=len(full_values),
             source="actucore:ik",
-            stamp_ms=now_ms,
-            obs_stamp_ms=obs_ms,
+            stamp_ms=pub_ms,
+            obs_stamp_ms=min(pub_ms, obs_ms),
             ttl_ms=self._ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
