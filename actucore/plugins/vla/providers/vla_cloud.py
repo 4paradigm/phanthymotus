@@ -39,7 +39,9 @@ import zlib
 
 SCHEMA = "motus.vla/1"
 _PROBE_INTERVAL = 1.0
-_PROBE_TTL = 2.0
+_PROBE_TTL = 6.0
+_PROBE_TIMEOUT_CAP = 2.0
+_DEADLINE_EXCEEDED = "vla_cloud request deadline exceeded"
 _MAX_REPLY = 1 << 20
 _LEGACY_DEPTH_BYTES = 640 * 480 * 2  # Uncalibrated image/depth-zlib: uint16 millimetres.
 # DNS can outlive a stopped card. Keep it bounded across restarts and reserve
@@ -254,8 +256,10 @@ class VLACloudProvider:
             chunk = [[float(v) for v in step] for step in actions]
         except (ValueError, OverflowError):
             raise RuntimeError("endpoint returned invalid actions") from None
-        if self._closed.is_set():
-            raise _RequestError("vla_cloud provider closed")
+        with self._lock:
+            if self._closed.is_set():
+                raise _RequestError("vla_cloud provider closed")
+            self._healthy_until = max(self._healthy_until, time.monotonic() + _PROBE_TTL)
         return chunk
 
     def health(self) -> bool:
@@ -270,17 +274,19 @@ class VLACloudProvider:
 
     def _probe_health(self):
         while not self._closed.is_set():
-            expiry = 0.0
             try:
                 status = self._get("/healthz")
-                if status.get("status", "ok") == "ok" and status.get("ready", True) is True:
-                    expiry = time.monotonic() + _PROBE_TTL
-            except _RequestError:
-                pass
+                healthy = status.get("status", "ok") == "ok" and status.get("ready", True) is True
+            except _RequestError as err:
+                # A missed probe neither revokes nor renews a recent probe or inference success.
+                healthy = None if str(err) == _DEADLINE_EXCEEDED else False
             with self._lock:
                 if self._closed.is_set():
                     return
-                self._healthy_until = expiry
+                if healthy:
+                    self._healthy_until = max(self._healthy_until, time.monotonic() + _PROBE_TTL)
+                elif healthy is False:
+                    self._healthy_until = 0.0
             self._closed.wait(_PROBE_INTERVAL)
 
     def close(self) -> None:
@@ -320,7 +326,7 @@ class VLACloudProvider:
         lane = "health" if request.selector.endswith("/healthz") else "rpc"
         if lane == "health":
             request.add_header("Connection", "close")
-        budget = min(self._timeout, 0.5) if lane == "health" else self._timeout
+        budget = min(self._timeout, _PROBE_TIMEOUT_CAP) if lane == "health" else self._timeout
         flight = _Flight(getattr(request, "vla_deadline", time.monotonic() + budget))
         slots = _SLOTS[lane]
         with self._lock:
@@ -343,7 +349,7 @@ class VLACloudProvider:
         flight.done.wait(max(0, flight.deadline - time.monotonic()))
         if time.monotonic() >= flight.deadline:
             flight.cancel()
-            raise _RequestError("vla_cloud request deadline exceeded")
+            raise _RequestError(_DEADLINE_EXCEEDED)
         if self._closed.is_set():
             raise _RequestError("vla_cloud provider closed")
         if flight.error is not None:
@@ -357,7 +363,7 @@ class VLACloudProvider:
             flight.remaining()
             flight.result = result
         except TimeoutError:
-            flight.error = "vla_cloud request deadline exceeded"
+            flight.error = _DEADLINE_EXCEEDED
         except _RequestError as error:
             flight.error = str(error)
         except Exception:

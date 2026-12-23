@@ -270,24 +270,29 @@ def test_health_reads_cache_not_the_held_request(http, bench):
         assert http.hits['/healthz'] == 1
 
 
-def test_slow_health_probe_invalidates_previous_ready_cache_at_deadline(http, bench):
+def test_slow_health_probe_cancels_at_deadline_but_keeps_cache_until_expiry(http, bench, monkeypatch):
     with closing(provider(http, HARD_MS)) as cloud:
         cloud.capabilities()
         cloud.start_health_probe()
         until(cloud.health, why='initial probe never populated a healthy cache')
+        expiry = cloud._healthy_until
         slow = http.health = Reply(held=True, drip=True)
         assert slow.arrived.wait(2), 'no refresh of the cached verdict'
         assert bench.fast('health_during_refresh', cloud.health) is True
+        # Measure cancellation on the client, not when the server notices the disconnect.
+        flight = cloud._active['health']
         slow.release.set()
-        bench.call('refresh_to_unhealthy', until,
-                   lambda: not bench.fast('health_during_refresh', cloud.health),
-                   why='slow probe retained the old ready verdict', timeout=.4)
-        elapsed = bench.raw['refresh_to_unhealthy'][0]
+        assert bench.call('probe_deadline', flight.done.wait, .4)
+        elapsed = bench.raw['probe_deadline'][0]
         bench.facts.update(budget_ms=HARD_MS, planned_drip_ms=DRIPS * DRIP_S * 1000,
                            drip_bytes_at_return=len(slow.bytes_at), complete_at_return=slow.complete)
         assert HARD_MS * .70 <= elapsed < HARD_MS + 40
+        assert flight.cancelled and slow.finished.wait(.4)
         assert 3 <= len(slow.bytes_at) < DRIPS and not slow.complete
         assert http.hits['/healthz'] == 2
+        assert cloud._healthy_until == expiry and bench.fast('health_after_timeout', cloud.health) is True
+        monkeypatch.setattr('plugins.vla.providers.vla_cloud.time', SimpleNamespace(monotonic=lambda: expiry + .01))
+        assert bench.fast('health_after_expiry', cloud.health) is False
 
 
 @pytest.mark.parametrize('fault', ['freeze', 'slow-drip'])

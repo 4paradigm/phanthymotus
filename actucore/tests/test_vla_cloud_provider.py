@@ -591,7 +591,11 @@ def test_rpc_does_not_replay_after_status_line_if_headers_reset(disconnect):
         provider.close()
 
 
-def test_health_probe_refreshes_cache_without_waiting_for_provider_lock(http, monkeypatch):
+@pytest.mark.parametrize("failure", [
+    OSError("unreachable"), cloud._RequestError("vla_cloud HTTP 503"),
+    {"status": "ok", "ready": False}, {"status": "error", "ready": True},
+])
+def test_health_probe_refreshes_cache_without_waiting_for_provider_lock(http, monkeypatch, failure):
     import queue
 
     next_reply = queue.Queue()
@@ -616,7 +620,7 @@ def test_health_probe_refreshes_cache_without_waiting_for_provider_lock(http, mo
         first = calls.get(timeout=1)
         assert not provider.health() and calls.empty()
         assert first.headers["Authorization"] == "Bearer k"
-        next_reply.put({"status": "ok", "ready": True})
+        next_reply.put({"status": "ok"})
         _until(provider.health)
         assert provider._healthy_until == 123.0 + cloud._PROBE_TTL
         assert calls.get(timeout=1).selector == "/healthz"
@@ -626,19 +630,51 @@ def test_health_probe_refreshes_cache_without_waiting_for_provider_lock(http, mo
             read = threading.Thread(target=lambda: verdict.put(provider.health()), daemon=True)
             read.start()
             assert verdict.get(timeout=0.05) is True
-        next_reply.put(OSError("unreachable"))
+        next_reply.put(failure)
         _until(lambda: not provider.health())  # a fresh failure clears even an unexpired success
         assert calls.get(timeout=1).selector == "/healthz"
-        assert not provider.health()
-        next_reply.put({"status": "ok", "ready": True})
+        assert not provider.health() and provider._healthy_until == 0.0
+        next_reply.put({"ready": True})
         _until(provider.health)
+        assert calls.get(timeout=1).selector == "/healthz"
+        fake_now[0] += 0.5
+        next_reply.put(TimeoutError("timed out"))
+        # The next request proves the probe thread has processed the timeout.
+        assert calls.get(timeout=1).selector == "/healthz"
+        assert provider.health() is True
+        assert provider._healthy_until == 123.0 + cloud._PROBE_TTL
         fake_now[0] += cloud._PROBE_TTL
         assert not provider.health()
-        assert http.requests[0][1].deadline == pytest.approx(123.5)  # fixed probe cap
+        assert http.requests[0][1].deadline == pytest.approx(123.0 + min(provider._timeout, cloud._PROBE_TIMEOUT_CAP))
     finally:
         provider.close()
         next_reply.put({})
         provider._probe.join(1)
+
+
+@pytest.mark.parametrize("timeout_ms, budget", [(500, 0.5), (5000, 2.0)])
+def test_health_probe_caps_only_long_timeouts(http, monkeypatch, timeout_ms, budget):
+    monkeypatch.setattr(cloud, "time", types.SimpleNamespace(monotonic=lambda: 123.0))
+    make_provider(timeout_ms=timeout_ms)._get("/healthz")
+    assert http.requests[0][1].deadline == pytest.approx(123.0 + budget)
+
+
+def test_only_valid_inference_renews_health(http, monkeypatch):
+    now = 123.0
+    monkeypatch.setattr(cloud, "time", types.SimpleNamespace(monotonic=lambda: now))
+    provider = make_provider()
+    http._responses["/infer"] = {"actions": [[0.25]]}
+    provider.infer(_observation())
+    assert provider._healthy_until == now + 6.0
+    now += cloud._PROBE_TTL - 0.5
+    provider.infer(_observation())
+    expiry = now + cloud._PROBE_TTL
+    now += 1.0  # Past the first successful inference's expiry.
+    assert provider.health() is True
+    http._responses["/infer"] = {"actions": [[float("nan")]]}
+    with pytest.raises(RuntimeError, match="invalid actions"):
+        provider.infer(_observation())
+    assert provider._healthy_until == expiry
 
 
 @pytest.mark.parametrize(("drip", "budget_ms"), [("headers", 90), ("body", 90), ("body", 650)])
