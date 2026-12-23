@@ -14,13 +14,13 @@ def solve(data):
         raise ValueError("invalid left-arm target, bottle dimensions or gripper feedback")
     x, y, z = pick
     px, py, pz = place
-    # TRON2 DACH proximal_pitch_L_Joint origin in base_Link (m).
+    # TRON2 DACH URDF: proximal_pitch_L_Joint Y = +0.09178 m in base_Link.
     yaw = math.atan2(y - .09178, x)
     contact = {"name": "bottle", "center": pick, "half_extents_or_radius_height": [radius, height],
                "approach_speed_scale": .35, "max_gripper_force": 40}
     empty = obs is not None and obs < .25
-    # Center grasp, TCP +X upright. Each end cap contributes one radius.
-    held = {"arm": arm, "radius": radius, "half_length": height/2 - radius,
+    # Match arm_ik.py: the segment spans both rims; end caps extend beyond them.
+    held = {"arm": arm, "radius": radius, "half_length": height/2,
             "offset_in_tcp": [0, 0, 0], "axis_in_tcp": [1, 0, 0]}
     if empty:
         plan = [{"action": "retry_localize_and_grasp"}]

@@ -68,6 +68,8 @@ REGISTER_ALIVE_INTERVAL_S = 1800.0
 
 def _brief(obj) -> str:
     """One-line, length-capped repr for logging an MCP payload."""
+    if isinstance(obj, dict) and "operator_token" in obj:
+        return "<operator payload omitted>"
     text = repr(obj)
     if len(text) <= _LOG_ARG_CHARS:
         return text

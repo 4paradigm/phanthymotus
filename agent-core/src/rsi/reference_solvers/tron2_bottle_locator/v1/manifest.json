@@ -47,7 +47,8 @@
         "default": -0.435
       },
       "roi_xy_m": {
-        "type": "array"
+        "type": "array",
+        "description": "Base-frame table ROI in metres: [xmin, ymin, xmax, ymax] or [[xmin, xmax], [ymin, ymax]]."
       },
       "depth_stats": {
         "type": [

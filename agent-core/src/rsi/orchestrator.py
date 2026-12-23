@@ -228,13 +228,15 @@ class RSILoopOrchestrator:
             self.resetter.paused = False
 
     async def run(self) -> LoopReport:
+        # Reject re-entry from a gate already holding this non-reentrant lock.
         if self.operator_lock.locked():
             raise RuntimeError("RSI operator action in progress")
-        if self._running:
-            raise RuntimeError("RSI loop already running")
-        if self.paused:
-            raise RuntimeError("operator assistance required before restarting")
-        self._running = True
+        async with self.operator_lock:
+            if self._running:
+                raise RuntimeError("RSI loop already running")
+            if self.paused:
+                raise RuntimeError("operator assistance required before restarting")
+            self._running = True
         self.seen: set[str] = set()
         self.events: list[dict] = []
         self.deadline = time.monotonic() + self.max_wall_clock_s

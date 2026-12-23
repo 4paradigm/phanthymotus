@@ -9,7 +9,8 @@ from vision_stubs import PERCEPTION_ROOT, _FakeCompressedImage, _FakeExecutor
 
 
 @pytest.fixture
-def bundle(tmp_path):
+def bundle(tmp_path, monkeypatch):
+    monkeypatch.delenv("RSI_SOLVER_ADMIN_TOKEN", raising=False)
     from main import PerceptionBundle
     cfg = yaml.safe_load((PERCEPTION_ROOT / "config.yaml").read_text())["plugins"]["solver_runner"]
     assert cfg["enabled"] is False
@@ -33,7 +34,7 @@ def call(bundle, tmp_path):
     return invoke
 
 
-def stage(root, version="v1", test=None):
+def stage(root, version="v1", test="def test_ok(): assert True"):
     folder = root / "locate" / version
     folder.mkdir(parents=True)
     (folder / "manifest.json").write_text(json.dumps({
@@ -58,12 +59,22 @@ def solve(data):
 def test_native_tool_routes_only_enabled_actions(bundle, call):
     tool, = bundle.get_all_tools()
     assert tool["name"] == "solver_runner" and bundle.owns("solver_runner")
-    assert set(tool["inputSchema"]["properties"]["action"]["enum"]) == {
-        "info", "list_versions", "activate", "rollback", "run", "validate"}
+    from main import _brief
+    assert "secret" not in _brief({"operator_token": "secret"})
+    assert tool["inputSchema"]["properties"]["action"]["enum"] == ["info", "list_versions", "run"]
+    assert "operator_token" not in tool["inputSchema"]["properties"]
     assert call("info")["active"] is None
     assert call("stop") is None
     assert bundle.dispatch("solver_runner", {"action": "info", "solver_name": ".."})["state"] == "error"
     assert call("activate", version="../bad")["state"] == "error"
+
+
+def test_admin_actions_are_guarded_even_when_not_advertised(call, monkeypatch):
+    monkeypatch.setenv("RSI_SOLVER_ADMIN_TOKEN", "vision-test")
+    for action in ("validate", "activate", "rollback"):
+        with pytest.raises(ValueError, match="^admin token required$"):
+            call(action, version="v1")
+    assert call("info")["active"] is None
 
 
 def test_version_gate_and_snapshot_roundtrip(tmp_path, call):

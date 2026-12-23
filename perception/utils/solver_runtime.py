@@ -9,7 +9,9 @@ imports staged code. Files and each IPC stream are capped at 1 MiB.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import math
 import os
 import re
 import selectors
@@ -24,14 +26,18 @@ from pathlib import Path
 
 _MAX_BYTES = 1024 * 1024
 _NAME = re.compile(r"[a-zA-Z0-9._-]+")
+_ADMIN_ACTIONS = ("validate", "activate", "rollback")
 
 
 def _worker() -> None:
-    import resource
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if sys.platform == "linux":
-        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
     request = json.load(sys.stdin)
+    if os.name == "posix":
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        cpu_s = math.ceil(request["timeout_s"]) + 5
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s))
+        if sys.platform == "linux":
+            resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
     schema = request["schema"]
     if schema:
         from jsonschema import Draft7Validator
@@ -45,7 +51,7 @@ def _worker() -> None:
         raise TypeError("solver entrypoint must be callable")
     if "inputs" in request:
         json.dump(solve(request["inputs"]), sys.stdout, allow_nan=False)
-    elif Path("test_solver.py").exists():
+    else:
         import pytest
         # No pytest capture files: both streams must go through the cap below.
         status = pytest.main(["-q", "-s", "-p", "no:cacheprovider", "test_solver.py"])
@@ -72,8 +78,9 @@ def _read(path: Path) -> bytes:
 
 
 def _kill(proc: subprocess.Popen) -> None:
-    with suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    if proc.poll() is None:
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
 
 
 def _collect(proc: subprocess.Popen, deadline: float) -> bytes:
@@ -123,7 +130,7 @@ class SolverRuntime:
                 _kill(self._proc)
 
     def _call(self, files: dict, manifest: dict, inputs: dict | None) -> bytes:
-        request = {k: manifest[k] for k in ("schema", "entrypoint")}
+        request = {k: manifest[k] for k in ("schema", "entrypoint", "timeout_s")}
         if inputs is not None:
             request["inputs"] = inputs
         payload = json.dumps(request, allow_nan=False).encode()
@@ -154,7 +161,7 @@ class SolverRuntime:
                 finally:
                     with self._lock:
                         self._proc = None
-                        _kill(proc)  # terminate helpers left behind by a crashed solver
+                        _kill(proc)
 
     def _snapshot(self, folder: Path, version: str) -> tuple:
         directory = folder / _component(version)
@@ -212,6 +219,8 @@ class SolverRuntime:
                         "busy": self._busy.locked()}
             if action in ("validate", "activate"):
                 files, manifest, new = self._snapshot(folder, version)
+                if not files.get("test_solver.py", b"").strip():
+                    raise ValueError("non-empty test_solver.py required")
                 if active and active["version"] == version and new != active:
                     raise ValueError("active version changed; stage a new version")
                 if not self._call(files, manifest, None).endswith(b"\nvalidation complete\n"):
@@ -251,7 +260,7 @@ class SolverCard:
     # ActuCore dispatch splits only once: PREFIX=solver, tool=runner.
     PREFIX = "solver"
     KIND = "control"
-    ACTIONS = ("info", "list_versions", "validate", "activate", "rollback", "run", "stop")
+    ACTIONS = ("info", "list_versions", "run", "stop", *_ADMIN_ACTIONS)
     EXTRA_INPUTS = {}
 
     def __init__(self, cfg: dict, executor):
@@ -266,8 +275,9 @@ class SolverCard:
             "description": f"Run a staged {self.KIND} solver on demand; never sends driver commands.",
             "inputSchema": {
                 "type": "object", "required": ["action"],
-                "properties": {"action": {"type": "string", "enum": list(self.ACTIONS)},
-                               "solver_name": name, "version": name, "inputs": {"type": "object"},
+                "properties": {"action": {"type": "string",
+                                          "enum": [a for a in self.ACTIONS if a not in _ADMIN_ACTIONS]},
+                               "solver_name": name, "inputs": {"type": "object"},
                                **self.EXTRA_INPUTS},
                 # Activation, tests and rollback belong to the gated loader, not the LLM.
                 "x-action-params": {
@@ -285,6 +295,12 @@ class SolverCard:
         action = args.get("action") or name
         if action not in self.ACTIONS:
             return None
+        if action in _ADMIN_ACTIONS:
+            expected = os.environ.get("RSI_SOLVER_ADMIN_TOKEN")
+            supplied = args.get("operator_token")
+            if expected and (not isinstance(supplied, str)
+                             or not hmac.compare_digest(supplied.encode(), expected.encode())):
+                raise ValueError("admin token required")
         if action == "stop":
             self.runtime.stop()
             return {"state": "stopped"}

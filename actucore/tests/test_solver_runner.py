@@ -19,7 +19,7 @@ import solver_runtime
 from plugins.solver_runner import SolverRunnerPlugin
 
 
-def stage(root, version="v1", body=None, tests=None, **overrides):
+def stage(root, version="v1", body=None, tests="def test_ok(): assert True", **overrides):
     folder = root / "pick" / version
     folder.mkdir(parents=True)
     manifest = dict(name="pick", version=version, entrypoint="solver:solve",
@@ -33,14 +33,16 @@ def stage(root, version="v1", body=None, tests=None, **overrides):
 
 
 @pytest.fixture
-def call(tmp_path):
+def call(tmp_path, monkeypatch):
+    monkeypatch.delenv("RSI_SOLVER_ADMIN_TOKEN", raising=False)
     plugin = SolverRunnerPlugin({"solvers_root": tmp_path, "solver_name": "pick"}, None)
     return lambda action, **kw: plugin.dispatch("runner", {"action": action, **kw})
 
 
 def test_disabled_discovery_and_dispatch(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.executors", types.ModuleType("rclpy.executors"))
-    from main import ActuCoreBundle
+    from main import ActuCoreBundle, _brief
+    assert "secret" not in _brief({"operator_token": "secret"})
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["solver_runner"]
     assert cfg["enabled"] is False
     bundle = ActuCoreBundle({"plugins": {"solver_runner": cfg}}, None)
@@ -50,13 +52,54 @@ def test_disabled_discovery_and_dispatch(tmp_path, monkeypatch):
     tool, = bundle.get_all_tools()
     assert tool["name"] == "solver_runner" and tool["type"] == "processor"
     assert tool["configSchema"]["properties"]["solver_name"]["scope"] == "shared"
-    assert set(tool["inputSchema"]["properties"]["action"]["enum"]) == {
-        "info", "list_versions", "activate", "rollback", "run", "stop", "validate"}
-    assert "activate" not in tool["inputSchema"]["x-action-params"]
+    schema = tool["inputSchema"]
+    assert schema["properties"]["action"]["enum"] == ["info", "list_versions", "run", "stop"]
+    assert not {"validate", "activate", "rollback"} & schema["x-action-params"].keys()
+    assert "operator_token" not in schema["properties"]
     assert bundle.dispatch("solver_runner", {"action": "info"})["active"] is None
     assert not list(tmp_path.iterdir())
     bundle.shutdown()
     assert "shut down" in bundle.dispatch("solver_runner", {"action": "run"})["message"]
+
+
+def test_admin_token_is_required_only_for_operator_actions(tmp_path, call, monkeypatch):
+    stage(tmp_path)
+    monkeypatch.setenv("RSI_SOLVER_ADMIN_TOKEN", "operator-test")
+    for action in ("validate", "activate", "rollback"):
+        for token in (None, "wrong", 42):
+            with pytest.raises(ValueError, match="^admin token required$"):
+                call(action, version="v1", operator_token=token)
+    assert call("info")["active"] is None
+    for action in ("validate", "activate"):
+        assert call(action, version="v1", operator_token="operator-test")["state"] == "ok"
+    assert call("run")["version"] == "v1"
+    assert call("rollback", operator_token="operator-test")["version"] is None
+
+
+@pytest.mark.parametrize("tests", [None, "", "  \n"])
+def test_gate_requires_nonempty_tests_before_import(tmp_path, call, tests):
+    stage(tmp_path, tests=tests, body="raise AssertionError('must not import')")
+    for action in ("validate", "activate"):
+        assert "test_solver.py" in call(action, version="v1")["message"]
+    assert call("info")["active"] is None
+
+
+def test_kill_does_not_signal_a_reaped_worker(monkeypatch):
+    sent = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: sent.append(pid))
+    solver_runtime._kill(types.SimpleNamespace(pid=123, poll=lambda: 0))
+    assert not sent
+
+
+def test_worker_cpu_limit_and_token_isolation(tmp_path, call, monkeypatch):
+    monkeypatch.setenv("RSI_SOLVER_ADMIN_TOKEN", "worker-test")
+    stage(tmp_path, timeout_s=1.25, body=(
+        "import os, resource\n"
+        "def solve(x):\n"
+        "    assert 'RSI_SOLVER_ADMIN_TOKEN' not in os.environ\n"
+        "    return {'plan': resource.getrlimit(resource.RLIMIT_CPU)}"))
+    assert call("activate", version="v1", operator_token="worker-test")["state"] == "ok"
+    assert call("run")["result"]["plan"] == [7, 7]
 
 
 def test_activation_persists_and_rollback_is_exact(tmp_path, call):
@@ -89,6 +132,7 @@ def test_symlink_and_post_gate_edits_cannot_run(tmp_path, call):
     (folder / "solver.py").write_text("def solve(x): return {'target': [0]}")
     assert "changed" in call("run")["message"]
     assert "changed" in call("activate", version="v1")["message"]
+    (folder / "test_solver.py").unlink()
     (folder / "test_solver.py").symlink_to(folder / "solver.py")
     assert call("activate", version="v1")["state"] == "error"
 

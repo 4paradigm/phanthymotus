@@ -30,7 +30,7 @@ def test_withdraw_under_curved_lip_before_raising():
     assert math.hypot(x + 1.57, y) + .034 < 2.08
     assert steps["lift"]["pose"][:2] == [x, y]
     assert steps["over_lip"]["pose"][2] - .115 > -.09
-    assert result["held_object"]["half_length"] + .034 == pytest.approx(.115)
+    assert result["held_object"]["half_length"] == pytest.approx(args["bottle_height_m"] / 2)
     tall = dict(args, target_pose=[.56, .24, -.28], bottle_height_m=.31)
     with pytest.raises(ValueError, match="no clear vertical path"):
         solve(tall)  # the original place pose would put the base below the counter

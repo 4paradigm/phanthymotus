@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import threading
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
+from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from statistics import fmean
@@ -194,6 +196,15 @@ def _rua_episodes(db: sqlite3.Connection, tables: set[str], task_id: str | None,
                       telemetry, verdict, calls)
 
 
+def _locked(method):
+    """Serialize whole transactions and cursor reads; RUA imports re-enter save()."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class EpisodeLedger:
     def __init__(self, data_dir: str | Path | None = None):
         if data_dir is None:
@@ -201,7 +212,8 @@ class EpisodeLedger:
             data_dir = Path(config.DB_PATH).parent / "rsi"
         self.root = Path(data_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.root / "episodes.sqlite3")
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(self.root / "episodes.sqlite3", check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS episodes (
@@ -211,9 +223,11 @@ class EpisodeLedger:
             CREATE INDEX IF NOT EXISTS recent_batch ON episodes(task_id, started_at DESC);
         """)
 
+    @_locked
     def close(self) -> None:
         self.db.close()
 
+    @_locked
     def save(self, episode: Episode, images: Mapping[str, bytes] | None = None) -> None:
         """Upsert a completed episode. Labels and external IDs never become paths."""
         e = episode
@@ -245,6 +259,7 @@ class EpisodeLedger:
                             (e.episode_id, e.task_id, e.iteration_id, e.env, e.started_at,
                              e.duration_s, json.dumps(asdict(e), allow_nan=False)))
 
+    @_locked
     def get(self, episode_id: str) -> Episode | None:
         row = self.db.execute("SELECT payload FROM episodes WHERE episode_id=?", (episode_id,)).fetchone()
         return _unpack(json.loads(row[0])) if row else None
@@ -264,6 +279,7 @@ class EpisodeLedger:
             raise ValueError("corrupt keyframe")
         return data
 
+    @_locked
     def recent(self, task_id: str | None = None, iteration_id: str | None = None, *,
                env: str | None = None, mode: str | None = None, limit: int = 100) -> list[Episode]:
         rows = self.db.execute("""SELECT payload FROM episodes WHERE (? IS NULL OR task_id=?)
@@ -273,11 +289,13 @@ class EpisodeLedger:
             (task_id, task_id, iteration_id, iteration_id, env, env, mode, mode, limit))
         return [_unpack(json.loads(data)) for data, in rows]
 
+    @_locked
     def delete(self, episode_id: str) -> None:
         """Remove the record; retain immutable evidence blobs for audit."""
         with self.db:
             self.db.execute("DELETE FROM episodes WHERE episode_id=?", (episode_id,))
 
+    @_locked
     def import_rua(self, source: str | Path | sqlite3.Connection | Iterable[Mapping], *,
                    task_id: str | None = None, env: Literal["real", "sim"] = "real") -> int:
         """Read native agent.db, rua_episodes(summary_json), or MotionTrace summaries.

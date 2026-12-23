@@ -60,6 +60,20 @@ def test_ledger_same_ruler_and_evidence_roundtrip(ledger, tmp_path):
     assert ledger.get("e3") is None
 
 
+async def test_ledger_cross_thread_reads_and_writes(tmp_path):
+    ledger = EpisodeLedger(tmp_path)
+    try:
+        await asyncio.gather(*(asyncio.to_thread(ledger.save, episode(i)) for i in range(8)))
+        assert await asyncio.to_thread(ledger.get, "e3") == episode(3)
+        assert await asyncio.to_thread(ledger.import_rua, [asdict(episode(8))]) == 1
+        await asyncio.to_thread(ledger.delete, "e3")
+        assert ledger.get("e3") is None
+        batch = await asyncio.to_thread(ledger.recent, "bottle")
+        assert len(batch) == 8 and batch[0] == episode(8, mode="rua")
+    finally:
+        await asyncio.to_thread(ledger.close)
+
+
 def test_untrusted_frame_references_and_missing_safety_evidence_fail_closed(ledger):
     with pytest.raises(ValueError):
         ledger.save(episode(keyframes={"start": {"path": "../secret", "sha256": "bad"}}))

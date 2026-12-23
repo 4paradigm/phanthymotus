@@ -40,15 +40,44 @@ def _runs(mask, gap):
             yield int(run[0]), int(run[-1])
 
 
+def _colored_bodies(mask):
+    """Eight-connected components of horizontal runs; discard isolated JPEG speckle."""
+    h, w = mask.shape
+    rows = [[(l, r) for l, r in _runs(row, 1) if r - l >= 2] for row in mask]
+    for i, row in enumerate(rows):
+        while row:
+            stack, spans = [(i, *row.pop())], []
+            while stack:
+                y, left, right = stack.pop()
+                spans.append((y, left, right))
+                for j in (y-1, y+1):
+                    if 0 <= j < h:
+                        for lo, hi in rows[j][:]:
+                            if lo <= right+1 and hi >= left-1:
+                                rows[j].remove((lo, hi))
+                                stack.append((j, lo, hi))
+            top, a, b = min(spans)
+            base, c, d = max(spans)
+            if top == 0 or base == h-1 or base - top < 5:
+                continue
+            # Use body width, not the bounding box of a perspective-slanted axis.
+            width = float(np.percentile([r-l+1 for _, l, r in spans], 65))
+            if 5 <= width <= w/3 and .60*width <= base-top <= 9*width:
+                yield ((c+d)/2, base), ((a+b)/2, top), width, True, 1., True
+
+
 def _silhouettes(rgb):
     """Find persistent side edges, then measure the rim and foot, not the cap centroid."""
     h, w = rgb.shape[:2]
     r, g, b = rgb.astype(np.int16).transpose(2, 0, 1)
     blue = (b > 75) & (b - r > 35) & (b - g > 12)
+    crimson = (r > 80) & (r - b > 35) & (g < .55*r)  # not ochre or yellow
+    color = blue | crimson
+    yield from _colored_bodies(color)
     gray = (r + 2*g + b) // 4
-    edge = np.zeros_like(blue)
+    edge = np.zeros_like(color)
     edge[:, 1:-1] = np.abs(gray[:, 2:] - gray[:, :-2]) >= 25
-    mask = edge | blue | (gray < np.percentile(gray, 80) - 42)
+    mask = edge | color | (gray < np.percentile(gray, 80) - 42)
     columns = list(_runs(mask.sum(axis=0) >= max(3, h // 30), max(2, w // 120)))
     # Clear bodies often leave two disjoint thin lines. Also try their union.
     spans = columns + [(a[0], b[1]) for a, b in zip(columns, columns[1:]) if b[1] - a[0] < w // 3]
@@ -67,14 +96,17 @@ def _silhouettes(rgb):
             sides = (spans_px >= width * .55) & middle.any(axis=1)
             if sides.mean() < .45:
                 continue
-            cap = blue[top:top+height//3, left:right+1]
+            # The fallback is for neutral/clear bodies, not rejected colored clutter.
+            if (np.ptp(rgb[top+height//3:base+1, left:right+1], axis=2) > 45).mean() > .25:
+                continue
+            cap = color[top:top+height//3, left:right+1]
             has_cap = cap.sum() >= max(5, .025 * cap.size)
             def center(region):
                 xs = np.flatnonzero(region.any(axis=0))
                 return left + (int(xs[0]) + int(xs[-1])) / 2
             rim = center(cap if has_cap else body[:max(2, height//10)])
             foot = center(body[-max(2, height//10):])
-            yield (foot, base), (rim, top), float(np.median(spans_px[sides])), has_cap, float(sides.mean())
+            yield (foot, base), (rim, top), float(np.median(spans_px[sides])), has_cap, float(sides.mean()), False
 
 
 def solve(data):
@@ -104,7 +136,7 @@ def solve(data):
     depth = stats.get("median_m")  # optical Z at the foot, not range along the ray
     fraction = stats.get("valid_fraction")
     candidates = []
-    for foot, rim, pixels, cap, support in _silhouettes(rgb):
+    for foot, rim, pixels, cap, support, colored in _silhouettes(rgb):
         bottom, top = (rays @ [u, v, 1] for u, v in (foot, rim))
         if bottom[2] >= -1e-5 or np.linalg.norm(top[:2]) < 1e-5:
             continue
@@ -114,13 +146,25 @@ def solve(data):
         if reliable:
             scale = .8 * scale + .2 * depth
         xy = origin[:2] + scale * bottom[:2]
+        # Convert the body width at mid-depth, not the foreshortened base alone.
+        top_projection = top[:2] / (top[:2] @ top[:2])
+        distance = (xy - origin[:2]) @ top_projection
+        radius = float(pixels * (scale + distance) / (4 * k[0, 0]))
+        rim_xy = xy
+        if colored:
+            # v is maximal on the near tangent of the base ellipse, not the axis.
+            grad_v = t[:2, 1] - ((foot[1] - k[1, 2]) / k[1, 1]) * t[:2, 2]
+            norm = np.linalg.norm(grad_v)
+            if norm < 1e-6:
+                continue
+            offset = radius * grad_v / norm
+            xy = xy - offset
+            rim_xy = xy - offset  # the topmost pixel is on the opposite tangent
+            distance = (rim_xy - origin[:2]) @ top_projection
         if roi is not None and not ((roi[:, 0] <= xy) & (xy <= roi[:, 1])).all():
             continue
-        # Closest approach of the top ray to the upright axis through the base.
-        distance = (xy - origin[:2]) @ top[:2] / (top[:2] @ top[:2])
         height = float(origin[2] + distance * top[2] - table)
-        radius = float(pixels * (scale + distance) / (4 * k[0, 0]))
-        miss = np.linalg.norm(origin[:2] + distance * top[:2] - xy)
+        miss = np.linalg.norm(origin[:2] + distance * top[:2] - rim_xy)
         if (distance <= 0 or not .11 <= height <= .4 or not .015 <= radius <= .065
                 or miss > radius or not 3 <= height/radius <= 14):
             continue

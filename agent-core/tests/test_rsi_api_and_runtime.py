@@ -111,7 +111,7 @@ async def test_reflector_diagnostics_and_strict_routing(tmp_path):
 def stage(root, version="v1", name="pick", code="def solve(x): return {'target': [1]}\n"):
     manifest = {"name": name, "version": version, "entrypoint": "solve", "schema": {},
                 "kind": "control", "timeout_s": 3}
-    return stage_l3_solver(root, name, version, manifest, code)
+    return stage_l3_solver(root, name, version, manifest, code, "def test_ok(): assert True\n")
 
 
 def test_staging_is_atomic_and_confined(tmp_path, monkeypatch):
@@ -128,7 +128,7 @@ def test_staging_is_atomic_and_confined(tmp_path, monkeypatch):
     first = stage(tmp_path)
     with pytest.raises(FileExistsError):
         stage(tmp_path)
-    assert set(p.name for p in first.iterdir()) == {"manifest.json", "solver.py"}
+    assert set(p.name for p in first.iterdir()) == {"manifest.json", "solver.py", "test_solver.py"}
     def interrupt(*args):
         assert not (first.parent / "v2").exists()
         raise OSError("interrupted")
@@ -222,7 +222,9 @@ def test_api_episodes_filters_scorecards_and_keyframes(dashboard, tmp_path):
     assert next(c["sr"] for c in cards if c["total_episodes"] == 2) == .5
 
 
-def test_api_status_and_explicit_clearance(dashboard):
+def test_api_status_and_explicit_clearance(dashboard, monkeypatch):
+    monkeypatch.setenv("SAFETY_OPERATOR_TOKEN", "guard-test")
+    monkeypatch.setenv("RSI_SOLVER_ADMIN_TOKEN", "solver-test")
     client, calls, state = dashboard
     status = client.get("/api/rsi/status").json()
     assert status["operator_paused"] and status["hard_latch"] and not status["running"]
@@ -239,9 +241,13 @@ def test_api_status_and_explicit_clearance(dashboard):
     assert client.post(url, json={"confirm_scene_safe": True}).json()["driver_cleared"]
     status = client.get("/api/rsi/status").json()
     assert status["operator_paused"] is status["hard_latch"] is False
+    for _, _, args in calls:
+        assert args.get("operator_token") == ("guard-test" if args["action"] == "clear_latch" else None)
 
 
-def test_api_solver_switch_and_applicable_pr_export(dashboard, tmp_path):
+def test_api_solver_switch_and_applicable_pr_export(dashboard, tmp_path, monkeypatch):
+    monkeypatch.setenv("RSI_SOLVER_ADMIN_TOKEN", "solver-test")
+    monkeypatch.setenv("SAFETY_OPERATOR_TOKEN", "guard-test")
     client, calls, _ = dashboard
     url = "/api/rsi/solvers/control/pick"
     assert client.post(url + "/activate", json={"version": "../bad"}).status_code == 422
@@ -253,10 +259,12 @@ def test_api_solver_switch_and_applicable_pr_export(dashboard, tmp_path):
     card, = client.get("/api/rsi/solvers").json()["solvers"]
     assert card["active"] == "v2" and card["previous"] == "v1" and card["versions"] == ["v1", "v2"]
     assert client.post(url + "/rollback").json()["version"] == "v1"
+    for _, _, args in calls:
+        assert args.get("operator_token") == (None if args["action"] == "info" else "solver-test")
     assert client.get("/api/rsi/status").json()["active_solvers"][0]["active"] == "v1"
     assert client.get(url + "/v3/export-diff").status_code == 404
     response = client.get(url + "/v1/export-diff").json()
-    assert len(response["files"]) == 2 and "active.json" not in response["diff"]
+    assert len(response["files"]) == 3 and "active.json" not in response["diff"]
     assert "--- /dev/null" in response["diff"] and "+def solve(x)" in response["diff"]
     if shutil.which("git"):
         subprocess.run(["git", "apply", "--check", "-"], input=response["diff"], text=True, cwd=tmp_path, check=True)
@@ -320,6 +328,18 @@ async def test_manual_switch_reuses_gate_and_excludes_loop_start(tmp_path):
         runtime.loader.call.assert_not_awaited()
 
 
+async def test_startup_checks_pause_under_operator_lock(tmp_path):
+    with closing(EpisodeLedger(tmp_path)) as ledger:
+        loop = RSILoopOrchestrator(ledger=ledger, runner=AsyncMock(), reflector=AsyncMock(),
+                                   gate=AsyncMock(), loader=AsyncMock(), resetter=SimpleNamespace(paused=True))
+        lock = loop.operator_lock
+        lock.acquire = AsyncMock(wraps=lock.acquire)
+        with pytest.raises(RuntimeError, match="operator assistance"):
+            await loop.run()
+        lock.acquire.assert_awaited_once()
+        assert not lock.locked() and not loop.running
+
+
 async def test_loader_undoes_interrupted_first_activation_and_refuses_drift():
     idle = {"state": "idle", "busy": False, "solver_name": "pick", "active": None, "previous": None}
     ok = {"state": "ok", "solver_name": "pick", "version": "v1"}
@@ -347,6 +367,7 @@ def test_invalid_active_pointer_does_not_hide_other_solvers(tmp_path):
 
 
 async def test_default_singleton_resolves_local_mcp_and_parses_json(monkeypatch, tmp_path):
+    monkeypatch.delenv("RSI_SOLVER_ADMIN_TOKEN", raising=False)
     from rsi import runtime
 
     registry = {"cam": {"name": "custom", "online": True, "tools": ["solver_runner"]},

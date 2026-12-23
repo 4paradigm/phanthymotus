@@ -76,3 +76,40 @@ def test_wrong_roi_and_missing_object_fail_closed(tmp_path):
     Image.new("RGB", (640, 480), "white").save(data["frame"]["path"])
     with pytest.raises(ValueError):
         solve(data)
+
+
+@pytest.mark.parametrize("body", [(28, 82, 190), (185, 22, 48)])
+def test_oblique_cylinder_rejects_ochre_clutter(tmp_path, body):
+    pitch = .94
+    c, s = math.cos(pitch), math.sin(pitch)
+    k = np.array([[480, 0, 320], [0, 480, 240], [0, 0, 1]])
+    t = np.array([[0, -s, c, 0], [-1, 0, 0, 0], [0, -c, -s, .32], [0, 0, 0, 1]])
+    frame = Image.new("RGB", (640, 480), "#dddddd")
+    draw = ImageDraw.Draw(frame)
+    draw.line([(0, 225), (639, 205)], fill="#444444", width=9)
+
+    def cylinder(y, fill):
+        # Project both circular rims and the connecting cylinder surface.
+        rims = []
+        for z in (-.435, -.205):
+            ring = []
+            for a in np.linspace(0, 2*math.pi, 81):
+                point = [.51 + .034*math.cos(a), y + .034*math.sin(a), z]
+                p = k @ t[:3, :3].T @ (point - t[:3, 3])
+                ring.append(tuple(round(float(x/p[2])) for x in p[:2]))
+            draw.polygon(ring, fill)
+            rims.append(ring)
+        base, top = rims
+        for i in range(len(base)-1):
+            draw.polygon([base[i], base[i+1], top[i+1], top[i]], fill)
+
+    cylinder(.085, body)
+    cylinder(-.115, (191, 132, 34))
+    path = tmp_path / "oblique.jpg"
+    frame.save(path, quality=95)
+    data = {"frame": {"path": str(path)}, "calibration": {"K": k.tolist(), "T_base_from_cam": t.tolist()}}
+    hit = solve(dict(data, roi_xy_m=[.42, -.20, .60, .18]))
+    assert math.dist(hit["target_pose"], [.51, .085, -.32]) < .012
+    assert hit["bottle_radius_m"] == pytest.approx(.034, abs=.005)
+    with pytest.raises(ValueError, match="no supported"):
+        solve(dict(data, roi_xy_m=[[.42, .60], [-.20, -.05]]))
