@@ -64,6 +64,7 @@ def resample_joint_trajectory(
     initial_velocity: list[float] | tuple[float, ...] | None = None,
     lower_limits: list[float] | tuple[float, ...] | None = None,
     upper_limits: list[float] | tuple[float, ...] | None = None,
+    periodic: bool = False,
 ) -> list[tuple[float, ...]]:
     """按各关节最大速度和目标控制频率，对连续关节路径做 S 曲线（Minimum-Jerk）定频重采样。
 
@@ -96,9 +97,12 @@ def resample_joint_trajectory(
     if total_linear_t <= 1e-9:
         return [pts[0], pts[-1]] if pts[0] != pts[-1] else [pts[0]]
 
-    # 五次多项式一阶导峰值 1.875；按此放大总时长即可严格满足峰值速度 <= max_velocity，
-    # 同时支持 min_duration_s（用于短距离缓冲或多臂时长同步）
-    total_t = max(1.875 * total_linear_t, max(0.0, float(min_duration_s)))
+    # periodic=True（无限循环单周期闭环）：采用匀速弧长参数化 tau=u + 环形零相位平滑，
+    # 彻底消除每圈首尾归零停顿（S 曲线启停顿挫）；非周期轨迹采用五次 S 曲线（峰值 1.875）。
+    if periodic:
+        total_t = max(total_linear_t, max(0.0, float(min_duration_s)))
+    else:
+        total_t = max(1.875 * total_linear_t, max(0.0, float(min_duration_s)))
     steps = max(1, int(math.ceil(total_t / dt - 1e-9)))
     actual_t = steps * dt
 
@@ -107,7 +111,7 @@ def resample_joint_trajectory(
     last_seg = len(pts) - 2
     for k in range(1, steps + 1):
         u = k / steps
-        tau = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        tau = u if periodic else u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
         target_s = tau * total_linear_t
         while seg_idx < last_seg and cum_t[seg_idx + 1] < target_s:
             seg_idx += 1
@@ -158,12 +162,21 @@ def resample_joint_trajectory(
     passes = max(0, int(smooth_passes))
     if passes > 0 and len(out) >= 3:
         arr = np.array(out, dtype=np.float64)
-        for _ in range(passes):
-            interior = 0.25 * arr[:-2] + 0.5 * arr[1:-1] + 0.25 * arr[2:]
-            arr[1:-1] = interior
-        out = [tuple(float(v) for v in row) for row in arr]
-        out[0] = pts[0]
-        out[-1] = pts[-1]
+        if periodic and len(arr) >= 4:
+            # 环形零相位平滑：首尾接缝与内部拐角一视同仁，保持 out[-1] == out[0] 且速度连续无停顿
+            ring = arr[:-1]
+            for _ in range(passes):
+                ring = 0.25 * np.roll(ring, 1, axis=0) + 0.5 * ring + 0.25 * np.roll(ring, -1, axis=0)
+            arr[:-1] = ring
+            arr[-1] = ring[0]
+            out = [tuple(float(v) for v in row) for row in arr]
+        else:
+            for _ in range(passes):
+                interior = 0.25 * arr[:-2] + 0.5 * arr[1:-1] + 0.25 * arr[2:]
+                arr[1:-1] = interior
+            out = [tuple(float(v) for v in row) for row in arr]
+            out[0] = pts[0]
+            out[-1] = pts[-1]
 
     # 最终严格内缩裁剪到 [lo + 1e-5, hi - 1e-5]，消除插值/平滑导致的 1-ULP 浮点越界被下游 ControlSink 拒收
     if lower_limits is not None and upper_limits is not None and out:

@@ -53,6 +53,7 @@ from .trajectory import (
     DEFAULT_MAX_ROT_STEP,
     DEFAULT_MIN_DURATION_S,
     DEFAULT_SMOOTH_PASSES,
+    SequenceResult,
     StreamTracker,
     generate_circle_waypoints,
     generate_three_point_arc_waypoints,
@@ -1644,12 +1645,14 @@ class IKPlugin:
         arm_plans: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]],
         *,
         speed_scale: float = 1.0,
+        periodic: bool = False,
     ) -> dict[str, tuple[tuple[float, ...], ...]]:
         """将多臂轨迹按最长一臂的时长对齐，使各臂同起同落（保持各自速度上限与拐角平滑）。"""
         max_len = max((len(traj) for _, _, _, traj in arm_plans.values()), default=0)
         if max_len <= 1 or len(arm_plans) <= 1:
             return {name: traj for name, (_, _, _, traj) in arm_plans.items()}
         target_duration_s = (max_len - 1) / max(1.0, self._rate_hz)
+        eff_smooth = max(DEFAULT_SMOOTH_PASSES, int(round(self._rate_hz / 6.0)))
         synced: dict[str, tuple[tuple[float, ...], ...]] = {}
         for name, (solver, arm_slice, waypoints, traj) in arm_plans.items():
             if len(traj) < max_len and len(waypoints) >= 2:
@@ -1659,10 +1662,11 @@ class IKPlugin:
                     rate_hz=self._rate_hz,
                     max_velocity=vel,
                     min_duration_s=target_duration_s,
-                    smooth_passes=DEFAULT_SMOOTH_PASSES if len(waypoints) > 2 else 0,
-                    initial_velocity=self._current_arm_velocity(name, solver.dof),
+                    smooth_passes=eff_smooth if len(waypoints) > 2 else 0,
+                    initial_velocity=None if periodic else self._current_arm_velocity(name, solver.dof),
                     lower_limits=solver.lower,
                     upper_limits=solver.upper,
+                    periodic=periodic,
                 )
                 synced[name] = tuple(new_traj)
             else:
@@ -1737,9 +1741,9 @@ class IKPlugin:
                 if arc_err or not arc_pts:
                     return self._error(f"{arm_name} 圆弧参数无效：{arc_err}")
                 if repeat == -1:
-                    cycle_pts = self._expand_sequence_poses(arc_pts, repeat=-1, ping_pong=ping_pong)
                     seq, loop_seq = self._plan_loop_sequence(
-                        solver, cycle_pts, seed,
+                        solver, arc_pts, seed,
+                        ping_pong=ping_pong,
                         max_pos_step=max_pos_step, max_rot_step=max_rot_step,
                         max_joint_jump=max_joint_jump, max_velocity=scaled_vel,
                         extra=extra, col_checker=col_checker, col_jmap=col_jmap, init_vel=init_vel,
@@ -1773,9 +1777,9 @@ class IKPlugin:
                 seq_poses = target_spec["poses"] if is_poses_dict else target_spec
                 if isinstance(seq_poses, list) and seq_poses:
                     if repeat == -1:
-                        cycle_pts = self._expand_sequence_poses(seq_poses, repeat=-1, ping_pong=ping_pong)
                         seq, loop_seq = self._plan_loop_sequence(
-                            solver, cycle_pts, seed,
+                            solver, seq_poses, seed,
+                            ping_pong=ping_pong,
                             max_pos_step=max_pos_step, max_rot_step=max_rot_step,
                             max_joint_jump=max_joint_jump, max_velocity=scaled_vel,
                             extra=extra, col_checker=col_checker, col_jmap=col_jmap, init_vel=init_vel,
@@ -1854,7 +1858,7 @@ class IKPlugin:
         synced_loops: dict[str, tuple[tuple[float, ...], ...]] | None = None
         if loop_raw:
             if sync_duration and len(loop_raw) > 1:
-                synced_loops = self._sync_arm_trajectories(loop_raw, speed_scale=speed_scale)
+                synced_loops = self._sync_arm_trajectories(loop_raw, speed_scale=speed_scale, periodic=True)
             else:
                 synced_loops = {name: traj for name, (_, _, _, traj) in loop_raw.items()}
 
@@ -2458,9 +2462,10 @@ class IKPlugin:
     def _plan_loop_sequence(
         self,
         solver: IKSolver,
-        cycle_poses: list,
+        poses: list,
         seed: tuple[float, ...],
         *,
+        ping_pong: bool = False,
         max_pos_step: float,
         max_rot_step: float,
         max_joint_jump: float,
@@ -2470,7 +2475,13 @@ class IKPlugin:
         col_jmap=None,
         init_vel=None,
     ):
-        """为 repeat=-1 无限循环规划「起手过渡段 + 单周期闭环段」，零内存膨胀且首尾无缝衔接。"""
+        """为 repeat=-1 无限循环规划「起手过渡段 + 关节空间严格闭合的周期段」。
+
+        关键保障：
+        1. 关节空间首尾闭合（消除 7-DOF 冗余臂零空间漂移导致跨圈关节跳变被 ControlSink 拒收）；
+        2. 周期段采用 periodic=True 匀速弧长参数化 + 环形零相位平滑，消除每圈接缝 S 曲线归零停顿。
+        """
+        cycle_poses = self._expand_sequence_poses(poses, repeat=-1, ping_pong=ping_pong)
         approach = solve_sequence(
             solver,
             [cycle_poses[0]],
@@ -2488,21 +2499,104 @@ class IKPlugin:
         )
         if not approach.ok:
             return approach, approach
-        loop_seed = approach.trajectory[-1] if approach.trajectory else seed
-        loop_targets = cycle_poses[1:] if len(cycle_poses) > 1 else [cycle_poses[0]]
-        loop_seq = solve_sequence(
-            solver,
-            loop_targets,
-            loop_seed,
-            max_pos_step=max_pos_step,
-            max_rot_step=max_rot_step,
-            max_joint_jump=max_joint_jump,
+        q_start = approach.trajectory[-1] if approach.trajectory else seed
+
+        if ping_pong and len(poses) >= 2:
+            # 往返模式仅求解前半程并在关节空间精确镜像，天然零零空间漂移且往返臂形完全一致
+            fwd_seq = solve_sequence(
+                solver,
+                poses[1:],
+                q_start,
+                max_pos_step=max_pos_step,
+                max_rot_step=max_rot_step,
+                max_joint_jump=max_joint_jump,
+                rate_hz=self._rate_hz,
+                max_velocity=max_velocity,
+                extra_joints=extra,
+                connect_from_current=True,
+                collision_checker=col_checker,
+                collision_joint_map=col_jmap,
+            )
+            if not fwd_seq.ok:
+                return approach, fwd_seq
+            w_fwd = list(fwd_seq.waypoints)
+            closed_wps = w_fwd + list(reversed(w_fwd[:-1]))
+            loop_meta = fwd_seq
+        else:
+            loop_targets = cycle_poses[1:] if len(cycle_poses) > 1 else [cycle_poses[0]]
+            raw_seq = solve_sequence(
+                solver,
+                loop_targets,
+                q_start,
+                max_pos_step=max_pos_step,
+                max_rot_step=max_rot_step,
+                max_joint_jump=max_joint_jump,
+                rate_hz=self._rate_hz,
+                max_velocity=max_velocity,
+                extra_joints=extra,
+                connect_from_current=True,
+                collision_checker=col_checker,
+                collision_joint_map=col_jmap,
+            )
+            if not raw_seq.ok:
+                return approach, raw_seq
+            w_raw = list(raw_seq.waypoints)
+            if len(w_raw) >= 2:
+                # 将 7-DOF 冗余臂单圈末端的零空间漂移线性匀摊到整圈，确保首尾关节角严格闭合
+                drift = [a - b for a, b in zip(w_raw[0], w_raw[-1])]
+                denom = float(len(w_raw) - 1)
+                closed_wps = []
+                for idx, q in enumerate(w_raw):
+                    frac = idx / denom
+                    closed_wps.append(tuple(
+                        min(hi, max(lo, v + frac * d))
+                        for v, d, lo, hi in zip(q, drift, solver.lower, solver.upper)
+                    ))
+                closed_wps[0] = w_raw[0]
+                closed_wps[-1] = w_raw[0]
+            else:
+                closed_wps = w_raw
+            loop_meta = raw_seq
+
+        eff_smooth = max(DEFAULT_SMOOTH_PASSES, int(round(self._rate_hz / 6.0)))
+        loop_traj = resample_joint_trajectory(
+            closed_wps,
             rate_hz=self._rate_hz,
             max_velocity=max_velocity,
-            extra_joints=extra,
-            connect_from_current=True,
-            collision_checker=col_checker,
-            collision_joint_map=col_jmap,
+            smooth_passes=eff_smooth if len(closed_wps) > 2 else 0,
+            lower_limits=solver.lower,
+            upper_limits=solver.upper,
+            periodic=True,
+        )
+        # 环形平滑可能轻微微调 loop_traj[0]（~1mm），将起手段终点精确对齐到 loop_traj[0]
+        if loop_traj:
+            app_wps = (list(approach.waypoints[:-1]) + [loop_traj[0]]) if len(approach.waypoints) >= 2 else [seed, loop_traj[0]]
+            app_traj = resample_joint_trajectory(
+                app_wps,
+                rate_hz=self._rate_hz,
+                max_velocity=max_velocity,
+                min_duration_s=DEFAULT_MIN_DURATION_S,
+                smooth_passes=eff_smooth if len(app_wps) > 2 else 0,
+                initial_velocity=init_vel,
+                lower_limits=solver.lower,
+                upper_limits=solver.upper,
+                periodic=False,
+            )
+            approach = SequenceResult(
+                ok=True,
+                waypoints=tuple(app_wps),
+                trajectory=tuple(app_traj),
+                max_position_error_m=approach.max_position_error_m,
+                max_rotation_error_rad=approach.max_rotation_error_rad,
+                max_joint_step_rad=approach.max_joint_step_rad,
+            )
+        loop_seq = SequenceResult(
+            ok=True,
+            waypoints=tuple(closed_wps),
+            trajectory=tuple(loop_traj),
+            max_position_error_m=loop_meta.max_position_error_m,
+            max_rotation_error_rad=loop_meta.max_rotation_error_rad,
+            max_joint_step_rad=loop_meta.max_joint_step_rad,
         )
         return approach, loop_seq
 
@@ -2543,9 +2637,9 @@ class IKPlugin:
         loop_traj: tuple[tuple[float, ...], ...] | None = None
 
         if repeat == -1:
-            cycle_pts = self._expand_sequence_poses(poses, repeat=-1, ping_pong=ping_pong)
             seq, loop_seq = self._plan_loop_sequence(
-                solver, cycle_pts, seed,
+                solver, poses, seed,
+                ping_pong=ping_pong,
                 max_pos_step=max_pos_step, max_rot_step=max_rot_step,
                 max_joint_jump=max_joint_jump, max_velocity=scaled_vel,
                 extra=args.get("extra_joints"), col_checker=self._collision_checker,

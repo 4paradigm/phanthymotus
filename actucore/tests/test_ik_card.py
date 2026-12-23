@@ -1624,9 +1624,40 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     assert loop_res["ok"] is True, loop_res
     assert loop_res.get("looping") is True
     assert "action_id" not in loop_res
-    # 连续消费超过 3 个周期仍不断流
-    emitted = [card.next_command() for _ in range(120)]
+    # 验证单周期在关节空间首尾严格闭合，且跨多圈无速度跳变
+    loop_t = next(iter(card._loop_trajs.values()))
+    assert loop_t[0] == pytest.approx(loop_t[-1], abs=1e-9)
+    emitted = [card.next_command() for _ in range(150)]
     assert all(c is not None for c in emitted)
+    max_step_allowed = 0.05 + 1e-6  # _single_arm_descriptor max_delta_per_step=0.05
+    for prev_c, cur_c in zip(emitted[:-1], emitted[1:]):
+        step = max(abs(a - b) for a, b in zip(cur_c["values"], prev_c["values"]))
+        assert step <= max_step_allowed, f"跨圈出现关节跳变: {step}"
+
+    # repeat=-1 + ping_pong=False 单向闭合循环：首尾闭合 + 跨圈无停顿（接缝速度 > 0）
+    tri_pts = [
+        [p0[0] - 0.05, p0[1], p0[2]],
+        [p0[0] - 0.05, p0[1] + 0.05, p0[2]],
+        [p0[0] - 0.05, p0[1] + 0.025, p0[2] + 0.04],
+    ]
+    uni_res = card.dispatch("ik", {
+        "action": "execute_sequence",
+        "poses": tri_pts,
+        "repeat": -1,
+        "ping_pong": False,
+        "speed_scale": 0.5,
+    })
+    assert uni_res["ok"] is True, uni_res
+    uni_loop = next(iter(card._loop_trajs.values()))
+    assert uni_loop[0] == pytest.approx(uni_loop[-1], abs=1e-9)
+    seam_step = max(abs(a - b) for a, b in zip(uni_loop[1], uni_loop[0]))
+    assert 1e-4 < seam_step <= max_step_allowed
+    emitted2 = [card.next_command() for _ in range(150)]
+    assert all(c is not None for c in emitted2)
+    for prev_c, cur_c in zip(emitted2[:-1], emitted2[1:]):
+        step = max(abs(a - b) for a, b in zip(cur_c["values"], prev_c["values"]))
+        assert step <= max_step_allowed, f"单向循环跨圈出现关节跳变: {step}"
+
     # stop_motion 立即停止循环且不依赖 interrupt
     stop_res = card.dispatch("ik", {"action": "stop_motion"})
     assert stop_res["ok"] is True and stop_res.get("stopped") is True
