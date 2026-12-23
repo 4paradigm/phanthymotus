@@ -28,7 +28,7 @@ DAMPING_SINGULAR = 5e-2        # 靠近奇异点时附加阻尼
 MANIPULABILITY_THRESHOLD = 1e-2
 MAX_STEP_RAD = 0.2             # 单次迭代最大关节步长
 NULLSPACE_GAIN = 0.05          # 冗余臂零空间回归增益
-QUAT_UNIT_TOLERANCE = 1e-2     # 输入四元数单位范数容差
+QUAT_UNIT_TOLERANCE = 0.05     # 输入四元数单位范数容差（允许手算 2-3 位小数轻微误差并自动归一化）
 MAX_URDF_BYTES = 10 * 1024 * 1024
 
 

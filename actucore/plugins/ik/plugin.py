@@ -475,6 +475,10 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "传 arms 多臂同步时是否自动对齐时长、同起同落（默认 true；false 则各臂独立最快完成）",
                     },
+                    "repeat": {
+                        "type": "integer",
+                        "description": "execute_sequence 连续重复执行次数（1~20，默认 1；需要连续画多遍时一次传入，内部无缝衔接零停顿，无需反复重调）",
+                    },
                     "input_topic": {"type": "string"},
                     "input_topics": {
                         "type": "array",
@@ -506,8 +510,8 @@ class IKPlugin:
                         "description": "按关节角直接控制（支持度 targets_deg/deltas_deg 与弧度 targets/deltas，自动做限位与自碰撞预检）：可用于单关节精确微调（参考 joints_deg/joint_axes/joint_limits_deg）或同步复位到 rest_joints_deg",
                     },
                     "execute_sequence": {
-                        "params": ["poses", "arm", "arms", "speed_scale", "sync_duration"],
-                        "description": "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/图形只需传关键顶点；多臂异构同步可通过 arms 为各臂分别传圆弧字典或顶点列表",
+                        "params": ["poses", "arm", "arms", "repeat", "speed_scale", "sync_duration"],
+                        "description": "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/图形只需传关键顶点；需重复多遍时直接传 repeat（1~20）一次无缝连贯执行；多臂异构同步可通过 arms 为各臂分别传圆弧字典或顶点列表",
                     },
                     "interrupt": {
                         "params": ["arm"],
@@ -559,28 +563,31 @@ class IKPlugin:
             return None
         args = args or {}
         action = args.get("action")
-        if action == "start":
-            return self._start(args)
-        if action == "stop":
-            return self._stop()
-        if action == "info":
-            return self._info()
-        if action == "config":
-            return self._config(args)
-        if action == "get_pose":
-            return self._get_pose_action(args)
-        if action == "move_to":
-            return self._move_to_action(args)
-        if action == "move_by":
-            return self._move_by_action(args)
-        if action == "move_arc":
-            return self._move_arc_action(args)
-        if action == "move_joints":
-            return self._move_joints_action(args)
-        if action == "execute_sequence":
-            return self._execute_sequence_action(args)
-        if action == "interrupt":
-            return self._interrupt(args)
+        try:
+            if action == "start":
+                return self._start(args)
+            if action == "stop":
+                return self._stop()
+            if action == "info":
+                return self._info()
+            if action == "config":
+                return self._config(args)
+            if action == "get_pose":
+                return self._get_pose_action(args)
+            if action == "move_to":
+                return self._move_to_action(args)
+            if action == "move_by":
+                return self._move_by_action(args)
+            if action == "move_arc":
+                return self._move_arc_action(args)
+            if action == "move_joints":
+                return self._move_joints_action(args)
+            if action == "execute_sequence":
+                return self._execute_sequence_action(args)
+            if action == "interrupt":
+                return self._interrupt(args)
+        except KinematicsError as exc:
+            return self._error(str(exc))
         return self._error(f"未知动作：{action!r}")
 
     # ── 生命周期 ─────────────────────────────────────────────────────────────
@@ -1624,6 +1631,9 @@ class IKPlugin:
         speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
         if scale_err:
             return self._error(scale_err)
+        repeat, rep_err = self._parse_repeat(args.get("repeat")) if is_sequence else (1, "")
+        if rep_err:
+            return self._error(rep_err)
 
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
@@ -1665,7 +1675,10 @@ class IKPlugin:
                 # 支持 move_arc.arms 以及 execute_sequence.arms 混合传参（某臂传圆弧字典、另臂传折线列表或 {"poses": [...]}）
                 if not isinstance(target_spec, dict):
                     return self._error(f"arms[{raw_arm!r}] 必须为圆弧参数字典（center+radius 或 via+target）")
-                arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
+                arc_spec = dict(target_spec)
+                if repeat > 1 and "center" in arc_spec:
+                    arc_spec["angle_deg"] = float(arc_spec.get("angle_deg", 360.0)) * repeat
+                arc_pts, arc_err = self._build_arc_waypoints(solver, seed, arc_spec, extra=extra)
                 if arc_err or not arc_pts:
                     return self._error(f"{arm_name} 圆弧参数无效：{arc_err}")
                 seq = solve_sequence(
@@ -1687,6 +1700,8 @@ class IKPlugin:
             elif is_sequence:
                 seq_poses = target_spec["poses"] if is_poses_dict else target_spec
                 if isinstance(seq_poses, list) and seq_poses:
+                    if repeat > 1:
+                        seq_poses = list(seq_poses) * repeat
                     seq = solve_sequence(
                         solver,
                         seq_poses,
@@ -2297,6 +2312,20 @@ class IKPlugin:
             "max_joint_step_rad": seq.max_joint_step_rad,
         }
 
+    @staticmethod
+    def _parse_repeat(raw_repeat) -> tuple[int, str]:
+        if raw_repeat is None:
+            return 1, ""
+        if isinstance(raw_repeat, bool):
+            return 1, "repeat 必须为 1~20 的整数"
+        try:
+            r = int(raw_repeat)
+        except (TypeError, ValueError):
+            return 1, f"repeat 必须为 1~20 的整数，收到 {raw_repeat!r}"
+        if r < 1 or r > 20 or (isinstance(raw_repeat, float) and raw_repeat != float(r)):
+            return 1, f"repeat 必须在 1~20 范围内，收到 {raw_repeat!r}"
+        return r, ""
+
     def _execute_sequence_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 execute_sequence")
@@ -2308,6 +2337,11 @@ class IKPlugin:
         poses = args.get("poses")
         if not isinstance(poses, list) or not poses:
             return self._error("缺少必填参数 poses（非空位姿列表）")
+        repeat, rep_err = self._parse_repeat(args.get("repeat"))
+        if rep_err:
+            return self._error(rep_err)
+        if repeat > 1:
+            poses = list(poses) * repeat
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划序列")
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)

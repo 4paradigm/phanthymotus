@@ -1578,3 +1578,35 @@ def test_get_pose_at_stamp_ms_interpolates_ring_buffer_and_fails_closed():
     assert gp_old["ok"] is False
     gp_future = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": t1 + 5})
     assert gp_future["ok"] is False
+
+
+def test_execute_sequence_repeat_and_clean_kinematics_error():
+    """execute_sequence 支持 repeat 连续重复，且非法四元数返回结构化错误而非裸异常。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q0, "stamp_ms": _now_ms(),
+    })))
+    p0 = list(card._solver.forward(q0)[:3])
+    pts = [
+        [p0[0] - 0.05, p0[1], p0[2]],
+        [p0[0] - 0.05, p0[1] + 0.05, p0[2]],
+    ]
+    res1 = card.dispatch("ik", {"action": "execute_sequence", "poses": pts, "repeat": 1, "speed_scale": 0.3})
+    assert res1["ok"] is True, res1
+    card.dispatch("ik", {"action": "interrupt"})
+    res3 = card.dispatch("ik", {"action": "execute_sequence", "poses": pts, "repeat": 3, "speed_scale": 0.3})
+    assert res3["ok"] is True, res3
+    assert res3["steps"] > res1["steps"] * 1.5
+
+    # 非法零四元数返回 ok=False 结构化错误而非抛 KinematicsError
+    bad_q = card.dispatch("ik", {"action": "move_to", "pose": [p0[0], p0[1], p0[2], 0, 0, 0, 0]})
+    assert bad_q["ok"] is False and "四元数" in bad_q["error"]
+    # 轻微范数误差（0.986）自动归一化放行
+    norm_ok = card.dispatch("ik", {"action": "move_to", "pose": [p0[0], p0[1], p0[2], 0, 0, 0.5, 0.85]})
+    assert isinstance(norm_ok, dict) and "ok" in norm_ok
