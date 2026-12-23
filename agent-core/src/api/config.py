@@ -740,7 +740,8 @@ async def _do_start_project_impl():
             return {}
 
     async def _start_and_resolve(card, wanted: list, *, input_bindings: list | None = None,
-                                 control_interface: dict = None, camera_info: dict = None,
+                                 control_interface: dict = None, control_interfaces: dict = None,
+                                 camera_info: dict = None, scan_info: dict = None,
                                  verify_route=None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
@@ -770,6 +771,11 @@ async def _do_start_project_impl():
             # producer can reconcile against it and refuse — not on `info`,
             # which must stay answerable by a card that has not been given one.
             args['control_interface'] = control_interface
+        if control_interfaces:
+            # Per-output-port descriptors (keyed by stringified fromPortIndex)
+            # when a card drives multiple distinct control outputs (e.g. navi
+            # port 0 -> loco_servo and port 2 -> head_servo).
+            args['control_interfaces'] = control_interfaces
 
         if camera_info:
             # The optics behind each input, keyed by topic. Sent on `start` for
@@ -777,6 +783,11 @@ async def _do_start_project_impl():
             # frame, and reports in `info().degraded` what it had to assume when
             # a source declared nothing.
             args['camera_info'] = camera_info
+        if scan_info:
+            # LiDAR frame/mount declarations (`motus.scan/1`) from upstream scan
+            # cards, keyed by topic, so binary `sensor/pointcloud` consumers can
+            # verify and transform points into `base_link`.
+            args['scan_info'] = scan_info
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -899,9 +910,15 @@ async def _do_start_project_impl():
             return out_list[port_idx]
         return out_list[0] if len(out_list) == 1 else {}
 
+    def _source_port(conn: dict):
+        # Select the layout spelling before validation; typed inputs must not coerce bad indices to 0.
+        if conn.get('fromPortIdx') is None and 'fromPortIndex' in conn:
+            return conn['fromPortIndex']
+        return conn.get('fromPortIdx', 0)
+
     def _port_index(raw_idx, *, typed: bool = False) -> int:
         try:
-            if typed and not (type(raw_idx) is int or
+            if typed and not (type(raw_idx) is int and raw_idx >= 0 or
                               isinstance(raw_idx, str) and raw_idx.isascii() and raw_idx.isdecimal()):
                 raise ValueError
             return int(raw_idx if typed else raw_idx or 0)
@@ -911,7 +928,7 @@ async def _do_start_project_impl():
             return 0
 
     def _command_key(conn):
-        key = (conn.get('fromCardId'), conn.get('toCardId'), conn.get('fromPortIdx'), conn.get('toPortIdx'))
+        key = (conn.get('fromCardId'), conn.get('toCardId'), _source_port(conn), conn.get('toPortIdx'))
         # Unvalidated layout edges can contain non-hashable port indices. Only
         # validated commands enter the map; let normal port checks report errors.
         return key if all(v is None or type(v) in (int, str) for v in key) else None
@@ -929,15 +946,10 @@ async def _do_start_project_impl():
         if command_topic:
             return {'topic': command_topic, 'format': conn['format']}, {}
         from_card_id = conn.get('fromCardId', '')
-        raw_idx = conn.get('fromPortIdx', 0)
         try:
-            if typed and type(raw_idx) not in (int, str):
-                raise ValueError
-            port_idx = int(raw_idx if typed else raw_idx or 0)
-        except (TypeError, ValueError):
-            if typed:
-                raise ValueError(f'{from_card_id}: 无效来源端口') from None
-            port_idx = 0
+            port_idx = _port_index(_source_port(conn), typed=typed)
+        except ValueError:
+            raise ValueError(f'{from_card_id}: 无效来源端口') from None
         # Live info() answer from the source, which the start order guarantees
         # has already run.
         outputs = resolved_topics.get(from_card_id) or []
@@ -1070,7 +1082,7 @@ async def _do_start_project_impl():
         # Edges are snapshots: a stale format cannot hide a second wire on
         # either command port, or another consumer/producer of the DDS topic.
         topic = _binding_of_connection(link, False)[0]['topic']
-        from_port = _port_index(link.get('fromPortIdx'))
+        from_port = _port_index(_source_port(link))
         to_port = _port_index(link.get('toPortIdx'))
         def _is_exempt_passive(other):
             if (other.get('fromCardId') != link.get('fromCardId')
@@ -1084,7 +1096,7 @@ async def _do_start_project_impl():
 
         return not any(
             (other.get('fromCardId') == link.get('fromCardId')
-             and _port_index(other.get('fromPortIdx')) == from_port)
+             and _port_index(_source_port(other)) == from_port)
             or (other.get('toCardId') == link.get('toCardId')
                 and (_port_index(other.get('toPortIdx')) == to_port
                      or str(other.get('format') or '').startswith('control/')))
@@ -1094,7 +1106,7 @@ async def _do_start_project_impl():
 
     def _feedback_port(tool, link, *, output):
         ports = tool.get('topic_out' if output else 'topic_in') or []
-        idx = _port_index(link.get('fromPortIdx' if output else 'toPortIdx', 0), typed=True)
+        idx = _port_index(_source_port(link) if output else link.get('toPortIdx', 0), typed=True)
         if (not isinstance(ports, list) or not 0 <= idx < len(ports)
                 or not isinstance(ports[idx], dict) or ports[idx].get('format') != link['format']):
             raise ValueError(f'{tool.get("name") or "反馈环"} 端口 {idx} 与连线 {link["format"]} 不一致')
@@ -1147,7 +1159,7 @@ async def _do_start_project_impl():
         if not isinstance(descriptor, dict) or descriptor.get('control_interface') != 'motus.control/1':
             raise ValueError('Servo 未声明 motus.control/1 动作空间')
         card_id = feedback['fromCardId']
-        idx = _port_index(feedback.get('fromPortIdx', 0), typed=True)
+        idx = _port_index(_source_port(feedback), typed=True)
         if 'topic_out' not in info:
             # Resolve a live state_topic against its exact registered port. Older
             # continuous sinks may omit both keys, but only a single fixed output
@@ -1181,10 +1193,26 @@ async def _do_start_project_impl():
             # Legacy VLA info reports its sole output at the top level.
             resolved_topics[command['fromCardId']] = [{'topic': port['topic'], 'format': port['format']}]
 
-    async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
+    def _upstream_scan_info(card_id: str) -> dict:
+        """LiDAR frame/mount declarations (`motus.scan/1`) from upstream sources, keyed by topic."""
+        out: dict = {}
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            decl = (resolved_info.get(conn.get('fromCardId')) or {}).get('scan_interface')
+            if not isinstance(decl, dict) or not decl:
+                continue
+            for key in ('points_topic', 'topic'):
+                topic = decl.get(key)
+                if topic and topic not in out:
+                    out[topic] = decl
+            conn_topic = _binding_of_connection(conn, False)[0]['topic']
+            if conn_topic and conn_topic not in out:
+                out[conn_topic] = decl
+        return out
+
+    async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
-        Returns `(descriptor, error)`; both empty when the card drives nothing.
+        Returns `(primary, per_port, error)`; all empty when the card drives nothing.
 
         This runs *against* the start order on purpose. Everywhere else in this
         function a card learns from its sources, which dependency order has
@@ -1204,7 +1232,8 @@ async def _do_start_project_impl():
         without one. One such link may offer sync negotiation; a shared stream
         keeps only the continuous descriptor, never a single sink's receipt.
         """
-        descriptors, sources, unreachable = [], [], []
+        by_port: dict[int, tuple[list, list]] = {}
+        unreachable = []
         verified_passive: set[int] = set()
         pair = to_vla.get(card_id)
         control_links = [conn for conn in connections if conn.get('fromCardId') == card_id
@@ -1216,6 +1245,7 @@ async def _do_start_project_impl():
             mcp_id, tool_name = target.get('mcpId', ''), target.get('toolName', '')
             if not mcp_id or not tool_name:
                 continue
+            port_idx = _port_index(_source_port(conn))
             try:
                 info = await mcp_call_tool(mcp_id, MCPCallRequest(
                     tool=tool_name,
@@ -1235,10 +1265,11 @@ async def _do_start_project_impl():
                 try:
                     _verify_servo(payload, *pair)
                 except ValueError as error:
-                    return {}, str(error)
+                    return {}, {}, str(error)
             if isinstance(descriptor, dict) and descriptor:
-                descriptors.append(descriptor)
-                sources.append(tool_name)
+                descs, srcs = by_port.setdefault(port_idx, ([], []))
+                descs.append(descriptor)
+                srcs.append(tool_name)
             elif reachable:
                 if (payload and not descriptor and not payload.get('topic_out')
                         and _is_passive_tap_card(target, connections, require_registered=True)):
@@ -1246,7 +1277,7 @@ async def _do_start_project_impl():
             else:
                 unreachable.append(tool_name)
 
-        if not descriptors:
+        if not by_port:
             # A consumer that cannot be reached and a consumer that simply
             # has no action space used to produce the same (empty) error, which
             # the producer card then reported as "nothing is connected" —
@@ -1254,21 +1285,29 @@ async def _do_start_project_impl():
             # Tianyi: the downstream driver's container happened to be
             # restarting, info() threw, and the canvas blamed the canvas.
             if unreachable:
-                return {}, (f'下游卡片 {", ".join(unreachable)} 没有应答，拿不到'
-                            f'动作空间。连线是对的 —— 请检查该卡片所在的设备是否'
-                            f'在线、是否刚重启。')
-            return {}, ''
-        if _descriptor_conflict(descriptors):
-            return {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
-                        f'{", ".join(sources)}。一路指令流无法同时满足两种动作空间，'
-                        f'请分开连线')
-        descriptor = descriptors[0]
+                return {}, {}, (f'下游卡片 {", ".join(unreachable)} 没有应答，拿不到'
+                                f'动作空间。连线是对的 —— 请检查该卡片所在的设备是否'
+                                f'在线、是否刚重启。')
+            return {}, {}, ''
+
+        # Sync receipts attest to one sink across the whole card, not one sink per output.
         command_links = [conn for conn in control_links if id(conn) not in verified_passive]
-        if 'sync_chunk' in descriptor and (len(command_links) != 1
-                                           or not _exclusive_command_link(command_links[0], verified_passive)):
-            # An unknown/offline edge still counts; one sink cannot attest another stopped.
-            descriptor = {key: value for key, value in descriptor.items() if key != 'sync_chunk'}
-        return descriptor, ''
+        per_port: dict[str, dict] = {}
+        for port_idx in sorted(by_port):
+            descs, srcs = by_port[port_idx]
+            if _descriptor_conflict(descs):
+                return {}, {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
+                                f'{", ".join(srcs)}。一路指令流无法同时满足两种动作空间，'
+                                f'请分开连线')
+            descriptor = descs[0]
+            if 'sync_chunk' in descriptor and (len(command_links) != 1
+                                               or not _exclusive_command_link(command_links[0], verified_passive)):
+                descriptor = {key: value for key, value in descriptor.items() if key != 'sync_chunk'}
+            per_port[str(port_idx)] = descriptor
+
+        primary = per_port.get('0') or next(iter(per_port.values()))
+        multi = per_port if (len(per_port) > 1 or '0' not in per_port) else {}
+        return primary, multi, ''
 
     def _unresolved_message(card: dict, unresolved: list) -> str:
         """Name the upstream cards whose topic could not be found."""
@@ -1348,7 +1387,7 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
-        descriptor, descriptor_error = await _downstream_descriptor(card.get('id', ''))
+        descriptor, descriptors_by_port, descriptor_error = await _downstream_descriptor(card.get('id', ''))
         if descriptor_error:
             print(f'[start-project] {tool_name}: {descriptor_error}')
             await push_event({'type': 'project_start_item', 'payload': {
@@ -1360,7 +1399,8 @@ async def _do_start_project_impl():
 
         errors_before = len(errors)
         await _start_and_resolve(card, topics, input_bindings=bindings if typed else None,
-                                 control_interface=descriptor, camera_info=camera_info,
+                                 control_interface=descriptor, control_interfaces=descriptors_by_port,
+                                 camera_info=camera_info, scan_info=_upstream_scan_info(card_id),
                                  verify_route=verify_route)
         if card_id in to_servo and len(errors) == errors_before:
             verified_servos.add(card_id)

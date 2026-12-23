@@ -194,6 +194,7 @@ globalThis.fetch = async (url, opt) => {
 const source = readFileSync(dir + '/sidebar.js', 'utf8').replace(/^import .*;$/gm, '');
 const options = readFileSync(dir + '/config-options.js', 'utf8');
 const configScope = readFileSync(dir + '/config-scope.js', 'utf8');
+const instanceNote = readFileSync(dir + '/instance-note.js', 'utf8');
 const scope = 'instance';
 const schema = {properties: {execution_mode: {type: 'string', scope, enum: ['continuous', 'sync_chunk'], default: 'continuous'},
   camera_map: {type: 'object', scope, default:{}}, sync_chunk: {type:'object', scope},
@@ -202,7 +203,7 @@ if (probeScenario || clearCloudScenario) Object.assign(schema.properties, {
   provider: {type: 'string', enum: ['vla_cloud', 'mock']}, endpoint: {type: 'string'},
   api_key: {type: 'string', format: 'password'}, cloud_model_name: {type: 'string'}, timeout_ms: {type: 'integer'},
 });
-const src = [options, configScope, source].join('\n') + '\nexport function seed(value, shared) {_toolConfigs = {"actu:vla:v":value, "actu:vla":shared};}' +
+const src = [options, configScope, instanceNote, source].join('\n') + '\nexport function seed(value, shared) {_toolConfigs = {"actu:vla:v":value, "actu:vla":shared};}' +
   '\nconst isProjectRunning = () => false, ensureEdit = async () => true, isDisplayOnly = () => false;' +
   '\n//# sourceURL=sidebar-modal-under-test.js';
 const modal = await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
@@ -526,7 +527,8 @@ const reply = data => rpc({code: 200, data: [{type: 'text', text: JSON.stringify
 const source = readFileSync(dir + '/sidebar.js', 'utf8').replace(/^import .*;$/gm, '');
 const options = readFileSync(dir + '/config-options.js', 'utf8');
 const configScope = readFileSync(dir + '/config-scope.js', 'utf8');
-const src = [options, configScope, source].join('\n')
+const instanceNote = readFileSync(dir + '/instance-note.js', 'utf8');
+const src = [options, configScope, instanceNote, source].join('\n')
   + '\nexport function seed(configs, mcps) {_toolConfigs = configs; _sidebarMcps = mcps;}'
   + '\nconst isProjectRunning = () => false, ensureEdit = async () => true, isDisplayOnly = () => false;';
 const modal = await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
@@ -703,4 +705,3 @@ if (scenario.startsWith('camera-')) {
   }
 }
 """
-
