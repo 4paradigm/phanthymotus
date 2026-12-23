@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>RSI 演化控制台 · PhanthyMotus</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/rsi.css">
+  <link rel="icon" type="image/svg+xml" href="https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/embodied_logo.svg">
+</head>
+<body>
+<div class="rsi-shell">
+
+  <!-- ── Top Header & Guardrail Bar ──────────────────────────────────────── -->
+  <header class="rsi-topbar">
+    <div class="rsi-topbar-left">
+      <a class="rsi-back-link" href="/" title="返回画布">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+        <span>画布</span>
+      </a>
+      <span class="rsi-divider"></span>
+      <div class="rsi-brand">
+        <img class="rsi-logo" src="https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/embodied_logo.svg" alt="PhanthyMotus">
+        <div>
+          <div class="rsi-title">RSI 演化控制台</div>
+          <div class="rsi-subtitle">Driver 安全护栏 · 多模态记分板 · L3 求解器沙箱</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rsi-topbar-right">
+      <div class="rsi-status-pills" id="rsi-status-pills">
+        <span class="rsi-pill rsi-pill--muted" id="pill-guard">护栏检测中…</span>
+        <span class="rsi-pill rsi-pill--muted" id="pill-control">ActuCore</span>
+        <span class="rsi-pill rsi-pill--muted" id="pill-perception">Perception</span>
+      </div>
+      <button class="rsi-btn rsi-btn--ghost" id="btn-refresh" type="button" title="刷新状态与账本">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>刷新</span>
+      </button>
+      <button class="rsi-btn rsi-btn--danger" id="btn-open-clear" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>解除锁止 / 恢复</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ── Hard-Latch / Operator Pause Alert Banner ────────────────────────── -->
+  <div class="rsi-alert-banner hidden" id="rsi-alert-banner" role="alert">
+    <div class="rsi-alert-body">
+      <strong id="rsi-alert-title">安全护栏已触发暂停</strong>
+      <span id="rsi-alert-desc">请先现场确认机器人周边环境安全后再显式解除锁止。</span>
+    </div>
+    <button class="rsi-btn rsi-btn--danger-solid" id="btn-banner-clear" type="button">现场确认并解除</button>
+  </div>
+
+  <!-- ── Circuit-Breaker Budget Strip ────────────────────────────────────── -->
+  <section class="rsi-budget-strip" aria-label="演化熔断预算">
+    <div class="rsi-budget-label">无人值守熔断预算</div>
+    <div class="rsi-budget-chips" id="rsi-budget-chips">
+      <span class="rsi-chip">最大迭代 <b>—</b></span>
+      <span class="rsi-chip">墙钟上限 <b>—</b></span>
+      <span class="rsi-chip">连续安全中止 <b>—</b></span>
+      <span class="rsi-chip">连续无增益 <b>—</b></span>
+    </div>
+    <div class="rsi-budget-meta" id="rsi-last-updated">等待同步…</div>
+  </section>
+
+  <!-- ── Main Scrollable Content ─────────────────────────────────────────── -->
+  <main class="rsi-main">
+
+    <!-- Section 1: Multi-Mode Scorecard Matrix -->
+    <section class="rsi-panel">
+      <div class="rsi-panel-head">
+        <div>
+          <h2 class="rsi-panel-title">多模式记分板对比 (Scorecard)</h2>
+          <p class="rsi-panel-desc">同一任务下按执行模式与候选版本聚合真实指标；每个指标均附样本量 <code>n</code>，不以单次结果充当结论。</p>
+        </div>
+        <div class="rsi-filters">
+          <select class="rsi-select" id="filter-task" aria-label="按任务筛选">
+            <option value="">全部任务</option>
+          </select>
+          <div class="rsi-seg" id="filter-env" role="group" aria-label="环境筛选">
+            <button class="rsi-seg-btn active" data-env="" type="button">全部</button>
+            <button class="rsi-seg-btn" data-env="real" type="button">真机 Real</button>
+            <button class="rsi-seg-btn" data-env="sim" type="button">仿真 Sim</button>
+          </div>
+        </div>
+      </div>
+      <div class="rsi-scorecard-grid" id="rsi-scorecards">
+        <div class="rsi-empty">正在加载记分板…</div>
+      </div>
+    </section>
+
+    <!-- Section 2: Split Workspace — Episode Ledger + Solver Sandbox -->
+    <div class="rsi-split">
+
+      <!-- Left: Episode Ledger -->
+      <section class="rsi-panel rsi-panel--ledger">
+        <div class="rsi-panel-head">
+          <div>
+            <h2 class="rsi-panel-title">执行账本 (Episode Ledger)</h2>
+            <p class="rsi-panel-desc">点击任意回合查看多视角关键帧、碰撞护栏拦截证据与工具调用链。</p>
+          </div>
+          <div class="rsi-filters">
+            <select class="rsi-select" id="filter-mode" aria-label="按模式筛选">
+              <option value="">全部模式</option>
+              <option value="l3_solver">L3 求解器</option>
+              <option value="vla">L4 VLA</option>
+              <option value="rua">RUA</option>
+              <option value="deterministic_card">确定性卡片</option>
+            </select>
+            <select class="rsi-select" id="filter-outcome" aria-label="按结果筛选">
+              <option value="">全部结果</option>
+              <option value="pass">仅成功</option>
+              <option value="fail">仅失败</option>
+              <option value="abort">仅护栏拦截</option>
+            </select>
+          </div>
+        </div>
+        <div class="rsi-table-wrap">
+          <table class="rsi-table">
+            <thead>
+              <tr>
+                <th>回合 ID</th>
+                <th>模式 / 版本</th>
+                <th>结果与阶段</th>
+                <th class="num">耗时</th>
+                <th class="num">护栏拦截</th>
+                <th class="num">关键帧</th>
+              </tr>
+            </thead>
+            <tbody id="rsi-episodes-body">
+              <tr><td colspan="6" class="rsi-empty">正在加载执行记录…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Right: L3 Solver Version Manager -->
+      <section class="rsi-panel rsi-panel--solvers">
+        <div class="rsi-panel-head">
+          <div>
+            <h2 class="rsi-panel-title">L3 求解器沙箱管理</h2>
+            <p class="rsi-panel-desc">隔离进程校验、版本指针热切换、一键回滚及 PR Diff 导出。受护栏保护的真机激活强制要求挂载仿真闸门。</p>
+          </div>
+        </div>
+        <div class="rsi-solvers-list" id="rsi-solvers-list">
+          <div class="rsi-empty">正在扫描求解器仓库…</div>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<!-- ── Slide-Over Episode Detail Drawer ──────────────────────────────────── -->
+<div class="rsi-drawer-backdrop hidden" id="rsi-drawer-backdrop">
+  <aside class="rsi-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="rsi-drawer-head">
+      <div>
+        <div class="rsi-drawer-eyebrow" id="drawer-eyebrow">EPISODE</div>
+        <h3 class="rsi-drawer-title" id="drawer-title">—</h3>
+      </div>
+      <button class="rsi-icon-btn" id="btn-drawer-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="rsi-drawer-body" id="rsi-drawer-body"></div>
+  </aside>
+</div>
+
+<!-- ── Keyframe Lightbox ─────────────────────────────────────────────────── -->
+<div class="rsi-modal-backdrop hidden" id="rsi-lightbox">
+  <div class="rsi-lightbox-card">
+    <div class="rsi-modal-head">
+      <span class="rsi-modal-title" id="lightbox-caption">关键帧</span>
+      <button class="rsi-icon-btn" id="btn-lightbox-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="rsi-lightbox-stage">
+      <img id="lightbox-img" alt="Episode keyframe">
+    </div>
+  </div>
+</div>
+
+<!-- ── Explicit Clear Latch Safety Modal ─────────────────────────────────── -->
+<div class="rsi-modal-backdrop hidden" id="rsi-clear-modal">
+  <div class="rsi-modal" role="dialog" aria-modal="true" aria-labelledby="clear-modal-title">
+    <div class="rsi-modal-head">
+      <span class="rsi-modal-title" id="clear-modal-title">现场安全确认 · 解除锁止</span>
+      <button class="rsi-icon-btn" id="btn-clear-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="rsi-modal-body">
+      <p class="rsi-modal-lead">此操作将向驱动 <code>safety_guard</code> 发送 <code>clear_latch(confirm_scene_safe=true)</code> 并解除 RSI 操作员暂停态。仅在物理现场已完全复位后执行。</p>
+      <ul class="rsi-checklist">
+        <li>机器人双臂及头部已完全停止，无未完成运动指令；</li>
+        <li>若此前处于 <code>manual_unload_required</code>，已手动接住并卸载手持水瓶；</li>
+        <li>工作区台面与大理石台沿无人员手部或未登记异物入侵。</li>
+      </ul>
+      <label class="rsi-confirm-check">
+        <input type="checkbox" id="clear-confirm-checkbox">
+        <span>我已亲自核实现场安全，确认解除锁止（<code>confirm_scene_safe = true</code>）</span>
+      </label>
+      <div class="rsi-modal-error hidden" id="clear-modal-error"></div>
+    </div>
+    <div class="rsi-modal-foot">
+      <button class="rsi-btn rsi-btn--ghost" id="btn-clear-cancel" type="button">取消</button>
+      <button class="rsi-btn rsi-btn--danger-solid" id="btn-clear-submit" type="button" disabled>确认解除锁止</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Export PR Diff Modal ──────────────────────────────────────────────── -->
+<div class="rsi-modal-backdrop hidden" id="rsi-diff-modal">
+  <div class="rsi-modal rsi-modal--wide" role="dialog" aria-modal="true" aria-labelledby="diff-modal-title">
+    <div class="rsi-modal-head">
+      <span class="rsi-modal-title" id="diff-modal-title">导出 PR Diff</span>
+      <div class="rsi-modal-actions">
+        <button class="rsi-btn rsi-btn--ghost" id="btn-diff-copy" type="button">复制 Diff</button>
+        <button class="rsi-icon-btn" id="btn-diff-close" type="button" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div class="rsi-modal-body rsi-diff-body">
+      <div class="rsi-diff-files" id="diff-files-list"></div>
+      <pre class="rsi-diff-pre" id="diff-code"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="rsi-toast hidden" id="rsi-toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="/js/rsi.js"></script>
+</body>
+</html>
