@@ -11,6 +11,11 @@ from typing import Awaitable, Callable, Literal, Protocol, Sequence
 from .ledger import Episode, EpisodeLedger, Scorecard, scorecard
 from .resetter import HybridResetter, OPERATOR_ASSIST_REQUIRED, READY_FOR_NEXT
 
+DEFAULT_BUDGETS = {
+    "max_iterations": 10, "max_wall_clock_s": 14400,
+    "max_consecutive_safety_aborts": 3, "max_consecutive_no_gain": 3,
+}
+
 
 class Operator(str, Enum):
     # Declaration order is increasing cost, not a preference learned by the LLM.
@@ -87,8 +92,10 @@ class RSILoopOrchestrator:
                  gate: Callable[[Candidate], Awaitable[GateResult]], loader: HotLoader,
                  env: Literal["real", "sim"] = "sim", resetter: HybridResetter | None = None,
                  emit: Callable[[dict], None] | None = None, batch_size: int = 1,
-                 max_iterations: int = 10, max_wall_clock_s: float = 14400,
-                 max_consecutive_safety_aborts: int = 3, max_consecutive_no_gain: int = 3):
+                 max_iterations: int = DEFAULT_BUDGETS["max_iterations"],
+                 max_wall_clock_s: float = DEFAULT_BUDGETS["max_wall_clock_s"],
+                 max_consecutive_safety_aborts: int = DEFAULT_BUDGETS["max_consecutive_safety_aborts"],
+                 max_consecutive_no_gain: int = DEFAULT_BUDGETS["max_consecutive_no_gain"]):
         if env not in ("real", "sim") or (env == "real" and resetter is None):
             raise ValueError("real evaluation requires a resetter")
         counts = (batch_size, max_iterations, max_consecutive_safety_aborts, max_consecutive_no_gain)
@@ -100,6 +107,21 @@ class RSILoopOrchestrator:
         self.batch_size, self.max_iterations, self.max_wall_clock_s = batch_size, max_iterations, max_wall_clock_s
         self.abort_limit, self.no_gain_limit = max_consecutive_safety_aborts, max_consecutive_no_gain
         self._running = self._paused = False
+        # Operator RPCs can yield while the loop is idle. Block startup until they finish.
+        self.operator_lock = asyncio.Lock()
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    @property
+    def paused(self) -> bool:
+        return self._paused or bool(self.resetter and self.resetter.paused)
+
+    @property
+    def budgets(self) -> dict:
+        return {"max_iterations": self.max_iterations, "max_wall_clock_s": self.max_wall_clock_s,
+                "max_consecutive_safety_aborts": self.abort_limit, "max_consecutive_no_gain": self.no_gain_limit}
 
     def _record(self, event: str, **details) -> None:
         entry = {"event": event, "iteration": self.iteration, **details}
@@ -206,9 +228,11 @@ class RSILoopOrchestrator:
             self.resetter.paused = False
 
     async def run(self) -> LoopReport:
+        if self.operator_lock.locked():
+            raise RuntimeError("RSI operator action in progress")
         if self._running:
             raise RuntimeError("RSI loop already running")
-        if self._paused or (self.resetter and self.resetter.paused):
+        if self.paused:
             raise RuntimeError("operator assistance required before restarting")
         self._running = True
         self.seen: set[str] = set()

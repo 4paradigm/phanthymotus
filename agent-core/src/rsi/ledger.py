@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -18,10 +19,14 @@ class CandidateVersion(TypedDict, total=False):
     l4_model: str
 
 
-class TraceCall(TypedDict):
+class _DecisionTiming(TypedDict, total=False):
+    decision_latency_ms: float
+
+
+class TraceCall(_DecisionTiming):
     kind: Literal["tool", "decision"]
     name: str
-    latency_ms: float
+    latency_ms: float | None
     error: str | None
 
 
@@ -114,6 +119,81 @@ def _unpack(data: dict) -> Episode:
     return Episode(**{**data, "verdict": Verdict(**data["verdict"])})
 
 
+def _rua_trace(db: sqlite3.Connection, cid: str) -> tuple[list[TraceCall], Telemetry, str | None]:
+    """PR #1014: assistant tool_use, followed by a user tool_result (not model output)."""
+    calls, pending = [], {}
+    telemetry: Telemetry = {"safety_aborts": []}
+    verified = None
+    rows = db.execute("""SELECT role, blocks_json, elapsed_s FROM messages
+                         WHERE conversation_id=? ORDER BY seq""", (cid,))
+    for role, raw, elapsed in rows:
+        for block in json.loads(raw):
+            if role == "assistant" and block.get("type") == "tool_use":
+                if block["id"] in pending:
+                    raise ValueError("duplicate RUA tool request")
+                call: TraceCall = {"kind": "tool", "name": block["name"], "latency_ms": None,
+                                   "error": "missing_receipt"}
+                if elapsed is not None:
+                    call["decision_latency_ms"] = elapsed * 1000
+                calls.append(call)
+                pending[block["id"]] = call
+            elif role == "user" and block.get("type") == "tool_result":
+                call = pending.pop(block["tool_use_id"], None)
+                if call is None or block.get("tool_name", call["name"]) != call["name"]:
+                    raise ValueError("unmatched RUA tool receipt")
+                result = block.get("result") or {}
+                seconds = block.get("elapsed_s")
+                if seconds is None:
+                    seconds = elapsed
+                call["latency_ms"] = None if seconds is None else seconds * 1000
+                verification = block.get("verification") or {}
+                if "verification" in block:
+                    reason = verification.get("reason")
+                    verified = verification.get("status") if isinstance(reason, str) and reason.strip() else "unknown"
+                failed = (block.get("is_error") or result.get("status") not in ("ok", "completed")
+                          or verification.get("status") == "failed" or result.get("failure_reason")
+                          or result.get("settled") is False or result.get("target_reached") is False
+                          or result.get("clipped"))
+                call["error"] = (result.get("code") or result.get("message") or verification.get("reason")
+                                 or result.get("status") or "tool_error") if failed else None
+                data = result.get("data")
+                if isinstance(data, dict):
+                    telemetry["safety_aborts"].extend(data.get("safety_aborts", []))
+                    if data.get("hard_latch") is True:
+                        telemetry["hard_latch"] = True
+    return calls, telemetry, verified
+
+
+def _rua_episodes(db: sqlite3.Connection, tables: set[str], task_id: str | None, env: str):
+    rows = db.execute("""SELECT id, title, status, last_error, created_at, updated_at FROM conversations
+                         WHERE status NOT IN ('running', 'stopping', 'waiting_confirm') ORDER BY created_at""")
+    for cid, title, status, error, start, end in rows:
+        calls, telemetry, verified = _rua_trace(db, cid)
+        # An idle conversation is not evidence of a successful physical transfer.
+        failure = None
+        if hard_latch(telemetry):
+            failure = "hard_latch"
+        elif telemetry["safety_aborts"]:
+            failure = "safety_abort"
+        elif error or status == "error":
+            failure = "rua_error"
+        elif any(c["error"] for c in calls):
+            failure = "tool_error"
+        elif status != "idle" or verified != "verified":
+            failure = "unverified"
+        evidence = {"conversation_id": cid, "status": status, "last_error": error,
+                    "action_verification": verified}
+        if "observations" in tables:
+            # bytes is a length, not a blob. Camera files are outside the database.
+            evidence["observations"] = [dict(obs_id=oid, camera=camera, width=w, height=h, bytes=size)
+                for oid, camera, w, h, size in db.execute("""SELECT obs_id,camera,width,height,bytes
+                    FROM observations WHERE conversation_id=? ORDER BY created_at""", (cid,))]
+        verdict = Verdict(failure is None, calls[-1]["name"] if calls else "", failure,
+                          end - start, judge_evidence=evidence)
+        yield Episode(f"rua:{cid}", task_id or title or cid, str(cid), "rua", {}, env, start, end,
+                      telemetry, verdict, calls)
+
+
 class EpisodeLedger:
     def __init__(self, data_dir: str | Path | None = None):
         if data_dir is None:
@@ -158,12 +238,8 @@ class EpisodeLedger:
                 with path.open("xb") as f:
                     f.write(data)
             e.keyframes[label] = {"path": str(path.relative_to(self.root)), "sha256": digest}
-        for ref in e.keyframes.values():
-            path = self.root / ref["path"]
-            if (path.parent != folder or Path(ref["path"]).is_absolute() or path.is_symlink()
-                    or not path.is_file() or path.name != ref["sha256"]
-                    or sha256(path.read_bytes()).hexdigest() != path.name):
-                raise ValueError("unsafe or corrupt keyframe")
+        for label in e.keyframes:
+            self.keyframe(e, label)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO episodes VALUES (?,?,?,?,?,?,?)",
                             (e.episode_id, e.task_id, e.iteration_id, e.env, e.started_at,
@@ -173,12 +249,28 @@ class EpisodeLedger:
         row = self.db.execute("SELECT payload FROM episodes WHERE episode_id=?", (episode_id,)).fetchone()
         return _unpack(json.loads(row[0])) if row else None
 
-    def recent(self, task_id: str, iteration_id: str | None = None, *,
-               env: str | None = None, limit: int = 100) -> list[Episode]:
-        rows = self.db.execute("""SELECT payload FROM episodes WHERE task_id=?
+    def keyframe(self, episode: Episode, label: str) -> bytes:
+        """Reconstruct the sole permitted path; never open a path supplied by the client."""
+        ref = episode.keyframes[label]
+        digest = ref["sha256"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("invalid keyframe digest")
+        path = self.root / "keyframes" / sha256(episode.episode_id.encode()).hexdigest() / digest
+        if (ref["path"] != str(path.relative_to(self.root)) or path.resolve() != path
+                or not path.is_file()):
+            raise ValueError("unsafe or missing keyframe")
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != digest:
+            raise ValueError("corrupt keyframe")
+        return data
+
+    def recent(self, task_id: str | None = None, iteration_id: str | None = None, *,
+               env: str | None = None, mode: str | None = None, limit: int = 100) -> list[Episode]:
+        rows = self.db.execute("""SELECT payload FROM episodes WHERE (? IS NULL OR task_id=?)
             AND (? IS NULL OR iteration_id=?) AND (? IS NULL OR env=?)
+            AND (? IS NULL OR json_extract(payload, '$.mode')=?)
             ORDER BY started_at DESC, rowid DESC LIMIT ?""",
-            (task_id, iteration_id, iteration_id, env, env, limit))
+            (task_id, task_id, iteration_id, iteration_id, env, env, mode, mode, limit))
         return [_unpack(json.loads(data)) for data, in rows]
 
     def delete(self, episode_id: str) -> None:
@@ -186,13 +278,26 @@ class EpisodeLedger:
         with self.db:
             self.db.execute("DELETE FROM episodes WHERE episode_id=?", (episode_id,))
 
-    def import_rua(self, source: sqlite3.Connection | Iterable[Mapping]) -> int:
-        """Read rua_episodes(summary_json) or an iterable of decoded MotionTrace summaries.
+    def import_rua(self, source: str | Path | sqlite3.Connection | Iterable[Mapping], *,
+                   task_id: str | None = None, env: Literal["real", "sim"] = "real") -> int:
+        """Read native agent.db, rua_episodes(summary_json), or MotionTrace summaries.
 
         A summary supplies Episode metadata + verdict, with ordered calls and telemetry
         either directly or under motion_trace. Never follow external artifact paths.
         """
+        if isinstance(source, (str, Path)):
+            with closing(sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                return self.import_rua(db, task_id=task_id, env=env)
         if isinstance(source, sqlite3.Connection):
+            tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "rua_episodes" not in tables:
+                if not {"conversations", "messages"} <= tables:
+                    raise ValueError("unknown RUA database schema")
+                count = 0
+                for episode in _rua_episodes(source, tables, task_id, env):
+                    self.save(episode)
+                    count += 1
+                return count
             rows = source.execute("SELECT summary_json FROM rua_episodes")
             source = (json.loads(raw) for raw, in rows)
         count = 0
