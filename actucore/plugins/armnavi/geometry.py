@@ -254,6 +254,21 @@ def compute_approach_direction(
             return unit_vector(c * horiz + np.array([0.0, 0.0, -s], dtype=np.float64))
         return horiz
 
+    if mode == "lateral":
+        # Palm-normal outer-lateral approach for side-opening hands (dexterous hands /
+        # lateral grippers): default 75 deg outer-front oblique from the active arm's
+        # side (+X forward, inward toward -Y on left arm / +Y on right arm), keeping
+        # shoulder_roll/yaw/wrist near-neutral through both standoff and full insert.
+        if custom_dir is not None and len(custom_dir) == 3 and is_finite_seq(custom_dir):
+            horiz = unit_vector([float(custom_dir[0]), float(custom_dir[1]), 0.0], fallback=(0.258819, -0.9659258, 0.0))
+        else:
+            side_sign = 1.0 if float(shoulder_origin_base[1]) >= -1e-6 else -1.0
+            horiz = np.array([0.25881904510252074, -0.9659258262890683 * side_sign, 0.0], dtype=np.float64)
+        if abs(approach_tilt_rad) > 1e-6:
+            c, s = math.cos(approach_tilt_rad), math.sin(approach_tilt_rad)
+            return unit_vector(c * horiz + np.array([0.0, 0.0, -s], dtype=np.float64))
+        return horiz
+
     if mode == "direct":
         return unit_vector(target - current, fallback=(1.0, 0.0, 0.0))
 
@@ -294,7 +309,7 @@ def build_approach_rotation(
     world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     # Non-vertical approach (side / front / tilted): keep +Y_tcp upright so a
     # dexterous hand or side-mounted gripper never flips upside-down.
-    if abs(float(np.dot(z, world_up))) < 0.92 and approach_mode in ("side", "front", "direct", "custom"):
+    if abs(float(np.dot(z, world_up))) < 0.92 and approach_mode in ("side", "lateral", "front", "direct", "custom"):
         y_proj = world_up - float(np.dot(world_up, z)) * z
         y = y_proj / float(np.linalg.norm(y_proj))
         x = np.cross(y, z)

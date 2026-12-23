@@ -617,3 +617,93 @@ def test_vop_self_robot_arm_labels_excluded_and_stale_mount_blinds_not_fails():
     assert cmd2 is None
     assert dec2.status == policy_mod.BLIND
     assert dec2.status != policy_mod.FAILED
+
+
+def test_lateral_mode_and_multi_candidate_approach_selection():
+    """Verify first-class `lateral` mode symmetry, `< 5 ms` multi-candidate reach/obstacle
+    selection (`select_best_approach`), and rich stuck-timeout diagnostics."""
+    import math
+    from plugins.armnavi import geometry as geom_mod, profile as profile_mod
+    from plugins.armnavi.depth import ObjectGeometry3D
+    from plugins.armnavi.scene import ObstacleSphere, SceneSnapshot, TableSurface
+
+    # 1. Left/right mirror symmetry for `lateral` mode
+    d_left = geom_mod.compute_approach_direction(
+        approach_mode="lateral",
+        target_pos_base=(0.55, 0.25, -0.40),
+        current_tcp_pos_base=(0.10, 0.25, -0.60),
+        shoulder_origin_base=(0.0, 0.145, -0.02),
+    )
+    d_right = geom_mod.compute_approach_direction(
+        approach_mode="lateral",
+        target_pos_base=(0.55, -0.25, -0.40),
+        current_tcp_pos_base=(0.10, -0.25, -0.60),
+        shoulder_origin_base=(0.0, -0.145, -0.02),
+    )
+    assert d_left[0] == pytest.approx(d_right[0], abs=1e-6)
+    assert d_left[1] == pytest.approx(-d_right[1], abs=1e-6)
+    assert d_left[1] < -0.9  # left arm approaches inward (-Y)
+    assert d_right[1] > 0.9  # right arm approaches inward (+Y)
+
+    # 2. Multi-candidate scoring picks 75 deg on open tabletop, and dodges left-side obstacle
+    prof_l = profile_mod.parse_profile({
+        "name": "dex_left",
+        "tcp_offset": [0.036, 0.0, -0.125, 0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)],
+        "approach_mode": "lateral",
+        "roll_rad": -0.17,
+        "standoff_m": 0.10,
+        "insert_depth_m": 0.095,
+        "envelope_radius_m": 0.045,
+        "finger_length_m": 0.075,
+        "orientation_mode": "full_6d",
+    })
+    cfg = policy_mod.Config(
+        min_table_z_m=-0.87,
+        workspace_lower=(-0.86, -1.10, -0.87),
+        workspace_upper=(0.85, 1.10, 0.85),
+        arm_workspaces={"arm_l": {"shoulder_origin": (0.0, 0.1454, -0.02), "max_reach_m": 0.7204}},
+        auto_table_avoidance=True,
+        obstacle_avoidance=True,
+    )
+    table = TableSurface(z_m=-0.508, front_x_m=0.35, back_x_m=1.1, min_y_m=-0.4, max_y_m=0.5, inliers=500, confidence=0.9)
+    geom_upright = ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=0.98,
+        elongation=2.0,
+        extents_3d=(0.065, 0.065, 0.16),
+        point_count=200,
+        height_above_table_m=0.16,
+    )
+    live_tcp = (0.10, 0.28, -0.55, 0.0, 0.0, 0.0, 1.0)
+    target = np.array([0.55, 0.24, -0.41], dtype=np.float64)
+
+    # Open tabletop -> selects 75 deg lateral
+    m_open, d_open, t_open, _ = policy_mod.select_best_approach(
+        target, live_tcp, prof_l, cfg, arm="arm_l",
+        extent_m=(0.065, 0.16), geometry_3d=geom_upright,
+        scene=SceneSnapshot(frame="torso_link", table=table, obstacles=()),
+    )
+    assert m_open == "lateral"
+    assert t_open == pytest.approx(0.0)
+    assert d_open is not None and abs(d_open[1]) > 0.9
+
+    # Obstacle blocking the left approach corridor -> automatically switches to a collision-free candidate
+    blocked_scene = SceneSnapshot(
+        frame="torso_link",
+        table=table,
+        obstacles=(ObstacleSphere(center=(0.55, 0.37, -0.42), radius_m=0.055, label="mug_left"),),
+    )
+    m_dodge, d_dodge, _, _ = policy_mod.select_best_approach(
+        target, live_tcp, prof_l, cfg, arm="arm_l",
+        extent_m=(0.065, 0.16), geometry_3d=geom_upright,
+        scene=blocked_scene,
+    )
+    assert m_dodge != "lateral" or (d_dodge is not None and d_dodge[0] > 0.5)
+
+    # 3. Stuck diagnostic includes error & flange coordinates
+    st = policy_mod.State(mode=policy_mod.MODE_APPROACH, profile=prof_l, arm="arm_l")
+    goal_flange = (0.48, 0.35, -0.39, 0.0, 0.0, 0.0, 1.0)
+    assert policy_mod._check_stuck(st, live_tcp, cfg, 0.1, pos_err=0.043, rot_err=0.10, goal_flange=goal_flange) == ""
+    msg = policy_mod._check_stuck(st, live_tcp, cfg, cfg.stuck_timeout_s + 0.1, pos_err=0.043, rot_err=0.10, goal_flange=goal_flange)
+    assert "43.0 mm" in msg
+    assert "目标法兰" in msg

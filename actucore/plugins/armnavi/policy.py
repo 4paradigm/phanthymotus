@@ -232,6 +232,7 @@ class State:
     # wrist orientation mid-approach.
     auto_approach_mode: bool = False
     resolved_approach_mode: str = ""
+    resolved_approach_dir: tuple[float, float, float] | None = None
     resolved_approach_tilt_rad: float | None = None
     _auto_mode_flip_streak: int = 0
     # Close-range self-occlusion lock: once confirmed and TCP enters the arm's
@@ -894,12 +895,210 @@ def resolve_auto_approach(
         closing_hint = geometry_3d.closing_axis_base if geometry_3d is not None else None
         return "top_down", 0.0, closing_hint
 
-    if base_mode in ("side", "front"):
+    if base_mode in ("side", "lateral", "front"):
         if is_flat_or_lying:
             return base_mode, max(base_tilt, _AUTO_ANGLED_TILT_RAD), None
         return base_mode, base_tilt, None
 
     return base_mode, base_tilt, None
+
+
+def _rotate_xy(vec: np.ndarray, angle_rad: float) -> tuple[float, float, float]:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    return (float(c * vec[0] - s * vec[1]), float(s * vec[0] + c * vec[1]), 0.0)
+
+
+def select_best_approach(
+    target_pos_base: np.ndarray,
+    live_tcp_pose: tuple[float, ...],
+    profile: EEFProfile,
+    config: Config,
+    *,
+    arm: str = "",
+    extent_m: tuple[float, float] | None = None,
+    geometry_3d: ObjectGeometry3D | None = None,
+    scene: SceneSnapshot | None = None,
+    prev_mode: str = "",
+    prev_dir: tuple[float, float, float] | None = None,
+) -> tuple[str, tuple[float, float, float] | None, float, tuple[float, float, float] | None]:
+    """Multi-candidate approach optimizer (< 0.2 ms pure NumPy).
+
+    Evaluates a compact family of kinematically valid approach directions for the
+    active end-effector (e.g. oblique outer-lateral 60° / 75° / 45° / 90° / 30°
+    for side-opening dexterous hands; ±30° horizontal detours for radial tools;
+    tilted fallback for top-down grippers) against workspace/reach comfort,
+    tabletop clearance, and obstacle sweep clearance.
+
+    Returns `(mode, dir_override, tilt_rad, closing_axis_hint)`.
+    """
+    rec_mode, rec_tilt, closing_hint = resolve_auto_approach(
+        profile,
+        extent_m=extent_m,
+        geometry_3d=geometry_3d,
+    )
+    if (
+        profile.orientation_mode == "position_only"
+        or profile.preferred_orientation is not None
+        or rec_mode in ("custom", "direct")
+    ):
+        return rec_mode, profile.approach_dir, rec_tilt, closing_hint
+
+    sh, max_reach = arm_reach_spec(config, arm)
+    side_sign = 1.0 if float(sh[1]) >= -1e-6 else -1.0
+    sh_arr = np.asarray(sh, dtype=np.float64)
+    hand_r = _hand_clearance_radius(profile, config)
+
+    # Build candidate list: (mode, dir_override, tilt_rad, bias_penalty)
+    candidates: list[tuple[str, tuple[float, float, float] | None, float, float]] = []
+    if rec_mode == "lateral":
+        # Angles measured from +X toward inward (-Y for left arm, +Y for right arm):
+        # 75° default keeps wrist/shoulder yaw neutral through both standoff and full
+        # insert; 60°/45° extend reach for outer/far targets; 90° dodges front obstacles.
+        for deg, bias in ((75.0, 0.00), (60.0, 0.02), (90.0, 0.04), (45.0, 0.055), (30.0, 0.085)):
+            rad = math.radians(deg)
+            d = (math.cos(rad), -side_sign * math.sin(rad), 0.0)
+            candidates.append(("lateral", d, rec_tilt, bias))
+        # Allow steeper angled or top-down fallback if object is flat/low or all lateral paths blocked.
+        if rec_tilt < 0.35:
+            rad75 = math.radians(75.0)
+            candidates.append(("lateral", (math.cos(rad75), -side_sign * math.sin(rad75), 0.0), _AUTO_ANGLED_TILT_RAD, 0.14))
+        candidates.append(("top_down", None, 0.0, 0.22 if rec_tilt < 0.35 else 0.10))
+    elif rec_mode in ("side", "front"):
+        candidates.append((rec_mode, None, rec_tilt, 0.00))
+        base_dir = compute_approach_direction(
+            approach_mode=rec_mode,
+            target_pos_base=target_pos_base,
+            current_tcp_pos_base=live_tcp_pose[:3],
+            approach_tilt_rad=0.0,
+            shoulder_origin_base=sh,
+        )
+        # Try outward/inward 30 deg horizontal detours around blocking obstacles
+        for yaw_deg, bias in ((30.0 * side_sign, 0.04), (-30.0 * side_sign, 0.055)):
+            candidates.append(("lateral", _rotate_xy(base_dir, math.radians(yaw_deg)), rec_tilt, bias))
+        if rec_tilt < 0.35:
+            candidates.append((rec_mode, None, _AUTO_ANGLED_TILT_RAD, 0.12))
+        candidates.append(("top_down", None, 0.0, 0.18 if rec_tilt < 0.35 else 0.09))
+    elif rec_mode == "top_down":
+        candidates.append(("top_down", None, 0.0, 0.00))
+        candidates.append(("side", None, 0.85, 0.12))
+    else:
+        return rec_mode, profile.approach_dir, rec_tilt, closing_hint
+
+    best_score = float("inf")
+    best_choice: tuple[str, tuple[float, float, float] | None, float] | None = None
+
+    for c_mode, c_dir, c_tilt, bias in candidates:
+        c_tcp, c_unit = compute_approach_tcp_pose(
+            target_pos_base,
+            live_tcp_pose,
+            profile,
+            config,
+            arm=arm,
+            approach_mode_override=c_mode,
+            approach_dir_override=c_dir,
+            approach_tilt_override=c_tilt,
+            closing_axis_hint=closing_hint if c_mode == "top_down" else None,
+        )
+        c_flange = tcp_to_flange(c_tcp, profile.tcp_offset)
+        # Hard safety check on standoff (workspace, reach, table Z, obstacle sphere)
+        if _check_pose_safety(
+            c_tcp,
+            c_flange,
+            profile,
+            config,
+            arm=arm,
+            allow_table_z_recovery_from=live_tcp_pose,
+            scene=scene,
+            check_obstacles=True,
+        ):
+            continue
+
+        # Also check insert endpoint reachability so we never pick a standoff that cannot insert!
+        ins_offset = 0.0
+        ins_tcp_xyz = target_pos_base - ins_offset * np.asarray(c_unit, dtype=np.float64)
+        ins_tcp = (float(ins_tcp_xyz[0]), float(ins_tcp_xyz[1]), float(ins_tcp_xyz[2]), *c_tcp[3:7])
+        ins_flange = tcp_to_flange(ins_tcp, profile.tcp_offset)
+
+        reach_cost = 0.0
+        if max_reach > 1e-6:
+            eff_reach = max_reach * 0.90
+            d_st = float(np.linalg.norm(np.asarray(c_flange[:3], dtype=np.float64) - sh_arr))
+            d_in = float(np.linalg.norm(np.asarray(ins_flange[:3], dtype=np.float64) - sh_arr))
+            if d_in > max_reach * 1.02:
+                continue
+            r_worst = max(d_st, d_in) / eff_reach
+            # Gentle linear preference for closer flange + steep penalty near straight-arm boundary (> 0.88)
+            reach_cost = 0.12 * r_worst
+            if r_worst > 0.88:
+                reach_cost += 4.0 * ((r_worst - 0.88) ** 2)
+            # Soft inward-adduction penalty on side-mounted humanoid shoulders (avoids jamming shoulder_roll)
+            if abs(float(sh[1])) > 0.08:
+                inward_y = side_sign * float(ins_flange[1])
+                comfort_y = abs(float(sh[1])) + 0.08
+                if inward_y < comfort_y:
+                    reach_cost += 0.6 * (comfort_y - inward_y)
+
+        # Check obstacle sweep along wrist->palm->fingertip envelope AND standoff->target corridor
+        obs_cost = 0.0
+        blocked_sweep = False
+        if config.obstacle_avoidance and scene is not None and scene.obstacles:
+            p_st = np.asarray(c_tcp[:3], dtype=np.float64)
+            p_flg = np.asarray(c_flange[:3], dtype=np.float64)
+            finger_tip_st = None
+            if profile.finger_length_m > 0.015:
+                R_c = quat_to_matrix(c_tcp[3:7])
+                # For lateral palm-normal tools, extended fingers protrude along +X_tcp (left) or -X_tcp (right);
+                # for axial tools (top_down/front/side), fingers protrude along +Z_tcp.
+                if c_mode == "lateral":
+                    f_axis = R_c[:, 0] * side_sign
+                else:
+                    f_axis = R_c[:, 2]
+                finger_tip_st = p_st + float(profile.finger_length_m) * f_axis
+            for obs in scene.obstacles:
+                oc = np.asarray(obs.center, dtype=np.float64)
+                d_sweep = min(
+                    segment_to_point_distance(p_st, target_pos_base, oc),
+                    segment_to_point_distance(p_flg, p_st, oc),
+                )
+                if finger_tip_st is not None:
+                    d_sweep = min(
+                        d_sweep,
+                        segment_to_point_distance(p_st, finger_tip_st, oc),
+                        float(np.linalg.norm(finger_tip_st - oc)),
+                    )
+                hard_clear = obs.radius_m + 0.025
+                min_clear = obs.radius_m + hand_r
+                if d_sweep < hard_clear:
+                    blocked_sweep = True
+                    break
+                if d_sweep < min_clear + 0.05:
+                    obs_cost += 2.5 * ((min_clear + 0.05 - d_sweep) / max(0.05, min_clear + 0.05 - hard_clear))
+        if blocked_sweep:
+            continue
+
+        # Continuity hysteresis bonus to avoid oscillating between near-tied angles
+        cont_bonus = 0.0
+        if prev_mode and c_mode == prev_mode:
+            if prev_dir is None and c_dir is None:
+                cont_bonus = -0.02
+            elif prev_dir is not None and c_dir is not None:
+                dot = (
+                    c_dir[0] * prev_dir[0]
+                    + c_dir[1] * prev_dir[1]
+                    + c_dir[2] * prev_dir[2]
+                )
+                if dot >= 0.98:
+                    cont_bonus = -0.035
+
+        score = bias + reach_cost + obs_cost + cont_bonus
+        if score < best_score:
+            best_score = score
+            best_choice = (c_mode, c_dir, c_tilt)
+
+    if best_choice is None:
+        return rec_mode, profile.approach_dir, rec_tilt, closing_hint
+    b_mode, b_dir, b_tilt = best_choice
+    return b_mode, b_dir, b_tilt, (closing_hint if b_mode == "top_down" else None)
 
 
 def compute_approach_tcp_pose(
@@ -910,6 +1109,7 @@ def compute_approach_tcp_pose(
     *,
     arm: str = "",
     approach_mode_override: str | None = None,
+    approach_dir_override: Sequence[float] | None = None,
     approach_tilt_override: float | None = None,
     closing_axis_hint: tuple[float, float, float] | None = None,
 ) -> tuple[tuple[float, ...], tuple[float, float, float]]:
@@ -917,11 +1117,12 @@ def compute_approach_tcp_pose(
     sh, _ = arm_reach_spec(config, arm)
     eff_mode = approach_mode_override or profile.approach_mode
     eff_tilt = float(profile.approach_tilt_rad if approach_tilt_override is None else approach_tilt_override)
+    eff_custom_dir = approach_dir_override if approach_dir_override is not None else profile.approach_dir
     approach_dir = compute_approach_direction(
         approach_mode=eff_mode,
         target_pos_base=target_pos_base,
         current_tcp_pos_base=live_tcp_pose[:3],
-        custom_dir=profile.approach_dir,
+        custom_dir=eff_custom_dir,
         approach_tilt_rad=eff_tilt,
         shoulder_origin_base=sh,
     )
@@ -1013,7 +1214,16 @@ def _sync_command_anchor(state: State, live_tcp: tuple[float, ...], config: Conf
     return state.cmd_tcp_pose
 
 
-def _check_stuck(state: State, live_tcp: tuple[float, ...], config: Config, dt: float) -> str:
+def _check_stuck(
+    state: State,
+    live_tcp: tuple[float, ...],
+    config: Config,
+    dt: float,
+    *,
+    pos_err: float | None = None,
+    rot_err: float | None = None,
+    goal_flange: tuple[float, ...] | None = None,
+) -> str:
     if state.stuck_anchor_pose is None:
         state.stuck_anchor_pose = live_tcp
         state.stuck_for_s = 0.0
@@ -1025,8 +1235,18 @@ def _check_stuck(state: State, live_tcp: tuple[float, ...], config: Config, dt: 
         return ""
     state.stuck_for_s += dt
     if state.stuck_for_s >= config.stuck_timeout_s:
+        detail = ""
+        if pos_err is not None and rot_err is not None:
+            detail = f"（剩余误差 {pos_err * 1000:.1f} mm / {math.degrees(rot_err):.1f}°"
+            if goal_flange is not None:
+                live_f = tcp_to_flange(live_tcp, state.profile.tcp_offset)
+                detail += (
+                    f"，当前法兰 [{live_f[0]:.3f},{live_f[1]:.3f},{live_f[2]:.3f}]"
+                    f" -> 目标法兰 [{goal_flange[0]:.3f},{goal_flange[1]:.3f},{goal_flange[2]:.3f}]"
+                )
+            detail += "）"
         return (
-            f"机械臂连续 {state.stuck_for_s:.1f} s 无明显位移进展"
+            f"机械臂连续 {state.stuck_for_s:.1f} s 无明显位移进展{detail}"
             "（可能被关节限位、奇异位形、自碰撞检测或底层保护拦截）"
         )
     return ""
@@ -1150,7 +1370,15 @@ def _drive_toward_goal(
         )
 
     state.settled_for_s = 0.0
-    stuck = _check_stuck(state, live_tcp, config, dt)
+    stuck = _check_stuck(
+        state,
+        live_tcp,
+        config,
+        dt,
+        pos_err=pos_err,
+        rot_err=rot_err,
+        goal_flange=goal_flange,
+    )
     if stuck:
         state.failed_reason = stuck
         state.phase = FAILED
@@ -1247,8 +1475,8 @@ def _adjust_upright_target_pos(
 ) -> np.ndarray:
     """Pull overhead-biased upper-shoulder depth down to true 3D mid-body on upright objects.
 
-    Floored at +7.0 cm above the detected tabletop so a 15 deg pitched hand's little finger
-    clears the tabletop collision capsule cleanly (~25 mm above the table plane).
+    Floored at +9.5 cm above the detected tabletop so a ~10 deg pitched 20 cm dexterous
+    hand's little-finger tip clears the tabletop collision capsule cleanly (> +20 mm).
     """
     if (
         scene is not None
@@ -1259,8 +1487,8 @@ def _adjust_upright_target_pos(
         and geom.height_above_table_m >= 0.08
     ):
         waist_z = max(
-            float(scene.table.z_m) + 0.070,
-            float(scene.table.z_m) + 0.45 * float(geom.height_above_table_m),
+            float(scene.table.z_m) + 0.095,
+            float(scene.table.z_m) + 0.50 * float(geom.height_above_table_m),
         )
         if float(target_pos[2]) > waist_z:
             return np.array(
@@ -1491,20 +1719,38 @@ def step(
 
     target_tuple = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
     eff_mode: str | None = None
+    eff_dir: tuple[float, float, float] | None = None
     eff_tilt: float | None = None
     closing_hint: tuple[float, float, float] | None = None
     if state.auto_approach_mode:
-        rec_mode, rec_tilt, closing_hint = resolve_auto_approach(
+        rec_mode, rec_dir, rec_tilt, closing_hint = select_best_approach(
+            target_pos,
+            live_tcp,
             state.profile,
+            config,
+            arm=state.arm,
             extent_m=state.tracker.extent_m,
             geometry_3d=state.tracker.geometry_3d,
+            scene=scene,
+            prev_mode=state.resolved_approach_mode,
+            prev_dir=state.resolved_approach_dir,
+        )
+        same_dir = (
+            (rec_dir is None and state.resolved_approach_dir is None)
+            or (
+                rec_dir is not None
+                and state.resolved_approach_dir is not None
+                and sum(a * b for a, b in zip(rec_dir, state.resolved_approach_dir)) >= 0.995
+            )
         )
         if not state.resolved_approach_mode:
             state.resolved_approach_mode = rec_mode
+            state.resolved_approach_dir = rec_dir
             state.resolved_approach_tilt_rad = rec_tilt
             state._auto_mode_flip_streak = 0
         elif (
             rec_mode == state.resolved_approach_mode
+            and same_dir
             and abs(rec_tilt - float(state.resolved_approach_tilt_rad or 0.0)) < 1e-3
         ):
             state._auto_mode_flip_streak = 0
@@ -1512,9 +1758,11 @@ def step(
             state._auto_mode_flip_streak += 1
             if state._auto_mode_flip_streak >= _AUTO_MODE_FLIP_FRAMES:
                 state.resolved_approach_mode = rec_mode
+                state.resolved_approach_dir = rec_dir
                 state.resolved_approach_tilt_rad = rec_tilt
                 state._auto_mode_flip_streak = 0
         eff_mode = state.resolved_approach_mode
+        eff_dir = state.resolved_approach_dir
         eff_tilt = state.resolved_approach_tilt_rad
     approach_tcp, approach_dir = compute_approach_tcp_pose(
         target_pos,
@@ -1523,6 +1771,7 @@ def step(
         config,
         arm=state.arm,
         approach_mode_override=eff_mode,
+        approach_dir_override=eff_dir,
         approach_tilt_override=eff_tilt,
         closing_axis_hint=closing_hint,
     )

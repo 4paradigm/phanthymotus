@@ -314,8 +314,9 @@ class ArmNaviPlugin:
                         "enum": ["auto", *profile_mod.APPROACH_MODES],
                         "default": "auto",
                         "description": (
-                            "抵近模式：auto（默认，基于目标前景点云 3D 几何与高度自动适配竖立侧抓 / 矮扁斜抓或俯抓，"
-                            "并在水平躺倒时自动对齐夹爪开合轴）/ side（侧抓）/ top_down（俯抓）/ front / direct / custom"
+                            "抵近模式：auto（默认，基于目标前景点云 3D 几何、机械臂可达余裕与周边障碍自动择优方向与俯仰角，"
+                            "并在水平躺倒时自动对齐夹爪开合轴）/ lateral（外侧斜向包抄，适合灵巧手）/ side（肩向侧抓）/ "
+                            "top_down（俯抓）/ front / direct / custom"
                         ),
                     },
                     "profile": {

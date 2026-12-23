@@ -23,7 +23,7 @@ from .geometry import is_finite_seq, normalize_quat, unit_vector, validate_pose7
 
 SCHEMA = "motus.eef_profile/1"
 
-APPROACH_MODES = ("top_down", "side", "front", "direct", "custom")
+APPROACH_MODES = ("top_down", "side", "lateral", "front", "direct", "custom")
 ORIENTATION_MODES = ("full_6d", "position_only")
 
 
