@@ -65,7 +65,11 @@ def test_unloading_survives_restart(store, unload):
     asyncio.run(before.Tools().activate_skill(SLUG))
     unload(before)
 
-    assert boot().get_active_skills() == []
+    after = boot()
+    assert after._runtime_activated == set()
+    assert store['skills_runtime_activated'] == []
+    after.active_skills.add(SLUG)
+    assert after.get_active_skills() == []
 
 
 @pytest.fixture
@@ -78,12 +82,47 @@ def reset_skills():
     return lambda: asyncio.run(reset_config(ResetRequest(skills=True)))
 
 
+@pytest.fixture
+def api_actions(reset_skills):
+    """在 store 换掉 config.main 之前导入 api.skills / api.config。"""
+    from api.skills import uninstall_skill
+    return {
+        'uninstall': lambda: asyncio.run(uninstall_skill({'slug': SLUG})),
+        'reset': reset_skills,
+    }
+
+
 def test_config_reset_unloads_skills_across_restart(reset_skills, store):
     asyncio.run(boot().Tools().activate_skill(SLUG))
 
     reset_skills()
 
-    assert boot().get_active_skills() == []
+    after = boot()
+    assert after._runtime_activated == set()
+    assert store['skills_runtime_activated'] == []
+    after.active_skills.add(SLUG)
+    assert after.get_active_skills() == []
+
+
+@pytest.mark.parametrize('action', ['uninstall', 'reset'])
+def test_runtime_write_failure_leaves_skills_config_untouched(
+    api_actions, store, monkeypatch, action,
+):
+    class FailOnRuntimeKey(dict):
+        def __setitem__(self, key, value):
+            if key == 'skills_runtime_activated':
+                raise OSError('database is locked')
+            super().__setitem__(key, value)
+
+    failing = FailOnRuntimeKey(store, skills_runtime_activated=[SLUG])
+    monkeypatch.setattr(config, 'main', failing)
+
+    with pytest.raises(OSError):
+        api_actions[action]()
+
+    assert len(failing['skills']['installed']) == 1
+    assert failing['skills']['installed'][0]['slug'] == SLUG
+    assert failing['skills']['installed'][0]['active'] is True
 
 
 def test_skill_hidden_while_down_is_not_loaded_after_restart(store):
