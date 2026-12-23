@@ -6,6 +6,7 @@ import base64
 import json
 import time
 import types
+import zlib
 
 import numpy as np
 import pytest
@@ -49,9 +50,59 @@ def test_armnavi_schema_contract_and_fail_closed_perception():
     assert tool["type"] == "processor"
     assert "info" in tool["inputSchema"]["properties"]["action"]["enum"]
     assert "x-hooks" in tool["inputSchema"]
+    # 输入端口必须使用 Motus 画布真实格式
+    in_formats = {item["format"] for item in tool["topic_in"]}
+    assert in_formats == {"data/json", "image/depth-zlib", "state/extrinsic"}
     # 无内参/外参/深度时 fail-closed
     res = card.dispatch("armnavi", {"action": "perceive_scene"})
     assert res["ok"] is False
+
+
+def test_armnavi_camera_info_and_depth_zlib_compressed_image():
+    """验证 start(camera_info=...) 提取 K/分辨率/外参话题，且 CompressedImage depth-zlib 正确解码为米。"""
+    card = ArmNaviPlugin({}, executor=None)
+    cam_info = [{
+        "schema": "motus.camera/1",
+        "topic": "/ubuntu/camera_depth",
+        "format": "image/depth-zlib",
+        "width": 640,
+        "height": 480,
+        "K": [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+        "vendor": {
+            "body_mount": {
+                "schema": "motus.camera_mount/1",
+                "topic": "/ubuntu/state/camera_head/body_mount",
+            },
+        },
+    }]
+    st = card.dispatch("armnavi", {
+        "action": "start",
+        "input_topics": ["/ubuntu/camera_depth", "/vop/det"],
+        "camera_info": cam_info,
+    })
+    assert st["state"] == "running"
+    assert st["has_camera_K"] is True
+    assert card._depth_width == 640 and card._depth_height == 480
+
+    # 校验 _depth_topic_set 能同时从 input_bindings 和话题名识别 depth-zlib
+    assert card._depth_topic_set(["/a/foo"], [{"topic": "/a/foo", "format": "image/depth-zlib"}]) == {"/a/foo"}
+    assert card._depth_topic_set(["/ubuntu/camera_depth", "/vop/det"], None) == {"/ubuntu/camera_depth"}
+
+    # 注入 zlib 压缩 uint16 mm（1200 mm -> 1.2 m）CompressedImage
+    raw_bytes = np.full((480, 640), 1200, dtype=np.uint16).tobytes()
+    t0 = _now_ms()
+    msg = types.SimpleNamespace(
+        data=zlib.compress(raw_bytes),
+        format="image/depth-zlib",
+        header=types.SimpleNamespace(
+            stamp=types.SimpleNamespace(sec=t0 // 1000, nanosec=(t0 % 1000) * 1_000_000),
+        ),
+    )
+    card._on_depth_compressed(msg)
+    assert card._depth_m is not None
+    assert card._depth_m.shape == (480, 640)
+    assert float(card._depth_m[240, 320]) == pytest.approx(1.2, abs=1e-4)
+    assert card._depth_ms == t0
 
 
 def test_perceive_align_bimanual_box_and_dexterous_hand_cup():

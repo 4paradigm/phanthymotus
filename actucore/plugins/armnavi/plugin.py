@@ -16,6 +16,7 @@ import json
 import logging
 import threading
 import time
+import zlib
 
 import numpy as np
 
@@ -111,6 +112,8 @@ class ArmNaviPlugin:
         self._extrinsic: CameraExtrinsic | None = parse_extrinsic(self._cfg.get("extrinsics"))
         self._extrinsic_recv_mono = time.monotonic() if self._extrinsic is not None else 0.0
         self._depth_m: np.ndarray | None = None
+        self._depth_width = 640
+        self._depth_height = 480
         self._depth_ms = 0
         self._depth_recv_mono = 0.0
         self._detections: list[dict] = []
@@ -212,11 +215,18 @@ class ArmNaviPlugin:
                 "required": [],
             },
             "topic_in": [
-                {"format": "vision/detection", "desc": "2D 目标检测框（带 stamp_ms）"},
-                {"format": "sensor/depth", "desc": "与 RGB 对齐的深度图"},
-                {"format": "sensor/camera_info", "desc": "相机内参 K 与静态外参（可选）"},
-                {"format": "state/extrinsic", "desc": "动态相机外参流（motus.camera_mount/1，如头部相机实时外参）"},
-                {"format": "data/json", "desc": "下游 ik 卡片的实时末端位姿摘要（/actucore/ik/eef_pose）"},
+                {
+                    "format": "data/json",
+                    "desc": "VOP 目标检测结果（接 vop 的 data/json）；也可接 ik 的末端位姿摘要（/actucore/ik/eef_pose）",
+                },
+                {
+                    "format": "image/depth-zlib",
+                    "desc": "与 RGB 对齐的深度图（接 camera_depth 的 image/depth-zlib，zlib 压缩 uint16 mm）",
+                },
+                {
+                    "format": "state/extrinsic",
+                    "desc": "动态相机外参流（接 camera_head / camera_depth 的 state/extrinsic）",
+                },
             ],
             "topic_out": [
                 {
@@ -252,6 +262,69 @@ class ArmNaviPlugin:
             return self._stop_motion(args)
         return self._error(f"未知动作：{action!r}")
 
+    def _adopt_camera_info(self, camera_info) -> str | None:
+        """从 agent-core 注入的 motus.camera/1 列表中提取 K、分辨率、静态外参与动态 body_mount 话题。"""
+        if not camera_info:
+            return None
+        entries = camera_info if isinstance(camera_info, list) else [camera_info]
+        mount_topic: str | None = None
+        now_mono = time.monotonic()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            fmt = str(entry.get("format") or "")
+            w = entry.get("width")
+            h = entry.get("height")
+            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                if fmt == "image/depth-zlib" or "depth" in str(entry.get("topic") or ""):
+                    with self._obs_lock:
+                        self._depth_width = w
+                        self._depth_height = h
+            K = entry.get("K")
+            if isinstance(K, list) and len(K) == 9:
+                with self._obs_lock:
+                    if self._camera_K is None or fmt == "image/depth-zlib":
+                        self._camera_K = [float(v) for v in K]
+            vendor = entry.get("vendor") if isinstance(entry.get("vendor"), dict) else {}
+            static_ext = parse_extrinsic(vendor.get("extrinsics") or entry.get("extrinsics"))
+            if static_ext is not None:
+                with self._obs_lock:
+                    if self._extrinsic is None:
+                        self._extrinsic = static_ext
+                        self._extrinsic_recv_mono = now_mono
+            body_mount = vendor.get("body_mount") if isinstance(vendor.get("body_mount"), dict) else None
+            if body_mount:
+                t = body_mount.get("topic")
+                if isinstance(t, str) and t.startswith("/") and mount_topic is None:
+                    mount_topic = t
+        return mount_topic
+
+    @staticmethod
+    def _depth_topic_set(topics: list[str], input_bindings) -> set[str]:
+        """根据 input_bindings（list[dict] 或 dict）识别需要用 CompressedImage 订阅的 depth-zlib 话题。"""
+        depth_topics: set[str] = set()
+        if isinstance(input_bindings, list):
+            for item in input_bindings:
+                if isinstance(item, dict) and item.get("format") == "image/depth-zlib":
+                    t = str(item.get("topic") or "").strip()
+                    if t:
+                        depth_topics.add(t)
+        elif isinstance(input_bindings, dict):
+            for k, v in input_bindings.items():
+                if isinstance(v, dict):
+                    if v.get("format") == "image/depth-zlib":
+                        t = str(v.get("topic") or k).strip()
+                        if t.startswith("/"):
+                            depth_topics.add(t)
+                elif isinstance(v, str) and v == "image/depth-zlib" and str(k).startswith("/"):
+                    depth_topics.add(str(k))
+                elif isinstance(v, str) and k in ("depth", "depth_map", "image/depth-zlib") and v.startswith("/"):
+                    depth_topics.add(v)
+        for t in topics:
+            if t not in depth_topics and "depth" in t.lower():
+                depth_topics.add(t)
+        return depth_topics
+
     def _start(self, args: dict) -> dict:
         topics, topic_err = _collect_topics(args)
         if topic_err:
@@ -259,13 +332,23 @@ class ArmNaviPlugin:
         if isinstance(args.get("eef_profile"), dict):
             self._profiles = parse_eef_profile(args["eef_profile"])
         self._stop()
+        mount_topic = self._adopt_camera_info(args.get("camera_info"))
+        if mount_topic and mount_topic not in topics:
+            topics = list(topics) + [mount_topic]
+        depth_topics = self._depth_topic_set(topics, args.get("input_bindings"))
         if self._executor is not None:
             from rclpy.node import Node
+            from sensor_msgs.msg import CompressedImage
             from std_msgs.msg import String
 
             node = Node("actucore_armnavi")
             pub = node.create_publisher(String, self._eef_topic, _sensor_qos())
-            subs = [node.create_subscription(String, t, self._on_message, _sensor_qos()) for t in topics]
+            subs = []
+            for t in topics:
+                if t in depth_topics:
+                    subs.append(node.create_subscription(CompressedImage, t, self._on_depth_compressed, _sensor_qos()))
+                else:
+                    subs.append(node.create_subscription(String, t, self._on_message, _sensor_qos()))
             timer = node.create_timer(1.0 / max(1.0, self._rate_hz), self._tick)
             self._executor.add_node(node)
             with self._lock:
@@ -333,6 +416,33 @@ class ArmNaviPlugin:
             "eef_profile": {k: v.to_dict() for k, v in self._profiles.items()},
             "error": err,
         }
+
+    def _on_depth_compressed(self, message) -> None:
+        """解码 sensor_msgs/CompressedImage（image/depth-zlib：zlib 压缩 uint16 毫米深度图）。"""
+        data = bytes(getattr(message, "data", b"") or b"")
+        if not data:
+            return
+        try:
+            raw = zlib.decompress(data)
+            with self._obs_lock:
+                w, h = self._depth_width, self._depth_height
+            if len(raw) != w * h * 2:
+                return
+            arr = np.frombuffer(raw, dtype=np.uint16).reshape((h, w)).astype(np.float32) * 0.001
+        except Exception:              # noqa: BLE001
+            return
+        header = getattr(message, "header", None)
+        stamp = getattr(header, "stamp", None)
+        sec = getattr(stamp, "sec", 0)
+        nsec = getattr(stamp, "nanosec", 0)
+        if isinstance(sec, int) and isinstance(nsec, int) and (sec > 0 or nsec > 0):
+            stamp_ms = sec * 1000 + nsec // 1_000_000
+        else:
+            stamp_ms = int(time.time() * 1000)
+        with self._obs_lock:
+            self._depth_m = arr
+            self._depth_ms = stamp_ms
+            self._depth_recv_mono = time.monotonic()
 
     def _on_message(self, message) -> None:
         """统一分派 JSON 话题：外参、相机内参、检测框、深度图与 ik 末端位姿。"""
