@@ -868,17 +868,17 @@ def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():
         profile=prof,
         tracker=TargetTracker3D(P.tracker_config_from(cfg)),
     )
-    # Table at -0.476 m, 15 cm tall upright bottle -> true waist is -0.476 + 0.45*0.15 = -0.4085 m,
-    # whereas overhead 30th-percentile depth sampled the bottle shoulder at z = -0.367 m!
+    # Table at -0.476 m, 18 cm tall upright bottle -> true waist is -0.476 + 0.45*0.18 = -0.395 m,
+    # whereas overhead 30th-percentile depth sampled the bottle shoulder at z = -0.355 m!
     tbl = TableSurface(z_m=-0.476, front_x_m=0.45, back_x_m=0.95, min_y_m=-0.5, max_y_m=0.5, inliers=400, confidence=1.0)
     geom_up = D.ObjectGeometry3D(
         major_axis_base=(0.0, 0.0, 1.0), verticality=0.99, elongation=2.1,
-        extents_3d=(0.06, 0.05, 0.13), height_above_table_m=0.15, point_count=200,
+        extents_3d=(0.06, 0.05, 0.16), height_above_table_m=0.18, point_count=200,
     )
     obs = Observation3D(
-        position_base=np.array([0.50, 0.16, -0.367]),
+        position_base=np.array([0.50, 0.16, -0.355]),
         depth_m=0.75,
-        extent_m=(0.06, 0.12),
+        extent_m=(0.06, 0.16),
         confidence=0.9,
         geometry_3d=geom_up,
     )
@@ -894,7 +894,7 @@ def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():
     )
     assert dec.flange_pose is not None
     assert dec.target_pos_base is not None
-    assert dec.target_pos_base[2] == pytest.approx(-0.476 + 0.45 * 0.15, abs=1e-4)
+    assert dec.target_pos_base[2] == pytest.approx(-0.476 + 0.45 * 0.18, abs=1e-4)
 
 
 

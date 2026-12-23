@@ -1240,6 +1240,36 @@ def _drive_toward_goal(
     )
 
 
+def _adjust_upright_target_pos(
+    target_pos: np.ndarray,
+    geom: ObjectGeometry3D | None,
+    scene: SceneSnapshot | None,
+) -> np.ndarray:
+    """Pull overhead-biased upper-shoulder depth down to true 3D mid-body on upright objects.
+
+    Floored at +7.0 cm above the detected tabletop so a 15 deg pitched hand's little finger
+    clears the tabletop collision capsule cleanly (~25 mm above the table plane).
+    """
+    if (
+        scene is not None
+        and scene.table is not None
+        and geom is not None
+        and not geom.lying_flat
+        and geom.height_above_table_m is not None
+        and geom.height_above_table_m >= 0.08
+    ):
+        waist_z = max(
+            float(scene.table.z_m) + 0.070,
+            float(scene.table.z_m) + 0.45 * float(geom.height_above_table_m),
+        )
+        if float(target_pos[2]) > waist_z:
+            return np.array(
+                [float(target_pos[0]), float(target_pos[1]), waist_z],
+                dtype=np.float64,
+            )
+    return target_pos
+
+
 def step(
     *,
     candidates_3d: list[Observation3D] | None,
@@ -1326,10 +1356,15 @@ def step(
             ):
                 state.tracker.update(candidates_3d, dt)
                 if state.tracker.is_live_confirmed and state.tracker.position is not None:
+                    # Apply the same upright tabletop waist-Z adjustment as `approach` so
+                    # overhead-camera depth does not yank the hand back up toward the bottle cap!
+                    ref_pos = _adjust_upright_target_pos(
+                        state.tracker.position, state.tracker.geometry_3d, scene
+                    )
                     # Refine lateral offset perpendicular to +Z_tcp toward latest target position
                     R_tcp = quat_to_matrix(base_tcp[3:7])
                     z_axis = R_tcp[:, 2]
-                    diff = state.tracker.position - np.array(base_tcp[:3], dtype=np.float64)
+                    diff = ref_pos - np.array(base_tcp[:3], dtype=np.float64)
                     lateral = diff - float(np.dot(diff, z_axis)) * z_axis
                     # Clamp refinement to a safe 4 cm neighbourhood so a bad detection cannot yank the arm
                     lat_norm = float(np.linalg.norm(lateral))
@@ -1452,30 +1487,7 @@ def step(
         assert state.tracker.position is not None
         target_pos = state.tracker.position
 
-    # Overhead-camera Z-bias correction for upright tabletop objects:
-    # From a pitched-down head camera (~45-55 deg), the nearest 30th-percentile depth
-    # pixels fall on the upper half/shoulder of a tall upright object (+3-4 cm above
-    # mid-body). When 3D foreground PCA confirms an upright object on a detected table,
-    # pull the grasp target Z down to its true 3D mid-body (45% of height above table,
-    # floored at +5.5 cm above table so fingers/palm stay safely clear of the tabletop).
-    geom = state.tracker.geometry_3d
-    if (
-        scene is not None
-        and scene.table is not None
-        and geom is not None
-        and not geom.lying_flat
-        and geom.height_above_table_m is not None
-        and geom.height_above_table_m >= 0.08
-    ):
-        waist_z = max(
-            float(scene.table.z_m) + 0.055,
-            float(scene.table.z_m) + 0.45 * float(geom.height_above_table_m),
-        )
-        if float(target_pos[2]) > waist_z:
-            target_pos = np.array(
-                [float(target_pos[0]), float(target_pos[1]), waist_z],
-                dtype=np.float64,
-            )
+    target_pos = _adjust_upright_target_pos(target_pos, state.tracker.geometry_3d, scene)
 
     target_tuple = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
     eff_mode: str | None = None
