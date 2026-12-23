@@ -1308,19 +1308,27 @@ class IKPlugin:
                         jmap[n] = float(v)
                 yield idx, jmap
 
-        return self._evaluate_collision_stream(_iter_jmaps(), prefix="同步双臂轨迹")
+        active_joints = tuple(jn for s, _ in arm_plans.values() for jn in s.joint_names)
+        return self._evaluate_collision_stream(_iter_jmaps(), prefix="同步双臂轨迹", active_joints=active_joints)
 
-    def _evaluate_collision_stream(self, step_jmaps, *, prefix: str = "") -> tuple[bool, float, str]:
+    def _evaluate_collision_stream(
+        self,
+        step_jmaps,
+        *,
+        prefix: str = "",
+        active_joints: tuple[str, ...] | None = None,
+    ) -> tuple[bool, float, str]:
         """逐帧执行自碰撞检测：若起点已在安全余量内，允许不加深穿透且终点完全脱离余量（end_clear >= 0）的脱困轨迹。"""
         checker = self._collision_checker
         if checker is None:
             return True, math.inf, ""
+        use_active = active_joints is not None and isinstance(checker, SelfCollisionChecker)
         min_clear = math.inf
         start_clear: float | None = None
         escaped = False
         end_clear = math.inf
         for pos_i, (step_idx, jmap) in enumerate(step_jmaps):
-            res = checker.check(jmap)
+            res = checker.check(jmap, active_joints=active_joints) if use_active else checker.check(jmap)
             c = res.min_clearance_m
             if c < min_clear:
                 min_clear = c
@@ -1782,7 +1790,7 @@ class IKPlugin:
             (step_idx, self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints))
             for step_idx, q in enumerate(trajectory)
         )
-        return self._evaluate_collision_stream(step_jmaps)
+        return self._evaluate_collision_stream(step_jmaps, active_joints=solver.joint_names)
 
     def _move_to_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
@@ -2594,7 +2602,11 @@ class IKPlugin:
                 return None
             if self._collision_checker is not None:
                 jmap = self._build_joint_map(self._default_arm, solved, solver=self._solver)
-                col = self._collision_checker.check(jmap)
+                col = (
+                    self._collision_checker.check(jmap, active_joints=self._solver.joint_names)
+                    if isinstance(self._collision_checker, SelfCollisionChecker)
+                    else self._collision_checker.check(jmap)
+                )
                 if col.colliding:
                     with self._lock:
                         self._reject_count += 1

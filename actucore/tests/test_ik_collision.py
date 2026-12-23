@@ -221,3 +221,39 @@ def test_always_colliding_wrist_exempted_but_separable_arm_vs_torso_retained():
     res_zero = checker.check({})
     assert res_zero.colliding is True
     assert res_zero.pair not in {("l4:col0", "l7:col0"), ("l7:col0", "l4:col0")}
+
+
+def test_active_joints_filtering_isolates_moving_arm_from_stationary_arm_contact():
+    """Stationary right arm touching torso must NOT block left arm, while left arm vs torso/right arm is still checked."""
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_active_filter">
+      <link name="base_link"/>
+      <link name="torso_link">
+        <collision>
+          <origin xyz="0 0 0.35"/>
+          <geometry><cylinder radius="0.12" length="0.60"/></geometry>
+        </collision>
+      </link>
+      <link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/>
+      <link name="r1"/><link name="r2"/><link name="r3"/><link name="r4"/>
+      <joint name="j_base" type="fixed"><parent link="base_link"/><child link="torso_link"/><origin xyz="0 0 0"/></joint>
+      <joint name="lj1" type="revolute"><parent link="torso_link"/><child link="l1"/><origin xyz="0 0.25 0.40"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="lj2" type="revolute"><parent link="l1"/><child link="l2"/><origin xyz="0.05 0 0"/><axis xyz="0 1 0"/><limit lower="-3" upper="3"/></joint>
+      <joint name="lj3" type="revolute"><parent link="l2"/><child link="l3"/><origin xyz="0.22 0 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="lj4" type="revolute"><parent link="l3"/><child link="l4"/><origin xyz="0.22 0 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="rj1" type="revolute"><parent link="torso_link"/><child link="r1"/><origin xyz="0 -0.25 0.40"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="rj2" type="revolute"><parent link="r1"/><child link="r2"/><origin xyz="0.05 0 0"/><axis xyz="0 1 0"/><limit lower="-3" upper="3"/></joint>
+      <joint name="rj3" type="revolute"><parent link="r2"/><child link="r3"/><origin xyz="0.22 0 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+      <joint name="rj4" type="revolute"><parent link="r3"/><child link="r4"/><origin xyz="0.22 0 0"/><axis xyz="0 0 1"/><limit lower="-3" upper="3"/></joint>
+    </robot>
+    """
+    checker = SelfCollisionChecker(dual_urdf, arm_link_radius_m=0.04, body_link_radius_m=0.095, safety_margin_m=0.01)
+    # Right arm is bent inward into torso (y~0, far from left arm at y=+0.25), left arm is completely clear (0.0)
+    jmap = {"lj1": 0.0, "lj2": 0.0, "lj3": 0.0, "lj4": 0.0, "rj1": 1.0, "rj2": 0.0, "rj3": 1.2, "rj4": 0.0}
+    # Full-tree check sees right-arm collision
+    assert checker.check(jmap).colliding is True
+    # Active-left-arm check MUST be clear (stationary right arm does not deadlock left arm!)
+    assert checker.check(jmap, active_joints=("lj1", "lj2", "lj3", "lj4")).colliding is False
+    # Active-left-arm check STILL catches left arm swinging into torso
+    jmap_l_hit = dict(jmap, lj1=-math.pi / 2.0)
+    assert checker.check(jmap_l_hit, active_joints=("lj1", "lj2", "lj3", "lj4")).colliding is True

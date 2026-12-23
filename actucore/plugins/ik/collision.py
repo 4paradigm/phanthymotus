@@ -267,6 +267,12 @@ class SelfCollisionChecker:
                     visited.add(j.child)
                     queue.append(j.child)
         self._joints = tuple(ordered_joints)
+        self._children_links: dict[str, tuple[str, ...]] = {
+            parent: tuple(j.child for j in jlist)
+            for parent, jlist in children_by_parent.items()
+        }
+        self._joint_child: dict[str, str] = {j.name: j.child for j in ordered_joints}
+        self._active_pairs_cache: dict[frozenset[str], tuple[tuple[int, int], ...]] = {}
 
         # 构建每个 link 的胶囊体：优先使用 <collision> 基本几何体，否则用父→子连杆骨架线段
         capsules: list[_CapsuleSpec] = []
@@ -497,9 +503,52 @@ class SelfCollisionChecker:
 
         return landmarks
 
-    def check(self, joint_map: dict[str, float]) -> CollisionCheckResult:
-        """检查给定全机关节角字典是否存在自碰撞。"""
-        if not self._pairs:
+    def _pairs_for_active_joints(
+        self,
+        active_joints: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None,
+    ) -> tuple[tuple[int, int], ...]:
+        """筛选至少一端位于 active_joints 运动子树内的碰撞对（避免静止肢体的无关状态误锁死活动臂）。"""
+        if not active_joints:
+            return self._pairs
+        key = frozenset(active_joints)
+        cached = self._active_pairs_cache.get(key)
+        if cached is not None:
+            return cached
+        active_links: set[str] = set()
+        stack = [self._joint_child[jn] for jn in key if jn in self._joint_child]
+        while stack:
+            lk = stack.pop()
+            if lk in active_links:
+                continue
+            active_links.add(lk)
+            for child in self._children_links.get(lk, ()):
+                if child not in active_links:
+                    stack.append(child)
+        if not active_links:
+            filtered = self._pairs
+        else:
+            filtered = tuple(
+                (i, j)
+                for i, j in self._pairs
+                if (
+                    self._capsules[i].link in active_links
+                    or (self._capsules[i].child_link and self._capsules[i].child_link in active_links)
+                    or self._capsules[j].link in active_links
+                    or (self._capsules[j].child_link and self._capsules[j].child_link in active_links)
+                )
+            )
+        self._active_pairs_cache[key] = filtered
+        return filtered
+
+    def check(
+        self,
+        joint_map: dict[str, float],
+        *,
+        active_joints: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
+    ) -> CollisionCheckResult:
+        """检查给定全机关节角字典是否存在自碰撞；传入 active_joints 时仅检查涉及活动子树的连杆对。"""
+        pairs = self._pairs_for_active_joints(active_joints)
+        if not pairs:
             return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
 
         poses = self._tree_fk(joint_map)
@@ -515,7 +564,7 @@ class SelfCollisionChecker:
 
         min_clearance = math.inf
         worst_pair: tuple[str, str] | None = None
-        for i, j in self._pairs:
+        for i, j in pairs:
             si, sj = world_segs[i], world_segs[j]
             if si is None or sj is None:
                 continue
@@ -557,7 +606,8 @@ class SelfCollisionChecker:
         """
         dof = len(active_joint_names)
         grad = np.zeros(dof, dtype=np.float64)
-        if not self._pairs or dof == 0:
+        pairs = self._pairs_for_active_joints(active_joint_names)
+        if not pairs or dof == 0:
             return math.inf, grad
 
         poses = self._tree_fk(joint_map)
@@ -568,7 +618,7 @@ class SelfCollisionChecker:
 
         near_pairs: list[tuple[float, int, int]] = []
         min_clear = math.inf
-        for i, j in self._pairs:
+        for i, j in pairs:
             si, sj = world_segs[i], world_segs[j]
             if si is None or sj is None:
                 continue
