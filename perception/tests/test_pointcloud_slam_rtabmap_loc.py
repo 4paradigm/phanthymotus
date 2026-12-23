@@ -55,7 +55,8 @@ def test_localization_parameters_enforce_readonly_global_relocalization(tmp_path
     assert params['Reg/Force3DoF'] == 'true'
     assert params['Reg/Strategy'] == '2'
     assert params['RGBD/ProximityBySpace'] == 'true'
-    assert float(params['Rtabmap/DetectionRate']) >= 2.0
+    assert params['Kp/NNStrategy'] == '1'
+    assert float(params['Rtabmap/DetectionRate']) >= 1.0
     assert int(params['Vis/MinInliers']) >= 15
 
     scan_only = localization_parameters(db, '/pointcloud_slam_loc_test', has_rgb=False)

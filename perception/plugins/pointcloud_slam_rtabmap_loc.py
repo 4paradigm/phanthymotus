@@ -110,7 +110,7 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'RGBD/SavedLocalizationIgnored': 'true',
         'RGBD/LinearUpdate': '0',
         'RGBD/AngularUpdate': '0',
-        'Rtabmap/DetectionRate': '2.5',
+        'Rtabmap/DetectionRate': '1.0',
         'Reg/Strategy': '2' if has_rgb else '1',
         'Reg/Force3DoF': 'true',
         'Optimizer/Strategy': '1' if _g2o_available() else '0',
@@ -142,13 +142,12 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
             'Vis/MaxDepth': '4.5',
             'GFTT/MinDistance': '10',
             'Kp/MaxFeatures': '500',
+            'Kp/NNStrategy': '1',
+            'GFTT/Gpu': 'false',
+            'ORB/Gpu': 'false',
+            'FAST/Gpu': 'false',
             'Mem/BadSignaturesIgnored': 'false',
         })
-        if cuda_available():
-            params.update({
-                'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
-                'Kp/NNStrategy': '4', 'Vis/CorNNType': '4',
-            })
     return params
 
 
@@ -416,6 +415,9 @@ class RtabmapNativeLocalizer:
                     scaled = np.where(valid, np.rint(depth_m * np.float32(1000.0)), np.float32(0.0))
                     np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
                     depth_mm = scaled.astype('<u2')
+                    # Fill 4x4 pointcloud projection gaps so RGB keypoints get dense 3D depth.
+                    if np.count_nonzero(depth_mm) < int(0.20 * depth_mm.size):
+                        depth_mm = cv2.dilate(depth_mm, np.ones((5, 5), dtype=np.uint8))
 
                     left, right = Image(), Image()
                     left.header = data.header
