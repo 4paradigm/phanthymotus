@@ -477,6 +477,7 @@ export async function initCanvas(initialMcps) {
       c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId)
     );
     _resolveAllTopics();
+    _checkViewOnRedraw = true;
     _scheduleRedraw();
 
     // Cards whose topic_out is derived resolve inside _resolveAllTopics now
@@ -656,6 +657,20 @@ export function updateCanvasMcps(mcps) {
 function _applyTransform() {
   _viewport.style.transform = `translate(${_tx}px, ${_ty}px) scale(${_zoom})`;
   if (_zoomLabel) _zoomLabel.textContent = Math.round(_zoom * 100) + '%';
+}
+
+// Check the shared layout against this browser's view once the canvas is visible.
+let _checkViewOnRedraw = false;
+function _ensureCardsInView() {
+  _checkViewOnRedraw = false;
+  if (!_cards.length) return;
+  const area = _canvasEl.getBoundingClientRect();
+  if (_cards.some(({ el }) => {
+    const r = el.getBoundingClientRect();
+    return r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
+  })) return;
+  _fitToViewport();
+  _saveViewport();
 }
 
 function _fitToViewport() {
@@ -2032,6 +2047,7 @@ function _redrawConnections() {
   // Deferred rather than drawn wrong — see _canvasVisible. The observer on
   // _canvasEl re-schedules this once the canvas has a box again.
   if (!_canvasVisible()) return;
+  if (_checkViewOnRedraw) _ensureCardsInView();
 
   const alive = new Set();
   const vpRect = _viewport.getBoundingClientRect();
@@ -3437,6 +3453,7 @@ async function _reloadLayout() {
     _connections = (layoutJson.data?.connections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _execConnections = (layoutJson.data?.execConnections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _resolveAllTopics();
+    _checkViewOnRedraw = true;
     _scheduleRedraw();
     _syncEmptyState();
     // Update editor info
