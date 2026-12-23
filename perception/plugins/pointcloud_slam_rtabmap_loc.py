@@ -78,6 +78,48 @@ def _uint8_array(buf) -> array:
     return raw
 
 
+def _scaled_intrinsics(K: np.ndarray, src_w: int, src_h: int, dst_w: int, dst_h: int) -> np.ndarray:
+    """Scale pinhole intrinsics when live RGB resolution differs from calibration size."""
+    K_out = np.asarray(K, dtype=float).reshape(3, 3).copy()
+    if src_w > 0 and src_h > 0 and (dst_w != src_w or dst_h != src_h):
+        sx = float(dst_w) / float(src_w)
+        sy = float(dst_h) / float(src_h)
+        K_out[0, 0] *= sx
+        K_out[0, 2] *= sx
+        K_out[1, 1] *= sy
+        K_out[1, 2] *= sy
+    return K_out
+
+
+def _fill_sparse_depth_holes(depth_mm: np.ndarray, *, kernel_size: int = 5) -> np.ndarray:
+    """Fill zero-valued sparse projection holes with the nearest (minimum) foreground depth.
+
+    Unlike standard `cv2.dilate` (which takes the maximum and bleeds distant background
+    depth onto foreground object edges), this preserves every valid depth pixel and fills
+    only zero holes with the closest valid neighbor in the kernel window.
+    """
+    if depth_mm.size == 0 or np.count_nonzero(depth_mm) >= int(0.20 * depth_mm.size):
+        return depth_mm
+    zero_mask = depth_mm == 0
+    sentinel = np.uint16(65535)
+    inv = np.where(zero_mask, sentinel, depth_mm)
+    try:
+        import cv2
+        if hasattr(cv2, 'erode'):
+            nearest = cv2.erode(inv, np.ones((kernel_size, kernel_size), dtype=np.uint8))
+        else:
+            raise AttributeError('cv2.erode unavailable')
+    except Exception:
+        # Pure-NumPy fallback for environments without full OpenCV.
+        pad = kernel_size // 2
+        padded = np.pad(inv, pad, mode='constant', constant_values=sentinel)
+        nearest = inv.copy()
+        for dy in range(kernel_size):
+            for dx in range(kernel_size):
+                np.minimum(nearest, padded[dy:dy + depth_mm.shape[0], dx:dx + depth_mm.shape[1]], out=nearest)
+    return np.where(zero_mask & (nearest < sentinel), nearest, depth_mm)
+
+
 def localization_parameters(database_path, namespace: str, *, has_rgb: bool = True) -> dict:
     """Build RTAB-Map C++ localization-only ROS parameters."""
     frame = namespace.rstrip('/').lstrip('/')
@@ -199,6 +241,10 @@ class RtabmapNativeLocalizer:
         self._odom_pub = None
         self._sensor_pub = None
         self._tf_pub = None
+        self._io_node = None
+        self._io_executor = None
+        self._io_thread = None
+        self._last_rgb_err_mono = 0.0
 
         # Pre-parse camera intrinsics if available.
         self._K = None
@@ -248,6 +294,8 @@ class RtabmapNativeLocalizer:
     def start(self, *, stop_event: threading.Event | None = None, timeout_s: float = 25.0):
         from geometry_msgs.msg import PoseWithCovarianceStamped
         from nav_msgs.msg import Odometry
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from rtabmap_msgs.msg import Info, SensorData
         from tf2_msgs.msg import TFMessage
@@ -267,18 +315,26 @@ class RtabmapNativeLocalizer:
             history=HistoryPolicy.KEEP_LAST,
             depth=4,
         )
-        self._odom_pub = self._node.create_publisher(Odometry, self._namespace + '/odom', qos)
-        self._sensor_pub = self._node.create_publisher(SensorData, self._namespace + '/sensor_data', qos)
-        self._tf_pub = self._node.create_publisher(TFMessage, self._namespace + '/tf', qos)
+        # Use a dedicated internal ROS node & executor so background start/close never
+        # mutates handles on the parent SavedNavigationNode while it is spinning.
+        io_name = 'rtabmap_loc_io_' + self._namespace.rsplit('_', 1)[-1]
+        self._io_node = Node(io_name)
+        self._odom_pub = self._io_node.create_publisher(Odometry, self._namespace + '/odom', qos)
+        self._sensor_pub = self._io_node.create_publisher(SensorData, self._namespace + '/sensor_data', qos)
+        self._tf_pub = self._io_node.create_publisher(TFMessage, self._namespace + '/tf', qos)
         self._pubs = [self._odom_pub, self._sensor_pub, self._tf_pub]
 
         self._subs = [
-            self._node.create_subscription(Info, self._namespace + '/info', self._handle_info, qos),
-            self._node.create_subscription(
+            self._io_node.create_subscription(Info, self._namespace + '/info', self._handle_info, qos),
+            self._io_node.create_subscription(
                 PoseWithCovarianceStamped, self._namespace + '/localization_pose',
                 self._handle_localization_pose, qos,
             ),
         ]
+        self._io_executor = SingleThreadedExecutor()
+        self._io_executor.add_node(self._io_node)
+        self._io_thread = threading.Thread(target=self._spin_io, name=io_name, daemon=True)
+        self._io_thread.start()
 
         log_path = self._tmpdir / 'rtabmap_loc.log'
         self._log_file = log_path.open('ab', buffering=0)
@@ -316,6 +372,15 @@ class RtabmapNativeLocalizer:
             pass
         self.close()
         raise RuntimeError(f'native RTAB-Map localizer discovery timed out (log: {tail})')
+
+    def _spin_io(self):
+        while not self._closed and self._io_executor is not None:
+            try:
+                self._io_executor.spin_once(timeout_sec=0.1)
+            except Exception:
+                if self._closed:
+                    break
+                time.sleep(0.05)
 
     def is_alive(self) -> bool:
         return self._process is not None and self._process.poll() is None and not self._closed
@@ -411,14 +476,12 @@ class RtabmapNativeLocalizer:
                 bgr = cv2.imdecode(np.frombuffer(rgb_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if bgr is not None and bgr.ndim == 3 and bgr.shape[0] >= 64 and bgr.shape[1] >= 64:
                     img_h, img_w = int(bgr.shape[0]), int(bgr.shape[1])
-                    depth_m = project_depth(pts_cloud, self._color_from_depth, self._K, img_w, img_h)
+                    K_scaled = _scaled_intrinsics(self._K, self._width, self._height, img_w, img_h)
+                    depth_m = project_depth(pts_cloud, self._color_from_depth, K_scaled, img_w, img_h)
                     valid = np.isfinite(depth_m) & (depth_m > 0.0)
                     scaled = np.where(valid, np.rint(depth_m * np.float32(1000.0)), np.float32(0.0))
                     np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
-                    depth_mm = scaled.astype('<u2')
-                    # Fill 4x4 pointcloud projection gaps so RGB keypoints get dense 3D depth.
-                    if np.count_nonzero(depth_mm) < int(0.20 * depth_mm.size):
-                        depth_mm = cv2.dilate(depth_mm, np.ones((5, 5), dtype=np.uint8))
+                    depth_mm = _fill_sparse_depth_holes(scaled.astype('<u2'))
 
                     left, right = Image(), Image()
                     left.header = data.header
@@ -436,9 +499,9 @@ class RtabmapNativeLocalizer:
                     cinfo.height, cinfo.width = img_h, img_w
                     cinfo.distortion_model = 'plumb_bob'
                     cinfo.d = [0.0] * 5
-                    cinfo.k = self._K.reshape(-1).tolist()
+                    cinfo.k = K_scaled.reshape(-1).tolist()
                     cinfo.r = np.eye(3, dtype=float).reshape(-1).tolist()
-                    cinfo.p = np.column_stack((self._K, np.zeros(3))).reshape(-1).tolist()
+                    cinfo.p = np.column_stack((K_scaled, np.zeros(3))).reshape(-1).tolist()
 
                     body_from_cam = body_from_cloud @ np.linalg.inv(self._color_from_depth)
                     cam_tf = TransformStamped().transform
@@ -455,8 +518,10 @@ class RtabmapNativeLocalizer:
                     data.right = right
                     data.left_camera_info = [cinfo]
                     data.local_transform = [cam_tf]
-            except Exception:
-                pass
+            except Exception as exc:
+                if now - self._last_rgb_err_mono >= 5.0:
+                    self._last_rgb_err_mono = now
+                    log.warning('[saved_nav] native RTAB-Map RGB/depth packaging failed: %s', exc)
 
         try:
             self._tf_pub.publish(tf_msg)
@@ -564,17 +629,35 @@ class RtabmapNativeLocalizer:
             except Exception:
                 pass
             self._log_file = None
+        io_thread, self._io_thread = self._io_thread, None
+        if io_thread is not None and io_thread.is_alive():
+            io_thread.join(timeout=2.0)
+        io_exec, self._io_executor = self._io_executor, None
+        io_node, self._io_node = self._io_node, None
+        if io_exec is not None:
+            try:
+                if io_node is not None:
+                    io_exec.remove_node(io_node)
+                io_exec.shutdown()
+            except Exception:
+                pass
+        owner = io_node if io_node is not None else self._node
         for pub in self._pubs:
             try:
-                self._node.destroy_publisher(pub)
+                owner.destroy_publisher(pub)
             except Exception:
                 pass
         for sub in self._subs:
             try:
-                self._node.destroy_subscription(sub)
+                owner.destroy_subscription(sub)
             except Exception:
                 pass
         self._pubs, self._subs = [], []
+        if io_node is not None:
+            try:
+                io_node.destroy_node()
+            except Exception:
+                pass
         if self._tmpdir is not None:
             shutil.rmtree(self._tmpdir, ignore_errors=True)
             self._tmpdir = None

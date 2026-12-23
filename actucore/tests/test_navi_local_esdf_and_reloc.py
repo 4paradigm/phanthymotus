@@ -17,7 +17,7 @@ def test_local_esdf_propagates_side_obstacles_decays_dynamic_and_curves_smoothly
     grid = esdf.update(obs, odom_delta=(0.0, 0.0, 0.0), now_s=10.0)
     assert float(grid.min()) == pytest.approx(0.0, abs=1e-4)
 
-    arc = esdf.best_smooth_arc(
+    arc = esdf.mppi_step(
         goal_dist_m=2.5, goal_yaw_rad=0.0,
         vx_max=0.40, wz_max=0.60, radius_m=0.25, safety_margin_m=0.08,
     )
@@ -102,4 +102,17 @@ def test_mppi_curves_smoothly_around_front_obstacle_and_returns_none_on_dead_end
     assert esdf_wall.mppi_step(
         goal_dist_m=2.0, goal_yaw_rad=0.0,
         vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
+    ) is None
+
+
+def test_mppi_three_disc_footprint_rejects_nose_collision_for_elongated_chassis():
+    esdf = LocalEsdf(decay_s=2.5)
+    # Wall across [-1.4, 1.4] at x=0.62 m: center disc (radius 0.25 + margin 0.08 = 0.33)
+    # would clear at x=0.25, but an elongated chassis (half_length=0.55 -> nose +0.30 m)
+    # hits the wall on step 1 and must return None.
+    wall_y = np.linspace(-1.4, 1.4, 60)
+    esdf.update(np.column_stack((np.full_like(wall_y, 0.62), wall_y)), now_s=1.0)
+    assert esdf.mppi_step(
+        goal_dist_m=2.0, goal_yaw_rad=0.0,
+        vx_max=0.35, wz_max=0.50, radius_m=0.25, half_length_m=0.55, safety_margin_m=0.08,
     ) is None

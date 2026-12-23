@@ -1152,16 +1152,15 @@ class NaviPlugin:
                     "tag_name": name, "map_id": grid.map_id, "revision": grid.revision}
 
     def _map_pose_age_limits(self, *, monotonic_ages: bool = False):
-        # Estimated (pending real-robot calibration):
-        # - Monotonic mode: pose_age <= 1500 ms ensures fresh odometry propagation;
-        #   match_age <= 4000 ms bridges 2-4 missed 1-2 Hz Jetson scan matches
-        #   while odometry maintains short-horizon continuity.
-        # - Wall-clock fallback: 5000 ms / 8000 ms absorbs cross-container clock
-        #   skew when same-process monotonic ages are absent.
+        # Monotonic mode: pose_age <= 1500 ms ensures fresh live odometry propagation;
+        # match_age <= 60000 ms aligns with Perception's _MAX_MATCH_BRIDGE_S (60 s) so
+        # 180-deg U-turns and reverse-facing corridor segments bridge continuously on
+        # odometry until the next RTAB-Map loop/proximity match.
+        # Wall-clock fallback: 5000 ms pose budget absorbs cross-container clock skew.
         obs_ms = int(self._config.max_obs_age_ms)
         if monotonic_ages:
-            return max(1500, obs_ms), max(15000, obs_ms)
-        return max(5000, obs_ms), max(15000, obs_ms)
+            return max(1500, obs_ms), max(60000, obs_ms)
+        return max(5000, obs_ms), max(60000, obs_ms)
 
     def _localized_xyyaw(self, snapshot, now_ms):
         pose = self._map_pose
@@ -1612,7 +1611,7 @@ class NaviPlugin:
             if forward_near_obs or front_brake_avoidable:
                 mppi_vx_max = (
                     min(self._config.vx_max, float(decision.values[0]))
-                    if forward_near_obs else self._config.vx_max * 0.75
+                    if forward_near_obs else self._config.vx_max * 0.55
                 )
                 mppi_cmd = route.local_esdf.mppi_step(
                     distance, yaw_err,
@@ -1621,6 +1620,7 @@ class NaviPlugin:
                     floor_vx=self._config.floor_vx,
                     floor_wz_moving=self._config.floor_wz_moving,
                     radius_m=self._config.half_width_m,
+                    half_length_m=max(self._config.half_width_m, 0.5 * (self._config.reactive_rear_m or 0.0)),
                     safety_margin_m=max(0.08, self._config.clearance_margin_m),
                     prev_vx=float(self._published_twist[0]),
                     prev_wz=float(self._published_twist[2]),

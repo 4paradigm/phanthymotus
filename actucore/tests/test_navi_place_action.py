@@ -337,7 +337,7 @@ def test_expired_geometry_cannot_complete_action_at_goal(place_card):
     s.depth()
     action = s.start()["action_id"]
     s.card._tick()
-    s.now[0] += (max(15000, s.card._config.max_obs_age_ms) + 10) / 1000.
+    s.now[0] += (max(60000, s.card._config.max_obs_age_ms) + 10) / 1000.
     s.depth()
     s.pose(x=3., last_match_stamp_ms=1000000)
     s.card._tick()
@@ -831,8 +831,8 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     s.pose()
     assert s.start()["action_id"]
     if older == "geometry":
-        # The propagated body pose is current, its last scan approaches the 15000 ms match budget.
-        s.now[0] += 14.95
+        # The propagated body pose is current, its last scan approaches the 60000 ms match budget.
+        s.now[0] += 59.95
         s.pose(last_match_stamp_ms=1_000_000)
         s.depth()
     else:
@@ -843,7 +843,7 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     motion = s.packets[-1]
     assert any(motion["values"])
     if older == "geometry":
-        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 15000
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 60000
     else:
         assert motion["obs_stamp_ms"] == 1_000_000
         assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 475

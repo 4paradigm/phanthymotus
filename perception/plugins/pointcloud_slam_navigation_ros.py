@@ -33,6 +33,9 @@ def _publish(publisher, payload):
     publisher.publish(message)
 
 
+_MAX_MATCH_BRIDGE_S = 60.0
+
+
 class SavedNavigationNode(Node):
     def __init__(self, root, identity, places, project_stop, *, on_pose=None, on_status=None):
         super().__init__('pointcloud_slam_saved_navigation')
@@ -150,7 +153,7 @@ class SavedNavigationNode(Node):
         with self._condition:
             if not self._inactive() and self._anchor is not None and self._latest is not None:
                 now = time.monotonic()
-                max_match_age_s = max(self._stream.max_age_s, 15.0)
+                max_match_age_s = max(self._stream.max_age_s, _MAX_MATCH_BRIDGE_S)
                 if (now - self._latest[3] > self._stream.max_age_s
                         or now - self._anchor[3] > max_match_age_s):
                     # Missing odometry or exceeding the dead-reckoning bridge window
@@ -365,7 +368,7 @@ class SavedNavigationNode(Node):
         age_scan = now - scan_received
         dist = float(np.linalg.norm(delta[:2, 3]))
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
-        max_match_age_s = max(self._stream.max_age_s, 60.0)
+        max_match_age_s = max(self._stream.max_age_s, _MAX_MATCH_BRIDGE_S)
         max_dist_m = 10.0
         # Allow full 180-deg U-turns when live odometry is fresh; keep 120-deg bound on stale odom.
         max_dyaw_rad = math.pi + 1e-3 if age_odom < 0.3 else math.radians(120)

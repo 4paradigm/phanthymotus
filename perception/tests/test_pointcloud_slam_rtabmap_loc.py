@@ -6,8 +6,10 @@ import numpy as np
 
 from plugins.pointcloud_slam_rtabmap_loc import (
     RtabmapNativeLocalizer,
+    _fill_sparse_depth_holes,
     _planar_matrix,
     _quaternion_from_matrix,
+    _scaled_intrinsics,
     localization_parameters,
 )
 
@@ -110,3 +112,25 @@ def test_native_localizer_gates_on_loop_or_proximity_and_corrects_on_subsequent_
     assert len(emitted) == 2
     assert emitted[1][4]['proximity_detection_id'] == 55
     assert math.isclose(emitted[1][1][0, 3], 3.6, abs_tol=1e-6)
+
+
+def test_sparse_depth_hole_fill_uses_nearest_foreground_without_background_bleed():
+    # Foreground object at 1000 mm next to distant wall at 4000 mm, separated by zero holes.
+    depth = np.zeros((20, 20), dtype='<u2')
+    depth[10, 8] = 1000  # foreground
+    depth[10, 10] = 4000  # background wall
+    filled = _fill_sparse_depth_holes(depth, kernel_size=5)
+    # Valid foreground pixel MUST stay 1000 mm (never overwritten by 4000 mm background).
+    assert int(filled[10, 8]) == 1000
+    # Valid background pixel MUST stay 4000 mm.
+    assert int(filled[10, 10]) == 4000
+    # Zero hole between foreground (1000) and background (4000) takes nearest foreground (1000).
+    assert int(filled[10, 9]) == 1000
+
+
+def test_scaled_intrinsics_rescales_for_mismatched_live_resolution():
+    K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
+    K_half = _scaled_intrinsics(K, 640, 480, 320, 240)
+    np.testing.assert_allclose(K_half, [[250.0, 0.0, 160.0], [0.0, 250.0, 120.0], [0.0, 0.0, 1.0]])
+    K_same = _scaled_intrinsics(K, 640, 480, 640, 480)
+    np.testing.assert_allclose(K_same, K)
