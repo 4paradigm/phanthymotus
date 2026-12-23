@@ -4912,3 +4912,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_measure_
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_table_db*.py -q
 ```
+
+## Garment detection (optional, off by default)
+
+Enable `plugins.garment.enabled` for one visual processor, `garment_detection`.
+Connect one `image/jpeg` camera. The card publishes `garment/1` JSON on
+`<input_topic>/garment` with categories, confidences, pixel boxes and optional
+shirt outlines and landmarks. See [model setup and output fields](docs/garment.md).
