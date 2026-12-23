@@ -324,9 +324,11 @@ class IKPlugin:
         arm_prop: dict = {
             "type": "string",
             "description": (
-                f"机械臂名称（当前可用：{arm_names}；也支持 left/right/左臂/右臂，缺省为默认臂）"
+                f"单臂模式臂名（当前可用：{arm_names}；也支持 left/right/左臂/右臂，缺省为默认臂）。"
+                "与 arms 二选一：单臂动作传 arm + 对应目标字段，多臂同步请改传 arms"
                 if arm_names
-                else "可选臂段名（移动前先无参调用 get_pose 获取全部可用机械臂名称；也支持 left/right/左臂/右臂）"
+                else "单臂模式臂名（移动前先无参调用 get_pose 获取全部可用机械臂名称；也支持 left/right/左臂/右臂）。"
+                "与 arms 二选一：单臂动作传 arm + 对应目标字段，多臂同步请改传 arms"
             ),
         }
         return [{
@@ -443,7 +445,7 @@ class IKPlugin:
                     "arms": {
                         "type": "object",
                         "description": (
-                            "多臂同步目标字典（一次调用同拍起跑并做双臂互碰联合预检）："
+                            "多臂同步目标字典（与 arm 二选一，传 arms 时忽略 arm 及单臂目标字段；一次调用同拍起跑并做双臂互碰联合预检）："
                             "move_to 传 {\"arm_l\": [x,y,z], \"arm_r\": {\"pose\":[...],\"elbow_pose\":[...]}}；"
                             "execute_sequence 支持混合传参（某臂传圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\"}、另臂传折线顶点列表 [[...],...]）；"
                             "move_arc 传 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, ...}；"
