@@ -33,7 +33,7 @@ DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变�
 # 若指令与实测偏差超过 0.15 rad (~8.6°)，说明外力碰撞/外部接管/掉帧已发生，须重新锚定到实测角防止弹跳。
 DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定（estimated）
 DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长（estimated），消除极短轨迹的机械冲击
-DEFAULT_SMOOTH_PASSES = 2         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
+DEFAULT_SMOOTH_PASSES = 3         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
 # 起手到序列首点距离超过此估计阈值（约半臂展）时，首段改用 MoveJ 自然过渡，避免长直线 MoveL 折肘擦身
 APPROACH_MOVEJ_DIST_M = 0.35
 
@@ -264,6 +264,7 @@ def solve_sequence(
 
     # 构建 (所属原始 waypoint 下标, 起点, 终点, 是否仅位置) 段列表
     segments: list[tuple[int, tuple[float, ...], tuple[float, ...], bool]] = []
+    approach_traj: tuple[tuple[float, ...], ...] = ()
     wp0, pos_only0 = validated[0]
     if connect_from_current:
         approach_dist = math.sqrt(
@@ -272,8 +273,8 @@ def solve_sequence(
             + (current_pose[2] - wp0[2]) ** 2
         )
         if approach_dist > APPROACH_MOVEJ_DIST_M and len(validated) > 1:
-            # 起手到序列首点跨度较大（如垂臂直接起手画图）：首段改用 MoveJ 双种子择优自然抬到首点，
-            # 避免长达 1m 的直线 MoveL 折肘擦腰/腿，到达首点后再严格按 2cm 笛卡尔直线绘制后续图形。
+            # 起手到序列首点跨度较大（如垂臂直接起手画图）：首段独立做 MoveJ S 曲线过渡，
+            # 到达首点自然减速后再启动图形段的独立 S 曲线绘制，避免高速度直接撞进首个拐角。
             approach = solve_joint_space_point(
                 solver,
                 wp0,
@@ -284,6 +285,7 @@ def solve_sequence(
                 elbow_pose=elbow_pose,
                 collision_checker=collision_checker,
                 collision_joint_map=collision_joint_map,
+                initial_velocity=initial_velocity,
             )
             if not approach.ok:
                 return SequenceResult(
@@ -294,6 +296,7 @@ def solve_sequence(
                     reason=f"第 0 个位姿起手过渡失败：{approach.reason}",
                 )
             prev_q = approach.waypoints[-1]
+            approach_traj = approach.trajectory
             solved_waypoints.append(prev_q)
             max_pos_err = max(max_pos_err, approach.max_position_error_m)
             max_rot_err = max(max_rot_err, approach.max_rotation_error_rad)
@@ -390,16 +393,30 @@ def solve_sequence(
             max_step = max(max_step, jump)
 
     vel = max_velocity if max_velocity is not None else [1.0] * solver.dof
-    traj = resample_joint_trajectory(
-        solved_waypoints,
-        rate_hz=rate_hz,
-        max_velocity=vel,
-        min_duration_s=min_duration_s,
-        smooth_passes=smooth_passes if len(solved_waypoints) > 2 else 0,
-        initial_velocity=initial_velocity,
-        lower_limits=solver.lower,
-        upper_limits=solver.upper,
-    )
+    if approach_traj and len(solved_waypoints) > 2:
+        # 起手过渡段与图形绘制段分开做 S 曲线，起手到位后平滑起笔绘制，避免高速冲入首拐角
+        draw_waypoints = solved_waypoints[1:]
+        draw_traj = resample_joint_trajectory(
+            draw_waypoints,
+            rate_hz=rate_hz,
+            max_velocity=vel,
+            min_duration_s=min_duration_s,
+            smooth_passes=smooth_passes if len(draw_waypoints) > 2 else 0,
+            lower_limits=solver.lower,
+            upper_limits=solver.upper,
+        )
+        traj = list(approach_traj) + (list(draw_traj[1:]) if len(draw_traj) > 1 else [])
+    else:
+        traj = resample_joint_trajectory(
+            solved_waypoints,
+            rate_hz=rate_hz,
+            max_velocity=vel,
+            min_duration_s=min_duration_s,
+            smooth_passes=smooth_passes if len(solved_waypoints) > 2 else 0,
+            initial_velocity=initial_velocity,
+            lower_limits=solver.lower,
+            upper_limits=solver.upper,
+        )
     return SequenceResult(
         ok=True,
         waypoints=tuple(solved_waypoints),

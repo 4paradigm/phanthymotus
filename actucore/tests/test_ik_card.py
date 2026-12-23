@@ -1525,3 +1525,21 @@ def test_finished_arm_holds_last_commanded_frame_and_hot_config_syncs_tracker():
     assert cmds[2]["values"][0] == pytest.approx(0.20)
     assert cmds[3]["values"][0] == pytest.approx(0.20)
     assert cmds[3]["values"][3] == pytest.approx(0.20)
+
+    # 4. execute_sequence.arms 兼容 {"poses": [...]} 字典写法
+    card.dispatch("ik", {"action": "interrupt"})
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.2, 0.0, 0.6, 0.2, 0.0, 0.6],
+        "stamp_ms": _now_ms(),
+    })))
+    p_l0 = list(card._solvers["arm_l"].forward([0.2, 0.0, 0.6])[:3])
+    p_r0 = list(card._solvers["arm_r"].forward([0.2, 0.0, 0.6])[:3])
+    res_seq = card.dispatch("ik", {
+        "action": "execute_sequence",
+        "arms": {
+            "arm_l": {"poses": [[p_l0[0] + 0.02, p_l0[1], p_l0[2]], [p_l0[0] + 0.02, p_l0[1], p_l0[2] + 0.02]]},
+            "arm_r": [[p_r0[0] + 0.02, p_r0[1], p_r0[2]]],
+        },
+    })
+    assert res_seq["ok"] is True, res_seq
