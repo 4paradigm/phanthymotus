@@ -515,7 +515,7 @@ class IKPlugin:
                     },
                     "interrupt": {
                         "params": ["arm"],
-                        "description": "立即停止当前轨迹下发并保持当前姿态（不传 arm 停止全部臂）",
+                        "description": "急停：立即停止当前轨迹并触发全局运动中断钩子（部分机型会关闭底层使能并暂停下游伺服）。仅在用户明确喊停或急停时调用；中途改道/换动作直接调用 move_to/execute_sequence 覆盖即可，切勿先调 interrupt",
                     },
                 },
                 "x-completion": {
