@@ -854,5 +854,49 @@ def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
     assert dec_ins.flange_pose is None and dec_ins.status == P.BLIND
 
 
+def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():
+    """Overhead-pitched camera depth biases tall upright objects toward their upper shoulder/cap;
+    with detected table + 3D upright height, policy pulls grasp Z down to 45% height above table."""
+    from plugins.armnavi.scene import SceneSnapshot, TableSurface
+
+    prof = Prof.PRESETS["dexterous_hand"]
+    cfg = P.Config(min_table_z_m=-0.70, workspace_lower=(-1.2, -1.2, -0.8), confirm_hits=1, confirm_window=1)
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    # Table at -0.476 m, 15 cm tall upright bottle -> true waist is -0.476 + 0.45*0.15 = -0.4085 m,
+    # whereas overhead 30th-percentile depth sampled the bottle shoulder at z = -0.367 m!
+    tbl = TableSurface(z_m=-0.476, front_x_m=0.45, back_x_m=0.95, min_y_m=-0.5, max_y_m=0.5, inliers=400, confidence=1.0)
+    geom_up = D.ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0), verticality=0.99, elongation=2.1,
+        extents_3d=(0.06, 0.05, 0.13), height_above_table_m=0.15, point_count=200,
+    )
+    obs = Observation3D(
+        position_base=np.array([0.50, 0.16, -0.367]),
+        depth_m=0.75,
+        extent_m=(0.06, 0.12),
+        confidence=0.9,
+        geometry_3d=geom_up,
+    )
+    live_flange = (0.25, 0.16, -0.30, 0.0, 0.0, 0.0, 1.0)
+    dec = P.step(
+        candidates_3d=[obs],
+        live_flange_pose=live_flange,
+        has_extrinsics=True,
+        config=cfg,
+        state=st,
+        dt=0.05,
+        scene=SceneSnapshot(frame="torso_link", table=tbl),
+    )
+    assert dec.flange_pose is not None
+    assert dec.target_pos_base is not None
+    assert dec.target_pos_base[2] == pytest.approx(-0.476 + 0.45 * 0.15, abs=1e-4)
+
+
+
 
 

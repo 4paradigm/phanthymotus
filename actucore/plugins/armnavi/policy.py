@@ -1451,6 +1451,32 @@ def step(
     else:
         assert state.tracker.position is not None
         target_pos = state.tracker.position
+
+    # Overhead-camera Z-bias correction for upright tabletop objects:
+    # From a pitched-down head camera (~45-55 deg), the nearest 30th-percentile depth
+    # pixels fall on the upper half/shoulder of a tall upright object (+3-4 cm above
+    # mid-body). When 3D foreground PCA confirms an upright object on a detected table,
+    # pull the grasp target Z down to its true 3D mid-body (45% of height above table,
+    # floored at +5.5 cm above table so fingers/palm stay safely clear of the tabletop).
+    geom = state.tracker.geometry_3d
+    if (
+        scene is not None
+        and scene.table is not None
+        and geom is not None
+        and not geom.lying_flat
+        and geom.height_above_table_m is not None
+        and geom.height_above_table_m >= 0.08
+    ):
+        waist_z = max(
+            float(scene.table.z_m) + 0.055,
+            float(scene.table.z_m) + 0.45 * float(geom.height_above_table_m),
+        )
+        if float(target_pos[2]) > waist_z:
+            target_pos = np.array(
+                [float(target_pos[0]), float(target_pos[1]), waist_z],
+                dtype=np.float64,
+            )
+
     target_tuple = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
     eff_mode: str | None = None
     eff_tilt: float | None = None
