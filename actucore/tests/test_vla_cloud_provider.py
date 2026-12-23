@@ -435,12 +435,19 @@ def _until(condition, seconds=1.0):
 def loopback():
     servers = []
 
-    def start(respond, tls=None):
+    def start(respond, tls=None, *, accepted=None):
+        class Server(ThreadingHTTPServer):
+            def get_request(self):
+                sock, address = super().get_request()
+                if accepted is not None:
+                    accepted.append(sock)
+                return sock, address
+
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def handle_route(self):
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 respond(self)
 
             do_GET = do_POST = handle_route
@@ -448,7 +455,7 @@ def loopback():
             def log_message(self, *_):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = Server(("127.0.0.1", 0), Handler)
         if tls is not None:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -463,12 +470,125 @@ def loopback():
         server.server_close()
 
 
-def _reply(handler, payload, status=200):
+def _reply(handler, payload, status=200, *, close=False):
     body = json.dumps(payload).encode()
     handler.send_response(status)
+    if close:
+        handler.send_header("Connection", "close")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def test_rpc_reuses_one_socket_until_provider_close_and_health_is_separate(loopback):
+    accepted, calls, eof = [], [], threading.Event()
+
+    def respond(handler):
+        calls.append((handler.path, handler.connection))
+        if handler.path == "/capabilities":
+            _reply(handler, CAPABILITIES)
+        elif handler.path == "/healthz":
+            _reply(handler, {"status": "ok"})
+        else:
+            seq = json.loads(handler.body)["seq"]
+            _reply(handler, {"seq": seq, "actions": [[seq]]})
+            if seq == 2 and not handler.rfile.read(1):
+                eof.set()
+
+    provider = make_provider(endpoint=loopback(respond, accepted=accepted), timeout_ms=1000)
+    try:
+        assert provider.capabilities() == CAPABILITIES
+        assert provider.infer(_observation()) == [[1]]
+        assert provider.infer(_observation()) == [[2]]
+        assert len(accepted) == 1
+        assert provider._get("/healthz") == {"status": "ok"}
+        rpc, health = accepted
+        assert calls == [("/capabilities", rpc), ("/infer", rpc), ("/infer", rpc), ("/healthz", health)]
+        assert not eof.is_set()
+    finally:
+        provider.close()
+    assert eof.wait(1), "close left the cached RPC connection open"
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["silent-idle-close", "connection-close"])
+def test_rpc_reconnects_after_server_close(loopback, declared):
+    accepted, closed = [], threading.Event()
+
+    def respond(handler):
+        seq = json.loads(handler.body)["seq"]
+        _reply(handler, {"seq": seq, "actions": [[seq]]}, close=declared and seq == 1)
+        if seq != 1:
+            return
+        if not declared:
+            handler.close_connection = True
+            handler.connection.shutdown(socket.SHUT_WR)
+            closed.set()
+        elif not handler.rfile.read(1):  # client must retire the socket before another request
+            closed.set()
+
+    provider = make_provider(endpoint=loopback(respond, accepted=accepted), timeout_ms=1000)
+    try:
+        assert provider.infer(_observation()) == [[1]]
+        assert closed.wait(1)
+        assert provider.infer(_observation()) == [[2]]
+        assert len(accepted) == 2
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("fault,error", [
+    ("eof", None), ("twice", "transport failed"), ("truncated", "incomplete response"), ("status", "HTTP 503"),
+])
+def test_rpc_retries_identical_payload_only_once_and_only_before_response(loopback, fault, error):
+    accepted, bodies = [], []
+
+    def respond(handler):
+        bodies.append(handler.body)
+        if len(bodies) == 1 or (len(bodies) >= 3 and fault != "twice"):
+            _reply(handler, {"actions": [[1]]})
+        elif fault == "status":
+            handler.send_response(503)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            handler.close_connection = True
+        else:
+            if fault == "truncated":
+                handler.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{"actions":')
+            handler.close_connection = True
+
+    provider = make_provider(endpoint=loopback(respond, accepted=accepted), timeout_ms=1000)
+    try:
+        assert provider.infer(_observation()) == [[1]]
+        if not error:
+            assert provider.infer(_observation()) == [[1]]
+        else:
+            with pytest.raises(RuntimeError, match=error):
+                provider.infer(_observation())
+        if fault in ("eof", "twice"):
+            assert len(accepted) == 2 and len(bodies) == 3
+            assert bodies[1] == bodies[2] != bodies[0]
+        else:
+            assert len(accepted) == 1 and len(bodies) == 2
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("disconnect", [ConnectionResetError, ssl.SSLEOFError])
+def test_rpc_does_not_replay_after_status_line_if_headers_reset(disconnect):
+    # Keep http.client's parser, but place the reset exactly after the status line.
+    sock, interrupted = Mock(), Mock()
+    interrupted.readline.side_effect = [b"HTTP/1.1 503 Busy\r\n", disconnect()]
+    first = BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{"actions":[[1]]}')
+    sock.makefile.side_effect = [first, interrupted]
+    provider = make_provider(timeout_ms=1000)
+    provider._connect = Mock(return_value=sock)
+    try:
+        assert provider.infer(_observation()) == [[1]]
+        with pytest.raises(RuntimeError, match="incomplete response headers"):
+            provider.infer(_observation())
+        provider._connect.assert_called_once()
+    finally:
+        provider.close()
 
 
 def test_health_probe_refreshes_cache_without_waiting_for_provider_lock(http, monkeypatch):
@@ -541,6 +661,7 @@ def test_slow_drip_times_out_at_total_budget_and_releases_connection(loopback, d
                 handler.wfile.write(part)
                 time.sleep(0.015)  # each write is quicker than the total deadline
         except OSError:
+            handler.close_connection = True
             disconnected.set()
 
     provider = make_provider(endpoint=loopback(respond) + "/prefix", timeout_ms=500)
@@ -603,6 +724,7 @@ def test_close_wakes_waiters_before_pending_http_and_discards_late_results(loopb
         else:
             got_infer.set()
         if release.wait(2):
+            handler.close_connection = True
             try:
                 _reply(handler, {"status": "ok", "ready": True, "actions": [[0.0]]})
             except OSError:

@@ -2157,14 +2157,44 @@ def _start_playback(monkeypatch, provider, descriptor=DESCRIPTOR, *, rtc=True):
     assert not pub.messages
     now += 5 / 16
 
-    def tick(*, skipped=0):
+    def tick(*, skipped=0, fresh=True):
         nonlocal now
         now += skipped / 16
-        _feed_observation(card, int(now * 1000), received_mono=now)
+        if fresh:
+            _feed_observation(card, int(now * 1000), received_mono=now)
         card._tick()
         now += 1 / 16
 
     return card, pub.messages, tick
+
+
+@pytest.mark.parametrize("size,remaining,fresh,delay", [
+    (50, 25, True, 5), (12, 9, True, 5), (11, 7, True, 5),
+    # No newer sample until the tail is short or already exhausted.
+    (50, 3, False, 2), (50, 1, False, 0), (50, 0, False, 0),
+])
+def test_rtc_prefetch_uses_the_available_tail(monkeypatch, size, remaining, fresh, delay):
+    class Provider(_OfflineProvider):
+        def infer(self, observation, **hints):
+            self.hints = hints
+            return super().infer(observation)
+
+    old = [[i / 100] * 7 for i in range(size)]
+    provider = Provider(chunk=old)
+    card, messages, tick = _start_playback(monkeypatch, provider)
+    assert provider.hints == {"inference_delay": 0}
+    for _ in range(size - remaining):
+        tick(fresh=fresh)
+    assert card.dispatch("info", {})["prefetches"] == 0
+    tick()
+    assert card.dispatch("info", {})["prefetches"] == int(remaining > 0)
+    _, worker = provider.inferences.get(timeout=2)
+    _join_worker(worker)
+    expected = {"inference_delay": delay}
+    if remaining:
+        expected["prev_chunk"] = old[-remaining:]
+    assert provider.hints == expected
+    assert [m["values"] for m in messages] == old[:size - remaining + 1]
 
 
 @pytest.mark.parametrize("descriptor,quaternions,rtc", [
@@ -2192,28 +2222,30 @@ def test_continuous_prefetch_keeps_publishing_then_aligns_and_blends(monkeypatch
     provider = Provider(chunk=old)
     card, messages, tick = _start_playback(monkeypatch, provider, descriptor, rtc=rtc)
     assert (provider.delay, provider.tail) == (0, [])
-    for _ in range(9):
+    before = 7 if rtc is True else 9  # Five periods of latency plus four (RTC) or two of headroom.
+    for _ in range(before):
         tick()
     info = card.dispatch("info", {})
     assert info["infer_ewma_ms"] == pytest.approx(312.5) and info["prefetches"] == 0
     provider.chunk, provider.block = new, "infer"
     try:
-        tick()  # seven remaining: five periods of latency plus two of headroom
+        tick()
         obs, worker = provider.inferences.get(timeout=2)
         assert obs.t_capture_ms == messages[-1]["stamp_ms"] > messages[-1]["obs_stamp_ms"]
-        assert (provider.delay, provider.tail) == ((5, old[9:]) if rtc is True else (0, []))
+        assert (provider.delay, provider.tail) == ((5, old[before:]) if rtc is True else (0, []))
         tick()
         assert worker.is_alive() and provider.inferences.empty()
-        assert [m["values"] for m in messages] == old[:11]
+        played = before + 2
+        assert [m["values"] for m in messages] == old[:played]
     finally:
         provider.release.set()
     _join_worker(worker)
     for i in range(5):  # first four blended; the fifth must already be entirely new
         tick()
-        step = messages[11 + i]
+        step = messages[played + i]
         assert step["chunk"] == {"index": i, "size": 14} and step["obs_stamp_ms"] == obs.t_capture_ms
         w = .5 * (1 - math.cos(math.pi * (i + 1) / 5))
-        expected = [(1 - w) * a + w * b for a, b in zip(old[11 + i], new[2 + i])]
+        expected = [(1 - w) * a + w * b for a, b in zip(old[played + i], new[2 + i])]
         for offset in quaternions:
             expected[offset:offset + 4] = new[2 + i][offset:offset + 4]
         assert step["values"] == pytest.approx(expected)

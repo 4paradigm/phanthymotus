@@ -45,10 +45,23 @@ _LEGACY_DEPTH_BYTES = 640 * 480 * 2  # Uncalibrated image/depth-zlib: uint16 mil
 # DNS can outlive a stopped card. Keep it bounded across restarts and reserve
 # an independent lane so a stalled inference cannot consume the probe slot.
 _SLOTS = {lane: threading.BoundedSemaphore(8) for lane in ("rpc", "health")}
+_DISCONNECTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError,
+                ssl.SSLEOFError, ssl.SSLZeroReturnError)
 
 
 class _RequestError(RuntimeError):
     """Fixed transport diagnostics, without URLs, credentials or payloads."""
+
+
+class _RPCResponse(http.client.HTTPResponse):
+    def begin(self):
+        try:
+            super().begin()
+        except _DISCONNECTS:
+            # getresponse() can reset mid-header, after a status already ruled out replay.
+            if isinstance(self.status, int):
+                raise _RequestError("vla_cloud incomplete response headers") from None
+            raise
 
 
 class _Flight:
@@ -143,6 +156,7 @@ class VLACloudProvider:
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self._active = {}
+        self._idle_rpc = None
         self._probe = None
         self._healthy_until = 0.0
 
@@ -274,14 +288,17 @@ class VLACloudProvider:
             self._closed.set()
             self._healthy_until = 0.0
             self._capabilities = None
+            idle, self._idle_rpc = self._idle_rpc, None
             active = tuple(self._active.values())
         for flight in active:
             flight.cancel()
+        if idle is not None:
+            idle.close()
 
     # ── transport ────────────────────────────────────────────────────────────
 
     def _headers(self) -> dict:
-        headers = {"Content-Type": "application/json", "Connection": "close"}
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         return headers
@@ -301,6 +318,8 @@ class VLACloudProvider:
 
     def _send(self, request) -> dict:
         lane = "health" if request.selector.endswith("/healthz") else "rpc"
+        if lane == "health":
+            request.add_header("Connection", "close")
         budget = min(self._timeout, 0.5) if lane == "health" else self._timeout
         flight = _Flight(getattr(request, "vla_deadline", time.monotonic() + budget))
         slots = _SLOTS[lane]
@@ -378,14 +397,36 @@ class VLACloudProvider:
         raise OSError("no configured endpoint address connected")
 
     def _exchange(self, request, flight):
-        connection = http.client.HTTPConnection(self._host, self._port)
-        connection.auto_open = 0
+        keep_alive = request.get_header("Connection") == "keep-alive"
+        connection = None
+        if keep_alive:
+            with self._lock:
+                connection, self._idle_rpc = self._idle_rpc, None
         try:
-            sock = connection.sock = self._connect(flight)
-            sock.settimeout(flight.remaining())
-            connection.request(request.get_method(), request.selector, request.data, dict(request.header_items()))
-            sock.settimeout(flight.remaining())
-            with connection.getresponse() as response:
+            while True:
+                reused = connection is not None
+                if reused:
+                    flight.attach(connection.sock)
+                    connection.response_class = _RPCResponse
+                else:
+                    connection = http.client.HTTPConnection(self._host, self._port)
+                    connection.auto_open = 0
+                    connection.sock = self._connect(flight)
+                connection.sock.settimeout(flight.remaining())
+                try:
+                    connection.request(request.get_method(), request.selector, request.data,
+                                       dict(request.header_items()))
+                    connection.sock.settimeout(flight.remaining())
+                    response = connection.getresponse()
+                    break
+                except _DISCONNECTS:
+                    # RemoteDisconnected is a ConnectionResetError. Replay only a stale
+                    # idle socket, once, before a response and within this same flight.
+                    if not reused or self._closed.is_set():
+                        raise
+                    connection.close()
+                    connection = None
+            with response:
                 if not 200 <= response.status < 300:
                     raise _RequestError(f"vla_cloud HTTP {response.status}")
                 size = response.length
@@ -400,9 +441,16 @@ class VLACloudProvider:
             result = json.loads(body)
             if not isinstance(result, dict):
                 raise _RequestError("vla_cloud expected a JSON object")
+            if (keep_alive and response.version == 11 and not response.will_close
+                    and "close" not in response.getheader("Connection", "").lower()):
+                with self._lock:
+                    if not self._closed.is_set():
+                        flight.attach(None)  # A late cancellation must not shut down the next RPC.
+                        self._idle_rpc, connection = connection, None
             return result
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
 
 
 def _checked_depth(image, expected_bytes: int = _LEGACY_DEPTH_BYTES) -> bytes:

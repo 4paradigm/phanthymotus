@@ -1465,9 +1465,10 @@ class VLAPlugin:
         steps = self._sync.options["exec_steps"] if self._sync else 1
         rtc = self._sync is None and obs is not None and self._capabilities.get("supports_rtc") is True
         if rtc:
-            delay = round((self._infer_ewma_s or 0) * self._rate_hz)
-            delay = max(0, min(horizon - 2, delay)) if type(horizon) is int else 0
             previous, start = self._chunk, self._chunk_index
+            remaining = len(previous) - start
+            delay = round((self._infer_ewma_s or 0) * self._rate_hz)
+            delay = max(0, min(horizon - 2, delay, remaining - 1)) if type(horizon) is int else 0
 
         def work():
             try:
@@ -1482,7 +1483,7 @@ class VLAPlugin:
                     accepts_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
                     if accepts_kwargs or "inference_delay" in params:
                         hints["inference_delay"] = delay
-                    if start < len(previous) and (accepts_kwargs or "prev_chunk" in params):
+                    if remaining > 0 and (accepts_kwargs or "prev_chunk" in params):
                         hints["prev_chunk"] = [step[:] for step in previous[start:]]
                 with self._lock:
                     still_wanted = (self._job is not None and self._job[0] is token and
@@ -1606,8 +1607,14 @@ class VLAPlugin:
         if (gate is None and self._chunk_index > 0 and self._chunk_observation is not None
                 and self._job is None and not self._worker.busy and self._inflight_provider is None):
             size = len(self._chunk)  # Already sent one step and still playing: size >= 2.
-            lead = (max(1, size // 2) if self._infer_ewma_s is None else
-                    max(3, min(size - 1, math.ceil(self._infer_ewma_s * self._rate_hz) + 2)))
+            if self._infer_ewma_s is None:
+                lead = max(1, size // 2)
+            else:
+                latency = math.ceil(self._infer_ewma_s * self._rate_hz)
+                if size >= 12 and self._capabilities.get("supports_rtc") is True:
+                    lead = max(size // 2, min(size - 1, latency + 4))
+                else:
+                    lead = max(3, min(size - 1, latency + 2))
             if size - self._chunk_index <= lead:
                 obs = self.observation()
                 # Don't replace a playing plan from the same sensor sample. Open-loop has no stamp.
