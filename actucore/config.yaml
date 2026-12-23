@@ -413,7 +413,7 @@ plugins:
     rate_hz: null
     priority: 50
     resource: arm
-    # 连续性与收敛门禁（均为保守估计值 estimated，已在 Kuavo 5-W #026 上实机验证）
+    # 连续性与收敛门禁（保守工程估计值，沿用 PR #544 默认参数）
     max_pos_step_m: 0.02
     max_rot_step_rad: 0.08
     max_joint_jump_rad: 0.65
@@ -424,8 +424,8 @@ plugins:
     nullspace_gain: 0.05
     max_iterations: 60
     # 通用 URDF 连杆胶囊体自碰撞安全门禁（仅检测机器人自身碰撞，不检测外界）
-    # 以下三个半径/余量为保守估计值（estimated），仅在 URDF 连杆未声明 `<collision>` 基本几何体时作为兜底包络，
-    # 声明了 `<collision>` 的连杆优先采用 URDF 自身尺寸（已在 Kuavo 5-W #026 真机上对比 URDF 与实测验证）。
+    # 以下三个半径/余量为保守工程估计值（estimated），仅在 URDF 连杆未声明 `<collision>` 基本几何体时作为兜底包络，
+    # 声明了 `<collision>` 的连杆优先采用 URDF 自身尺寸。
     self_collision_check: true
     arm_link_radius_m: 0.040
     body_link_radius_m: 0.095

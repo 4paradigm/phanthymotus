@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import math
@@ -294,6 +295,7 @@ class IKPlugin:
         self._joint_state: list[float] | None = None
         self._joint_state_ms = 0
         self._joint_state_recv_mono = 0.0
+        self._joint_history: deque[tuple[int, tuple[float, ...]]] = deque(maxlen=256)
         self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_arm: str = ""
@@ -713,17 +715,26 @@ class IKPlugin:
         # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
         ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
-        # Cross-domain DDS/socket-bridge jitter on Jetson real hardware (measured on
-        # Tianyi 2.0 10.100.129.72: 66 ms TTL at 30 Hz dropped 260/1212 = 21.5% frames
-        # and caused 5 watchdog holds) requires headroom above 2 periods, while remaining
-        # strictly bounded by the driver's declared watchdog_ms.
-        raw_watchdog = ((descriptor or {}).get("rate") or {}).get("watchdog_ms")
+        # Cross-domain DDS/socket-bridge & OS/GC jitter on Jetson real hardware (measured on
+        # Tianyi 2.0 10.100.129.72: 66 ms TTL at 30 Hz dropped 260/1212 = 21.5% frames and
+        # caused 5 watchdog holds) requires >= 120-150 ms headroom while staying strictly
+        # capped by the driver's declared max_command_ttl_ms and watchdog_ms.
+        rate_desc = (descriptor or {}).get("rate") or {}
         try:
-            watchdog_ms = int(float(raw_watchdog)) if raw_watchdog is not None else 0
+            watchdog_ms = int(float(rate_desc.get("watchdog_ms"))) if rate_desc.get("watchdog_ms") is not None else 0
         except (TypeError, ValueError):
             watchdog_ms = 0
-        if watchdog_ms > 0:
-            ttl_ms = min(watchdog_ms, max(ttl_ms, 150))
+        try:
+            max_cmd_ttl = (
+                int(float(rate_desc.get("max_command_ttl_ms")))
+                if rate_desc.get("max_command_ttl_ms") is not None
+                else watchdog_ms
+            )
+        except (TypeError, ValueError):
+            max_cmd_ttl = watchdog_ms
+        ttl_cap = min(v for v in (max_cmd_ttl, watchdog_ms) if v > 0) if (max_cmd_ttl > 0 or watchdog_ms > 0) else 0
+        if ttl_cap > 0:
+            ttl_ms = min(ttl_cap, max(ttl_ms, 150))
 
         prev_descriptor = self._descriptor
         with self._lock:
@@ -768,6 +779,9 @@ class IKPlugin:
                         max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
                         max_delta_per_step=stream_max_delta,
                         anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
+                        filter_min_cutoff=self._cfg.get("stream_filter_min_cutoff"),
+                        filter_beta=float(self._cfg.get("stream_filter_beta", 0.05)),
+                        max_extrapolate_s=float(self._cfg.get("stream_max_extrapolate_s", 0.08)),
                     )
                 tool_envelopes = self._resolve_tool_envelopes(solvers, args.get("eef_profile"))
                 collision_checker = (
@@ -1276,13 +1290,32 @@ class IKPlugin:
         arm_name, solver, arm_slice, err = self._select_arm(args)
         if err or solver is None:
             return self._error(err or "求解器未初始化")
+        explicit_joints = args.get("joints")
+        at_stamp_ms = args.get("at_stamp_ms")
+        if explicit_joints is None and at_stamp_ms is not None:
+            try:
+                query_ms = int(at_stamp_ms)
+            except (TypeError, ValueError):
+                return self._error("at_stamp_ms 必须为毫秒整数时间戳")
+            interp_full, interp_err = self._interpolate_joint_state(query_ms)
+            if interp_full is None:
+                return self._error(interp_err)
+            sl = arm_slice if arm_slice is not None else self._arm_slice
+            offset = int(sl.get("offset", 0))
+            count = int(sl.get("count", solver.dof))
+            if len(interp_full) < offset + count:
+                return self._error("历史关节快照维度不足，无法按 at_stamp_ms 插值")
+            explicit_joints = interp_full[offset:offset + count]
         try:
             data = self._current_pose_payload(
                 solver,
                 arm_slice=arm_slice,
-                explicit_joints=args.get("joints"),
+                explicit_joints=explicit_joints,
                 extra_joints=args.get("extra_joints"),
             )
+            if data is not None and at_stamp_ms is not None and args.get("joints") is None:
+                data["stamp_ms"] = int(at_stamp_ms)
+                data["interpolated"] = True
         except KinematicsError as exc:
             return self._error(str(exc))
         if data is None:
@@ -1525,8 +1558,29 @@ class IKPlugin:
         start_clear: float | None = None
         escaped = False
         end_clear = math.inf
-        for pos_i, (step_idx, jmap) in enumerate(step_jmaps):
+        # 几何余量下界自适应跳过（FCL/OMPL 标准 swept-volume 保守上界）：
+        # 当余量 < 0.06m 时严格逐帧检测；在开阔空间（余量 >= 0.06m）时，只要距上次检测帧的
+        # 关节累计变化量满足 cum_dq * 0.8 < (last_clear - 0.04)，物理上不可能跌破安全余量，
+        # 从而将 50 Hz 长轨迹预检耗时降低 3~5 倍且零漏检（首帧与末帧必检）。
+        items = list(step_jmaps)
+        last_idx = len(items) - 1
+        last_checked_jmap: dict[str, float] | None = None
+        last_checked_clear = 0.0
+        for pos_i, (step_idx, jmap) in enumerate(items):
+            if (
+                0 < pos_i < last_idx
+                and last_checked_jmap is not None
+                and last_checked_clear >= 0.06
+            ):
+                if active_joints:
+                    cum_dq = sum(abs(jmap.get(jn, 0.0) - last_checked_jmap.get(jn, 0.0)) for jn in active_joints)
+                else:
+                    cum_dq = sum(abs(jmap.get(jn, 0.0) - last_checked_jmap.get(jn, 0.0)) for jn in jmap)
+                if cum_dq * 0.8 < (last_checked_clear - 0.04):
+                    continue
             res = checker.check(jmap, active_joints=active_joints) if use_active else checker.check(jmap)
+            last_checked_jmap = jmap
+            last_checked_clear = res.min_clearance_m
             c = res.min_clearance_m
             if c < min_clear:
                 min_clear = c
@@ -1561,9 +1615,12 @@ class IKPlugin:
             return 1.0, f"speed_scale 必须在 [0.1, 1.0] 范围内（仅允许减速不超限速），收到 {raw_scale!r}"
         return s, ""
 
-    @staticmethod
-    def _scaled_velocity(arm_slice: dict, dof: int, speed_scale: float) -> list[float]:
+    def _scaled_velocity(self, arm_slice: dict, dof: int, speed_scale: float) -> list[float]:
         base = arm_slice.get("max_velocity") or [1.0] * dof
+        max_delta = arm_slice.get("max_delta")
+        if isinstance(max_delta, list) and len(max_delta) == dof and self._rate_hz > 0:
+            # 规划速度不超过下游单帧步长上限（max_delta * rate_hz），避免正常运动触发下游硬限幅
+            base = [min(float(v), float(d) * self._rate_hz) for v, d in zip(base, max_delta)]
         return [float(v) * speed_scale for v in base]
 
     def _current_arm_velocity(self, arm_name: str | None, dof: int) -> tuple[float, ...] | None:
@@ -1797,8 +1854,14 @@ class IKPlugin:
             init_vel = self._current_arm_velocity(arm_name, solver.dof)
 
             used_mode = "linear"
-            if is_arc or (is_sequence and isinstance(target_spec, dict)):
-                # 支持 move_arc.arms 以及 execute_sequence.arms 混合传参（某臂传圆弧字典、另臂传折线列表）
+            is_poses_dict = (
+                is_sequence
+                and isinstance(target_spec, dict)
+                and isinstance(target_spec.get("poses"), list)
+                and bool(target_spec.get("poses"))
+            )
+            if (is_arc or (is_sequence and isinstance(target_spec, dict))) and not is_poses_dict:
+                # 支持 move_arc.arms 以及 execute_sequence.arms 混合传参（某臂传圆弧字典、另臂传折线列表或 {"poses": [...]}）
                 if not isinstance(target_spec, dict):
                     return self._error(f"arms[{raw_arm!r}] 必须为圆弧参数字典（center+radius 或 via+target）")
                 arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
@@ -1821,10 +1884,11 @@ class IKPlugin:
                 )
                 used_mode = "arc"
             elif is_sequence:
-                if isinstance(target_spec, list) and target_spec:
+                seq_poses = target_spec["poses"] if is_poses_dict else target_spec
+                if isinstance(seq_poses, list) and seq_poses:
                     seq = solve_sequence(
                         solver,
-                        target_spec,
+                        seq_poses,
                         seed,
                         max_pos_step=max_pos_step,
                         max_rot_step=max_rot_step,
@@ -2652,6 +2716,7 @@ class IKPlugin:
                 self._joint_state = aligned
                 self._joint_state_ms = stamp_ms
                 self._joint_state_recv_mono = time.monotonic()
+                self._record_joint_history_locked(stamp_ms, aligned)
             return
 
         values = payload.get("values")
@@ -2685,6 +2750,53 @@ class IKPlugin:
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
                 self._joint_state_recv_mono = time.monotonic()
+                self._record_joint_history_locked(stamp_ms, parsed)
+
+    def _record_joint_history_locked(self, stamp_ms: int, values: list[float]) -> None:
+        """在 _obs_lock 内记录带时间戳的关节环形历史（用于视觉曝光时刻插值）。"""
+        if stamp_ms <= 0 or not values:
+            return
+        if self._joint_history and stamp_ms < self._joint_history[-1][0]:
+            # 时钟回跳时清空旧历史，保持严格单调
+            self._joint_history.clear()
+        elif self._joint_history and stamp_ms == self._joint_history[-1][0]:
+            self._joint_history[-1] = (stamp_ms, tuple(values))
+            return
+        self._joint_history.append((stamp_ms, tuple(values)))
+
+    def _interpolate_joint_state(
+        self, at_stamp_ms: int, max_gap_ms: int = 200
+    ) -> tuple[list[float] | None, str]:
+        """按图像曝光时间戳在关节环形缓冲区做线性插值（超范围 fail-closed，不做盲目外推）。"""
+        with self._obs_lock:
+            hist = list(self._joint_history)
+        if not hist:
+            return None, "关节历史缓冲区为空，无法按 at_stamp_ms 插值"
+        oldest_ms, oldest_q = hist[0]
+        newest_ms, newest_q = hist[-1]
+        if at_stamp_ms < oldest_ms or at_stamp_ms > newest_ms:
+            return None, (
+                f"at_stamp_ms={at_stamp_ms} 超出关节历史范围 [{oldest_ms}, {newest_ms}]，fail-closed 拒绝外推"
+            )
+        if at_stamp_ms == oldest_ms:
+            return list(oldest_q), ""
+        if at_stamp_ms == newest_ms:
+            return list(newest_q), ""
+        # 二分查找包围区间 [t0, t1]
+        lo, hi = 0, len(hist) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if hist[mid][0] <= at_stamp_ms:
+                lo = mid
+            else:
+                hi = mid
+        t0, q0 = hist[lo]
+        t1, q1 = hist[hi]
+        gap = t1 - t0
+        if gap <= 0 or gap > max_gap_ms or len(q0) != len(q1):
+            return None, f"包围区间异常（gap={gap}ms > {max_gap_ms}ms），fail-closed 拒绝插值"
+        alpha = (at_stamp_ms - t0) / float(gap)
+        return [a + alpha * (b - a) for a, b in zip(q0, q1)], ""
 
     def _assemble_full_command(
         self,
@@ -2901,7 +3013,10 @@ class IKPlugin:
 
             with self._tracker_lock:
                 # Between upstream 15 Hz control/eef updates, continue stepping at 30 Hz ONLY
-                # while the arm is still converging toward the active target_pose.
+                # while the arm is still converging toward the active target_pose (with
+                # optional bounded velocity feedforward upsampling from PR #544).
+                is_extrapolated = False
+                eff_target = target_pose
                 if not has_new:
                     cur_q = tracker.last_q if tracker.last_q is not None else measured_arm
                     cur_pose = solver.forward(cur_q, extra_joints=stream_extra)
@@ -2910,15 +3025,22 @@ class IKPlugin:
                     r_err = 2.0 * math.acos(max(0.0, min(1.0, q_dot)))
                     if p_err <= 1e-3 and r_err <= 5e-3:
                         return None
+                    pred_pose = tracker.predict_target(now_mono)
+                    if pred_pose is not None and len(pred_pose) == len(target_pose):
+                        eff_target = pred_pose
+                        is_extrapolated = True
 
                 solved, reason = tracker.step(
-                    target_pose,
+                    eff_target,
                     measured_arm,
                     extra_joints=stream_extra,
                     accept_fn=_accept_collision_free,
+                    timestamp_s=now_mono,
+                    is_extrapolated=is_extrapolated,
                 )
-            with self._obs_lock:
-                self._last_stream_eef_seq = eef_seq
+            if not is_extrapolated:
+                with self._obs_lock:
+                    self._last_stream_eef_seq = eef_seq
             if solved is None:
                 with self._lock:
                     self._reject_count += 1

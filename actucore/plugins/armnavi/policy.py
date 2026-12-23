@@ -1363,12 +1363,15 @@ def step(
                 and approach_flange[0] > sh[0] + 0.16
             ):
                 side_sign = 1.0 if sh[1] >= 0.0 else -1.0
-                max_safe_x = approach_flange[0] - 0.14
+                max_safe_x = approach_flange[0]
                 if tbl is not None:
                     # Keep wrist strictly behind the depth-measured table front edge while rising!
-                    max_safe_x = min(max_safe_x, tbl.front_x_m - 0.08)
-                lift_x = max(sh[0] + 0.06, min(max_safe_x, sh[0] + 0.26 * max_reach))
-                lift_y = sh[1] + side_sign * (0.42 * max_reach)
+                    max_safe_x = min(max_safe_x, tbl.front_x_m - 0.10)
+                # Lift naturally forward-and-up in front of the shoulder (bending the elbow
+                # forward rather than swinging 30 cm sideways near the straight-down singularity,
+                # which jammed left_elbow_pitch at +13.3 deg hyper-extension on Tianyi 2.0).
+                lift_x = max(sh[0] + 0.16, min(max_safe_x, sh[0] + 0.32 * max_reach))
+                lift_y = sh[1] + side_sign * (0.12 * max_reach)
                 min_clear_z = approach_flange[2] + max(0.06, config.transit_clearance_m)
                 if tbl is not None:
                     min_clear_z = max(min_clear_z, tbl.z_m + config.table_margin_m + max(0.08, config.transit_clearance_m))

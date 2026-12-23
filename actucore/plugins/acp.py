@@ -1,7 +1,8 @@
 """Shared non-blocking ACP completion callback helper for ActuCore cards.
 
-Used by finite-action processor cards (`navi`, `ik`) to report completion or
-failure to Agent Core's `/api/acp/complete` endpoint off the control timer thread.
+Used by finite-action processor cards (`navi`, `ik`, `armnavi`) to report
+completion or failure to Agent Core's `/api/acp/complete` endpoint off the
+control timer thread.
 """
 
 from __future__ import annotations

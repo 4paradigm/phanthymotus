@@ -1109,12 +1109,6 @@ async def _do_start_project_impl():
         return out
 
     standalone_info_cache: dict[str, dict] = {}
-    wired_card_ids = {
-        cid
-        for conn in connections
-        for cid in (conn.get('fromCardId'), conn.get('toCardId'))
-        if cid
-    }
 
     async def _probe_card_info(target_cid: str) -> dict:
         if target_cid in resolved_info:
@@ -1209,17 +1203,37 @@ async def _do_start_project_impl():
         if not uses_eef:
             return {}, ''
 
-        # Probe any not-yet-started actuator/hand cards (standalone or wired) lazily
-        # so `eef_profile` discovery is truly independent of canvas layout order
-        # without reordering or probing unrelated sensor/processor cards.
-        grasp_targets = {
+        # Probe not-yet-started actuator/hand cards lazily so `eef_profile` discovery
+        # is independent of canvas layout order without reordering or probing unrelated
+        # sensor/processor cards. Exclude hand cards already dedicated via `control/grasp`
+        # to an unrelated `control/eef` producer on the same canvas.
+        peer_eef_cards = {card_id}
+        for conn in connections:
+            if str(conn.get('format') or '') == 'control/eef':
+                if conn.get('fromCardId') == card_id and conn.get('toCardId'):
+                    peer_eef_cards.add(conn['toCardId'])
+                elif conn.get('toCardId') == card_id and conn.get('fromCardId'):
+                    peer_eef_cards.add(conn['fromCardId'])
+        # Cards wired to a grasp link owned by our control/eef chain take priority
+        chain_grasp_cards = {
             c.get('toCardId') for c in connections
-            if str(c.get('format') or '') == 'control/grasp' and c.get('toCardId')
+            if str(c.get('format') or '') == 'control/grasp'
+            and c.get('fromCardId') in peer_eef_cards and c.get('toCardId')
+        } | {
+            c.get('fromCardId') for c in connections
+            if str(c.get('format') or '') == 'state/grasp'
+            and c.get('toCardId') in peer_eef_cards and c.get('fromCardId')
         }
+        other_grasp_cards = {
+            c.get('toCardId') for c in connections
+            if str(c.get('format') or '') == 'control/grasp'
+            and c.get('fromCardId') not in peer_eef_cards and c.get('toCardId')
+        } - chain_grasp_cards
         to_probe = [
             c.get('id', '') for c in cards
             if c.get('id') and c.get('id') != card_id
-            and (_might_declare_eef_profile(c) or c.get('id') in grasp_targets)
+            and c.get('id') not in other_grasp_cards
+            and (_might_declare_eef_profile(c) or c.get('id') in chain_grasp_cards)
             and c.get('id') not in resolved_info
             and c.get('id') not in standalone_info_cache
         ]
@@ -1227,16 +1241,25 @@ async def _do_start_project_impl():
             import asyncio
             await asyncio.gather(*(_probe_card_info(cid) for cid in to_probe))
 
-        seen_cids: set[str] = set()
-        found: list[tuple[str, dict]] = []
-        for source_map in (resolved_info, standalone_info_cache):
-            for cid, info in source_map.items():
-                if cid == card_id or cid in seen_cids:
-                    continue
-                prof = (info or {}).get('eef_profile')
-                if isinstance(prof, dict) and prof:
-                    seen_cids.add(cid)
-                    found.append((cid, prof))
+        def _collect_profiles(candidate_cids: set[str] | None) -> list[tuple[str, dict]]:
+            seen_cids: set[str] = set()
+            collected: list[tuple[str, dict]] = []
+            for source_map in (resolved_info, standalone_info_cache):
+                for cid, info in source_map.items():
+                    if cid == card_id or cid in seen_cids or cid in other_grasp_cards:
+                        continue
+                    if candidate_cids is not None and cid not in candidate_cids:
+                        continue
+                    prof = (info or {}).get('eef_profile')
+                    if isinstance(prof, dict) and prof:
+                        seen_cids.add(cid)
+                        collected.append((cid, prof))
+            return collected
+
+        # Prefer hand cards explicitly wired to our own control/eef chain when present
+        found = _collect_profiles(chain_grasp_cards) if chain_grasp_cards else []
+        if not found:
+            found = _collect_profiles(None)
         if not found:
             return {}, ''
         if len(found) == 1:
@@ -1288,7 +1311,7 @@ async def _do_start_project_impl():
             for cid, _ in found
         ]
         return {}, (
-            f'画布上存在多个末端抓取卡（{", ".join(names)}）声明了不同的 eef_profile，'
+            f'画布上存在多个卡片（{", ".join(names)}）声明了不同的 eef_profile，'
             '无法自动确定应分配给哪张控制卡（请仅保留一个、在 eef_profile 中显式声明各自的 arm/arms，或连线指定）'
         )
 

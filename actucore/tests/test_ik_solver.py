@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from ik_fixtures import ARM_JOINTS, SEVEN_DOF_URDF
 from plugins.ik.solver import (
     IKSolver,
     KinematicsError,
@@ -20,86 +21,6 @@ from plugins.ik.trajectory import (
     solve_point_path,
     solve_sequence,
 )
-
-# 7-DoF 通用冗余机械臂（含 1 个前置 waist 关节，用于测试 extra_joints 与单臂/冗余臂场景）
-SEVEN_DOF_URDF = """<?xml version="1.0"?>
-<robot name="test_arm7">
-  <link name="base_link"/>
-  <link name="torso_link"/>
-  <link name="link1"/>
-  <link name="link2"/>
-  <link name="link3"/>
-  <link name="link4"/>
-  <link name="link5"/>
-  <link name="link6"/>
-  <link name="link7"/>
-  <link name="ee_link"/>
-
-  <joint name="waist_yaw" type="revolute">
-    <parent link="base_link"/>
-    <child link="torso_link"/>
-    <origin xyz="0 0 0.10" rpy="0 0 0"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-1.5" upper="1.5"/>
-  </joint>
-  <joint name="j1" type="revolute">
-    <parent link="torso_link"/>
-    <child link="link1"/>
-    <origin xyz="0 0 0.20" rpy="0 0 0"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-2.8" upper="2.8"/>
-  </joint>
-  <joint name="j2" type="revolute">
-    <parent link="link1"/>
-    <child link="link2"/>
-    <origin xyz="0 0 0.0" rpy="0 0 0"/>
-    <axis xyz="0 1 0"/>
-    <limit lower="-2.2" upper="2.2"/>
-  </joint>
-  <joint name="j3" type="revolute">
-    <parent link="link2"/>
-    <child link="link3"/>
-    <origin xyz="0 0 0.30" rpy="0 0 0"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-2.8" upper="2.8"/>
-  </joint>
-  <joint name="j4" type="revolute">
-    <parent link="link3"/>
-    <child link="link4"/>
-    <origin xyz="0 0 0.0" rpy="0 0 0"/>
-    <axis xyz="0 1 0"/>
-    <limit lower="-2.4" upper="2.4"/>
-  </joint>
-  <joint name="j5" type="revolute">
-    <parent link="link4"/>
-    <child link="link5"/>
-    <origin xyz="0 0 0.28" rpy="0 0 0"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-2.8" upper="2.8"/>
-  </joint>
-  <joint name="j6" type="revolute">
-    <parent link="link5"/>
-    <child link="link6"/>
-    <origin xyz="0 0 0.0" rpy="0 0 0"/>
-    <axis xyz="0 1 0"/>
-    <limit lower="-2.2" upper="2.2"/>
-  </joint>
-  <joint name="j7" type="revolute">
-    <parent link="link6"/>
-    <child link="link7"/>
-    <origin xyz="0 0 0.12" rpy="0 0 0"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-3.14" upper="3.14"/>
-  </joint>
-  <joint name="ee_fixed" type="fixed">
-    <parent link="link7"/>
-    <child link="ee_link"/>
-    <origin xyz="0 0 0.08" rpy="0 0 0"/>
-  </joint>
-</robot>
-"""
-
-ARM_JOINTS = ["j1", "j2", "j3", "j4", "j5", "j6", "j7"]
 
 
 def _make_solver(**kwargs) -> IKSolver:
@@ -605,3 +526,57 @@ def test_stream_tracker_accepts_sub_10mm_boundary_residual_and_rejects_far():
     far_boundary = (p_max[0], p_max[1], p_max[2] + 0.04, *p_max[3:7])
     q_bad, err_bad = tracker.step(far_boundary, q_straight)
     assert q_bad is None and err_bad != ""
+
+
+def test_differential_ik_and_one_euro_filter_and_upsampling():
+    """高速视觉伺服：微分 DLS IK 精度与耗时、One-Euro Filter 抗抖、以及有界速度前馈升频。"""
+    import time as _time
+    from plugins.ik.trajectory import OneEuroFilter, StreamTracker
+
+    solver = IKSolver(urdf_xml=SEVEN_DOF_URDF, tip_link="ee_link", joint_names=[f"j{i}" for i in range(1, 8)])
+    q0 = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    p0 = solver.forward(q0)
+    target_7d = (p0[0] + 0.005, p0[1] - 0.004, p0[2] + 0.004, p0[3], p0[4], p0[5], p0[6])
+    target_3d = (p0[0] + 0.005, p0[1] - 0.004, p0[2] + 0.004)
+
+    t_start = _time.perf_counter()
+    res7 = solver.solve_differential(target_7d, q0, steps=4)
+    res3 = solver.solve_differential(target_3d, q0, steps=4)
+    elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
+    assert res7.position_error_m < 1e-3
+    assert res7.rotation_error_rad < 1e-3
+    assert res3.position_error_m < 1e-3
+    assert elapsed_ms < 20.0  # 纯 NumPy 单次亚毫秒级
+
+    # One-Euro Filter：静止高频噪声被明显抑制，四元数反号对齐不跳变
+    f = OneEuroFilter(min_cutoff=1.5, beta=0.05)
+    base_pose = np.array(p0, dtype=np.float64)
+    rng = np.random.default_rng(7)
+    outs = []
+    for k in range(30):
+        noisy = base_pose.copy()
+        noisy[:3] += rng.normal(0.0, 0.005, size=3)
+        if k % 2 == 1:
+            noisy[3:7] = -noisy[3:7]
+        outs.append(f.filter(noisy, k * 0.033))
+    out_arr = np.array(outs[5:])
+    assert float(np.std(out_arr[:, 0])) < 0.0035
+    assert abs(float(np.linalg.norm(out_arr[-1, 3:7])) - 1.0) < 1e-6
+
+    # StreamTracker：30Hz 视觉输入 -> 100Hz 间隙有界外推，超过 max_extrapolate_s 后 fail-closed 返回 None
+    tracker = StreamTracker(
+        solver,
+        max_delta_per_step=[0.02] * 7,
+        max_accel_per_step=[0.01] * 7,
+        filter_min_cutoff=2.5,
+        filter_beta=0.05,
+        max_extrapolate_s=0.08,
+    )
+    q1, err1 = tracker.step((p0[0] + 0.005, p0[1], p0[2]), q0, timestamp_s=1.00)
+    assert q1 is not None and err1 == ""
+    q2, err2 = tracker.step((p0[0] + 0.015, p0[1], p0[2]), q1, timestamp_s=1.033)
+    assert q2 is not None and err2 == ""
+    pred_ok = tracker.predict_target(1.043)
+    assert pred_ok is not None and pred_ok[0] > p0[0] + 0.005
+    # 超过 80ms 无新视觉帧必须停止外推
+    assert tracker.predict_target(1.20) is None

@@ -9,74 +9,17 @@ import types
 
 import pytest
 
+from ik_fixtures import (
+    ARM_JOINTS,
+    SEVEN_DOF_URDF,
+    dual_arm_with_gripper_descriptor as _dual_arm_with_gripper_descriptor,
+    single_arm_descriptor as _single_arm_descriptor,
+)
 from plugins.ik import IKPlugin
-from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
 
 
 def _now_ms(offset_ms: int = 0) -> int:
     return int(time.time() * 1000) + offset_ms
-
-
-def _single_arm_descriptor(expected_hz: float = 30.0) -> dict:
-    return {
-        "control_interface": "motus.control/1",
-        "mode": "joint_position",
-        "dof": 7,
-        "joint_names": list(ARM_JOINTS),
-        "units": {"angle": "rad", "time": "s"},
-        "limits": {
-            "lower": [-2.8, -2.2, -2.8, -2.4, -2.8, -2.2, -3.14],
-            "upper": [2.8, 2.2, 2.8, 2.4, 2.8, 2.2, 3.14],
-            "max_velocity": [1.5] * 7,
-            "max_delta_per_step": [1.5 / expected_hz] * 7,
-        },
-        "frame": "base_link",
-        "rate": {
-            "max_hz": 50.0,
-            "expected_hz": expected_hz,
-            "watchdog_ms": 200,
-            "max_obs_age_ms": 300,
-        },
-        "force_torque": None,
-        "urdf_ref": "model",
-    }
-
-
-def _dual_arm_with_gripper_descriptor(expected_hz: float = 30.0) -> dict:
-    """模拟 G1 / Tron2 风格的混合向量（arm_l + gripper_l + arm_r + gripper_r）。"""
-    names = (
-        list(ARM_JOINTS)
-        + ["gripper_l"]
-        + [f"r_{n}" for n in ARM_JOINTS]
-        + ["gripper_r"]
-    )
-    return {
-        "control_interface": "motus.control/1",
-        "mode": "joint_position",
-        "dof": 16,
-        "joint_names": names,
-        "units": {"angle": "rad", "normalized": "0-1", "time": "s"},
-        "groups": [
-            {"name": "arm_l", "offset": 0, "count": 7, "unit": "rad", "resource": "arm_l"},
-            {"name": "gripper_l", "offset": 7, "count": 1, "unit": "normalized", "resource": "gripper_l"},
-            {"name": "arm_r", "offset": 8, "count": 7, "unit": "rad", "resource": "arm_r"},
-            {"name": "gripper_r", "offset": 15, "count": 1, "unit": "normalized", "resource": "gripper_r"},
-        ],
-        "limits": {
-            "lower": [-2.8] * 7 + [0.0] + [-2.8] * 7 + [0.0],
-            "upper": [2.8] * 7 + [1.0] + [2.8] * 7 + [1.0],
-            "max_velocity": [1.5] * 7 + [2.0] + [1.5] * 7 + [2.0],
-            "max_delta_per_step": [1.5 / expected_hz] * 7 + [0.1] + [1.5 / expected_hz] * 7 + [0.1],
-        },
-        "frame": "base_link",
-        "rate": {
-            "max_hz": 50.0,
-            "expected_hz": expected_hz,
-            "watchdog_ms": 200,
-            "max_obs_age_ms": 300,
-        },
-        "force_torque": None,
-    }
 
 
 def _make_card(**cfg_overrides) -> IKPlugin:
@@ -1526,6 +1469,24 @@ def test_finished_arm_holds_last_commanded_frame_and_hot_config_syncs_tracker():
     assert cmds[3]["values"][0] == pytest.approx(0.20)
     assert cmds[3]["values"][3] == pytest.approx(0.20)
 
+    # 4. execute_sequence.arms 兼容 {"poses": [...]} 字典写法
+    card.dispatch("ik", {"action": "interrupt"})
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.2, 0.0, 0.6, 0.2, 0.0, 0.6],
+        "stamp_ms": _now_ms(),
+    })))
+    p_l0 = list(card._solvers["arm_l"].forward([0.2, 0.0, 0.6])[:3])
+    p_r0 = list(card._solvers["arm_r"].forward([0.2, 0.0, 0.6])[:3])
+    res_seq = card.dispatch("ik", {
+        "action": "execute_sequence",
+        "arms": {
+            "arm_l": {"poses": [[p_l0[0] + 0.02, p_l0[1], p_l0[2]], [p_l0[0] + 0.02, p_l0[1], p_l0[2] + 0.02]]},
+            "arm_r": [[p_r0[0] + 0.02, p_r0[1], p_r0[2]]],
+        },
+    })
+    assert res_seq["ok"] is True, res_seq
+
 
 def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_obs():
     """Verify streaming IK:
@@ -1740,3 +1701,38 @@ def test_stream_ttl_headroom_bounded_by_watchdog_and_idle_resets_tracker():
         card._stream_eef_recv_ms = now_ms - 5000
     assert card.next_command() is None
     assert card._tracker.last_q is None
+
+
+def test_get_pose_at_stamp_ms_interpolates_ring_buffer_and_fails_closed():
+    """视觉曝光时间戳 at_stamp_ms 在关节历史环形缓冲区线性插值，超范围 fail-closed 拒外推。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(50.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+
+    t0 = _now_ms() - 40
+    t1 = t0 + 20
+    q0 = [0.0, 0.2, 0.0, 0.4, 0.0, -0.2, 0.0]
+    q1 = [0.0, 0.4, 0.0, 0.6, 0.0, -0.4, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q0, "stamp_ms": t0,
+    })))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q1, "stamp_ms": t1,
+    })))
+
+    mid_ms = t0 + 10
+    gp_mid = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": mid_ms})
+    assert gp_mid["ok"] is True, gp_mid
+    assert gp_mid["interpolated"] is True
+    assert gp_mid["stamp_ms"] == mid_ms
+    assert gp_mid["joints"][1] == pytest.approx(0.3, abs=1e-6)
+    assert gp_mid["joints"][3] == pytest.approx(0.5, abs=1e-6)
+
+    # 超出历史窗口（过旧或未来）必须 fail-closed
+    gp_old = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": t0 - 5})
+    assert gp_old["ok"] is False
+    gp_future = card.dispatch("ik", {"action": "get_pose", "at_stamp_ms": t1 + 5})
+    assert gp_future["ok"] is False
