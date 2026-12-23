@@ -59,24 +59,44 @@ def parse_extrinsic(payload: dict | None) -> CameraExtrinsic | None:
     if status != "available":
         return None
 
-    trans = payload.get("translation_m") or payload.get("translation")
-    quat = payload.get("rotation_quat_xyzw") or payload.get("quaternion_xyzw") or payload.get("rotation_xyzw")
-    if not (isinstance(trans, (list, tuple)) and len(trans) == 3):
-        return None
-    if not (isinstance(quat, (list, tuple)) and len(quat) == 4):
-        return None
-    try:
-        t = np.array([float(v) for v in trans], dtype=np.float64)
-        q = [float(v) for v in quat]
-    except (TypeError, ValueError):
-        return None
-    if not (np.all(np.isfinite(t)) and all(math.isfinite(v) for v in q)):
-        return None
-    qnorm = math.sqrt(sum(v * v for v in q))
-    if qnorm <= 1e-6:
-        return None
-    q = [v / qnorm for v in q]
-    R = quat_to_matrix(q)
+    R: np.ndarray | None = None
+    t: np.ndarray | None = None
+
+    mat_raw = payload.get("matrix")
+    if isinstance(mat_raw, (list, tuple)):
+        try:
+            arr = np.asarray(mat_raw, dtype=np.float64)
+            if arr.shape == (16,):
+                arr = arr.reshape((4, 4))
+            if arr.shape == (4, 4) and np.all(np.isfinite(arr)):
+                R_cand = arr[:3, :3]
+                t_cand = arr[:3, 3]
+                # Basic orthogonality check (fail-closed on degenerate matrices)
+                if np.allclose(R_cand.T @ R_cand, np.eye(3), atol=1e-2) and np.linalg.det(R_cand) > 0.5:
+                    R = R_cand
+                    t = t_cand
+        except (TypeError, ValueError):
+            return None
+
+    if R is None or t is None:
+        trans = payload.get("translation_m") or payload.get("translation")
+        quat = payload.get("rotation_quat_xyzw") or payload.get("quaternion_xyzw") or payload.get("rotation_xyzw")
+        if not (isinstance(trans, (list, tuple)) and len(trans) == 3):
+            return None
+        if not (isinstance(quat, (list, tuple)) and len(quat) == 4):
+            return None
+        try:
+            t = np.array([float(v) for v in trans], dtype=np.float64)
+            q = [float(v) for v in quat]
+        except (TypeError, ValueError):
+            return None
+        if not (np.all(np.isfinite(t)) and all(math.isfinite(v) for v in q)):
+            return None
+        qnorm = math.sqrt(sum(v * v for v in q))
+        if qnorm <= 1e-6:
+            return None
+        q = [v / qnorm for v in q]
+        R = quat_to_matrix(q)
 
     direction = str(payload.get("transform_direction") or "body_from_camera").strip().lower()
     if direction == "camera_from_body":
@@ -84,10 +104,18 @@ def parse_extrinsic(payload: dict | None) -> CameraExtrinsic | None:
         t = -(R_inv @ t)
         R = R_inv
 
-    raw_stamp = payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms") or 0
-    try:
-        stamp_ms = int(raw_stamp)
-    except (TypeError, ValueError):
+    raw_stamp = payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
+    if raw_stamp is not None:
+        try:
+            stamp_ms = int(raw_stamp)
+        except (TypeError, ValueError):
+            stamp_ms = 0
+    elif payload.get("stamp_ns") is not None:
+        try:
+            stamp_ms = int(payload["stamp_ns"]) // 1_000_000
+        except (TypeError, ValueError):
+            stamp_ms = 0
+    else:
         stamp_ms = 0
 
     return CameraExtrinsic(

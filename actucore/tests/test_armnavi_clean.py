@@ -140,6 +140,29 @@ def test_armnavi_camera_info_and_depth_zlib_compressed_image():
     assert float(card._depth_m[240, 320]) == pytest.approx(1.2, abs=1e-4)
     assert card._depth_ms == t0
 
+    # 验证真实 Kuavo 5-W motus.camera_mount/1 的 4x4 matrix + stamp_ns 格式
+    mount_matrix_payload = {
+        "schema": "motus.camera_mount/1",
+        "parent_frame": "base_link",
+        "origin": "ground_projected",
+        "child_frame": "camera_head_color_optical_frame",
+        "transform_direction": "body_from_camera",
+        "status": "available",
+        "stamp_ns": 1798022777510981888,
+        "matrix": [
+            [0.0, 0.0, 1.0, 0.22],
+            [-1.0, 0.0, 0.0, -0.02],
+            [0.0, -1.0, 0.0, 1.46],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    ext = parse_extrinsic(mount_matrix_payload)
+    assert ext is not None
+    assert ext.stamp_ms == 1798022777510
+    assert list(ext.t) == pytest.approx([0.22, -0.02, 1.46])
+    card2._on_message(types.SimpleNamespace(data=json.dumps(mount_matrix_payload)))
+    assert card2.dispatch("armnavi", {"action": "info"})["has_extrinsic"] is True
+
 
 def test_perceive_align_bimanual_box_and_dexterous_hand_cup():
     """验证同一套通用几何原语同时支持：乐聚双臂抱箱子 + 灵巧手侧抓水杯 + 双臂刚体联动抬升。"""
