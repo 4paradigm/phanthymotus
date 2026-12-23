@@ -24,9 +24,9 @@ _FIELDS = {
     "anchor": {"type": "string", "enum": ["center", "bottom"], "default": "center",
                "description": "center 按框中心或面积判断；bottom 按框底边中点（人的脚）判断"},
     "min_height": {"type": "number", "default": 0.0, "minimum": 0, "maximum": 1,
-                   "description": "目标框高度占画面高度的下限，0 不限"},
+                   "description": "目标框高度占画面高度的下限（够近），0 不限"},
     "approach": {"type": "number", "default": 0.0, "minimum": 0, "maximum": 2,
-                 "description": "触发前目标框高度须比首次看到时增长的比例（在靠近），0 不限"},
+                 "description": "同一目标的框高须比它最小时增长的比例（在靠近），0 不限"},
     "dwell_s": {"type": "number", "default": 3.0, "minimum": 0.2, "maximum": 60},
     "release_s": {"type": "number", "default": 1.5, "minimum": 0.2, "maximum": 60},
     "cooldown_s": {"type": "number", "default": 10.0, "minimum": 0, "maximum": 600},
@@ -108,19 +108,23 @@ def _match(obj: dict, size, cfg: dict):
     if cfg["anchor"] == "bottom" or height is None:
         if not point or not (left <= point[0] <= right and top <= point[1] <= bottom):
             return None
-    if height is not None and height < cfg["min_height"]:
-        return None
     return label, score, point, height
 
 
+# Frame-to-frame limits for "the same target". Height ignores camera pan and tilt, so it
+# tells two targets apart where position alone cannot when the robot turns its head.
+_MAX_SHIFT = 0.2
+_MAX_SCALE = 1.5
+
+
 class ZoneTracker:
-    """One zone, not one track per person. Only arrival times govern transitions."""
+    """One occupancy state for the zone. Targets are followed only to measure approach."""
 
     def __init__(self, **settings):
         self.config = _config(settings)
         self.state = "idle"
         self.since = self.last_hit = self.last_input = self.cooldown_until = 0.0
-        self.first_height = None
+        self.targets = []  # {"label", "x", "height", "low", "at"} per followed target
         self.hit_count = self.wake_count = 0
         self.last_event = None
 
@@ -135,6 +139,33 @@ class ZoneTracker:
             }
             return self.last_event
 
+    def _follow(self, seen: list, now: float) -> list:
+        """Growth of each seen target over its own smallest height, None without a bbox."""
+        old = [t for t in self.targets if now <= t["at"] + self.config["release_s"]]
+        pairs = []
+        for i, (label, _, point, height) in enumerate(seen):
+            for j, t in enumerate(old):
+                if height is None or label != t["label"]:
+                    continue
+                shift = abs(point[0] - t["x"])
+                scale = max(height, t["height"]) / min(height, t["height"])
+                if shift <= _MAX_SHIFT and scale <= _MAX_SCALE:
+                    pairs.append((shift / _MAX_SHIFT + (scale - 1) / (_MAX_SCALE - 1), i, j))
+        match = {}
+        for _, i, j in sorted(pairs):
+            if i not in match and j not in match.values():
+                match[i] = j
+        growths, new = [], []
+        for i, (label, _, point, height) in enumerate(seen):
+            if height is None:
+                growths.append(None)
+                continue
+            low = min(height, old[match[i]]["low"]) if i in match else height
+            new.append({"label": label, "x": point[0], "height": height, "low": low, "at": now})
+            growths.append(height / low - 1)
+        self.targets = new + [t for j, t in enumerate(old) if j not in match.values()]
+        return growths
+
     def tick(self, now: float) -> dict | None:
         if self.state != "idle" and now > self.last_input + self.config["release_s"]:
             return self._clear("input_timeout")
@@ -145,8 +176,11 @@ class ZoneTracker:
         if not isinstance(frame, dict) or not isinstance(frame.get("objects"), list):
             return event
         cfg = self.config
-        hits = [hit for obj in frame["objects"]
+        seen = [hit for obj in frame["objects"]
                 if (hit := _match(obj, frame.get("image_size"), cfg))]
+        # Follow targets before the min_height cut: approach starts while they are far away.
+        hits = [(*hit, growth) for hit, growth in zip(seen, self._follow(seen, now))
+                if hit[3] is None or hit[3] >= cfg["min_height"]]
         if (self.state != "idle" and (not hits or self.last_input > self.last_hit)
                 and now >= self.last_hit + cfg["release_s"]):
             event = self._clear("departed")
@@ -156,23 +190,17 @@ class ZoneTracker:
 
         self.hit_count += 1
         self.last_hit = now
-        height = max((hit[3] for hit in hits if hit[3] is not None), default=None)
         if self.state == "idle":
             self.state = "candidate"
             self.since = now
-            self.first_height = height
             return event  # Even many objects on the first frame are only one sighting.
-        if self.first_height is None:
-            self.first_height = height
-        growth = None
-        if self.first_height and height is not None:
-            growth = height / self.first_height - 1
-        if (self.state == "candidate" and now >= self.since + cfg["dwell_s"]
-                and now >= self.cooldown_until
-                and (not cfg["approach"] or (growth is not None and growth >= cfg["approach"]))):
+        ready = [hit for hit in hits
+                 if not cfg["approach"] or (hit[4] is not None and hit[4] >= cfg["approach"])]
+        if (self.state == "candidate" and ready and now >= self.since + cfg["dwell_s"]
+                and now >= self.cooldown_until):
             self.state = "active"
             self.cooldown_until = now + cfg["cooldown_s"]
-            label, score, point, _ = max(hits, key=lambda hit: hit[1])
+            label, score, point, height, growth = max(ready, key=lambda hit: hit[1])
             self.wake_count += cfg["wake_priority"]
             self.last_event = {
                 "event": "zone_dwell", "priority": cfg["wake_priority"], "log_type": True,
@@ -182,7 +210,6 @@ class ZoneTracker:
             }
             if height is not None:
                 self.last_event["height_norm"] = round(height, 3)
-            if growth is not None:
                 self.last_event["growth"] = round(growth, 3)
             return self.last_event
 
@@ -256,6 +283,8 @@ class _Instance:
             cfg = _config({**tracker.config, **changes})
             if cfg != tracker.config and tracker.state == "candidate":
                 tracker.state = "idle"  # Never count time observed under a different ROI.
+            if cfg != tracker.config:
+                tracker.targets = []
             tracker.config = cfg
             return cfg
 

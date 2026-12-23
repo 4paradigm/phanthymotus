@@ -3469,27 +3469,30 @@ downstream, so the level has to be visible from outside.
 - `anchor="bottom"`：按框底边中点（人的脚）是否落在 ROI 内判断。相机装在人身高附近时，
   人框中心几乎都在地平线上，上下位置反映不了远近；脚点越近越靠下。透过玻璃门看到的门外
   行人，脚点在门槛以上，ROI 的上沿放在门槛处即可排除。
-- `min_height=0`：目标框高度占画面高度的下限，用来排除远处的人，0 不限。
-- `approach=0`：触发前框高须比本次首次看到时至少增长这个比例（如 `0.15`），只认走近的人，
-  走远（如出门）或原地停留的人不触发，0 不限。
+- `min_height=0`：目标框高度占画面高度的下限，够近才算命中，0 不限。
+- `approach=0`：同一个目标的框高须比它自己最小时至少增长这个比例（如 `0.3`），只认走近的人，
+  走远（如出门）、横穿或原地停留的人不触发，0 不限。目标在 ROI 内未到 `min_height` 时就开始
+  记录。逐帧按位置和框高关联，不同的人不会互相算作增长；框高不受转头影响，机器人头部
+  摆动时也不会误判，而 ROI 的边界会随之漂移，要留余量。
 - `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
   `image_size`，否则不计命中。
 - `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
-  不跟踪身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
+  不识别身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
   `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
   从触发时算起，取值 0–600 秒，设 0 可关闭冷却。
 
 只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
 
 - `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
-  `count` 是本帧命中数，`label`、`confidence` 和 `position_norm` 取最高置信目标。
+  `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
   `dwell_s` 是实际驻留时间，`crop_bbox` 就是 ROI，可传给 `vision_capture(camera="head", bbox=...)`。
-  有框高时附 `height_norm`（本帧最大框高）和 `growth`（相对首次看到的增长）。
+  有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
 - `zone_cleared`：`priority: 0`，不唤醒。`held_s` 从首次到最后一次命中，
   `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
 
-例：前台机器人看门口，ROI 框住门里一侧的地面，`anchor="bottom"`、`approach=0.15`、
-`dwell_s=0.6`，进门朝前台走来的人触发，门外路过和出门的人不触发。
+例：前台机器人对着大门，`roi=[0.35,0.5,1,1]`（避开左侧会被认成人的雕像）、
+`anchor="bottom"`、`min_height=0.25`、`approach=0.3`、`dwell_s=0.4`、`min_confidence=0.4`，
+朝前台走来的人触发，门外路过、出门和横穿的人不触发。
 
 ### visual_depth outputs metres — this file used to say otherwise
 

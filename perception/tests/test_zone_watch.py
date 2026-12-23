@@ -154,6 +154,36 @@ def test_approach_wakes_only_for_a_growing_box():
     assert (event["event"], event["growth"], event["dwell_s"]) == ("zone_dwell", 0.2, 1)
 
 
+def test_approach_is_measured_from_far_away_before_min_height():
+    tracker = ZoneTracker(anchor="bottom", min_height=0.3, approach=0.3, dwell_s=0.2)
+    for i, height in enumerate((200, 210, 240, 290)):
+        assert tracker.update(_person((500, 300, 560, 300 + height)), i * 0.5) is None
+    assert tracker.hit_count == 0  # Followed while far, but not yet a hit.
+    tracker.update(_person((500, 300, 580, 640)), 2)
+    event = tracker.update(_person((520, 300, 620, 700)), 2.5)
+    assert (event["height_norm"], event["growth"]) == (0.4, 1.0)
+
+
+@pytest.mark.parametrize("second", [
+    (800, 300, 880, 520),  # elsewhere in the picture
+    (110, 200, 400, 800),  # same place, far too large to be the same target
+])
+def test_growth_never_spans_two_targets(second):
+    # A person walks off while another, larger one shows up: nobody approached.
+    tracker = ZoneTracker(anchor="bottom", approach=0.15, dwell_s=0.2)
+    tracker.update(_person((100, 300, 160, 450)), 0)
+    for now in (0.5, 1, 1.5):
+        assert tracker.update(_person(second), now) is None
+    assert tracker.wake_count == 0
+
+
+def test_camera_pan_does_not_look_like_approach():
+    tracker = ZoneTracker(anchor="bottom", approach=0.15, dwell_s=0.2)
+    for i, x in enumerate((100, 200, 150, 250, 100)):
+        y = 300 + x // 2
+        assert tracker.update(_person((x, y, x + 100, y + 280)), i * 0.5) is None
+
+
 def test_malformed_or_filtered_detections_do_not_count():
     tracker = ZoneTracker()
     objects = [None, {}, {**PERSON, "name": "cat"}, {**PERSON, "confidence": 0.299},
