@@ -53,7 +53,8 @@ def test_localization_parameters_enforce_readonly_global_relocalization(tmp_path
     assert params['odom_frame_id'] == ''
     assert params['subscribe_odom'] is True
     assert params['Reg/Force3DoF'] == 'true'
-    assert params['Reg/Strategy'] == '2'
+    assert params['Reg/Strategy'] == '0'
+    assert float(params['Rtabmap/LoopThr']) <= 0.10
     assert params['RGBD/ProximityBySpace'] == 'true'
     assert params['Kp/NNStrategy'] == '1'
     assert float(params['Rtabmap/DetectionRate']) >= 1.0

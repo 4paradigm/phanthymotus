@@ -399,11 +399,11 @@ def test_saved_navigation_relaxes_inplace_turn_dyaw_and_keeps_translation_bound(
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # Beyond 175 deg still expires to lost.
+        # Full 180 deg U-turn with fresh odom stays localized.
         node._anchor = (1_000_000_000, eye, eye, now)
         node._latest = (1_200_000_000, pose_with(.10, 178.), 'body', now)
         node._publish_current()
-        assert node.status()['state'] == 'lost'
+        assert node.status()['state'] == 'localized'
 
         # With stale odom (>= 0.3 s), stricter 120 deg yaw bound applies.
         node._anchor = (1_000_000_000, eye, eye, now - 0.5)

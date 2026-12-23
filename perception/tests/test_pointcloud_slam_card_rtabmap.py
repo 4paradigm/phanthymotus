@@ -1778,7 +1778,7 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
-        # Fresh odom stays localized up to 175 deg and drops beyond.
+        # Fresh odom stays localized through full 180 deg U-turns.
         node._anchor = (1_000_000_000, eye, eye, now)
         node._latest = (1_200_000_000, pose_with(.14, 165.), 'body', now)
         node._publish_current()
@@ -1787,11 +1787,11 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
         node._anchor = (1_000_000_000, eye, eye, now)
         node._latest = (1_200_000_000, pose_with(0., 178.), 'body', now)
         node._publish_current()
-        assert node.status()['state'] == 'lost'
+        assert node.status()['state'] == 'localized'
 
-        # Beyond 4.0 m translation drops to lost.
+        # Beyond 10.0 m translation drops to lost.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(4.1, 0.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(10.1, 0.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
     finally:

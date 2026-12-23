@@ -111,12 +111,13 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'RGBD/LinearUpdate': '0',
         'RGBD/AngularUpdate': '0',
         'Rtabmap/DetectionRate': '1.0',
-        'Reg/Strategy': '2' if has_rgb else '1',
+        'Rtabmap/LoopThr': '0.08',
+        'Reg/Strategy': '0' if has_rgb else '1',
         'Reg/Force3DoF': 'true',
         'Optimizer/Strategy': '1' if _g2o_available() else '0',
         'RGBD/ProximityBySpace': 'true',
         'RGBD/ProximityOdomGuess': 'true',
-        'RGBD/ProximityAngle': '60',
+        'RGBD/ProximityAngle': '90',
         'RGBD/ProximityMaxGraphDepth': '0',
         'RGBD/ProximityPathMaxNeighbors': '2',
         'RGBD/LocalRadius': '4.0',
@@ -137,7 +138,7 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
     }
     if has_rgb:
         params.update({
-            'Vis/MinInliers': '18',
+            'Vis/MinInliers': '15',
             'Vis/MinDepth': '0.2',
             'Vis/MaxDepth': '4.5',
             'GFTT/MinDistance': '10',

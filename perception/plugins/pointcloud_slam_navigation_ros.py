@@ -365,9 +365,10 @@ class SavedNavigationNode(Node):
         age_scan = now - scan_received
         dist = float(np.linalg.norm(delta[:2, 3]))
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
-        max_match_age_s = max(self._stream.max_age_s, 15.0)
-        max_dist_m = 4.0
-        max_dyaw_rad = math.radians(175) if age_odom < 0.3 else math.radians(120)
+        max_match_age_s = max(self._stream.max_age_s, 60.0)
+        max_dist_m = 10.0
+        # Allow full 180-deg U-turns when live odometry is fresh; keep 120-deg bound on stale odom.
+        max_dyaw_rad = math.pi + 1e-3 if age_odom < 0.3 else math.radians(120)
         if (stamp < matched or stamp - matched > max_match_age_s * 1e9
                 or age_odom > self._stream.max_age_s or age_scan > max_match_age_s
                 or dist > max_dist_m or dyaw > max_dyaw_rad):
