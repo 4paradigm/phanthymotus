@@ -29,9 +29,11 @@ DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg, estimated)
 # 完全伸直奇异位形缩进 2 cm 时，物理几何必经约 0.35~0.45 rad 屈肘；
 # 0.65 rad (~37°, estimated) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
 DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化（estimated）
-# 在线流式跟踪重锚定阈值（estimated）：正常 30 Hz 控制回路下的伺服跟随滞后通常 < 0.05 rad (~3°)；
-# 若指令与实测偏差超过 0.15 rad (~8.6°)，说明外力碰撞/外部接管/掉帧已发生，须重新锚定到实测角防止弹跳。
-DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定（estimated）
+# 在线流式跟踪重锚定 / 防积分饱和阈值（measured on Tianyi 2.0 10.100.129.72, 2026-12-23）：
+# 正常 30 Hz 回路下健康关节跟随滞后实测 < 0.03 rad (~1.7°)；若某关节发生物理顶住/卡阻，
+# 0.10 rad (~5.7°) 既兼容连续轨迹段衔接（5° ≈ 0.087 rad），又能及时封顶指令超前量，
+# 避免像此前 0.15 rad 那样继续硬推把电机顶出堵转故障（err=5）并在跳变回锚时触发下游拒收。
+DEFAULT_ANCHOR_DRIFT = 0.10       # rad / 在线流模式下单关节允许的最大指令-实测超前量
 DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长（estimated），消除极短轨迹的机械冲击
 DEFAULT_SMOOTH_PASSES = 2         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
 # 起手到序列首点距离超过此估计阈值（约半臂展）时，首段改用 MoveJ 自然过渡，避免长直线 MoveL 折肘擦身
@@ -693,11 +695,26 @@ class StreamTracker:
             return None, str(exc)
 
         measured = tuple(float(v) for v in measured_joints)
+        measured_arr = np.array(measured, dtype=np.float64)
+        prev_cmd_arr: np.ndarray | None = None
         if self._last_q is None:
             seed = measured
             self._nominal_q = measured
+            prev_cmd_arr = measured_arr
+        elif self._max_delta is not None:
+            # 限速流式模式下做逐关节平滑防积分饱和：若某关节被物理卡阻导致指令超前实测
+            # 超过 anchor_drift，则仅按 max_delta 平滑回拉，绝不整臂单拍大跳回 measured
+            # （单拍大跳会被下游 ControlSink 按超速直接拒收，导致卡阻关节持续承受大偏差）。
+            prev_cmd_arr = np.array(self._last_q, dtype=np.float64)
+            clamped_seed = np.clip(
+                prev_cmd_arr,
+                measured_arr - self._anchor_drift,
+                measured_arr + self._anchor_drift,
+            )
+            seed_step = np.clip(clamped_seed - prev_cmd_arr, -self._max_delta, self._max_delta)
+            seed = tuple(float(v) for v in (prev_cmd_arr + seed_step))
         else:
-            # 实测与上一拍指令偏差过大时重新锚定回实测，防止开环积分漂移
+            # 无速率限幅模式：实测与上一拍指令偏差过大时直接重新锚定回实测
             if _max_abs_diff(measured, self._last_q) > self._anchor_drift:
                 seed = measured
             else:
@@ -811,14 +828,27 @@ class StreamTracker:
             if not recovered:
                 return None, solve_failed_reason
 
-        # 按单拍最大允许步长做等比例速率限幅，对齐下游 ControlSink
-        if self._max_delta is not None:
-            prev_arr = np.array(seed, dtype=np.float64)
-            target_arr = np.array(q, dtype=np.float64)
-            raw_delta = target_arr - prev_arr
+        # 按单拍最大允许步长做等比例速率限幅，并叠加逐关节防积分饱和（anti-windup），
+        # 既对齐下游 ControlSink 限速，又防止单个被卡阻关节继续被越推越大触发电机堵转保护。
+        def _rate_and_windup_limit(cand_joints) -> tuple[float, ...]:
+            if self._max_delta is None:
+                return tuple(float(v) for v in cand_joints)
+            ref_arr = prev_cmd_arr if prev_cmd_arr is not None else np.array(seed, dtype=np.float64)
+            target_arr = np.array(cand_joints, dtype=np.float64)
+            raw_delta = target_arr - ref_arr
             max_ratio = float(np.max(np.abs(raw_delta) / np.maximum(self._max_delta, 1e-9)))
-            delta = (raw_delta / max_ratio) if max_ratio > 1.0 else raw_delta
-            q = tuple(float(v) for v in (prev_arr + delta))
+            stepped = ref_arr + ((raw_delta / max_ratio) if max_ratio > 1.0 else raw_delta)
+            # 逐关节限制指令相对实测的超前量 <= anchor_drift；若当前已超限，仅按 max_delta 平滑回靠
+            bounded = np.clip(
+                stepped,
+                measured_arr - self._anchor_drift,
+                measured_arr + self._anchor_drift,
+            )
+            final_step = np.clip(bounded - ref_arr, -self._max_delta, self._max_delta)
+            return tuple(float(v) for v in (ref_arr + final_step))
+
+        if self._max_delta is not None:
+            q = _rate_and_windup_limit(q)
 
         if accept_fn is not None:
             ok, reject_reason = accept_fn(q)
@@ -849,12 +879,7 @@ class StreamTracker:
                         if _max_abs_diff(cand_q, seed) > self._max_joint_jump:
                             continue
                         if self._max_delta is not None:
-                            prev_arr = np.array(seed, dtype=np.float64)
-                            raw_delta = np.array(cand_q, dtype=np.float64) - prev_arr
-                            max_ratio = float(np.max(np.abs(raw_delta) / np.maximum(self._max_delta, 1e-9)))
-                            cand_q = tuple(
-                                float(v) for v in (prev_arr + (raw_delta / max_ratio if max_ratio > 1.0 else raw_delta))
-                            )
+                            cand_q = _rate_and_windup_limit(cand_q)
                         alt_ok, _ = accept_fn(cand_q)
                         if alt_ok:
                             q = cand_q

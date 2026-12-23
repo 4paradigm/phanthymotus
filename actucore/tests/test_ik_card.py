@@ -1698,3 +1698,45 @@ def test_stream_tracker_escapes_straight_arm_asymmetric_elbow_limit():
     assert q[3] < -0.2
     end_p = solver.forward(q)
     assert math.dist(end_p[:3], target[:3]) < 0.003
+
+
+def test_stream_ttl_headroom_bounded_by_watchdog_and_idle_resets_tracker():
+    """IK streaming ttl_ms gets cross-bridge headroom (150 ms) bounded by watchdog_ms,
+    and StreamTracker resets its anchor once the upstream control/eef stream goes idle."""
+    import time
+
+    card = _make_card()
+    desc = _single_arm_descriptor(30.0)
+    desc["rate"]["watchdog_ms"] = 200
+    started = card.dispatch("ik", {"action": "start", "control_interface": desc})
+    assert started["state"] == "running"
+    assert started["ttl_ms"] == 150
+
+    # Tighter watchdog must still cap ttl_ms
+    desc_tight = _single_arm_descriptor(30.0)
+    desc_tight["rate"]["watchdog_ms"] = 100
+    started_tight = card.dispatch("ik", {"action": "start", "control_interface": desc_tight})
+    assert started_tight["state"] == "running"
+    assert started_tight["ttl_ms"] == 100
+
+    # Active stream sets tracker.last_q; once stream expires, next_command resets tracker
+    now_ms = int(time.time() * 1000)
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    p0 = list(card._solver.forward(q0))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": now_ms})))
+    p1 = [p0[0] + 0.02, p0[1], p0[2], *p0[3:7]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p1,
+        "stamp_ms": now_ms,
+        "ttl_ms": 200,
+    })))
+    assert card.next_command() is not None
+    assert card._tracker.last_q is not None
+
+    # Simulate stream idle (> max(250, ttl*2))
+    with card._obs_lock:
+        card._stream_eef_recv_ms = now_ms - 5000
+    assert card.next_command() is None
+    assert card._tracker.last_q is None

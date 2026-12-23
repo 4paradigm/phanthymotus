@@ -713,6 +713,17 @@ class IKPlugin:
         # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
         ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
+        # Cross-domain DDS/socket-bridge jitter on Jetson real hardware (measured on
+        # Tianyi 2.0 10.100.129.72: 66 ms TTL at 30 Hz dropped 260/1212 = 21.5% frames
+        # and caused 5 watchdog holds) requires headroom above 2 periods, while remaining
+        # strictly bounded by the driver's declared watchdog_ms.
+        raw_watchdog = ((descriptor or {}).get("rate") or {}).get("watchdog_ms")
+        try:
+            watchdog_ms = int(float(raw_watchdog)) if raw_watchdog is not None else 0
+        except (TypeError, ValueError):
+            watchdog_ms = 0
+        if watchdog_ms > 0:
+            ttl_ms = min(watchdog_ms, max(ttl_ms, 150))
 
         prev_descriptor = self._descriptor
         with self._lock:
@@ -2808,6 +2819,12 @@ class IKPlugin:
                 active_scene = dict(self._stream_scene) if scene_fresh else None
 
             if target_pose is None or not self._solvers:
+                # 流式输入静默/过期后重置跟踪器锚点，确保下一次新任务从实时实测关节角干净起步
+                if target_pose is None and self._trackers:
+                    with self._tracker_lock:
+                        for tr in self._trackers.values():
+                            if tr.last_q is not None:
+                                tr.reset()
                 return None
 
             arm_name = self._default_arm

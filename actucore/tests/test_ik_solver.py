@@ -550,3 +550,32 @@ def test_realman_rm75_urdf_if_present():
     assert seq.ok, seq.reason
     assert seq.max_position_error_m < 1e-3
     assert seq.max_rotation_error_rad < 1e-3
+
+
+def test_stream_tracker_anti_windup_prevents_stall_overdrive_and_step_spikes():
+    """When a joint is physically obstructed (measured stops moving), StreamTracker must
+    bound command lead to anchor_drift without ever emitting a step exceeding max_delta."""
+    solver = _make_solver()
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    q_goal = [0.35, 0.25, -0.1, 1.05, 0.1, -0.4, 0.0]
+    max_delta = 0.014
+    anchor_drift = 0.08
+    tracker = StreamTracker(
+        solver,
+        max_pos_step=0.02,
+        max_rot_step=0.08,
+        max_joint_jump=0.25,
+        max_delta_per_step=[max_delta] * 7,
+        anchor_drift=anchor_drift,
+    )
+    target = solver.forward(q_goal)
+    prev = tuple(q0)
+    # Simulate a physically stuck robot (measured stays at q0 for 25 ticks)
+    for _ in range(25):
+        q, err = tracker.step(target, q0)
+        assert q is not None and err == ""
+        # Step relative to previous command must never exceed max_delta (no ControlSink reject)
+        assert max(abs(a - b) for a, b in zip(q, prev)) <= max_delta + 1e-9
+        # Command lead relative to stuck measured joints must never exceed anchor_drift
+        assert max(abs(a - b) for a, b in zip(q, q0)) <= anchor_drift + 1e-9
+        prev = q
