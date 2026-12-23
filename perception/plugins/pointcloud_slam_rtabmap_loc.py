@@ -108,6 +108,8 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'Mem/InitWMWithAllNodes': 'true',
         'Mem/NotLinkedNodesKept': 'false',
         'RGBD/SavedLocalizationIgnored': 'true',
+        'RGBD/LinearUpdate': '0',
+        'RGBD/AngularUpdate': '0',
         'Rtabmap/DetectionRate': '2.5',
         'Reg/Strategy': '2' if has_rgb else '1',
         'Reg/Force3DoF': 'true',

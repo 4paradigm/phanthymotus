@@ -48,6 +48,8 @@ def test_localization_parameters_enforce_readonly_global_relocalization(tmp_path
     assert params['Mem/IncrementalMemory'] == 'false'
     assert params['Mem/InitWMWithAllNodes'] == 'true'
     assert params['RGBD/SavedLocalizationIgnored'] == 'true'
+    assert params['RGBD/LinearUpdate'] == '0'
+    assert params['RGBD/AngularUpdate'] == '0'
     assert params['odom_frame_id'] == ''
     assert params['subscribe_odom'] is True
     assert params['Reg/Force3DoF'] == 'true'
