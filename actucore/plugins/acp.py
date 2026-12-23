@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import ssl
 import time
@@ -17,6 +18,17 @@ import urllib.request
 log = logging.getLogger(__name__)
 
 DEFAULT_ACP_CALLBACK_TIMEOUT_S = 5.0
+
+
+def _sanitize_json(value):
+    """Replace non-finite floats (NaN/Inf) with None so `allow_nan=False` never drops an ACP completion."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
 
 
 def post_acp(
@@ -37,13 +49,13 @@ def post_acp(
     context.verify_mode = ssl.CERT_NONE
     try:
         payload = json.dumps(
-            {
+            _sanitize_json({
                 "action_id": action_id,
                 "status": status,
                 "result": result,
                 "tool": tool,
                 "ts": time.time(),
-            },
+            }),
             allow_nan=False,
         ).encode()
         request = urllib.request.Request(

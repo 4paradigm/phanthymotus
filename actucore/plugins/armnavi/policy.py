@@ -199,6 +199,7 @@ class State:
     pre_lift_done: bool = False
     pre_lift_flange: tuple[float, ...] | None = None
     bypass_tcp: tuple[float, ...] | None = None
+    bypass_waypoints: tuple[tuple[float, ...], ...] = ()
     bypass_reason: str = ""
     transit_done: bool = False
     transit_z_m: float | None = None
@@ -614,8 +615,8 @@ def _plan_obstacle_bypass(
     profile: EEFProfile,
     config: Config,
     arm: str,
-) -> tuple[tuple[float, ...] | None, str]:
-    """Synthesize a safe single-waypoint detour (over-top or lateral) around `blocking`."""
+) -> tuple[tuple[tuple[float, ...], ...], str]:
+    """Synthesize a safe 1- or 2-corner detour polyline (over-top or lateral) around `blocking`."""
     p0 = np.array(live_tcp[:3], dtype=np.float64)
     p1 = np.array(goal_tcp[:3], dtype=np.float64)
     oc = np.array(blocking.center, dtype=np.float64)
@@ -690,7 +691,7 @@ def _plan_obstacle_bypass(
             continue
         if _segment_hits_table_prism(wp_xyz, p1, scene, config):
             continue
-        return wp_tcp, desc
+        return (wp_tcp,), desc
 
     # Pass 2: 2-corner box arch (`p0 -> wp1 -> wp2 -> p1`) for obstacles close to `p0`
     # (e.g. vertical lift at `p0.xy`, horizontal glide over obstacle to `p1.xy`, descend to `p1`).
@@ -736,8 +737,8 @@ def _plan_obstacle_bypass(
             or _segment_hits_table_prism(wp2_xyz, p1, scene, config)
         ):
             continue
-        return wp1_tcp, desc
-    return None, ""
+        return (wp1_tcp, wp2_tcp), desc
+    return (), ""
 
 
 def _check_pose_safety(
@@ -1824,12 +1825,22 @@ def step(
                 side_sign = 1.0 if sh[1] >= 0.0 else -1.0
                 max_safe_x = approach_flange[0]
                 if tbl is not None:
-                    # Keep wrist strictly behind the depth-measured table front edge while rising!
-                    max_safe_x = min(max_safe_x, tbl.front_x_m - 0.10)
+                    # Keep both the wrist AND extended fingertips strictly behind the
+                    # depth-measured table front edge while rising below tabletop height.
+                    tcp_dist = math.sqrt(
+                        state.profile.tcp_offset[0] ** 2
+                        + state.profile.tcp_offset[1] ** 2
+                        + state.profile.tcp_offset[2] ** 2
+                    )
+                    tool_fwd_clear = min(0.24, max(0.10, tcp_dist + max(0.0, state.profile.finger_length_m) + 0.02))
+                    max_safe_x = min(max_safe_x, tbl.front_x_m - tool_fwd_clear)
                 # Lift naturally forward-and-up in front of the shoulder (bending the elbow
                 # forward rather than swinging 30 cm sideways near the straight-down singularity,
                 # which jammed left_elbow_pitch at +13.3 deg hyper-extension on Tianyi 2.0).
-                lift_x = max(sh[0] + 0.16, min(max_safe_x, sh[0] + 0.32 * max_reach))
+                # When standing very close to a table (`max_safe_x < sh[0] + 0.16`), pull
+                # `lift_x` back down to `sh[0] + 0.06` so long fingertips clear `front_x`.
+                min_lift_x = min(sh[0] + 0.16, max(sh[0] + 0.06, max_safe_x))
+                lift_x = max(min_lift_x, min(max_safe_x, sh[0] + 0.32 * max_reach))
                 lift_y = sh[1] + side_sign * (0.12 * max_reach)
                 min_clear_z = approach_flange[2] + max(0.06, config.transit_clearance_m)
                 if tbl is not None:
@@ -1971,35 +1982,49 @@ def step(
             )
 
     # Active obstacle bypass: when a non-target obstacle blocks `live -> approach_tcp`,
-    # lock a safe over-top or lateral detour waypoint with hysteresis until cleared.
+    # lock a safe over-top or lateral detour polyline (1 or 2 corners) until cleared.
     if config.obstacle_avoidance and scene is not None and scene.obstacles:
         p_live = np.array(live_tcp[:3], dtype=np.float64)
         p_goal = np.array(approach_tcp[:3], dtype=np.float64)
         clearance_r = _hand_clearance_radius(state.profile, config)
         blocking = _segment_blocking_obstacle(p_live, p_goal, scene, clearance_r)
-        if state.bypass_tcp is not None:
-            p_bp = np.array(state.bypass_tcp[:3], dtype=np.float64)
-            if float(np.linalg.norm(p_live - p_bp)) <= 0.055 or blocking is None:
+        # Keep `bypass_waypoints` synced if an external caller populated `bypass_tcp` directly.
+        if not state.bypass_waypoints and state.bypass_tcp is not None:
+            state.bypass_waypoints = (state.bypass_tcp,)
+        if state.bypass_waypoints:
+            if blocking is None:
+                state.bypass_waypoints = ()
                 state.bypass_tcp = None
                 state.bypass_reason = ""
             else:
-                return _drive_toward_goal(
-                    state=state,
-                    live_tcp=live_tcp,
-                    goal_tcp=state.bypass_tcp,
-                    status=TRANSIT,
-                    reason=state.bypass_reason or "绕行环境障碍物中",
-                    max_linear_speed=config.max_linear_speed_m_s,
-                    config=config,
-                    dt=dt,
-                    allow_arrival=False,
-                    target_pos_base=target_tuple,
-                    approach_dir=approach_dir,
-                    scene=scene,
-                    check_obstacles=True,
-                )
+                # Advance through queued corners as each is reached so a 2-corner arch
+                # (`p0 -> wp1 -> wp2 -> p1`) executes the exact validated polyline.
+                while state.bypass_waypoints:
+                    p_bp = np.array(state.bypass_waypoints[0][:3], dtype=np.float64)
+                    if float(np.linalg.norm(p_live - p_bp)) <= 0.055:
+                        state.bypass_waypoints = state.bypass_waypoints[1:]
+                    else:
+                        break
+                state.bypass_tcp = state.bypass_waypoints[0] if state.bypass_waypoints else None
+                if state.bypass_tcp is not None:
+                    return _drive_toward_goal(
+                        state=state,
+                        live_tcp=live_tcp,
+                        goal_tcp=state.bypass_tcp,
+                        status=TRANSIT,
+                        reason=state.bypass_reason or "绕行环境障碍物中",
+                        max_linear_speed=config.max_linear_speed_m_s,
+                        config=config,
+                        dt=dt,
+                        allow_arrival=False,
+                        target_pos_base=target_tuple,
+                        approach_dir=approach_dir,
+                        scene=scene,
+                        check_obstacles=True,
+                    )
+                state.bypass_reason = ""
         if blocking is not None and float(np.linalg.norm(p_live - p_goal)) > 0.06:
-            wp_tcp, wp_reason = _plan_obstacle_bypass(
+            wp_chain, wp_reason = _plan_obstacle_bypass(
                 live_tcp=live_tcp,
                 goal_tcp=approach_tcp,
                 blocking=blocking,
@@ -2008,7 +2033,7 @@ def step(
                 config=config,
                 arm=state.arm,
             )
-            if wp_tcp is None:
+            if not wp_chain:
                 state.failed_reason = (
                     f"前方障碍物 {blocking.label!r} 阻挡抵近路径且无安全无碰绕行航点（已安全停止）"
                 )
@@ -2020,12 +2045,13 @@ def step(
                     tcp_pose_goal=approach_tcp,
                     target_pos_base=target_tuple,
                 )
-            state.bypass_tcp = wp_tcp
+            state.bypass_waypoints = wp_chain
+            state.bypass_tcp = wp_chain[0]
             state.bypass_reason = wp_reason
             return _drive_toward_goal(
                 state=state,
                 live_tcp=live_tcp,
-                goal_tcp=wp_tcp,
+                goal_tcp=state.bypass_tcp,
                 status=TRANSIT,
                 reason=wp_reason,
                 max_linear_speed=config.max_linear_speed_m_s,

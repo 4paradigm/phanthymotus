@@ -180,6 +180,7 @@ class ArmNaviPlugin:
         # Live observations (guarded by _obs_lock)
         self._objects: dict | None = None
         self._objects_ms: int = 0
+        self._objects_recv_ms: int = 0
         self._recent: deque[dict] = deque(maxlen=int(self._cfg.get("stable_frames", 8)))
         self._depth_map = None
         self._depth_ms: int = 0
@@ -195,7 +196,7 @@ class ArmNaviPlugin:
         self._scene_estimator = scene_mod.SceneEstimator(
             stride=int(self._cfg.get("scene_stride", 12)),
             min_depth_m=float(self._cfg.get("min_depth_m", 0.15)),
-            max_depth_m=min(2.4, float(self._cfg.get("max_depth_m", 2.2))),
+            max_depth_m=float(self._cfg.get("max_depth_m", 2.2)),
         )
         self._last_scene: scene_mod.SceneSnapshot | None = None
         self._last_scene_depth_ms: int = 0
@@ -1722,6 +1723,7 @@ class ArmNaviPlugin:
             with self._obs_lock:
                 self._objects = payload
                 self._objects_ms = obs_ms
+                self._objects_recv_ms = ts_ms
                 self._recent.append(payload)
             return "objects"
 
@@ -1811,6 +1813,7 @@ class ArmNaviPlugin:
         with self._obs_lock:
             objects = self._objects
             objects_ms = self._objects_ms
+            objects_recv_ms = self._objects_recv_ms
             depth_map = self._depth_map
             depth_ms = self._depth_ms
             intr = self._intrinsics
@@ -1844,9 +1847,11 @@ class ArmNaviPlugin:
             or not objects_ms
             or not depth_ms
             or (now_ms - objects_ms) > max_age
+            or (objects_recv_ms and (now_ms - objects_recv_ms) > max_age)
             or (now_ms - depth_ms) > max_age
         ):
-            return None, min(objects_ms or now_ms, depth_ms or now_ms), True
+            eff_obj_ms = min(objects_ms, objects_recv_ms) if (objects_ms and objects_recv_ms) else (objects_ms or now_ms)
+            return None, min(eff_obj_ms, depth_ms or now_ms), True
 
         flange_mat = geom_mod.pose_to_matrix(live_flange) if live_flange is not None else None
         try:

@@ -1298,3 +1298,69 @@ def test_explicit_min_table_z_equal_to_default_sticks_on_torso_frame():
     })
     assert res["state"] == "running", res
     assert card._config.min_table_z_m == pytest.approx(0.02)
+
+
+def test_vop_future_producer_clock_still_expires_on_local_receive_time():
+    """A VOP producer whose clock runs ahead must NOT make stale detections look fresh forever."""
+    card = ArmNaviPlugin({"rate_hz": 15.0, "max_obs_age_ms": 500}, executor=None)
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "base_link",
+        "limits": {
+            "lower": [-0.5, -0.5, 0.0, -1, -1, -1, -1],
+            "upper": [0.8, 0.5, 0.9, 1, 1, 1, 1],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+    }
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(),
+    })
+    assert res["state"] == "running", res
+    t0_ms = 1_700_000_000_000
+    # Producer timestamp is 60 seconds in the future!
+    card.ingest_json(
+        {"objects": [{"label": "cup", "confidence": 0.9, "bbox": [0.45, 0.45, 0.55, 0.55]}], "image_stamp": (t0_ms + 60_000) / 1000.0},
+        now_ms=t0_ms,
+    )
+    with card._obs_lock:
+        card._depth_map = np.full((64, 64), 0.7, dtype=np.float32)
+        card._depth_ms = t0_ms + 1_200
+    # 1200 ms after local receipt (> 500 ms max_obs_age_ms): must fail closed (None) despite future image_stamp
+    cands, _, has_extr = card._build_candidates_3d(target="cup", live_flange=None, now_ms=t0_ms + 1_200)
+    assert has_extr is True
+    assert cands is None
+
+
+def test_post_acp_sanitizes_nan_and_inf_instead_of_dropping_completion(monkeypatch):
+    """Non-finite floats in an ACP result payload must serialize as JSON null rather than raising ValueError."""
+    import json
+    from plugins import acp as acp_mod
+
+    captured = {}
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+
+    def _fake_urlopen(req, timeout=None, context=None):
+        captured["body"] = req.data.decode("utf-8")
+        return _Resp()
+
+    monkeypatch.setattr(acp_mod.urllib.request, "urlopen", _fake_urlopen)
+    ok = acp_mod.post_acp(
+        "act-123",
+        "armnavi",
+        "completed",
+        {"reason": "done", "position_error_m": float("nan"), "nested": [float("inf"), 1.25]},
+    )
+    assert ok is True
+    parsed = json.loads(captured["body"])
+    assert parsed["result"]["position_error_m"] is None
+    assert parsed["result"]["nested"] == [None, 1.25]
+

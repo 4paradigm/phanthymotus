@@ -743,11 +743,19 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
 
     old_services = config.main.get('services')
     HEAD = 'card-head'
+    FAKE_HAND = 'card-fake-hand'
     config.main['services'] = {
         'mcp': [
             {'id': 'mcp-tts', 'tools': [{'name': 'tts', 'type': 'processor', 'topic_in': [], 'topic_out': []}]},
             {'id': 'mcp-head', 'tools': [{'name': 'head', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
-            {'id': 'mcp-eef_grasp', 'tools': [{'name': 'eef_grasp', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
+            # Named like a hand, but declares no grasp ports or `x-declares-eef-profile` -> must NOT be guessed by name
+            {'id': 'mcp-hand_gesture', 'tools': [{'name': 'hand_gesture', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
+            {'id': 'mcp-eef_grasp', 'tools': [{
+                'name': 'eef_grasp',
+                'type': 'actuator',
+                'topic_in': [{'format': 'control/grasp'}],
+                'topic_out': [{'format': 'state/grasp'}],
+            }]},
         ]
     }
     try:
@@ -758,6 +766,7 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
                 _card(SERVO, 'arm_servo'),
                 _card(HAND, 'eef_grasp'),
                 _card(HEAD, 'head'),
+                _card(FAKE_HAND, 'hand_gesture'),
                 _card(TTS, 'tts'),
             ],
             'connections': [
@@ -769,10 +778,11 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
         }
         ok = asyncio.run(config_api._do_start_project())
         assert ok is True
-        # Non-hand actuators (`head`) and processors (`tts`) are NOT probed during eef_profile discovery
+        # Declared grasp card is probed; unrelated cards and name-only actuators are NOT probed
         assert HAND in probed
         assert probed.count(TTS) <= 1
         assert probed.count(HEAD) <= 1
+        assert probed.count(FAKE_HAND) <= 1
     finally:
         if old_services is None:
             config.main.pop('services', None)

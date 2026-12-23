@@ -898,6 +898,147 @@ def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():
     assert dec.target_pos_base[2] == pytest.approx(-0.476 + 0.095, abs=1e-4)
 
 
+def test_two_corner_arch_bypass_executes_both_validated_waypoints():
+    """Pass 2 (2-corner arch) must queue BOTH corners (wp1 -> wp2) on State so execution
+    follows the exact validated polyline instead of cutting across the blocked chord wp1 -> p1."""
+    from plugins.armnavi.scene import ObstacleSphere, SceneSnapshot, TableSurface
+
+    prof = Prof.parse_profile({
+        "schema": Prof.SCHEMA,
+        "name": "test_hand",
+        "tcp_offset": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "approach_mode": "side",
+        "standoff_m": 0.10,
+        "envelope_radius_m": 0.04,
+    })
+    cfg = P.Config(
+        min_table_z_m=-0.70,
+        workspace_lower=(-1.2, -1.2, -0.8),
+        workspace_upper=(1.2, 1.2, 0.8),
+        confirm_hits=1,
+        confirm_window=1,
+        obstacle_avoidance=True,
+        auto_table_avoidance=True,
+        max_linear_speed_m_s=0.30,
+        max_angular_speed_rad_s=2.0,
+    )
+    tbl = TableSurface(z_m=-0.45, front_x_m=0.30, back_x_m=0.95, min_y_m=-0.5, max_y_m=0.5, inliers=400, confidence=1.0)
+    # Place a tall wide obstacle directly on the chord from live_tcp=(0.35, 0.0, -0.32) to
+    # approach_tcp=(0.65, 0.0, -0.32), plus a ceiling cap above the obstacle's midpoint so
+    # single-waypoint Pass 1 cannot clear both chords, forcing Pass 2's 2-corner arch!
+    obs_tall = ObstacleSphere(center=(0.50, 0.0, -0.30), radius_m=0.075, label="pillar")
+    obs_side_l = ObstacleSphere(center=(0.50, 0.22, -0.30), radius_m=0.09, label="wall_l")
+    obs_side_r = ObstacleSphere(center=(0.50, -0.22, -0.30), radius_m=0.09, label="wall_r")
+    scene = SceneSnapshot(frame="torso_link", table=tbl, obstacles=(obs_tall, obs_side_l, obs_side_r))
+
+    live_tcp = (0.35, 0.0, -0.32, 0.0, 0.0, 0.0, 1.0)
+    goal_tcp = (0.65, 0.0, -0.32, 0.0, 0.0, 0.0, 1.0)
+    blocking = P._segment_blocking_obstacle(
+        np.array(live_tcp[:3]), np.array(goal_tcp[:3]), scene, P._hand_clearance_radius(prof, cfg)
+    )
+    assert blocking is not None
+    # Restrict workspace_upper z just below top_z_apex so single-corner apex fails while 2-corner box arch passes
+    # Check _plan_obstacle_bypass directly first
+    clearance_r = P._hand_clearance_radius(prof, cfg)
+    min_clear = blocking.radius_m + clearance_r
+    top_z_lift = max(blocking.center[2] + min_clear + 0.045, live_tcp[2] + 0.08, goal_tcp[2] + 0.08)
+    top_z_apex = max(blocking.center[2] + min_clear * 1.50 + 0.03, live_tcp[2] + 0.08, goal_tcp[2] + 0.08)
+    assert top_z_apex > top_z_lift
+    cfg.workspace_upper = (1.2, 1.2, top_z_lift + 0.02)
+
+    wp_chain, _ = P._plan_obstacle_bypass(
+        live_tcp=live_tcp, goal_tcp=goal_tcp, blocking=blocking,
+        scene=scene, profile=prof, config=cfg, arm="arm_l",
+    )
+    assert len(wp_chain) == 2, f"Expected 2-corner arch, got {len(wp_chain)}"
+
+    # Now drive P.step() from live_tcp and confirm it visits wp1, then transitions to wp2 (not goal_tcp!)
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="cup",
+        arm="arm_l",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+        pre_lift_done=True,
+        transit_done=True,
+    )
+    target_obs = Observation3D(
+        position_base=np.array([0.75, 0.0, -0.32]),
+        depth_m=0.75,
+        extent_m=(0.06, 0.14),
+        confidence=0.95,
+    )
+    dec1 = P.step(
+        candidates_3d=[target_obs], live_flange_pose=live_tcp, has_extrinsics=True,
+        config=cfg, state=st, dt=0.05, scene=scene,
+    )
+    assert dec1.status == P.TRANSIT
+    assert len(st.bypass_waypoints) == 2
+    planned_wp1, planned_wp2 = st.bypass_waypoints
+    assert dec1.tcp_pose_goal[:3] == pytest.approx(planned_wp1[:3], abs=1e-4)
+
+    # Teleport live pose to wp1: next step must advance to planned_wp2 (NOT cut directly to goal!)
+    dec2 = P.step(
+        candidates_3d=[target_obs], live_flange_pose=planned_wp1, has_extrinsics=True,
+        config=cfg, state=st, dt=0.05, scene=scene,
+    )
+    assert dec2.status == P.TRANSIT
+    assert len(st.bypass_waypoints) == 1
+    assert dec2.tcp_pose_goal[:3] == pytest.approx(planned_wp2[:3], abs=1e-4)
+
+
+def test_pre_lift_pulls_back_behind_close_table_edge_for_long_cad_fingers():
+    """With a 20 cm CAD hand and a close table edge (`front_x=0.34 m`), pre_lift must pull
+    `pre_lift_flange[0]` behind `front_x - tool_fwd_clear` so fingertips clear the table while rising."""
+    from plugins.armnavi.scene import SceneSnapshot, TableSurface
+
+    prof = Prof.parse_profile({
+        "schema": Prof.SCHEMA,
+        "name": "inspire_cad",
+        "tcp_offset": [0.045, 0.0, -0.125, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "standoff_m": 0.12,
+        "finger_length_m": 0.075,
+        "envelope_radius_m": 0.045,
+    })
+    cfg = P.Config(
+        min_table_z_m=-0.75,
+        workspace_lower=(-0.8, -0.9, -0.85),
+        workspace_upper=(0.9, 0.9, 0.7),
+        shoulder_origin=(0.0, 0.145, -0.02),
+        max_reach_m=0.72,
+        confirm_hits=1,
+        confirm_window=1,
+        auto_table_avoidance=True,
+    )
+    tbl = TableSurface(z_m=-0.495, front_x_m=0.34, back_x_m=0.90, min_y_m=-0.48, max_y_m=0.48, inliers=500, confidence=1.0)
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        arm="arm_l",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    obs = Observation3D(
+        position_base=np.array([0.58, 0.28, -0.37]),
+        depth_m=0.65,
+        extent_m=(0.062, 0.19),
+        confidence=0.95,
+    )
+    live_flange = (0.0, 0.27, -0.66, 0.0, 0.0, 0.0, 1.0)
+    dec = P.step(
+        candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg, state=st, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=tbl),
+    )
+    assert dec.status == P.TRANSIT
+    assert st.pre_lift_flange is not None
+    # Wrist stays <= 0.12 m so 20 cm extended fingers remain behind front_x=0.34 m while rising!
+    assert st.pre_lift_flange[0] <= 0.125
+
+
+
 
 
 

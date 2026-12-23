@@ -1137,37 +1137,35 @@ async def _do_start_project_impl():
         return standalone_info_cache[target_cid]
 
     def _might_declare_eef_profile(target_card: dict) -> bool:
-        """Return True only for cards that could plausibly declare `motus.eef_profile/1`:
-        1. Any card declaring `control/grasp` or `state/grasp` ports;
-        2. Actuator cards whose name indicates an end-effector/hand/gripper/suction device
-           (excluding continuous arm/base/head servos and unrelated actuators such as
-           `arm`, `head`, `chassis`, `tts`, `arm_servo`, `loco_servo`).
-        When tool metadata is unavailable (unregistered/mocked MCP), falls back to True."""
+        """Return True only when a card explicitly declares end-effector capability
+        in its tool metadata (`control/grasp` or `state/grasp` ports, or
+        `x-declares-eef-profile: true`) — never by guessing tool names.
+
+        When the MCP registry is completely empty (e.g. lightweight unit tests without
+        `services.mcp`), fall back to True so isolated tests still resolve `info()`.
+        """
+        mcps = (config.main.get('services', {}) or {}).get('mcp', []) or []
+        if not mcps:
+            return True
         mcp_id = target_card.get('mcpId') or ''
         tool_name = str(target_card.get('toolName') or '')
-        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+        for mcp in mcps:
             if mcp.get('id') != mcp_id:
                 continue
             for tool in mcp.get('tools') or []:
                 if not isinstance(tool, dict) or tool.get('name') != tool_name:
                     continue
+                if tool.get('x-declares-eef-profile'):
+                    return True
+                schema = tool.get('inputSchema')
+                if isinstance(schema, dict) and schema.get('x-declares-eef-profile'):
+                    return True
                 ports = list(tool.get('topic_in') or []) + list(tool.get('topic_out') or [])
                 port_fmts = {
                     str(p.get('format') or '') for p in ports if isinstance(p, dict)
                 }
-                if 'control/grasp' in port_fmts or 'state/grasp' in port_fmts:
-                    return True
-                if tool.get('type') != 'actuator':
-                    return False
-                if port_fmts & {'control/joint', 'control/twist', 'control/eef'}:
-                    return False
-                low_name = tool_name.lower()
-                return any(
-                    tok in low_name
-                    for tok in ('eef', 'grasp', 'hand', 'gripper', 'suction', 'claw', 'finger')
-                )
-        # Tool metadata unavailable (e.g. unregistered/mocked MCP): probe conservatively.
-        return True
+                return bool(port_fmts & {'control/grasp', 'state/grasp'})
+        return False
 
     async def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:
         """End-effector profile (`motus.eef_profile/1`) declared by an upstream or peer hand card.
