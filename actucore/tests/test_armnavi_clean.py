@@ -85,6 +85,41 @@ def test_armnavi_camera_info_and_depth_zlib_compressed_image():
     assert st["has_camera_K"] is True
     assert card._depth_width == 640 and card._depth_height == 480
 
+    # Agent Core 实际传入的是 {topic: motus.camera/1 dict} 映射
+    card2 = ArmNaviPlugin({}, executor=None)
+    cam_info_map = {
+        "/ubuntu/state/camera_head/objects": {
+            "schema": "motus.camera/1",
+            "topic": "/ubuntu/state/camera_head/objects",
+            "format": "data/json",
+            "width": 640,
+            "height": 480,
+            "K": [367.5, 0.0, 320.4, 0.0, 367.3, 245.9, 0.0, 0.0, 1.0],
+        },
+        "/ubuntu/state/camera_head/visual_depth": {
+            "schema": "motus.camera/1",
+            "topic": "/ubuntu/state/camera_head/visual_depth",
+            "format": "image/depth-zlib",
+            "width": 640,
+            "height": 480,
+            "K": [367.5, 0.0, 320.4, 0.0, 367.3, 245.9, 0.0, 0.0, 1.0],
+            "vendor": {
+                "body_mount": {
+                    "schema": "motus.camera_mount/1",
+                    "topic": "/ubuntu/state/camera_head/body_mount",
+                },
+            },
+        },
+    }
+    assert card2._adopt_camera_info(cam_info_map) == "/ubuntu/state/camera_head/body_mount"
+    st2 = card2.dispatch("armnavi", {
+        "action": "start",
+        "input_topics": ["/ubuntu/state/camera_head/objects", "/ubuntu/state/camera_head/visual_depth"],
+        "camera_info": cam_info_map,
+    })
+    assert st2["state"] == "running" and st2["has_camera_K"] is True
+    assert card2._depth_width == 640 and card2._depth_height == 480
+
     # 校验 _depth_topic_set 能同时从 input_bindings 和话题名识别 depth-zlib
     assert card._depth_topic_set(["/a/foo"], [{"topic": "/a/foo", "format": "image/depth-zlib"}]) == {"/a/foo"}
     assert card._depth_topic_set(["/ubuntu/camera_depth", "/vop/det"], None) == {"/ubuntu/camera_depth"}

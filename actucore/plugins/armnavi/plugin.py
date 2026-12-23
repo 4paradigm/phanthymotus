@@ -259,10 +259,18 @@ class ArmNaviPlugin:
         return self._error(f"未知动作：{action!r}")
 
     def _adopt_camera_info(self, camera_info) -> str | None:
-        """从 agent-core 注入的 motus.camera/1 列表中提取 K、分辨率、静态外参与动态 body_mount 话题。"""
+        """从 agent-core 注入的 motus.camera/1 声明（{topic: dict} / list / 单条 dict）中提取 K、分辨率、静态外参与动态 body_mount 话题。"""
         if not camera_info:
             return None
-        entries = camera_info if isinstance(camera_info, list) else [camera_info]
+        if isinstance(camera_info, list):
+            entries = camera_info
+        elif isinstance(camera_info, dict):
+            if any(k in camera_info for k in ("schema", "K", "vendor")):
+                entries = [camera_info]
+            else:
+                entries = list(camera_info.values())
+        else:
+            return None
         mount_topic: str | None = None
         now_mono = time.monotonic()
         for entry in entries:
