@@ -185,21 +185,23 @@ def _order_feedback_cycle(remaining, connections):
     `ordered` without triggering a false "connection cycle" warning.
 
     Relaxation is surgical:
-    - Pass 1 relaxes only cyclic `control/eef` and `control/grasp` edges
-      (keeping downstream `ik --control/joint--> arm_servo` intact even when
-      `arm_servo` also has a state feedback edge into `ik`, so actuators still
-      start after `ik`).
+    - Pass 1 relaxes only cyclic `control/eef` and `control/grasp` edges whose
+      destination feeds back to the source over `state/*` edges (keeping
+      downstream `ik --control/joint--> arm_servo` intact even when `arm_servo`
+      also has a state feedback edge into `ik`, and never swallowing mis-wired
+      `control/eef` + `data/json` cycles).
     - Pass 2 (only if a cycle still remains, e.g. `ik --control/joint--> arm_servo`
       paired with `arm_servo --state/joint--> ik`) relaxes cyclic `state/*`
       feedback edges whose destination reaches the source over `control/*` edges.
     """
     rem_ids = {c.get('id') for c in remaining if c.get('id')}
-    adj: dict[str, set[str]] = {}
+    state_adj: dict[str, set[str]] = {}
     rem_conns = []
     for conn in connections or []:
         src, dst = conn.get('fromCardId'), conn.get('toCardId')
         if src in rem_ids and dst in rem_ids and src != dst:
-            adj.setdefault(src, set()).add(dst)
+            if str(conn.get('format') or '').startswith('state/'):
+                state_adj.setdefault(src, set()).add(dst)
             rem_conns.append(conn)
 
     def _can_reach(start: str, goal: str, graph: dict[str, set[str]]) -> bool:
@@ -230,13 +232,14 @@ def _order_feedback_cycle(remaining, connections):
             left = [c for c in left if c.get('id') not in done]
         return out, left
 
-    # Pass 1: relax cyclic `control/eef` and `control/grasp` edges so `ik` and `eef_grasp`
-    # start before `armnavi` (while keeping actuator order `ik -> arm_servo` intact).
+    # Pass 1: relax cyclic `control/eef` and `control/grasp` edges ONLY when a
+    # `state/*` feedback path returns from destination to source, so `ik` and
+    # `eef_grasp` start before `armnavi` while mis-wired `data/json` cycles stay cyclic.
     pass1_conns = [
         conn for conn in rem_conns
         if not (
             str(conn.get('format') or '') in ('control/eef', 'control/grasp')
-            and _can_reach(conn['toCardId'], conn['fromCardId'], adj)
+            and _can_reach(conn['toCardId'], conn['fromCardId'], state_adj)
         )
     ]
     ordered, leftover = _kahn(pass1_conns, remaining)

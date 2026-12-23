@@ -1,4 +1,8 @@
-"""Shared ACP completion callback helper for ActuCore finite-action cards (`navi`, `armnavi`)."""
+"""Shared ACP completion callback helper for ActuCore finite-action cards (`navi`, `armnavi`).
+
+Intentionally standalone from `perception/utils/acp.py` because ActuCore ships in its own
+container image without importing the `perception` package.
+"""
 
 from __future__ import annotations
 

@@ -447,10 +447,10 @@ plugins:
     obstacle_avoidance: true
     camera_mount: auto
     # 速度与安全过渡参数（会被下游 descriptor.limits.max_velocity 夹住）
-    max_linear_speed_m_s: 0.12
+    max_linear_speed_m_s: 0.08
     max_angular_speed_rad_s: 0.65
     insert_speed_m_s: 0.06
-    retreat_speed_m_s: 0.12
+    retreat_speed_m_s: 0.08
     slow_distance_m: 0.12
     transit_clearance_m: 0.06
     transit_trigger_xy_m: 0.12

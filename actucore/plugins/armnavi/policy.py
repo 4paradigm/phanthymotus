@@ -75,10 +75,10 @@ class Config:
     """
 
     # Motion speed & tapering (all conservative engineering estimates, clamped by downstream descriptor)
-    max_linear_speed_m_s: float = 0.12     # estimated: 12 cm/s visual approach cap
+    max_linear_speed_m_s: float = 0.08     # estimated: 8 cm/s conservative first-run visual approach cap
     max_angular_speed_rad_s: float = 0.65  # estimated: ~37 deg/s wrist reorientation cap
     insert_speed_m_s: float = 0.06         # estimated: 6 cm/s final contact-zone insertion cap
-    retreat_speed_m_s: float = 0.12        # estimated: 12 cm/s post-grasp lift/retreat cap
+    retreat_speed_m_s: float = 0.08        # estimated: 8 cm/s conservative post-grasp lift/retreat cap
     slow_distance_m: float = 0.12          # estimated: linear taper zone before arrival
     min_linear_speed_m_s: float = 0.02     # estimated: minimum crawl speed near goal
 
@@ -99,6 +99,7 @@ class Config:
 
     # Safety guards (base_link / torso_link coordinates; all margins estimated pending machine tuning)
     min_table_z_m: float = 0.02            # estimated floor fallback when auto_table_avoidance has no depth plane
+    table_z_floor_unconfigured: bool = False  # set by adopt_descriptor on non-ground frames without table_z_m
     auto_table_avoidance: bool = True
     obstacle_avoidance: bool = True
     table_margin_m: float = 0.02           # estimated 2 cm vertical/front clearance above/before detected table
@@ -284,6 +285,7 @@ def adopt_descriptor(
         # descriptor `table_z_m` surface if provided; otherwise fall back to the
         # workspace floor and emit a clear degraded warning so the guard is never
         # silently neutralised.
+        config.table_z_floor_unconfigured = False
         if not explicit_min_table_z and frame and frame not in _GROUND_FRAMES:
             declared_table_z = descriptor.get("table_z_m")
             if (
@@ -296,12 +298,20 @@ def adopt_descriptor(
                     f"下游上身坐标系 {descriptor.get('frame')!r} 声明了桌面高度 "
                     f"table_z_m={config.min_table_z_m:.2f} m，已采纳为 min_table_z_m"
                 )
-            elif config.workspace_lower[2] < -0.15 and config.min_table_z_m > config.workspace_lower[2]:
-                config.min_table_z_m = config.workspace_lower[2]
+            elif config.auto_table_avoidance:
+                config.table_z_floor_unconfigured = True
+                if config.workspace_lower[2] < -0.15 and config.min_table_z_m > config.workspace_lower[2]:
+                    config.min_table_z_m = config.workspace_lower[2]
                 notes.append(
-                    f"警告：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
-                    f"min_table_z_m / table_z_m，防撞桌 Z 下界已退化为工作空间下沿 "
-                    f"{config.min_table_z_m:.2f} m（请实机按桌面高度显式配置 min_table_z_m）"
+                    f"提示：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
+                    f"min_table_z_m / table_z_m，将依赖深度自动桌面检测（auto_table_avoidance=true）"
+                    f"作为防撞桌保护，工作空间 Z 下沿为 {config.min_table_z_m:.2f} m"
+                )
+            else:
+                config.table_z_floor_unconfigured = True
+                notes.append(
+                    f"警告：下游为上身坐标系 {descriptor.get('frame')!r}、未显式配置桌面高度 "
+                    f"min_table_z_m / table_z_m，且已关闭 auto_table_avoidance —— 将 fail-closed 拒绝抵近"
                 )
 
     max_vel = limits.get("max_velocity")
@@ -1234,6 +1244,14 @@ def step(
     # ── Mode 3: APPROACH (visual 3D tracking -> safe transit -> TCP standoff pre-grasp) ──
     if not has_extrinsics:
         state.failed_reason = "缺少有效的相机手眼外参，拒绝视觉抵近（请声明 camera_info.extrinsics 或配置 camera_extrinsics）"
+        state.phase = FAILED
+        return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+
+    if config.table_z_floor_unconfigured and not config.auto_table_avoidance:
+        state.failed_reason = (
+            "上身/非地面坐标系未配置桌面高度 min_table_z_m（或下游 table_z_m），"
+            "且已关闭深度自动桌面检测（auto_table_avoidance=false），无防撞桌保护，拒绝抵近"
+        )
         state.phase = FAILED
         return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
 

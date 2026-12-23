@@ -380,7 +380,7 @@ def test_policy_align_and_insert_and_retreat_blind_zone_safe():
 
 
 def test_adopt_descriptor_relaxes_min_table_z_for_upper_body_frame():
-    cfg = P.Config()
+    cfg = P.Config(max_linear_speed_m_s=0.15)
     notes = P.adopt_descriptor(cfg, {
         "frame": "torso_link",
         "limits": {
@@ -476,18 +476,46 @@ def test_adopt_descriptor_torso_link_table_z_guard_explicit_vs_warning():
     assert cfg_declared.min_table_z_m == pytest.approx(-0.22)
     assert any("table_z_m" in n for n in notes_declared)
 
-    # 2. Descriptor omits table_z_m & operator did not set explicit_min_table_z ->
-    # relaxes to workspace floor with an explicit warning note
+    # 2. Descriptor omits table_z_m & operator did not set explicit_min_table_z:
+    #    - with auto_table_avoidance=True (default), adopts workspace floor with depth-guard note
+    #    - with auto_table_avoidance=False, does NOT lower floor and fails closed on approach
     cfg_warn = P.Config()
     notes_warn = P.adopt_descriptor(cfg_warn, {
         "frame": "torso_link",
         "limits": {"lower": [0.0, -0.6, -0.55], "upper": [0.7, 0.6, 0.55]},
     })
     assert cfg_warn.min_table_z_m == pytest.approx(-0.55)
-    assert any("警告" in n and "min_table_z_m" in n for n in notes_warn)
+    assert cfg_warn.table_z_floor_unconfigured is True
+    assert any("auto_table_avoidance" in n and "min_table_z_m" in n for n in notes_warn)
+
+    cfg_closed = P.Config(auto_table_avoidance=False)
+    notes_closed = P.adopt_descriptor(cfg_closed, {
+        "frame": "torso_link",
+        "limits": {"lower": [0.0, -0.6, -0.55], "upper": [0.7, 0.6, 0.55]},
+    })
+    assert cfg_closed.min_table_z_m == pytest.approx(P.Config.min_table_z_m)
+    assert cfg_closed.table_z_floor_unconfigured is True
+    assert any("fail-closed" in n for n in notes_closed)
+    st_closed = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        frame="torso_link",
+        profile=Prof.PRESETS["dexterous_hand"],
+        tracker=TargetTracker3D(P.tracker_config_from(cfg_closed)),
+    )
+    dec_closed = P.step(
+        candidates_3d=[Observation3D(position_base=np.array([0.45, 0.0, -0.25]), depth_m=0.6, extent_m=None, confidence=0.9)],
+        live_flange_pose=(0.25, -0.20, -0.15, 0.0, 0.0, 0.0, 1.0),
+        has_extrinsics=True,
+        config=cfg_closed,
+        state=st_closed,
+        dt=0.05,
+    )
+    assert dec_closed.status == P.FAILED and dec_closed.flange_pose is None
+    assert "防撞桌保护" in dec_closed.reason
 
     # 3. Operator explicitly configured min_table_z_m -> never overwritten by workspace floor
-    cfg_explicit = P.Config(min_table_z_m=-0.18)
+    cfg_explicit = P.Config(min_table_z_m=-0.18, auto_table_avoidance=False)
     notes_explicit = P.adopt_descriptor(
         cfg_explicit,
         {
@@ -497,7 +525,8 @@ def test_adopt_descriptor_torso_link_table_z_guard_explicit_vs_warning():
         explicit_min_table_z=True,
     )
     assert cfg_explicit.min_table_z_m == pytest.approx(-0.18)
-    assert not any("退化" in n for n in notes_explicit)
+    assert cfg_explicit.table_z_floor_unconfigured is False
+    assert not any("fail-closed" in n for n in notes_explicit)
 
 
 def test_match_objects_tolerates_vop_color_qualifier_drift_without_picking_wrong_bottle():
@@ -551,9 +580,9 @@ def test_close_range_arm_occlusion_uses_terminal_lock_to_complete_approach():
             live_flange = dec.flange_pose
     assert st.terminal_lock_pos is not None
 
-    # Now arm completely occludes bottle (`candidates_3d=[]`) for 2.0 s (> max_coast_s=0.3 s!)
+    # Now arm completely occludes bottle (`candidates_3d=[]`) for up to 3.0 s (> max_coast_s=0.3 s!)
     dec = None
-    for _ in range(40):
+    for _ in range(60):
         dec = P.step(candidates_3d=[], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
         if dec.flange_pose is not None:
             live_flange = dec.flange_pose

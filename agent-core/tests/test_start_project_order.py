@@ -217,3 +217,19 @@ def test_pass2_does_not_swallow_non_state_cycle():
     ordered, cyclic = order_cards_by_dependency(cards, conns)
     assert ordered == []
     assert {c['id'] for c in cyclic} == {'a', 'b'}
+
+
+def test_pass1_does_not_swallow_control_eef_plus_data_json_cycle():
+    """A mis-wired `a --control/eef--> b` + `b --data/json--> a` loop has no `state/*`
+    feedback return path and must stay in `cyclic` rather than being silently reordered."""
+    cards = [
+        card('a', 'armnavi'),
+        card('b', 'vop'),
+    ]
+    conns = [
+        {**conn('a', 'b', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('b', 'a', '/cam/objects'), 'format': 'data/json'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert ordered == []
+    assert {c['id'] for c in cyclic} == {'a', 'b'}
