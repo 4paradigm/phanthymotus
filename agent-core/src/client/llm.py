@@ -159,85 +159,7 @@ class LocalModelUnavailable(RuntimeError):
 
 
 class LLMResponseError(RuntimeError):
-    """HTTP 200 回来了，但内容不是一条对话回复。
-
-    真实故障（2026-12，Orin 上的 agent-core）：LLM 地址填成
-    https://agent-api.bigmodel.cn/api/agent/managed，那里没有 /chat/completions，网关
-    却用 HTTP 200 包着 {"code":500,"msg":"404 NOT_FOUND","success":false} 回来。
-    openai SDK 对 200 不抛错；SSE 解码器在一段 JSON 里找不到 `data:` 行，流式路径
-    就拿到 0 个 chunk，拼出一条 content='' 的「回复」。容器日志里是
-    `glm ok 0.31s | usage=N/A | stream chunks=0`，画布上 0 tokens，没有工具调用，也
-    没有一行报错 —— 配错了只会悄悄不响应；设置页的「测试」走非流式，resp.model
-    是 None 照样显示「成功」。
-
-    status_code 是真实的 HTTP 状态（200），body 是响应体（或第一个异常 chunk）的
-    片段；message 已经把两者连同地址、模型名拼好，直接进日志和画布的 error 事件。
-    """
-
-    def __init__(self, message: str, *, status_code: int = 200, body: str = ''):
-        super().__init__(message)
-        self.status_code = status_code
-        self.body = body
-
-
-# 进错误信息的响应体片段长度：够看清一段错误 JSON，又不会把一页 HTML 整个塞进
-# 画布的 error 事件。
-BODY_SNIPPET_CHARS = 400
-
-
-def _snippet(text: str) -> str:
-    text = ' '.join((text or '').split())
-    return text if len(text) <= BODY_SNIPPET_CHARS else text[:BODY_SNIPPET_CHARS] + '…'
-
-
-def _bad_response(url: str, model: str, what: str, body: str = '',
-                  content_type: str = '') -> LLMResponseError:
-    """拼一条说得清「哪个地址、回了什么、该查什么」的 LLMResponseError。"""
-    body = _snippet(body)
-    ctype = f'（Content-Type: {content_type}）' if content_type else ''
-    shown = f'：{body}' if body else ''
-    return LLMResponseError(
-        f'{model} @ {url} 返回了 HTTP 200，但{what}{ctype}{shown}'
-        f' —— 请检查 LLM 的接口地址、密钥和模型名',
-        body=body)
-
-
-def _dump(obj) -> str:
-    """chunk / 回包 → 可读的 JSON 文本。pydantic 模型走 to_dict()，只含真有的字段。"""
-    if hasattr(obj, 'to_dict'):
-        try:
-            obj = obj.to_dict()
-        except Exception:
-            obj = repr(obj)
-    if isinstance(obj, (dict, list)):
-        return json.dumps(obj, ensure_ascii=False)
-    return str(obj)
-
-
-def _media_type(response) -> str:
-    """httpx.Response 的 Content-Type 主类型（去掉 charset 等参数），拿不到就 ''。"""
-    if response is None:
-        return ''
-    try:
-        return (response.headers.get('content-type') or '').split(';')[0].strip().lower()
-    except Exception:
-        return ''
-
-
-def _ensure_completion(response, url: str, model: str) -> None:
-    """非流式回包必须带 choices，否则按 LLMResponseError 报出来。
-
-    SDK 对 HTTP 200 不做校验：JSON 错误体会被 construct() 成一个 choices=None 的
-    ChatCompletion（往下走是一句莫名其妙的 'NoneType' object is not subscriptable），
-    非 JSON 的 200（比如代理回的一页 HTML）则原样返回一个 str。设置页的「测试」
-    也靠这一道：以前 resp.model 是 None 照样显示「成功」。
-    """
-    if isinstance(response, bytes):
-        response = response.decode('utf-8', 'replace')
-    if isinstance(response, str):
-        raise _bad_response(url, model, '响应体不是 JSON', response)
-    if not _attr(response, 'choices'):
-        raise _bad_response(url, model, '响应体不是对话回复', _dump(response))
+    """网关返回 HTTP 200，但没有给出对话回复。"""
 
 
 class LLMErrorKind:
@@ -248,7 +170,7 @@ class LLMErrorKind:
     AUTH            = 'auth'             # 401/403
     TIMEOUT         = 'timeout'          # 超时
     CONNECTION      = 'connection'       # 网络连接失败
-    BAD_RESPONSE    = 'bad_response'     # HTTP 200 但内容不是对话回复（地址/密钥/模型配错）
+    BAD_RESPONSE    = 'bad_response'
     UNKNOWN         = 'unknown'
 
 
@@ -302,12 +224,8 @@ def _classify_error(e: Exception) -> tuple[str, float | None]:
     )):
         return LLMErrorKind.CONTEXT_OVERFLOW, None
 
-    # HTTP 200 包着错误体，或者流里一帧回复都没有：几乎总是地址、密钥或模型名
-    # 配错，重发同一份请求只会再拿一次同样的 200。放在上下文溢出之后：有的网关
-    # 把 context length 的报错也包在 200 里，那种要走压缩重试那条路。
     if isinstance(e, LLMResponseError):
         return LLMErrorKind.BAD_RESPONSE, None
-
     return LLMErrorKind.UNKNOWN, None
 
 
@@ -324,6 +242,21 @@ def _attr(obj, key, default=None):
     return default if v is None else v
 
 
+def _response_error(data, model: str) -> LLMResponseError:
+    # 只展示网关的错误信息，不把整个响应体或带密钥的 URL 发到画布。
+    error = _attr(data, 'error')
+    detail = error if isinstance(error, str) else _attr(error, 'message')
+    reason = str(detail or _attr(data, 'msg') or _attr(data, 'message') or '没有收到有效的对话回复')[:400]
+    return LLMResponseError(f'{model} 返回 HTTP 200，但服务异常：{reason}。请检查接口地址、密钥和模型名')
+
+
+def ensure_completion(response, model: str) -> None:
+    choices = _attr(response, 'choices')
+    if (not isinstance(choices, list) or not choices or _attr(choices[0], 'message') is None
+            or _attr(response, 'error') or _attr(response, 'success') is False):
+        raise _response_error(response, model)
+
+
 class _StreamAccumulator:
     """把 chat.completions 的 delta 流拼回一条完整 message。
 
@@ -338,11 +271,7 @@ class _StreamAccumulator:
         self.finish_reason: str | None = None
         self.usage = None
         self.chunks = 0
-        # 有没有收到过带 choices 的帧。一条回复至少有一帧 choices（哪怕只有
-        # role / finish_reason），全程没有就不是回复 —— 见 LLMResponseError
         self.answered = False
-        # 第一帧既没 choices 也没 usage 的「异类」，报错时给人看
-        self.stray = None
 
     @property
     def chars(self) -> int:
@@ -362,20 +291,17 @@ class _StreamAccumulator:
 
         choices = _attr(chunk, 'choices') or []
         if not choices:
-            # include_usage 的最后一帧没有 choices，正常；两样都没有的帧就不正常
-            # 了（SSE 里塞了一条 {"code":500,...} 这类错误对象），记下第一帧
-            if not usage and self.stray is None:
-                self.stray = chunk
+            # include_usage 的最后一帧没有 choices，正常
             return
-        self.answered = True
         choice = choices[0]
         fr = _attr(choice, 'finish_reason')
         if fr:
             self.finish_reason = fr
 
-        delta = _attr(choice, 'delta')
+        delta = _attr(choice, 'delta', _attr(choice, 'message'))
         if delta is None:
             return
+        self.answered = True
 
         text = _attr(delta, 'content', '')
         if text:
@@ -389,8 +315,8 @@ class _StreamAccumulator:
         if reasoning:
             self.reasoning_parts.append(reasoning)
 
-        for tcd in (_attr(delta, 'tool_calls') or []):
-            idx = _attr(tcd, 'index', 0) or 0
+        for i, tcd in enumerate(_attr(delta, 'tool_calls') or []):
+            idx = _attr(tcd, 'index', i)
             slot = self.tool_calls.setdefault(idx, {
                 'id': '', 'type': 'function',
                 'function': {'name': '', 'arguments': ''},
@@ -479,55 +405,6 @@ def _usage_dict(usage, elapsed: float) -> dict | None:
     }
 
 
-def _message_from_completion(data: dict) -> dict:
-    """非流式 chat.completion（dict 形态）→ 与 _StreamAccumulator.message() 同形的消息。"""
-    message = _attr((_attr(data, 'choices') or [{}])[0], 'message') or {}
-    msg: dict = {'role': 'assistant', 'content': _attr(message, 'content', '') or ''}
-    tool_calls = _attr(message, 'tool_calls')
-    if tool_calls:
-        msg['tool_calls'] = list(tool_calls)
-    _attach_reasoning(msg, _attr(message, 'reasoning_content', '') or '')
-    return msg
-
-
-def _completion_from_json(raw: str, url: str, model: str, media: str) -> dict:
-    """JSON 回包 → 必须是带 choices 的 chat.completion，否则按 LLMResponseError 报出来。"""
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        raise _bad_response(url, model, '响应体不是合法的 JSON', raw, media) from None
-    if not isinstance(data, dict) or not data.get('choices'):
-        raise _bad_response(url, model, '响应体不是对话回复', raw, media)
-    return data
-
-
-async def _json_body(stream, url: str, model: str, t0: float,
-                     first_timeout: float) -> tuple[str, str] | None:
-    """stream=True 却回了一整段 JSON 时把它读出来；是 SSE 就返回 None，交给流式路径。
-
-    判据只认 Content-Type 是 JSON 的：这类回包一定是单个 JSON 文档（错误体，或者
-    不支持流式的网关一次性回的完整 chat.completion），整段读掉没有代价。其他类型
-    一律不预读 —— 把 SSE 标成 text/plain 的网关是有的，预读会让首 token 看门狗
-    对它失效。
-
-    读取纳入首 token 预算：错误体应当立刻到，到不了就是卡住了，按 TIMEOUT 走重试。
-    """
-    response = getattr(stream, 'response', None)
-    if response is None:
-        return None
-    media = _media_type(response)
-    if not media.endswith('json'):
-        return None
-    remaining = first_timeout - (time.perf_counter() - t0)
-    if remaining <= 0:
-        raise _timeout(url, f'{model}: no response body within {first_timeout:.0f}s')
-    try:
-        raw = await asyncio.wait_for(response.aread(), timeout=remaining)
-    except asyncio.TimeoutError:
-        raise _timeout(url, f'{model}: no response body within {first_timeout:.0f}s') from None
-    return raw.decode('utf-8', 'replace'), media
-
-
 def _timeout(url: str, message: str) -> Exception:
     """流式期限超时。
 
@@ -540,6 +417,19 @@ def _timeout(url: str, message: str) -> Exception:
 async def _drain_stream(stream, url: str, model: str, t0: float,
                         acc: _StreamAccumulator, first_timeout: float) -> None:
     """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
+    # 部分网关忽略 stream=True，返回错误 JSON 或完整回复。SDK 的 SSE 解码器会丢掉它们。
+    response = getattr(stream, 'response', None)
+    media = response.headers.get('content-type', '') if response is not None else ''
+    if media.split(';')[0].strip().lower().endswith('json'):
+        remaining = min(first_timeout, TOTAL_TIMEOUT_S) - (time.perf_counter() - t0)
+        try:
+            data = json.loads(await asyncio.wait_for(response.aread(), timeout=remaining))
+        except ValueError:
+            raise _response_error(None, model) from None
+        ensure_completion(data, model)
+        acc.feed(data)
+        return
+
     it = stream.__aiter__()
     while True:
         first = acc.chunks == 0
@@ -556,6 +446,8 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
         try:
             chunk = await asyncio.wait_for(it.__anext__(), timeout=min(limit, remaining))
         except StopAsyncIteration:
+            if not acc.answered:
+                raise _response_error(None, model)
             return
         except asyncio.TimeoutError:
             waited = time.perf_counter() - t0
@@ -563,6 +455,8 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
                     if first else
                     f'stream stalled {CHUNK_TIMEOUT_S:.0f}s after {acc.chunks} chunks')
             raise _timeout(url, f'{model}: {what} (elapsed {waited:.1f}s)') from None
+        if _attr(chunk, 'error') or _attr(chunk, 'success') is False:
+            raise _response_error(chunk, model)
         acc.feed(chunk)
 
 
@@ -921,12 +815,7 @@ class Client():
                              f'{first_timeout:.0f}s') from None
 
                 try:
-                    # 网关没按 stream=True 回 SSE，而是回了一整段 JSON：错误体长这样，
-                    # 不支持流式的网关回的完整 chat.completion 也长这样。先读出来，
-                    # 别让 SSE 解码器在一段 JSON 里找 data: 行，找出一条空回复。
-                    body = await _json_body(stream, url, model, t0, first_timeout)
-                    if body is None:
-                        await _drain_stream(stream, url, model, t0, acc, first_timeout)
+                    await _drain_stream(stream, url, model, t0, acc, first_timeout)
                 finally:
                     # 取消/超时时必须显式关流，否则连接一直挂在池里。
                     # shield：cancel_event 抢占时本任务正在被 cancel，裸 await
@@ -937,41 +826,20 @@ class Client():
                         pass
 
                 elapsed = time.perf_counter() - t0
-                if body is not None:
-                    raw, media = body
-                    data = _completion_from_json(raw, url, model, media)
-                    print(f'[llm] {model} @ {url} answered stream=True with one JSON body '
-                          f'({media}) — taking it as a non-stream completion')
-                    msg = _message_from_completion(data)
-                    usage = _usage_dict(data.get('usage'), elapsed)
-                    how = 'non-stream json body'
-                else:
-                    if not acc.answered:
-                        # 流正常结束，却一帧回复都没有：0 帧（text/html 之类的 200
-                        # 页面、空响应体），或者帧里全是 {"code":500,...} 这类错误对象。
-                        # 以前这里会拼出 content='' 的回复，当成功返回。
-                        media = _media_type(getattr(stream, 'response', None))
-                        if acc.chunks == 0:
-                            raise _bad_response(url, model, '流里没有任何数据帧', '', media)
-                        raise _bad_response(url, model,
-                                            f'{acc.chunks} 帧里没有一帧是对话回复，第一帧是',
-                                            _dump(acc.stray), media)
-                    msg = acc.message()
-                    usage = _usage_dict(acc.usage, elapsed)
-                    how = f'stream chunks={acc.chunks}'
-                reasoning = (msg.get('_reasoning') or {}).get('chars', 0)
-                think = f' | reasoning={reasoning}字' if reasoning else ''
+                usage = _usage_dict(acc.usage, elapsed)
+                think = f' | reasoning={len(acc.reasoning)}字' if acc.reasoning else ''
                 if usage:
                     print(
                         f'[llm] {model} ok {elapsed:.2f}s | '
                         f'prompt={usage["prompt_tokens"]} completion={usage["completion_tokens"]} '
                         f'total={usage["total_tokens"]} cached={usage["cached_tokens"]} '
-                        f'| {how}{think}'
+                        f'| stream chunks={acc.chunks}{think}'
                     )
                 else:
-                    print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A | {how}{think}')
+                    print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A '
+                          f'| stream chunks={acc.chunks}{think}')
 
-                msg = _finalize_message(msg)
+                msg = _finalize_message(acc.message())
                 if usage:
                     msg['_usage'] = usage
                 return msg
@@ -998,8 +866,7 @@ class Client():
                     stream=False,
                     **_extra(client, think_mode),
                 ))
-                # 对 HTTP 200 不能只看没抛异常：错误体也是 200，见 LLMResponseError
-                _ensure_completion(response, url, model)
+                ensure_completion(response, model)
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''

@@ -1643,11 +1643,8 @@ async def config_test(req: ServiceTestRequest):
                 max_tokens=1,
                 stream=False,
             )
-            # 对 HTTP 200 不能只看没抛异常：地址填错时网关会用 200 包着一段错误
-            # JSON 回来，resp.model 是 None，这里以前照样显示「成功」，而运行时
-            # 则是悄悄不响应。和运行时用同一道检查，错了就落到下面的 ok=False。
-            from client.llm import _ensure_completion
-            _ensure_completion(resp, normalized_url, req.model or 'gpt-4o')
+            from client.llm import ensure_completion
+            ensure_completion(resp, req.model or 'gpt-4o')
             return {'code': 200, 'data': {'ok': True, 'info': f'模型: {resp.model}'}}
 
         elif req.type == 'tts':
