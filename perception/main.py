@@ -285,6 +285,11 @@ class PerceptionBundle:
             self._plugins.append(ArucoPlugin(plugins_cfg["aruco"], executor))
             log.info("ArucoPlugin loaded")
 
+        if plugins_cfg.get("tray_check", {}).get("enabled", False):
+            from plugins.tray_check import TrayCheckPlugin
+            self._plugins.append(TrayCheckPlugin(plugins_cfg["tray_check"], executor))
+            log.info("TrayCheckPlugin loaded")
+
         # Standard library only (sqlite3 + zipfile): nothing to download, so the
         # constructor cannot fail on a machine without extra wheels. Lives here,
         # not in agent-core, because the files it hands out must be readable by
