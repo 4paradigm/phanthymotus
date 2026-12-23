@@ -11,7 +11,7 @@ import uuid
 
 from ..acp import post_acp
 from ..control_stream import build as build_message
-from .solver import KinematicsError, validate_pose
+from .solver import KinematicsError, validate_pose, validate_target
 
 log = logging.getLogger(__name__)
 
@@ -156,12 +156,12 @@ class _IKRuntimeMixin:
                 return 0
             return val if val > 0 else 0
 
-        # 1. 在线末端位姿流（严格匹配 motus.control/1 eef_pose，支持可选 arm 字段指定单臂/双臂独立伺服）
+        # 1. 在线末端位姿流（严格匹配 motus.control/1 eef_pose，支持 3D 仅位置与 7D 完整位姿及可选 arm 字段）
         if schema == "motus.control/1" and mode == "eef_pose":
             raw_pose = payload.get("pose") if "pose" in payload else payload.get("values")
-            if isinstance(raw_pose, list) and len(raw_pose) >= 7:
+            if isinstance(raw_pose, list) and (len(raw_pose) == 3 or len(raw_pose) >= 7):
                 try:
-                    pose = validate_pose(raw_pose[:7])
+                    pose, _ = validate_target(raw_pose[:7] if len(raw_pose) >= 7 else raw_pose)
                 except KinematicsError as exc:
                     with self._lock:
                         self._reject_count += 1

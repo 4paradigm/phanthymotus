@@ -232,6 +232,7 @@ def test_perceive_align_bimanual_box_and_dexterous_hand_cup():
     assert cmds[0]["schema"] == "motus.control/1" and cmds[0]["mode"] == "eef_pose"
     assert cmds[0]["arm"] == "arm_r"
     assert cmds[0]["obs_stamp_ms"] == t0
+    assert len(cmds[0]["values"]) == 3
     assert cmds[0]["values"][0] == pytest.approx(obj["center_m"][0] - 0.25, abs=0.02)
 
     assert card.dispatch("armnavi", {"action": "stop_motion", "arm": "arm_r"})["stopped"] is True

@@ -484,6 +484,11 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
         # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
         ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
+        watchdog_ms = int(rate_desc.get("watchdog_ms") or 0)
+        max_cmd_ttl = int(rate_desc.get("max_command_ttl_ms") or watchdog_ms or 0)
+        if watchdog_ms >= 160 and max_cmd_ttl >= 120:
+            # 50–100 Hz 高频流预留 >=120ms OS 调度抖动余量（同时严守看门狗 75% 与 max_command_ttl_ms 上限）
+            ttl_ms = min(max(ttl_ms, 120), int(watchdog_ms * 0.75), max_cmd_ttl)
 
         prev_descriptor = self._descriptor
         with self._lock:
@@ -528,12 +533,17 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                 trackers: dict[str, StreamTracker] = {}
                 for arm_name, slv in solvers.items():
                     sl = slices_map[arm_name]
+                    # 在线流式跟踪按 0.80×max_delta 与 0.25×max_delta 加速度限幅，为 50Hz 定时器抖动留出充裕速度余量
+                    raw_md = sl.get("max_delta")
+                    stream_max_delta = [0.80 * float(v) for v in raw_md] if raw_md is not None else None
+                    stream_max_accel = [0.25 * float(v) for v in raw_md] if raw_md is not None else None
                     trackers[arm_name] = StreamTracker(
                         slv,
                         max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
                         max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
                         max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-                        max_delta_per_step=sl["max_delta"],
+                        max_delta_per_step=stream_max_delta,
+                        max_accel_per_step=stream_max_accel,
                         anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
                         filter_min_cutoff=self._cfg.get("stream_filter_min_cutoff", 2.5),
                         filter_beta=float(self._cfg.get("stream_filter_beta", 0.05)),

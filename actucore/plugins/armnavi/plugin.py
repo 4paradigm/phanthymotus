@@ -37,7 +37,7 @@ from .scene import (
 log = logging.getLogger(__name__)
 
 DEFAULT_EEF_TOPIC = "/actucore/armnavi/eef_cmd"
-DEFAULT_RATE_HZ = 20.0
+DEFAULT_RATE_HZ = 30.0
 DEFAULT_TTL_MS = 200
 DEFAULT_OBS_TIMEOUT_S = 1.5
 

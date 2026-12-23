@@ -923,11 +923,12 @@ class StreamTracker:
                     )
                 q = res.joints
             else:
-                # 奇异或近限位时无缝回退完整 CLIK
+                # 奇异或近限位时无缝回退完整 CLIK；3D 视觉跟随略超可达域时若能严格拉近距离则平滑尽力逼近
                 res_full = self._solver.solve(
                     target, seed, extra_joints=extra_joints, q_nominal=self._nominal_q
                 )
-                if not res_full.converged:
+                allow_partial = pos_only and pos_dist <= 1.5
+                if not res_full.converged and not (allow_partial and res_full.position_error_m < pos_dist - 1e-3):
                     return None, (
                         f"在线 IK 未收敛（位置残差 {res_full.position_error_m * 1000:.2f} mm，"
                         f"姿态残差 {res_full.rotation_error_rad:.4f} rad）"
@@ -954,6 +955,8 @@ class StreamTracker:
                 )
 
             q = seed
+            progressed = False
+            allow_partial = pos_only and pos_dist <= 1.5
             for sub_pose in sub_poses:
                 res = self._solver.solve(
                     sub_pose, q,
@@ -961,18 +964,30 @@ class StreamTracker:
                     q_nominal=self._nominal_q,
                 )
                 if not res.converged:
+                    if allow_partial and progressed:
+                        # 3D 视觉跟随超出可达边界时保留已收敛的最远有效步，平滑伸向目标方向而不冻结卡顿
+                        break
+                    if allow_partial and res.position_error_m < pos_dist - 1e-3:
+                        jump_best = _max_abs_diff(res.joints, q)
+                        if jump_best <= self._max_joint_jump:
+                            q = res.joints
+                            progressed = True
+                            break
                     return None, (
                         f"在线 IK 未收敛（位置残差 {res.position_error_m * 1000:.2f} mm，"
                         f"姿态残差 {res.rotation_error_rad:.4f} rad）"
                     )
                 jump = _max_abs_diff(res.joints, q)
                 if jump > self._max_joint_jump:
+                    if allow_partial and progressed:
+                        break
                     return None, (
                         f"在线 IK 触发关节跳变门禁（{jump:.3f} rad > {self._max_joint_jump:.3f} rad）"
                     )
                 q = res.joints
+                progressed = True
 
-        # 按单拍最大允许步长与二阶加速度限幅做平滑控制，对齐下游 ControlSink
+        # 按单拍最大允许步长与二阶加速度限幅做平滑控制，对齐下游 ControlSink 并内缩 1e-5 rad 限位边界
         prev_arr = np.array(seed, dtype=np.float64)
         target_arr = np.array(q, dtype=np.float64)
         delta = target_arr - prev_arr
@@ -980,8 +995,8 @@ class StreamTracker:
             delta = self._last_dq + np.clip(delta - self._last_dq, -self._max_accel, self._max_accel)
         if self._max_delta is not None:
             delta = np.clip(delta, -self._max_delta, self._max_delta)
-        q_arr = prev_arr + delta
-        self._last_dq = delta
+        q_arr = self._solver._clamp(prev_arr + delta)
+        self._last_dq = q_arr - prev_arr
         q = tuple(float(v) for v in q_arr)
 
         self._last_q = q

@@ -152,8 +152,9 @@ def compute_follow_target(
     deadband_m: float = 0.015,
     table_z_m: float | None = None,
     table_clearance_m: float = 0.03,
+    use_orientation: bool = False,
 ) -> list[float]:
-    """计算闭环视觉跟随的 7D 目标位姿（含死区防抖与桌面高度裁剪）。"""
+    """计算闭环视觉跟随的目标位姿（默认 3D 仅位置避免 6-DoF 腕部锁死拒帧，含死区防抖与桌面高度裁剪）。"""
     center = np.array(obj.center_m, dtype=np.float64)
     if offset_xyz is not None and len(offset_xyz) >= 3:
         goal_xyz = center + np.array([float(offset_xyz[0]), float(offset_xyz[1]), float(offset_xyz[2])], dtype=np.float64)
@@ -169,10 +170,13 @@ def compute_follow_target(
         if dist < max(0.0, float(deadband_m)):
             return list(last_cmd_pose)
 
+    xyz = [float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])]
+    if not use_orientation:
+        return xyz
     if current_eef_pose is not None and len(current_eef_pose) >= 7:
         quat = [float(v) for v in current_eef_pose[3:7]]
     elif last_cmd_pose is not None and len(last_cmd_pose) >= 7:
         quat = [float(v) for v in last_cmd_pose[3:7]]
     else:
         quat = [0.0, 0.0, 0.0, 1.0]
-    return [float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])] + quat
+    return xyz + quat
