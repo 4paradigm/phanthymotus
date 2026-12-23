@@ -1101,5 +1101,10 @@ class IKSolver:
     def _clamp(self, q: np.ndarray) -> np.ndarray:
         out = q.copy()
         bounded = ~self._is_continuous
-        out[bounded] = np.clip(out[bounded], self._lower_arr[bounded], self._upper_arr[bounded])
+        if np.any(bounded):
+            # 内缩 1e-5 rad (~0.0006°)，防止 IEEE-754 浮点插值/JSON 序列化产生 1-ULP 越界被下游 ControlSink 拒收
+            lo = self._lower_arr[bounded]
+            hi = self._upper_arr[bounded]
+            margin = np.where((hi - lo) > 2e-4, 1e-5, 0.0)
+            out[bounded] = np.clip(out[bounded], lo + margin, hi - margin)
         return out

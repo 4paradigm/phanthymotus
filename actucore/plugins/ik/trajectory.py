@@ -164,6 +164,17 @@ def resample_joint_trajectory(
         out = [tuple(float(v) for v in row) for row in arr]
         out[0] = pts[0]
         out[-1] = pts[-1]
+
+    # 最终严格内缩裁剪到 [lo + 1e-5, hi - 1e-5]，消除插值/平滑导致的 1-ULP 浮点越界被下游 ControlSink 拒收
+    if lower_limits is not None and upper_limits is not None and out:
+        arr = np.array(out, dtype=np.float64)
+        lo_arr = np.array(lower_limits, dtype=np.float64)
+        hi_arr = np.array(upper_limits, dtype=np.float64)
+        finite = np.isfinite(lo_arr) & np.isfinite(hi_arr)
+        if np.any(finite):
+            margin = np.where((hi_arr[finite] - lo_arr[finite]) > 2e-4, 1e-5, 0.0)
+            arr[:, finite] = np.clip(arr[:, finite], lo_arr[finite] + margin, hi_arr[finite] - margin)
+            out = [tuple(float(v) for v in row) for row in arr]
     return out
 
 
