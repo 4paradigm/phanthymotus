@@ -47,6 +47,49 @@ def _g2o_available():
         return False
 
 
+def read_node_stamps(db_path):
+    """Return {node_id: stamp} for nodes with a non-null timestamp in db_path."""
+    try:
+        path = Path(db_path)
+        if not path.is_file():
+            return {}
+    except (OSError, TypeError):
+        return {}
+    conn = None
+    try:
+        conn = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro&immutable=1', uri=True)
+        rows = conn.execute('SELECT id, stamp FROM Node WHERE stamp IS NOT NULL').fetchall()
+        return {int(row[0]): float(row[1]) for row in rows}
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def remap_places_by_stamp(places, old_stamps, new_stamps, max_diff_s=2.0):
+    """Remap place node_ids after reprocess renumbering by nearest node timestamp.
+
+    Drops stale node_ids that cannot be matched within max_diff_s (or are missing
+    from old_stamps / new_stamps) so they cannot collide with unrelated nodes.
+    """
+    for place in places:
+        old_id = place.get('node_id')
+        if old_id is None:
+            continue
+        if old_id in old_stamps and new_stamps:
+            target_stamp = old_stamps[old_id]
+            best_id, best_diff = min(
+                ((nid, abs(ns - target_stamp)) for nid, ns in new_stamps.items()),
+                key=lambda item: item[1],
+            )
+            if best_diff <= max_diff_s:
+                place['node_id'] = best_id
+                continue
+        place.pop('node_id', None)
+    return places
+
+
 def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3dof=False,
                        voxel_size_m=0.08, max_obstacle_height_m=None):
     """Run an offline global proximity loop-closure & graph optimization pass before saving.

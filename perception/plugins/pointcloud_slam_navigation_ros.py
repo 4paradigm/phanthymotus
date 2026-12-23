@@ -453,12 +453,18 @@ class SavedNavigationNode(Node):
                         on_info=self._on_native_info,
                     )
                     if native_loc.start(stop_event=self._stop_event):
-                        geo_tracker = None
-                        try:
-                            from .pointcloud_slam_navigation import LocalGeometryTracker
-                            geo_tracker = LocalGeometryTracker(database)
-                        except Exception:
-                            geo_tracker = None
+                        geo_box = [None]
+
+                        def _load_geo_tracker(db=database, stop=self._stop_event, box=geo_box):
+                            try:
+                                from .pointcloud_slam_navigation import LocalGeometryTracker
+                                tracker = LocalGeometryTracker(db)
+                                if not stop.is_set():
+                                    box[0] = tracker
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_load_geo_tracker, name='saved_nav_geo_init', daemon=True).start()
                         last_geo_try = 0.0
                         generation = self._generation
                         while True:
@@ -479,6 +485,7 @@ class SavedNavigationNode(Node):
                                 raise RuntimeError('native RTAB-Map localizer exited unexpectedly')
                             native_loc.submit(stamp, points, matrix, odom,
                                               received_mono=received, rgb_bytes=rgb_bytes)
+                            geo_tracker = geo_box[0]
                             if (geo_tracker is not None and anchor_snap is not None
                                     and now_mono - anchor_snap[3] >= 4.0
                                     and now_mono - last_geo_try >= 1.0):

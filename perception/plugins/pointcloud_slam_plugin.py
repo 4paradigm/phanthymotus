@@ -851,7 +851,11 @@ class PointCloudSlamPlugin:
                 artifacts = pending.artifacts()
                 if artifacts['segments']:
                     if self._session_settings.get('reprocess_on_save', True):
-                        from .pointcloud_slam_rtabmap import reprocess_database
+                        from .pointcloud_slam_rtabmap import (
+                            read_node_stamps,
+                            remap_places_by_stamp,
+                            reprocess_database,
+                        )
                         child_frame = str(self._session_settings.get('child_frame') or '').lower()
                         pose_ref = str(self._session_settings.get('pose_reference') or '').lower()
                         is_optical = (
@@ -867,7 +871,11 @@ class PointCloudSlamPlugin:
                         from .pointcloud_slam_snapshot import rebuild as rebuild_snapshot
                         for seg in artifacts['segments']:
                             db_path = seg.get('database')
+                            old_stamps = read_node_stamps(db_path) if (db_path and seg.get('places')) else {}
                             if db_path and reprocess_database(db_path, **reprocess_kw):
+                                if seg.get('places') and old_stamps:
+                                    remap_places_by_stamp(
+                                        seg['places'], old_stamps, read_node_stamps(db_path))
                                 if seg.get('snapshot') is not None:
                                     seg['snapshot'] = rebuild_snapshot(
                                         db_path,

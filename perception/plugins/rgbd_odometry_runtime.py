@@ -625,7 +625,7 @@ def estimator_parameters(calibration, segment):
     # Match the reliable Python writer, while keeping native IMU best-effort.
     params = {'frame_id': calibration['frame_id'], 'odom_frame_id': segment + '_odom',
               'publish_tf': False, 'subscribe_rgbd': True, 'qos': 1, 'qos_imu': 2,
-              'topic_queue_size': 2, 'sync_queue_size': 2,
+              'topic_queue_size': 1, 'sync_queue_size': 1,
               'Odom/ResetCountdown': '0', 'Odom/Strategy': '1' if optical else '0',
               'Odom/KeyFrameThr': '0.35',
               'Vis/CorType': '1' if optical else '0',
@@ -638,8 +638,8 @@ def estimator_parameters(calibration, segment):
     if not optical:
         # Cap F2M local map size so Jetson update_time stays ~40-60 ms instead
         # of ballooning to 150-250 ms as the default 2000-point map fills up.
-        params['OdomF2M/MaxSize'] = '1000'
-        params['OdomF2M/MaxNewFeatures'] = '400'
+        params['OdomF2M/MaxSize'] = '600'
+        params['OdomF2M/MaxNewFeatures'] = '250'
     native_imu = (calibration.get('imu_topic') and not calibration.get('short_term_compensation') and
                   not association_enabled(calibration))
     if not optical and not native_imu:
@@ -716,7 +716,7 @@ def _native_frame_changed(msg, segment, frame):
 class CaptureObservations:
     """Bounded exact-stamp joins with capture-order delivery and late-result discard."""
     MAX_IN_FLIGHT = 8
-    MAX_NATIVE_IN_FLIGHT = 2
+    MAX_NATIVE_IN_FLIGHT = 1
     IMU_JOIN_GRACE_NS = 150_000_000
     FIFO_REORDER_GRACE_NS = 50_000_000
 
@@ -1183,7 +1183,7 @@ class RgbdSession:
             self.status_publisher = self.node.create_publisher(
                 String, (topic[:-11] if topic.endswith('/state/odom') else topic) + '/status',
                 qos_profile_sensor_data)
-            native_rgbd_qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.RELIABLE)
+            native_rgbd_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
             self.rgbd = self.node.create_publisher(RGBDImage, '/' + self.segment + '/rgbd_image', native_rgbd_qos)
             self.rotation_hints = RotationHints(calibration, self.node, self.segment, qos_profile_sensor_data)
             controller = calibration.get('controller_rotation')
@@ -1668,7 +1668,7 @@ class RgbdSession:
                                    self.observations.native_in_flight(now_ns) >= self.observations.MAX_NATIVE_IN_FLIGHT)
                 if native_full:
                     # Leave the unsent pair in the latest-frame queue so native
-                    # topic_queue_size=2 never overflows and drops frames.
+                    # topic_queue_size=1 never overflows and drops frames.
                     self.stop_event.wait(.01)
                     continue
             try:

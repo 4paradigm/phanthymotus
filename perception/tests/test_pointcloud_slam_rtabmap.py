@@ -643,3 +643,66 @@ def test_reprocess_database_accepts_pruned_unlinked_stationary_nodes_and_logs_fa
         assert mod.reprocess_database(db_err, use_g2o=True) is False
     assert any('rc=2' in rec.getMessage() and 'rtabmap-reprocess boom' in rec.getMessage()
                for rec in caplog.records)
+
+
+def test_read_node_stamps_and_remap_places_by_stamp(tmp_path):
+    mod = backend()
+
+    missing = tmp_path / 'missing.db'
+    assert mod.read_node_stamps(missing) == {}
+
+    corrupt = tmp_path / 'corrupt.db'
+    corrupt.write_text('not sqlite')
+    assert mod.read_node_stamps(corrupt) == {}
+
+    old_db = tmp_path / 'pre_reprocess.db'
+    with sqlite3.connect(old_db) as conn:
+        conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY, stamp REAL)')
+        conn.executemany('INSERT INTO Node(id, stamp) VALUES (?, ?)', [
+            (16, 100.0),
+            (110, 200.5),
+            (141, 300.25),
+            (654, 400.75),
+            (700, 999.0),
+            (800, None),
+        ])
+
+    new_db = tmp_path / 'post_reprocess.db'
+    with sqlite3.connect(new_db) as conn:
+        conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY, stamp REAL)')
+        conn.executemany('INSERT INTO Node(id, stamp) VALUES (?, ?)', [
+            (1, 100.05),
+            (2, 200.50),
+            (3, 300.10),
+            (4, 401.25),
+            (16, 550.0),  # Unrelated renumbered node reusing pre-reprocess id 16.
+        ])
+
+    old_stamps = mod.read_node_stamps(old_db)
+    new_stamps = mod.read_node_stamps(new_db)
+    assert old_stamps == {16: 100.0, 110: 200.5, 141: 300.25, 654: 400.75, 700: 999.0}
+    assert new_stamps == {1: 100.05, 2: 200.5, 3: 300.1, 4: 401.25, 16: 550.0}
+
+    places = [
+        {'name': 'p16', 'node_id': 16, 'position': [1.0, 0.0, 0.0]},
+        {'name': 'p110', 'node_id': 110},
+        {'name': 'p141', 'node_id': 141},
+        {'name': 'p654', 'node_id': 654},
+        {'name': 'too_far', 'node_id': 700},
+        {'name': 'missing_in_old', 'node_id': 999},
+        {'name': 'no_node_id', 'position': [0.0, 0.0, 0.0]},
+    ]
+    mod.remap_places_by_stamp(places, old_stamps, new_stamps)
+    by_name = {p['name']: p for p in places}
+    assert by_name['p16']['node_id'] == 1
+    assert by_name['p110']['node_id'] == 2
+    assert by_name['p141']['node_id'] == 3
+    assert by_name['p654']['node_id'] == 4
+    assert 'node_id' not in by_name['too_far']
+    assert 'node_id' not in by_name['missing_in_old']
+    assert 'node_id' not in by_name['no_node_id']
+
+    # Empty new_stamps also drops stale node_id rather than leaving it to collide.
+    stale = [{'name': 'p16', 'node_id': 16}]
+    mod.remap_places_by_stamp(stale, old_stamps, {})
+    assert 'node_id' not in stale[0]

@@ -365,8 +365,8 @@ def test_estimator_parameters_set_indoor_visual_resilience_defaults(frontend):
     assert params['GFTT/QualityLevel'] == '0.0005'
     assert params['Odom/KeyFrameThr'] == '0.35'
     if frontend == 'f2m_feature':
-        assert params['OdomF2M/MaxSize'] == '1000'
-        assert params['OdomF2M/MaxNewFeatures'] == '400'
+        assert params['OdomF2M/MaxSize'] == '600'
+        assert params['OdomF2M/MaxNewFeatures'] == '250'
 
 
 def test_rotation_only_restart_warm_relocks_eskf_after_visual_recovery(sessions, monkeypatch):

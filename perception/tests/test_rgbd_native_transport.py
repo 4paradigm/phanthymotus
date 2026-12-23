@@ -28,7 +28,7 @@ def test_private_rgbd_uses_bounded_reliable_reader_and_writer(sessions, monkeypa
     writer = profiles[session.rgbd.topic]
     assert params['qos'] == 1
     assert writer.reliability == ReliabilityPolicy.RELIABLE
-    assert params['topic_queue_size'] == writer.depth == 2
+    assert params['topic_queue_size'] == writer.depth == 1
     assert params['qos_imu'] == 2
     assert profiles[session.publisher.topic] is not writer
 
