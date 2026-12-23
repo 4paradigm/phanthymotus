@@ -152,7 +152,8 @@ def _collision_primitives(link_el: ET.Element, link_name: str) -> list[_CapsuleS
         elif box is not None:
             sx, sy, sz = _parse_floats(box.get("size"), (0.1, 0.1, 0.1))
             dims = sorted([(sx, 0), (sy, 1), (sz, 2)], key=lambda item: item[0])
-            r = 0.5 * math.hypot(dims[0][0], dims[1][0]) * 0.7
+            # 保守外接胶囊体半径（0.5 * hypot），确保安全门禁对长方体边角不出现向内漏检
+            r = 0.5 * math.hypot(dims[0][0], dims[1][0])
             major_len, major_axis = dims[2]
             half = max(0.0, 0.5 * major_len - r)
             vec = R[:, major_axis] * half

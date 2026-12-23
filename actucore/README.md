@@ -530,7 +530,7 @@ range 读出来是 `d0/cos θ`。形状本身就是答案，而且如果是 rang
 `ik` 是通用机械臂逆运动学与关节轨迹控制卡片，负责把单点位姿、相对微调、圆弧、折线序列或在线 `control/eef` 流转为 `motus.control/1` `joint_position` 关节位置指令流，直接复用下游驱动 `servo` 卡片与 `ControlSink` 安全门禁。
 
 - **输入与 URDF 发现**：
-  - 订阅驱动 `joints` 卡片的 `sensor/skeleton`（必须携带有效 `stamp_ms`，缺时间戳或无实时关节状态时严格 fail-closed 拒绝下发）；可选接入 `control/eef`（`schema="motus.control/1", mode="eef_pose"`）在线跟踪，流式模式下 `obs_stamp_ms = min(eef_ms, joint_ms)`。
+  - 订阅驱动 `joints` 卡片的 `sensor/skeleton`（必须携带有效 `stamp_ms`，缺时间戳或无实时关节状态时严格 fail-closed 拒绝下发）；可选接入 `control/eef`（`schema="motus.control/1", mode="eef_pose"`）在线跟踪默认机械臂（多臂机型如需流式驱动指定单臂，可在实例配置中绑定 `arm_group`），流式模式下 `obs_stamp_ms = min(eef_ms, joint_ms)`。
   - 从下游 `control_interface.urdf_topic`（驱动通过 `TRANSIENT_LOCAL` QoS 发布的完整 URDF）自动拉取模型并按 `descriptor.groups` 零配置初始化一条或多条活跃机械臂（也可通过配置 `urdf_path` 指定本地 URDF）。
 - **动作与非阻塞 ACP**：
   - 提供 `get_pose`、`move_to`、`move_by`、`move_arc`、`move_joints`、`execute_sequence`、`interrupt`。

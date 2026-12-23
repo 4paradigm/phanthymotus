@@ -207,6 +207,8 @@ def interpolate_position(pos_a, pos_b, *, max_pos_step: float = 0.02, include_st
         p = (1.0 - alpha) * p0 + alpha * p1
         out.append((float(p[0]), float(p[1]), float(p[2])))
     return out
+
+
 def validate_pose(pose) -> tuple[float, ...]:
     """校验标准 7 维位姿 [x, y, z, qx, qy, qz, qw]，并归一化单位四元数。"""
     if not isinstance(pose, (list, tuple, np.ndarray)) or len(pose) != 7:

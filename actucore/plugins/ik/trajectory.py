@@ -809,6 +809,24 @@ class StreamTracker:
         if self._filter is not None:
             self._filter.reset()
 
+    def configure(
+        self,
+        *,
+        max_pos_step: float | None = None,
+        max_rot_step: float | None = None,
+        max_joint_jump: float | None = None,
+        anchor_drift: float | None = None,
+    ) -> None:
+        """热更新在线流式跟踪门禁参数，供卡片 config 动作公开调用。"""
+        if max_pos_step is not None:
+            self._max_pos_step = float(max_pos_step)
+        if max_rot_step is not None:
+            self._max_rot_step = float(max_rot_step)
+        if max_joint_jump is not None:
+            self._max_joint_jump = float(max_joint_jump)
+        if anchor_drift is not None:
+            self._anchor_drift = float(anchor_drift)
+
     def predict_target(self, now_s: float) -> tuple[float, ...] | None:
         """在 15–30 Hz 视觉帧间隙做有界速度前馈外推（升频到 50–100 Hz），超限返回 None。"""
         if (

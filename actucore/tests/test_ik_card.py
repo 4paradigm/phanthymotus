@@ -1662,3 +1662,63 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     stop_res = card.dispatch("ik", {"action": "stop_motion"})
     assert stop_res["ok"] is True and stop_res.get("stopped") is True
     assert card.next_command() is None
+
+
+def test_review_hardening_resource_selection_config_and_box_envelope():
+    """验证审查加固项：按 resource 选臂、StreamTracker.configure 热更新、urdf_topic 配置、预览求解器缓存与 box 保守包络。"""
+    from plugins.ik.collision import _collision_primitives
+    from plugins.ik.plugin import _resolve_arm_slices
+
+    # 1. 按 descriptor.groups[].resource 识别机械臂，即使臂名含 "hand" 也不误滤，同时跳过 waist
+    desc = {
+        "dof": 17,
+        "joint_names": [f"j{i}" for i in range(17)],
+        "groups": [
+            {"name": "left_hand", "offset": 0, "count": 7, "unit": "rad", "resource": "arm_l"},
+            {"name": "right_arm", "offset": 7, "count": 7, "unit": "rad", "resource": "arm_r"},
+            {"name": "waist", "offset": 14, "count": 3, "unit": "rad", "resource": "waist"},
+        ],
+    }
+    slices, err = _resolve_arm_slices(desc, "")
+    assert err == ""
+    assert [s["group_name"] for s in slices] == ["left_hand", "right_arm"]
+
+    # 2. start 前连续调用 get_pose 复用缓存的预览求解器，不重复构建
+    card = _make_card()
+    build_calls = []
+    orig_build = card._build_solver
+
+    def _counted_build(*args, **kwargs):
+        build_calls.append(1)
+        return orig_build(*args, **kwargs)
+
+    card._build_solver = _counted_build
+    q_preview = [0.0] * 8
+    assert card.dispatch("ik", {"action": "get_pose", "joints": q_preview})["ok"] is True
+    assert card.dispatch("ik", {"action": "get_pose", "joints": q_preview})["ok"] is True
+    assert len(build_calls) == 1
+
+    # 3. urdf_topic 支持配置（重启生效），运行中热更新 max_pos_step_m 通过 StreamTracker.configure() 生效
+    cfg_res = card.dispatch("ik", {"action": "config", "urdf_topic": "/robot/urdf"})
+    assert cfg_res["status"] == "ok" and cfg_res["updated"]["urdf_topic"] == "/robot/urdf"
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    hot_res = card.dispatch("ik", {"action": "config", "max_pos_step_m": 0.035, "anchor_drift_rad": 0.2})
+    assert hot_res["status"] == "ok"
+    assert card._tracker._max_pos_step == pytest.approx(0.035)
+    assert card._tracker._anchor_drift == pytest.approx(0.2)
+    blocked = card.dispatch("ik", {"action": "config", "urdf_topic": "/other/urdf"})
+    assert "error" in blocked
+
+    # 4. <box> 碰撞包络采用保守外接半对角线 0.5 * hypot(d0, d1)
+    import xml.etree.ElementTree as ET
+    link_el = ET.fromstring(
+        '<link name="torso"><collision><geometry><box size="0.2 0.2 0.5"/></geometry></collision></link>'
+    )
+    caps = _collision_primitives(link_el, "torso")
+    assert len(caps) == 1
+    assert caps[0].radius == pytest.approx(0.5 * math.hypot(0.2, 0.2), abs=1e-6)
+

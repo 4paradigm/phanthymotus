@@ -403,6 +403,7 @@ plugins:
     pose_topic: /actucore/ik/eef_pose
     pose_rate_hz: 5.0
     urdf_path: ""
+    urdf_topic: ""
     tip_link: ""
     base_link: ""
     # 多段混合驱动（如双臂+夹爪）指定需要解 IK 的关节段名（对应 descriptor.groups[].name）。
