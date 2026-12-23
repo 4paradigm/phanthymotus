@@ -1643,8 +1643,8 @@ async def config_test(req: ServiceTestRequest):
                 max_tokens=1,
                 stream=False,
             )
-            from client.llm import ensure_completion
-            ensure_completion(resp, req.model or 'gpt-4o')
+            if not getattr(resp, 'choices', None) or getattr(resp.choices[0], 'message', None) is None:
+                raise ValueError('HTTP 200，但未收到有效的对话回复，请检查 LLM 接口地址')
             return {'code': 200, 'data': {'ok': True, 'info': f'模型: {resp.model}'}}
 
         elif req.type == 'tts':

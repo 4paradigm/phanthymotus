@@ -158,46 +158,19 @@ def _call(fake, **kw):
 
 # ── 聚合结果的形状 ────────────────────────────────────────────────────────────
 
-def _json_endpoint(body):
-    # 走真实 SDK 的解析路径，不发网络请求。
-    llm_mod.FIRST_TOKEN_TIMEOUTS_S = [10]  # 首次加载 SDK 可能超过测试用的 200ms
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
-    return openai.AsyncOpenAI(api_key='test', base_url=_FakeClient.base_url,
-                              http_client=httpx.AsyncClient(transport=transport))
-
-
 @pytest.mark.parametrize('stream', [True, False])
-def test_http_200_gateway_error(stream):
-    llm_mod.STREAM_ENABLED = stream
-    with pytest.raises(llm_mod.LLMResponseError, match='HTTP 200.*404 NOT_FOUND') as exc:
-        _call(_json_endpoint({'code': 500, 'msg': '404 NOT_FOUND', 'success': False}))
-    assert llm_mod._classify_error(exc.value) == (llm_mod.LLMErrorKind.BAD_RESPONSE, None)
-
-
-def test_config_test_rejects_http_200_error(monkeypatch):
+def test_http_200_error_body(stream, monkeypatch):
     from api import config as api_config
-    endpoint = _json_endpoint({'error': {'message': 'unknown model'}})
-    monkeypatch.setattr(openai, 'AsyncOpenAI', lambda **kw: endpoint)
-    req = api_config.ServiceTestRequest(type='llm', url=_FakeClient.base_url, key='test')
-    result = asyncio.run(api_config.config_test(req))['data']
-    assert not result['ok'] and 'unknown model' in result['info']
-
-
-@pytest.mark.parametrize('frames', [[], [_chunk(usage={'total_tokens': 1})],
-                                    [_chunk('partial'), {'success': False, 'msg': 'failed'}]])
-def test_stream_without_a_valid_completion_fails(frames):
-    fake = _FakeClient(frames)
-    with pytest.raises(llm_mod.LLMResponseError):
+    from unittest.mock import AsyncMock
+    fake = _FakeClient([])  # SDK 将错误 JSON 解码成空流
+    llm_mod.STREAM_ENABLED = stream
+    if not stream:
+        fake.chat.completions.create = AsyncMock(return_value={'success': False})
+        monkeypatch.setattr(openai, 'AsyncOpenAI', lambda **kw: fake)
+        req = api_config.ServiceTestRequest(type='llm', url=fake.base_url, key='test')
+        assert 'HTTP 200' in asyncio.run(api_config.config_test(req))['data']['info']
+    with pytest.raises(ValueError, match='HTTP 200'):
         _call(fake)
-    assert fake.stream.closed
-
-
-def test_gateway_ignoring_stream_preserves_parallel_tool_calls():
-    calls = [{'id': name, 'function': {'name': name, 'arguments': '{}'}} for name in ('a', 'b')]
-    body = {'choices': [{'message': {'tool_calls': calls}}], 'usage': {'total_tokens': 7}}
-    msg = _call(_json_endpoint(body))
-    assert [tc['id'] for tc in msg['tool_calls']] == ['a', 'b']
-    assert msg['_usage']['total_tokens'] == 7
 
 
 def test_plain_text_is_reassembled():

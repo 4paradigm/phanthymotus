@@ -158,10 +158,6 @@ class LocalModelUnavailable(RuntimeError):
     """选了本机模型，而 ModelHub 现在给不出（没加载、在加载、没回应、不存在）。"""
 
 
-class LLMResponseError(RuntimeError):
-    """网关返回 HTTP 200，但没有给出对话回复。"""
-
-
 class LLMErrorKind:
     RATE_LIMIT      = 'rate_limit'       # 429
     BILLING         = 'billing'          # 402
@@ -170,7 +166,6 @@ class LLMErrorKind:
     AUTH            = 'auth'             # 401/403
     TIMEOUT         = 'timeout'          # 超时
     CONNECTION      = 'connection'       # 网络连接失败
-    BAD_RESPONSE    = 'bad_response'
     UNKNOWN         = 'unknown'
 
 
@@ -224,8 +219,6 @@ def _classify_error(e: Exception) -> tuple[str, float | None]:
     )):
         return LLMErrorKind.CONTEXT_OVERFLOW, None
 
-    if isinstance(e, LLMResponseError):
-        return LLMErrorKind.BAD_RESPONSE, None
     return LLMErrorKind.UNKNOWN, None
 
 
@@ -242,21 +235,6 @@ def _attr(obj, key, default=None):
     return default if v is None else v
 
 
-def _response_error(data, model: str) -> LLMResponseError:
-    # 只展示网关的错误信息，不把整个响应体或带密钥的 URL 发到画布。
-    error = _attr(data, 'error')
-    detail = error if isinstance(error, str) else _attr(error, 'message')
-    reason = str(detail or _attr(data, 'msg') or _attr(data, 'message') or '没有收到有效的对话回复')[:400]
-    return LLMResponseError(f'{model} 返回 HTTP 200，但服务异常：{reason}。请检查接口地址、密钥和模型名')
-
-
-def ensure_completion(response, model: str) -> None:
-    choices = _attr(response, 'choices')
-    if (not isinstance(choices, list) or not choices or _attr(choices[0], 'message') is None
-            or _attr(response, 'error') or _attr(response, 'success') is False):
-        raise _response_error(response, model)
-
-
 class _StreamAccumulator:
     """把 chat.completions 的 delta 流拼回一条完整 message。
 
@@ -270,8 +248,8 @@ class _StreamAccumulator:
         self.tool_calls: dict[int, dict] = {}
         self.finish_reason: str | None = None
         self.usage = None
-        self.chunks = 0
         self.answered = False
+        self.chunks = 0
 
     @property
     def chars(self) -> int:
@@ -298,11 +276,11 @@ class _StreamAccumulator:
         if fr:
             self.finish_reason = fr
 
-        delta = _attr(choice, 'delta', _attr(choice, 'message'))
+        delta = _attr(choice, 'delta')
         if delta is None:
             return
-        self.answered = True
 
+        self.answered = True
         text = _attr(delta, 'content', '')
         if text:
             self.content_parts.append(text)
@@ -315,8 +293,8 @@ class _StreamAccumulator:
         if reasoning:
             self.reasoning_parts.append(reasoning)
 
-        for i, tcd in enumerate(_attr(delta, 'tool_calls') or []):
-            idx = _attr(tcd, 'index', i)
+        for tcd in (_attr(delta, 'tool_calls') or []):
+            idx = _attr(tcd, 'index', 0) or 0
             slot = self.tool_calls.setdefault(idx, {
                 'id': '', 'type': 'function',
                 'function': {'name': '', 'arguments': ''},
@@ -417,19 +395,6 @@ def _timeout(url: str, message: str) -> Exception:
 async def _drain_stream(stream, url: str, model: str, t0: float,
                         acc: _StreamAccumulator, first_timeout: float) -> None:
     """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
-    # 部分网关忽略 stream=True，返回错误 JSON 或完整回复。SDK 的 SSE 解码器会丢掉它们。
-    response = getattr(stream, 'response', None)
-    media = response.headers.get('content-type', '') if response is not None else ''
-    if media.split(';')[0].strip().lower().endswith('json'):
-        remaining = min(first_timeout, TOTAL_TIMEOUT_S) - (time.perf_counter() - t0)
-        try:
-            data = json.loads(await asyncio.wait_for(response.aread(), timeout=remaining))
-        except ValueError:
-            raise _response_error(None, model) from None
-        ensure_completion(data, model)
-        acc.feed(data)
-        return
-
     it = stream.__aiter__()
     while True:
         first = acc.chunks == 0
@@ -446,8 +411,6 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
         try:
             chunk = await asyncio.wait_for(it.__anext__(), timeout=min(limit, remaining))
         except StopAsyncIteration:
-            if not acc.answered:
-                raise _response_error(None, model)
             return
         except asyncio.TimeoutError:
             waited = time.perf_counter() - t0
@@ -455,8 +418,8 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
                     if first else
                     f'stream stalled {CHUNK_TIMEOUT_S:.0f}s after {acc.chunks} chunks')
             raise _timeout(url, f'{model}: {what} (elapsed {waited:.1f}s)') from None
-        if _attr(chunk, 'error') or _attr(chunk, 'success') is False:
-            raise _response_error(chunk, model)
+        if _attr(chunk, 'success') is False or _attr(chunk, 'error'):
+            raise ValueError(f'{model}: HTTP 200，但 LLM 返回错误，请检查接口配置')
         acc.feed(chunk)
 
 
@@ -825,6 +788,8 @@ class Client():
                     except Exception:
                         pass
 
+                if not acc.answered:
+                    raise ValueError(f'{model}: HTTP 200，但未收到有效的流式回复，请检查 LLM 接口地址')
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(acc.usage, elapsed)
                 think = f' | reasoning={len(acc.reasoning)}字' if acc.reasoning else ''
@@ -866,7 +831,8 @@ class Client():
                     stream=False,
                     **_extra(client, think_mode),
                 ))
-                ensure_completion(response, model)
+                if not _attr(response, 'choices') or _attr(response.choices[0], 'message') is None:
+                    raise ValueError(f'{model}: HTTP 200，但未收到有效的对话回复，请检查 LLM 接口地址')
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''
@@ -1022,7 +988,7 @@ class Client():
                     print(f'[llm] context overflow — caller should compress history')
                     raise error
 
-                # UNKNOWN / BAD_RESPONSE：不重试
+                # UNKNOWN：不重试
                 break
 
             raise last_error
