@@ -70,7 +70,6 @@ URDF_FETCH_TIMEOUT_S = 3.0
 # auto 模式下目标距离超过约半臂展（估计值 0.45 m）时优先自然快速的 MoveJ，中短距离优先精确直线 MoveL
 MOVEJ_AUTO_DIST_M = 0.45
 _ACP_TIMEOUT_S = 180
-_ACP_CALLBACK_TIMEOUT_S = 5.0
 _NON_ARM_GROUP_KEYWORDS = ("waist", "torso", "leg", "head", "base", "lower_body", "gripper", "hand", "neck")
 _HOT_CONFIG_KEYS = frozenset({
     "pose_rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
@@ -648,7 +647,7 @@ class IKPlugin:
         base_link = str(self._cfg.get("base_link") or "").strip() or (
             str(self._descriptor.get("frame") or "").strip() or None
         )
-        joint_names = (arm_slice or {}).get("joint_names") or self._cfg.get("joint_names") or None
+        joint_names = (arm_slice or {}).get("joint_names") or None
         lower = (arm_slice or {}).get("lower")
         upper = (arm_slice or {}).get("upper")
 
@@ -936,6 +935,15 @@ class IKPlugin:
                 self._pose_topic = str(self._cfg["pose_topic"])
             if "pose_rate_hz" in updated:
                 self._pose_rate_hz = float(self._cfg["pose_rate_hz"])
+            if self._tracker is not None:
+                if "max_pos_step_m" in updated:
+                    self._tracker._max_pos_step = float(self._cfg["max_pos_step_m"])
+                if "max_rot_step_rad" in updated:
+                    self._tracker._max_rot_step = float(self._cfg["max_rot_step_rad"])
+                if "max_joint_jump_rad" in updated:
+                    self._tracker._max_joint_jump = float(self._cfg["max_joint_jump_rad"])
+                if "anchor_drift_rad" in updated:
+                    self._tracker._anchor_drift = float(self._cfg["anchor_drift_rad"])
         return {"status": "ok", "updated": updated}
 
     @staticmethod
@@ -980,7 +988,7 @@ class IKPlugin:
     ) -> dict | None:
         if explicit_joints is not None:
             arm_q = [float(v) for v in explicit_joints]
-            stamp_ms = int(time.time() * 1000)
+            stamp_ms: int | None = None
         else:
             with self._obs_lock:
                 state = list(self._joint_state) if self._joint_state is not None else None
@@ -1016,7 +1024,7 @@ class IKPlugin:
             name: list(ax)
             for name, ax in zip(solver.joint_names, solver.joint_axes)
         }
-        return {
+        payload = {
             "frame": solver.base_link,
             "tip_link": solver.tip_link,
             "pose": list(pose),
@@ -1027,8 +1035,10 @@ class IKPlugin:
             "joint_axes": joint_axes,
             "joint_limits_deg": joint_limits_deg,
             "workspace": workspace,
-            "stamp_ms": stamp_ms,
         }
+        if stamp_ms is not None:
+            payload["stamp_ms"] = stamp_ms
+        return payload
 
     def _info(self) -> dict:
         with self._lock:
@@ -1221,7 +1231,7 @@ class IKPlugin:
 
     def _post_acp(self, action_id: str, status: str, result: dict) -> None:
         """向 Agent Core 上报 ACP 完成态（在独立守护线程执行，绝不阻塞控制定时线程）。"""
-        post_acp(action_id, self.PREFIX, status, result, timeout_s=_ACP_CALLBACK_TIMEOUT_S)
+        post_acp(action_id, self.PREFIX, status, result)
 
     def _enqueue(
         self,
@@ -2440,6 +2450,7 @@ class IKPlugin:
                     self._last_reject_reason = "state/joint 缺少有效时间戳（stamp_ms），fail-closed 丢弃"
                 return
             with self._obs_lock:
+                self._full_joint_map = {}
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
                 self._joint_state_recv_mono = time.monotonic()
@@ -2542,6 +2553,11 @@ class IKPlugin:
                 self._queue_indices.pop(arm_name, None)
             if finished:
                 acp_completed = self._complete_acp_for_arms_locked(finished)
+            # 当仍有其他臂在流式下发时，已播完的臂继续保持上次下发末帧，避免回退到滞后的实测角造成回拉跳变
+            if arm_updates:
+                for other_name, (last_frame, last_mono) in self._last_sent_arm.items():
+                    if other_name not in arm_updates and (now_mono - last_mono) < 2.0:
+                        arm_updates[other_name] = last_frame
         for aid, res in acp_completed:
             self._fire_acp_async(aid, "completed", res)
 

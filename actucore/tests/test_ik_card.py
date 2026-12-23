@@ -1456,3 +1456,72 @@ def test_single_arm_precheck_aligns_with_other_in_flight_arm_queue():
     ok, _, reason = card._check_trajectory_collision("arm_l", traj_l, solver=card._solvers["arm_l"])
     assert ok is False
     assert "互碰" in reason
+
+
+def test_finished_arm_holds_last_commanded_frame_and_hot_config_syncs_tracker():
+    """异速双臂先完成的一臂必须保持上次下发末帧（不回退到滞后实测角）；热改 anchor_drift_rad 同步更新 StreamTracker。"""
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_hold">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {"lower": [-2.5] * 6, "upper": [2.5] * 6, "max_velocity": [1.5] * 6},
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+        "rate": {"expected_hz": 30.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "force_torque": None,
+    }
+    card = IKPlugin({"urdf_xml": dual_urdf, "self_collision_check": False}, executor=None)
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+
+    # 1. 热改 anchor_drift_rad 必须同步更新 StreamTracker
+    assert card.dispatch("ik", {"action": "config", "anchor_drift_rad": 0.3})["status"] == "ok"
+    assert card._tracker._anchor_drift == pytest.approx(0.3)
+
+    # 2. 离线 get_pose(joints=...) 不伪造 stamp_ms
+    gp_off = card.dispatch("ik", {"action": "get_pose", "arm": "arm_l", "joints": [0.0, 0.0, 0.0]})
+    assert gp_off["ok"] is True
+    assert "stamp_ms" not in gp_off
+
+    # 3. 左臂短轨迹（2 帧）播完后，右臂长轨迹（4 帧）继续播时，左臂槽位应保持末帧 0.20 而非回退到滞后的实测 0.0
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.0] * 6,
+        "stamp_ms": _now_ms(),
+    })))
+    card._enqueue_multi({
+        "arm_l": ((0.10, 0.0, 0.0), (0.20, 0.0, 0.0)),
+        "arm_r": ((0.05, 0.0, 0.0), (0.10, 0.0, 0.0), (0.15, 0.0, 0.0), (0.20, 0.0, 0.0)),
+    })
+    cmds = [card.next_command() for _ in range(4)]
+    assert all(c is not None for c in cmds)
+    assert cmds[2]["values"][0] == pytest.approx(0.20)
+    assert cmds[3]["values"][0] == pytest.approx(0.20)
+    assert cmds[3]["values"][3] == pytest.approx(0.20)

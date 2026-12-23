@@ -165,3 +165,59 @@ def test_urdf_collision_primitives_replace_fallback_capsules():
     res = checker.check({"j1": 0.0, "j2": 0.0, "j3": 0.0})
     assert res.colliding is False
     assert abs(res.min_clearance_m - 0.05) < 1e-4
+
+
+def test_always_colliding_wrist_exempted_but_separable_arm_vs_torso_retained():
+    """MoveIt Always-colliding filter:
+    - A spherical wrist pair that overlaps in ALL joint configurations is exempted.
+    - An arm-vs-torso pair that happens to overlap at q=0 but separates in other poses is RETAINED.
+    """
+    urdf = """<?xml version="1.0"?>
+    <robot name="always_vs_separable">
+      <link name="base_link"/>
+      <link name="torso_link">
+        <collision>
+          <origin xyz="0 0 0"/>
+          <geometry><sphere radius="0.15"/></geometry>
+        </collision>
+      </link>
+      <link name="l1"/><link name="l2"/><link name="l3"/>
+      <link name="l4">
+        <collision>
+          <origin xyz="0 0 0"/>
+          <geometry><sphere radius="0.06"/></geometry>
+        </collision>
+      </link>
+      <link name="l5"/><link name="l6"/>
+      <link name="l7">
+        <collision>
+          <origin xyz="0 0 0"/>
+          <geometry><sphere radius="0.06"/></geometry>
+        </collision>
+      </link>
+      <joint name="j0" type="fixed"><parent link="base_link"/><child link="torso_link"/><origin xyz="0 0 0"/></joint>
+      <!-- At q=0, arm hangs at y=0.18 (touching torso sphere r=0.15+0.06), but rotating j1 swings it far away -->
+      <joint name="j1" type="revolute"><parent link="torso_link"/><child link="l1"/><origin xyz="0 0.18 0"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="j2" type="revolute"><parent link="l1"/><child link="l2"/><origin xyz="0 0.05 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="j3" type="revolute"><parent link="l2"/><child link="l3"/><origin xyz="0 0.05 0"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="j4" type="revolute"><parent link="l3"/><child link="l4"/><origin xyz="0 -0.10 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <!-- Spherical wrist: l4->l5->l6->l7 is 3 hops, but l4:col0 (r=0.06) and l7:col0 (r=0.06) are only 0.04m apart at all wrist angles -->
+      <joint name="j5" type="revolute"><parent link="l4"/><child link="l5"/><origin xyz="0 0 -0.02"/><axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5"/></joint>
+      <joint name="j6" type="revolute"><parent link="l5"/><child link="l6"/><origin xyz="0 0 -0.01"/><axis xyz="1 0 0"/><limit lower="-1.0" upper="1.0"/></joint>
+      <joint name="j7" type="revolute"><parent link="l6"/><child link="l7"/><origin xyz="0 0 -0.01"/><axis xyz="0 1 0"/><limit lower="-1.0" upper="1.0"/></joint>
+    </robot>
+    """
+    checker = SelfCollisionChecker(urdf, safety_margin_m=0.01)
+    pair_labels = {
+        (checker._capsules[i].label, checker._capsules[j].label)
+        for i, j in checker._pairs
+    }
+    # Always-colliding wrist pair (l4:col0, l7:col0) must be exempted
+    assert ("l4:col0", "l7:col0") not in pair_labels
+    assert ("l7:col0", "l4:col0") not in pair_labels
+    # Separable torso-vs-arm pair (overlapping at q=0, clear at other q) MUST be retained!
+    assert ("torso_link:col0", "l4:col0") in pair_labels or ("l4:col0", "torso_link:col0") in pair_labels
+    # And at q=0 it must report colliding with a separable pair, NOT the exempted l4/l7 wrist pair
+    res_zero = checker.check({})
+    assert res_zero.colliding is True
+    assert res_zero.pair not in {("l4:col0", "l7:col0"), ("l7:col0", "l4:col0")}
