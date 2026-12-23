@@ -2491,15 +2491,14 @@ class ArmNaviPlugin:
         ).start()
 
     def _post_acp(self, action_id: str, status: str, result: dict):
-        from ..control_stream.acp import post_completion
+        from ..acp import post_acp
 
-        post_completion(
+        post_acp(
             action_id,
+            self.PREFIX,
             status,
             result,
-            tool=self.PREFIX,
             timeout_s=_ACP_CALLBACK_TIMEOUT_S,
-            logger=log,
         )
 
     # ── Background debug view publisher (human-only; never stalls control) ───

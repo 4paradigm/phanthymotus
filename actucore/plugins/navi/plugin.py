@@ -2672,14 +2672,13 @@ class NaviPlugin:
                          daemon=True, name="navi_acp").start()
 
     def _post_acp(self, action_id: str, status: str, result: dict):
-        """POST the completion to agent-core, off the timer thread."""
-        from ..control_stream.acp import post_completion
+        """POST the completion to agent-core, off the timer thread.
 
-        post_completion(
-            action_id,
-            status,
-            result,
-            tool="navi",
-            timeout_s=_ACP_CALLBACK_TIMEOUT_S,
-            logger=log,
-        )
+        On a thread because this runs from the publish tick: a slow or hanging
+        HTTP call here would stall the command stream, and a stalled stream is
+        a robot whose watchdog stops it — a network hiccup must not become a
+        motion fault.
+        """
+        from ..acp import post_acp
+
+        post_acp(action_id, "navi", status, result, timeout_s=_ACP_CALLBACK_TIMEOUT_S)

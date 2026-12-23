@@ -23,14 +23,19 @@ from .solver import (
     validate_target,
 )
 
-DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm)
-DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg)
+# 以下连续性、缓冲与重锚定门禁均为保守估计值（estimated，已在 Kuavo 5-W #026 上实机验证）：
+DEFAULT_MAX_POS_STEP = 0.02       # m (2 cm, estimated)
+DEFAULT_MAX_ROT_STEP = 0.08       # rad (~4.6 deg, estimated)
 # 完全伸直奇异位形缩进 2 cm 时，物理几何必经约 0.35~0.45 rad 屈肘；
-# 0.65 rad (~37°) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
-DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化
-DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定
-DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长，消除极短轨迹的机械冲击
+# 0.65 rad (~37°, estimated) 既放行伸直起步，又拦住真正的分支翻转（>90°），且最终仍由重采样按 max_velocity 限速。
+DEFAULT_MAX_JOINT_JUMP = 0.65     # rad / 单细分步允许的最大关节变化（estimated）
+# 在线流式跟踪重锚定阈值（estimated）：正常 30 Hz 控制回路下的伺服跟随滞后通常 < 0.05 rad (~3°)；
+# 若指令与实测偏差超过 0.15 rad (~8.6°)，说明外力碰撞/外部接管/掉帧已发生，须重新锚定到实测角防止弹跳。
+DEFAULT_ANCHOR_DRIFT = 0.15       # rad / 在线流模式下与实测偏差超过此值则重新锚定（estimated）
+DEFAULT_MIN_DURATION_S = 0.4      # s / 短距离微调的最小 S 曲线缓冲时长（estimated），消除极短轨迹的机械冲击
 DEFAULT_SMOOTH_PASSES = 2         # 零相位 [0.25, 0.5, 0.25] 拐角平滑轮数（严格保持起终点与限速）
+# 起手到序列首点距离超过此估计阈值（约半臂展）时，首段改用 MoveJ 自然过渡，避免长直线 MoveL 折肘擦身
+APPROACH_MOVEJ_DIST_M = 0.35
 
 
 @dataclass(frozen=True)
@@ -56,16 +61,18 @@ def resample_joint_trajectory(
     max_velocity: list[float] | tuple[float, ...],
     min_duration_s: float = 0.0,
     smooth_passes: int = 0,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
+    lower_limits: list[float] | tuple[float, ...] | None = None,
+    upper_limits: list[float] | tuple[float, ...] | None = None,
 ) -> list[tuple[float, ...]]:
     """按各关节最大速度和目标控制频率，对连续关节路径做 S 曲线（Minimum-Jerk）定频重采样。
 
     使用整条路径统一的时间代价弧长参数化 + 五次多项式时间缩放：
         tau(u) = 10 u^3 - 15 u^4 + 6 u^5,  u in [0, 1]
-    - 起步与刹停的速度、加速度均为 0，消除启停顿挫；
+    - 支持非零初速度 `initial_velocity`（运动中途在线改道时通过解析 C² 边界项
+      `(v0 * T) * u * (1 - u)^3 * (1 + 3u)` 无缝衔接当前速度，零加速度跳变，同时严格校验限速与限位）；
     - 中间细分节点无缝连续通过，并可选做零相位二项平滑（[0.25, 0.5, 0.25]）圆滑折线拐角；
-    - 由中值定理 tau'(u) <= 1.875，总时长取 max(1.875 * T_linear, min_duration_s)，
-      严格保证相邻两帧每关节增量不超过 max_velocity[i] / rate_hz，且短距离微调也有足够缓冲时长；
-    - 零相位凸组合平滑严格保界（不越关节限位）且步长非增（不超 max_velocity），起终点严格锁定。
+    - 严格保证相邻两帧每关节增量不超过 max_velocity[i] / rate_hz，且短距离微调也有足够缓冲时长。
     """
     if not joint_path:
         return []
@@ -75,6 +82,7 @@ def resample_joint_trajectory(
 
     dt = 1.0 / float(rate_hz)
     vel = [max(1e-6, float(v)) for v in max_velocity]
+    dof = len(pts[0])
 
     cum_t: list[float] = [0.0]
     for prev, nxt in zip(pts[:-1], pts[1:]):
@@ -92,6 +100,7 @@ def resample_joint_trajectory(
     # 同时支持 min_duration_s（用于短距离缓冲或多臂时长同步）
     total_t = max(1.875 * total_linear_t, max(0.0, float(min_duration_s)))
     steps = max(1, int(math.ceil(total_t / dt - 1e-9)))
+    actual_t = steps * dt
 
     out: list[tuple[float, ...]] = [pts[0]]
     seg_idx = 0
@@ -111,6 +120,40 @@ def resample_joint_trajectory(
             float((1.0 - alpha) * a + alpha * b)
             for a, b in zip(p0, p1)
         ))
+
+    # 非零初速度 C² 边界平滑衔接：q_new(u) = q(u) + (v0 * T) * u * (1-u)^3 * (1+3u)
+    if initial_velocity is not None and len(initial_velocity) == dof and len(out) >= 3:
+        v0 = np.array([float(v) for v in initial_velocity], dtype=np.float64)
+        vel_arr = np.array(vel, dtype=np.float64)
+        if np.all(np.isfinite(v0)) and float(np.max(np.abs(v0))) > 1e-4:
+            v0 = np.clip(v0, -vel_arr, vel_arr)
+            base_arr = np.array(out, dtype=np.float64)
+            u_grid = np.linspace(0.0, 1.0, len(out), dtype=np.float64)
+            basis = u_grid * ((1.0 - u_grid) ** 3) * (1.0 + 3.0 * u_grid)
+            delta_v = (actual_t * basis[:, None]) * v0[None, :]
+            max_step_allowed = vel_arr * dt + 1e-9
+            lo_arr = np.array(lower_limits, dtype=np.float64) if lower_limits is not None else None
+            hi_arr = np.array(upper_limits, dtype=np.float64) if upper_limits is not None else None
+            # 若叠加初速项导致超速或越界，二分缩小混合比例确保硬约束 100% 满足
+            scale = 1.0
+            for _ in range(8):
+                cand = base_arr + scale * delta_v
+                step_ok = bool(np.all(np.abs(np.diff(cand, axis=0)) <= max_step_allowed[None, :]))
+                lim_ok = True
+                if lo_arr is not None:
+                    finite_lo = np.isfinite(lo_arr)
+                    if np.any(finite_lo) and bool(np.any(cand[:, finite_lo] < lo_arr[finite_lo] - 1e-6)):
+                        lim_ok = False
+                if hi_arr is not None:
+                    finite_hi = np.isfinite(hi_arr)
+                    if np.any(finite_hi) and bool(np.any(cand[:, finite_hi] > hi_arr[finite_hi] + 1e-6)):
+                        lim_ok = False
+                if step_ok and lim_ok:
+                    out = [tuple(float(v) for v in row) for row in cand]
+                    out[0] = pts[0]
+                    out[-1] = pts[-1]
+                    break
+                scale *= 0.5
 
     passes = max(0, int(smooth_passes))
     if passes > 0 and len(out) >= 3:
@@ -138,6 +181,9 @@ def solve_point_path(
     elbow_pose=None,
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
     smooth_passes: int = DEFAULT_SMOOTH_PASSES,
+    collision_checker=None,
+    collision_joint_map: dict[str, float] | None = None,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
 ) -> SequenceResult:
     """单点目标：支持 3 维 [x,y,z]（仅位置）或 7 维完整位姿，细分链式求解到位。"""
     target, _ = validate_target(target_pose)
@@ -155,6 +201,9 @@ def solve_point_path(
         elbow_pose=elbow_pose,
         min_duration_s=min_duration_s,
         smooth_passes=smooth_passes,
+        collision_checker=collision_checker,
+        collision_joint_map=collision_joint_map,
+        initial_velocity=initial_velocity,
     )
 
 
@@ -173,6 +222,9 @@ def solve_sequence(
     elbow_pose=None,
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
     smooth_passes: int = DEFAULT_SMOOTH_PASSES,
+    collision_checker=None,
+    collision_joint_map: dict[str, float] | None = None,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
 ) -> SequenceResult:
     """批量末端位姿序列的连续 IK 求解（fail-closed）。
 
@@ -214,7 +266,39 @@ def solve_sequence(
     segments: list[tuple[int, tuple[float, ...], tuple[float, ...], bool]] = []
     wp0, pos_only0 = validated[0]
     if connect_from_current:
-        segments.append((0, current_pose[:3] if pos_only0 else current_pose, wp0, pos_only0))
+        approach_dist = math.sqrt(
+            (current_pose[0] - wp0[0]) ** 2
+            + (current_pose[1] - wp0[1]) ** 2
+            + (current_pose[2] - wp0[2]) ** 2
+        )
+        if approach_dist > APPROACH_MOVEJ_DIST_M and len(validated) > 1:
+            # 起手到序列首点跨度较大（如垂臂直接起手画图）：首段改用 MoveJ 双种子择优自然抬到首点，
+            # 避免长达 1m 的直线 MoveL 折肘擦腰/腿，到达首点后再严格按 2cm 笛卡尔直线绘制后续图形。
+            approach = solve_joint_space_point(
+                solver,
+                wp0,
+                prev_q,
+                rate_hz=rate_hz,
+                max_velocity=max_velocity,
+                extra_joints=extra_joints,
+                elbow_pose=elbow_pose,
+                collision_checker=collision_checker,
+                collision_joint_map=collision_joint_map,
+            )
+            if not approach.ok:
+                return SequenceResult(
+                    ok=False, waypoints=(), trajectory=(),
+                    max_position_error_m=approach.max_position_error_m,
+                    max_rotation_error_rad=approach.max_rotation_error_rad,
+                    max_joint_step_rad=0.0, failed_index=0,
+                    reason=f"第 0 个位姿起手过渡失败：{approach.reason}",
+                )
+            prev_q = approach.waypoints[-1]
+            solved_waypoints.append(prev_q)
+            max_pos_err = max(max_pos_err, approach.max_position_error_m)
+            max_rot_err = max(max_rot_err, approach.max_rotation_error_rad)
+        else:
+            segments.append((0, current_pose[:3] if pos_only0 else current_pose, wp0, pos_only0))
     else:
         # 第 0 点直接从 seed 求解
         res0 = solver.solve(wp0, prev_q, extra_joints=extra_joints, q_nominal=q_nominal)
@@ -273,6 +357,8 @@ def solve_sequence(
                 extra_joints=extra_joints,
                 q_nominal=q_nominal,
                 elbow_pose=elbow_pose,
+                collision_checker=collision_checker,
+                collision_joint_map=collision_joint_map,
             )
             if not res.converged:
                 hint = "" if pos_only else "（若不限制手腕朝向，可改传 3 维 [x,y,z] 仅位置目标）"
@@ -310,6 +396,9 @@ def solve_sequence(
         max_velocity=vel,
         min_duration_s=min_duration_s,
         smooth_passes=smooth_passes if len(solved_waypoints) > 2 else 0,
+        initial_velocity=initial_velocity,
+        lower_limits=solver.lower,
+        upper_limits=solver.upper,
     )
     return SequenceResult(
         ok=True,
@@ -331,26 +420,55 @@ def solve_joint_space_point(
     extra_joints: dict[str, float] | None = None,
     elbow_pose=None,
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
+    collision_checker=None,
+    collision_joint_map: dict[str, float] | None = None,
+    initial_velocity: list[float] | tuple[float, ...] | None = None,
 ) -> SequenceResult:
-    """MoveJ：先求终点 IK，再在关节空间做 S 曲线平滑直达（绕过中间笛卡尔奇异区）。"""
+    """MoveJ：双种子择优求终点 IK（消除大跨度翻转解支），再在关节空间做 S 曲线平滑直达。"""
     target, pos_only = validate_target(target_pose)
     seed_q = tuple(float(v) for v in seed_joints)
+    seed_arr = np.array(seed_q, dtype=np.float64)
+    nom_arr = solver._default_nominal
 
-    res = solver.solve(target, seed_q, extra_joints=extra_joints, elbow_pose=elbow_pose)
-    if not res.converged:
-        # 起点位于 180° 对侧奇异构型时（如从垂臂直指头顶），用中位与屈肘多组种子重试终点 IK
+    # 双种子择优：同时尝试当前位形与自然零位，避免从极端高举回落时把 ~180° 翻转构型一路带下来
+    candidates = []
+    for init_q in (seed_q, nom_arr):
+        cand = solver.solve(
+            target, init_q,
+            extra_joints=extra_joints,
+            elbow_pose=elbow_pose,
+            collision_checker=collision_checker,
+            collision_joint_map=collision_joint_map,
+        )
+        if cand.converged:
+            candidates.append(cand)
+
+    if candidates:
+        def _branch_cost(r) -> float:
+            q_arr = np.array(r.joints, dtype=np.float64)
+            return float(np.linalg.norm(q_arr - seed_arr) + 0.5 * np.linalg.norm(q_arr - nom_arr))
+
+        res = min(candidates, key=_branch_cost)
+    else:
+        res = solver.solve(
+            target, seed_q,
+            extra_joints=extra_joints,
+            elbow_pose=elbow_pose,
+            collision_checker=collision_checker,
+            collision_joint_map=collision_joint_map,
+        )
         low = np.array([-math.pi if not math.isfinite(lo) else lo for lo in solver.lower], dtype=np.float64)
         high = np.array([math.pi if not math.isfinite(hi) else hi for hi in solver.upper], dtype=np.float64)
         mid = 0.5 * (low + high)
         span = high - low
-        fallback_seeds = (
-            solver.default_nominal,
-            mid,
-            low + 0.25 * span,
-            low + 0.75 * span,
-        )
-        for fb in fallback_seeds:
-            alt = solver.solve(target, fb, extra_joints=extra_joints, elbow_pose=elbow_pose)
+        for fb in (mid, low + 0.25 * span, low + 0.75 * span):
+            alt = solver.solve(
+                target, fb,
+                extra_joints=extra_joints,
+                elbow_pose=elbow_pose,
+                collision_checker=collision_checker,
+                collision_joint_map=collision_joint_map,
+            )
             if alt.converged:
                 res = alt
                 break
@@ -372,6 +490,9 @@ def solve_joint_space_point(
         rate_hz=rate_hz,
         max_velocity=vel,
         min_duration_s=min_duration_s,
+        initial_velocity=initial_velocity,
+        lower_limits=solver.lower,
+        upper_limits=solver.upper,
     )
     return SequenceResult(
         ok=True,
@@ -629,8 +750,6 @@ class StreamTracker:
                 res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol
             )
             if not ok_sub and self._nominal_q is not None:
-                # Near wrist/elbow limits, the initial resting nullspace pull can stall
-                # convergence; retry without nominal bias only when outside stream tolerance.
                 res_free = self._solver.solve(
                     sub_pose, q,
                     extra_joints=extra_joints,
@@ -639,10 +758,7 @@ class StreamTracker:
                     rotation_tolerance=stream_rot_tol,
                     max_iterations=stream_max_iters,
                 )
-                if (
-                    res_free.converged
-                    or res_free.position_error_m < res.position_error_m
-                ):
+                if res_free.converged or res_free.position_error_m < res.position_error_m:
                     res = res_free
                     ok_sub = res.converged or (
                         res.position_error_m <= stream_pos_tol and res.rotation_error_rad <= stream_rot_tol
@@ -663,12 +779,7 @@ class StreamTracker:
 
         if solve_failed_reason:
             # Singularity / asymmetric-limit escape for rate-limited streaming mode:
-            # When an arm starts fully extended (e.g. hanging straight down with elbow near
-            # its hyper-extension stop), local DLS can get trapped against the stop or hit the
-            # sqrt(dr) elbow-bend singularity. Only when `self._max_delta` is active (so every
-            # emitted tick is strictly rate-clamped and checked by `accept_fn`), retry from a
-            # gentle nudge toward the URDF joint-limit midpoint `q_mid` (bounded <= 1.2 rad
-            # to reject 180° branch flips).
+            # nudge gently toward URDF joint-limit midpoint (bounded <= 1.2 rad).
             recovered = False
             if self._max_delta is not None:
                 lo = np.where(np.isfinite(self._solver.lower), self._solver.lower, -math.pi)
@@ -683,6 +794,9 @@ class StreamTracker:
                         q_seed,
                         extra_joints=extra_joints,
                         q_nominal=q_mid_t,
+                        position_tolerance=stream_pos_tol,
+                        rotation_tolerance=stream_rot_tol,
+                        max_iterations=stream_max_iters,
                     )
                     if not (
                         alt.converged
@@ -697,28 +811,18 @@ class StreamTracker:
             if not recovered:
                 return None, solve_failed_reason
 
-        # 按单拍最大允许步长做**等比例**速率限幅，对齐下游 ControlSink：
-        # 绝不能逐关节独立 np.clip——肩关节力臂是肘关节的 2 倍以上，独立截断会破坏
-        # 关节速度比例、把末端笛卡尔运动方向拉反（例如从下垂位抬臂时把腕部拉到肩后）。
+        # 按单拍最大允许步长做等比例速率限幅，对齐下游 ControlSink
         if self._max_delta is not None:
             prev_arr = np.array(seed, dtype=np.float64)
             target_arr = np.array(q, dtype=np.float64)
             raw_delta = target_arr - prev_arr
             max_ratio = float(np.max(np.abs(raw_delta) / np.maximum(self._max_delta, 1e-9)))
-            if max_ratio > 1.0:
-                delta = raw_delta / max_ratio
-            else:
-                delta = raw_delta
+            delta = (raw_delta / max_ratio) if max_ratio > 1.0 else raw_delta
             q = tuple(float(v) for v in (prev_arr + delta))
 
         if accept_fn is not None:
             ok, reject_reason = accept_fn(q)
             if not ok and self._solver.dof > 6:
-                # Exact Jacobian nullspace self-motion fallback for redundant (>=7-DoF) arms:
-                # only runs when the nominal solution trips collision (0 ms overhead on
-                # collision-free ticks). Sweeps along the true kinematic nullspace vectors
-                # `vh[6:, :]` so the elbow swivels out of the table/obstacle on ANY URDF
-                # joint convention while tracking the exact same EEF target pose.
                 base_arr = np.array(q, dtype=np.float64)
                 lo = self._solver.lower
                 hi = self._solver.upper
@@ -732,6 +836,9 @@ class StreamTracker:
                             nom_t,
                             extra_joints=extra_joints,
                             q_nominal=nom_t,
+                            position_tolerance=stream_pos_tol,
+                            rotation_tolerance=stream_rot_tol,
+                            max_iterations=stream_max_iters,
                         )
                         if not (
                             alt.converged

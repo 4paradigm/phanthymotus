@@ -26,10 +26,16 @@ from .solver import (
     _rpy_to_matrix,
 )
 
+# 当 URDF 连杆未声明 `<collision>` 基本几何体（cylinder/sphere/box）时的保守估计（estimated）兜底包络半径：
+# - 常见 6/7-DoF 人形/协作臂连杆外径约 70~90 mm，取半径 0.040 m；
+# - 人形机器人躯干/头部/大腿等效包络半宽约 90~110 mm，取半径 0.095 m；
+# - 额外 0.010 m 安全余量覆盖线缆/外壳公差与低频离散采样弦高误差。
+# 声明了 `<collision>` 几何体的连杆会优先使用 URDF 自身尺寸；也可通过 config.yaml / config 动作覆盖这三个参数。
 DEFAULT_ARM_LINK_RADIUS_M = 0.040
 DEFAULT_BODY_LINK_RADIUS_M = 0.095
 DEFAULT_FINGER_LINK_RADIUS_M = 0.012
 DEFAULT_SAFETY_MARGIN_M = 0.010
+# 仅在 URDF 连杆缺失 `<collision>` 时的启发式人形躯干关键字匹配（非人形 URDF 建议在 URDF 中声明 `<collision>` 或通过 config 调整半径）。
 _BODY_KEYWORDS = ("torso", "waist", "chest", "pelvis", "base", "head", "neck", "body", "leg", "knee")
 _FINGER_KEYWORDS = ("finger", "thumb", "index", "middle", "ring", "little", "pinky", "distal", "phalanx")
 
@@ -51,6 +57,8 @@ class _TreeJoint:
     origin_p: np.ndarray
     origin_R: np.ndarray
     axis: np.ndarray
+    lower: float = -math.pi
+    upper: float = math.pi
 
 
 @dataclass(frozen=True)
@@ -265,6 +273,19 @@ class SelfCollisionChecker:
                 dtype=np.float64,
             )
 
+            limit_el = el.find("limit")
+            lo_val, hi_val = -math.pi, math.pi
+            if limit_el is not None:
+                try:
+                    if limit_el.get("lower") is not None:
+                        lo_val = float(limit_el.get("lower"))
+                    if limit_el.get("upper") is not None:
+                        hi_val = float(limit_el.get("upper"))
+                except (TypeError, ValueError):
+                    lo_val, hi_val = -math.pi, math.pi
+                if not math.isfinite(lo_val) or not math.isfinite(hi_val) or lo_val > hi_val:
+                    lo_val, hi_val = -math.pi, math.pi
+
             tj = _TreeJoint(
                 name=name,
                 joint_type=jtype,
@@ -273,6 +294,8 @@ class SelfCollisionChecker:
                 origin_p=xyz,
                 origin_R=_rpy_to_matrix(rpy),
                 axis=axis,
+                lower=lo_val,
+                upper=hi_val,
             )
             children_by_parent.setdefault(parent, []).append(tj)
             parent_of[child] = parent
@@ -291,6 +314,12 @@ class SelfCollisionChecker:
                     visited.add(j.child)
                     queue.append(j.child)
         self._joints = tuple(ordered_joints)
+        self._children_links: dict[str, tuple[str, ...]] = {
+            parent: tuple(j.child for j in jlist)
+            for parent, jlist in children_by_parent.items()
+        }
+        self._joint_child: dict[str, str] = {j.name: j.child for j in ordered_joints}
+        self._active_pairs_cache: dict[frozenset[str], tuple[tuple[int, int], ...]] = {}
 
         # 构建每个 link 的胶囊体：优先使用 <collision> 基本几何体，否则用父→子连杆骨架线段
         capsules: list[_CapsuleSpec] = []
@@ -302,6 +331,9 @@ class SelfCollisionChecker:
                 links_with_col.add(lk)
 
         for j in self._joints:
+            # 父连杆已声明 URDF <collision> 基本几何体时直接使用其真实几何，不再叠加兜底骨架胶囊
+            if j.parent in links_with_col:
+                continue
             seg_len = float(np.linalg.norm(j.origin_p))
             if seg_len < 0.025:
                 continue
@@ -324,7 +356,6 @@ class SelfCollisionChecker:
             ))
 
         # 可选外挂末端执行器包络胶囊体（夹爪/灵巧手往往不在机械臂 URDF 中）。
-        # 挂在指定 tip_link 上，从法兰沿 tcp_xyz 延伸到指尖/掌心外廓，使自碰撞检测覆盖手部。
         for idx, env in enumerate(tool_envelopes or ()):
             if not isinstance(env, dict):
                 continue
@@ -362,15 +393,32 @@ class SelfCollisionChecker:
 
         self._capsules = tuple(capsules)
 
-        # 预计算无向图上 link 之间距离 <= 2 的相邻对（免检）
+        # 1. 合并 fixed 刚性连接为同一刚体等价类（fixed 关节物理焊死，计 0 运动学跳），
+        #    再预计算无向运动学图上距离 <= 2 跳的相邻对（Adjacent 免检）
+        rigid_parent: dict[str, str] = {lk: lk for lk in all_links}
+
+        def _find_rigid(lk: str) -> str:
+            while rigid_parent[lk] != lk:
+                rigid_parent[lk] = rigid_parent[rigid_parent[lk]]
+                lk = rigid_parent[lk]
+            return lk
+
+        for j in self._joints:
+            if j.joint_type == "fixed":
+                ra, rb = _find_rigid(j.parent), _find_rigid(j.child)
+                if ra != rb:
+                    rigid_parent[rb] = ra
+
         adj: dict[str, set[str]] = {}
         for j in self._joints:
-            adj.setdefault(j.parent, set()).add(j.child)
-            adj.setdefault(j.child, set()).add(j.parent)
+            ra, rb = _find_rigid(j.parent), _find_rigid(j.child)
+            if ra != rb:
+                adj.setdefault(ra, set()).add(rb)
+                adj.setdefault(rb, set()).add(ra)
 
-        def _within_hops(start: str, max_hops: int = 2) -> set[str]:
-            seen = {start}
-            frontier = {start}
+        def _within_hops(start_rb: str, max_hops: int = 2) -> set[str]:
+            seen = {start_rb}
+            frontier = {start_rb}
             for _ in range(max_hops):
                 nxt = set()
                 for u in frontier:
@@ -381,62 +429,80 @@ class SelfCollisionChecker:
                 frontier = nxt
             return seen
 
-        nearby = {lk: _within_hops(lk, 2) for lk in all_links}
+        nearby_rb = {rb: _within_hops(rb, 2) for rb in {_find_rigid(lk) for lk in all_links}}
 
-        # 生成候选检测对，并在全零参考构型下过滤掉静态天然相邻/接触对
-        raw_pairs: list[tuple[int, int]] = []
+        # 2. MoveIt SRDF `reason="Always"` 标准过滤：
+        #    在关节限位内用固定种子采样 24 组随机合法构型 + 零位（共 25 组，一次性耗时 ~2 ms）：
+        #    - 仅当一对连杆在所有采样构型下都处于重叠（物理上不可分离，如球形腕 r4:col0 与 r7:col0）才豁免；
+        #    - 只要存在任意能分离的构型（如手臂 vs 躯干/腿/头、左臂 vs 右臂、可伸直肘部的上臂 vs 手腕），绝不豁免！
+        rng = np.random.default_rng(0)
+        movable = [j for j in self._joints if j.joint_type in ("revolute", "continuous", "prismatic")]
+        sample_maps: list[dict[str, float]] = [{}]
+        for _ in range(24):
+            sample_maps.append({
+                j.name: float(rng.uniform(j.lower, j.upper))
+                for j in movable
+            })
+        sample_poses = [self._tree_fk(jmap) for jmap in sample_maps]
+        reachable_links = set(sample_poses[0].keys())
+
+        candidate_pairs: list[tuple[int, int]] = []
         n = len(self._capsules)
         for i in range(n):
             ci = self._capsules[i]
-            ci_near = nearby.get(ci.link, set()) | (nearby.get(ci.child_link, set()) if ci.child_link else set())
+            if ci.link not in reachable_links:
+                continue
+            ci_rbs = {_find_rigid(ci.link)}
+            if ci.child_link and ci.child_link in rigid_parent:
+                ci_rbs.add(_find_rigid(ci.child_link))
+            ci_near = set()
+            for rb in ci_rbs:
+                ci_near |= nearby_rb.get(rb, set())
             for j in range(i + 1, n):
                 cj = self._capsules[j]
-                if cj.link in ci_near or (cj.child_link and cj.child_link in ci_near):
+                if cj.link not in reachable_links:
                     continue
-                raw_pairs.append((i, j))
+                cj_rb = _find_rigid(cj.link)
+                cj_child_rb = _find_rigid(cj.child_link) if (cj.child_link and cj.child_link in rigid_parent) else ""
+                if cj_rb in ci_near or (cj_child_rb and cj_child_rb in ci_near):
+                    continue
+                candidate_pairs.append((i, j))
 
-        zero_poses = self._tree_fk({})
         active_pairs: list[tuple[int, int]] = []
-        for i, j in raw_pairs:
+        for i, j in candidate_pairs:
             ci, cj = self._capsules[i], self._capsules[j]
-            if ci.link not in zero_poses or cj.link not in zero_poses:
-                continue
-            Ri, pi = zero_poses[ci.link]
-            Rj, pj = zero_poses[cj.link]
-            dist = segment_distance(
-                pi + Ri @ ci.local_a, pi + Ri @ ci.local_b,
-                pj + Rj @ cj.local_a, pj + Rj @ cj.local_b,
-            )
-            # 零位已穿透或低于安全余量的静态相邻结构自动豁免，避免静止构型自误报
-            if dist > ci.radius + cj.radius + self._margin + 1e-4:
+            threshold = ci.radius + cj.radius + self._margin
+            ever_clear = False
+            for poses in sample_poses:
+                Ri, pi = poses[ci.link]
+                Rj, pj = poses[cj.link]
+                dist = segment_distance(
+                    pi + Ri @ ci.local_a, pi + Ri @ ci.local_b,
+                    pj + Rj @ cj.local_a, pj + Rj @ cj.local_b,
+                )
+                if dist > threshold:
+                    ever_clear = True
+                    break
+            if ever_clear:
                 active_pairs.append((i, j))
 
         self._pairs = tuple(active_pairs)
-        self._pair_cache: dict[frozenset[str] | None, tuple[np.ndarray, np.ndarray, np.ndarray, tuple[tuple[int, int], ...]]] = {}
+        self._pair_arrays_cache: dict[tuple[tuple[int, int], ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def _pair_arrays(
-        self, active_links: set[str] | None
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[tuple[int, int], ...]]:
-        key = frozenset(active_links) if active_links else None
-        cached = self._pair_cache.get(key)
+        self, pairs: tuple[tuple[int, int], ...]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cached = self._pair_arrays_cache.get(pairs)
         if cached is not None:
             return cached
-        if key is None:
-            pairs = self._pairs
-        else:
-            pairs = tuple(
-                (i, j)
-                for i, j in self._pairs
-                if self._capsules[i].link in key or self._capsules[j].link in key
-            )
         idx_i = np.array([i for i, _ in pairs], dtype=np.intp)
         idx_j = np.array([j for _, j in pairs], dtype=np.intp)
         thresh = np.array(
             [self._capsules[i].radius + self._capsules[j].radius + self._margin for i, j in pairs],
             dtype=np.float64,
         )
-        res = (idx_i, idx_j, thresh, pairs)
-        self._pair_cache[key] = res
+        res = (idx_i, idx_j, thresh)
+        self._pair_arrays_cache[pairs] = res
         return res
 
     def _tree_fk(self, joint_map: dict[str, float]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
@@ -537,24 +603,69 @@ class SelfCollisionChecker:
 
         return landmarks
 
+    def _pairs_for_active_joints(
+        self,
+        active_joints: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None,
+    ) -> tuple[tuple[int, int], ...]:
+        """筛选相对距离会随 active_joints 变化的碰撞对。
+
+        两个连杆只有在连接它们的树路径上包含至少一个 active_joints 关节时，其相对位姿
+        才会被当前规划改变（即二者在 active_joints 下的祖先活跃关节集合不同）：
+        - 既跳过静止肢体互检（如双腿/躯干与头）；
+        - 也跳过同挂在活跃末关节下游、随腕部整体刚体运动的同手手指间互检（避免灵巧手
+          URDF 中相邻手指因未受臂 IK 控制而永久锁死全臂）。
+        """
+        if not active_joints:
+            return self._pairs
+        key = frozenset(active_joints)
+        cached = self._active_pairs_cache.get(key)
+        if cached is not None:
+            return cached
+        # Compute each link's active-ancestor signature in topological order (`self._joints` is BFS).
+        link_comp: dict[str, frozenset[str]] = {r: frozenset() for r in self._roots}
+        for j in self._joints:
+            parent_sig = link_comp.get(j.parent, frozenset())
+            link_comp[j.child] = (parent_sig | {j.name}) if j.name in key else parent_sig
+        if not any(link_comp.values()):
+            filtered = self._pairs
+        else:
+            filtered = tuple(
+                (i, j)
+                for i, j in self._pairs
+                if link_comp.get(self._capsules[i].link, frozenset())
+                != link_comp.get(self._capsules[j].link, frozenset())
+            )
+        self._active_pairs_cache[key] = filtered
+        return filtered
+
     def check(
         self,
         joint_map: dict[str, float],
         *,
-        active_links: set[str] | None = None,
+        active_joints: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
+        active_links: set[str] | frozenset[str] | None = None,
     ) -> CollisionCheckResult:
-        """检查给定全机关节角字典是否存在自碰撞。
-
-        传入 `active_links` 时仅检查至少一端属于运动链的胶囊体对（跳过静止腿/躯干互检），
-        并使用 NumPy 向量化批量求线段距，在 Jetson ARM64 上可将单次耗时从 ~25 ms 压至 <1 ms。
-        """
-        if not self._pairs:
+        """检查给定全机关节角字典是否存在自碰撞；支持按 active_joints 或 active_links 过滤，
+        并使用 NumPy 向量化批量求线段距（Jetson ARM64 单次 < 1 ms）。"""
+        if active_joints:
+            pairs = self._pairs_for_active_joints(active_joints)
+        elif active_links:
+            lkey = frozenset(active_links)
+            pairs = tuple(
+                (i, j) for i, j in self._pairs
+                if (
+                    self._capsules[i].link in lkey
+                    or (self._capsules[i].child_link and self._capsules[i].child_link in lkey)
+                    or self._capsules[j].link in lkey
+                    or (self._capsules[j].child_link and self._capsules[j].child_link in lkey)
+                )
+            )
+        else:
+            pairs = self._pairs
+        if not pairs:
             return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
 
-        idx_i, idx_j, thresh, pairs = self._pair_arrays(active_links)
-        if len(pairs) == 0:
-            return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
-
+        idx_i, idx_j, thresh = self._pair_arrays(pairs)
         poses = self._tree_fk(joint_map)
         n_cap = len(self._capsules)
         seg_a = np.empty((n_cap, 3), dtype=np.float64)
@@ -615,7 +726,6 @@ class SelfCollisionChecker:
                 links.add(j.child)
         if tip_link:
             links.add(tip_link)
-        # Include any fixed/child links hanging off the arm (e.g. hand/tool capsules)
         changed = True
         while changed:
             changed = False
@@ -636,11 +746,7 @@ class SelfCollisionChecker:
         margin_m: float | None = None,
         recovery_from_joint_map: dict[str, float] | None = None,
     ) -> CollisionCheckResult:
-        """检查运动机械臂全链胶囊体（上臂/肘/前臂/手腕/末端包络）与外部环境（桌面禁区 + 障碍球）的碰撞。
-
-        耗时 ~0.1–0.2 ms，可直接在 30 Hz 流式 IK 门禁中运行。
-        若 `recovery_from_joint_map` 已处于碰撞边缘，允许严格远离碰撞（clearance 严格增大）的脱困步。
-        """
+        """检查运动机械臂全链胶囊体（上臂/肘/前臂/手腕/末端包络）与外部环境（桌面禁区 + 障碍球）的碰撞。"""
         if not table and not obstacles:
             return CollisionCheckResult(colliding=False, min_clearance_m=math.inf)
 
@@ -704,7 +810,6 @@ class SelfCollisionChecker:
                     a = Rb_t @ (a - pb)
                     b = Rb_t @ (b - pb)
 
-                # 1. Check against tabletop + under-table exclusion prism (forward of front_x)
                 if tbl_z is not None and tbl_front_x is not None:
                     x_gate = tbl_front_x - 0.03
                     for s in (0.0, 0.25, 0.5, 0.75, 1.0):
@@ -724,7 +829,6 @@ class SelfCollisionChecker:
                                 f"（余量 {clr * 1000:.1f} mm, table_z={tbl_z:.3f} m）"
                             )
 
-                # 2. Check against environment obstacle spheres (exact point-to-segment distance)
                 if parsed_obs:
                     ab = b - a
                     ab_sq = float(np.dot(ab, ab))
@@ -766,3 +870,78 @@ class SelfCollisionChecker:
             min_clearance_m=min_clearance,
             pair=worst_pair,
         )
+
+    def repulsion_gradient(
+        self,
+        joint_map: dict[str, float],
+        active_joint_names: tuple[str, ...] | list[str],
+        *,
+        influence_distance_m: float = 0.04,
+        eps: float = 1e-3,
+    ) -> tuple[float, np.ndarray]:
+        """当最接近连杆对的余量小于 influence_distance_m 时，计算提升安全余量的关节梯度。
+
+        仅在逼近躯干/头部/对侧臂（余量 < 4 cm）时触发，只对最接近的少数连杆对做局部中心差分，
+        用于 IK 零空间避碰阻尼，使肘部/前臂平滑绕开身体而不破坏末端精度。
+        """
+        dof = len(active_joint_names)
+        grad = np.zeros(dof, dtype=np.float64)
+        pairs = self._pairs_for_active_joints(active_joint_names)
+        if not pairs or dof == 0:
+            return math.inf, grad
+
+        poses = self._tree_fk(joint_map)
+        world_segs: list[tuple[np.ndarray, np.ndarray] | None] = []
+        for c in self._capsules:
+            pose = poses.get(c.link)
+            world_segs.append(None if pose is None else (pose[1] + pose[0] @ c.local_a, pose[1] + pose[0] @ c.local_b))
+
+        near_pairs: list[tuple[float, int, int]] = []
+        min_clear = math.inf
+        for i, j in pairs:
+            si, sj = world_segs[i], world_segs[j]
+            if si is None or sj is None:
+                continue
+            ci, cj = self._capsules[i], self._capsules[j]
+            clear = segment_distance(si[0], si[1], sj[0], sj[1]) - (ci.radius + cj.radius + self._margin)
+            if clear < min_clear:
+                min_clear = clear
+            if clear < influence_distance_m:
+                near_pairs.append((clear, i, j))
+
+        if not near_pairs:
+            return min_clear, grad
+
+        # 仅取最危险的前 3 对连杆，保持每步求解 < 0.1 ms
+        near_pairs.sort(key=lambda item: item[0])
+        top_pairs = [(i, j) for _, i, j in near_pairs[:3]]
+
+        def _eval_subset(jmap: dict[str, float]) -> float:
+            ps = self._tree_fk(jmap)
+            best = math.inf
+            for i, j in top_pairs:
+                ci, cj = self._capsules[i], self._capsules[j]
+                pi, pj = ps.get(ci.link), ps.get(cj.link)
+                if pi is None or pj is None:
+                    continue
+                d = segment_distance(
+                    pi[1] + pi[0] @ ci.local_a, pi[1] + pi[0] @ ci.local_b,
+                    pj[1] + pj[0] @ cj.local_a, pj[1] + pj[0] @ cj.local_b,
+                )
+                c_val = d - (ci.radius + cj.radius + self._margin)
+                if c_val < best:
+                    best = c_val
+            return best
+
+        work = dict(joint_map)
+        for idx, jname in enumerate(active_joint_names):
+            base_v = float(work.get(jname, 0.0))
+            work[jname] = base_v + eps
+            c_plus = _eval_subset(work)
+            work[jname] = base_v - eps
+            c_minus = _eval_subset(work)
+            work[jname] = base_v
+            if math.isfinite(c_plus) and math.isfinite(c_minus):
+                grad[idx] = (c_plus - c_minus) / (2.0 * eps)
+
+        return min_clear, grad

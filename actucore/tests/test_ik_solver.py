@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ik_fixtures import ARM_JOINTS, SEVEN_DOF_URDF
 from plugins.ik.solver import (
     IKSolver,
     KinematicsError,
@@ -21,6 +20,86 @@ from plugins.ik.trajectory import (
     solve_point_path,
     solve_sequence,
 )
+
+# 7-DoF 通用冗余机械臂（含 1 个前置 waist 关节，用于测试 extra_joints 与单臂/冗余臂场景）
+SEVEN_DOF_URDF = """<?xml version="1.0"?>
+<robot name="test_arm7">
+  <link name="base_link"/>
+  <link name="torso_link"/>
+  <link name="link1"/>
+  <link name="link2"/>
+  <link name="link3"/>
+  <link name="link4"/>
+  <link name="link5"/>
+  <link name="link6"/>
+  <link name="link7"/>
+  <link name="ee_link"/>
+
+  <joint name="waist_yaw" type="revolute">
+    <parent link="base_link"/>
+    <child link="torso_link"/>
+    <origin xyz="0 0 0.10" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5"/>
+  </joint>
+  <joint name="j1" type="revolute">
+    <parent link="torso_link"/>
+    <child link="link1"/>
+    <origin xyz="0 0 0.20" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="link1"/>
+    <child link="link2"/>
+    <origin xyz="0 0 0.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2"/>
+  </joint>
+  <joint name="j3" type="revolute">
+    <parent link="link2"/>
+    <child link="link3"/>
+    <origin xyz="0 0 0.30" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8"/>
+  </joint>
+  <joint name="j4" type="revolute">
+    <parent link="link3"/>
+    <child link="link4"/>
+    <origin xyz="0 0 0.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.4" upper="2.4"/>
+  </joint>
+  <joint name="j5" type="revolute">
+    <parent link="link4"/>
+    <child link="link5"/>
+    <origin xyz="0 0 0.28" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8"/>
+  </joint>
+  <joint name="j6" type="revolute">
+    <parent link="link5"/>
+    <child link="link6"/>
+    <origin xyz="0 0 0.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2"/>
+  </joint>
+  <joint name="j7" type="revolute">
+    <parent link="link6"/>
+    <child link="link7"/>
+    <origin xyz="0 0 0.12" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14"/>
+  </joint>
+  <joint name="ee_fixed" type="fixed">
+    <parent link="link7"/>
+    <child link="ee_link"/>
+    <origin xyz="0 0 0.08" rpy="0 0 0"/>
+  </joint>
+</robot>
+"""
+
+ARM_JOINTS = ["j1", "j2", "j3", "j4", "j5", "j6", "j7"]
 
 
 def _make_solver(**kwargs) -> IKSolver:
@@ -313,6 +392,67 @@ def test_resample_min_duration_and_corner_smoothing():
     assert _max_acc(smooth) < _max_acc(raw)
     for a, b in zip(smooth[:-1], smooth[1:]):
         assert max(abs(x - y) for x, y in zip(a, b)) <= 1.0 / 30.0 + 1e-6
+
+
+def test_nonzero_initial_velocity_and_dual_seed_movej_and_collision_barrier():
+    # 1. 非零初速 C² 在线改道：首拍速度衔接初速度，末拍平滑归零，全程不超限速与限位
+    rate_hz = 30.0
+    v0 = [0.6, -0.4]
+    traj = resample_joint_trajectory(
+        [(0.0, 0.0), (0.5, -0.3)],
+        rate_hz=rate_hz,
+        max_velocity=[1.5, 1.5],
+        initial_velocity=v0,
+        lower_limits=[-2.0, -2.0],
+        upper_limits=[2.0, 2.0],
+    )
+    assert traj[0] == (0.0, 0.0)
+    assert traj[-1] == pytest.approx((0.5, -0.3))
+    # 含正向初速时首拍增量应明显大于零初速缓起
+    traj_zero = resample_joint_trajectory(
+        [(0.0, 0.0), (0.5, -0.3)],
+        rate_hz=rate_hz,
+        max_velocity=[1.5, 1.5],
+    )
+    assert (traj[1][0] - traj[0][0]) > (traj_zero[1][0] - traj_zero[0][0]) * 3.0
+    for a, b in zip(traj[:-1], traj[1:]):
+        assert max(abs(x - y) for x, y in zip(a, b)) <= 1.5 / rate_hz + 1e-6
+
+    # 2. MoveJ 双种子择优：从大幅度扭转的 seed 回到零位附近目标，优先选更自然的近零位解支
+    from plugins.ik.trajectory import solve_joint_space_point
+    solver = _make_solver()
+    q_near_zero = [0.05, 0.25, 0.0, 0.4, 0.0, -0.2, 0.0]
+    target_xyz = solver.forward(q_near_zero)[:3]
+    q_twisted_seed = [2.2, -1.5, 2.0, 1.8, -2.0, 1.5, 2.5]
+    seq_j = solve_joint_space_point(solver, target_xyz, q_twisted_seed, rate_hz=30.0)
+    assert seq_j.ok, seq_j.reason
+    assert seq_j.max_position_error_m < 1e-3
+    # 解出的终点构型应接近自然位形（而非把 2.5 rad 手腕扭转带到终点）
+    assert abs(seq_j.waypoints[-1][-1]) < 0.8
+
+    # 3. 求解器内嵌自碰撞斥力梯度（repulsion_gradient）：逼近躯干时给出远离躯干的正梯度
+    from plugins.ik.collision import SelfCollisionChecker
+    checker = SelfCollisionChecker(SEVEN_DOF_URDF)
+    q_close = [0.0, 0.1, 0.0, 2.2, 0.0, 0.0, 0.0]
+    jmap = dict(zip(ARM_JOINTS, q_close))
+    clear, grad = checker.repulsion_gradient(jmap, ARM_JOINTS, influence_distance_m=0.5)
+    assert math.isfinite(clear)
+    assert grad.shape == (7,)
+
+    # 4. solve_sequence 大跨度起手（> 0.35m）自动用 MoveJ 抬到首点，再按 MoveL 画完后续顶点
+    q_down = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    q_draw = [0.0, 0.8, 0.0, 1.0, 0.0, -0.5, 0.0]
+    p_draw = solver.forward(q_draw)[:3]
+    seq_far = solve_sequence(
+        solver,
+        [p_draw, (p_draw[0], p_draw[1] + 0.06, p_draw[2]), (p_draw[0], p_draw[1], p_draw[2] + 0.06)],
+        q_down,
+        rate_hz=30.0,
+        max_velocity=[1.0] * 7,
+        connect_from_current=True,
+    )
+    assert seq_far.ok, seq_far.reason
+    assert seq_far.max_position_error_m < 1e-3
 
 
 def test_active_set_joint_limit_masking_converges_from_clamped_seed():

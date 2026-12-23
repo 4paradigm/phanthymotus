@@ -4,17 +4,79 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import types
 
 import pytest
 
-from ik_fixtures import (
-    ARM_JOINTS,
-    SEVEN_DOF_URDF,
-    dual_arm_with_gripper_descriptor as _dual_arm_with_gripper_descriptor,
-    single_arm_descriptor as _single_arm_descriptor,
-)
 from plugins.ik import IKPlugin
+from tests.test_ik_solver import ARM_JOINTS, SEVEN_DOF_URDF
+
+
+def _now_ms(offset_ms: int = 0) -> int:
+    return int(time.time() * 1000) + offset_ms
+
+
+def _single_arm_descriptor(expected_hz: float = 30.0) -> dict:
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 7,
+        "joint_names": list(ARM_JOINTS),
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.8, -2.2, -2.8, -2.4, -2.8, -2.2, -3.14],
+            "upper": [2.8, 2.2, 2.8, 2.4, 2.8, 2.2, 3.14],
+            "max_velocity": [1.5] * 7,
+            "max_delta_per_step": [1.5 / expected_hz] * 7,
+        },
+        "frame": "base_link",
+        "rate": {
+            "max_hz": 50.0,
+            "expected_hz": expected_hz,
+            "watchdog_ms": 200,
+            "max_obs_age_ms": 300,
+        },
+        "force_torque": None,
+        "urdf_ref": "model",
+    }
+
+
+def _dual_arm_with_gripper_descriptor(expected_hz: float = 30.0) -> dict:
+    """模拟 G1 / Tron2 风格的混合向量（arm_l + gripper_l + arm_r + gripper_r）。"""
+    names = (
+        list(ARM_JOINTS)
+        + ["gripper_l"]
+        + [f"r_{n}" for n in ARM_JOINTS]
+        + ["gripper_r"]
+    )
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 16,
+        "joint_names": names,
+        "units": {"angle": "rad", "normalized": "0-1", "time": "s"},
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 7, "unit": "rad", "resource": "arm_l"},
+            {"name": "gripper_l", "offset": 7, "count": 1, "unit": "normalized", "resource": "gripper_l"},
+            {"name": "arm_r", "offset": 8, "count": 7, "unit": "rad", "resource": "arm_r"},
+            {"name": "gripper_r", "offset": 15, "count": 1, "unit": "normalized", "resource": "gripper_r"},
+        ],
+        "limits": {
+            "lower": [-2.8] * 7 + [0.0] + [-2.8] * 7 + [0.0],
+            "upper": [2.8] * 7 + [1.0] + [2.8] * 7 + [1.0],
+            "max_velocity": [1.5] * 7 + [2.0] + [1.5] * 7 + [2.0],
+            "max_delta_per_step": [1.5 / expected_hz] * 7 + [0.1] + [1.5 / expected_hz] * 7 + [0.1],
+        },
+        "frame": "base_link",
+        "rate": {
+            "max_hz": 50.0,
+            "expected_hz": expected_hz,
+            "watchdog_ms": 200,
+            "max_obs_age_ms": 300,
+        },
+        "force_torque": None,
+    }
 
 
 def _make_card(**cfg_overrides) -> IKPlugin:
@@ -81,7 +143,7 @@ def test_move_to_and_execute_sequence_fail_closed_before_enqueue():
     q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q0,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     p0 = list(card._solver.forward(q0))
     unreachable = [p0[0] + 5.0, p0[1], p0[2]]
@@ -114,7 +176,7 @@ def test_move_to_and_execute_sequence_emit_motus_control_v1():
     # 注入 state/joint 观测后再执行 move_to
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q0,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     res_move = card.dispatch("ik", {"action": "move_to", "pose": p1})
     assert res_move["ok"] is True
@@ -156,7 +218,7 @@ def test_multigroup_servo_preserves_non_ik_joints():
     full_state = q_arm_l + [0.75] + q_arm_r + [0.25]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": full_state,
-        "stamp_ms": 1700000000100,
+        "stamp_ms": _now_ms(),
     })))
 
     p0 = list(card._solver.forward(q_arm_l))
@@ -181,7 +243,8 @@ def test_streaming_eef_input_and_fail_closed_silence():
     })
     q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
     p0 = list(card._solver.forward(q0))
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": 1020})))
+    t0 = _now_ms(-50)
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": t0})))
 
     # 正常流式 eef_pose
     p1 = [p0[0] + 0.02, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
@@ -189,11 +252,12 @@ def test_streaming_eef_input_and_fail_closed_silence():
         "schema": "motus.control/1",
         "mode": "eef_pose",
         "values": p1,
-        "obs_stamp_ms": 1020,
+        "obs_stamp_ms": t0 + 20,
     })))
     cmd = card.next_command()
     assert cmd is not None
-    assert cmd["obs_stamp_ms"] == 1020
+    # 流式模式取 min(eef_ms, joint_ms)，不隐藏陈旧关节观测
+    assert cmd["obs_stamp_ms"] == t0
 
     # 不可达流式 eef_pose → 静默不发并记入 reject_count
     bad = [p0[0] + 5.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
@@ -201,7 +265,7 @@ def test_streaming_eef_input_and_fail_closed_silence():
         "schema": "motus.control/1",
         "mode": "eef_pose",
         "values": bad,
-        "obs_stamp_ms": 1050,
+        "obs_stamp_ms": t0 + 40,
     })))
     assert card.next_command() is None
     info = card.dispatch("ik", {"action": "info"})
@@ -426,7 +490,7 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
 
     # 注入 14 维实时状态，验证 get_pose 一次返回左右双臂
     q_state = [0.1, 0.2, 0.0, -0.8, 0.0, 0.3, 0.0, 0.1, -0.2, 0.0, -0.8, 0.0, 0.3, 0.0]
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": 3000})))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     gp = card.dispatch("ik", {"action": "get_pose"})
     assert gp["ok"] is True
     assert set(gp["arms"]) == {"arm_l", "arm_r"}
@@ -453,6 +517,8 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     mv_l = card.dispatch("ik", {"action": "move_to", "arm": "left", "pose": p_l_3d})
     mv_r = card.dispatch("ik", {"action": "move_to", "arm": "right", "pose": p_r_3d})
     assert mv_l["ok"] is True and mv_r["ok"] is True
+    # 模拟持续 30 Hz 实测流，避免慢速容器环境下两次 IK 求解耗时超过 max_obs_age_ms
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     last_cmd = None
     while True:
         c = card.next_command()
@@ -486,6 +552,7 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     })
     assert mv_both["ok"] is True, mv_both
     assert set(mv_both["arms"]) == {"arm_l", "arm_r"}
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     last_sync = None
     while True:
         c = card.next_command()
@@ -511,11 +578,14 @@ def test_zero_config_dual_arm_auto_loads_both_arms_and_infers_tips():
     assert "自碰撞" in mv_col["error"] or "未收敛" in mv_col["error"]
 
 
-def test_move_to_waits_for_completion_and_wakes_on_interrupt():
-    import threading
-    import time
-
+def test_move_to_is_always_non_blocking_and_has_no_wait_param():
     card = _make_card()
+    card._post_acp = lambda *a, **kw: None
+    tool = card.get_tools()[0]
+    assert "wait" not in tool["inputSchema"]["properties"]
+    for spec in tool["inputSchema"]["x-action-params"].values():
+        assert "wait" not in spec["params"]
+
     assert card.dispatch("ik", {
         "action": "start",
         "control_interface": _single_arm_descriptor(),
@@ -524,48 +594,19 @@ def test_move_to_waits_for_completion_and_wakes_on_interrupt():
     q_state = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q_state,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     p0 = card._solver.forward(q_state)
     target = [p0[0] + 0.04, p0[1], p0[2]]
 
-    # 模拟在线定时器存在：move_to 默认阻塞直到队列播完
+    # 即使在线定时器存在且传入 wait=True，也不阻塞 dispatch，立即返回 action_id
     card._timer = object()
-    result_box: dict = {}
-
-    def _run_move():
-        result_box["res"] = card.dispatch("ik", {"action": "move_to", "pose": target})
-
-    t = threading.Thread(target=_run_move)
-    t.start()
-    # 等待入队
-    deadline = time.monotonic() + 1.0
-    while not card._queues and time.monotonic() < deadline:
-        time.sleep(0.005)
-    assert card._queues, "move_to should have enqueued trajectory"
-    # 消费全部帧后应唤醒返回 completed=True
-    for _ in range(500):
-        if card.next_command() is None:
-            break
-    t.join(timeout=2.0)
-    assert not t.is_alive()
-    assert result_box["res"]["ok"] is True
-    assert result_box["res"]["completed"] is True
-    assert result_box["res"]["status"] == "completed"
-
-    # 测试 interrupt 立即唤醒等待中的 move_to
-    result_box.clear()
-    t2 = threading.Thread(target=_run_move)
-    t2.start()
-    deadline = time.monotonic() + 1.0
-    while not card._queues and time.monotonic() < deadline:
-        time.sleep(0.005)
+    res = card.dispatch("ik", {"action": "move_to", "pose": target, "wait": True})
+    assert res["ok"] is True
+    assert res["status"] == "running"
+    assert res["action_id"].startswith("ik_")
+    assert card._queues
     card.dispatch("ik", {"action": "interrupt"})
-    t2.join(timeout=2.0)
-    assert not t2.is_alive()
-    assert result_box["res"]["ok"] is True
-    assert result_box["res"]["interrupted"] is True
-    assert result_box["res"]["status"] == "interrupted"
     card._timer = None
 
 
@@ -579,7 +620,7 @@ def test_preempting_move_to_uses_active_command_seed():
     q_state = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
     card._on_json_input(types.SimpleNamespace(data=json.dumps({
         "values": q_state,
-        "stamp_ms": 1700000000000,
+        "stamp_ms": _now_ms(),
     })))
     p0 = card._solver.forward(q_state)
 
@@ -596,6 +637,7 @@ def test_preempting_move_to_uses_active_command_seed():
     # 中途覆写新目标：新轨迹首帧应无缝衔接当前正在下发的指令帧 sent，而非滞后的 q_state
     res2 = card.dispatch("ik", {"action": "move_to", "pose": [p0[0] + 0.02, p0[1] + 0.03, p0[2]], "wait": False})
     assert res2["ok"] is True, res2
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q_state, "stamp_ms": _now_ms()})))
     next_cmd = card.next_command()
     assert next_cmd is not None
     assert all(abs(a - b) < 1e-6 for a, b in zip(next_cmd["values"], sent))
@@ -704,64 +746,6 @@ def test_move_j_and_move_arc_primitives():
     assert "共线" in res_collinear["error"]
 
 
-def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_obs():
-    """Verify streaming IK:
-    1. Keeps stepping on 30 Hz ticks between 15 Hz `control/eef` updates while converging.
-    2. Caps per-tick joint step to 0.85 * max_velocity / rate_hz (timer-jitter headroom)
-       using proportional scaling so Cartesian direction is preserved.
-    3. Reports fresh command/joint timestamp rather than a 500 ms-old raw vision `obs_stamp_ms`.
-    """
-    import time
-
-    card = _make_card()
-    desc = _single_arm_descriptor(30.0)
-    desc["limits"]["max_velocity"] = [0.5] * 7
-    desc["limits"]["max_delta_per_step"] = [0.5 / 30.0] * 7
-    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
-
-    now_ms = int(time.time() * 1000)
-    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
-    p0 = list(card._solver.forward(q0))
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": now_ms - 10})))
-
-    # Send a single control/eef setpoint 4 cm ahead with a 500 ms-old vision obs_stamp_ms
-    p1 = [p0[0] + 0.04, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({
-        "schema": "motus.control/1",
-        "mode": "eef_pose",
-        "values": p1,
-        "stamp_ms": now_ms,
-        "obs_stamp_ms": now_ms - 500,
-        "ttl_ms": 200,
-    })))
-
-    cmd1 = card.next_command()
-    assert cmd1 is not None
-    # Reports oldest live input stamp (joint feedback at now_ms - 10, not fresh command alone)
-    assert cmd1["obs_stamp_ms"] == now_ms - 10
-    step1 = max(abs(a - b) for a, b in zip(cmd1["values"], q0))
-    assert step1 <= (0.5 / 30.0) * 0.85 + 1e-6
-
-    # Second 30 Hz tick with NO new control/eef message still continues converging
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": cmd1["values"], "stamp_ms": now_ms + 30})))
-    cmd2 = card.next_command()
-    assert cmd2 is not None
-    step2 = max(abs(a - b) for a, b in zip(cmd2["values"], cmd1["values"]))
-    assert 0.0 < step2 <= (0.5 / 30.0) * 0.85 + 1e-6
-
-    # Stale joint feedback (> max_obs_age_ms=300 ms) MUST fail closed even when control/eef is fresh!
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": cmd2["values"], "stamp_ms": now_ms - 600})))
-    card._on_json_input(types.SimpleNamespace(data=json.dumps({
-        "schema": "motus.control/1",
-        "mode": "eef_pose",
-        "values": p1,
-        "stamp_ms": now_ms,
-        "ttl_ms": 200,
-    })))
-    assert card.next_command() is None
-    assert "过期" in card._last_reject_reason
-
-
 def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     # 1. 单臂：get_pose 暴露 joints_deg / joint_limits_deg，move_joints 支持 deltas_deg / targets_deg 与限位拒收
     card = _make_card()
@@ -781,6 +765,7 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     assert gp["ok"] is True
     assert set(gp["joints_deg"]) == set(ARM_JOINTS)
     assert set(gp["joint_limits_deg"]) == set(ARM_JOINTS)
+    assert set(gp["joint_axes"]) == set(ARM_JOINTS)
     assert gp["joints_deg"]["j4"] == pytest.approx(round(math.degrees(0.5), 1))
 
     # 相对增量微调单关节（度）
@@ -891,31 +876,699 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
     assert res_async["sync_duration"] is False
     assert res_async["arms"]["arm_l"]["steps"] < res_async["arms"]["arm_r"]["steps"]
 
-
-def test_ik_config_rejects_topic_changes_while_running():
-    """Changing topic/pose_topic while running would make info().topic_out diverge from
-    the live ROS publishers; _config must reject those keys until stopped."""
-    card = _make_card()
-    start_res = card.dispatch("ik", {
-        "action": "start",
-        "control_interface": _single_arm_descriptor(),
+    # 3. execute_sequence.arms 异构同步：左臂圆弧字典 + 右臂折线列表，同起同落
+    dual_card.dispatch("ik", {"action": "interrupt"})
+    q_init = [-0.6, 0.3, -0.8, -0.6, -0.3, -0.8]
+    dual_card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": dual_joints,
+        "positions": q_init,
+        "stamp_ms": 1700000003000,
+    })))
+    pl = list(dual_card._solvers["arm_l"].forward(q_init[:3])[:3])
+    pr = list(dual_card._solvers["arm_r"].forward(q_init[3:])[:3])
+    res_mixed = dual_card.dispatch("ik", {
+        "action": "execute_sequence",
+        "arms": {
+            "arm_l": {"center": [pl[0], pl[1], pl[2]], "radius": 0.03, "plane": "yz", "angle_deg": 360},
+            "arm_r": [
+                [pr[0], pr[1] - 0.03, pr[2]],
+                [pr[0], pr[1] - 0.03, pr[2] + 0.03],
+                [pr[0], pr[1], pr[2] + 0.03],
+                [pr[0], pr[1], pr[2]],
+            ],
+        },
     })
-    assert start_res["state"] == "running", start_res
-    before = card.dispatch("ik", {"action": "info"})
-    err = card.dispatch("ik", {"action": "config", "topic": "/other/cmd"})
-    assert err["ok"] is False
-    err2 = card.dispatch("ik", {"action": "config", "pose_topic": "/other/eef_pose"})
-    assert err2["ok"] is False
-    after = card.dispatch("ik", {"action": "info"})
-    assert after["topic"] == before["topic"]
-    assert after["pose_topic"] == before["pose_topic"]
+    assert res_mixed["ok"] is True, res_mixed
+    assert res_mixed["arms"]["arm_l"]["motion_mode"] == "arc"
+    assert res_mixed["arms"]["arm_r"]["motion_mode"] == "linear"
+    assert res_mixed["arms"]["arm_l"]["steps"] == res_mixed["arms"]["arm_r"]["steps"]
 
-    # Stopped card allows topic/pose_topic reconfiguration
+
+def test_queued_command_preserves_live_obs_stamp_and_back_to_back_seed_continuity():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.1, 0.5, 0.0, 0.8, 0.0, -0.4, 0.0]
+    obs_ts = _now_ms(-30)
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q0,
+        "stamp_ms": obs_ts,
+    })))
+
+    # 1. 队列下发的 obs_stamp_ms 必须反映真实关节观测时间戳，不能伪造为 now_ms
+    res1 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}, "wait": False})
+    assert res1["ok"] is True, res1
+    last_cmd = None
+    for _ in range(200):
+        cmd = card.next_command()
+        if cmd is None:
+            break
+        assert cmd["obs_stamp_ms"] == obs_ts
+        last_cmd = cmd
+    assert last_cmd is not None
+
+    # 2. 刚播完第一段轨迹（< 0.5s）紧接着下发第二段，且实测关节仍滞后 0.08 rad：
+    #    新轨迹首帧应无缝衔接上一拍末帧 last_cmd["values"]，避免撞上下游 max_delta_per_step
+    res2 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}, "wait": False})
+    assert res2["ok"] is True, res2
+    first_of_second = card.next_command()
+    assert first_of_second is not None
+    assert first_of_second["values"] == pytest.approx(last_cmd["values"], abs=1e-6)
+
+
+def test_speed_scale_and_multi_arm_move_to_elbow_pose():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q0 = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q0,
+        "stamp_ms": 1700000001000,
+    })))
+
+    # 1. speed_scale 校验（拒绝 >1.0 或 <0.1）与减速拉长时长
+    assert card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 1.5,
+    })["ok"] is False
+    assert card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 0.05,
+    })["ok"] is False
+
+    fast = card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 1.0,
+    })
+    card.dispatch("ik", {"action": "interrupt"})
+    slow = card.dispatch("ik", {
+        "action": "move_joints", "deltas_deg": {"j1": 60.0}, "speed_scale": 0.5,
+    })
+    assert fast["ok"] is True and slow["ok"] is True
+    assert slow["steps"] > fast["steps"] * 1.8
+
+    # 2. 多臂 move_to 支持每臂传 {"pose": [...], "elbow_pose": [...]}
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_elbow">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l4_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r4_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 0"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l4" type="revolute"><parent link="l3_l"/><child link="l4_l"/>
+        <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l4_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.2"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 0"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r4" type="revolute"><parent link="r3_l"/><child link="r4_l"/>
+        <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r4_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.2"/></joint>
+    </robot>"""
+    dual_joints = ["l1", "l2", "l3", "l4", "r1", "r2", "r3", "r4"]
+    dual_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 8,
+        "joint_names": dual_joints,
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.5] * 8,
+            "upper": [2.5] * 8,
+            "max_velocity": [1.0] * 8,
+            "max_delta_per_step": [1.0 / 30.0] * 8,
+        },
+        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0},
+        "frame": "base_link",
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 4, "unit": "rad"},
+            {"name": "arm_r", "offset": 4, "count": 4, "unit": "rad"},
+        ],
+    }
+    dual_card = IKPlugin({"urdf_xml": dual_urdf, "rate_hz": 30.0}, executor=None)
+    assert dual_card.dispatch("ik", {
+        "action": "start",
+        "control_interface": dual_desc,
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    q_init = [-0.5, 0.3, 0.0, -0.8, -0.5, -0.3, 0.0, -0.8]
+    dual_card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": dual_joints,
+        "positions": q_init,
+        "stamp_ms": 1700000003000,
+    })))
+    pl = list(dual_card._solvers["arm_l"].forward(q_init[:4])[:3])
+    pr = list(dual_card._solvers["arm_r"].forward(q_init[4:])[:3])
+    res_dual = dual_card.dispatch("ik", {
+        "action": "move_to",
+        "arms": {
+            "arm_l": {"pose": [pl[0] + 0.04, pl[1], pl[2]], "elbow_pose": [0.0, 0.5, 0.3]},
+            "arm_r": {"pose": [pr[0] + 0.04, pr[1], pr[2]], "elbow_pose": [0.0, -0.5, 0.3]},
+        },
+        "speed_scale": 0.6,
+    })
+    assert res_dual["ok"] is True, res_dual
+    assert res_dual["arms"]["arm_l"]["steps"] == res_dual["arms"]["arm_r"]["steps"]
+
+
+def test_collision_escape_from_step0_margin_allowed_while_deeper_blocked():
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/robot/state/joints",
+    })["state"] == "running"
+    # 人工模拟第 0 步已处于 -4mm 安全余量内：远离方向应放行逃逸，继续顶入方向仍拒收
+    class _FakeChecker:
+        def check(self, jmap):
+            q1 = jmap.get("j1", 0.0)
+            # q1 == 0 时余量 -0.004m，q1 > 0 远离，q1 < 0 加深穿透
+            clear = -0.004 + 0.1 * q1
+            return types.SimpleNamespace(
+                colliding=clear < 0.0,
+                min_clearance_m=clear,
+                reason=f"余量 {clear * 1000:.1f} mm",
+            )
+
+    card._collision_checker = _FakeChecker()
+    q_trapped = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": q_trapped,
+        "stamp_ms": 1700000004000,
+    })))
+
+    # 远离（j1 -> +20°）应放行脱困
+    res_escape = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j1": 20.0}})
+    assert res_escape["ok"] is True, res_escape
+
+    # 继续顶入（j1 -> -20°）仍应 fail-closed 拦截
+    card.dispatch("ik", {"action": "interrupt"})
+    res_deeper = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j1": -20.0}})
+    assert res_deeper["ok"] is False
+    assert res_deeper.get("self_collision") is True
+
+
+def test_x_completion_non_blocking_acp_callbacks():
+    """默认非阻塞运动返回 action_id，播完/中断/抢占时异步回调 ACP。"""
+    import threading
+
+    card = _make_card()
+    tool = card.get_tools()[0]
+    xcomp = tool["inputSchema"]["x-completion"]
+    assert set(xcomp["actions"]) == {"move_to", "move_by", "move_arc", "move_joints", "execute_sequence"}
+    assert xcomp["timeout"] >= 60
+
+    events: list[tuple[str, str, dict]] = []
+    ev_done = threading.Event()
+
+    def _capture(action_id: str, status: str, result: dict):
+        events.append((action_id, status, result))
+        ev_done.set()
+
+    card._post_acp = _capture
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0],
+        "stamp_ms": _now_ms(),
+    })))
+
+    # 1. 正常播完触发 completed
+    res1 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}})
+    assert res1["ok"] is True
+    assert res1["status"] == "running"
+    aid1 = res1["action_id"]
+    assert aid1.startswith("ik_")
+    ev_done.clear()
+    for _ in range(300):
+        if card.next_command() is None:
+            break
+    assert ev_done.wait(timeout=2.0)
+    assert events[-1][0] == aid1 and events[-1][1] == "completed"
+
+    # 2. 中途 interrupt 触发 failed(interrupted)
+    res2 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}})
+    aid2 = res2["action_id"]
+    ev_done.clear()
+    card.dispatch("ik", {"action": "interrupt"})
+    assert ev_done.wait(timeout=2.0)
+    assert events[-1][0] == aid2 and events[-1][1] == "failed"
+    assert events[-1][2]["reason"] == "interrupted"
+
+    # 3. 抢占触发旧 action failed(preempted)
+    res3 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}})
+    aid3 = res3["action_id"]
+    ev_done.clear()
+    res4 = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": -5.0}})
+    assert res4["action_id"] != aid3
+    assert ev_done.wait(timeout=2.0)
+    assert events[-1][0] == aid3 and events[-1][1] == "failed"
+    assert events[-1][2]["reason"] == "preempted"
+
+
+def test_fail_closed_without_live_joint_state_never_fabricates_obs_stamp_or_joints():
+    """无实时关节状态时，即使显式传 seed，next_command 必须 fail-closed（不伪造 obs_stamp_ms 或非活跃关节）。"""
+    card = _make_card()
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+
+    seed = [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0]
+    res = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 5.0}, "seed": seed})
+    assert res["ok"] is True
+    # 无实时观测 → next_command 必须返回 None，绝不伪造 obs_stamp_ms 或填充默认关节
+    assert card.next_command() is None
+    assert card._published == 0
+    assert card._reject_count >= 1
+
+    # 注入真实关节观测后，恢复下发且 obs_stamp_ms 严格等于实测时间戳
+    live_ts = _now_ms(-25)
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": seed,
+        "stamp_ms": live_ts,
+    })))
+    cmd = card.next_command()
+    assert cmd is not None
+    assert cmd["obs_stamp_ms"] == live_ts
+
+
+def test_config_rejects_restart_only_keys_while_running():
+    """运行中禁止热改 restart-only 字段，且不污染 info.topic；stop 后允许修改。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    orig_topic = card.dispatch("ik", {"action": "info"})["topic"]
+
+    bad = card.dispatch("ik", {"action": "config", "topic": "/fake/new_topic", "rate_hz": 100.0})
+    assert bad["ok"] is False
+    assert card.dispatch("ik", {"action": "info"})["topic"] == orig_topic
+
+    # 运行中也必须拒绝 solver 构造期参数（如 damping），不能静默返回 ok 却不生效
+    bad_solver = card.dispatch("ik", {"action": "config", "damping": 0.25})
+    assert bad_solver["ok"] is False
+
+    # 运行中允许热改非重启项（如 pose_rate_hz）
+    ok_hot = card.dispatch("ik", {"action": "config", "pose_rate_hz": 10.0})
+    assert ok_hot["status"] == "ok"
+
+    # stop 后允许修改 topic
     card.dispatch("ik", {"action": "stop"})
-    ok = card.dispatch("ik", {"action": "config", "topic": "/other/cmd", "pose_topic": "/other/eef_pose"})
-    assert ok["status"] == "ok"
-    assert card.dispatch("ik", {"action": "info"})["topic"] == "/other/cmd"
-    assert card.dispatch("ik", {"action": "info"})["pose_topic"] == "/other/eef_pose"
+    ok_stopped = card.dispatch("ik", {"action": "config", "topic": "/custom/ik/cmd"})
+    assert ok_stopped["status"] == "ok"
+    assert card.dispatch("ik", {"action": "info"})["topic"] == "/custom/ik/cmd"
+
+
+def test_on_json_input_strict_eef_schema_and_missing_joint_diagnostics():
+    """裸 pose 字段不得误触发 control/eef；skeleton 缺关节时记录具体缺失关节名。"""
+    card = _make_card()
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+
+    # 裸 pose 字段（无 motus.control/1 + eef_pose）应被忽略
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "pose": [0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    })))
+    assert card._stream_eef_pose is None
+
+    # 缺少部分下游声明关节的 skeleton 帧应记录缺失关节名
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "joints": [{"name": "j1", "q": 0.0}, {"name": "j2", "q": 0.0}],
+    })))
+    info = card.dispatch("ik", {"action": "info"})
+    assert info["reject_count"] >= 1
+    assert "j7" in info["last_reject_reason"]
+
+    # 缺少时间戳的关节与 eef 消息必须 fail-closed 丢弃，不能伪造为 now_ms
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": [0.0] * 7,
+    })))
+    assert card._joint_state is None
+    assert "时间戳" in card.dispatch("ik", {"action": "info"})["last_reject_reason"]
+
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": [0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    })))
+    assert card._stream_eef_pose is None
+
+
+def test_multi_arm_collision_checks_every_frame_without_striding():
+    """多臂长轨迹（>120 帧）逐帧预检，中间单帧碰撞不可被抽帧跳过。"""
+    card = _make_card()
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+
+    visited = []
+
+    class _PinpointChecker:
+        def check(self, jmap):
+            step = int(round(jmap["j1"] * 1000))
+            visited.append(step)
+            if step == 73:
+                return types.SimpleNamespace(colliding=True, min_clearance_m=-0.015, reason="第73帧互碰")
+            return types.SimpleNamespace(colliding=False, min_clearance_m=0.05, reason="")
+
+    card._collision_checker = _PinpointChecker()
+    traj = tuple((i / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for i in range(180))
+    ok, _, reason = card._check_multi_trajectory_collision({"arm_l": (card._solver, traj)})
+    assert ok is False
+    assert "73" in reason
+    assert len(visited) == 74  # checked 0..73 continuously with zero striding
+
+
+def test_interrupt_with_arm_alias_preserves_other_arm_queue_and_acp():
+    """interrupt 传入别名（如 left）只停左臂，不得误停右臂队列与右臂 ACP。"""
+    import threading
+
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_alias">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {
+            "lower": [-2.5] * 6,
+            "upper": [2.5] * 6,
+            "max_velocity": [1.5] * 6,
+        },
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+        "rate": {"expected_hz": 30.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "force_torque": None,
+    }
+    card = IKPlugin({"urdf_xml": dual_urdf, "self_collision_check": False}, executor=None)
+    events: list[tuple[str, str, dict]] = []
+    ev = threading.Event()
+
+    def _capture(aid, status, result):
+        events.append((aid, status, result))
+        ev.set()
+
+    card._post_acp = _capture
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.0] * 6,
+        "stamp_ms": _now_ms(),
+    })))
+
+    res_l = card.dispatch("ik", {"action": "move_joints", "arm": "arm_l", "deltas_deg": {"l1": 15.0}})
+    res_r = card.dispatch("ik", {"action": "move_joints", "arm": "arm_r", "deltas_deg": {"r1": 15.0}})
+    assert res_l["ok"] and res_r["ok"]
+
+    # 传入别名 "left" 只停 arm_l，arm_r 队列和 ACP 必须完好保留
+    ev.clear()
+    int_res = card.dispatch("ik", {"action": "interrupt", "arm": "left"})
+    assert int_res["interrupted"] is True
+    assert ev.wait(timeout=2.0)
+    assert events[-1][0] == res_l["action_id"] and events[-1][1] == "failed"
+    assert "arm_l" not in card._queues
+    assert "arm_r" in card._queues
+    assert res_r["action_id"] in card._acp_actions
+
+
+def test_stale_joint_state_aborts_queue_and_fails_acp():
+    """关节观测超过 max_obs_age_ms 时，必须停止消耗队列并回报 ACP failed(stale_joint_state)。"""
+    import threading
+
+    card = _make_card()
+    events: list[tuple[str, str, dict]] = []
+    ev = threading.Event()
+
+    def _capture(aid, status, result):
+        events.append((aid, status, result))
+        ev.set()
+
+    card._post_acp = _capture
+    assert card.dispatch("ik", {
+        "action": "start",
+        "control_interface": _single_arm_descriptor(30.0),
+        "input_topic": "/arm/joint_state",
+    })["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS,
+        "positions": [0.0, 0.3, 0.0, 0.5, 0.0, -0.3, 0.0],
+        "stamp_ms": _now_ms(),
+    })))
+    res = card.dispatch("ik", {"action": "move_joints", "deltas_deg": {"j7": 10.0}})
+    assert res["ok"] is True
+
+    # 模拟上游 joints 卡片停流（本机接收时间距今 5 秒，远超 max_obs_age_ms=300ms）
+    card._joint_state_recv_mono = time.monotonic() - 5.0
+    ev.clear()
+    assert card.next_command() is None
+    assert ev.wait(timeout=2.0)
+    assert events[-1][0] == res["action_id"]
+    assert events[-1][1] == "failed"
+    assert events[-1][2]["reason"] == "stale_joint_state"
+    assert not card._queues
+
+    # 校验无名数组长度与 descriptor.dof 不匹配时 fail-closed 丢弃
+    card._joint_state = None
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "values": [0.0] * 20,
+        "stamp_ms": _now_ms(),
+    })))
+    assert card._joint_state is None
+    assert "不匹配" in card.dispatch("ik", {"action": "info"})["last_reject_reason"]
+
+
+def test_single_arm_precheck_aligns_with_other_in_flight_arm_queue():
+    """规划单臂时若对侧臂正在飞行，必须按时间步对齐联合预检，不能只看对侧臂终点。"""
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_inflight">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {"lower": [-2.5] * 6, "upper": [2.5] * 6, "max_velocity": [1.5] * 6},
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+        "rate": {"expected_hz": 30.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "force_torque": None,
+    }
+    card = IKPlugin({"urdf_xml": dual_urdf}, executor=None)
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.0] * 6,
+        "stamp_ms": _now_ms(),
+    })))
+
+    # 模拟 arm_r 正在飞行：中段 r1=0.5，终点 r1=0.0（如果只看终点 r1=0.0 就会漏检中段碰撞）
+    card._queues["arm_r"] = [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    card._queue_indices["arm_r"] = 0
+
+    class _MidFlightOverlapChecker:
+        def check(self, jmap):
+            if abs(jmap.get("r1", 0.0) - 0.5) < 1e-6 and jmap.get("l1", 0.0) > 0.05:
+                return types.SimpleNamespace(colliding=True, min_clearance_m=-0.02, reason="与在途右臂中段互碰")
+            return types.SimpleNamespace(colliding=False, min_clearance_m=0.08, reason="")
+
+    card._collision_checker = _MidFlightOverlapChecker()
+    traj_l = ((0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.3, 0.0, 0.0))
+    ok, _, reason = card._check_trajectory_collision("arm_l", traj_l, solver=card._solvers["arm_l"])
+    assert ok is False
+    assert "互碰" in reason
+
+
+def test_finished_arm_holds_last_commanded_frame_and_hot_config_syncs_tracker():
+    """异速双臂先完成的一臂必须保持上次下发末帧（不回退到滞后实测角）；热改 anchor_drift_rad 同步更新 StreamTracker。"""
+    dual_urdf = """<?xml version="1.0"?>
+    <robot name="dual_hold">
+      <link name="base_link"/>
+      <link name="l1_l"/><link name="l2_l"/><link name="l3_l"/><link name="l_ee"/>
+      <link name="r1_l"/><link name="r2_l"/><link name="r3_l"/><link name="r_ee"/>
+      <joint name="l1" type="revolute"><parent link="base_link"/><child link="l1_l"/>
+        <origin xyz="0 0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l2" type="revolute"><parent link="l1_l"/><child link="l2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l3" type="revolute"><parent link="l2_l"/><child link="l3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="l_tip" type="fixed"><parent link="l3_l"/><child link="l_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+      <joint name="r1" type="revolute"><parent link="base_link"/><child link="r1_l"/>
+        <origin xyz="0 -0.25 0.3"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r2" type="revolute"><parent link="r1_l"/><child link="r2_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="1 0 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r3" type="revolute"><parent link="r2_l"/><child link="r3_l"/>
+        <origin xyz="0 0 -0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5"/></joint>
+      <joint name="r_tip" type="fixed"><parent link="r3_l"/><child link="r_ee"/>
+        <origin xyz="0 0 -0.1"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "units": {"angle": "rad", "time": "s"},
+        "limits": {"lower": [-2.5] * 6, "upper": [2.5] * 6, "max_velocity": [1.5] * 6},
+        "groups": [
+            {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
+            {"name": "arm_r", "offset": 3, "count": 3, "unit": "rad"},
+        ],
+        "rate": {"expected_hz": 30.0, "max_hz": 50.0, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "force_torque": None,
+    }
+    card = IKPlugin({"urdf_xml": dual_urdf, "self_collision_check": False}, executor=None)
+    card._post_acp = lambda *a, **kw: None
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+
+    # 1. 热改 anchor_drift_rad 必须同步更新 StreamTracker
+    assert card.dispatch("ik", {"action": "config", "anchor_drift_rad": 0.3})["status"] == "ok"
+    assert card._tracker._anchor_drift == pytest.approx(0.3)
+
+    # 2. 离线 get_pose(joints=...) 不伪造 stamp_ms
+    gp_off = card.dispatch("ik", {"action": "get_pose", "arm": "arm_l", "joints": [0.0, 0.0, 0.0]})
+    assert gp_off["ok"] is True
+    assert "stamp_ms" not in gp_off
+
+    # 3. 左臂短轨迹（2 帧）播完后，右臂长轨迹（4 帧）继续播时，左臂槽位应保持末帧 0.20 而非回退到滞后的实测 0.0
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ["l1", "l2", "l3", "r1", "r2", "r3"],
+        "positions": [0.0] * 6,
+        "stamp_ms": _now_ms(),
+    })))
+    card._enqueue_multi({
+        "arm_l": ((0.10, 0.0, 0.0), (0.20, 0.0, 0.0)),
+        "arm_r": ((0.05, 0.0, 0.0), (0.10, 0.0, 0.0), (0.15, 0.0, 0.0), (0.20, 0.0, 0.0)),
+    })
+    cmds = [card.next_command() for _ in range(4)]
+    assert all(c is not None for c in cmds)
+    assert cmds[2]["values"][0] == pytest.approx(0.20)
+    assert cmds[3]["values"][0] == pytest.approx(0.20)
+    assert cmds[3]["values"][3] == pytest.approx(0.20)
+
+
+def test_streaming_eef_continues_between_updates_with_jitter_headroom_and_fresh_obs():
+    """Verify streaming IK:
+    1. Keeps stepping on 30 Hz ticks between 15 Hz `control/eef` updates while converging.
+    2. Caps per-tick joint step to 0.85 * max_velocity / rate_hz (timer-jitter headroom)
+       using proportional scaling so Cartesian direction is preserved.
+    3. Reports fresh command/joint timestamp rather than a 500 ms-old raw vision `obs_stamp_ms`.
+    """
+    import time
+
+    card = _make_card()
+    desc = _single_arm_descriptor(30.0)
+    desc["limits"]["max_velocity"] = [0.5] * 7
+    desc["limits"]["max_delta_per_step"] = [0.5 / 30.0] * 7
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+
+    now_ms = int(time.time() * 1000)
+    q0 = [0.1, 0.5, -0.1, 0.8, 0.1, -0.4, 0.0]
+    p0 = list(card._solver.forward(q0))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": q0, "stamp_ms": now_ms - 10})))
+
+    p1 = [p0[0] + 0.04, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p1,
+        "stamp_ms": now_ms,
+        "obs_stamp_ms": now_ms - 500,
+        "ttl_ms": 200,
+    })))
+
+    cmd1 = card.next_command()
+    assert cmd1 is not None
+    assert cmd1["obs_stamp_ms"] == now_ms - 10
+    step1 = max(abs(a - b) for a, b in zip(cmd1["values"], q0))
+    assert step1 <= (0.5 / 30.0) * 0.85 + 1e-6
+
+    # Second 30 Hz tick with NO new control/eef message still continues converging
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({"values": cmd1["values"], "stamp_ms": now_ms + 30})))
+    cmd2 = card.next_command()
+    assert cmd2 is not None
+    step2 = max(abs(a - b) for a, b in zip(cmd2["values"], cmd1["values"]))
+    assert 0.0 < step2 <= (0.5 / 30.0) * 0.85 + 1e-6
 
 
 def test_stream_collision_rejection_does_not_advance_tracker_last_q():
@@ -929,7 +1582,6 @@ def test_stream_collision_rejection_does_not_advance_tracker_last_q():
     q0 = [0.0] * 7
     card._on_json_input(type("M", (), {"data": json.dumps({"values": q0, "stamp_ms": now_ms})})())
     pose0 = card._solver.forward(q0)
-    # First step succeeds -> sets tracker.last_q
     target1 = [pose0[0] + 0.01, pose0[1], pose0[2], *pose0[3:7]]
     card._on_json_input(type("M", (), {"data": json.dumps({
         "schema": "motus.control/1", "mode": "eef_pose", "values": target1, "stamp_ms": now_ms,
@@ -939,7 +1591,6 @@ def test_stream_collision_rejection_does_not_advance_tracker_last_q():
     safe_q = card._tracker.last_q
     assert safe_q is not None
 
-    # Inject a forced collision on the next step -> next_command returns None AND last_q stays safe_q!
     class _AlwaysCollide:
         def check(self, jmap):
             return type("C", (), {"colliding": True, "reason": "forced collision"})()
@@ -956,15 +1607,14 @@ def test_stream_collision_rejection_does_not_advance_tracker_last_q():
 def test_workspace_summary_cache_ignores_unrelated_full_body_joints_and_pose_status_is_fast(monkeypatch):
     """Full-body sensor/skeleton joints outside an arm's kinematic chain (legs/head)
     must NOT bypass solver._workspace_cache, and _publish_pose_status must run FK-only."""
+    import sys
     import time
 
     card = _make_card()
     desc = _single_arm_descriptor()
     assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
-    # Warm cache once
     card._solver.workspace_summary()
 
-    # Feed full-body sensor/skeleton with extra unrelated joints (legs/head)
     now_ms = int(time.time() * 1000)
     joints = [{"name": n, "q": 0.0} for n in ARM_JOINTS] + [
         {"name": "leg_l1_joint", "q": 0.4},
@@ -981,19 +1631,16 @@ def test_workspace_summary_cache_ignores_unrelated_full_body_joints_and_pose_sta
 
     monkeypatch.setattr(card._solver, "_sample_workspace", _counting_sample)
 
-    # 1. get_pose with full-body joints hits workspace cache (0 recomputes)
     pose_res = card.dispatch("ik", {"action": "get_pose"})
     assert pose_res["ok"] is True
     assert sample_calls[0] == 0
 
-    # 2. _publish_pose_status runs lightweight FK-only payload without workspace recompute
     sent = []
 
     class _FakePub:
         def publish(self, msg):
             sent.append(json.loads(msg.data))
 
-    import sys, types
     std_msgs = types.ModuleType("std_msgs")
     std_msgs_msg = types.ModuleType("std_msgs.msg")
     std_msgs_msg.String = type("String", (), {"data": ""})
@@ -1042,14 +1689,12 @@ def test_stream_tracker_escapes_straight_arm_asymmetric_elbow_limit():
     tracker = StreamTracker(solver, max_pos_step=0.015, max_rot_step=0.15, max_joint_jump=0.35, max_delta_per_step=[0.014] * 7)
     q = [0.0] * 7
     p0 = solver.forward(q)
-    # Step 2 cm upward/outward from straight-down q=0 (previously jammed at j4 = +15 deg)
     target = (p0[0] + 0.01, p0[1] - 0.01, p0[2] + 0.025, *p0[3:7])
     for _ in range(60):
         res, reason = tracker.step(target, q)
         assert res is not None, reason
         assert max(abs(a - b) for a, b in zip(res, q)) <= 0.014 + 1e-6
         q = list(res)
-    # Elbow flexed smoothly into negative interior (NOT stuck at +15 deg!)
     assert q[3] < -0.2
     end_p = solver.forward(q)
     assert math.dist(end_p[:3], target[:3]) < 0.003

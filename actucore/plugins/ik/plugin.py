@@ -20,7 +20,9 @@ import logging
 import math
 import threading
 import time
+import uuid
 
+from ..acp import post_acp
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
 from .collision import (
@@ -63,8 +65,27 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TOPIC = "/actucore/ik/cmd"
 DEFAULT_POSE_TOPIC = "/actucore/ik/eef_pose"
-DEFAULT_POSE_RATE_HZ = 15.0
+DEFAULT_POSE_RATE_HZ = 5.0
 URDF_FETCH_TIMEOUT_S = 3.0
+# auto 模式下目标距离超过约半臂展（估计值 0.45 m）时优先自然快速的 MoveJ，中短距离优先精确直线 MoveL
+MOVEJ_AUTO_DIST_M = 0.45
+_ACP_TIMEOUT_S = 180
+_NON_ARM_GROUP_KEYWORDS = ("waist", "torso", "leg", "head", "base", "lower_body", "gripper", "hand", "neck")
+_HOT_CONFIG_KEYS = frozenset({
+    "pose_rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
+    "max_joint_jump_rad", "anchor_drift_rad", "resource",
+})
+_ALL_CONFIG_KEYS = frozenset({
+    "urdf_path", "urdf_xml", "tip_link", "base_link", "arm_group",
+    "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority",
+    "max_pos_step_m", "max_rot_step_rad", "max_joint_jump_rad",
+    "position_tolerance_m", "rotation_tolerance_rad",
+    "damping", "damping_singular", "nullspace_gain", "max_iterations",
+    "anchor_drift_rad", "resource",
+    "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
+    "tool_tcp_offset", "tool_envelope_radius_m", "tool_envelopes",
+})
+_RESTART_ONLY_CONFIG_KEYS = _ALL_CONFIG_KEYS - _HOT_CONFIG_KEYS
 
 
 def _urdf_qos():
@@ -128,7 +149,7 @@ def _collect_input_topics(args: dict) -> tuple[list[str], str]:
     return topics, ""
 
 
-def _make_slice(descriptor: dict, dof: int, joint_names: list, offset: int, count: int, name: str, tip_link: str = "") -> dict:
+def _make_slice(descriptor: dict, dof: int, joint_names: list, offset: int, count: int, name: str) -> dict:
     limits = descriptor.get("limits") or {}
     lower = limits.get("lower")
     upper = limits.get("upper")
@@ -140,7 +161,6 @@ def _make_slice(descriptor: dict, dof: int, joint_names: list, offset: int, coun
         "offset": offset,
         "count": count,
         "group_name": name,
-        "tip_link": tip_link,
         "joint_names": joint_names[sl],
         "lower": [float(v) for v in lower[sl]] if isinstance(lower, list) and len(lower) == dof else None,
         "upper": [float(v) for v in upper[sl]] if isinstance(upper, list) and len(upper) == dof else None,
@@ -173,7 +193,7 @@ def _resolve_arm_slices(descriptor: dict, arm_group: str) -> tuple[list[dict], s
         )
 
     groups = descriptor.get("groups") or []
-    selected: list[tuple[int, int, str, str]] = []
+    selected: list[tuple[int, int, str]] = []
     if arm_group:
         if not groups:
             return [], f"配置指定了 arm_group={arm_group!r}，但下游 descriptor 未声明 groups"
@@ -182,27 +202,36 @@ def _resolve_arm_slices(descriptor: dict, arm_group: str) -> tuple[list[dict], s
             avail = [g.get("name") for g in groups if isinstance(g, dict)]
             return [], f"下游 descriptor.groups 中不存在 {arm_group!r}（可选：{avail}）"
         g = matched[0]
-        selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), arm_group, str(g.get("tip_link") or "")))
+        selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), arm_group))
     elif groups:
-        # 留空时自动选中全部机械臂段（角度单位、非 advisory、自由度 >= 3，跳过夹爪和 2-DoF 头部）
+        # 留空时自动选中全部机械臂段（弧度单位、非 advisory、自由度 >= 3，跳过腰部/躯干/腿/头/夹爪与未换算的 deg 段）
         rad_groups = [
             g for g in groups
             if isinstance(g, dict)
-            and str(g.get("unit") or "").lower() in ("rad", "deg", "")
+            and str(g.get("unit") or "").lower() in ("rad", "")
             and not g.get("advisory")
         ]
-        arm_groups = [g for g in rad_groups if int(g.get("count", 0)) >= 3] or rad_groups
+        arm_groups = [
+            g for g in rad_groups
+            if int(g.get("count", 0)) >= 3
+            and not any(
+                kw in str(g.get("name") or "").lower() or kw in str(g.get("resource") or "").lower()
+                for kw in _NON_ARM_GROUP_KEYWORDS
+            )
+        ]
+        if not arm_groups:
+            return [], "下游 descriptor.groups 中未找到自由度 >= 3 的机械臂关节段（请显式配置 arm_group）"
         for idx, g in enumerate(arm_groups):
             name = str(g.get("name") or f"arm_{idx}")
-            selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), name, str(g.get("tip_link") or "")))
+            selected.append((int(g.get("offset", 0)), int(g.get("count", 0)), name))
     else:
-        selected.append((0, dof, "default", ""))
+        selected.append((0, dof, "default"))
 
     slices: list[dict] = []
-    for offset, count, name, tip_link in selected:
+    for offset, count, name in selected:
         if count <= 0 or offset < 0 or offset + count > dof:
             return [], f"无效的关节段范围：name={name!r}, offset={offset}, count={count}, dof={dof}"
-        slices.append(_make_slice(descriptor, dof, joint_names, offset, count, name, tip_link))
+        slices.append(_make_slice(descriptor, dof, joint_names, offset, count, name))
     if not slices:
         return [], "下游 descriptor 中未找到可用的机械臂关节段"
     return slices, ""
@@ -222,12 +251,13 @@ class IKPlugin:
         # 控制面状态锁（绝不持锁做 ROS destroy/remove 或耗时 IO）
         self._lock = threading.RLock()
         self._obs_lock = threading.RLock()
-        self._tracker_lock = threading.Lock()
+        self._tracker_lock = threading.RLock()
 
         self._descriptor: dict = {}
         self._arm_slices: dict[str, dict] = {}
         self._solvers: dict[str, IKSolver] = {}
         self._trackers: dict[str, StreamTracker] = {}
+        self._arm_link_sets: dict[str, set[str]] = {}
         self._collision_checker: SelfCollisionChecker | None = None
         self._default_arm: str = ""
         # 指向默认臂（兼容单臂访问）
@@ -243,6 +273,7 @@ class IKPlugin:
         self._last_pose_pub_mono = 0.0
 
         self._running = False
+        self._starting = False
         self._rate_hz = 30.0
         self._ttl_ms = 100
         self._seq = 0
@@ -254,12 +285,15 @@ class IKPlugin:
         # 待下发的按臂独立定频关节轨迹队列（支持双臂同步并发执行）
         self._queues: dict[str, list[tuple[float, ...]]] = {}
         self._queue_indices: dict[str, int] = {}
-        self._queue_events: dict[str, tuple[threading.Event, list[str]]] = {}
+        self._last_sent_arm: dict[str, tuple[tuple[float, ...], float]] = {}
+        # 非阻塞 ACP 完成态跟踪：action_id -> {arms, remaining, summary}
+        self._acp_actions: dict[str, dict] = {}
+        self._arm_action_id: dict[str, str] = {}
 
         # 实时观测（由 ROS 订阅回调更新）
         self._joint_state: list[float] | None = None
         self._joint_state_ms = 0
-        self._joint_state_recv_ms = 0
+        self._joint_state_recv_mono = 0.0
         self._full_joint_map: dict[str, float] = {}
         self._stream_eef_pose: tuple[float, ...] | None = None
         self._stream_eef_arm: str = ""
@@ -271,7 +305,6 @@ class IKPlugin:
         self._last_stream_eef_seq = 0
         self._stream_scene: dict | None = None
         self._stream_scene_recv_ms = 0
-        self._arm_link_sets: dict[str, set[str]] = {}
 
     # ── 工具 schema ──────────────────────────────────────────────────────────
 
@@ -310,9 +343,10 @@ class IKPlugin:
             "type": "processor",
             "multiInstance": False,
             "description": (
-                "通用机械臂逆运动学（IK）卡片：支持 3 维仅位置 [x,y,z] 或 7 维完整位姿 "
-                "[x,y,z,qx,qy,qz,qw] 的单点与连续序列求解，支持双臂并发执行；"
-                "移动前建议先无参调用 get_pose 查看全部机械臂名称、当前末端位姿与可达范围。"
+                "通用机械臂逆运动学（IK）与关节轨迹控制卡片（支持自动自碰撞避让与预检、S 曲线平滑及多臂同步）："
+                "可通过 get_pose 查询可用臂名、base_link 坐标参考、当前关节角/旋转轴/限位、推荐参考位姿与全身地标。"
+                "支持五类运动控制：move_to（点到点到位）、move_by（相对微调）、move_arc（圆弧/整圆）、"
+                "execute_sequence（多点折线或异构多臂同步）、move_joints（按关节角直控或同步复位到 rest_joints_deg）。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -328,57 +362,60 @@ class IKPlugin:
                     "joints": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "可选关节角列表（用于 get_pose 离线正解查询；缺省使用当前实时关节角）",
+                        "description": "可选关节角列表（弧度，用于 get_pose 离线正解查询；缺省用当前实时角）",
                     },
                     "arm": arm_prop,
                     "pose": {
                         "type": "array",
                         "items": {"type": "number"},
                         "description": (
-                            "目标末端位姿：3 维 [x,y,z]（仅约束位置，不限手腕朝向，推荐用于抬手/平举/伸手）"
-                            "或 7 维 [x,y,z,qx,qy,qz,qw]（ROS 约定 qw 在最后，无旋转为 [0,0,0,1]，切勿写成 [qw,qx,qy,qz]）"
+                            "目标末端位姿（米，base_link 系 +X前/+Y左/+Z上）：优先传 3 维 [x,y,z]（仅控位置，不限手腕朝向）；"
+                            "需控手腕朝向时传 7 维 [x,y,z,qx,qy,qz,qw]（qw 在最后，无旋转为 [0,0,0,1]）"
                         ),
                     },
                     "poses": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "number"}},
                         "description": (
-                            "目标末端位姿序列，每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]"
-                            "（注意 qw 在最后，无旋转为 [0,0,0,1]）"
+                            "目标末端位姿序列（米），仅需传关键顶点（内部自动 2cm 直线插值与拐角平滑）；"
+                            "每项为 3 维 [x,y,z] 或 7 维 [x,y,z,qx,qy,qz,qw]（qw 在最后）"
                         ),
                     },
-                    "dx": {"type": "number", "description": "相对当前末端的前后位移增量（米，+X 向前）"},
-                    "dy": {"type": "number", "description": "相对当前末端的左右位移增量（米，+Y 向左）"},
-                    "dz": {"type": "number", "description": "相对当前末端的上下位移增量（米，+Z 向上）"},
-                    "droll": {"type": "number", "description": "相对当前末端的绕 X 轴旋转增量（弧度）"},
-                    "dpitch": {"type": "number", "description": "相对当前末端的绕 Y 轴旋转增量（弧度）"},
-                    "dyaw": {"type": "number", "description": "相对当前末端的绕 Z 轴旋转增量（弧度）"},
+                    "dx": {"type": "number", "description": "相对当前末端前后位移增量（米，+X 向前）"},
+                    "dy": {"type": "number", "description": "相对当前末端左右位移增量（米，+Y 向左）"},
+                    "dz": {"type": "number", "description": "相对当前末端上下位移增量（米，+Z 向上）"},
+                    "droll": {"type": "number", "description": "相对当前末端绕 X 轴旋转增量（弧度）"},
+                    "dpitch": {"type": "number", "description": "相对当前末端绕 Y 轴旋转增量（弧度）"},
+                    "dyaw": {"type": "number", "description": "相对当前末端绕 Z 轴旋转增量（弧度）"},
                     "keep_orientation": {
                         "type": "boolean",
-                        "description": "move_by 仅平移时是否锁定当前手腕姿态（默认 false，自由适配姿态更易收敛）",
+                        "description": "move_by 仅平移时是否锁定手腕朝向（默认 false，自由适配更易收敛）",
                     },
                     "seed": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "可选初值关节角（缺省使用当前实时关节角）",
+                        "description": "可选初值关节角（弧度，缺省自动用当前实时/在途角）",
                     },
                     "extra_joints": {
                         "type": "object",
-                        "description": "链上非活跃关节的当前角度映射（如腰部关节）",
+                        "description": "链上非活跃关节的当前角度映射（如腰部关节，弧度）",
                     },
                     "connect_from_current": {
                         "type": "boolean",
-                        "description": "序列执行时是否先从当前末端平滑过渡到序列首点（默认 true）",
+                        "description": "execute_sequence 是否先从当前末端平滑过渡到序列首点（默认 true）",
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["auto", "linear", "joint"],
-                        "description": "move_to 规划模式：auto（默认，优先笛卡尔直线 MoveL，遇奇异或自碰自动切关节空间 MoveJ）、linear（严格直线 MoveL）、joint（大跨度关节空间 MoveJ）",
+                        "description": (
+                            "move_to 规划模式：auto（默认，大跨度 >0.45m 优先自然快速的 MoveJ，中短距离优先精确直线 MoveL，遇奇异或自碰自动互为回退）；"
+                            "linear（严格笛卡尔直线）；joint（关节空间直达）"
+                        ),
                     },
                     "elbow_pose": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "可选肘部目标 3D 位置 [x,y,z]（米，仅在 7-DoF 等冗余臂零空间生效：不破坏末端精度，将肘部拉向该方向，如敬礼时将肘部往肩外侧抬平）",
+                        "description": "可选肘部目标 3D 位置 [x,y,z]（米，冗余臂零空间生效：不损末端精度，引导肘部抬平/外展，如敬礼）",
                     },
                     "center": {
                         "type": "array",
@@ -392,7 +429,7 @@ class IKPlugin:
                     "plane": {
                         "type": "string",
                         "enum": ["yz", "xy", "xz"],
-                        "description": "move_arc 画圆所在平面：yz（默认，身前竖直画布）、xy（水平桌面）、xz（侧面竖直面）",
+                        "description": "move_arc 所在平面：yz（默认，身前竖直画布）、xy（水平桌面）、xz（侧面竖直面）",
                     },
                     "angle_deg": {
                         "type": "number",
@@ -405,46 +442,46 @@ class IKPlugin:
                     "via": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "move_arc 三点定弧途经点 [x,y,z]（与 target 配合，从当前末端经 via 弧线到达 target）",
+                        "description": "move_arc 三点定弧途经点 [x,y,z]（米，与 target 配合）",
                     },
                     "target": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "move_arc 三点定弧终点 [x,y,z]",
+                        "description": "move_arc 三点定弧终点 [x,y,z]（米）",
                     },
                     "arms": {
                         "type": "object",
                         "description": (
-                            "多臂同步目标字典（推荐用于双臂同时运动，一次调用即可同拍同步起跑并做双臂互碰联合预检）："
-                            "move_to 时为 {\"arm_l\": [x,y,z], \"arm_r\": [x,y,z]}；"
-                            "execute_sequence 时为 {\"arm_l\": [[...],...], \"arm_r\": [[...],...]}；"
-                            "move_arc 时为 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, \"arm_r\": {...}}；"
-                            "move_joints 时为 {\"arm_l\": {\"deltas_deg\": {...}}, \"arm_r\": {\"targets_deg\": {...}}}"
+                            "多臂同步目标字典（一次调用同拍起跑并做双臂互碰联合预检）："
+                            "move_to 传 {\"arm_l\": [x,y,z], \"arm_r\": {\"pose\":[...],\"elbow_pose\":[...]}}；"
+                            "execute_sequence 支持混合传参（某臂传圆弧字典 {\"center\":[...],\"radius\":0.1,\"plane\":\"yz\"}、另臂传折线顶点列表 [[...],...]）；"
+                            "move_arc 传 {\"arm_l\": {\"center\":[...],\"radius\":0.1}, ...}；"
+                            "move_joints 传 {\"arm_l\": {\"targets_deg\": ...}, \"arm_r\": {\"targets_deg\": ...}}"
                         ),
+                    },
+                    "speed_scale": {
+                        "type": "number",
+                        "description": "可选速度倍率 [0.1, 1.0]（默认 1.0；仅允许减速不超限速，如 0.4 为慢速轻柔移动）",
                     },
                     "targets_deg": {
                         "type": ["object", "array"],
-                        "description": "move_joints 绝对目标关节角（单位：度）。支持按关节名字典（如 {\"joint_4\": -90}，未列关节保持当前角）或完整自由度数组",
+                        "description": "move_joints 绝对目标关节角（度）：传关节名字典（未列关节保持当前角）或完整自由度数组",
                     },
                     "deltas_deg": {
                         "type": ["object", "array"],
-                        "description": "move_joints 相对关节角增量（单位：度）。支持按关节名字典（如 {\"joint_7\": 30} 仅微调手腕 30°）或完整自由度数组",
+                        "description": "move_joints 相对关节角增量（度）：传关节名字典（如仅微调单关节）或完整自由度数组",
                     },
                     "targets": {
                         "type": ["object", "array"],
-                        "description": "move_joints 绝对目标关节角（单位：弧度，支持字典或完整自由度数组）",
+                        "description": "move_joints 绝对目标关节角（弧度，支持字典或完整自由度数组）",
                     },
                     "deltas": {
                         "type": ["object", "array"],
-                        "description": "move_joints 相对关节角增量（单位：弧度，支持字典或完整自由度数组）",
+                        "description": "move_joints 相对关节角增量（弧度，支持字典或完整自由度数组）",
                     },
                     "sync_duration": {
                         "type": "boolean",
-                        "description": "多臂同步（传 arms）时是否将各臂轨迹自动对齐到同一运动时长、同起同落（默认 true；传 false 则各臂按自身最快速度独立完成）",
-                    },
-                    "wait": {
-                        "type": "boolean",
-                        "description": "move_to / move_by / move_arc / move_joints / execute_sequence 是否等待轨迹下发完成后再返回（默认 true，防止连续调用中途互相打断；双臂并发或流式控制可传 false）",
+                        "description": "传 arms 多臂同步时是否自动对齐时长、同起同落（默认 true；false 则各臂独立最快完成）",
                     },
                     "input_topic": {"type": "string"},
                     "input_topics": {
@@ -457,33 +494,37 @@ class IKPlugin:
                 "required": ["action"],
                 "x-action-params": {
                     "get_pose": {
-                        "params": ["arm", "joints"],
-                        "description": "移动前建议先无参调用：一次性获取全部可用机械臂名称、当前末端位姿及工作空间（不动真机）；传入 joints 可离线计算指定关节角的正向运动学",
+                        "params": ["arm"],
+                        "description": "查询当前可用机械臂名、末端位姿、joints_deg、joint_axes、joint_limits_deg、recommended_poses_m、rest_joints_deg 及全身 3D 地标 body_landmarks_m（只读查询，不动真机）",
                     },
                     "move_to": {
-                        "params": ["pose", "arm", "arms", "mode", "elbow_pose", "sync_duration", "wait"],
-                        "description": "先做逆解与全程自碰撞预检，通过后 S 曲线平滑一步到位移动到 3 维 [x,y,z] 或 7 维位姿（失败不动真机，默认 mode=auto 优先直线 MoveL、遇奇异/自碰自动切关节空间 MoveJ，也可显式指定 linear/joint）；需要控制整臂姿态风格（如抬肘敬礼）时可额外传 elbow_pose=[x,y,z] 在零空间引导肘部位置；双臂同步传 arms={\"arm_l\": ..., \"arm_r\": ...}（默认 sync_duration=true 同起同落）；大范围动作（如平举/高举/放下）直接用 get_pose 返回的 recommended_poses_m（如 down_rest 自然下垂；注意坐标原点在 base_link 而非地面，下垂时 z 可为负值），勿把 z=0 当最低点，也勿拆成多次 move_by",
+                        "params": ["pose", "arm", "arms", "mode", "elbow_pose", "speed_scale", "sync_duration"],
+                        "description": "点到点平滑到位（预检失败不动真机，求解器自动避让躯干/头部）：大范围伸展可直接参考 get_pose 的 recommended_poses_m；需引导肘部姿态时可附加 elbow_pose；多臂同时到位可用 arms（默认同起同落）",
                     },
                     "move_by": {
-                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "wait"],
-                        "description": "仅用于小幅局部微调（米/弧度，+X前/+Y左/+Z上，内部先预检后执行，默认等播完返回）；大跨度目标请直接一次调用 move_to",
+                        "params": ["arm", "dx", "dy", "dz", "droll", "dpitch", "dyaw", "keep_orientation", "speed_scale"],
+                        "description": "相对当前末端进行平移或旋转微调（+X前/+Y左/+Z上，单位米/弧度）",
                     },
                     "move_arc": {
-                        "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "sync_duration", "wait"],
-                        "description": "标准圆弧/整圆轨迹（MoveC，自动按 2cm 弧长采样并做自碰撞与 S 曲线平滑，勿用 execute_sequence 手算圆周点）：画圆/半圆传 center+radius（可选 plane 默认 yz 身前平面、angle_deg 默认 360）；绕障三点弧传 via+target；双臂同步画圆传 arms",
+                        "params": ["arm", "center", "radius", "plane", "angle_deg", "start_angle_deg", "via", "target", "arms", "speed_scale", "sync_duration"],
+                        "description": "沿圆或空间三点弧平滑运动（内部自动 2cm 采样与 S 曲线平滑）：画圆传 center+radius（默认 plane=yz 身前竖直面）；绕障弧传 via+target；多臂同时画弧传 arms",
                     },
                     "move_joints": {
-                        "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "sync_duration", "wait"],
-                        "description": "直接按关节角（推荐用度：targets_deg 绝对角 / deltas_deg 相对增量，支持只改单个或几个关节，如微调手腕/肘部/肩部）做 S 曲线平滑运动，自动做关节限位与全程自碰撞预检；关节名与合法角度范围可先通过 get_pose 的 joints_deg / joint_limits_deg 查看；双臂同步传 arms",
+                        "params": ["arm", "targets_deg", "deltas_deg", "targets", "deltas", "arms", "speed_scale", "sync_duration"],
+                        "description": "按关节角直接控制（支持度 targets_deg/deltas_deg 与弧度 targets/deltas，自动做限位与自碰撞预检）：可用于单关节精确微调（参考 joints_deg/joint_axes/joint_limits_deg）或同步复位到 rest_joints_deg",
                     },
                     "execute_sequence": {
-                        "params": ["poses", "arm", "arms", "sync_duration", "wait"],
-                        "description": "先做全序列逆解与全程自碰撞预检，通过后单次连续平滑执行一组 3 维或 7 维位姿序列（失败不动真机，默认等播完并返回 end_pose）；ROS REP-103 坐标系 +X前/-X后、+Y左/-Y右、+Z上/-Z下，身前画图/摆动应在 Y-Z 平面（固定 x，变化 y 左右和 z 上下，勿把 x 当左右）；画折线/字母只需传关键顶点（如 V 仅需 3 点、方形 5 点），内部已自动按 2cm 直线插值并做拐角平滑；双臂同步直接传 arms={\"arm_l\": [...], \"arm_r\": [...]}",
+                        "params": ["poses", "arm", "arms", "speed_scale", "sync_duration"],
+                        "description": "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/图形只需传关键顶点；多臂异构同步可通过 arms 为各臂分别传圆弧字典或顶点列表",
                     },
                     "interrupt": {
                         "params": ["arm"],
-                        "description": "立即停止当前轨迹下发并保持（不传 arm 停止全部臂）",
+                        "description": "立即停止当前轨迹下发并保持当前姿态（不传 arm 停止全部臂）",
                     },
+                },
+                "x-completion": {
+                    "actions": ["move_to", "move_by", "move_arc", "move_joints", "execute_sequence"],
+                    "timeout": _ACP_TIMEOUT_S,
                 },
                 "x-hooks": {
                     "on_interrupt_all": {"action": "interrupt"},
@@ -553,7 +594,10 @@ class IKPlugin:
     # ── 生命周期 ─────────────────────────────────────────────────────────────
 
     def _fetch_urdf_from_topic(self, urdf_topic: str, timeout_s: float = URDF_FETCH_TIMEOUT_S) -> str:
-        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML。"""
+        """从驱动侧 TRANSIENT_LOCAL ROS 2 话题一次性拉取 URDF XML。
+
+        Note: 仅在 `start` 阶段执行一次有界阻塞等待（默认 <= 3.0s，受 `_starting` 态覆盖）。
+        """
         if not urdf_topic or not urdf_topic.startswith("/") or self._executor is None:
             return ""
         from rclpy.node import Node
@@ -606,21 +650,20 @@ class IKPlugin:
         urdf_xml: str | None = None,
         urdf_path: str | None = None,
         arm_slice: dict | None = None,
-        ignore_cfg_tip: bool = False,
+        allow_cfg_tip: bool = True,
     ) -> IKSolver:
         if urdf_xml is None and urdf_path is None:
             urdf_xml, urdf_path = self._resolve_urdf_xml()
         base_link = str(self._cfg.get("base_link") or "").strip() or (
             str(self._descriptor.get("frame") or "").strip() or None
         )
-        joint_names = (arm_slice or {}).get("joint_names") or self._cfg.get("joint_names") or None
+        joint_names = (arm_slice or {}).get("joint_names") or None
         lower = (arm_slice or {}).get("lower")
         upper = (arm_slice or {}).get("upper")
 
-        # tip_link 优先级：用户手填（仅单臂场景生效） > descriptor.groups[].tip_link > URDF 自动推导
-        cfg_tip = "" if ignore_cfg_tip else str(self._cfg.get("tip_link") or "").strip()
-        slice_tip = str((arm_slice or {}).get("tip_link") or "").strip()
-        tip_link = cfg_tip or slice_tip or None
+        # tip_link 优先级：用户手填（仅单臂场景生效） > URDF 自动推导
+        cfg_tip = str(self._cfg.get("tip_link") or "").strip() if allow_cfg_tip else ""
+        tip_link = cfg_tip or None
 
         return IKSolver(
             urdf_xml=urdf_xml,
@@ -669,108 +712,112 @@ class IKPlugin:
 
         # 4. 拉取一次 URDF，为每条臂构建求解器与流式跟踪器
         rate_hz = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
-        raw_ttl = negotiate.ttl_ms(rate_hz, descriptor)
-        watchdog_ms = int((descriptor.get("rate") or {}).get("watchdog_ms") or 0)
-        # Cross-container DDS + socket-bridge latency on Jetson regularly reaches 65-80 ms;
-        # keep ttl_ms >= 150 ms (strictly below watchdog_ms when declared) so valid 30 Hz
-        # frames are not dropped at 68 ms and falsely trigger watchdog holds.
-        if watchdog_ms > 0:
-            ttl_ms = min(max(raw_ttl, 150), max(raw_ttl, watchdog_ms - 20))
-        else:
-            ttl_ms = max(raw_ttl, 150)
+        ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
 
         prev_descriptor = self._descriptor
+        with self._lock:
+            self._starting = True
         self._descriptor = dict(descriptor)
         try:
-            xml_text, urdf_path = self._resolve_urdf_xml(args.get("urdf_xml"))
-            urdf_for_col = xml_text
-            if urdf_for_col is None and urdf_path:
-                with open(urdf_path, "r", encoding="utf-8") as fh:
-                    urdf_for_col = fh.read()
-            solvers: dict[str, IKSolver] = {}
-            trackers: dict[str, StreamTracker] = {}
-            slices_map: dict[str, dict] = {}
-            # 多臂自动加载时，仅当配置显式限定单条 arm_group 才用全局 tip_link 覆盖
-            for sl in arm_slices:
-                arm_name = sl["group_name"]
-                solver = self._build_solver(
-                    urdf_xml=xml_text,
-                    urdf_path=urdf_path,
-                    arm_slice=sl,
-                    ignore_cfg_tip=(len(arm_slices) > 1 and not arm_group),
+            try:
+                xml_text, urdf_path = self._resolve_urdf_xml(args.get("urdf_xml"))
+                if xml_text is None and urdf_path:
+                    with open(urdf_path, "r", encoding="utf-8") as fh:
+                        xml_text = fh.read()
+                solvers: dict[str, IKSolver] = {}
+                slices_map: dict[str, dict] = {}
+                trackers: dict[str, StreamTracker] = {}
+                # 多臂自动加载时，仅当配置显式限定单条 arm_group 才用全局 tip_link 覆盖
+                allow_cfg_tip = len(arm_slices) <= 1 or bool(arm_group)
+                for sl in arm_slices:
+                    arm_name = sl["group_name"]
+                    solver = self._build_solver(
+                        urdf_xml=xml_text,
+                        urdf_path=None if xml_text else urdf_path,
+                        arm_slice=sl,
+                        allow_cfg_tip=allow_cfg_tip,
+                    )
+                    # 在启动阶段预热工作空间采样缓存，避免首次定时发布阻塞 30 Hz _tick
+                    solver.workspace_summary()
+                    solvers[arm_name] = solver
+                    slices_map[arm_name] = sl
+                    stream_max_delta = (
+                        [float(v) * 0.85 for v in sl["max_delta"]]
+                        if sl["max_delta"] is not None
+                        else None
+                    )
+                    trackers[arm_name] = StreamTracker(
+                        solver,
+                        max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
+                        max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
+                        max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
+                        max_delta_per_step=stream_max_delta,
+                        anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
+                    )
+                tool_envelopes = self._resolve_tool_envelopes(solvers, args.get("eef_profile"))
+                collision_checker = (
+                    SelfCollisionChecker(
+                        xml_text,
+                        arm_link_radius_m=float(self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)),
+                        body_link_radius_m=float(self._cfg.get("body_link_radius_m", DEFAULT_BODY_LINK_RADIUS_M)),
+                        safety_margin_m=float(self._cfg.get("collision_margin_m", DEFAULT_SAFETY_MARGIN_M)),
+                        tool_envelopes=tool_envelopes,
+                    )
+                    if xml_text and bool(self._cfg.get("self_collision_check", True))
+                    else None
                 )
-                solvers[arm_name] = solver
-                slices_map[arm_name] = sl
-                # 预留 15% 定时抖动裕量：真实 30 Hz ROS 回调周期常落在 28~33 ms，
-                # 按 1.0× max_velocity / rate_hz 满载步进时轻微提前到达就会被下游 ControlSink 判超速拒收。
-                vel_delta = [
-                    max(1e-4, float(v) / max(rate_hz, 1.0))
-                    for v in sl["max_velocity"]
-                ]
-                raw_delta = (
-                    [min(float(a), float(b)) for a, b in zip(sl["max_delta"], vel_delta)]
-                    if sl["max_delta"] is not None
-                    else vel_delta
-                )
-                stream_max_delta = [d * 0.85 for d in raw_delta]
-                trackers[arm_name] = StreamTracker(
-                    solver,
-                    max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
-                    max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
-                    max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-                    max_delta_per_step=stream_max_delta,
-                    anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
-                )
-            tool_envelopes = self._resolve_tool_envelopes(solvers, args.get("eef_profile"))
-            collision_checker = (
-                SelfCollisionChecker(
-                    urdf_for_col,
-                    arm_link_radius_m=float(self._cfg.get("arm_link_radius_m", DEFAULT_ARM_LINK_RADIUS_M)),
-                    body_link_radius_m=float(self._cfg.get("body_link_radius_m", DEFAULT_BODY_LINK_RADIUS_M)),
-                    safety_margin_m=float(self._cfg.get("collision_margin_m", DEFAULT_SAFETY_MARGIN_M)),
-                    tool_envelopes=tool_envelopes,
-                )
-                if urdf_for_col and bool(self._cfg.get("self_collision_check", True))
-                else None
-            )
-        except (KinematicsError, OSError, ValueError, TypeError) as exc:
-            self._descriptor = prev_descriptor
-            return self._error(f"初始化 IK 求解器失败：{exc}")
+                default_arm = arm_slices[0]["group_name"]
+                default_tracker = trackers[default_arm]
+            except (KinematicsError, OSError) as exc:
+                self._descriptor = prev_descriptor
+                return self._error(f"初始化 IK 求解器失败：{exc}")
 
-        default_arm = arm_slices[0]["group_name"]
-
-        # 先清理旧实例（锁外）
-        self._stop()
-
-        with self._lock:
-            self._descriptor = dict(descriptor)
-            self._arm_slices = slices_map
-            self._solvers = solvers
-            self._trackers = trackers
-            self._collision_checker = collision_checker
-            self._default_arm = default_arm
-            self._arm_slice = slices_map[default_arm]
-            self._solver = solvers[default_arm]
-            self._tracker = trackers[default_arm]
-            self._rate_hz = rate_hz
-            self._ttl_ms = ttl_ms
-            self._seq = 0
-            self._published = 0
-            self._reject_count = 0
-            self._last_reject_reason = ""
-            self._last_error = ""
-            self._queues = {}
-            self._queue_indices = {}
-
-        # 5. 建立 ROS 节点、发布器、订阅器，最后再挂到 executor
-        try:
-            self._open_ros(topics)
-        except Exception as exc:      # noqa: BLE001
+            # 先清理旧实例（锁外）
             self._stop()
-            return self._error(f"启动 ROS 节点失败：{exc}")
 
-        with self._lock:
-            self._running = True
+            # 5. 建立 ROS 节点、发布器、订阅器；成功后再提交求解器状态，避免失败后残留半初始化状态
+            with self._lock:
+                self._rate_hz = rate_hz
+            try:
+                self._open_ros(topics)
+            except Exception as exc:      # noqa: BLE001
+                self._stop()
+                with self._lock:
+                    self._descriptor = prev_descriptor
+                return self._error(f"启动 ROS 节点失败：{exc}")
+
+            with self._lock:
+                self._descriptor = dict(descriptor)
+                self._arm_slices = slices_map
+                self._solvers = solvers
+                self._trackers = trackers
+                self._arm_link_sets = {}
+                self._collision_checker = collision_checker
+                self._default_arm = default_arm
+                self._arm_slice = slices_map[default_arm]
+                self._solver = solvers[default_arm]
+                self._tracker = default_tracker
+                self._rate_hz = rate_hz
+            with self._obs_lock:
+                self._stream_eef_pose = None
+                self._stream_eef_arm = ""
+                self._stream_eef_obs_ms = 0
+                self._stream_eef_recv_ms = 0
+                self._stream_scene = None
+                self._stream_scene_recv_ms = 0
+                self._ttl_ms = ttl_ms
+                self._seq = 0
+                self._published = 0
+                self._reject_count = 0
+                self._last_reject_reason = ""
+                self._last_error = ""
+                self._queues = {}
+                self._queue_indices = {}
+                self._last_sent_arm = {}
+                self._running = True
+        finally:
+            with self._lock:
+                self._starting = False
 
         default_solver = solvers[default_arm]
         return {
@@ -826,18 +873,16 @@ class IKPlugin:
             self._running = False
             self._queues = {}
             self._queue_indices = {}
-            for ev, box in self._queue_events.values():
-                box[0] = "interrupted"
-                ev.set()
-            self._queue_events = {}
-            self._arm_link_sets = {}
-            trackers_to_reset = list(self._trackers.values())
-        with self._obs_lock:
-            self._stream_scene = None
-            self._stream_scene_recv_ms = 0
-        with self._tracker_lock:
-            for tr in trackers_to_reset:
-                tr.reset()
+            self._last_sent_arm = {}
+            acp_to_fail = self._drain_acp_actions_locked(reason="stopped")
+            with self._tracker_lock:
+                for tr in self._trackers.values():
+                    tr.reset()
+                if self._tracker is not None:
+                    self._tracker.reset()
+
+        for aid, res in acp_to_fail:
+            self._fire_acp_async(aid, "failed", res)
 
         if timer is not None:
             try:
@@ -862,113 +907,83 @@ class IKPlugin:
 
     def _interrupt(self, args: dict | None = None) -> dict:
         raw_arm = str((args or {}).get("arm") or "").strip()
-        trackers_to_reset: list[StreamTracker] = []
-        resolved_arm = ""
+        acp_to_fail: list[tuple[str, dict]] = []
         with self._lock:
+            target_arm = ""
             if raw_arm:
                 if raw_arm in self._solvers:
-                    resolved_arm = raw_arm
+                    target_arm = raw_arm
                 else:
                     aliased = self._match_arm_alias(raw_arm, list(self._solvers))
                     if aliased is not None:
-                        resolved_arm = aliased
-            if resolved_arm and resolved_arm in self._solvers:
-                self._queues.pop(resolved_arm, None)
-                self._queue_indices.pop(resolved_arm, None)
-                item = self._queue_events.pop(resolved_arm, None)
-                if item is not None:
-                    item[1][0] = "interrupted"
-                    item[0].set()
-                if resolved_arm in self._trackers:
-                    trackers_to_reset.append(self._trackers[resolved_arm])
+                        target_arm = aliased
+                    else:
+                        return self._error(
+                            f"未知的臂段 {raw_arm!r}（请使用下游 descriptor.groups[].name 声明的标准臂名：{list(self._solvers)}）"
+                        )
+            if target_arm:
+                self._queues.pop(target_arm, None)
+                self._queue_indices.pop(target_arm, None)
+                self._last_sent_arm.pop(target_arm, None)
+                acp_to_fail.extend(self._fail_acp_for_arms_locked([target_arm], reason="interrupted"))
+                with self._tracker_lock:
+                    if target_arm in self._trackers:
+                        self._trackers[target_arm].reset()
+                    if target_arm == self._default_arm and self._tracker is not None:
+                        self._tracker.reset()
             else:
                 self._queues = {}
                 self._queue_indices = {}
-                for ev, box in self._queue_events.values():
-                    box[0] = "interrupted"
-                    ev.set()
-                self._queue_events = {}
-                trackers_to_reset.extend(self._trackers.values())
-            default_arm = self._default_arm
-            available_arms = list(self._solvers)
-        with self._tracker_lock:
-            for tr in trackers_to_reset:
-                tr.reset()
+                self._last_sent_arm = {}
+                acp_to_fail.extend(self._drain_acp_actions_locked(reason="interrupted"))
+                with self._tracker_lock:
+                    for tr in self._trackers.values():
+                        tr.reset()
+                    if self._tracker is not None:
+                        self._tracker.reset()
+        for aid, res in acp_to_fail:
+            self._fire_acp_async(aid, "failed", res)
         with self._obs_lock:
-            clear_stream = not resolved_arm
-            if not clear_stream and self._stream_eef_pose is not None:
-                s_arm = self._stream_eef_arm
-                if not s_arm:
-                    clear_stream = (resolved_arm == default_arm)
-                elif s_arm == resolved_arm:
-                    clear_stream = True
-                else:
-                    s_alias = self._match_arm_alias(s_arm, available_arms)
-                    clear_stream = (s_alias == resolved_arm)
-            if clear_stream:
+            if not target_arm:
                 self._stream_eef_pose = None
                 self._last_stream_eef_seq = self._stream_eef_seq
-        return {"state": "running" if self._running else "idle", "interrupted": True}
+        return {"ok": True, "state": "running" if self._running else "idle", "interrupted": True}
 
     def _config(self, args: dict) -> dict:
         updated = {}
-        allowed = {
-            "urdf_path", "urdf_xml", "tip_link", "base_link", "arm_group",
-            "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority", "max_pos_step_m", "max_rot_step_rad",
-            "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
-            "damping", "damping_singular", "nullspace_gain", "max_iterations",
-            "anchor_drift_rad", "resource", "tool_tcp_offset", "tool_envelope_radius_m",
-            "tool_envelopes",
-        }
-        positive_floats = {
-            "pose_rate_hz", "rate_hz", "max_pos_step_m", "max_rot_step_rad",
-            "max_joint_jump_rad", "position_tolerance_m", "rotation_tolerance_rad",
-            "damping", "damping_singular", "anchor_drift_rad",
-        }
-        validated: dict = {}
-        for k, v in (args or {}).items():
-            if k not in allowed or v is None:
-                continue
-            if k in ("topic", "pose_topic"):
-                s = str(v).strip()
-                if not s.startswith("/"):
-                    return self._error(f"{k} 必须是以 '/' 开头的绝对 ROS 话题路径，收到 {v!r}")
-                validated[k] = s
-            elif k in positive_floats:
-                if type(v) is bool:
-                    return self._error(f"{k} 不接受布尔值")
-                try:
-                    fv = float(v)
-                except (TypeError, ValueError):
-                    return self._error(f"{k} 必须为正有限数值，收到 {v!r}")
-                if not math.isfinite(fv) or fv <= 0.0:
-                    return self._error(f"{k} 必须为正有限数值，收到 {v!r}")
-                validated[k] = fv
-            elif k in ("max_iterations", "priority"):
-                if type(v) is bool:
-                    return self._error(f"{k} 不接受布尔值")
-                try:
-                    iv = int(v)
-                except (TypeError, ValueError):
-                    return self._error(f"{k} 必须为整数，收到 {v!r}")
-                if k == "max_iterations" and iv <= 0:
-                    return self._error(f"max_iterations 必须 > 0，收到 {v!r}")
-                validated[k] = iv
-            else:
-                validated[k] = v
-
         with self._lock:
-            if self._running and any(k in validated for k in ("topic", "pose_topic")):
-                return self._error("ik 运行中禁止修改 topic / pose_topic，请先 stop 后再配置")
-            for k, v in validated.items():
-                self._cfg[k] = v
-                updated[k] = v
+            if self._running:
+                blocked = sorted(
+                    k for k, v in args.items()
+                    if k in _RESTART_ONLY_CONFIG_KEYS and v is not None
+                )
+                if blocked:
+                    return self._error(
+                        f"卡片运行中不支持热更新以下配置项，请先 stop 后再修改：{blocked}"
+                    )
+            for k, v in args.items():
+                if k in _ALL_CONFIG_KEYS and v is not None:
+                    self._cfg[k] = v
+                    updated[k] = v
             if "topic" in updated:
                 self._topic = str(self._cfg["topic"])
             if "pose_topic" in updated:
                 self._pose_topic = str(self._cfg["pose_topic"])
             if "pose_rate_hz" in updated:
                 self._pose_rate_hz = float(self._cfg["pose_rate_hz"])
+            with self._tracker_lock:
+                all_trackers = list(self._trackers.values())
+                if self._tracker is not None and self._tracker not in all_trackers:
+                    all_trackers.append(self._tracker)
+                for tr in all_trackers:
+                    if "max_pos_step_m" in updated:
+                        tr._max_pos_step = float(self._cfg["max_pos_step_m"])
+                    if "max_rot_step_rad" in updated:
+                        tr._max_rot_step = float(self._cfg["max_rot_step_rad"])
+                    if "max_joint_jump_rad" in updated:
+                        tr._max_joint_jump = float(self._cfg["max_joint_jump_rad"])
+                    if "anchor_drift_rad" in updated:
+                        tr._anchor_drift = float(self._cfg["anchor_drift_rad"])
         return {"status": "ok", "updated": updated}
 
     @staticmethod
@@ -995,12 +1010,12 @@ class IKPlugin:
                     if aliased is not None:
                         arm_name = aliased
                     else:
-                        return "", None, {}, f"未知的臂段 {arm_name!r}（可选：{list(self._solvers)}）"
+                        return "", None, {}, f"未知的臂段 {arm_name!r}（请使用下游 descriptor.groups[].name 声明的标准臂名：{list(self._solvers)}）"
                 return arm_name, self._solvers[arm_name], self._arm_slices[arm_name], ""
         try:
             solver = self._build_solver(urdf_xml=(args or {}).get("urdf_xml"))
             return requested or "default", solver, {}, ""
-        except KinematicsError as exc:
+        except (KinematicsError, OSError) as exc:
             return "", None, {}, str(exc)
 
     def _current_pose_payload(
@@ -1014,12 +1029,12 @@ class IKPlugin:
     ) -> dict | None:
         if explicit_joints is not None:
             arm_q = [float(v) for v in explicit_joints]
-            stamp_ms = int(time.time() * 1000)
+            stamp_ms: int | None = None
         else:
             with self._obs_lock:
                 state = list(self._joint_state) if self._joint_state is not None else None
-                stamp_ms = self._joint_state_ms or int(time.time() * 1000)
-            if state is None:
+                stamp_ms = self._joint_state_ms
+            if state is None or stamp_ms <= 0:
                 return None
             sl = arm_slice if arm_slice is not None else self._arm_slice
             offset = int(sl.get("offset", 0))
@@ -1027,18 +1042,19 @@ class IKPlugin:
             if len(state) < offset + count:
                 return None
             arm_q = [float(v) for v in state[offset:offset + count]]
-        merged_extra = self._merged_extra_joints(extra_joints)
-        pose = solver.forward(arm_q, extra_joints=merged_extra)
+        pose = solver.forward(arm_q, extra_joints=extra_joints)
         if not include_workspace:
-            return {
+            payload = {
                 "frame": solver.base_link,
                 "tip_link": solver.tip_link,
                 "pose": list(pose),
                 "joints": arm_q,
                 "joint_names": list(solver.joint_names),
-                "stamp_ms": stamp_ms,
             }
-        workspace = solver.workspace_summary(extra_joints=merged_extra)
+            if stamp_ms is not None:
+                payload["stamp_ms"] = stamp_ms
+            return payload
+        workspace = solver.workspace_summary(extra_joints=extra_joints)
         sh = workspace.get("shoulder_origin_m") or [0.0, 0.0, 0.0]
         max_reach = float(workspace.get("max_reach_m") or 0.0)
         dist = math.sqrt(
@@ -1056,7 +1072,11 @@ class IKPlugin:
             ]
             for name, lo, hi in zip(solver.joint_names, solver.lower, solver.upper)
         }
-        return {
+        joint_axes = {
+            name: list(ax)
+            for name, ax in zip(solver.joint_names, solver.joint_axes)
+        }
+        payload = {
             "frame": solver.base_link,
             "tip_link": solver.tip_link,
             "pose": list(pose),
@@ -1064,10 +1084,13 @@ class IKPlugin:
             "joints": arm_q,
             "joints_deg": joints_deg,
             "joint_names": list(solver.joint_names),
+            "joint_axes": joint_axes,
             "joint_limits_deg": joint_limits_deg,
             "workspace": workspace,
-            "stamp_ms": stamp_ms,
         }
+        if stamp_ms is not None:
+            payload["stamp_ms"] = stamp_ms
+        return payload
 
     def _resolve_tool_envelopes(self, solvers: dict[str, IKSolver], eef_profile=None) -> list[dict]:
         """将配置或画布传来的末端包络转成 SelfCollisionChecker 的胶囊体列表。"""
@@ -1120,11 +1143,7 @@ class IKPlugin:
         return out
 
     def _upstream_control_interface(self, solver: IKSolver | None, solvers_copy: dict[str, IKSolver]) -> dict:
-        """面向画布上游（如 armnavi / vla）声明本卡片接受的 control/eef 动作空间。
-
-        必须在卡片尚未 start 时也能回答（agent-core 在启动上游卡片前就会调 info()
-        拿下游 control_interface 做协商）。启动后会用实测 URDF 工作空间与帧名刷新。
-        """
+        """面向画布上游（如 armnavi / vla）声明本卡片接受的 control/eef 动作空间。"""
         rate_hz = float(self._rate_hz or self._cfg.get("rate_hz") or 30.0)
         desc_rate = (self._descriptor.get("rate") or {}) if isinstance(self._descriptor, dict) else {}
         max_hz = float(desc_rate.get("max_hz") or max(rate_hz, 50.0))
@@ -1147,7 +1166,6 @@ class IKPlugin:
             and all(k in ws["reachable_bounds_m"] for k in ("x", "y", "z"))
         ]
         if all_bounds:
-            # 留出适当安全余量，多臂时取全部臂的并集包络（避免左臂范围挡住右臂指令）
             pad = 0.25
             lo_xyz = [min(float(b[k][0]) for b in all_bounds) - pad for k in ("x", "y", "z")]
             hi_xyz = [max(float(b[k][1]) for b in all_bounds) + pad for k in ("x", "y", "z")]
@@ -1202,7 +1220,7 @@ class IKPlugin:
             solvers_copy = dict(self._solvers)
             slices_copy = dict(self._arm_slices)
             payload = {
-                "state": "running" if self._running else "idle",
+                "state": "starting" if self._starting else ("running" if self._running else "idle"),
                 "topic": self._topic,
                 "pose_topic": self._pose_topic,
                 "topic_out": [
@@ -1307,86 +1325,132 @@ class IKPlugin:
                         return tuple(float(v) for v in frame), ""
         with self._obs_lock:
             state = list(self._joint_state) if self._joint_state is not None else None
+        measured_arm: tuple[float, ...] | None = None
         if state is not None:
             sl = arm_slice if arm_slice is not None else self._arm_slice
             offset = int(sl.get("offset", 0))
             count = int(sl.get("count", solver.dof))
             if len(state) >= offset + count:
-                return tuple(float(v) for v in state[offset:offset + count]), ""
+                measured_arm = tuple(float(v) for v in state[offset:offset + count])
+        # 若刚播完上一段轨迹（< 0.5s，下游 watchdog 未过期）且实测滞后在 anchor_drift 内，
+        # 无缝衔接上次末帧，避免首帧与下游 ControlSink 产生超步长跳变
+        if arm_name:
+            with self._lock:
+                last_item = self._last_sent_arm.get(arm_name)
+            if last_item is not None:
+                last_frame, last_mono = last_item
+                anchor_drift = float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT))
+                if (
+                    len(last_frame) == solver.dof
+                    and (time.monotonic() - last_mono) < 0.5
+                    and (
+                        measured_arm is None
+                        or max(abs(a - b) for a, b in zip(last_frame, measured_arm)) <= anchor_drift
+                    )
+                ):
+                    return last_frame, ""
+        if measured_arm is not None:
+            return measured_arm, ""
         return tuple(
             0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
             for lo, hi in zip(solver.lower, solver.upper)
         ), ""
 
-    def _enqueue_and_maybe_wait(
+    # ── ACP 非阻塞完成态回调 ─────────────────────────────────────────────────
+
+    def _fail_acp_for_arms_locked(self, arm_names: list[str], *, reason: str) -> list[tuple[str, dict]]:
+        """在持 self._lock 下移除受影响的活跃 ACP action，返回需在锁外上报的 (action_id, result)。"""
+        affected_ids: list[str] = []
+        for arm_name in arm_names:
+            aid = self._arm_action_id.pop(arm_name, "")
+            if aid and aid not in affected_ids:
+                affected_ids.append(aid)
+        to_notify: list[tuple[str, dict]] = []
+        for aid in affected_ids:
+            entry = self._acp_actions.pop(aid, None)
+            if entry is None:
+                continue
+            for a in entry["arms"]:
+                if self._arm_action_id.get(a) == aid:
+                    self._arm_action_id.pop(a, None)
+            to_notify.append((aid, {"status": reason, "reason": reason, "arms": sorted(entry["arms"])}))
+        return to_notify
+
+    def _drain_acp_actions_locked(self, *, reason: str) -> list[tuple[str, dict]]:
+        """在持 self._lock 下清空全部活跃 ACP action，返回需在锁外上报的列表。"""
+        to_notify = [
+            (aid, {"status": reason, "reason": reason, "arms": sorted(entry["arms"])})
+            for aid, entry in self._acp_actions.items()
+        ]
+        self._acp_actions.clear()
+        self._arm_action_id.clear()
+        return to_notify
+
+    def _complete_acp_for_arms_locked(self, finished_arms: list[str]) -> list[tuple[str, dict]]:
+        """在持 self._lock 下标记已播完的臂，全部臂完成时返回需上报的 (action_id, result)。"""
+        to_notify: list[tuple[str, dict]] = []
+        for arm_name in finished_arms:
+            aid = self._arm_action_id.pop(arm_name, "")
+            if not aid:
+                continue
+            entry = self._acp_actions.get(aid)
+            if entry is None:
+                continue
+            entry["remaining"].discard(arm_name)
+            if not entry["remaining"]:
+                self._acp_actions.pop(aid, None)
+                to_notify.append((aid, {"status": "completed", "reason": "completed", "arms": sorted(entry["arms"])}))
+        return to_notify
+
+    def _fire_acp_async(self, action_id: str, status: str, result: dict) -> None:
+        if not action_id:
+            return
+        threading.Thread(
+            target=self._post_acp,
+            args=(action_id, status, result),
+            daemon=True,
+            name="ik_acp",
+        ).start()
+
+    def _post_acp(self, action_id: str, status: str, result: dict) -> None:
+        """向 Agent Core 上报 ACP 完成态（在独立守护线程执行，绝不阻塞控制定时线程）。"""
+        post_acp(action_id, self.PREFIX, status, result)
+
+    def _enqueue(
         self,
         arm_name: str,
         trajectory: tuple[tuple[float, ...], ...],
-        *,
-        wait: bool = True,
     ) -> dict:
-        """入队一条机械臂轨迹；在线定时器运行时默认阻塞等待播完（可被 interrupt 立刻唤醒）。"""
-        ev = threading.Event()
-        box = ["completed"]
-        with self._lock:
-            prev = self._queue_events.pop(arm_name, None)
-            if prev is not None:
-                prev[1][0] = "preempted"
-                prev[0].set()
-            self._queues[arm_name] = list(trajectory)
-            self._queue_indices[arm_name] = 0
-            self._queue_events[arm_name] = (ev, box)
-            has_live_timer = self._timer is not None
+        """入队一条机械臂轨迹并立即返回 ACP action_id（非阻塞）。"""
+        return self._enqueue_multi({arm_name: trajectory})
 
-        if wait and has_live_timer and trajectory:
-            duration_s = len(trajectory) / max(1.0, self._rate_hz)
-            finished = ev.wait(timeout=duration_s + 2.0)
-            status = box[0] if finished else "timeout"
-            return {
-                "completed": status == "completed",
-                "interrupted": status in ("interrupted", "preempted"),
-                "status": status,
-            }
-        return {}
-
-    def _enqueue_multi_and_maybe_wait(
+    def _enqueue_multi(
         self,
         arm_trajectories: dict[str, tuple[tuple[float, ...], ...]],
-        *,
-        wait: bool = True,
     ) -> dict:
-        """原子化同时入队多臂轨迹，保证同拍同步起跑；在线模式下默认等待全部臂播完。"""
-        events: list[tuple[str, threading.Event, list[str]]] = []
-        max_len = max((len(t) for t in arm_trajectories.values()), default=0)
+        """原子化同时入队单臂或多臂轨迹并注册非阻塞 ACP action_id。"""
+        non_empty = {arm: traj for arm, traj in arm_trajectories.items() if traj}
+        action_id = ""
+        preempted_acp: list[tuple[str, dict]] = []
         with self._lock:
+            preempted_acp = self._fail_acp_for_arms_locked(list(arm_trajectories), reason="preempted")
+            if non_empty:
+                action_id = f"ik_{uuid.uuid4().hex[:12]}"
+                self._acp_actions[action_id] = {
+                    "arms": set(non_empty),
+                    "remaining": set(non_empty),
+                }
             for arm_name, trajectory in arm_trajectories.items():
-                prev = self._queue_events.pop(arm_name, None)
-                if prev is not None:
-                    prev[1][0] = "preempted"
-                    prev[0].set()
-                ev = threading.Event()
-                box = ["completed"]
                 self._queues[arm_name] = list(trajectory)
                 self._queue_indices[arm_name] = 0
-                self._queue_events[arm_name] = (ev, box)
-                events.append((arm_name, ev, box))
-            has_live_timer = self._timer is not None
+                if action_id and arm_name in non_empty:
+                    self._arm_action_id[arm_name] = action_id
 
-        if wait and has_live_timer and max_len > 0:
-            deadline = time.monotonic() + (max_len / max(1.0, self._rate_hz)) + 2.0
-            statuses: dict[str, str] = {}
-            for arm_name, ev, box in events:
-                remaining = max(0.0, deadline - time.monotonic())
-                finished = ev.wait(timeout=remaining)
-                statuses[arm_name] = box[0] if finished else "timeout"
-            all_completed = all(st == "completed" for st in statuses.values())
-            any_interrupted = any(st in ("interrupted", "preempted") for st in statuses.values())
-            status = "completed" if all_completed else ("interrupted" if any_interrupted else "timeout")
-            return {
-                "completed": all_completed,
-                "interrupted": any_interrupted,
-                "status": status,
-            }
+        for aid, res in preempted_acp:
+            self._fire_acp_async(aid, "failed", res)
+
+        if action_id:
+            return {"action_id": action_id, "status": "running"}
         return {}
 
     def _check_multi_trajectory_collision(
@@ -1415,26 +1479,93 @@ class IKPlugin:
             for n, v in extra_joints.items():
                 base_jmap[str(n)] = float(v)
 
-        stride = max(1, max_len // 60)
-        indices = list(range(0, max_len, stride))
-        if indices[-1] != max_len - 1:
-            indices.append(max_len - 1)
+        # 逐帧检查同步多臂全轨迹，不抽帧跳过（防止瞬时双臂互碰漏检）
+        def _iter_jmaps():
+            for idx in range(max_len):
+                jmap = dict(base_jmap)
+                for _, (solver, traj) in arm_plans.items():
+                    if not traj:
+                        continue
+                    q = traj[min(idx, len(traj) - 1)]
+                    for n, v in zip(solver.joint_names, q):
+                        jmap[n] = float(v)
+                yield idx, jmap
 
+        active_joints = tuple(jn for s, _ in arm_plans.values() for jn in s.joint_names)
+        return self._evaluate_collision_stream(_iter_jmaps(), prefix="同步双臂轨迹", active_joints=active_joints)
+
+    def _evaluate_collision_stream(
+        self,
+        step_jmaps,
+        *,
+        prefix: str = "",
+        active_joints: tuple[str, ...] | None = None,
+    ) -> tuple[bool, float, str]:
+        """逐帧执行自碰撞检测：若起点已在安全余量内，允许不加深穿透且终点完全脱离余量（end_clear >= 0）的脱困轨迹。"""
+        checker = self._collision_checker
+        if checker is None:
+            return True, math.inf, ""
+        use_active = active_joints is not None and isinstance(checker, SelfCollisionChecker)
         min_clear = math.inf
-        for idx in indices:
-            jmap = dict(base_jmap)
-            for _, (solver, traj) in arm_plans.items():
-                if not traj:
-                    continue
-                q = traj[min(idx, len(traj) - 1)]
-                for n, v in zip(solver.joint_names, q):
-                    jmap[n] = float(v)
-            res = self._collision_checker.check(jmap)
-            if res.min_clearance_m < min_clear:
-                min_clear = res.min_clearance_m
-            if res.colliding:
-                return False, res.min_clearance_m, f"同步双臂轨迹第 {idx} 步{res.reason}"
+        start_clear: float | None = None
+        escaped = False
+        end_clear = math.inf
+        for pos_i, (step_idx, jmap) in enumerate(step_jmaps):
+            res = checker.check(jmap, active_joints=active_joints) if use_active else checker.check(jmap)
+            c = res.min_clearance_m
+            if c < min_clear:
+                min_clear = c
+            end_clear = c
+            if pos_i == 0:
+                start_clear = c
+                if not res.colliding:
+                    escaped = True
+                continue
+            if not res.colliding:
+                escaped = True
+                continue
+            # 起点已在安全余量内（如重力下垂/转头轻擦）：允许非加深穿透的脱困过程，但禁止继续顶入或脱离后再撞
+            if start_clear is not None and start_clear < 0.0 and not escaped and c >= start_clear:
+                continue
+            return False, c, f"{prefix}第 {step_idx} 步{res.reason}"
+        if start_clear is not None and start_clear < 0.0 and end_clear < 0.0:
+            return False, end_clear, f"{prefix}轨迹未能脱离初始自碰撞余量（终点余量 {end_clear * 1000:.1f} mm）"
         return True, min_clear, ""
+
+    @staticmethod
+    def _parse_speed_scale(raw_scale) -> tuple[float, str]:
+        if raw_scale is None:
+            return 1.0, ""
+        if isinstance(raw_scale, bool):
+            return 1.0, "speed_scale 必须为 (0.1, 1.0] 范围内的数值"
+        try:
+            s = float(raw_scale)
+        except (TypeError, ValueError):
+            return 1.0, f"speed_scale 必须为有限数值，收到 {raw_scale!r}"
+        if not math.isfinite(s) or s < 0.1 or s > 1.0:
+            return 1.0, f"speed_scale 必须在 [0.1, 1.0] 范围内（仅允许减速不超限速），收到 {raw_scale!r}"
+        return s, ""
+
+    @staticmethod
+    def _scaled_velocity(arm_slice: dict, dof: int, speed_scale: float) -> list[float]:
+        base = arm_slice.get("max_velocity") or [1.0] * dof
+        return [float(v) * speed_scale for v in base]
+
+    def _current_arm_velocity(self, arm_name: str | None, dof: int) -> tuple[float, ...] | None:
+        """若该臂正处于轨迹运动中途，估算当前指令关节速度（rad/s）用于非零初速 C² 在线改道。"""
+        if not arm_name:
+            return None
+        with self._lock:
+            active_traj = self._queues.get(arm_name)
+            active_idx = self._queue_indices.get(arm_name, 0)
+            if not active_traj or active_idx < 2:
+                return None
+            i1 = min(active_idx - 1, len(active_traj) - 1)
+            i0 = max(0, i1 - 1)
+            if i1 == i0 or len(active_traj[i1]) != dof or len(active_traj[i0]) != dof:
+                return None
+            f0, f1 = active_traj[i0], active_traj[i1]
+        return tuple((float(b) - float(a)) * self._rate_hz for a, b in zip(f0, f1))
 
     def _plan_move_to(
         self,
@@ -1448,6 +1579,7 @@ class IKPlugin:
         extra=None,
         elbow_pose=None,
         check_single_collision: bool = True,
+        speed_scale: float = 1.0,
     ):
         """统一规划 move_to（支持 linear=MoveL、joint=MoveJ、auto=优先 MoveL 自动回退 MoveJ）。"""
         mode_key = str(mode or "auto").strip().lower()
@@ -1457,11 +1589,28 @@ class IKPlugin:
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
         max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
-        max_vel = self._effective_queue_max_vel(arm_slice)
-        extra = self._merged_extra_joints(extra)
+        max_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
+        col_checker = self._collision_checker
+        col_jmap = (
+            self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+            if col_checker is not None
+            else None
+        )
+        init_vel = self._current_arm_velocity(arm_name, solver.dof)
+
+        def _validate_plan(seq):
+            if not seq.ok:
+                return None, seq.reason
+            if check_single_collision:
+                col_ok, _, col_reason = self._check_trajectory_collision(
+                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
+                )
+                if not col_ok:
+                    return None, col_reason
+            return seq, ""
 
         def _try_linear():
-            seq = solve_point_path(
+            return _validate_plan(solve_point_path(
                 solver, pose, seed,
                 max_pos_step=max_pos_step,
                 max_rot_step=max_rot_step,
@@ -1470,34 +1619,22 @@ class IKPlugin:
                 max_velocity=max_vel,
                 extra_joints=extra,
                 elbow_pose=elbow_pose,
-            )
-            if not seq.ok:
-                return None, seq.reason
-            if check_single_collision:
-                col_ok, _, col_reason = self._check_trajectory_collision(
-                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
-                )
-                if not col_ok:
-                    return None, col_reason
-            return seq, ""
+                collision_checker=col_checker,
+                collision_joint_map=col_jmap,
+                initial_velocity=init_vel,
+            ))
 
         def _try_joint():
-            seq = solve_joint_space_point(
+            return _validate_plan(solve_joint_space_point(
                 solver, pose, seed,
                 rate_hz=self._rate_hz,
                 max_velocity=max_vel,
                 extra_joints=extra,
                 elbow_pose=elbow_pose,
-            )
-            if not seq.ok:
-                return None, seq.reason
-            if check_single_collision:
-                col_ok, _, col_reason = self._check_trajectory_collision(
-                    arm_name, seq.trajectory, solver=solver, extra_joints=extra
-                )
-                if not col_ok:
-                    return None, col_reason
-            return seq, ""
+                collision_checker=col_checker,
+                collision_joint_map=col_jmap,
+                initial_velocity=init_vel,
+            ))
 
         if mode_key == "linear":
             seq, err = _try_linear()
@@ -1506,7 +1643,29 @@ class IKPlugin:
             seq, err = _try_joint()
             return seq, "joint", err
 
-        # auto: 优先直线 MoveL，遇中间奇异/自碰自动回退 MoveJ
+        # auto: 大跨度到位（> MOVEJ_AUTO_DIST_M，如从垂臂抬到胸前/高举）优先自然快速的 MoveJ，
+        # 中短距离优先精确直线 MoveL，遇奇异或自碰自动互为回退。
+        dist_m = 0.0
+        if isinstance(pose, (list, tuple)) and len(pose) >= 3:
+            try:
+                cur_xyz = solver.forward(seed, extra_joints=extra)[:3]
+                dist_m = math.sqrt(
+                    (float(pose[0]) - cur_xyz[0]) ** 2
+                    + (float(pose[1]) - cur_xyz[1]) ** 2
+                    + (float(pose[2]) - cur_xyz[2]) ** 2
+                )
+            except (KinematicsError, TypeError, ValueError):
+                dist_m = 0.0
+
+        if dist_m > MOVEJ_AUTO_DIST_M:
+            seq_j, jnt_err = _try_joint()
+            if seq_j is not None:
+                return seq_j, "joint", ""
+            seq, lin_err = _try_linear()
+            if seq is not None:
+                return seq, "linear", ""
+            return None, "auto", f"{jnt_err}（自动回退 MoveL 亦失败：{lin_err}）"
+
         seq, lin_err = _try_linear()
         if seq is not None:
             return seq, "linear", ""
@@ -1550,6 +1709,8 @@ class IKPlugin:
     def _sync_arm_trajectories(
         self,
         arm_plans: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]],
+        *,
+        speed_scale: float = 1.0,
     ) -> dict[str, tuple[tuple[float, ...], ...]]:
         """将多臂轨迹按最长一臂的时长对齐，使各臂同起同落（保持各自速度上限与拐角平滑）。"""
         max_len = max((len(traj) for _, _, _, traj in arm_plans.values()), default=0)
@@ -1559,13 +1720,16 @@ class IKPlugin:
         synced: dict[str, tuple[tuple[float, ...], ...]] = {}
         for name, (solver, arm_slice, waypoints, traj) in arm_plans.items():
             if len(traj) < max_len and len(waypoints) >= 2:
-                vel = arm_slice.get("max_velocity") or [1.0] * solver.dof
+                vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
                 new_traj = resample_joint_trajectory(
                     list(waypoints),
                     rate_hz=self._rate_hz,
                     max_velocity=vel,
                     min_duration_s=target_duration_s,
                     smooth_passes=DEFAULT_SMOOTH_PASSES if len(waypoints) > 2 else 0,
+                    initial_velocity=self._current_arm_velocity(name, solver.dof),
+                    lower_limits=solver.lower,
+                    upper_limits=solver.upper,
                 )
                 synced[name] = tuple(new_traj)
             else:
@@ -1582,8 +1746,11 @@ class IKPlugin:
     ) -> dict:
         if not arms_spec:
             return self._error("arms 参数不能为空字典")
-        if args.get("seed") is None and not self._has_live_joint_state():
+        if not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划多臂运动")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
 
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
@@ -1605,9 +1772,18 @@ class IKPlugin:
             seed, seed_err = self._current_arm_seed(solver, None, arm_slice, arm_name=arm_name)
             if seed_err or seed is None:
                 return self._error(f"{arm_name} seed 无效：{seed_err}")
+            scaled_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
+            col_checker = self._collision_checker
+            col_jmap = (
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+                if col_checker is not None
+                else None
+            )
+            init_vel = self._current_arm_velocity(arm_name, solver.dof)
 
             used_mode = "linear"
-            if is_arc:
+            if is_arc or (is_sequence and isinstance(target_spec, dict)):
+                # 支持 move_arc.arms 以及 execute_sequence.arms 混合传参（某臂传圆弧字典、另臂传折线列表）
                 if not isinstance(target_spec, dict):
                     return self._error(f"arms[{raw_arm!r}] 必须为圆弧参数字典（center+radius 或 via+target）")
                 arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
@@ -1621,30 +1797,48 @@ class IKPlugin:
                     max_rot_step=max_rot_step,
                     max_joint_jump=max_joint_jump,
                     rate_hz=self._rate_hz,
-                    max_velocity=self._effective_queue_max_vel(arm_slice),
-                    extra_joints=self._merged_extra_joints(extra),
+                    max_velocity=scaled_vel,
+                    extra_joints=extra,
                     connect_from_current=True,
+                    collision_checker=col_checker,
+                    collision_joint_map=col_jmap,
+                    initial_velocity=init_vel,
                 )
                 used_mode = "arc"
             elif is_sequence:
-                if not isinstance(target_spec, list) or not target_spec:
-                    return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表")
-                seq = solve_sequence(
-                    solver,
-                    target_spec,
-                    seed,
-                    max_pos_step=max_pos_step,
-                    max_rot_step=max_rot_step,
-                    max_joint_jump=max_joint_jump,
-                    rate_hz=self._rate_hz,
-                    max_velocity=self._effective_queue_max_vel(arm_slice),
-                    extra_joints=self._merged_extra_joints(extra),
-                    connect_from_current=connect_from_current,
-                )
+                if isinstance(target_spec, list) and target_spec:
+                    seq = solve_sequence(
+                        solver,
+                        target_spec,
+                        seed,
+                        max_pos_step=max_pos_step,
+                        max_rot_step=max_rot_step,
+                        max_joint_jump=max_joint_jump,
+                        rate_hz=self._rate_hz,
+                        max_velocity=scaled_vel,
+                        extra_joints=extra,
+                        connect_from_current=connect_from_current,
+                        collision_checker=col_checker,
+                        collision_joint_map=col_jmap,
+                        initial_velocity=init_vel,
+                    )
+                else:
+                    return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表或圆弧参数字典")
             else:
+                if isinstance(target_spec, dict):
+                    arm_pose = target_spec.get("pose")
+                    if arm_pose is None:
+                        return self._error(f"arms[{raw_arm!r}] 字典缺少必填字段 pose")
+                    arm_elbow = target_spec.get("elbow_pose")
+                    arm_mode = str(target_spec.get("mode") or mode)
+                else:
+                    arm_pose = target_spec
+                    arm_elbow = None
+                    arm_mode = mode
                 seq, used_mode, plan_err = self._plan_move_to(
-                    arm_name, solver, arm_slice, target_spec, seed,
-                    mode=mode, extra=extra, check_single_collision=False,
+                    arm_name, solver, arm_slice, arm_pose, seed,
+                    mode=arm_mode, extra=extra, elbow_pose=arm_elbow,
+                    check_single_collision=True, speed_scale=speed_scale,
                 )
                 if seq is None:
                     return {"ok": False, "arm": arm_name, "error": f"{arm_name} 规划失败：{plan_err}"}
@@ -1675,7 +1869,7 @@ class IKPlugin:
             }
 
         if sync_duration and len(planned_raw) > 1:
-            synced_trajs = self._sync_arm_trajectories(planned_raw)
+            synced_trajs = self._sync_arm_trajectories(planned_raw, speed_scale=speed_scale)
         else:
             synced_trajs = {name: traj for name, (_, _, _, traj) in planned_raw.items()}
 
@@ -1698,10 +1892,7 @@ class IKPlugin:
                 "min_clearance_m": round(min_clear, 4),
             }
 
-        wait_meta = self._enqueue_multi_and_maybe_wait(
-            {name: traj for name, (_, traj) in planned.items()},
-            wait=bool(args.get("wait", True)),
-        )
+        wait_meta = self._enqueue_multi({name: traj for name, (_, traj) in planned.items()})
         max_steps = max((s["steps"] for s in arm_summaries.values()), default=0)
         return {
             "ok": True,
@@ -1717,44 +1908,6 @@ class IKPlugin:
     def _has_live_joint_state(self) -> bool:
         with self._obs_lock:
             return self._joint_state is not None
-
-    def _merged_extra_joints(self, explicit_extra: dict[str, float] | None = None) -> dict[str, float] | None:
-        """Merge live non-active full-body joints (e.g. waist/torso) with optional explicit overrides."""
-        with self._obs_lock:
-            base = dict(self._full_joint_map) if self._full_joint_map else {}
-        if isinstance(explicit_extra, dict) and explicit_extra:
-            base.update({str(k): float(v) for k, v in explicit_extra.items()})
-        return base if base else None
-
-    def _effective_queue_max_vel(self, arm_slice: dict | None) -> list[float] | None:
-        """Apply both max_velocity and max_delta_per_step * rate_hz with a 15% ROS timer jitter margin."""
-        if not arm_slice:
-            return None
-        raw_vel = arm_slice.get("max_velocity")
-        raw_delta = arm_slice.get("max_delta")
-        rate_hz = max(1.0, float(self._rate_hz))
-        if raw_vel is not None and raw_delta is not None:
-            return [
-                max(1e-3, 0.85 * min(float(v), float(d) * rate_hz))
-                for v, d in zip(raw_vel, raw_delta)
-            ]
-        if raw_vel is not None:
-            return [max(1e-3, 0.85 * float(v)) for v in raw_vel]
-        if raw_delta is not None:
-            return [max(1e-3, 0.85 * float(d) * rate_hz) for d in raw_delta]
-        return None
-
-    @staticmethod
-    def _safe_int_ms(raw, fallback: int) -> int:
-        if raw is None or type(raw) is bool:
-            return fallback
-        try:
-            fv = float(raw)
-        except (TypeError, ValueError):
-            return fallback
-        if not math.isfinite(fv) or fv <= 0:
-            return fallback
-        return int(fv)
 
     def _build_joint_map(
         self,
@@ -1798,19 +1951,29 @@ class IKPlugin:
         solver: IKSolver,
         extra_joints: dict[str, float] | None = None,
     ) -> tuple[bool, float, str]:
-        """对整条关节轨迹逐帧做自碰撞检测。返回 (ok, min_clearance_m, reason)。"""
-        checker = self._collision_checker
-        if checker is None or not trajectory:
+        """对整条关节轨迹逐帧做自碰撞检测；若对侧臂正在执行轨迹，按时间对齐联合逐帧预检。"""
+        if self._collision_checker is None or not trajectory:
             return True, math.inf, ""
-        min_clear = math.inf
-        for step_idx, q in enumerate(trajectory):
-            jmap = self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints)
-            col = checker.check(jmap)
-            if col.min_clearance_m < min_clear:
-                min_clear = col.min_clearance_m
-            if col.colliding:
-                return False, col.min_clearance_m, f"第 {step_idx} 步{col.reason}"
-        return True, min_clear, ""
+        # 收集其他正在执行中的机械臂剩余轨迹，按时间步对齐联合预检，避免错峰跨臂碰撞漏检
+        other_active: dict[str, tuple[IKSolver, tuple[tuple[float, ...], ...]]] = {}
+        with self._lock:
+            for other_name, q_traj in self._queues.items():
+                if other_name == arm_name or not q_traj:
+                    continue
+                other_solver = self._solvers.get(other_name)
+                if other_solver is None:
+                    continue
+                idx = self._queue_indices.get(other_name, 0)
+                rem = tuple(q_traj[idx:]) if idx < len(q_traj) else (q_traj[-1],)
+                other_active[other_name] = (other_solver, rem)
+        if other_active:
+            arm_plans = {arm_name: (solver, tuple(trajectory)), **other_active}
+            return self._check_multi_trajectory_collision(arm_plans, extra_joints=extra_joints)
+        step_jmaps = (
+            (step_idx, self._build_joint_map(arm_name, q, solver=solver, extra_joints=extra_joints))
+            for step_idx, q in enumerate(trajectory)
+        )
+        return self._evaluate_collision_stream(step_jmaps, active_joints=solver.joint_names)
 
     def _move_to_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
@@ -1828,6 +1991,9 @@ class IKPlugin:
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
 
         seq, used_mode, plan_err = self._plan_move_to(
             arm_name,
@@ -1839,13 +2005,12 @@ class IKPlugin:
             extra=args.get("extra_joints"),
             elbow_pose=args.get("elbow_pose"),
             check_single_collision=True,
+            speed_scale=speed_scale,
         )
         if seq is None:
             return self._error(plan_err)
 
-        wait_meta = self._enqueue_and_maybe_wait(
-            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
-        )
+        wait_meta = self._enqueue(arm_name, seq.trajectory)
         end_xyz = [
             round(float(v), 4)
             for v in solver.forward(seq.trajectory[-1], extra_joints=args.get("extra_joints"))[:3]
@@ -1879,7 +2044,10 @@ class IKPlugin:
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
-        extra = self._merged_extra_joints(args.get("extra_joints"))
+        extra = args.get("extra_joints")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
         arc_pts, arc_err = self._build_arc_waypoints(solver, seed, args, extra=extra)
         if arc_err or not arc_pts:
             return self._error(arc_err)
@@ -1892,9 +2060,16 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=self._effective_queue_max_vel(arm_slice),
+            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=extra,
             connect_from_current=True,
+            collision_checker=self._collision_checker,
+            collision_joint_map=(
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+                if self._collision_checker is not None
+                else None
+            ),
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
         )
         if not seq.ok:
             return self._error(seq.reason)
@@ -1910,9 +2085,7 @@ class IKPlugin:
                 "min_clearance_m": round(min_clear, 4),
             }
 
-        wait_meta = self._enqueue_and_maybe_wait(
-            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
-        )
+        wait_meta = self._enqueue(arm_name, seq.trajectory)
         end_xyz = [
             round(float(v), 4)
             for v in solver.forward(seq.trajectory[-1], extra_joints=extra)[:3]
@@ -2013,14 +2186,16 @@ class IKPlugin:
     def _move_joints_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 move_joints")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
         extra = args.get("extra_joints")
-        wait = bool(args.get("wait", True))
 
         if isinstance(args.get("arms"), dict):
             arms_spec = args["arms"]
             if not arms_spec:
                 return self._error("arms 参数不能为空字典")
-            if args.get("seed") is None and not self._has_live_joint_state():
+            if not self._has_live_joint_state():
                 return self._error("尚未收到实时关节状态（sensor/skeleton），拒绝盲目规划 move_joints")
             sync_duration = bool(args.get("sync_duration", True))
             planned_raw: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]] = {}
@@ -2039,17 +2214,20 @@ class IKPlugin:
                 target_q, t_err = self._resolve_joint_target(solver, seed, spec)
                 if t_err or target_q is None:
                     return self._error(f"{arm_name} {t_err}")
-                vel = self._effective_queue_max_vel(arm_slice) or [1.0] * solver.dof
+                vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
                 waypoints = (seed, target_q)
                 traj = tuple(resample_joint_trajectory(
                     list(waypoints),
                     rate_hz=self._rate_hz,
                     max_velocity=vel,
                     min_duration_s=DEFAULT_MIN_DURATION_S,
+                    initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
+                    lower_limits=solver.lower,
+                    upper_limits=solver.upper,
                 ))
                 planned_raw[arm_name] = (solver, arm_slice, waypoints, traj)
                 end_q = traj[-1] if traj else target_q
-                end_xyz = [round(float(v), 4) for v in solver.forward(end_q, extra_joints=self._merged_extra_joints(extra))[:3]]
+                end_xyz = [round(float(v), 4) for v in solver.forward(end_q, extra_joints=extra)[:3]]
                 arm_summaries[arm_name] = {
                     "motion_mode": "move_joints",
                     "end_pose": end_xyz,
@@ -2061,7 +2239,7 @@ class IKPlugin:
                 }
 
             if sync_duration and len(planned_raw) > 1:
-                synced_trajs = self._sync_arm_trajectories(planned_raw)
+                synced_trajs = self._sync_arm_trajectories(planned_raw, speed_scale=speed_scale)
             else:
                 synced_trajs = {name: traj for name, (_, _, _, traj) in planned_raw.items()}
 
@@ -2083,9 +2261,8 @@ class IKPlugin:
                     "error": col_reason,
                     "min_clearance_m": round(min_clear, 4),
                 }
-            wait_meta = self._enqueue_multi_and_maybe_wait(
+            wait_meta = self._enqueue_multi(
                 {name: traj for name, (_, traj) in planned.items()},
-                wait=wait,
             )
             max_steps = max((s["steps"] for s in arm_summaries.values()), default=0)
             return {
@@ -2112,12 +2289,15 @@ class IKPlugin:
         if t_err or target_q is None:
             return self._error(t_err)
 
-        vel = self._effective_queue_max_vel(arm_slice) or [1.0] * solver.dof
+        vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
         traj = tuple(resample_joint_trajectory(
             [seed, target_q],
             rate_hz=self._rate_hz,
             max_velocity=vel,
             min_duration_s=DEFAULT_MIN_DURATION_S,
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
+            lower_limits=solver.lower,
+            upper_limits=solver.upper,
         ))
         col_ok, min_clear, col_reason = self._check_trajectory_collision(
             arm_name, traj, solver=solver, extra_joints=extra
@@ -2131,7 +2311,7 @@ class IKPlugin:
                 "min_clearance_m": round(min_clear, 4),
             }
 
-        wait_meta = self._enqueue_and_maybe_wait(arm_name, traj, wait=wait)
+        wait_meta = self._enqueue(arm_name, traj)
         end_q = traj[-1] if traj else target_q
         end_xyz = [round(float(v), 4) for v in solver.forward(end_q, extra_joints=extra)[:3]]
         return {
@@ -2161,23 +2341,13 @@ class IKPlugin:
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
 
-        delta = args.get("delta")
         try:
-            if isinstance(delta, (list, tuple)) and len(delta) in (3, 6):
-                dx, dy, dz = float(delta[0]), float(delta[1]), float(delta[2])
-                if len(delta) == 6:
-                    droll, dpitch, dyaw = float(delta[3]), float(delta[4]), float(delta[5])
-                else:
-                    droll = float(args.get("droll") or 0.0)
-                    dpitch = float(args.get("dpitch") or 0.0)
-                    dyaw = float(args.get("dyaw") or 0.0)
-            else:
-                dx = float(args.get("dx") or 0.0)
-                dy = float(args.get("dy") or 0.0)
-                dz = float(args.get("dz") or 0.0)
-                droll = float(args.get("droll") or 0.0)
-                dpitch = float(args.get("dpitch") or 0.0)
-                dyaw = float(args.get("dyaw") or 0.0)
+            dx = float(args.get("dx") or 0.0)
+            dy = float(args.get("dy") or 0.0)
+            dz = float(args.get("dz") or 0.0)
+            droll = float(args.get("droll") or 0.0)
+            dpitch = float(args.get("dpitch") or 0.0)
+            dyaw = float(args.get("dyaw") or 0.0)
         except (TypeError, ValueError):
             return self._error("move_by 位移/角度增量必须为有限数值")
 
@@ -2186,7 +2356,10 @@ class IKPlugin:
         if all(abs(v) < 1e-9 for v in (dx, dy, dz, droll, dpitch, dyaw)):
             return self._error("move_by 至少需要一个非零的位移（dx/dy/dz）或角度（droll/dpitch/dyaw）增量")
 
-        extra = self._merged_extra_joints(args.get("extra_joints"))
+        extra = args.get("extra_joints")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
         cur_pose = solver.forward(seed, extra_joints=extra)
         target_xyz = [cur_pose[0] + dx, cur_pose[1] + dy, cur_pose[2] + dz]
         has_rot = any(abs(v) >= 1e-9 for v in (droll, dpitch, dyaw))
@@ -2206,8 +2379,15 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=self._effective_queue_max_vel(arm_slice),
+            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
             extra_joints=extra,
+            collision_checker=self._collision_checker,
+            collision_joint_map=(
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=extra)
+                if self._collision_checker is not None
+                else None
+            ),
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
         )
         if not seq.ok:
             return self._error(seq.reason)
@@ -2217,9 +2397,7 @@ class IKPlugin:
         if not col_ok:
             return self._error(col_reason)
 
-        wait_meta = self._enqueue_and_maybe_wait(
-            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
-        )
+        wait_meta = self._enqueue(arm_name, seq.trajectory)
         end_xyz = [
             round(float(v), 4)
             for v in solver.forward(seq.trajectory[-1], extra_joints=extra)[:3]
@@ -2255,8 +2433,10 @@ class IKPlugin:
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
         if seed_err or seed is None:
             return self._error(seed_err or "无效的 seed")
+        speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
+        if scale_err:
+            return self._error(scale_err)
 
-        extra_seq = self._merged_extra_joints(args.get("extra_joints"))
         seq = solve_sequence(
             solver,
             poses,
@@ -2265,9 +2445,16 @@ class IKPlugin:
             max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
             max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
             rate_hz=self._rate_hz,
-            max_velocity=self._effective_queue_max_vel(arm_slice),
-            extra_joints=extra_seq,
+            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
+            extra_joints=args.get("extra_joints"),
             connect_from_current=bool(args.get("connect_from_current", True)),
+            collision_checker=self._collision_checker,
+            collision_joint_map=(
+                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=args.get("extra_joints"))
+                if self._collision_checker is not None
+                else None
+            ),
+            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
         )
         if not seq.ok:
             return {
@@ -2291,9 +2478,7 @@ class IKPlugin:
                 "min_clearance_m": round(min_clear, 4),
             }
 
-        wait_meta = self._enqueue_and_maybe_wait(
-            arm_name, seq.trajectory, wait=bool(args.get("wait", True))
-        )
+        wait_meta = self._enqueue(arm_name, seq.trajectory)
         end_xyz = [
             round(float(v), 4)
             for v in solver.forward(seq.trajectory[-1], extra_joints=args.get("extra_joints"))[:3]
@@ -2322,12 +2507,20 @@ class IKPlugin:
         if not isinstance(payload, dict):
             return
 
-        now_ms = int(time.time() * 1000)
         schema = str(payload.get("schema") or "")
         mode = str(payload.get("mode") or "")
 
-        # 1. 在线末端位姿流（motus.control/1 eef_pose 或显式 pose 字段）
-        if (schema == "motus.control/1" and mode == "eef_pose") or "pose" in payload:
+        def _parse_obs_stamp(raw_val) -> int:
+            if raw_val is None or isinstance(raw_val, bool):
+                return 0
+            try:
+                val = int(raw_val)
+            except (TypeError, ValueError):
+                return 0
+            return val if val > 0 else 0
+
+        # 1. 在线末端位姿流（严格匹配 motus.control/1 eef_pose）
+        if schema == "motus.control/1" and mode == "eef_pose":
             raw_pose = payload.get("pose") if "pose" in payload else payload.get("values")
             if isinstance(raw_pose, list) and len(raw_pose) >= 7:
                 try:
@@ -2337,10 +2530,19 @@ class IKPlugin:
                         self._reject_count += 1
                         self._last_reject_reason = str(exc)
                     return
-                raw_cmd_stamp = payload.get("stamp_ms")
-                raw_obs_stamp = payload.get("obs_stamp_ms")
-                stamp_ms = self._safe_int_ms(raw_cmd_stamp, self._safe_int_ms(raw_obs_stamp, now_ms))
-                upstream_obs_ms = self._safe_int_ms(raw_obs_stamp, 0)
+                now_ms = int(time.time() * 1000)
+                # Prefer command generation stamp_ms for relay freshness (so slow upstream
+                # 1-4 Hz VOP obs_stamp_ms does not falsely trip the 300 ms joint-servo sink);
+                # callers that only send obs_stamp_ms still flow through transparently.
+                stamp_ms = _parse_obs_stamp(
+                    payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
+                )
+                upstream_obs_ms = _parse_obs_stamp(payload.get("obs_stamp_ms"))
+                if stamp_ms <= 0:
+                    with self._lock:
+                        self._reject_count += 1
+                        self._last_reject_reason = "control/eef 缺少有效时间戳（obs_stamp_ms/stamp_ms），fail-closed 丢弃"
+                    return
                 raw_ttl = payload.get("ttl_ms")
                 ttl_ms = (
                     int(raw_ttl)
@@ -2349,7 +2551,11 @@ class IKPlugin:
                 )
                 target_arm = str(payload.get("arm") or "").strip()
                 raw_scene = payload.get("scene")
-                valid_scene = raw_scene if isinstance(raw_scene, dict) and (raw_scene.get("table") or raw_scene.get("obstacles")) else None
+                valid_scene = (
+                    raw_scene
+                    if isinstance(raw_scene, dict) and (raw_scene.get("table") or raw_scene.get("obstacles"))
+                    else None
+                )
                 with self._obs_lock:
                     self._stream_eef_pose = pose
                     self._stream_eef_arm = target_arm
@@ -2409,20 +2615,28 @@ class IKPlugin:
         if name_map is not None:
             target_names = list(self._descriptor.get("joint_names") or [])
             if target_names:
-                if not all(n in name_map for n in target_names):
+                missing = [n for n in target_names if n not in name_map]
+                if missing:
+                    with self._lock:
+                        self._reject_count += 1
+                        self._last_reject_reason = f"sensor/skeleton 缺少下游声明的关节：{missing}"
                     return
                 aligned = [name_map[n] for n in target_names]
             else:
                 aligned = list(name_map.values())
-            stamp_ms = self._safe_int_ms(
-                payload.get("stamp_ms"),
-                self._safe_int_ms(payload.get("timestamp_ms"), now_ms),
+            stamp_ms = _parse_obs_stamp(
+                payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
             )
+            if stamp_ms <= 0:
+                with self._lock:
+                    self._reject_count += 1
+                    self._last_reject_reason = "sensor/skeleton 缺少有效时间戳（stamp_ms），fail-closed 丢弃"
+                return
             with self._obs_lock:
                 self._full_joint_map = name_map
                 self._joint_state = aligned
                 self._joint_state_ms = stamp_ms
-                self._joint_state_recv_ms = now_ms
+                self._joint_state_recv_mono = time.monotonic()
             return
 
         values = payload.get("values")
@@ -2435,36 +2649,40 @@ class IKPlugin:
                 return
             if not all(math.isfinite(v) for v in parsed):
                 return
-            stamp_ms = self._safe_int_ms(
-                payload.get("stamp_ms"),
-                self._safe_int_ms(payload.get("timestamp_ms"), now_ms),
+            expected_dof = int(self._descriptor.get("dof") or 0)
+            if expected_dof > 0 and len(parsed) != expected_dof:
+                with self._lock:
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        f"无名关节数组长度（{len(parsed)}）与下游 descriptor.dof（{expected_dof}）不匹配，fail-closed 丢弃"
+                    )
+                return
+            stamp_ms = _parse_obs_stamp(
+                payload.get("stamp_ms") or payload.get("obs_stamp_ms") or payload.get("timestamp_ms")
             )
+            if stamp_ms <= 0:
+                with self._lock:
+                    self._reject_count += 1
+                    self._last_reject_reason = "state/joint 缺少有效时间戳（stamp_ms），fail-closed 丢弃"
+                return
             with self._obs_lock:
+                self._full_joint_map = {}
                 self._joint_state = parsed
                 self._joint_state_ms = stamp_ms
-                self._joint_state_recv_ms = now_ms
+                self._joint_state_recv_mono = time.monotonic()
 
-    def _assemble_full_command(self, arm_updates: dict[str, tuple[float, ...]]) -> list[float]:
-        """将一条或多条活跃臂的关节角合并填回下游完整 dof 向量（其余保持实测值）。"""
+    def _assemble_full_command(
+        self,
+        arm_updates: dict[str, tuple[float, ...]],
+        live_state: list[float] | None,
+    ) -> list[float] | None:
+        """将一条或多条活跃臂的关节角合并填回下游完整 dof 向量（fail-closed：无实测状态绝不伪造非活跃关节）。"""
         ref_sl = self._arm_slice or next(iter(self._arm_slices.values()), {})
         dof = int(ref_sl.get("dof", sum(len(v) for v in arm_updates.values())))
+        if live_state is None or len(live_state) < dof:
+            return None
 
-        with self._obs_lock:
-            state = list(self._joint_state) if self._joint_state is not None else None
-
-        if state is not None and len(state) >= dof:
-            full = list(state[:dof])
-        else:
-            all_lo = ref_sl.get("all_lower")
-            all_hi = ref_sl.get("all_upper")
-            if all_lo and all_hi:
-                full = [
-                    0.0 if (not math.isfinite(lo) or not math.isfinite(hi)) else 0.5 * (lo + hi)
-                    for lo, hi in zip(all_lo, all_hi)
-                ]
-            else:
-                full = [0.0] * dof
-
+        full = list(live_state[:dof])
         for arm_name, joints in arm_updates.items():
             sl = self._arm_slices.get(arm_name) or ref_sl
             offset = int(sl.get("offset", 0))
@@ -2473,21 +2691,73 @@ class IKPlugin:
         return full
 
     def next_command(self) -> dict | None:
-        """产出下一拍 motus.control/1 指令字典；无可发指令或求解失败返回 None（静默）。"""
+        """产出下一拍 motus.control/1 指令字典；无可发指令、无实测关节状态或求解失败返回 None（fail-closed）。"""
         if not self._running or not self._solvers:
             return None
 
-        now_ms = int(time.time() * 1000)
+        with self._obs_lock:
+            live_state = list(self._joint_state) if self._joint_state is not None else None
+            live_obs_ms = self._joint_state_ms
+            live_recv_mono = self._joint_state_recv_mono
+
+        ref_sl = self._arm_slice or next(iter(self._arm_slices.values()), {})
+        dof = int(ref_sl.get("dof", 0))
+        if live_state is None or live_obs_ms <= 0 or (dof > 0 and len(live_state) < dof):
+            with self._lock:
+                has_pending = bool(self._queues)
+                if has_pending:
+                    self._reject_count += 1
+                    self._last_reject_reason = "缺少实时关节状态（sensor/skeleton），拒绝下发未观测的关节指令"
+            return None
+
+        # 用本机单调接收时钟判定观测新鲜度，避免跨机/周期时钟偏移导致误判，同时指令里仍透传生产者原始 obs_stamp_ms；
+        # 若下游未声明 rate.max_obs_age_ms，回退至 rate.watchdog_ms（绝不静默关闭新鲜度门禁）。
+        rate_cfg = self._descriptor.get("rate") or {}
+        max_obs_age_ms = int(rate_cfg.get("max_obs_age_ms") or rate_cfg.get("watchdog_ms") or 0)
+        obs_age_ms = int((time.monotonic() - live_recv_mono) * 1000.0) if live_recv_mono > 0.0 else 0
+        if max_obs_age_ms <= 0:
+            acp_missing: list[tuple[str, dict]] = []
+            with self._lock:
+                if self._queues:
+                    self._queues.clear()
+                    self._queue_indices.clear()
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        "下游 descriptor 未声明 rate.max_obs_age_ms 或 rate.watchdog_ms，fail-closed 停止下发"
+                    )
+                    acp_missing = self._drain_acp_actions_locked(reason="missing_rate_guard")
+            for aid, res in acp_missing:
+                self._fire_acp_async(aid, "failed", res)
+            return None
+        if live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms:
+            acp_stale: list[tuple[str, dict]] = []
+            with self._lock:
+                if self._queues:
+                    self._queues.clear()
+                    self._queue_indices.clear()
+                    self._reject_count += 1
+                    self._last_reject_reason = (
+                        f"实时关节状态过期（recv_age={obs_age_ms}ms > max_obs_age_ms={max_obs_age_ms}ms），fail-closed 停止下发"
+                    )
+                    acp_stale = self._drain_acp_actions_locked(reason="stale_joint_state")
+            for aid, res in acp_stale:
+                self._fire_acp_async(aid, "failed", res)
+            return None
+
         arm_updates: dict[str, tuple[float, ...]] = {}
-        obs_ms = now_ms
+        obs_ms = live_obs_ms
+        acp_completed: list[tuple[str, dict]] = []
 
         # 1. 合并消费所有活跃臂的轨迹队列（支持双臂同步并发执行）
+        now_mono = time.monotonic()
         with self._lock:
             finished: list[str] = []
             for arm_name, traj in list(self._queues.items()):
                 idx = self._queue_indices.get(arm_name, 0)
                 if idx < len(traj):
-                    arm_updates[arm_name] = traj[idx]
+                    frame = traj[idx]
+                    arm_updates[arm_name] = frame
+                    self._last_sent_arm[arm_name] = (frame, now_mono)
                     idx += 1
                     self._queue_indices[arm_name] = idx
                     if idx >= len(traj):
@@ -2497,13 +2767,19 @@ class IKPlugin:
             for arm_name in finished:
                 self._queues.pop(arm_name, None)
                 self._queue_indices.pop(arm_name, None)
-                item = self._queue_events.pop(arm_name, None)
-                if item is not None:
-                    item[1][0] = "completed"
-                    item[0].set()
+            if finished:
+                acp_completed = self._complete_acp_for_arms_locked(finished)
+            # 当仍有其他臂在流式下发时，已播完的臂继续保持上次下发末帧，避免回退到滞后的实测角造成回拉跳变
+            if arm_updates:
+                for other_name, (last_frame, last_mono) in self._last_sent_arm.items():
+                    if other_name not in arm_updates and (now_mono - last_mono) < 2.0:
+                        arm_updates[other_name] = last_frame
+        for aid, res in acp_completed:
+            self._fire_acp_async(aid, "completed", res)
 
         # 2. 若无队列任务，处理在线流式 control/eef
         if not arm_updates:
+            now_ms = int(time.time() * 1000)
             with self._obs_lock:
                 has_new = (
                     self._stream_eef_pose is not None
@@ -2514,8 +2790,6 @@ class IKPlugin:
                     and self._stream_eef_recv_ms > 0
                     and (now_ms - self._stream_eef_recv_ms) <= max(250, self._stream_eef_ttl_ms * 2)
                 )
-                # Never execute an expired control/eef frame even if `has_new` is True
-                # (e.g. arrived before/during a queued move_to that finished seconds later).
                 if has_new and not stream_fresh:
                     self._last_stream_eef_seq = self._stream_eef_seq
                     target_pose = None
@@ -2525,9 +2799,6 @@ class IKPlugin:
                     requested_arm = self._stream_eef_arm if stream_fresh else ""
                 eef_ms = self._stream_eef_ms
                 eef_seq = self._stream_eef_seq
-                live_state = list(self._joint_state) if self._joint_state is not None else None
-                live_state_ms = self._joint_state_ms
-                live_state_recv_ms = self._joint_state_recv_ms
                 stream_extra = dict(self._full_joint_map) if self._full_joint_map else None
                 scene_fresh = (
                     self._stream_scene is not None
@@ -2555,43 +2826,29 @@ class IKPlugin:
                             self._last_reject_reason = f"在线流指定了未知臂段 {requested_arm!r}"
                         return None
             solver = self._solvers.get(arm_name)
-            tracker = self._trackers.get(arm_name)
+            tracker = self._trackers.get(arm_name) or (self._tracker if arm_name == self._default_arm else None)
             arm_slice = self._arm_slices.get(arm_name) or self._arm_slice
             if solver is None or tracker is None:
                 return None
 
             offset = int(arm_slice.get("offset", 0))
             count = int(arm_slice.get("count", solver.dof))
-            if live_state is None or len(live_state) < offset + count:
+            if len(live_state) < offset + count:
                 with self._lock:
                     self._reject_count += 1
-                    self._last_reject_reason = "在线流模式缺少实时关节状态（sensor/skeleton），静默保持"
-                return None
-
-            # Fail closed when live joint feedback is stale so IK never solves from a frozen seed.
-            joint_max_age_ms = int((self._descriptor.get("rate") or {}).get("max_obs_age_ms") or 300)
-            recv_stale = live_state_recv_ms > 0 and (now_ms - live_state_recv_ms) > joint_max_age_ms
-            # Also check source stamp age when it shares wall-clock epoch with now_ms (within 1 day).
-            src_same_epoch = live_state_ms > 0 and abs(now_ms - live_state_ms) < 86_400_000
-            src_stale = src_same_epoch and (now_ms - live_state_ms) > joint_max_age_ms
-            if recv_stale or src_stale:
-                with self._lock:
-                    self._reject_count += 1
-                    self._last_reject_reason = (
-                        f"在线流实时关节状态已过期（超过 {joint_max_age_ms} ms，fail-closed），静默保持"
-                    )
+                    self._last_reject_reason = "在线流模式缺少实时关节状态（state/joint），静默保持"
                 return None
 
             measured_arm = live_state[offset:offset + count]
             arm_links = self._arm_link_sets.get(arm_name)
-            if arm_links is None and self._collision_checker is not None:
+            if arm_links is None and isinstance(self._collision_checker, SelfCollisionChecker):
                 arm_links = self._collision_checker.arm_links_for_joints(
                     solver.joint_names, solver.tip_link
                 )
                 self._arm_link_sets[arm_name] = arm_links
             measured_jmap = (
                 self._build_joint_map(arm_name, tuple(measured_arm), solver=solver, extra_joints=stream_extra)
-                if (self._collision_checker is not None and active_scene is not None)
+                if (isinstance(self._collision_checker, SelfCollisionChecker) and active_scene is not None)
                 else None
             )
 
@@ -2600,13 +2857,13 @@ class IKPlugin:
                     return True, ""
                 jmap = self._build_joint_map(arm_name, cand_q, solver=solver, extra_joints=stream_extra)
                 col = (
-                    self._collision_checker.check(jmap, active_links=arm_links)
+                    self._collision_checker.check(jmap, active_joints=solver.joint_names)
                     if isinstance(self._collision_checker, SelfCollisionChecker)
                     else self._collision_checker.check(jmap)
                 )
                 if col.colliding:
                     return False, col.reason
-                if active_scene is not None:
+                if active_scene is not None and isinstance(self._collision_checker, SelfCollisionChecker):
                     scene_frame = str(active_scene.get("frame") or "").strip()
                     if not scene_frame or scene_frame == solver.base_link:
                         env_col = self._collision_checker.check_environment(
@@ -2646,26 +2903,23 @@ class IKPlugin:
                     self._reject_count += 1
                     self._last_reject_reason = reason
                 return None
+            if eef_ms <= 0:
+                with self._lock:
+                    self._reject_count += 1
+                    self._last_reject_reason = "control/eef 缺少有效时间戳，静默保持"
+                return None
             arm_updates[arm_name] = solved
-            # Report the OLDEST live IK-input stamp (joint feedback vs control/eef command stamp)
-            # so downstream ControlSink (300 ms max_obs_age_ms) catches stale joint feedback or
-            # stale control/eef relay frames. Note: armnavi's upstream vision obs_stamp_ms (which
-            # has its own 1500 ms perception freshness gate in armnavi) is tracked in
-            # `_stream_eef_obs_ms` / `info().upstream_obs_age_ms` rather than forwarded verbatim
-            # here, so slow 1-2 Hz VOP frames don't falsely trip the 300 ms joint-servo ControlSink;
-            # callers that only send `obs_stamp_ms` without `stamp_ms` still flow through `eef_ms`.
-            stamps = [s for s in (live_state_ms, eef_ms) if s and s > 0]
-            obs_ms = min(now_ms, min(stamps)) if stamps else now_ms
+            # 在线流式控制同时依赖实时关节角与目标末端位姿，取二者较旧时间戳以防隐藏陈旧观测
+            obs_ms = min(eef_ms, live_obs_ms)
 
-        full_values = self._assemble_full_command(arm_updates)
+        full_values = self._assemble_full_command(arm_updates, live_state)
+        if full_values is None:
+            return None
         with self._lock:
             self._seq += 1
             seq = self._seq
             self._published += 1
 
-        # Stamp generation time AFTER solving so downstream ttl_ms measures transport age
-        # rather than pre-solve compute time, while `obs_stamp_ms` stays anchored to the
-        # actual input observation timestamps (`live_state_ms` / `eef_ms`).
         pub_ms = int(time.time() * 1000)
         return build_message(
             seq=seq,
@@ -2725,7 +2979,6 @@ class IKPlugin:
                 pose_pub.publish(msg)
                 self._last_pose_pub_mono = now
         except Exception:  # noqa: BLE001
-            # Guard against InvalidHandle when stop() destroys the node mid-tick.
             log.debug("ik pose_pub.publish skipped during teardown", exc_info=True)
 
     def _tick(self):
