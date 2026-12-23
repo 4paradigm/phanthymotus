@@ -111,6 +111,12 @@ LLM_RETRY_DELAYS = (1.0, 4.0, 10.0)
 # `reasoning_effort` into a `{type: enabled, budget_tokens}` thinking block. A
 # direct probe always reaches the first upstream, so the bad path cannot be
 # reproduced on demand.
+#
+# Confirmed 12-23, after the relaxed retry shipped. Some relaxed retries landed
+# on that same failover path and failed there with "does not support
+# non-default temperature" instead. So that upstream applies Opus 5.5's rules
+# strictly, while the main path drops whatever it does not support. See the
+# temperature note in `_request_body`.
 THINKING_REJECTED_MARKERS = ("budget_tokens", "thinking.type=adaptive")
 
 # The written review is the point of the log, so it gets a larger cap than a
@@ -769,9 +775,16 @@ class ReviewAgent:
             "messages": _sanitize(messages),
             "tools": tk.SCHEMAS,
             "tool_choice": tool_choice,
-            "temperature": 0.3,
             "max_tokens": self._cfg.llm_max_tokens,
         }
+        claude = "claude" in self._cfg.llm_model.lower()
+        # Opus 5.5 rejects any non-default temperature ("does not support
+        # non-default temperature"). The router's main path dropped the field
+        # without saying so, which is why 0.3 looked fine. Its failover path
+        # forwards the field, and on 12-23 that killed every review whose
+        # relaxed retry landed there. Other models keep 0.3.
+        if not claude:
+            body["temperature"] = 0.3
         # The router runs Claude at its maximum thinking budget unless told
         # otherwise, and honours only `reasoning_effort`. Measured on 12-17: a
         # 300-word answer from opus took 23.7 s, all 3000 tokens spent thinking
@@ -788,7 +801,7 @@ class ReviewAgent:
         # it changes nothing: probed 12-23, `adaptive` with and without
         # `reasoning_effort` both answer 200. GPT models are left alone because
         # `thinking` is not a parameter there.
-        if "claude" in self._cfg.llm_model.lower():
+        if claude:
             body["thinking"] = {"type": "adaptive"}
         return body
 

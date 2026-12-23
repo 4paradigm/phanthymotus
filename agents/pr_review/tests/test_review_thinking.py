@@ -69,12 +69,15 @@ def test_claude_requests_carry_adaptive_thinking_and_effort():
     assert bodies[0]["thinking"] == {"type": "adaptive"}
     assert bodies[0]["reasoning_effort"] == "medium"
     assert "budget_tokens" not in json.dumps(bodies[0])
+    # Opus 5.5 rejects any non-default temperature on the failover path.
+    assert "temperature" not in bodies[0]
 
 
 def test_non_claude_models_get_no_thinking_field():
     bodies, _ = run(make_agent("gpt-5.6-terra"), [(200, json.dumps(OK))])
     assert "thinking" not in bodies[0]
     assert bodies[0]["reasoning_effort"] == "medium"
+    assert bodies[0]["temperature"] == 0.3
 
 
 def test_thinking_rejection_retries_once_without_reasoning_effort():
@@ -85,6 +88,7 @@ def test_thinking_rejection_retries_once_without_reasoning_effort():
     assert "reasoning_effort" in bodies[0]
     assert "reasoning_effort" not in bodies[1]
     assert bodies[1]["thinking"] == {"type": "adaptive"}
+    assert "temperature" not in bodies[1]
 
 
 def test_thinking_rejection_twice_surfaces_the_error():
