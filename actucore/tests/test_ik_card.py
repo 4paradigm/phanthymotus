@@ -832,7 +832,7 @@ def test_move_joints_and_get_pose_degrees_and_dual_arm_sync():
             "max_velocity": [1.0] * 6,
             "max_delta_per_step": [1.0 / 30.0] * 6,
         },
-        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0},
+        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0, "watchdog_ms": 250, "max_obs_age_ms": 300},
         "frame": "base_link",
         "groups": [
             {"name": "arm_l", "offset": 0, "count": 3, "unit": "rad"},
@@ -1013,7 +1013,7 @@ def test_speed_scale_and_multi_arm_move_to_elbow_pose():
             "max_velocity": [1.0] * 8,
             "max_delta_per_step": [1.0 / 30.0] * 8,
         },
-        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0},
+        "rate": {"expected_hz": 30.0, "min_hz": 10.0, "max_hz": 100.0, "watchdog_ms": 250, "max_obs_age_ms": 300},
         "frame": "base_link",
         "groups": [
             {"name": "arm_l", "offset": 0, "count": 4, "unit": "rad"},
@@ -1055,7 +1055,7 @@ def test_collision_escape_from_step0_margin_allowed_while_deeper_blocked():
     })["state"] == "running"
     # 人工模拟第 0 步已处于 -4mm 安全余量内：远离方向应放行逃逸，继续顶入方向仍拒收
     class _FakeChecker:
-        def check(self, jmap):
+        def check(self, jmap, active_joints=None):
             q1 = jmap.get("j1", 0.0)
             # q1 == 0 时余量 -0.004m，q1 > 0 远离，q1 < 0 加深穿透
             clear = -0.004 + 0.1 * q1
@@ -1257,7 +1257,7 @@ def test_multi_arm_collision_checks_every_frame_without_striding():
     visited = []
 
     class _PinpointChecker:
-        def check(self, jmap):
+        def check(self, jmap, active_joints=None):
             step = int(round(jmap["j1"] * 1000))
             visited.append(step)
             if step == 73:
@@ -1447,7 +1447,7 @@ def test_single_arm_precheck_aligns_with_other_in_flight_arm_queue():
     card._queue_indices["arm_r"] = 0
 
     class _MidFlightOverlapChecker:
-        def check(self, jmap):
+        def check(self, jmap, active_joints=None):
             if abs(jmap.get("r1", 0.0) - 0.5) < 1e-6 and jmap.get("l1", 0.0) > 0.05:
                 return types.SimpleNamespace(colliding=True, min_clearance_m=-0.02, reason="与在途右臂中段互碰")
             return types.SimpleNamespace(colliding=False, min_clearance_m=0.08, reason="")
@@ -1624,10 +1624,16 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     assert loop_res["ok"] is True, loop_res
     assert loop_res.get("looping") is True
     assert "action_id" not in loop_res
-    # 验证单周期在关节空间首尾严格闭合，且跨多圈无速度跳变
+    # 验证单周期在关节空间首尾严格闭合，且跨多圈无速度跳变（刷新实测时间戳以防慢速仿真容器超时）
     loop_t = next(iter(card._loop_trajs.values()))
     assert loop_t[0] == pytest.approx(loop_t[-1], abs=1e-9)
-    emitted = [card.next_command() for _ in range(150)]
+    emitted = []
+    for k in range(150):
+        if k % 20 == 0:
+            card._on_json_input(types.SimpleNamespace(data=json.dumps({
+                "names": ARM_JOINTS, "positions": q0, "stamp_ms": _now_ms(),
+            })))
+        emitted.append(card.next_command())
     assert all(c is not None for c in emitted)
     max_step_allowed = 0.05 + 1e-6  # _single_arm_descriptor max_delta_per_step=0.05
     for prev_c, cur_c in zip(emitted[:-1], emitted[1:]):
@@ -1652,7 +1658,13 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     assert uni_loop[0] == pytest.approx(uni_loop[-1], abs=1e-9)
     seam_step = max(abs(a - b) for a, b in zip(uni_loop[1], uni_loop[0]))
     assert 1e-4 < seam_step <= max_step_allowed
-    emitted2 = [card.next_command() for _ in range(150)]
+    emitted2 = []
+    for k in range(150):
+        if k % 20 == 0:
+            card._on_json_input(types.SimpleNamespace(data=json.dumps({
+                "names": ARM_JOINTS, "positions": q0, "stamp_ms": _now_ms(),
+            })))
+        emitted2.append(card.next_command())
     assert all(c is not None for c in emitted2)
     for prev_c, cur_c in zip(emitted2[:-1], emitted2[1:]):
         step = max(abs(a - b) for a, b in zip(cur_c["values"], prev_c["values"]))
@@ -1721,4 +1733,11 @@ def test_review_hardening_resource_selection_config_and_box_envelope():
     caps = _collision_primitives(link_el, "torso")
     assert len(caps) == 1
     assert caps[0].radius == pytest.approx(0.5 * math.hypot(0.2, 0.2), abs=1e-6)
+
+    # 5. start 阶段拒绝缺少 rate.max_obs_age_ms 与 rate.watchdog_ms 的 descriptor
+    bad_desc = _single_arm_descriptor(30.0)
+    bad_desc["rate"] = {"expected_hz": 30.0, "max_hz": 50.0}
+    bad_card = _make_card()
+    bad_start = bad_card.dispatch("ik", {"action": "start", "control_interface": bad_desc})
+    assert bad_start.get("ok") is False and "max_obs_age_ms" in bad_start.get("error", "")
 

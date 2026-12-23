@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 
-from .collision import SelfCollisionChecker
 from .solver import (
     IKSolver,
     KinematicsError,
@@ -90,7 +89,6 @@ class _IKPlanningMixin:
         checker = self._collision_checker
         if checker is None:
             return True, math.inf, ""
-        use_active = active_joints is not None and isinstance(checker, SelfCollisionChecker)
         min_clear = math.inf
         start_clear: float | None = None
         escaped = False
@@ -119,7 +117,7 @@ class _IKPlanningMixin:
                     cum_dq = sum(abs(jmap.get(jn, 0.0) - last_checked_jmap.get(jn, 0.0)) for jn in jmap)
                 if cum_dq * reach_bound < (last_checked_clear - 0.04):
                     continue
-            res = checker.check(jmap, active_joints=active_joints) if use_active else checker.check(jmap)
+            res = checker.check(jmap, active_joints=active_joints)
             last_checked_jmap = jmap
             last_checked_clear = res.min_clearance_m
             c = res.min_clearance_m

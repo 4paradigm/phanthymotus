@@ -470,6 +470,12 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
         if problems:
             return self._error("与下游动作空间不匹配：" + "；".join(problems))
 
+        rate_desc = descriptor.get("rate") or {}
+        if int(rate_desc.get("max_obs_age_ms") or rate_desc.get("watchdog_ms") or 0) <= 0:
+            return self._error(
+                "下游 descriptor.rate 必须声明正数的 max_obs_age_ms 或 watchdog_ms，拒绝启动"
+            )
+
         # 3. 校验输入话题（禁止相对路径）
         topics, topic_err = _collect_input_topics(args)
         if topic_err:
@@ -894,6 +900,8 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
             return self._error(err or "求解器未初始化")
         explicit_joints = args.get("joints")
         at_stamp_ms = args.get("at_stamp_ms")
+        if explicit_joints is not None and at_stamp_ms is not None:
+            return self._error("joints 与 at_stamp_ms 不能同时传入（离线正解请只传 joints，历史插值请只传 at_stamp_ms）")
         if explicit_joints is None and at_stamp_ms is not None:
             try:
                 query_ms = int(at_stamp_ms)

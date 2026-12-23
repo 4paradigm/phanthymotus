@@ -11,7 +11,6 @@ import uuid
 
 from ..acp import post_acp
 from ..control_stream import build as build_message
-from .collision import SelfCollisionChecker
 from .solver import KinematicsError, validate_pose
 
 log = logging.getLogger(__name__)
@@ -497,11 +496,7 @@ class _IKRuntimeMixin:
                 return None
             if self._collision_checker is not None:
                 jmap = self._build_joint_map(self._default_arm, solved, solver=self._solver)
-                col = (
-                    self._collision_checker.check(jmap, active_joints=self._solver.joint_names)
-                    if isinstance(self._collision_checker, SelfCollisionChecker)
-                    else self._collision_checker.check(jmap)
-                )
+                col = self._collision_checker.check(jmap, active_joints=self._solver.joint_names)
                 if col.colliding:
                     with self._lock:
                         self._reject_count += 1
