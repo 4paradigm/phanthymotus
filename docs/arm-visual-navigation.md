@@ -1,6 +1,6 @@
 # 机械臂 3D 视觉抵近与对准（`armnavi`）
 
-> 状态：核心实现与离线 9 场景闭环仿真已完成；在 Tianyi 2.0 真机 (`10.100.129.72`) 上已完成深度桌面检测、URDF/FK、`torso_mount` 与 `arm_servo` 454 帧流控验证；**完整 `pick`（`approach → prepare_grasp → align_and_insert → grasp → retreat`）实体机械臂抓握录屏/日志尚待补录（合并前必补项）**。
+> 状态：核心实现与离线 9 场景闭环仿真已完成；在 Tianyi 2.0 真机 (`10.100.129.72`) 上已于 `2026-12-23 11:42:25–11:43:08 CST`（镜像 `actucore:release.261223.38f641f` + `tianyi2.0:release.261223.421c53c`）完成实体机械臂完整 `approach → prepare_grasp → align_and_insert → grasp → retreat` 全链路运动验证（耗时 43 s，`ik` 输出 1225 帧、`reject_count=2`、`safety_blocked=0`、`approach` 到达误差 `14.6 mm / 1.7°`、抓握点高度 Z 误差 `0.4 mm`，无电机报错与肘部反折）；针对该轮实测发现的 Inspire 手掌心虎口偏移，已在 `phanthymotus-driver#1013`（`5d0dca3`）完成 `-5.0 cm` 虎口 TCP 校准，最终完整夹起物体抬升录屏/日志将在该版复测后补录。
 
 本文档描述 ActuCore 中通用的机械臂视觉伺服卡片 `armnavi`、末端执行器声明契约 `motus.eef_profile/1`，以及它与通用逆解卡片 `ik`（PR #544）、机械臂 `servo` 卡片和独立手/夹爪驱动之间的分工边界。
 

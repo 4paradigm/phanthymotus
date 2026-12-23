@@ -1137,26 +1137,35 @@ async def _do_start_project_impl():
         return standalone_info_cache[target_cid]
 
     def _might_declare_eef_profile(target_card: dict) -> bool:
-        """Return False when the registered tool schema proves a standalone card
-        is a non-actuator without `control/grasp`/`state/grasp` ports (e.g. `tts`,
-        `asr`, `remote_message`), avoiding unnecessary `info()` fan-out at start."""
+        """Return True only for cards that could plausibly declare `motus.eef_profile/1`:
+        1. Any card declaring `control/grasp` or `state/grasp` ports;
+        2. Actuator cards whose name indicates an end-effector/hand/gripper/suction device
+           (excluding continuous arm/base/head servos and unrelated actuators such as
+           `arm`, `head`, `chassis`, `tts`, `arm_servo`, `loco_servo`).
+        When tool metadata is unavailable (unregistered/mocked MCP), falls back to True."""
         mcp_id = target_card.get('mcpId') or ''
-        tool_name = target_card.get('toolName') or ''
+        tool_name = str(target_card.get('toolName') or '')
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != mcp_id:
                 continue
             for tool in mcp.get('tools') or []:
                 if not isinstance(tool, dict) or tool.get('name') != tool_name:
                     continue
-                if tool.get('type') == 'actuator':
-                    return True
                 ports = list(tool.get('topic_in') or []) + list(tool.get('topic_out') or [])
-                if any(
-                    isinstance(p, dict) and str(p.get('format') or '') in ('control/grasp', 'state/grasp')
-                    for p in ports
-                ):
+                port_fmts = {
+                    str(p.get('format') or '') for p in ports if isinstance(p, dict)
+                }
+                if 'control/grasp' in port_fmts or 'state/grasp' in port_fmts:
                     return True
-                return False
+                if tool.get('type') != 'actuator':
+                    return False
+                if port_fmts & {'control/joint', 'control/twist', 'control/eef'}:
+                    return False
+                low_name = tool_name.lower()
+                return any(
+                    tok in low_name
+                    for tok in ('eef', 'grasp', 'hand', 'gripper', 'suction', 'claw', 'finger')
+                )
         # Tool metadata unavailable (e.g. unregistered/mocked MCP): probe conservatively.
         return True
 

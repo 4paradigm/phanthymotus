@@ -1300,6 +1300,20 @@ def step(
 
     # ── Mode 2: ALIGN_AND_INSERT (fine TCP offset + axial insert along +Z_tcp) ──
     if state.mode == MODE_ALIGN_INSERT:
+        if config.table_z_floor_unconfigured:
+            if not config.auto_table_avoidance:
+                state.failed_reason = (
+                    "上身/非地面坐标系未配置桌面高度 min_table_z_m，且已关闭深度自动桌面检测，"
+                    "无防撞桌保护，拒绝执行精对准插入"
+                )
+                state.phase = FAILED
+                return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+            if scene is None or scene.table is None:
+                return Decision(
+                    flange_pose=None,
+                    status=BLIND,
+                    reason="未配置固定桌面高度且当前无有效深度桌面估计，静默保持以防撞桌",
+                )
         # Optional one-shot lateral visual refinement before computing final insert pose
         # (only when fresh confirmed target exists; blind-zone absence gracefully skips refinement).
         if state.goal_tcp_pose is None:
@@ -1361,6 +1375,25 @@ def step(
         )
         state.phase = FAILED
         return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+
+    # Fail closed on non-ground frames (e.g. torso_link) without explicit min_table_z_m
+    # whenever auto_table_avoidance has not yet detected a valid tabletop plane in this session.
+    if config.table_z_floor_unconfigured and config.auto_table_avoidance and (
+        scene is None or scene.table is None
+    ):
+        state.acquiring_for_s += dt
+        if state.acquiring_for_s >= config.acquire_timeout_s:
+            state.failed_reason = (
+                f"上身/非地面坐标系未显式配置桌面高度 min_table_z_m，且在 {config.acquire_timeout_s:g} s 内"
+                "未能通过深度图检测到有效桌面平面，无防撞桌保护，拒绝抵近（请确认桌面在深度视野内或配置 min_table_z_m）"
+            )
+            state.phase = FAILED
+            return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+        return Decision(
+            flange_pose=None,
+            status=BLIND,
+            reason="未配置固定桌面高度且深度图尚未检测到有效桌面平面，静默等待桌面估计",
+        )
 
     if candidates_3d is None:
         return Decision(

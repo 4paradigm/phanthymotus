@@ -742,9 +742,11 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
         monkeypatch.setitem(sys.modules, name, mod)
 
     old_services = config.main.get('services')
+    HEAD = 'card-head'
     config.main['services'] = {
         'mcp': [
             {'id': 'mcp-tts', 'tools': [{'name': 'tts', 'type': 'processor', 'topic_in': [], 'topic_out': []}]},
+            {'id': 'mcp-head', 'tools': [{'name': 'head', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
             {'id': 'mcp-eef_grasp', 'tools': [{'name': 'eef_grasp', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
         ]
     }
@@ -755,6 +757,7 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
                 _card(IK, 'ik'),
                 _card(SERVO, 'arm_servo'),
                 _card(HAND, 'eef_grasp'),
+                _card(HEAD, 'head'),
                 _card(TTS, 'tts'),
             ],
             'connections': [
@@ -766,9 +769,10 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
         }
         ok = asyncio.run(config_api._do_start_project())
         assert ok is True
-        # TTS was NOT probed before its own start (only info'd if started, never probed during IK/ARMNAVI)
+        # Non-hand actuators (`head`) and processors (`tts`) are NOT probed during eef_profile discovery
         assert HAND in probed
         assert probed.count(TTS) <= 1
+        assert probed.count(HEAD) <= 1
     finally:
         if old_services is None:
             config.main.pop('services', None)

@@ -1771,6 +1771,11 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
 
     # repeat=-1 + ping_pong=True 无限往返循环（不返回阻塞 action_id），并由 stop_motion 干净停止
     card.dispatch("ik", {"action": "stop_motion"})
+    # Refresh joint-state observation before the emit loop so slow CI runners never trip
+    # the 300 ms max_obs_age_ms fail-closed guard after the preceding sequence plans.
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q0, "stamp_ms": _now_ms(),
+    })))
     loop_res = card.dispatch("ik", {
         "action": "execute_sequence",
         "poses": pts,
@@ -1781,8 +1786,14 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     assert loop_res["ok"] is True, loop_res
     assert loop_res.get("looping") is True
     assert "action_id" not in loop_res
-    # 连续消费超过 3 个周期仍不断流
-    emitted = [card.next_command() for _ in range(120)]
+    # 连续消费超过 3 个周期仍不断流（每 40 帧刷新一次关节状态观测，模拟实时反馈流）
+    emitted = []
+    for idx in range(120):
+        if idx % 40 == 0:
+            card._on_json_input(types.SimpleNamespace(data=json.dumps({
+                "names": ARM_JOINTS, "positions": q0, "stamp_ms": _now_ms(),
+            })))
+        emitted.append(card.next_command())
     assert all(c is not None for c in emitted)
     # stop_motion 立即停止循环且不依赖 interrupt
     stop_res = card.dispatch("ik", {"action": "stop_motion"})

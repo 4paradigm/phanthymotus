@@ -781,4 +781,78 @@ def test_auto_approach_mode_hysteresis_and_handoff_metadata():
     assert dec.handoff["object_geometry"]["lying_flat"] is True
 
 
+def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
+    """On a non-ground frame (`torso_link`) without explicit `min_table_z_m`, `armnavi` must
+    fail closed (BLIND -> FAILED) whenever `auto_table_avoidance=True` has no detected tabletop,
+    and resume immediately once a valid tabletop plane is present."""
+    from plugins.armnavi.scene import SceneSnapshot, TableSurface
+
+    prof = Prof.PRESETS["dexterous_hand"]
+    cfg = P.Config(acquire_timeout_s=0.15, confirm_hits=1, confirm_window=1)
+    P.adopt_descriptor(cfg, {
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.5, -0.7, -0.6, -1, -1, -1, -1],
+            "upper": [0.9, 0.7, 0.6, 1, 1, 1, 1],
+        },
+    })
+    assert cfg.table_z_floor_unconfigured is True
+    assert cfg.auto_table_avoidance is True
+
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    obs = Observation3D(position_base=np.array([0.48, 0.15, -0.25]), depth_m=0.7, extent_m=(0.065, 0.20), confidence=0.9)
+    live_flange = (0.20, 0.15, -0.20, 0.0, 0.0, 0.0, 1.0)
+
+    # 1. No scene / no tabletop detected -> MUST NOT emit motion (holds BLIND, then FAILED on timeout)
+    dec1 = P.step(
+        candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg, state=st, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=None),
+    )
+    assert dec1.flange_pose is None and dec1.status == P.BLIND
+
+    dec2 = P.step(
+        candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg, state=st, dt=0.12, scene=SceneSnapshot(frame="torso_link", table=None),
+    )
+    assert dec2.flange_pose is None and dec2.status == P.FAILED
+    assert "桌面" in dec2.reason
+
+    # 2. Fresh state WITH detected tabletop proceeds normally
+    st_ok = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+    )
+    tbl = TableSurface(z_m=-0.42, front_x_m=0.35, back_x_m=0.90, min_y_m=-0.5, max_y_m=0.5, inliers=200, confidence=1.0)
+    dec_ok = P.step(
+        candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg, state=st_ok, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=tbl),
+    )
+    assert dec_ok.flange_pose is not None
+    assert dec_ok.status in (P.APPROACHING, P.TRANSIT)
+
+    # 3. MODE_ALIGN_INSERT without a tabletop also fails closed in BLIND
+    st_ins = P.State(
+        mode=P.MODE_ALIGN_INSERT,
+        target="bottle",
+        frame="torso_link",
+        profile=prof,
+        insert_depth_m=0.10,
+    )
+    dec_ins = P.step(
+        candidates_3d=[], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg, state=st_ins, dt=0.05, scene=None,
+    )
+    assert dec_ins.flange_pose is None and dec_ins.status == P.BLIND
+
+
+
 

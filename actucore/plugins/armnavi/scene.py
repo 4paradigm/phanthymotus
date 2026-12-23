@@ -1,7 +1,7 @@
 """Lightweight depth-based tabletop & obstacle perception for `armnavi` (ROS-free).
 
-Runs purely on NumPy in ~1–2 ms per depth frame (suitable for 5–8 Hz updates on
-Jetson ARM CPUs without blocking the 15 Hz control loop):
+Runs purely on NumPy (~2–10 ms per depth frame on ARM/x86 CPUs without blocking
+the 15 Hz control loop):
 1. Strided back-projection of the aligned depth image into the robot control frame
    using live `Intrinsics` + `Extrinsics` (including dynamic head mounts).
 2. Self-arm filtering: removes depth points near the robot's own shoulder-to-flange
@@ -125,7 +125,7 @@ class SceneEstimator:
         table_bin_m: float = 0.025,
         table_band_m: float = 0.030,
         min_table_inliers: int = 35,
-        table_ttl_s: float = 5.0,
+        table_ttl_s: float = 15.0,
         obstacle_voxel_m: float = 0.05,
         min_voxel_points: int = 2,
         obstacle_ttl_s: float = 2.5,
@@ -370,13 +370,22 @@ class SceneEstimator:
             obs_pts = pts[mask]
             if obs_pts.shape[0] >= self._min_voxel_points:
                 v = self._obstacle_voxel_m
-                grid = np.floor(obs_pts / v).astype(np.int32)
-                uniq, inv, counts = np.unique(grid, axis=0, return_inverse=True, return_counts=True)
+                grid = np.floor(obs_pts / v).astype(np.int64)
+                # Pack 3D integer voxel indices into 1D int64 keys for fast 1D np.unique
+                # (~5-10x faster than 2D row-view np.unique(grid, axis=0) on ARM/CI).
+                bias = 1 << 19
+                keys = (
+                    ((grid[:, 0] + bias) << 40)
+                    | ((grid[:, 1] + bias) << 20)
+                    | (grid[:, 2] + bias)
+                )
+                uniq_keys, first_idx, counts = np.unique(
+                    keys, return_index=True, return_counts=True
+                )
                 keep = counts >= self._min_voxel_points
                 if np.any(keep):
-                    # Compute exact centroid of kept voxels
-                    kept_idx = np.nonzero(keep)[0]
-                    voxel_centers = (uniq[kept_idx].astype(np.float64) + 0.5) * v
+                    kept_grid = grid[first_idx[keep]]
+                    voxel_centers = (kept_grid.astype(np.float64) + 0.5) * v
                     # Greedy merge of adjacent voxels (dist <= 2.2 * v) into compact spheres
                     clusters: list[tuple[np.ndarray, float, int]] = []
                     merge_d = v * 2.2
