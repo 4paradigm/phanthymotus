@@ -453,6 +453,13 @@ class SavedNavigationNode(Node):
                         on_info=self._on_native_info,
                     )
                     if native_loc.start(stop_event=self._stop_event):
+                        geo_tracker = None
+                        try:
+                            from .pointcloud_slam_navigation import LocalGeometryTracker
+                            geo_tracker = LocalGeometryTracker(database)
+                        except Exception:
+                            geo_tracker = None
+                        last_geo_try = 0.0
                         generation = self._generation
                         while True:
                             with self._condition:
@@ -463,6 +470,7 @@ class SavedNavigationNode(Node):
                                 now_mono = time.monotonic()
                                 rgb_bytes = (self._latest_rgb[1] if (self._latest_rgb is not None
                                              and now_mono - self._latest_rgb[0] <= 1.5) else None)
+                                anchor_snap = self._anchor
                             epoch, stamp, points, matrix, odom, received, _, _ = item
                             if generation != epoch:
                                 native_loc.reset_odom_cache()
@@ -471,6 +479,33 @@ class SavedNavigationNode(Node):
                                 raise RuntimeError('native RTAB-Map localizer exited unexpectedly')
                             native_loc.submit(stamp, points, matrix, odom,
                                               received_mono=received, rgb_bytes=rgb_bytes)
+                            if (geo_tracker is not None and anchor_snap is not None
+                                    and now_mono - anchor_snap[3] >= 4.0
+                                    and now_mono - last_geo_try >= 1.0):
+                                last_geo_try = now_mono
+                                try:
+                                    delta_odom = np.linalg.solve(anchor_snap[2], odom)
+                                    guess = anchor_snap[1] @ delta_odom
+                                    body_pts = points @ matrix[:3, :3].T + matrix[:3, 3]
+                                    geo = geo_tracker.track(body_pts, guess)
+                                except Exception:
+                                    geo = None
+                                if geo is not None:
+                                    with self._condition:
+                                        if (not self._inactive() and epoch == self._generation
+                                                and self._anchor is not None):
+                                            shift = float(np.linalg.norm(
+                                                geo['pose'][:2, 3] - guess[:2, 3]))
+                                            self._anchor = (stamp, geo['pose'], odom, received)
+                                            self._last_localized_pose = (time.monotonic(), geo['pose'].copy())
+                                            self._last_localized_anchor = (
+                                                stamp, geo['pose'].copy(), odom.copy(), time.monotonic())
+                                            self._publish_current()
+                                            if shift >= 0.08:
+                                                log.info(
+                                                    '[saved_nav] local 3D geometry bridge corrected pose by '
+                                                    '%.2fm (inlier=%.2f med=%.3fm)',
+                                                    shift, geo['inlier_fraction'], geo['median_error'])
                     else:
                         return
                 except Exception as exc:

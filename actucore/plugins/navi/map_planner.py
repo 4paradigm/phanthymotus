@@ -854,25 +854,15 @@ class NavigationMap:
         return self._simplify_polyline(world_pts, max(0.15, 1.5 * self.resolution))
 
     def plan_reference(self, start, goal, start_yaw=None):
-        """Plan a global reference trajectory, falling back to soft-cost guidance.
+        """Plan a soft-cost global reference trajectory without hard-wall detours.
 
-        Returns `(path, used_soft_fallback)`. Prefers strict static-map clearance
-        when available, then widens to a 1.5 m escape entry, and finally uses
-        soft-cost A* so stale static obstacles or narrow doorways never hard-abort
-        navigation that live sensors can safely execute.
+        Returns `(path, used_soft_fallback)`. Uses soft-cost A* directly so real
+        walls remain high-cost guides while stale static specks or temporary
+        obstacles never force giant zigzag detours or sideways escape jumps.
         """
-        heading = None if start_yaw is None else _number(start_yaw) - self._yaw
-        try:
-            return self.plan(start, goal, start_yaw=start_yaw), False
-        except ValueError:
-            pass
-        escaped = self.find_escape_entry(start, goal, max_escape_m=1.5, heading=heading)
-        if escaped is not None:
-            entry, path = escaped
-            if math.hypot(entry[0] - start[0], entry[1] - start[1]) > 1e-3:
-                return [tuple(start)] + list(path), True
-            return list(path), True
-        return self._plan_soft(start, goal), True
+        path = self._plan_soft(start, goal)
+        used_soft = not self.has_margin(start, 0.0)
+        return path, used_soft
 
     def lookahead_geometric(self, position, path, index, distance_m):
         """Pure-Pursuit geometric lookahead along `path` without static-map veto.

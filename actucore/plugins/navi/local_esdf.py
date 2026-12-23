@@ -129,6 +129,63 @@ class LocalEsdf:
             clr = np.minimum(clr, _sample(xs - dx, ys - dy))
         return clr
 
+    def _sample_points(self, pts: list[tuple[float, float]]) -> np.ndarray:
+        arr = np.asarray(pts, dtype=np.float64)
+        gx = np.floor(arr[:, 0] / _RES_M + _HALF).astype(np.int32)
+        gy = np.floor(arr[:, 1] / _RES_M + _HALF).astype(np.int32)
+        in_g = (gx >= 0) & (gx < _GRID_N) & (gy >= 0) & (gy < _GRID_N)
+        return np.where(in_g, self._esdf[np.clip(gy, 0, _GRID_N - 1), np.clip(gx, 0, _GRID_N - 1)], _MAX_DIST_M)
+
+    def corridor_obstacle_near(
+        self,
+        half_width_m: float,
+        lookahead_m: float = 1.25,
+        margin_m: float = 0.28,
+    ) -> bool:
+        """Return True only if an obstacle encroaches on the forward driving lane."""
+        xs = np.linspace(0.35, lookahead_m, 10)
+        half_lane = float(half_width_m) + float(margin_m)
+        ys = np.linspace(-half_lane, half_lane, 11)
+        xx, yy = np.meshgrid(xs, ys)
+        gx = np.floor(xx / _RES_M + _HALF).astype(np.int32)
+        gy = np.floor(yy / _RES_M + _HALF).astype(np.int32)
+        in_g = (gx >= 0) & (gx < _GRID_N) & (gy >= 0) & (gy < _GRID_N)
+        vals = np.where(in_g, self._esdf[np.clip(gy, 0, _GRID_N - 1), np.clip(gx, 0, _GRID_N - 1)], _MAX_DIST_M)
+        return bool(float(vals.min()) < float(half_width_m) + 0.12)
+
+    def turn_side_blocked_ahead_clear(
+        self,
+        yaw_err_rad: float,
+        radius_m: float,
+        safety_margin_m: float = 0.08,
+    ) -> bool:
+        """Guard against premature corner turns caused by longitudinal odom drift.
+
+        Returns True when the reference path requests a sharp turn (>= 25 deg),
+        straight ahead is genuinely open, and the desired turn side is still a
+        solid wall (the real corner has not opened yet).
+        """
+        if abs(yaw_err_rad) < math.radians(25):
+            return False
+        fwd = self._sample_points([(x, 0.0) for x in (0.30, 0.55, 0.80, 1.00)])
+        if float(fwd.min()) < float(radius_m) + float(safety_margin_m) + 0.15:
+            return False
+        side = 1.0 if yaw_err_rad > 0.0 else -1.0
+        sy = side * (float(radius_m) + 0.35)
+        wall = self._sample_points([(x, sy) for x in (0.15, 0.45, 0.75)])
+        return bool(float(wall.min()) < float(radius_m) + float(safety_margin_m) + 0.20)
+
+    def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08) -> float | None:
+        """Return +1.0 (left) or -1.0 (right) for the clearer side when front is blocked."""
+        left_pts = [(x, y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
+        right_pts = [(x, -y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
+        left_clr = float(np.mean(self._sample_points(left_pts)))
+        right_clr = float(np.mean(self._sample_points(right_pts)))
+        min_req = float(radius_m) + float(safety_margin_m)
+        if max(left_clr, right_clr) < min_req:
+            return None
+        return 1.0 if left_clr >= right_clr else -1.0
+
     def mppi_step(
         self,
         goal_dist_m: float,
@@ -166,7 +223,7 @@ class LocalEsdf:
             min_vx = vx_max
         min_req = float(radius_m + safety_margin_m)
         disc_offset = max(0.0, float(half_length_m) - float(radius_m)) if half_length_m is not None else 0.0
-        soft_margin = min_req + 0.55
+        soft_margin = min_req + 0.25
         # Scale rollout step so the horizon spans at least ~1.1 m at nominal speed
         # (prevents slow straight rollouts from stopping short of a 0.7-1.0 m obstacle).
         eff_dt = max(float(dt), min(0.22, 1.15 / (max(vx_max, 0.20) * H)))
@@ -191,7 +248,7 @@ class LocalEsdf:
         # Temporally smooth noise along horizon (1-pole IIR) for physically smooth curves.
         for t in range(1, H):
             noise[:, t, :] = 0.65 * noise[:, t - 1, :] + 0.76 * noise[:, t, :]
-        U_rand = u_nom[None, :, :] + noise * np.array([0.35 * vx_max, 0.55 * max(wz_max, 0.2)])[None, None, :]
+        U_rand = u_nom[None, :, :] + noise * np.array([0.22 * vx_max, 0.32 * max(wz_max, 0.2)])[None, None, :]
 
         seed_wzs = np.linspace(-wz_max, wz_max, n_seeds, dtype=np.float64)
         U_seed = np.empty((n_seeds, H, 2), dtype=np.float64)

@@ -418,7 +418,7 @@ def test_stop_navigation_during_recovery_search_retires_route(place_card, monkey
 
     entered, release = threading.Event(), threading.Event()
     workers = []
-    plan = plugin.NavigationMap.plan
+    plan = plugin.NavigationMap.plan_reference
 
     def wait_to_plan(grid, *args, **kwargs):
         workers.append(threading.current_thread())
@@ -426,7 +426,7 @@ def test_stop_navigation_during_recovery_search_retires_route(place_card, monkey
         assert release.wait(2)
         return plan(grid, *args, **kwargs)
 
-    monkeypatch.setattr(plugin.NavigationMap, "plan", wait_to_plan)
+    monkeypatch.setattr(plugin.NavigationMap, "plan_reference", wait_to_plan)
     s.card._tick()
     try:
         assert entered.wait(1)

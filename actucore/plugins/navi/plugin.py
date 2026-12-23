@@ -1557,7 +1557,7 @@ class NaviPlugin:
                                            distance_m=distance, bearing=0.)
             rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
             pivot_wz = math.copysign(rate, yaw_diff)
-            pivot_ok = clear((0., 0., pivot_wz))
+            pivot_ok = clear_live((0., 0., pivot_wz))
             if pivot_ok:
                 route.align_s += dt
                 align_twist = [0.] * ACTION_DIM
@@ -1578,7 +1578,7 @@ class NaviPlugin:
         ovx = float(odom.get("vx") or 0.0) if isinstance(odom, dict) else float(self._published_twist[0])
         ovy = float(odom.get("vy") or 0.0) if isinstance(odom, dict) else float(self._published_twist[1])
         owz = float(odom.get("wz") or 0.0) if isinstance(odom, dict) else float(self._published_twist[2])
-        esdf_grid = route.local_esdf.update(
+        route.local_esdf.update(
             decision.place_body_points,
             odom_delta=(ovx * max(0.0, dt), ovy * max(0.0, dt), owz * max(0.0, dt)),
             now_s=now,
@@ -1606,9 +1606,22 @@ class NaviPlugin:
                 and not self._state.reactive.front_blocked
                 and distance > 0.45 and abs(yaw_err) <= math.radians(75)
                 and decision.place_body_points is not None and len(decision.place_body_points) > 0
-                and float(esdf_grid[:, esdf_grid.shape[1] // 2:].min()) < 1.35
+                and route.local_esdf.corridor_obstacle_near(self._config.half_width_m, lookahead_m=1.25)
             )
-            if forward_near_obs or front_brake_avoidable:
+            if (not on_final_leg and distance > 0.60
+                    and abs(yaw_err) > math.radians(25)
+                    and not self._state.reactive.front_blocked
+                    and decision.place_body_points is not None and len(decision.place_body_points) > 0
+                    and route.local_esdf.turn_side_blocked_ahead_clear(
+                        yaw_err, self._config.half_width_m, max(0.08, self._config.clearance_margin_m)
+                    )):
+                glide_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.75, 0.35))
+                if glide_vx > 0.0 and clear_live((glide_vx, 0.0, 0.0)):
+                    decision.values = [0.] * ACTION_DIM
+                    decision.values[0] = glide_vx
+                    decision.status = policy_mod.APPROACHING
+                    decision.reason = "实景转角未开：沿走廊直行待路口开启"
+            elif forward_near_obs or front_brake_avoidable:
                 mppi_vx_max = (
                     min(self._config.vx_max, float(decision.values[0]))
                     if forward_near_obs else self._config.vx_max * 0.55
@@ -1631,6 +1644,18 @@ class NaviPlugin:
                         decision.status = policy_mod.APPROACHING
                         decision.reason = "局部 MPPI 平滑绕障"
                     decision.values[0], decision.values[5] = mppi_cmd[0], mppi_cmd[1]
+                elif (front_brake_avoidable and not decision.static_reverse_candidate
+                      and self._config.wz_max > 0.):
+                    turn_dir = route.local_esdf.open_turn_sign(
+                        self._config.half_width_m, max(0.08, self._config.clearance_margin_m)
+                    )
+                    if turn_dir is not None:
+                        wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
+                        if clear_live((0.0, 0.0, wz_esc)):
+                            decision.values = [0.] * ACTION_DIM
+                            decision.values[5] = wz_esc
+                            decision.status = policy_mod.AVOIDING
+                            decision.reason = "前向受阻：朝实时开阔侧转向脱困"
         if decision.publishes and any(decision.values):
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
@@ -1767,7 +1792,7 @@ class NaviPlugin:
                 fvx = self._config.floor_vx
                 if (fvx > 0. and not self._state.reactive.front_blocked
                         and abs(yaw_err) <= math.radians(25)
-                        and clear((fvx, 0., 0.), onward)):
+                        and clear_live((fvx, 0., 0.))):
                     creep = [0.] * ACTION_DIM
                     creep[0] = fvx
                     decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",

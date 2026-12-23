@@ -1683,6 +1683,89 @@ class SubprocessSavedMapNavigation:
                 proc.wait()
 
 
+class LocalGeometryTracker:
+    """Bounded local 3-DoF point-to-point ICP tracker against the saved map.
+
+    Used as a drift-suppression bridge during native RTAB-Map localization when
+    a single-pass map has no visual overlap (e.g., walking backward along a
+    mapped corridor) for > 4 s. Strictly bounded to a small neighborhood around
+    the odometry-propagated guess so it never hijacks global localization.
+    """
+
+    def __init__(self, database_path):
+        import cv2
+
+        if not hasattr(cv2, 'flann_Index'):
+            raise RuntimeError('cv2.flann_Index unavailable')
+        database = Path(database_path).resolve(strict=True)
+        self._reference, _ = _reference(database)
+        if len(self._reference) < 50:
+            raise ValueError('saved map reference has too few geometric points')
+        self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
+
+    def track(
+        self,
+        body_points,
+        guess_pose,
+        *,
+        max_shift_m: float = 0.65,
+        max_yaw_rad: float = math.radians(15),
+        min_inliers: float = 0.78,
+        max_median_m: float = 0.08,
+    ):
+        scan = _scan(body_points)
+        if len(scan) < 120:
+            return None
+        guess = np.asarray(guess_pose, dtype=float)
+        if guess.shape != (4, 4) or not np.isfinite(guess).all():
+            return None
+        pose = guess.copy()
+        params = dict(checks=32)
+        for _ in range(6):
+            world = (pose[:3, :3] @ scan.T).T + pose[:3, 3]
+            idx, dist_sq = self._tree.knnSearch(world.astype(np.float32), 1, params=params)
+            d2 = dist_sq[:, 0]
+            keep = d2 <= 0.35 ** 2
+            if int(keep.sum()) < max(80, int(0.5 * len(scan))):
+                return None
+            dst_xy = self._reference[idx[keep, 0], :2].astype(np.float64)
+            cur_xy = world[keep, :2].astype(np.float64)
+            mu_src = cur_xy.mean(axis=0)
+            mu_dst = dst_xy.mean(axis=0)
+            cov = (cur_xy - mu_src).T @ (dst_xy - mu_dst)
+            u, _, vt = np.linalg.svd(cov)
+            r = vt.T @ u.T
+            if np.linalg.det(r) < 0:
+                vt[-1, :] *= -1.0
+                r = vt.T @ u.T
+            delta = np.eye(4, dtype=float)
+            delta[:2, :2] = r
+            delta[:2, 3] = mu_dst - r @ mu_src
+            pose = delta @ pose
+        world = (pose[:3, :3] @ scan.T).T + pose[:3, 3]
+        _, dist_sq = self._tree.knnSearch(world.astype(np.float32), 1, params=params)
+        dists = np.sqrt(np.maximum(0.0, dist_sq[:, 0]))
+        inliers = dists <= 0.15
+        inlier_frac = float(inliers.mean())
+        if inlier_frac < min_inliers:
+            return None
+        med_err = float(np.median(dists[inliers]))
+        if med_err > max_median_m:
+            return None
+        shift_m = float(np.hypot(pose[0, 3] - guess[0, 3], pose[1, 3] - guess[1, 3]))
+        yaw_p = math.atan2(pose[1, 0], pose[0, 0])
+        yaw_g = math.atan2(guess[1, 0], guess[0, 0])
+        dyaw = abs(math.atan2(math.sin(yaw_p - yaw_g), math.cos(yaw_p - yaw_g)))
+        if shift_m > max_shift_m or dyaw > max_yaw_rad:
+            return None
+        return {
+            'pose': pose,
+            'inlier_fraction': inlier_frac,
+            'median_error': med_err,
+            'scan_points': len(scan),
+        }
+
+
 if __name__ == '__main__':
     import sys as _sys
     if len(_sys.argv) >= 2:

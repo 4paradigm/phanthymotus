@@ -116,3 +116,49 @@ def test_mppi_three_disc_footprint_rejects_nose_collision_for_elongated_chassis(
         goal_dist_m=2.0, goal_yaw_rad=0.0,
         vx_max=0.35, wz_max=0.50, radius_m=0.25, half_length_m=0.55, safety_margin_m=0.08,
     ) is None
+
+
+def test_corridor_obstacle_near_ignores_side_walls_and_detects_lane_obstacle():
+    esdf = LocalEsdf(decay_s=2.5)
+    # Corridor side walls at y = +-1.1 m along x in [0, 1.5].
+    xs = np.linspace(0.0, 1.4, 20)
+    walls = np.vstack([
+        np.column_stack((xs, np.full_like(xs, 1.1))),
+        np.column_stack((xs, np.full_like(xs, -1.1))),
+    ])
+    esdf.update(walls, now_s=1.0)
+    assert not esdf.corridor_obstacle_near(half_width_m=0.28, lookahead_m=1.25)
+
+    # Now add a real obstacle inside the forward lane at (0.85, 0.10).
+    obs = np.vstack([walls, np.array([[0.85, 0.10]])])
+    esdf.update(obs, now_s=1.2)
+    assert esdf.corridor_obstacle_near(half_width_m=0.28, lookahead_m=1.25)
+
+
+def test_turn_side_blocked_ahead_clear_guards_premature_corner_turn():
+    esdf = LocalEsdf(decay_s=2.5)
+    # Continuous left wall at y = +0.65 m along x in [0, 1.2]; straight ahead is clear.
+    xs = np.linspace(0.0, 1.2, 20)
+    left_wall = np.column_stack((xs, np.full_like(xs, 0.65)))
+    esdf.update(left_wall, now_s=1.0)
+    # Sharp left turn requested (+50 deg) while left wall is solid -> hold straight!
+    assert esdf.turn_side_blocked_ahead_clear(math.radians(50), radius_m=0.28, safety_margin_m=0.08)
+    # Right turn requested (-50 deg) has no wall -> allow turn.
+    assert not esdf.turn_side_blocked_ahead_clear(math.radians(-50), radius_m=0.28, safety_margin_m=0.08)
+    # Small yaw correction (+12 deg) -> never suppressed.
+    assert not esdf.turn_side_blocked_ahead_clear(math.radians(12), radius_m=0.28, safety_margin_m=0.08)
+    # Once corner opens (empty grid) -> allow turn.
+    esdf_open = LocalEsdf(decay_s=2.5)
+    esdf_open.update(None, now_s=1.0)
+    assert not esdf_open.turn_side_blocked_ahead_clear(math.radians(50), radius_m=0.28, safety_margin_m=0.08)
+
+
+def test_open_turn_sign_picks_clearer_side_when_front_blocked():
+    esdf = LocalEsdf(decay_s=2.5)
+    # Obstacle blocking front and right side; left side is open.
+    pts = np.vstack([
+        np.column_stack((np.full(10, 0.45), np.linspace(-0.7, 0.15, 10))),
+        np.column_stack((np.linspace(0.1, 0.5, 8), np.full(8, -0.55))),
+    ])
+    esdf.update(pts, now_s=1.0)
+    assert esdf.open_turn_sign(radius_m=0.28, safety_margin_m=0.08) == 1.0
