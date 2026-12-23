@@ -50,9 +50,9 @@ def test_armnavi_schema_contract_and_fail_closed_perception():
     assert tool["type"] == "processor"
     assert "info" in tool["inputSchema"]["properties"]["action"]["enum"]
     assert "x-hooks" in tool["inputSchema"]
-    # 输入端口必须使用 Motus 画布真实格式
+    # 输入端口必须使用 Motus 画布真实格式（body_mount 外参通过 camera_info 隐式自动发现）
     in_formats = {item["format"] for item in tool["topic_in"]}
-    assert in_formats == {"data/json", "image/depth-zlib", "state/extrinsic"}
+    assert in_formats == {"data/json", "image/depth-zlib"}
     # 无内参/外参/深度时 fail-closed
     res = card.dispatch("armnavi", {"action": "perceive_scene"})
     assert res["ok"] is False
@@ -75,6 +75,7 @@ def test_armnavi_camera_info_and_depth_zlib_compressed_image():
             },
         },
     }]
+    assert card._adopt_camera_info(cam_info) == "/ubuntu/state/camera_head/body_mount"
     st = card.dispatch("armnavi", {
         "action": "start",
         "input_topics": ["/ubuntu/camera_depth", "/vop/det"],

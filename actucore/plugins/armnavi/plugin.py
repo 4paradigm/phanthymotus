@@ -221,11 +221,7 @@ class ArmNaviPlugin:
                 },
                 {
                     "format": "image/depth-zlib",
-                    "desc": "与 RGB 对齐的深度图（接 camera_depth 的 image/depth-zlib，zlib 压缩 uint16 mm）",
-                },
-                {
-                    "format": "state/extrinsic",
-                    "desc": "动态相机外参流（接 camera_head / camera_depth 的 state/extrinsic）",
+                    "desc": "与 RGB 对齐的深度图（接 camera_depth 的 image/depth-zlib，zlib 压缩 uint16 mm）；相机内参 K 与动态 body_mount 外参话题通过 camera_info 隐式自动发现，无需单独连接 state/extrinsic",
                 },
             ],
             "topic_out": [
