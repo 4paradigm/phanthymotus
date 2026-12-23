@@ -557,6 +557,11 @@ class IKSolver:
             [movable_by_name[n].joint_type == "continuous" for n in active_names],
             dtype=bool,
         )
+        # 内缩 1e-5 rad (~0.0006°)，防止 IEEE-754 浮点插值/JSON 序列化产生 1-ULP 越界被下游 ControlSink 拒收；
+        # 活跃集限位屏蔽与 _clamp 共用同一组内缩边界，保证贴限位时自由关节能正常接管收敛。
+        inset = np.where((~self._is_continuous) & ((self._upper_arr - self._lower_arr) > 2e-4), 1e-5, 0.0)
+        self._clamp_lower = self._lower_arr + inset
+        self._clamp_upper = self._upper_arr - inset
         # 默认舒适构型：优先 0 位（截断到限位内），避免非对称限位（如 [-3.14, +0.35]）
         # 的几何中点把肩关节往扭曲角度拉深。
         self._default_nominal = np.array([
@@ -948,8 +953,8 @@ class IKSolver:
             # 活跃集限位屏蔽：若部分关节已顶在限位墙上且仍试图向限位外推，
             # 将其雅可比列置零并由其余自由关节接管，避免 7-DoF 臂在可达点处被锁死在限位墙。
             blocked = (~self._is_continuous) & (
-                ((q <= self._lower_arr + 1e-6) & (dq < -1e-9))
-                | ((q >= self._upper_arr - 1e-6) & (dq > 1e-9))
+                ((q <= self._clamp_lower + 1e-6) & (dq < -1e-9))
+                | ((q >= self._clamp_upper - 1e-6) & (dq > 1e-9))
             )
             if np.any(blocked) and not np.all(blocked):
                 J_eff = J.copy()
@@ -1061,8 +1066,8 @@ class IKSolver:
                 dq = J.T @ np.linalg.solve(A, err)
 
             blocked = (~self._is_continuous) & (
-                ((q <= self._lower_arr + 1e-6) & (dq < -1e-9))
-                | ((q >= self._upper_arr - 1e-6) & (dq > 1e-9))
+                ((q <= self._clamp_lower + 1e-6) & (dq < -1e-9))
+                | ((q >= self._clamp_upper - 1e-6) & (dq > 1e-9))
             )
             if np.any(blocked) and not np.all(blocked):
                 J_eff = J.copy()
@@ -1102,9 +1107,5 @@ class IKSolver:
         out = q.copy()
         bounded = ~self._is_continuous
         if np.any(bounded):
-            # 内缩 1e-5 rad (~0.0006°)，防止 IEEE-754 浮点插值/JSON 序列化产生 1-ULP 越界被下游 ControlSink 拒收
-            lo = self._lower_arr[bounded]
-            hi = self._upper_arr[bounded]
-            margin = np.where((hi - lo) > 2e-4, 1e-5, 0.0)
-            out[bounded] = np.clip(out[bounded], lo + margin, hi - margin)
+            out[bounded] = np.clip(out[bounded], self._clamp_lower[bounded], self._clamp_upper[bounded])
         return out
