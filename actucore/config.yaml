@@ -437,8 +437,9 @@ plugins:
     workspace_z_min_m: null
 
   armnavi:
-    # 通用 3D 视觉操作与闭环跟随卡片（输出 control/eef 接 ik 卡片；默认关闭 fail-closed）
-    enabled: false
+    # 通用 3D 视觉操作与闭环跟随卡片（输出 control/eef 接 ik 卡片）：
+    # 与 vla/navi/ik 一致，enabled: true 仅在画布注册卡片（容器重启保持 idle，需人工连线与实测外参/深度才可工作）。
+    enabled: true
     eef_topic: /actucore/armnavi/eef_cmd
     rate_hz: 20.0
     ttl_ms: 200
