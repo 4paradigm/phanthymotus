@@ -518,7 +518,12 @@ class ArmNaviPlugin:
                         if isinstance(ainfo, dict) and isinstance(ainfo.get("pose"), list) and len(ainfo["pose"]) >= 7:
                             self._eef_poses[str(aname)] = [float(v) for v in ainfo["pose"][:7]]
 
-    def _compute_scene_objects(self) -> tuple[list[Object3D], float | None, str]:
+    def _compute_scene_objects(
+        self,
+        *,
+        compute_table: bool = True,
+        target_labels: set[str] | None = None,
+    ) -> tuple[list[Object3D], float | None, str]:
         now_mono = time.monotonic()
         with self._obs_lock:
             K = list(self._camera_K) if self._camera_K is not None else None
@@ -530,6 +535,7 @@ class ArmNaviPlugin:
             dets = list(self._detections)
             det_ms = self._det_ms
             det_mono = self._det_recv_mono
+            cached_table_z = self._table_z_m
 
         if K is None:
             return [], None, "尚未收到相机内参 K（sensor/camera_info）"
@@ -538,9 +544,12 @@ class ArmNaviPlugin:
         if depth is None or (depth_mono > 0 and (now_mono - depth_mono) > self._obs_timeout_s):
             return [], None, "缺少新鲜对齐深度图（sensor/depth）"
 
-        table_z = estimate_table_z_m(depth, K, ext)
-        with self._obs_lock:
-            self._table_z_m = table_z
+        if compute_table or cached_table_z is None:
+            table_z = estimate_table_z_m(depth, K, ext)
+            with self._obs_lock:
+                self._table_z_m = table_z
+        else:
+            table_z = cached_table_z
 
         if not dets or (det_mono > 0 and (now_mono - det_mono) > self._obs_timeout_s):
             return [], table_z, ""
@@ -553,6 +562,10 @@ class ArmNaviPlugin:
                 continue
             oid = str(det.get("id") or det.get("object_id") or f"obj_{idx}")
             label = str(det.get("label") or det.get("class") or det.get("name") or "object")
+            if target_labels:
+                low_label = label.lower()
+                if not any(t in low_label for t in target_labels):
+                    continue
             score = float(det.get("score") or det.get("confidence") or 1.0)
             obj = deproject_bbox_3d(oid, label, score, bbox, depth, K, ext, stamp_ms=obs_stamp)
             if obj is not None:
@@ -714,7 +727,16 @@ class ArmNaviPlugin:
             if not self._running or not self._follow_tasks:
                 return []
             tasks_snap = {k: dict(v) for k, v in self._follow_tasks.items()}
-        objs, table_z, err = self._compute_scene_objects()
+        # 30 Hz 跟随热路径：仅反投影当前跟踪的目标类别并复用缓存桌面高度，避免阻塞 ROS 2 执行器导致观测过期
+        labels = {
+            str(t.get("label") or "").strip().lower()
+            for t in tasks_snap.values()
+            if not str(t.get("object_id") or "").strip() and str(t.get("label") or "").strip()
+        }
+        objs, table_z, err = self._compute_scene_objects(
+            compute_table=False,
+            target_labels=labels or None,
+        )
         if err or not objs:
             return []
         with self._obs_lock:

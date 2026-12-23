@@ -928,7 +928,11 @@ class StreamTracker:
                     target, seed, extra_joints=extra_joints, q_nominal=self._nominal_q
                 )
                 allow_partial = pos_only and pos_dist <= 1.5
-                if not res_full.converged and not (allow_partial and res_full.position_error_m < pos_dist - 1e-3):
+                if (
+                    not res_full.converged
+                    and not (pos_only and res_full.position_error_m <= 0.015)
+                    and not (allow_partial and res_full.position_error_m < pos_dist - 1e-3)
+                ):
                     return None, (
                         f"在线 IK 未收敛（位置残差 {res_full.position_error_m * 1000:.2f} mm，"
                         f"姿态残差 {res_full.rotation_error_rad:.4f} rad）"

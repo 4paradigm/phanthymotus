@@ -441,6 +441,6 @@ plugins:
     # 与 vla/navi/ik 一致，enabled: true 仅在画布注册卡片（容器重启保持 idle，需人工连线与实测外参/深度才可工作）。
     enabled: true
     eef_topic: /actucore/armnavi/eef_cmd
-    rate_hz: 20.0
+    rate_hz: 30.0
     ttl_ms: 200
     obs_timeout_s: 1.5
