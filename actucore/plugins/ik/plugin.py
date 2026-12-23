@@ -283,9 +283,10 @@ class IKPlugin:
         self._last_reject_reason = ""
         self._last_error = ""
 
-        # 待下发的按臂独立定频关节轨迹队列（支持双臂同步并发执行）
+        # 待下发的按臂独立定频关节轨迹队列（支持双臂同步并发执行与 repeat=-1 无限循环）
         self._queues: dict[str, list[tuple[float, ...]]] = {}
         self._queue_indices: dict[str, int] = {}
+        self._loop_trajs: dict[str, tuple[tuple[float, ...], ...]] = {}
         self._last_sent_arm: dict[str, tuple[tuple[float, ...], float]] = {}
         # 非阻塞 ACP 完成态跟踪：action_id -> {arms, remaining, summary}
         self._acp_actions: dict[str, dict] = {}
@@ -358,7 +359,7 @@ class IKPlugin:
                         "enum": [
                             "start", "stop", "info", "config",
                             "get_pose", "move_to", "move_by", "move_arc", "move_joints",
-                            "execute_sequence", "interrupt",
+                            "execute_sequence", "stop_motion", "interrupt",
                         ],
                     },
                     "joints": {
@@ -485,6 +486,22 @@ class IKPlugin:
                         "type": "boolean",
                         "description": "传 arms 多臂同步时是否自动对齐时长、同起同落（默认 true；false 则各臂独立最快完成）",
                     },
+                    "repeat": {
+                        "type": "integer",
+                        "description": (
+                            "execute_sequence 连续重复次数：默认 1；1~20 表示连续执行指定次数后自动结束；"
+                            "-1 表示无限循环（直到调用 stop_motion 或下发新动作覆盖）。"
+                            "需要重复多次或持续循环直到喊停时一次传入，内部无缝衔接零停顿，切勿多轮反复重调"
+                        ),
+                    },
+                    "ping_pong": {
+                        "type": "boolean",
+                        "description": (
+                            "execute_sequence 往返开关（默认 false）：true 时沿路径原路往返"
+                            "（如 [A, B, C] 生成 A→B→C→B→A，适合挥手、摆动、来回画线）；"
+                            "false 时单向循环（repeat!=1 时自动闭合回起点，适合画圆/画方/画V）"
+                        ),
+                    },
                     "input_topic": {"type": "string"},
                     "input_topics": {
                         "type": "array",
@@ -516,12 +533,19 @@ class IKPlugin:
                         "description": "按关节角直接控制（支持度 targets_deg/deltas_deg 与弧度 targets/deltas，自动做限位与自碰撞预检）：可用于单关节精确微调（参考 joints_deg/joint_axes/joint_limits_deg）或同步复位到 rest_joints_deg",
                     },
                     "execute_sequence": {
-                        "params": ["poses", "arm", "arms", "speed_scale", "sync_duration"],
-                        "description": "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/图形只需传关键顶点；多臂异构同步可通过 arms 为各臂分别传圆弧字典或顶点列表",
+                        "params": ["poses", "arm", "arms", "repeat", "ping_pong", "speed_scale", "sync_duration"],
+                        "description": (
+                            "连续轨迹执行（预检失败不动真机，自动 2cm 直线插值与拐角平滑）：画折线/图形只需传关键顶点；"
+                            "重复多遍传 repeat=2~20，持续循环直到喊停传 repeat=-1（不阻塞对话，用户喊停时调 stop_motion 即可）；"
+                            "往返挥手/来回摆动加 ping_pong=true；多臂异构同步通过 arms 分别传圆弧字典或顶点列表"
+                        ),
                     },
-                    "interrupt": {
+                    "stop_motion": {
                         "params": ["arm"],
-                        "description": "立即停止当前轨迹下发并保持当前姿态（不传 arm 停止全部臂）",
+                        "description": (
+                            "平滑停止机械臂当前运动或无限循环并保持当前姿态（不传 arm 停止全部臂）。"
+                            "不会触发全机急停或关闭底层使能，停完可直接下发下一个动作；用户喊停、结束循环时优先调用本动作"
+                        ),
                     },
                 },
                 "x-completion": {
@@ -569,28 +593,33 @@ class IKPlugin:
             return None
         args = args or {}
         action = args.get("action")
-        if action == "start":
-            return self._start(args)
-        if action == "stop":
-            return self._stop()
-        if action == "info":
-            return self._info()
-        if action == "config":
-            return self._config(args)
-        if action == "get_pose":
-            return self._get_pose_action(args)
-        if action == "move_to":
-            return self._move_to_action(args)
-        if action == "move_by":
-            return self._move_by_action(args)
-        if action == "move_arc":
-            return self._move_arc_action(args)
-        if action == "move_joints":
-            return self._move_joints_action(args)
-        if action == "execute_sequence":
-            return self._execute_sequence_action(args)
-        if action == "interrupt":
-            return self._interrupt(args)
+        try:
+            if action == "start":
+                return self._start(args)
+            if action == "stop":
+                return self._stop()
+            if action == "info":
+                return self._info()
+            if action == "config":
+                return self._config(args)
+            if action == "get_pose":
+                return self._get_pose_action(args)
+            if action == "move_to":
+                return self._move_to_action(args)
+            if action == "move_by":
+                return self._move_by_action(args)
+            if action == "move_arc":
+                return self._move_arc_action(args)
+            if action == "move_joints":
+                return self._move_joints_action(args)
+            if action == "execute_sequence":
+                return self._execute_sequence_action(args)
+            if action == "stop_motion":
+                return self._stop_motion_action(args)
+            if action == "interrupt":
+                return self._interrupt(args)
+        except KinematicsError as exc:
+            return self._error(str(exc))
         return self._error(f"未知动作：{action!r}")
 
     # ── 生命周期 ─────────────────────────────────────────────────────────────
@@ -902,6 +931,7 @@ class IKPlugin:
             self._running = False
             self._queues = {}
             self._queue_indices = {}
+            self._loop_trajs = {}
             self._last_sent_arm = {}
             acp_to_fail = self._drain_acp_actions_locked(reason="stopped")
             with self._tracker_lock:
@@ -934,7 +964,7 @@ class IKPlugin:
     def stop(self):
         self._stop()
 
-    def _interrupt(self, args: dict | None = None) -> dict:
+    def _cancel_arms(self, args: dict | None, *, reason: str) -> dict:
         raw_arm = str((args or {}).get("arm") or "").strip()
         acp_to_fail: list[tuple[str, dict]] = []
         with self._lock:
@@ -953,8 +983,9 @@ class IKPlugin:
             if target_arm:
                 self._queues.pop(target_arm, None)
                 self._queue_indices.pop(target_arm, None)
+                self._loop_trajs.pop(target_arm, None)
                 self._last_sent_arm.pop(target_arm, None)
-                acp_to_fail.extend(self._fail_acp_for_arms_locked([target_arm], reason="interrupted"))
+                acp_to_fail.extend(self._fail_acp_for_arms_locked([target_arm], reason=reason))
                 with self._tracker_lock:
                     if target_arm in self._trackers:
                         self._trackers[target_arm].reset()
@@ -963,8 +994,9 @@ class IKPlugin:
             else:
                 self._queues = {}
                 self._queue_indices = {}
+                self._loop_trajs = {}
                 self._last_sent_arm = {}
-                acp_to_fail.extend(self._drain_acp_actions_locked(reason="interrupted"))
+                acp_to_fail.extend(self._drain_acp_actions_locked(reason=reason))
                 with self._tracker_lock:
                     for tr in self._trackers.values():
                         tr.reset()
@@ -976,7 +1008,18 @@ class IKPlugin:
             if not target_arm:
                 self._stream_eef_pose = None
                 self._last_stream_eef_seq = self._stream_eef_seq
-        return {"ok": True, "state": "running" if self._running else "idle", "interrupted": True}
+        return {
+            "ok": True,
+            "state": "running" if self._running else "idle",
+            "stopped" if reason == "stopped" else "interrupted": True,
+            **({"arm": target_arm} if target_arm else {}),
+        }
+
+    def _stop_motion_action(self, args: dict | None = None) -> dict:
+        return self._cancel_arms(args, reason="stopped")
+
+    def _interrupt(self, args: dict | None = None) -> dict:
+        return self._cancel_arms(args, reason="interrupted")
 
     def _config(self, args: dict) -> dict:
         updated = {}
@@ -1468,35 +1511,52 @@ class IKPlugin:
         self,
         arm_name: str,
         trajectory: tuple[tuple[float, ...], ...],
+        *,
+        loop_trajectory: tuple[tuple[float, ...], ...] | None = None,
     ) -> dict:
-        """入队一条机械臂轨迹并立即返回 ACP action_id（非阻塞）。"""
-        return self._enqueue_multi({arm_name: trajectory})
+        """入队一条机械臂轨迹并立即返回 ACP action_id（repeat=-1 无限循环时返回 looping 不阻塞 barrier）。"""
+        return self._enqueue_multi(
+            {arm_name: trajectory},
+            loop_trajectories=({arm_name: loop_trajectory} if loop_trajectory else None),
+        )
 
     def _enqueue_multi(
         self,
         arm_trajectories: dict[str, tuple[tuple[float, ...], ...]],
+        *,
+        loop_trajectories: dict[str, tuple[tuple[float, ...], ...]] | None = None,
     ) -> dict:
-        """原子化同时入队单臂或多臂轨迹并注册非阻塞 ACP action_id。"""
+        """原子化同时入队单臂或多臂轨迹；有限轨迹注册非阻塞 ACP action_id，无限循环返回 looping。"""
+        is_loop = bool(loop_trajectories)
         non_empty = {arm: traj for arm, traj in arm_trajectories.items() if traj}
         action_id = ""
         preempted_acp: list[tuple[str, dict]] = []
         with self._lock:
             preempted_acp = self._fail_acp_for_arms_locked(list(arm_trajectories), reason="preempted")
-            if non_empty:
+            if non_empty and not is_loop:
                 action_id = f"ik_{uuid.uuid4().hex[:12]}"
                 self._acp_actions[action_id] = {
                     "arms": set(non_empty),
                     "remaining": set(non_empty),
                 }
             for arm_name, trajectory in arm_trajectories.items():
-                self._queues[arm_name] = list(trajectory)
-                self._queue_indices[arm_name] = 0
-                if action_id and arm_name in non_empty:
-                    self._arm_action_id[arm_name] = action_id
+                self._loop_trajs.pop(arm_name, None)
+                if is_loop and loop_trajectories and arm_name in loop_trajectories and loop_trajectories[arm_name]:
+                    self._loop_trajs[arm_name] = tuple(loop_trajectories[arm_name])
+                    initial = list(trajectory) if trajectory else list(loop_trajectories[arm_name])
+                    self._queues[arm_name] = initial
+                    self._queue_indices[arm_name] = 0
+                else:
+                    self._queues[arm_name] = list(trajectory)
+                    self._queue_indices[arm_name] = 0
+                    if action_id and arm_name in non_empty:
+                        self._arm_action_id[arm_name] = action_id
 
         for aid, res in preempted_acp:
             self._fire_acp_async(aid, "failed", res)
 
+        if is_loop:
+            return {"looping": True, "status": "looping"}
         if action_id:
             return {"action_id": action_id, "status": "running"}
         return {}
@@ -1823,6 +1883,10 @@ class IKPlugin:
         speed_scale, scale_err = self._parse_speed_scale(args.get("speed_scale"))
         if scale_err:
             return self._error(scale_err)
+        repeat, rep_err = self._parse_repeat(args.get("repeat")) if is_sequence else (1, "")
+        if rep_err:
+            return self._error(rep_err)
+        ping_pong = bool(args.get("ping_pong", False)) if is_sequence else False
 
         max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
         max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
@@ -1833,6 +1897,7 @@ class IKPlugin:
         sync_duration = bool(args.get("sync_duration", True))
 
         planned_raw: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]] = {}
+        loop_raw: dict[str, tuple[IKSolver, dict, tuple[tuple[float, ...], ...], tuple[tuple[float, ...], ...]]] = {}
         arm_summaries: dict[str, dict] = {}
 
         for raw_arm, target_spec in arms_spec.items():
@@ -1864,31 +1929,32 @@ class IKPlugin:
                 # 支持 move_arc.arms 以及 execute_sequence.arms 混合传参（某臂传圆弧字典、另臂传折线列表或 {"poses": [...]}）
                 if not isinstance(target_spec, dict):
                     return self._error(f"arms[{raw_arm!r}] 必须为圆弧参数字典（center+radius 或 via+target）")
-                arc_pts, arc_err = self._build_arc_waypoints(solver, seed, target_spec, extra=extra)
+                arc_spec = dict(target_spec)
+                if repeat > 1 and not ping_pong and "center" in arc_spec:
+                    arc_spec["angle_deg"] = float(arc_spec.get("angle_deg", 360.0)) * repeat
+                arc_pts, arc_err = self._build_arc_waypoints(solver, seed, arc_spec, extra=extra)
                 if arc_err or not arc_pts:
                     return self._error(f"{arm_name} 圆弧参数无效：{arc_err}")
-                seq = solve_sequence(
-                    solver,
-                    arc_pts,
-                    seed,
-                    max_pos_step=max_pos_step,
-                    max_rot_step=max_rot_step,
-                    max_joint_jump=max_joint_jump,
-                    rate_hz=self._rate_hz,
-                    max_velocity=scaled_vel,
-                    extra_joints=extra,
-                    connect_from_current=True,
-                    collision_checker=col_checker,
-                    collision_joint_map=col_jmap,
-                    initial_velocity=init_vel,
-                )
-                used_mode = "arc"
-            elif is_sequence:
-                seq_poses = target_spec["poses"] if is_poses_dict else target_spec
-                if isinstance(seq_poses, list) and seq_poses:
+                if repeat == -1:
+                    cycle_pts = self._expand_sequence_poses(arc_pts, repeat=-1, ping_pong=ping_pong)
+                    seq, loop_seq = self._plan_loop_sequence(
+                        solver, cycle_pts, seed,
+                        max_pos_step=max_pos_step, max_rot_step=max_rot_step,
+                        max_joint_jump=max_joint_jump, max_velocity=scaled_vel,
+                        extra=extra, col_checker=col_checker, col_jmap=col_jmap, init_vel=init_vel,
+                    )
+                    if not loop_seq.ok:
+                        return {"ok": False, "arm": arm_name, "error": f"{arm_name} 循环周期规划失败：{loop_seq.reason}"}
+                    loop_raw[arm_name] = (solver, arm_slice, loop_seq.waypoints, loop_seq.trajectory)
+                else:
+                    expanded_pts = (
+                        self._expand_sequence_poses(arc_pts, repeat=repeat, ping_pong=ping_pong)
+                        if (ping_pong or (repeat > 1 and "center" not in arc_spec))
+                        else arc_pts
+                    )
                     seq = solve_sequence(
                         solver,
-                        seq_poses,
+                        expanded_pts,
                         seed,
                         max_pos_step=max_pos_step,
                         max_rot_step=max_rot_step,
@@ -1896,11 +1962,43 @@ class IKPlugin:
                         rate_hz=self._rate_hz,
                         max_velocity=scaled_vel,
                         extra_joints=extra,
-                        connect_from_current=connect_from_current,
+                        connect_from_current=True,
                         collision_checker=col_checker,
                         collision_joint_map=col_jmap,
                         initial_velocity=init_vel,
                     )
+                used_mode = "arc"
+            elif is_sequence:
+                seq_poses = target_spec["poses"] if is_poses_dict else target_spec
+                if isinstance(seq_poses, list) and seq_poses:
+                    if repeat == -1:
+                        cycle_pts = self._expand_sequence_poses(seq_poses, repeat=-1, ping_pong=ping_pong)
+                        seq, loop_seq = self._plan_loop_sequence(
+                            solver, cycle_pts, seed,
+                            max_pos_step=max_pos_step, max_rot_step=max_rot_step,
+                            max_joint_jump=max_joint_jump, max_velocity=scaled_vel,
+                            extra=extra, col_checker=col_checker, col_jmap=col_jmap, init_vel=init_vel,
+                        )
+                        if not loop_seq.ok:
+                            return {"ok": False, "arm": arm_name, "error": f"{arm_name} 循环周期规划失败：{loop_seq.reason}"}
+                        loop_raw[arm_name] = (solver, arm_slice, loop_seq.waypoints, loop_seq.trajectory)
+                    else:
+                        expanded_pts = self._expand_sequence_poses(seq_poses, repeat=repeat, ping_pong=ping_pong)
+                        seq = solve_sequence(
+                            solver,
+                            expanded_pts,
+                            seed,
+                            max_pos_step=max_pos_step,
+                            max_rot_step=max_rot_step,
+                            max_joint_jump=max_joint_jump,
+                            rate_hz=self._rate_hz,
+                            max_velocity=scaled_vel,
+                            extra_joints=extra,
+                            connect_from_current=connect_from_current,
+                            collision_checker=col_checker,
+                            collision_joint_map=col_jmap,
+                            initial_velocity=init_vel,
+                        )
                 else:
                     return self._error(f"arms[{raw_arm!r}] 必须为非空位姿列表或圆弧参数字典")
             else:
@@ -1952,6 +2050,13 @@ class IKPlugin:
         else:
             synced_trajs = {name: traj for name, (_, _, _, traj) in planned_raw.items()}
 
+        synced_loops: dict[str, tuple[tuple[float, ...], ...]] | None = None
+        if loop_raw:
+            if sync_duration and len(loop_raw) > 1:
+                synced_loops = self._sync_arm_trajectories(loop_raw, speed_scale=speed_scale)
+            else:
+                synced_loops = {name: traj for name, (_, _, _, traj) in loop_raw.items()}
+
         planned: dict[str, tuple[IKSolver, tuple[tuple[float, ...], ...]]] = {}
         for name, (solver, _, _, _) in planned_raw.items():
             traj = synced_trajs[name]
@@ -1970,8 +2075,24 @@ class IKPlugin:
                 "error": col_reason,
                 "min_clearance_m": round(min_clear, 4),
             }
+        if synced_loops:
+            loop_planned = {name: (loop_raw[name][0], traj) for name, traj in synced_loops.items()}
+            l_ok, l_clear, l_reason = self._check_multi_trajectory_collision(
+                loop_planned, extra_joints=extra
+            )
+            if not l_ok:
+                return {
+                    "ok": False,
+                    "arms": list(loop_planned),
+                    "self_collision": True,
+                    "error": f"循环周期段{l_reason}",
+                    "min_clearance_m": round(l_clear, 4),
+                }
 
-        wait_meta = self._enqueue_multi({name: traj for name, (_, traj) in planned.items()})
+        wait_meta = self._enqueue_multi(
+            {name: traj for name, (_, traj) in planned.items()},
+            loop_trajectories=synced_loops,
+        )
         max_steps = max((s["steps"] for s in arm_summaries.values()), default=0)
         return {
             "ok": True,
@@ -2496,6 +2617,94 @@ class IKPlugin:
             "max_joint_step_rad": seq.max_joint_step_rad,
         }
 
+    @staticmethod
+    def _parse_repeat(raw_repeat) -> tuple[int, str]:
+        if raw_repeat is None:
+            return 1, ""
+        if isinstance(raw_repeat, bool):
+            return 1, "repeat 必须为 -1（无限循环）或 1~20 的整数"
+        try:
+            r = int(raw_repeat)
+        except (TypeError, ValueError):
+            return 1, f"repeat 必须为 -1（无限循环）或 1~20 的整数，收到 {raw_repeat!r}"
+        if (isinstance(raw_repeat, float) and raw_repeat != float(r)) or (r != -1 and (r < 1 or r > 20)):
+            return 1, f"repeat 必须为 -1（无限循环）或 1~20 的整数，收到 {raw_repeat!r}"
+        return r, ""
+
+    @staticmethod
+    def _expand_sequence_poses(poses: list, *, repeat: int, ping_pong: bool) -> list:
+        """根据 repeat（-1 或 1~20）与 ping_pong（是否原路往返）展开单周期或多周期航点序列。"""
+        pts = list(poses)
+        if not pts:
+            return pts
+        if ping_pong and len(pts) >= 2:
+            # A -> B -> C -> B -> A 闭环往返
+            cycle = pts + list(reversed(pts[:-1]))
+            if repeat == -1 or repeat == 1:
+                return cycle
+            return cycle + cycle[1:] * (repeat - 1)
+        if repeat == 1:
+            return pts
+        # 单向循环：若首尾不重合，自动闭合回起点，避免循环接缝跳变
+        first_xyz = pts[0][:3]
+        last_xyz = pts[-1][:3]
+        closed_gap = math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(first_xyz, last_xyz)))
+        cycle = pts + ([pts[0]] if closed_gap > 1e-4 else [])
+        if repeat == -1:
+            return cycle
+        return cycle + cycle[1:] * (repeat - 1)
+
+    def _plan_loop_sequence(
+        self,
+        solver: IKSolver,
+        cycle_poses: list,
+        seed: tuple[float, ...],
+        *,
+        max_pos_step: float,
+        max_rot_step: float,
+        max_joint_jump: float,
+        max_velocity: list[float],
+        extra=None,
+        col_checker=None,
+        col_jmap=None,
+        init_vel=None,
+    ):
+        """为 repeat=-1 无限循环规划「起手过渡段 + 单周期闭环段」，零内存膨胀且首尾无缝衔接。"""
+        approach = solve_sequence(
+            solver,
+            [cycle_poses[0]],
+            seed,
+            max_pos_step=max_pos_step,
+            max_rot_step=max_rot_step,
+            max_joint_jump=max_joint_jump,
+            rate_hz=self._rate_hz,
+            max_velocity=max_velocity,
+            extra_joints=extra,
+            connect_from_current=True,
+            collision_checker=col_checker,
+            collision_joint_map=col_jmap,
+            initial_velocity=init_vel,
+        )
+        if not approach.ok:
+            return approach, approach
+        loop_seed = approach.trajectory[-1] if approach.trajectory else seed
+        loop_targets = cycle_poses[1:] if len(cycle_poses) > 1 else [cycle_poses[0]]
+        loop_seq = solve_sequence(
+            solver,
+            loop_targets,
+            loop_seed,
+            max_pos_step=max_pos_step,
+            max_rot_step=max_rot_step,
+            max_joint_jump=max_joint_jump,
+            rate_hz=self._rate_hz,
+            max_velocity=max_velocity,
+            extra_joints=extra,
+            connect_from_current=True,
+            collision_checker=col_checker,
+            collision_joint_map=col_jmap,
+        )
+        return approach, loop_seq
+
     def _execute_sequence_action(self, args: dict) -> dict:
         if not self._running or not self._solvers:
             return self._error("IK 卡片尚未启动，无法执行 execute_sequence")
@@ -2507,6 +2716,10 @@ class IKPlugin:
         poses = args.get("poses")
         if not isinstance(poses, list) or not poses:
             return self._error("缺少必填参数 poses（非空位姿列表）")
+        repeat, rep_err = self._parse_repeat(args.get("repeat"))
+        if rep_err:
+            return self._error(rep_err)
+        ping_pong = bool(args.get("ping_pong", False))
         if args.get("seed") is None and not self._has_live_joint_state():
             return self._error("尚未收到实时关节状态（state/joint），拒绝盲目规划序列")
         seed, seed_err = self._current_arm_seed(solver, args.get("seed"), arm_slice, arm_name=arm_name)
@@ -2516,25 +2729,49 @@ class IKPlugin:
         if scale_err:
             return self._error(scale_err)
 
-        seq = solve_sequence(
-            solver,
-            poses,
-            seed,
-            max_pos_step=float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP)),
-            max_rot_step=float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP)),
-            max_joint_jump=float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP)),
-            rate_hz=self._rate_hz,
-            max_velocity=self._scaled_velocity(arm_slice, solver.dof, speed_scale),
-            extra_joints=args.get("extra_joints"),
-            connect_from_current=bool(args.get("connect_from_current", True)),
-            collision_checker=self._collision_checker,
-            collision_joint_map=(
-                self._build_joint_map(arm_name, seed, solver=solver, extra_joints=args.get("extra_joints"))
-                if self._collision_checker is not None
-                else None
-            ),
-            initial_velocity=self._current_arm_velocity(arm_name, solver.dof),
+        max_pos_step = float(self._cfg.get("max_pos_step_m", DEFAULT_MAX_POS_STEP))
+        max_rot_step = float(self._cfg.get("max_rot_step_rad", DEFAULT_MAX_ROT_STEP))
+        max_joint_jump = float(self._cfg.get("max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP))
+        scaled_vel = self._scaled_velocity(arm_slice, solver.dof, speed_scale)
+        col_jmap = (
+            self._build_joint_map(arm_name, seed, solver=solver, extra_joints=args.get("extra_joints"))
+            if self._collision_checker is not None
+            else None
         )
+        init_vel = self._current_arm_velocity(arm_name, solver.dof)
+        loop_traj: tuple[tuple[float, ...], ...] | None = None
+
+        if repeat == -1:
+            cycle_pts = self._expand_sequence_poses(poses, repeat=-1, ping_pong=ping_pong)
+            seq, loop_seq = self._plan_loop_sequence(
+                solver, cycle_pts, seed,
+                max_pos_step=max_pos_step, max_rot_step=max_rot_step,
+                max_joint_jump=max_joint_jump, max_velocity=scaled_vel,
+                extra=args.get("extra_joints"), col_checker=self._collision_checker,
+                col_jmap=col_jmap, init_vel=init_vel,
+            )
+            if not seq.ok:
+                return {"ok": False, "arm": arm_name, "error": seq.reason, "failed_index": seq.failed_index}
+            if not loop_seq.ok:
+                return {"ok": False, "arm": arm_name, "error": f"循环周期规划失败：{loop_seq.reason}", "failed_index": loop_seq.failed_index}
+            loop_traj = loop_seq.trajectory
+        else:
+            expanded_poses = self._expand_sequence_poses(poses, repeat=repeat, ping_pong=ping_pong)
+            seq = solve_sequence(
+                solver,
+                expanded_poses,
+                seed,
+                max_pos_step=max_pos_step,
+                max_rot_step=max_rot_step,
+                max_joint_jump=max_joint_jump,
+                rate_hz=self._rate_hz,
+                max_velocity=scaled_vel,
+                extra_joints=args.get("extra_joints"),
+                connect_from_current=bool(args.get("connect_from_current", True)),
+                collision_checker=self._collision_checker,
+                collision_joint_map=col_jmap,
+                initial_velocity=init_vel,
+            )
         if not seq.ok:
             return {
                 "ok": False,
@@ -2556,8 +2793,20 @@ class IKPlugin:
                 "error": col_reason,
                 "min_clearance_m": round(min_clear, 4),
             }
+        if loop_traj is not None:
+            l_ok, l_clear, l_reason = self._check_trajectory_collision(
+                arm_name, loop_traj, solver=solver, extra_joints=args.get("extra_joints")
+            )
+            if not l_ok:
+                return {
+                    "ok": False,
+                    "arm": arm_name,
+                    "self_collision": True,
+                    "error": f"循环周期段{l_reason}",
+                    "min_clearance_m": round(l_clear, 4),
+                }
 
-        wait_meta = self._enqueue(arm_name, seq.trajectory)
+        wait_meta = self._enqueue(arm_name, seq.trajectory, loop_trajectory=loop_traj)
         end_xyz = [
             round(float(v), 4)
             for v in solver.forward(seq.trajectory[-1], extra_joints=args.get("extra_joints"))[:3]
@@ -2845,9 +3094,10 @@ class IKPlugin:
         if max_obs_age_ms <= 0:
             acp_missing: list[tuple[str, dict]] = []
             with self._lock:
-                if self._queues:
+                if self._queues or self._loop_trajs:
                     self._queues.clear()
                     self._queue_indices.clear()
+                    self._loop_trajs.clear()
                     self._reject_count += 1
                     self._last_reject_reason = (
                         "下游 descriptor 未声明 rate.max_obs_age_ms 或 rate.watchdog_ms，fail-closed 停止下发"
@@ -2859,9 +3109,10 @@ class IKPlugin:
         if live_recv_mono > 0.0 and obs_age_ms > max_obs_age_ms:
             acp_stale: list[tuple[str, dict]] = []
             with self._lock:
-                if self._queues:
+                if self._queues or self._loop_trajs:
                     self._queues.clear()
                     self._queue_indices.clear()
+                    self._loop_trajs.clear()
                     self._reject_count += 1
                     self._last_reject_reason = (
                         f"实时关节状态过期（recv_age={obs_age_ms}ms > max_obs_age_ms={max_obs_age_ms}ms），fail-closed 停止下发"
@@ -2875,7 +3126,7 @@ class IKPlugin:
         obs_ms = live_obs_ms
         acp_completed: list[tuple[str, dict]] = []
 
-        # 1. 合并消费所有活跃臂的轨迹队列（支持双臂同步并发执行）
+        # 1. 合并消费所有活跃臂的轨迹队列（支持双臂同步并发执行与 repeat=-1 无缝无限循环）
         now_mono = time.monotonic()
         with self._lock:
             finished: list[str] = []
@@ -2888,9 +3139,19 @@ class IKPlugin:
                     idx += 1
                     self._queue_indices[arm_name] = idx
                     if idx >= len(traj):
-                        finished.append(arm_name)
+                        loop_t = self._loop_trajs.get(arm_name)
+                        if loop_t:
+                            self._queues[arm_name] = list(loop_t)
+                            self._queue_indices[arm_name] = 1 if len(loop_t) > 1 else 0
+                        else:
+                            finished.append(arm_name)
                 else:
-                    finished.append(arm_name)
+                    loop_t = self._loop_trajs.get(arm_name)
+                    if loop_t:
+                        self._queues[arm_name] = list(loop_t)
+                        self._queue_indices[arm_name] = 0
+                    else:
+                        finished.append(arm_name)
             for arm_name in finished:
                 self._queues.pop(arm_name, None)
                 self._queue_indices.pop(arm_name, None)
