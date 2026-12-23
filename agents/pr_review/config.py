@@ -46,16 +46,37 @@ class Config:
     # LLM Review (OpenAI-compatible)
     llm_base_url: str = ""
     llm_api_key: str = ""
-    llm_model: str = "claude-sonnet-4-20250514"
+    llm_model: str = "claude-code-api/claude-opus-5-5"
+    # Used once, instead of retrying, when llm_model declines a PR (an upstream
+    # policy refusal). Empty disables the fallback.
+    llm_fallback_model: str = ""
+    # After the primary review, this model reviews again and reports only what
+    # the first missed or got wrong; posted as a "Second opinion" section.
+    # Empty disables it. Skipped when it is the model that wrote the review.
+    second_opinion_model: str = ""
     max_diff_lines: int = 3000
-    llm_max_tokens: int = 4000
-    llm_timeout_seconds: int = 180
+    llm_max_tokens: int = 32000
+    # Sent as `reasoning_effort` ("low" | "medium" | "high") when set; empty
+    # leaves the gateway's default, which for Claude is its maximum thinking.
+    llm_reasoning_effort: str = ""
+    # Whether a bare `/request_bot_review` also runs the tests and the LLM
+    # review. Off: it builds, and `review` asks for the rest — most triggers are
+    # authors iterating on a build, and a 10-minute review on each of them is
+    # what kept the queue 30 deep.
+    review_by_default: bool = False
+    # Hosts fetch_doc may read (comma-separated in DOC_FETCH_HOSTS). Empty means
+    # doc_tools.DEFAULT_DOC_HOSTS.
+    doc_fetch_hosts: tuple[str, ...] = ()
+    llm_timeout_seconds: int = 600
 
     # Agentic review loop. Rounds and wall-clock are both bounded: the round cap
     # alone would allow a pathological review to run for hours at the per-request
     # timeout, which is how agent-core's main loop can.
-    review_max_rounds: int = 20
-    review_timeout_seconds: int = 600
+    review_max_rounds: int = 60
+    review_timeout_seconds: int = 1800
+    # Prompt tokens at which the loop starts pressing the model to write. Raise
+    # it for a model with a larger context window.
+    review_context_warn_tokens: int = 150_000
     # Added files at or above this size are reported separately and should live
     # in COS instead of the repo.
     large_file_threshold_kb: int = 500
@@ -63,9 +84,21 @@ class Config:
     # because it is untrusted text sharing a context window with the rules.
     pr_context_max_chars: int = 4000
     pr_context_max_comments: int = 20
+    # GitHub logins whose deploy-approval lifecycle comment is trusted as the
+    # record of whether a PR was deployed and validated on a machine.
+    deploy_approval_authors: tuple[str, ...] = ("4pd-pr-assistant",)
 
     # Worker
-    max_concurrent_jobs: int = 2
+    max_concurrent_jobs: int = 8
+    # Builds at once, independent of max_concurrent_jobs. A job is mostly
+    # waiting on the LLM, so jobs run wider than builds. One, because the build
+    # host is also a Kubernetes node serving production pods with ~7 GB free:
+    # on 12-15 qemu builds at two-wide coincided with 500+ global OOM kills
+    # (nginx, next-server, coredns, CSI).
+    max_concurrent_builds: int = 1
+    # Test runs at once, counted apart from builds: a test container is a few
+    # hundred MB and one core (675 kuavo5-w tests peaked near 500 MB).
+    max_concurrent_tests: int = 3
     # What actually bounds a build: time since its last line of output. A live
     # docker build prints constantly (buildx progress, compiler lines, layer
     # exports); a wedged one prints nothing. Slowness is not a hang — bounding
@@ -106,7 +139,9 @@ class Config:
     # actucore was missing here while its 117 tests sat in the repo: an
     # actucore PR got a build and a review, and a test section that did not
     # mention it at all.
-    test_components: tuple[str, ...] = ("agent-core", "perception", "actucore")
+    # "drivers" runs each built driver's tests (see tester.DRIVER_SUITE).
+    test_components: tuple[str, ...] = ("agent-core", "perception", "actucore",
+                                        "drivers")
     # Deliberately far above what a suite costs, because these bound a wedged
     # container, not a slow one. Measured on the perception suite (787 tests):
     # 34s native on Orin 6, 61s under qemu on the x86 build host — emulation is
@@ -126,7 +161,7 @@ class Config:
     # A VPC host should set TEST_PYPI_INDEX to the mirror for speed; tester.py
     # falls back to pypi.org if the configured index fails.
     test_pypi_index: str = "https://pypi.org/simple/"
-    test_memory_limit: str = "8g"
+    test_memory_limit: str = "4g"
     test_max_reported_failures: int = 5
     test_context_max_chars: int = 3000
 
@@ -219,16 +254,29 @@ def load_config() -> Config:
         push_enabled=_env_bool("PUSH_ENABLED", True),
         llm_base_url=os.environ.get("LLM_BASE_URL", ""),
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
-        llm_model=os.environ.get("LLM_MODEL", "claude-sonnet-4-20250514"),
+        llm_model=os.environ.get("LLM_MODEL", "claude-code-api/claude-opus-5-5"),
+        llm_fallback_model=os.environ.get("LLM_FALLBACK_MODEL", ""),
+        second_opinion_model=os.environ.get("SECOND_OPINION_MODEL", ""),
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
-        llm_max_tokens=_env_int("LLM_MAX_TOKENS", 4000),
-        llm_timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 180),
-        review_max_rounds=_env_int("REVIEW_MAX_ROUNDS", 20),
-        review_timeout_seconds=_env_int("REVIEW_TIMEOUT_SECONDS", 600),
+        llm_max_tokens=_env_int("LLM_MAX_TOKENS", 32000),
+        llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "").strip(),
+        review_by_default=_env_bool("REVIEW_BY_DEFAULT", False),
+        doc_fetch_hosts=tuple(
+            h.strip().lower() for h in os.environ.get("DOC_FETCH_HOSTS", "").split(",")
+            if h.strip()
+        ),
+        llm_timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 600),
+        review_max_rounds=_env_int("REVIEW_MAX_ROUNDS", 60),
+        review_timeout_seconds=_env_int("REVIEW_TIMEOUT_SECONDS", 1800),
+        review_context_warn_tokens=_env_int("REVIEW_CONTEXT_WARN_TOKENS", 150_000),
         large_file_threshold_kb=_env_int("LARGE_FILE_THRESHOLD_KB", 500),
         pr_context_max_chars=_env_int("PR_CONTEXT_MAX_CHARS", 4000),
         pr_context_max_comments=_env_int("PR_CONTEXT_MAX_COMMENTS", 20),
-        max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 2),
+        deploy_approval_authors=tuple(a.lower() for a in _env_csv(
+            "DEPLOY_APPROVAL_AUTHORS", ("4pd-pr-assistant",))),
+        max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 8),
+        max_concurrent_builds=_env_int("MAX_CONCURRENT_BUILDS", 1),
+        max_concurrent_tests=_env_int("MAX_CONCURRENT_TESTS", 3),
         build_idle_timeout_seconds=_env_int("BUILD_IDLE_TIMEOUT_SECONDS", 600),
         build_timeout_seconds=_env_int("BUILD_TIMEOUT_SECONDS", 7200),
         job_timeout_seconds=_env_int("JOB_TIMEOUT_SECONDS", 14400),
@@ -239,7 +287,7 @@ def load_config() -> Config:
         data_host_dir=os.environ.get("DATA_HOST_DIR", ""),
         tests_enabled=_env_bool("TESTS_ENABLED", True),
         test_components=_env_csv(
-            "TEST_COMPONENTS", ("agent-core", "perception", "actucore")
+            "TEST_COMPONENTS", ("agent-core", "perception", "actucore", "drivers")
         ),
         test_timeout_seconds=_env_int("TEST_TIMEOUT_SECONDS", 3600),
         test_idle_timeout_seconds=_env_int("TEST_IDLE_TIMEOUT_SECONDS", 900),
@@ -247,7 +295,7 @@ def load_config() -> Config:
             "TEST_PYTEST_SPEC", "pytest==8.3.4 pytest-asyncio"
         ),
         test_pypi_index=os.environ.get("TEST_PYPI_INDEX", "https://pypi.org/simple/"),
-        test_memory_limit=os.environ.get("TEST_MEMORY_LIMIT", "8g"),
+        test_memory_limit=os.environ.get("TEST_MEMORY_LIMIT", "4g"),
         test_max_reported_failures=_env_int("TEST_MAX_REPORTED_FAILURES", 5),
         test_context_max_chars=_env_int("TEST_CONTEXT_MAX_CHARS", 3000),
         host=os.environ.get("HOST", "0.0.0.0"),

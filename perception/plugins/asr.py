@@ -656,10 +656,9 @@ _ASR_PUB_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
-# `asr_session` and `robot_voice` carry transitions, not a stream: a lost
-# `end` or `speech: false` is never made up for by the next message. RELIABLE
-# both ways — a RELIABLE writer still matches a BEST_EFFORT reader, and our
-# RELIABLE reader matches echo_cancellation's RELIABLE writer.
+# `robot_voice` carries transitions, not a stream: a lost `speech: false` is
+# never made up for by the next message. RELIABLE, which matches
+# echo_cancellation's RELIABLE writer.
 _ASR_EVENT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
@@ -678,10 +677,11 @@ _ASR_CONTROL_QOS = QoSProfile(
 
 # Suffixes of the dialogue side topics. Found by convention, like
 # asr_background: `<audio input>/robot_voice` is what echo_cancellation
-# publishes beside its cleaned output; the other two hang off this card's own
-# output topic.
+# publishes beside its cleaned output; dialogue_control hangs off this card's
+# own output topic. Session state needs no topic of its own: every in-session
+# utterance on `<asr>` carries `session_id` / `session_opened_by` /
+# `dialogue`, which is all agent-core reads.
 ROBOT_VOICE_SUFFIX = "/robot_voice"
-SESSION_SUFFIX = "/asr_session"
 DIALOGUE_CONTROL_SUFFIX = "/dialogue_control"
 
 TOOLS = [
@@ -785,9 +785,6 @@ TOOLS = [
         "topic_out": [
             {"format": "data/json", "desc": "识别结果（被唤醒词触发的话）"},
             {"format": "data/json", "desc": "未触发唤醒词的话语（priority 0，走后台 subagent）"},
-            # 第三条只在 asr_kws_dialogue 模式发；agent-core 按「<asr>/asr_session」
-            # 约定订阅，不靠画布连线。声明出来是为了在画布上看得到、解析得出。
-            {"format": "data/json", "desc": "连续对话会话的开/关（asr_kws_dialogue 模式）"},
         ],
     }
 ]
@@ -812,10 +809,6 @@ def _asr_topics_out(input_topic: str, publish_background: bool = True) -> list[d
     note = "" if publish_background else "（publish_background 已关，当前不发）"
     out.append({"topic": f"{input_topic}/asr_background", "format": "data/json",
                 "desc": f"未触发唤醒词的话语，priority 0，走后台 subagent{note}"})
-    # Appended, never inserted: canvas connections address out-ports by index.
-    out.append({"topic": f"{input_topic}/asr{SESSION_SUFFIX}", "format": "data/json",
-                "desc": "连续对话会话的开/关（只在 asr_kws_dialogue 模式发；"
-                        "agent-core 按约定订阅，不用连线）"})
     return out
 
 
@@ -1685,20 +1678,15 @@ class _ASRNode(Node):
         # asr_kws_dialogue. The session lives on the node, not the worker, so a
         # config hot-reload (stop → sync → start) keeps an open session; what
         # closes it is spelled out in ASRPlugin (keyword / mode change, stop).
-        # Publisher always created, like asr_background's: a mode flip must not
-        # need a node rebuild, and an idle publisher costs nothing.
-        self._session_topic = f"{self._output_topic}{SESSION_SUFFIX}"
         self._control_topic = f"{self._output_topic}{DIALOGUE_CONTROL_SUFFIX}"
         self._robot_voice_topic = f"{input_topic}{ROBOT_VOICE_SUFFIX}"
-        self._session_pub = self.create_publisher(
-            String, self._session_topic, _ASR_EVENT_QOS)
         self._robot_voice_sub = None
         self._control_sub = None
         # Guards the session, the robot-voice history and the counters below.
         # Taken by the worker thread and by the executor threads running the
         # robot_voice / dialogue_control callbacks; held across the publish of
-        # whatever the session decided, so session events and utterances leave
-        # in the order they were decided in.
+        # whatever the session decided, so utterances leave in the order they
+        # were decided in.
         self._dialogue_lock = threading.Lock()
         self._dialogue = dialogue.DialogueSession()
         self._robot_voice = dialogue.RobotVoiceHistory()
@@ -1706,6 +1694,9 @@ class _ASRNode(Node):
         self._robot_voice_msgs = 0
         self._robot_voice_last: Optional[dict] = None
         self._control_msgs = 0
+        # The session's start/end transitions, newest last, for `info` and the
+        # log. Not published: see DIALOGUE_CONTROL_SUFFIX.
+        self._session_events: deque = deque(maxlen=20)
         # VAD runs in a separate process to avoid GIL contention
         self._vad_backend = vad_backend
         self._vad_threshold = vad_threshold
@@ -2128,7 +2119,7 @@ class _ASRNode(Node):
         """Publish what the session decided. Caller holds `_dialogue_lock`."""
         for kind, item in actions:
             if kind == dialogue.ACTION_SESSION:
-                self._publish_json(self._session_pub, item, "asr_session")
+                self._session_events.append(dict(item))
                 log.info(f"[asr] dialogue session {item['event']}: {item}")
             elif kind == dialogue.ACTION_WAKE_ONLY:
                 payload = dict(item.get("payload") or {
@@ -2268,7 +2259,7 @@ class _ASRNode(Node):
                     "robot_voice_messages": self._robot_voice_msgs,
                     "robot_voice_last": (dict(self._robot_voice_last)
                                          if self._robot_voice_last else None),
-                    "session_topic": self._session_topic,
+                    "recent_session_events": list(self._session_events),
                     "control_topic": self._control_topic,
                     "control_messages": self._control_msgs,
                     **self._dialogue.snapshot()}

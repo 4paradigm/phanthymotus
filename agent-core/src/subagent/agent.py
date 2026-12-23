@@ -407,6 +407,12 @@ class Subagent:
                 round_messages = []
                 content = response.get('content', '')
                 tool_calls = response.get('tool_calls', [])
+                # 和主循环同一个边界：模型写歪的工具名在进入分发和历史之前修一次。
+                # 这条路以前完全没有，`_needs_barrier` / `call_tool` 各自兜了一半。
+                _renamed = mcp_client.normalize_tool_call_names(tool_calls)
+                for _bad in _renamed.values():
+                    print(f'[subagent:{self.id}] {_bad} is not a tool name — the model '
+                          f'repeated the MCP id; corrected before dispatch')
 
                 # Record assistant message
                 assistant_msg = {'role': 'assistant'}
@@ -450,6 +456,10 @@ class Subagent:
                             finish_output = fn_args.get('output', result_text)
                         elif fn_name == 'subagent_fail':
                             fail_reason = fn_args.get('reason', result_text)
+
+                        _bad = _renamed.get(tc_id)
+                        if _bad and isinstance(result_text, str):
+                            result_text += '\n\n' + mcp_client.renamed_note(_bad, fn_name)
 
                         # Record tool result
                         round_messages.append({
