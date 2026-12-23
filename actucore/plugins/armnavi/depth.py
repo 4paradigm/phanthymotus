@@ -23,10 +23,43 @@ DEFAULT_HEIGHT = 480
 DEFAULT_PERCENTILE = 30.0
 DEFAULT_INNER_CROP = 0.60
 DEFAULT_MIN_VALID_RATIO = 0.08
+DEFAULT_MAX_FG_POINTS = 320
 
 
 class DepthError(ValueError):
     """Raised when a depth payload cannot be decoded."""
+
+
+@dataclass(frozen=True)
+class ObjectGeometry3D:
+    """Lightweight 3D principal-axis & extent summary from target foreground points."""
+
+    major_axis_base: tuple[float, float, float]
+    verticality: float                               # |major_axis_base.z| in [0, 1]
+    elongation: float                                # sqrt(lambda_max / lambda_mid) >= 1.0
+    extents_3d: tuple[float, float, float]           # robust (dx, dy, dz) spans in base frame
+    closing_axis_base: tuple[float, float, float] | None = None
+    height_above_table_m: float | None = None
+    point_count: int = 0
+
+    @property
+    def lying_flat(self) -> bool:
+        return self.verticality < 0.42 and self.elongation >= 1.50
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "major_axis_base": [round(float(v), 4) for v in self.major_axis_base],
+            "verticality": round(float(self.verticality), 3),
+            "elongation": round(float(self.elongation), 3),
+            "extents_3d": [round(float(v), 4) for v in self.extents_3d],
+            "lying_flat": bool(self.lying_flat),
+            "point_count": int(self.point_count),
+        }
+        if self.closing_axis_base is not None:
+            out["closing_axis_base"] = [round(float(v), 4) for v in self.closing_axis_base]
+        if self.height_above_table_m is not None:
+            out["height_above_table_m"] = round(float(self.height_above_table_m), 4)
+        return out
 
 
 @dataclass(frozen=True)
@@ -38,6 +71,7 @@ class TargetDepthSample:
     extent_m: tuple[float, float]    # approximate (width_m, height_m) at depth
     valid_ratio: float               # fraction of inner-box pixels with valid depth
     center_norm: tuple[float, float] # (u_norm, v_norm) in [0, 1]
+    points_cam: np.ndarray | None = None  # optional (N, 3) foreground points in camera frame
 
 
 def decode_zlib(
@@ -166,10 +200,114 @@ def sample_target(
 
     width_m = round(bw * w * z_m / intr.fx, 4)
     height_m = round(bh * h * z_m / intr.fy, 4)
+
+    # Extract compact foreground 3D points inside the full detection box within a
+    # tight depth slab around the sampled foreground surface (excludes far background
+    # wall behind the object). Uniformly strided to <= DEFAULT_MAX_FG_POINTS so
+    # downstream 3x3 PCA runs in < 0.3 ms on ARM CPUs.
+    points_cam: np.ndarray | None = None
+    f_left = max(0, min(w - 1, int(x1 * w)))
+    f_right = max(f_left + 1, min(w, int(x2 * w)))
+    f_top = max(0, min(h - 1, int(y1 * h)))
+    f_bottom = max(f_top + 1, min(h, int(y2 * h)))
+    full_patch = depth_m[f_top:f_bottom, f_left:f_right]
+    if full_patch.size >= 16:
+        z_lo = max(min_depth_m, z_m - 0.06)
+        z_hi = min(max_depth_m, z_m + max(0.10, min(0.22, 0.8 * max(width_m, height_m) + 0.06)))
+        fg_mask = np.isfinite(full_patch) & (full_patch >= z_lo) & (full_patch <= z_hi)
+        ys, xs = np.nonzero(fg_mask)
+        n_fg = int(ys.size)
+        if n_fg >= 12:
+            if n_fg > DEFAULT_MAX_FG_POINTS:
+                idx = np.linspace(0, n_fg - 1, DEFAULT_MAX_FG_POINTS, dtype=np.int64)
+                ys = ys[idx]
+                xs = xs[idx]
+            zs = full_patch[ys, xs].astype(np.float64)
+            u_px = (xs + f_left).astype(np.float64)
+            v_px = (ys + f_top).astype(np.float64)
+            px = (u_px - intr.cx) * zs / intr.fx
+            py = (v_px - intr.cy) * zs / intr.fy
+            points_cam = np.column_stack((px, py, zs))
+
     return TargetDepthSample(
         point_cam=point_cam,
         depth_m=round(z_m, 4),
         extent_m=(width_m, height_m),
         valid_ratio=round(valid_ratio, 3),
         center_norm=(cu, cv),
+        points_cam=points_cam,
+    )
+
+
+def estimate_object_geometry_3d(
+    points_base: np.ndarray | None,
+    *,
+    table_z_m: float | None = None,
+) -> ObjectGeometry3D | None:
+    """Compute lightweight 3D PCA principal axis and spans from foreground points in `base`.
+
+    Runs purely on NumPy (< 0.3 ms for ~300 points). Filters out points lying on the
+    detected tabletop (`z <= table_z_m + 0.012`) when enough above-table points remain.
+    """
+    if points_base is None:
+        return None
+    pts = np.asarray(points_base, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 12:
+        return None
+    finite = np.isfinite(pts).all(axis=1)
+    pts = pts[finite]
+    if pts.shape[0] < 12:
+        return None
+
+    if table_z_m is not None and math.isfinite(float(table_z_m)):
+        above = pts[pts[:, 2] > float(table_z_m) + 0.012]
+        if above.shape[0] >= 12:
+            pts = above
+
+    p05 = np.percentile(pts, 5.0, axis=0)
+    p95 = np.percentile(pts, 95.0, axis=0)
+    spans = np.maximum(0.0, p95 - p05)
+    extents_3d = (float(spans[0]), float(spans[1]), float(spans[2]))
+
+    height_above_table_m: float | None = None
+    if table_z_m is not None and math.isfinite(float(table_z_m)):
+        height_above_table_m = max(0.0, float(p95[2]) - float(table_z_m))
+
+    centered = pts - np.mean(pts, axis=0, keepdims=True)
+    cov = (centered.T @ centered) / max(1, pts.shape[0] - 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    # `eigh` returns eigenvalues in ascending order: index 2 is principal axis.
+    lam_max = max(0.0, float(eigvals[2]))
+    lam_mid = max(1e-7, float(eigvals[1]))
+    elongation = math.sqrt(max(1.0, lam_max / lam_mid))
+    major = eigvecs[:, 2].astype(np.float64)
+    norm = float(np.linalg.norm(major))
+    if norm < 1e-9:
+        major = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        major = major / norm
+    # Canonicalize sign so Z >= 0 (or X >= 0 when horizontal)
+    if major[2] < -1e-6 or (abs(major[2]) <= 1e-6 and major[0] < 0.0):
+        major = -major
+
+    verticality = abs(float(major[2]))
+    closing_axis_base: tuple[float, float, float] | None = None
+    if verticality < 0.45 and elongation >= 1.45:
+        hx, hy = float(major[0]), float(major[1])
+        hnorm = math.hypot(hx, hy)
+        if hnorm > 1e-4:
+            # Horizontal closing axis perpendicular to the lying object's long axis
+            cx, cy = -hy / hnorm, hx / hnorm
+            if cx < 0.0 or (abs(cx) <= 1e-6 and cy < 0.0):
+                cx, cy = -cx, -cy
+            closing_axis_base = (cx, cy, 0.0)
+
+    return ObjectGeometry3D(
+        major_axis_base=(float(major[0]), float(major[1]), float(major[2])),
+        verticality=verticality,
+        elongation=elongation,
+        extents_3d=extents_3d,
+        closing_axis_base=closing_axis_base,
+        height_above_table_m=height_above_table_m,
+        point_count=int(pts.shape[0]),
     )

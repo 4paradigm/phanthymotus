@@ -623,3 +623,162 @@ def test_unreachable_target_fails_immediately_before_pre_lift():
     assert "超出机械臂最大可达半径" in dec.reason
 
 
+def test_estimate_object_geometry_3d_upright_vs_lying_and_table_filter():
+    """3D foreground PCA distinguishes upright vs horizontally lying objects in < 5 ms."""
+    import time
+    rng = np.random.default_rng(42)
+
+    # 1. Upright bottle (height 20 cm, width 6 cm) sitting on table z = -0.45 m
+    table_z = -0.45
+    n = 240
+    bottle_pts = np.column_stack([
+        0.50 + rng.uniform(-0.03, 0.03, n),
+        0.15 + rng.uniform(-0.03, 0.03, n),
+        table_z + rng.uniform(0.015, 0.215, n),
+    ])
+    # Mix in 60 tabletop points that should be filtered out
+    table_pts = np.column_stack([
+        0.50 + rng.uniform(-0.06, 0.06, 60),
+        0.15 + rng.uniform(-0.06, 0.06, 60),
+        table_z + rng.uniform(-0.005, 0.008, 60),
+    ])
+    t0 = time.perf_counter()
+    geom_up = D.estimate_object_geometry_3d(np.vstack([bottle_pts, table_pts]), table_z_m=table_z)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert geom_up is not None
+    assert elapsed_ms < 10.0
+    assert geom_up.verticality > 0.90
+    assert geom_up.lying_flat is False
+    assert geom_up.closing_axis_base is None
+    assert geom_up.height_above_table_m is not None and geom_up.height_above_table_m > 0.16
+
+    # 2. Horizontally lying bar/remote along 30 deg in XY plane (length 18 cm, width 4 cm, height 3 cm)
+    theta = math.radians(30.0)
+    u_long = np.array([math.cos(theta), math.sin(theta), 0.0])
+    u_short = np.array([-math.sin(theta), math.cos(theta), 0.0])
+    s_long = rng.uniform(-0.09, 0.09, n)
+    s_short = rng.uniform(-0.02, 0.02, n)
+    s_z = rng.uniform(0.015, 0.045, n)
+    lying_pts = (
+        np.array([0.48, 0.10, table_z])[None, :]
+        + s_long[:, None] * u_long[None, :]
+        + s_short[:, None] * u_short[None, :]
+        + s_z[:, None] * np.array([[0.0, 0.0, 1.0]])
+    )
+    geom_flat = D.estimate_object_geometry_3d(lying_pts, table_z_m=table_z)
+    assert geom_flat is not None
+    assert geom_flat.verticality < 0.15
+    assert geom_flat.elongation >= 2.0
+    assert geom_flat.lying_flat is True
+    assert geom_flat.closing_axis_base is not None
+    # Closing axis must be perpendicular to the horizontal long axis
+    dot_long = abs(float(np.dot(np.array(geom_flat.closing_axis_base), u_long)))
+    assert dot_long < 0.15
+
+
+def test_resolve_auto_approach_upright_vs_flat_and_gripper_alignment():
+    """Auto approach keeps side level for tall objects, tilts down for flat/lying objects on
+    dexterous hands, and aligns top_down jaw closing axis for parallel grippers."""
+    dex = Prof.PRESETS["dexterous_hand"]
+    grip = Prof.PRESETS["parallel_gripper"]
+
+    geom_up = D.ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=1.0,
+        elongation=3.0,
+        extents_3d=(0.06, 0.06, 0.20),
+        closing_axis_base=None,
+        height_above_table_m=0.20,
+        point_count=100,
+    )
+    m_up, tilt_up, hint_up = P.resolve_auto_approach(dex, extent_m=(0.065, 0.20), geometry_3d=geom_up)
+    assert m_up == "side"
+    assert tilt_up == pytest.approx(0.0)
+    assert hint_up is None
+
+    geom_flat = D.ObjectGeometry3D(
+        major_axis_base=(0.866, 0.5, 0.0),
+        verticality=0.0,
+        elongation=3.2,
+        extents_3d=(0.16, 0.09, 0.03),
+        closing_axis_base=(0.5, -0.866, 0.0),
+        height_above_table_m=0.035,
+        point_count=100,
+    )
+    m_flat, tilt_flat, _ = P.resolve_auto_approach(dex, extent_m=(0.16, 0.035), geometry_3d=geom_flat)
+    assert m_flat == "side"
+    assert tilt_flat >= 0.50
+
+    m_grip, tilt_grip, hint_grip = P.resolve_auto_approach(grip, extent_m=(0.16, 0.035), geometry_3d=geom_flat)
+    assert m_grip == "top_down"
+    assert tilt_grip == pytest.approx(0.0)
+    assert hint_grip == geom_flat.closing_axis_base
+
+
+def test_auto_approach_mode_hysteresis_and_handoff_metadata():
+    """Single-frame flat noise must NOT flip locked side mode; 5 consistent confirmed frames
+    do adapt, and arrived handoff carries approach_mode, approach_tilt_rad, and object_geometry."""
+    prof = Prof.parse_profile({
+        "name": "dexterous_hand",
+        "tcp_offset": [0.032, 0.0, -0.050, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "standoff_m": 0.16,
+        "finger_length_m": 0.090,
+    })
+    cfg = P.Config(min_table_z_m=-0.7, confirm_hits=2, confirm_window=3, settle_s=0.05)
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="object",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+        auto_approach_mode=True,
+    )
+    target = np.array([0.48, 0.15, -0.35], dtype=np.float64)
+    geom_up = D.ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0), verticality=0.98, elongation=2.5,
+        extents_3d=(0.065, 0.065, 0.20), height_above_table_m=0.20, point_count=80,
+    )
+    geom_flat = D.ObjectGeometry3D(
+        major_axis_base=(1.0, 0.0, 0.0), verticality=0.05, elongation=3.0,
+        extents_3d=(0.16, 0.04, 0.03), closing_axis_base=(0.0, 1.0, 0.0),
+        height_above_table_m=0.035, point_count=80,
+    )
+    obs_up = Observation3D(position_base=target, depth_m=0.7, extent_m=(0.065, 0.20), confidence=0.9, geometry_3d=geom_up)
+    obs_flat = Observation3D(position_base=target, depth_m=0.7, extent_m=(0.16, 0.035), confidence=0.9, geometry_3d=geom_flat)
+
+    live_tcp = (0.32, 0.15, -0.35, 0.5, 0.5, 0.5, 0.5)
+    live_flange = G.tcp_to_flange(live_tcp, prof.tcp_offset)
+
+    # Confirm upright -> locks side with tilt=0
+    for _ in range(3):
+        dec = P.step(candidates_3d=[obs_up], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+    assert st.resolved_approach_mode == "side"
+    assert st.resolved_approach_tilt_rad == pytest.approx(0.0)
+
+    # 2 noisy flat frames must NOT flip locked tilt (hysteresis = 5 frames)
+    for _ in range(2):
+        P.step(candidates_3d=[obs_flat], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+    assert st.resolved_approach_tilt_rad == pytest.approx(0.0)
+
+    # 5+ consecutive flat frames DO flip to angled downward approach
+    for _ in range(10):
+        dec = P.step(candidates_3d=[obs_flat], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+        if dec.flange_pose is not None:
+            live_flange = dec.flange_pose
+    assert st.resolved_approach_tilt_rad >= 0.50
+
+    # Drive to arrival and verify handoff metadata
+    for _ in range(80):
+        dec = P.step(candidates_3d=[obs_flat], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+        if dec.flange_pose is not None:
+            live_flange = dec.flange_pose
+        if dec.status in (P.ARRIVED, P.FAILED):
+            break
+    assert dec.status == P.ARRIVED
+    assert dec.handoff is not None
+    assert dec.handoff["approach_mode"] == "side"
+    assert dec.handoff["approach_tilt_rad"] >= 0.50
+    assert dec.handoff["object_geometry"]["lying_flat"] is True
+
+
+

@@ -313,7 +313,10 @@ class ArmNaviPlugin:
                         "type": "string",
                         "enum": ["auto", *profile_mod.APPROACH_MODES],
                         "default": "auto",
-                        "description": "抵近模式：auto（默认，沿用 eef_profile 声明）/ side（侧抓）/ top_down（俯抓）/ front / direct / custom",
+                        "description": (
+                            "抵近模式：auto（默认，基于目标前景点云 3D 几何与高度自动适配竖立侧抓 / 矮扁斜抓或俯抓，"
+                            "并在水平躺倒时自动对齐夹爪开合轴）/ side（侧抓）/ top_down（俯抓）/ front / direct / custom"
+                        ),
                     },
                     "profile": {
                         "description": (
@@ -1017,6 +1020,7 @@ class ArmNaviPlugin:
                 profile=eff_profile,
                 tracker=TargetTracker3D(policy_mod.tracker_config_from(self._config)),
                 last_handoff=prev_handoff,
+                auto_approach_mode=(not raw_mode or raw_mode == "auto"),
             )
             self._paused = False
             self._acp_action_id = action_id
@@ -1844,6 +1848,15 @@ class ArmNaviPlugin:
             return None, min(objects_ms or now_ms, depth_ms or now_ms), True
 
         flange_mat = geom_mod.pose_to_matrix(live_flange) if live_flange is not None else None
+        try:
+            T_body_cam = camera_mod.resolve_body_from_camera(extr, flange_matrix_base=flange_mat)
+        except camera_mod.CameraGeometryError:
+            T_body_cam = None
+        table_z = (
+            self._last_scene.table.z_m
+            if (self._last_scene is not None and self._last_scene.table is not None)
+            else None
+        )
         with self._lock:
             has_active_track = self._state.tracker.position is not None
         matched = policy_mod.match_objects(
@@ -1869,6 +1882,10 @@ class ArmNaviPlugin:
                 )
             except camera_mod.CameraGeometryError:
                 continue
+            geom_3d = None
+            if T_body_cam is not None and sample.points_cam is not None and sample.points_cam.shape[0] >= 12:
+                pts_base = sample.points_cam @ T_body_cam[:3, :3].T + T_body_cam[:3, 3]
+                geom_3d = depth_mod.estimate_object_geometry_3d(pts_base, table_z_m=table_z)
             bbox = obj.get("bbox_norm")
             bbox_t = (
                 (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
@@ -1885,6 +1902,7 @@ class ArmNaviPlugin:
                     hue=policy_mod.hue_of(obj),
                     key=policy_mod.object_key(obj),
                     raw_object=obj,
+                    geometry_3d=geom_3d,
                 )
             )
         stamps = [objects_ms, depth_ms]
@@ -2197,7 +2215,7 @@ class ArmNaviPlugin:
 
                 if stage == "prepare_grasp":
                     ins = ack.get("align_and_insert") if isinstance(ack.get("align_and_insert"), dict) else {}
-                    eff_prof = self._profile.for_arm(self._state.arm)
+                    eff_prof = (self._approach_profile_base or self._profile).for_arm(self._state.arm)
                     raw_ins_depth = ins.get("insert_depth_m")
                     if (
                         type(raw_ins_depth) is not bool

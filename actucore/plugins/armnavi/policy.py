@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from .depth import ObjectGeometry3D
 from .geometry import (
     axis_angle_to_matrix,
     build_approach_rotation,
@@ -152,9 +153,12 @@ class HandoffSnapshot:
     recommended_insert_m: float
     profile_name: str
     arm: str = ""
+    approach_mode: str = ""
+    approach_tilt_rad: float = 0.0
+    object_geometry: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "target": self.target,
             "frame": self.frame,
             "target_position_base": [round(v, 4) for v in self.target_position_base],
@@ -171,6 +175,12 @@ class HandoffSnapshot:
             "profile": self.profile_name,
             "arm": self.arm,
         }
+        if self.approach_mode:
+            out["approach_mode"] = self.approach_mode
+            out["approach_tilt_rad"] = round(float(self.approach_tilt_rad), 4)
+        if self.object_geometry is not None:
+            out["object_geometry"] = self.object_geometry
+        return out
 
 
 @dataclass
@@ -217,6 +227,13 @@ class State:
     last_approach_tcp: tuple[float, ...] | None = None
     last_approach_dir: tuple[float, float, float] | None = None
     last_handoff: HandoffSnapshot | None = None
+    # Automatic approach-mode selection (from 3D foreground geometry + object height)
+    # with multi-frame confirmation hysteresis so single-frame depth noise never flips
+    # wrist orientation mid-approach.
+    auto_approach_mode: bool = False
+    resolved_approach_mode: str = ""
+    resolved_approach_tilt_rad: float | None = None
+    _auto_mode_flip_streak: int = 0
     # Close-range self-occlusion lock: once confirmed and TCP enters the arm's
     # eye-to-hand occlusion zone, keep the last confirmed static 3D target so
     # the robot's own arm crossing the camera view does not abort arrival.
@@ -532,11 +549,16 @@ def arm_reach_spec(config: Config, arm: str) -> tuple[tuple[float, float, float]
     return config.shoulder_origin, config.max_reach_m
 
 
-def _min_clearance_z(tcp_pose: tuple[float, ...], profile: EEFProfile) -> float:
+def _min_clearance_z(
+    tcp_pose: tuple[float, ...],
+    profile: EEFProfile,
+    *,
+    finger_scale: float = 1.0,
+) -> float:
     tcp_z = float(tcp_pose[2])
     R_tcp = quat_to_matrix(tcp_pose[3:7])
     z_axis_z = float(R_tcp[2, 2])
-    fingertip_z = tcp_z + min(0.0, z_axis_z) * profile.finger_length_m
+    fingertip_z = tcp_z + min(0.0, z_axis_z) * profile.finger_length_m * float(finger_scale)
     return min(tcp_z, fingertip_z)
 
 
@@ -727,6 +749,7 @@ def _check_pose_safety(
     allow_table_z_recovery_from: tuple[float, ...] | None = None,
     scene: SceneSnapshot | None = None,
     check_obstacles: bool = False,
+    contact_zone: bool = False,
 ) -> str:
     """Return an empty string if safe, or a human-readable violation message."""
     # 1. Workspace bounding box on flange (which is what IK actually solves for)
@@ -750,10 +773,14 @@ def _check_pose_safety(
             )
 
     # 3. Static table / floor Z clearance guard on TCP and protruding fingertips
-    min_z = _min_clearance_z(tcp_pose, profile)
+    # During slow `align_and_insert` contact-zone motion, fingers are pre-shaped/curled
+    # (~65% straight overhang) and may descend closer to the tabletop (+5 mm floor)
+    # while remaining strictly above the detected table plane.
+    finger_scale = 0.65 if contact_zone else 1.0
+    min_z = _min_clearance_z(tcp_pose, profile, finger_scale=finger_scale)
     if min_z < config.min_table_z_m:
         if allow_table_z_recovery_from is not None:
-            live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile)
+            live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile, finger_scale=finger_scale)
             if live_min_z < config.min_table_z_m and min_z > live_min_z + 1e-4:
                 return ""
         return (
@@ -764,12 +791,13 @@ def _check_pose_safety(
     # 4. Depth-detected tabletop & under-table exclusion prism (only forward of front edge)
     if config.auto_table_avoidance and scene is not None and scene.table is not None:
         tbl = scene.table
-        eff_table_z = tbl.z_m + config.table_margin_m
+        eff_margin = min(config.table_margin_m, 0.005) if contact_zone else config.table_margin_m
+        eff_table_z = tbl.z_m + eff_margin
         front_x = tbl.front_x_m - 0.04
         in_table_x = max(float(tcp_pose[0]), float(flange_pose[0])) >= front_x
         if in_table_x and min_z < eff_table_z:
             if allow_table_z_recovery_from is not None:
-                live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile)
+                live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile, finger_scale=finger_scale)
                 # Allow strictly rising or retreating back behind the table edge
                 if live_min_z < eff_table_z and (
                     min_z > live_min_z + 1e-4 or float(tcp_pose[0]) < float(allow_table_z_recovery_from[0]) - 1e-4
@@ -816,6 +844,64 @@ def _check_pose_safety(
 # ── Approach / insert / retreat goal synthesis ───────────────────────────────
 
 
+_AUTO_ANGLED_TILT_RAD = 0.55  # ~31.5 deg downward pitch for flat/low objects on side-mounted hands
+_AUTO_MODE_FLIP_FRAMES = 5
+
+
+def resolve_auto_approach(
+    profile: EEFProfile,
+    *,
+    extent_m: tuple[float, float] | None = None,
+    geometry_3d: ObjectGeometry3D | None = None,
+) -> tuple[str, float, tuple[float, float, float] | None]:
+    """Choose `(approach_mode, approach_tilt_rad, closing_axis_hint)` from 3D object geometry.
+
+    Respects each end-effector's kinematics:
+    - `top_down` tools (parallel grippers / suction): stay `top_down` and align jaw
+      closing axis perpendicular to a horizontally lying elongated object's principal axis.
+    - `side` / `front` tools (humanoid dexterous hands): keep level side approach for
+      upright objects (bottles, mugs, cans) and pitch downward (~31.5 deg) for flat/low
+      or horizontally lying tabletop objects without forcing a 90 deg wrist-pitch limit.
+    """
+    base_mode = profile.approach_mode
+    base_tilt = float(profile.approach_tilt_rad)
+    if (
+        profile.orientation_mode == "position_only"
+        or profile.preferred_orientation is not None
+        or base_mode in ("custom", "direct")
+    ):
+        return base_mode, base_tilt, None
+
+    obj_h: float | None = None
+    if geometry_3d is not None and geometry_3d.height_above_table_m is not None and geometry_3d.height_above_table_m > 0.005:
+        obj_h = float(geometry_3d.height_above_table_m)
+    elif geometry_3d is not None and geometry_3d.extents_3d[2] > 0.005:
+        obj_h = float(geometry_3d.extents_3d[2])
+    elif extent_m is not None and extent_m[1] > 0.005:
+        obj_h = float(extent_m[1])
+
+    obj_w: float | None = float(extent_m[0]) if (extent_m is not None and extent_m[0] > 0.005) else None
+
+    low_flat = obj_h is not None and obj_h < 0.068 and (obj_w is None or obj_w >= 0.025 or obj_h < 0.055)
+    lying_elongated = (
+        geometry_3d is not None
+        and geometry_3d.lying_flat
+        and (obj_h is None or obj_h < 0.095)
+    )
+    is_flat_or_lying = low_flat or lying_elongated
+
+    if base_mode == "top_down":
+        closing_hint = geometry_3d.closing_axis_base if geometry_3d is not None else None
+        return "top_down", 0.0, closing_hint
+
+    if base_mode in ("side", "front"):
+        if is_flat_or_lying:
+            return base_mode, max(base_tilt, _AUTO_ANGLED_TILT_RAD), None
+        return base_mode, base_tilt, None
+
+    return base_mode, base_tilt, None
+
+
 def compute_approach_tcp_pose(
     target_pos_base: np.ndarray,
     live_tcp_pose: tuple[float, ...],
@@ -823,15 +909,20 @@ def compute_approach_tcp_pose(
     config: Config,
     *,
     arm: str = "",
+    approach_mode_override: str | None = None,
+    approach_tilt_override: float | None = None,
+    closing_axis_hint: tuple[float, float, float] | None = None,
 ) -> tuple[tuple[float, ...], tuple[float, float, float]]:
     """Compute the pre-grasp TCP pose in `base_link` and the unit approach direction."""
     sh, _ = arm_reach_spec(config, arm)
+    eff_mode = approach_mode_override or profile.approach_mode
+    eff_tilt = float(profile.approach_tilt_rad if approach_tilt_override is None else approach_tilt_override)
     approach_dir = compute_approach_direction(
-        approach_mode=profile.approach_mode,
+        approach_mode=eff_mode,
         target_pos_base=target_pos_base,
         current_tcp_pos_base=live_tcp_pose[:3],
         custom_dir=profile.approach_dir,
-        approach_tilt_rad=profile.approach_tilt_rad,
+        approach_tilt_rad=eff_tilt,
         shoulder_origin_base=sh,
     )
     tcp_pos = target_pos_base - profile.standoff_m * approach_dir
@@ -843,7 +934,8 @@ def compute_approach_tcp_pose(
     else:
         tcp_quat = build_approach_rotation(
             approach_dir,
-            approach_mode=profile.approach_mode,
+            approach_mode=eff_mode,
+            closing_axis_hint=closing_axis_hint,
             current_tcp_quat=live_tcp_pose[3:7],
             roll_rad=profile.roll_rad,
         )
@@ -976,6 +1068,7 @@ def _drive_toward_goal(
 ) -> Decision:
     # Convert goal TCP -> flange and verify safety BEFORE moving a millimetre.
     goal_flange = tcp_to_flange(goal_tcp, state.profile.tcp_offset)
+    is_contact = state.mode == MODE_ALIGN_INSERT
     violation = _check_pose_safety(
         goal_tcp,
         goal_flange,
@@ -985,6 +1078,7 @@ def _drive_toward_goal(
         allow_table_z_recovery_from=live_tcp,
         scene=scene,
         check_obstacles=check_obstacles,
+        contact_zone=is_contact,
     )
     if violation:
         state.failed_reason = violation
@@ -1017,6 +1111,17 @@ def _drive_toward_goal(
                     recommended_insert_m=state.profile.insert_depth_m,
                     profile_name=state.profile.name,
                     arm=state.arm,
+                    approach_mode=state.resolved_approach_mode or state.profile.approach_mode,
+                    approach_tilt_rad=(
+                        float(state.resolved_approach_tilt_rad)
+                        if state.resolved_approach_tilt_rad is not None
+                        else float(state.profile.approach_tilt_rad)
+                    ),
+                    object_geometry=(
+                        state.tracker.geometry_3d.to_dict()
+                        if state.tracker.geometry_3d is not None
+                        else None
+                    ),
                 )
                 state.last_handoff = snap
                 handoff_dict = snap.to_dict()
@@ -1109,6 +1214,7 @@ def _drive_toward_goal(
         allow_table_z_recovery_from=live_tcp,
         scene=scene,
         check_obstacles=check_obstacles,
+        contact_zone=is_contact,
     )
     if step_violation:
         state.failed_reason = step_violation
@@ -1313,8 +1419,41 @@ def step(
         assert state.tracker.position is not None
         target_pos = state.tracker.position
     target_tuple = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
+    eff_mode: str | None = None
+    eff_tilt: float | None = None
+    closing_hint: tuple[float, float, float] | None = None
+    if state.auto_approach_mode:
+        rec_mode, rec_tilt, closing_hint = resolve_auto_approach(
+            state.profile,
+            extent_m=state.tracker.extent_m,
+            geometry_3d=state.tracker.geometry_3d,
+        )
+        if not state.resolved_approach_mode:
+            state.resolved_approach_mode = rec_mode
+            state.resolved_approach_tilt_rad = rec_tilt
+            state._auto_mode_flip_streak = 0
+        elif (
+            rec_mode == state.resolved_approach_mode
+            and abs(rec_tilt - float(state.resolved_approach_tilt_rad or 0.0)) < 1e-3
+        ):
+            state._auto_mode_flip_streak = 0
+        elif state.tracker.is_live_confirmed:
+            state._auto_mode_flip_streak += 1
+            if state._auto_mode_flip_streak >= _AUTO_MODE_FLIP_FRAMES:
+                state.resolved_approach_mode = rec_mode
+                state.resolved_approach_tilt_rad = rec_tilt
+                state._auto_mode_flip_streak = 0
+        eff_mode = state.resolved_approach_mode
+        eff_tilt = state.resolved_approach_tilt_rad
     approach_tcp, approach_dir = compute_approach_tcp_pose(
-        target_pos, live_tcp, state.profile, config, arm=state.arm
+        target_pos,
+        live_tcp,
+        state.profile,
+        config,
+        arm=state.arm,
+        approach_mode_override=eff_mode,
+        approach_tilt_override=eff_tilt,
+        closing_axis_hint=closing_hint,
     )
     state.last_target_base = target_tuple
     state.last_approach_tcp = approach_tcp

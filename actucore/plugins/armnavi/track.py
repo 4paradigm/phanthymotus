@@ -23,6 +23,8 @@ import math
 
 import numpy as np
 
+from .depth import ObjectGeometry3D
+
 IDLE = "idle"
 TENTATIVE = "tentative"
 CONFIRMED = "confirmed"
@@ -43,6 +45,7 @@ class Observation3D:
     hue: float | None = None
     key: str = ""
     raw_object: dict = field(default_factory=dict)
+    geometry_3d: ObjectGeometry3D | None = None
 
 
 @dataclass
@@ -72,6 +75,7 @@ class TargetTracker3D:
         self.position: np.ndarray | None = None
         self.velocity: np.ndarray = np.zeros(3, dtype=np.float64)
         self.extent_m: tuple[float, float] | None = None
+        self.geometry_3d: ObjectGeometry3D | None = None
         self.last_depth_m: float | None = None
         self.last_bbox: tuple[float, float, float, float] | None = None
         self.hue: float | None = None
@@ -139,10 +143,60 @@ class TargetTracker3D:
                 self.velocity = (1.0 - va) * self.velocity + va * inst_vel
             self.position = new_pos
         self.extent_m = obs.extent_m
+        if obs.geometry_3d is not None:
+            self._update_geometry(obs.geometry_3d)
         self.last_depth_m = obs.depth_m
         self.last_bbox = obs.bbox_norm
         if obs.hue is not None:
             self.hue = obs.hue
+
+    def _update_geometry(self, geom: ObjectGeometry3D) -> None:
+        prev = self.geometry_3d
+        if prev is None:
+            self.geometry_3d = geom
+            return
+        a = max(0.1, min(1.0, self.cfg.pos_alpha))
+        # Hemisphere-aligned smoothing for unit principal axis (prevents +-180 deg sign jumps)
+        p_ax = np.asarray(prev.major_axis_base, dtype=np.float64)
+        n_ax = np.asarray(geom.major_axis_base, dtype=np.float64)
+        if float(np.dot(p_ax, n_ax)) < 0.0:
+            n_ax = -n_ax
+        blended = (1.0 - a) * p_ax + a * n_ax
+        bnorm = float(np.linalg.norm(blended))
+        if bnorm > 1e-6:
+            blended = blended / bnorm
+        else:
+            blended = n_ax
+
+        closing: tuple[float, float, float] | None = geom.closing_axis_base
+        if prev.closing_axis_base is not None and geom.closing_axis_base is not None:
+            pc = np.asarray(prev.closing_axis_base, dtype=np.float64)
+            nc = np.asarray(geom.closing_axis_base, dtype=np.float64)
+            if float(np.dot(pc, nc)) < 0.0:
+                nc = -nc
+            bc = (1.0 - a) * pc + a * nc
+            cnorm = float(np.linalg.norm(bc))
+            if cnorm > 1e-6:
+                bc = bc / cnorm
+                closing = (float(bc[0]), float(bc[1]), float(bc[2]))
+
+        ext = tuple(
+            float((1.0 - a) * pe + a * ne)
+            for pe, ne in zip(prev.extents_3d, geom.extents_3d)
+        )
+        hat = geom.height_above_table_m
+        if prev.height_above_table_m is not None and geom.height_above_table_m is not None:
+            hat = float((1.0 - a) * prev.height_above_table_m + a * geom.height_above_table_m)
+
+        self.geometry_3d = ObjectGeometry3D(
+            major_axis_base=(float(blended[0]), float(blended[1]), float(blended[2])),
+            verticality=abs(float(blended[2])),
+            elongation=float((1.0 - a) * prev.elongation + a * geom.elongation),
+            extents_3d=(ext[0], ext[1], ext[2]),
+            closing_axis_base=closing,
+            height_above_table_m=hat,
+            point_count=geom.point_count,
+        )
 
     def seed_confirmed(self, position_base: np.ndarray, extent_m: tuple[float, float] | None = None) -> None:
         """Seed tracker in CONFIRMED state (e.g. from approach handoff for align_and_insert visual refine)."""
@@ -250,6 +304,7 @@ class TargetTracker3D:
             ),
             "depth_m": self.last_depth_m,
             "extent_m": list(self.extent_m) if self.extent_m is not None else None,
+            "geometry_3d": self.geometry_3d.to_dict() if self.geometry_3d is not None else None,
             "coasting_s": round(self.coasting_s, 3),
             "gate_radius_m": round(self._current_gate_radius(), 3),
         }
