@@ -4,8 +4,10 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("kind, name", [("control", "tron2_bottle_grasp"), ("perception", "tron2_bottle_locator")])
-@pytest.mark.parametrize("version", ["v1", "v2", "v3"])
+@pytest.mark.parametrize("kind, name, version", [
+    *(("control", "tron2_bottle_grasp", v) for v in ("v1", "v2", "v3")),
+    *(("perception", "tron2_bottle_locator", v) for v in ("v1", "v2", "v3", "v4")),
+])
 def test_reference_solver(kind, name, version, monkeypatch):
     refs = Path(__file__).resolve().parent
     monkeypatch.syspath_prepend(str(refs.parents[3]))
