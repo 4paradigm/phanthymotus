@@ -91,6 +91,20 @@ export function classifyDiffLine(line) {
   return 'diff-ctx';
 }
 
+export function readAuthToken(ls, ss) {
+  try {
+    return (
+      ls?.getItem('phanthy_access_token')
+      || ss?.getItem('phanthy_access_token')
+      || ls?.getItem('phanthy_token')
+      || ss?.getItem('phanthy_token')
+      || ''
+    );
+  } catch {
+    return '';
+  }
+}
+
 // ── Browser Runtime (skipped under Node unit tests) ──────────────────────────
 if (typeof document !== 'undefined') {
   const state = {
@@ -100,15 +114,35 @@ if (typeof document !== 'undefined') {
     solvers: [],
     selectedEpisodeId: null,
     lastDiffText: '',
+    kfObjectUrls: [],
     filters: { taskId: '', env: '', mode: '', outcome: '' },
   };
 
-  function getAuthToken() {
+  function consumeUrlToken() {
     try {
-      return localStorage.getItem('phanthy_token') || sessionStorage.getItem('phanthy_token') || '';
-    } catch {
-      return '';
+      const url = new URL(location.href);
+      let token = url.searchParams.get('token');
+      if (!token && url.hash.startsWith('#token=')) {
+        token = decodeURIComponent(url.hash.slice('#token='.length));
+      }
+      if (!token) return;
+      localStorage.setItem('phanthy_access_token', token);
+      url.searchParams.delete('token');
+      if (url.hash.startsWith('#token=')) url.hash = '';
+      history.replaceState(null, '', url.pathname + url.search + url.hash);
+    } catch { /* ignore */ }
+  }
+
+  function getAuthToken() {
+    return readAuthToken(typeof localStorage !== 'undefined' ? localStorage : null,
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+  }
+
+  function revokeKeyframeUrls() {
+    for (const u of state.kfObjectUrls) {
+      try { URL.revokeObjectURL(u); } catch { /* ignore */ }
     }
+    state.kfObjectUrls = [];
   }
 
   async function api(path, opts = {}) {
@@ -379,15 +413,27 @@ if (typeof document !== 'undefined') {
       const ep = await api(`/api/rsi/episodes/${encodeURIComponent(episodeId)}`);
       document.getElementById('drawer-eyebrow').textContent = `${(MODE_LABELS[ep.mode] || ep.mode).toUpperCase()} · ${ep.env.toUpperCase()} · ${ep.ood ? 'OOD' : 'ID'}`;
 
+      revokeKeyframeUrls();
       const kfLabels = Object.keys(ep.keyframes || {});
-      const kfHtml = kfLabels.length
-        ? `<div class="kf-grid">${kfLabels.map((label) => {
-            const url = `/api/rsi/episodes/${encodeURIComponent(episodeId)}/keyframe/${encodeURIComponent(label)}`;
-            return `<figure class="kf-card" data-kf-url="${esc(url)}" data-kf-label="${esc(label)}">
-              <img src="${esc(url)}" alt="${esc(label)}" loading="lazy">
+      const token = getAuthToken();
+      const kfEntries = await Promise.all(kfLabels.map(async (label) => {
+        const rawUrl = `/api/rsi/episodes/${encodeURIComponent(episodeId)}/keyframe/${encodeURIComponent(label)}`;
+        if (!token) return { label, src: rawUrl };
+        try {
+          const resp = await fetch(rawUrl, { headers: { Authorization: `Bearer ${token}` } });
+          if (!resp.ok) return { label, src: rawUrl };
+          const objUrl = URL.createObjectURL(await resp.blob());
+          state.kfObjectUrls.push(objUrl);
+          return { label, src: objUrl };
+        } catch {
+          return { label, src: rawUrl };
+        }
+      }));
+      const kfHtml = kfEntries.length
+        ? `<div class="kf-grid">${kfEntries.map(({ label, src }) => `<figure class="kf-card" data-kf-url="${esc(src)}" data-kf-label="${esc(label)}">
+              <img src="${esc(src)}" alt="${esc(label)}" loading="lazy">
               <figcaption class="kf-label">${esc(label)}</figcaption>
-            </figure>`;
-          }).join('')}</div>`
+            </figure>`).join('')}</div>`
         : '<div class="rsi-empty">此回合未保存关键帧。</div>';
 
       const aborts = ep.safety_aborts || [];
@@ -454,7 +500,8 @@ if (typeof document !== 'undefined') {
 
   function openDiffModal(title, payload) {
     state.lastDiffText = payload.diff || '';
-    document.getElementById('diff-modal-title').textContent = `PR Diff · ${title}`;
+    const suffix = payload.base_version ? ` (vs ${payload.base_version})` : '';
+    document.getElementById('diff-modal-title').textContent = `PR Diff · ${title}${suffix}`;
     const files = Object.keys(payload.files || {});
     document.getElementById('diff-files-list').innerHTML = files.map((f) => `<span class="rsi-chip"><b>${esc(f)}</b></span>`).join('');
     document.getElementById('diff-code').innerHTML = (payload.diff || '(empty diff)')
@@ -544,7 +591,10 @@ if (typeof document !== 'undefined') {
       });
     });
 
-    const closeDrawer = () => document.getElementById('rsi-drawer-backdrop').classList.add('hidden');
+    const closeDrawer = () => {
+      revokeKeyframeUrls();
+      document.getElementById('rsi-drawer-backdrop').classList.add('hidden');
+    };
     document.getElementById('btn-drawer-close').addEventListener('click', closeDrawer);
     document.getElementById('rsi-drawer-backdrop').addEventListener('click', (e) => {
       if (e.target.id === 'rsi-drawer-backdrop') closeDrawer();
@@ -585,6 +635,7 @@ if (typeof document !== 'undefined') {
     });
   }
 
+  consumeUrlToken();
   bindEvents();
   refreshAll();
 }

@@ -8,6 +8,7 @@ import {
   guardrailState,
   scorecardDelta,
   classifyDiffLine,
+  readAuthToken,
 } from './rsi.js';
 
 test('esc prevents HTML injection', () => {
@@ -51,4 +52,21 @@ test('classifyDiffLine tags unified diff markers', () => {
   assert.equal(classifyDiffLine('+added'), 'diff-add');
   assert.equal(classifyDiffLine('-removed'), 'diff-del');
   assert.equal(classifyDiffLine(' context'), 'diff-ctx');
+});
+
+test('readAuthToken prefers Canvas phanthy_access_token with legacy fallback', () => {
+  const store = (map) => ({ getItem: (k) => map[k] ?? null });
+  assert.equal(
+    readAuthToken(store({ phanthy_access_token: 'CANVAS', phanthy_token: 'OLD' }), store({})),
+    'CANVAS',
+  );
+  assert.equal(
+    readAuthToken(store({}), store({ phanthy_access_token: 'SESSION' })),
+    'SESSION',
+  );
+  assert.equal(
+    readAuthToken(store({ phanthy_token: 'LEGACY' }), store({})),
+    'LEGACY',
+  );
+  assert.equal(readAuthToken(store({}), store({})), '');
 });
