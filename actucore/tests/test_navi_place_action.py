@@ -1828,3 +1828,53 @@ def test_place_fresh_lidar_keeps_full_ttl_across_700ms_map_pose_pause(place_card
     s.card._store_lidar_scan(lidar_pts, lidar_meta, now_ms)
     s.card._tick()
     assert s.packets[-1]["values"] == [0.] * 6
+
+
+def test_place_stamps_blocked_zone_and_replans_alternate_corridor_before_timeout(place_card):
+    """When a closed door blocks the shorter corridor en route, navi must stamp a
+    blocked zone after ~4.5 s (well before the 12 s blocked timeout), replan onto
+    the alternate corridor, reset blocked_for_s, and continue navigating."""
+    import time as real_time
+
+    s = place_card
+    # 80x60 grid at 0.1 m/cell (8 m x 6 m), origin (-2, -3).
+    # Top corridor (y in [-1.5, -0.5] -> rows 15..25) is shorter; bottom corridor
+    # (y in [1.0, 2.2] -> rows 40..52) is an open alternate route around a central island.
+    cells = np.full((60, 80), 100, dtype=np.int8)
+    cells[15:25, 15:65] = 0   # top corridor (y = -1.5 .. -0.5)
+    cells[40:52, 15:65] = 0   # bottom corridor (y = +1.0 .. +2.2)
+    cells[15:52, 15:27] = 0   # west connector (x = -0.5 .. +0.7)
+    cells[15:52, 53:65] = 0   # east connector (x = +3.3 .. +4.5)
+    s.grid(
+        cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+        places=[{"name": "P2", "x": 3.8, "y": -1.0}],
+    )
+    s.depth(distance=2.5)
+    s.pose(x=0.0, y=-1.0, yaw=0.0)
+    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P2"})
+    assert res["state"] == "running", res
+    route = s.card._place_route
+    assert max(p[1] for p in route.path) < 0.0
+
+    # Block the shorter top corridor directly ahead (depth = 0.40 m) for ~5.0 s.
+    replanned = False
+    for _ in range(55):
+        s.now[0] += 0.1
+        s.depth(distance=0.40)
+        s.pose(x=0.0, y=-1.0, yaw=0.0)
+        s.card._tick()
+        if route.blocked_zones:
+            replanned = True
+            break
+    assert replanned, f"expected blocked_zone stamp before timeout, route_block_s={route.route_block_s}"
+    assert route.blocked_replans == 1
+    assert not s.card._state.failed_reason
+
+    # Wait briefly for the background replan thread to install the alternate route.
+    deadline = real_time.monotonic() + 2.0
+    while route.recovery == "planning" and real_time.monotonic() < deadline:
+        real_time.sleep(0.01)
+    assert route.recovery == ""
+    assert max(p[1] for p in route.path) >= 1.0, (route.blocked_zones, route.path)
+    assert s.card._state.blocked_for_s == 0.0
+    assert not s.card._state.failed_reason

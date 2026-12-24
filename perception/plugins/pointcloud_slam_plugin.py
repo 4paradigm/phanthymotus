@@ -791,6 +791,9 @@ class PointCloudSlamPlugin:
         settings['resolved_inputs'] = deepcopy((self._resolved_inputs or {}).get('inputs', {}))
         settings['input_provenance'] = deepcopy(self._runtime_provenance)
         restored = None
+        cloud_topic, cloud_fmt = _geometry_binding(self._topics)
+        cameras = (self._project_inputs or {}).get('camera_infos') or {}
+        camera = cameras.get(cloud_topic) if isinstance(cameras, dict) else None
         if bound is not None:
             from .pointcloud_slam_library import copy_native_map
             restored = copy_native_map(_ARCHIVE_DIR, bound, args.get('revision'), session/'restored.db',
@@ -799,15 +802,56 @@ class PointCloudSlamPlugin:
                         'extrinsic_mode', 'color_from_depth'):
                 if settings.get(key) is None and restored['resolved'].get(key) is not None:
                     settings[key] = deepcopy(restored['resolved'][key])
-            if (self._resolved_inputs is None and self._config.get('child_from_cloud') is None and
-                    restored['resolved'].get('pose_capture_mount')):
-                settings.setdefault('pose_capture_mount', True)
+            if self._resolved_inputs is None and self._config.get('child_from_cloud') is None:
+                if restored['resolved'].get('pose_capture_mount'):
+                    settings.setdefault('pose_capture_mount', True)
+                if settings.get('capture_mount') is None and isinstance(restored['resolved'].get('capture_mount'), dict):
+                    settings['capture_mount'] = deepcopy(restored['resolved']['capture_mount'])
+                if (settings.get('extrinsic_mode') == 'dynamic'
+                        and not settings.get('capture_mount')
+                        and not settings.get('pose_capture_mount')):
+                    vendor = camera.get('vendor') if isinstance(camera, dict) else None
+                    if isinstance(vendor, dict) and isinstance(vendor.get('body_mount'), dict):
+                        from .camera_geometry import camera_parameter
+                        from .rgbd_body_mount import validate_mount_declaration
+                        mount = validate_mount_declaration(
+                            vendor['body_mount'], settings.get('cloud_frame') or '')
+                        baseline = camera_parameter(
+                            camera, 'color_from_depth', settings.get('color_from_depth'))
+                        settings['capture_mount'] = dict(
+                            declaration=mount,
+                            source_clock=vendor.get('clock_id'),
+                            clock_reference=deepcopy(vendor.get('clock_reference') or {}),
+                            paired_sensor_odom=False,
+                            color_from_depth=deepcopy(baseline),
+                        )
+                    else:
+                        provenance = restored['resolved'].get('input_provenance')
+                        extrinsic_src = provenance.get('extrinsic_source') if isinstance(provenance, dict) else None
+                        if (isinstance(provenance, dict)
+                                and provenance.get('resolution') == 'declared_capture_mount'
+                                and isinstance(extrinsic_src, dict)
+                                and extrinsic_src.get('topic')):
+                            clock_ref = provenance.get('clock_reference') or {}
+                            settings['capture_mount'] = dict(
+                                declaration=deepcopy(extrinsic_src),
+                                source_clock=clock_ref.get('clock_id'),
+                                clock_reference=deepcopy(clock_ref),
+                                paired_sensor_odom=False,
+                                color_from_depth=deepcopy(settings.get('color_from_depth')),
+                            )
+                if (isinstance(settings.get('capture_mount'), dict)
+                        and settings['capture_mount'].get('color_from_depth') is None
+                        and isinstance(camera, dict)):
+                    from .camera_geometry import camera_parameter
+                    baseline = camera_parameter(camera, 'color_from_depth')
+                    if baseline is not None:
+                        settings['capture_mount']['color_from_depth'] = deepcopy(baseline)
             for key in ('cloud_frame', 'child_frame', 'clock_id'):
                 settings.setdefault(key, '')
         self._require_mapping_inputs(settings)
         node = None
         try:
-            cloud_topic, cloud_fmt = _geometry_binding(self._topics)
             extra_node_kw = {'cloud_format': cloud_fmt} if cloud_fmt != 'sensor/pointcloud2' else {}
             node = RtabmapNode(next(t for t, f in self._topics.items() if f == 'state/odom'),
                 cloud_topic, settings,

@@ -283,7 +283,7 @@ def save_rtabmap_revision(root, artifacts, settings, name, bound_id, request_id,
                     'statistics': artifacts['statistics'], 'resolved': {key: deepcopy(settings.get(key))
                         for key in ('resolved_inputs', 'extrinsic_mode', 'map_plane',
                             'cloud_frame', 'child_frame', 'clock_id',
-                            'child_from_cloud', 'input_provenance', 'pose_capture_mount', 'color_from_depth')}}
+                            'child_from_cloud', 'input_provenance', 'pose_capture_mount', 'capture_mount', 'color_from_depth')}}
             places = [p for segment in segments for p in segment.get('places', [])]
             if places:
                 entry.setdefault('tags', {})[str(revision)] = places

@@ -472,9 +472,49 @@ class SavedNavigationNode(Node):
             if prev_state == 'localized' and prev_anchor is not None:
                 try:
                     pred = prev_anchor[1] @ np.linalg.solve(prev_anchor[2], odom_at_match)
-                    applied = _smooth_planar_pose(pred, map_from_body)
                 except np.linalg.LinAlgError:
                     applied = map_from_body
+                else:
+                    err_xy = math.hypot(
+                        float(map_from_body[0, 3]) - float(pred[0, 3]),
+                        float(map_from_body[1, 3]) - float(pred[1, 3]),
+                    )
+                    pyaw = math.atan2(float(pred[1, 0]), float(pred[0, 0]))
+                    myaw = math.atan2(float(map_from_body[1, 0]), float(map_from_body[0, 0]))
+                    err_yaw = abs(math.atan2(math.sin(myaw - pyaw), math.cos(myaw - pyaw)))
+                    loop_id = int(diag.get('loop_closure_id') or 0)
+                    inliers = int(diag.get('visual_inliers') or 0)
+                    match_age_s = max(0.0, received_mono - float(prev_anchor[3]))
+                    if (loop_id <= 0
+                            and (err_xy > 1.0 or err_yaw > math.radians(40.0))
+                            and not (match_age_s >= 15.0 and inliers >= 30)):
+                        log.warning(
+                            '[saved_nav] rejected large proximity-only jump '
+                            '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
+                            err_xy, math.degrees(err_yaw),
+                            diag.get('proximity_detection_id'), inliers, match_age_s,
+                        )
+                        return
+                    if (loop_id > 0 and self._has_rgb_sub and inliers < 30
+                            and (err_xy > 1.2 or err_yaw > math.radians(45.0))
+                            and match_age_s < 10.0):
+                        log.warning(
+                            '[saved_nav] rejected weak large loop jump '
+                            '(err=%.2fm yaw=%.1fdeg loop=%s inliers=%s age=%.1fs)',
+                            err_xy, math.degrees(err_yaw), loop_id, inliers, match_age_s,
+                        )
+                        return
+                    if loop_id > 0 and (inliers >= 30 or not self._has_rgb_sub):
+                        applied = _smooth_planar_pose(
+                            pred, map_from_body, alpha=0.45,
+                            max_xy_m=0.25, max_yaw_rad=math.radians(12.0),
+                        )
+                    else:
+                        applied = _smooth_planar_pose(
+                            pred, map_from_body, alpha=0.35,
+                            max_xy_m=0.12, max_yaw_rad=math.radians(8.0),
+                            snap_xy_m=float('inf'), snap_yaw_rad=float('inf'),
+                        )
             else:
                 applied = map_from_body
             self._anchor = (stamp_ns, applied, odom_at_match, received_mono)

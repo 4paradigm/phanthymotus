@@ -308,3 +308,37 @@ def test_large_floorplan_plans_without_scipy_or_cv2(monkeypatch):
     assert path[0] == (5.0, 15.0)
     assert path[-1] == (25.0, 15.0)
     assert all(grid.segment_clear(a, b) for a, b in zip(path, path[1:]))
+
+
+def test_plan_reference_reroutes_around_dynamic_blocked_zone_and_detects_dead_end():
+    # Two-corridor loop: shorter top corridor (y=2) and longer bottom corridor (y=8).
+    rows = [
+        "#" * 12,
+        "#" + "." * 10 + "#",
+        "#" + "." * 10 + "#",  # top corridor (y=2..3)
+        "#" + "." * 10 + "#",
+        "#..######..#",
+        "#..######..#",
+        "#..######..#",
+        "#" + "." * 10 + "#",
+        "#" + "." * 10 + "#",  # bottom corridor (y=7..9)
+        "#" + "." * 10 + "#",
+        "#" * 12,
+    ]
+    grid = NavigationMap(snapshot(rows, resolution_m=1.0), 0.35)
+    start, goal = (1.5, 2.5), (10.5, 2.5)
+    path_open, _ = grid.plan_reference(start, goal)
+    assert max(p[1] for p in path_open) < 4.5
+
+    # Stamping a blocked zone across the top corridor forces rerouting via bottom.
+    zones = [(6.0, 2.5, 1.8)]
+    path_rerouted, _ = grid.plan_reference(start, goal, blocked_zones=zones)
+    assert max(p[1] for p in path_rerouted) >= 7.0
+    assert grid.path_enters_blocked_zones(path_rerouted, zones) is False
+
+    # Single-corridor dead end still returns a finite path and reports True.
+    single = NavigationMap(snapshot(["#" * 12, "#" + "." * 10 + "#", "#" + "." * 10 + "#", "#" * 12], resolution_m=1.0), 0.35)
+    dead_end_zones = [(6.0, 2.0, 1.5)]
+    dead_path, _ = single.plan_reference((1.5, 2.0), (10.5, 2.0), blocked_zones=dead_end_zones)
+    assert dead_path[0] == (1.5, 2.0) and dead_path[-1] == (10.5, 2.0)
+    assert single.path_enters_blocked_zones(dead_path, dead_end_zones) is True

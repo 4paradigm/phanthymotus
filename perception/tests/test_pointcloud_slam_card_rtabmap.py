@@ -1373,6 +1373,70 @@ def test_saved_fused_dynamic_mount_route_survives_resume(card, monkeypatch):
     assert card._session_settings['extrinsic_mode'] == 'dynamic'
     assert card._session_settings['pose_capture_mount'] is True
 
+
+def test_saved_declared_capture_mount_survives_resume_and_legacy_fallback(card, monkeypatch):
+    from test_pointcloud_slam_rgb_gateway import rgb_camera
+
+    mount = {
+        'schema': 'motus.camera_mount/1',
+        'topic': '/camera/body_mount',
+        'parent_frame': 'base_link',
+        'child_frame': 'ob_camera_head_color_optical_frame',
+        'source': 'tf',
+        'version': 'capture_tf_v1',
+        'mode': 'dynamic',
+        'length_unit': 'm',
+        'transform_direction': 'body_from_camera',
+    }
+    capture_mount_cfg = {
+        'declaration': mount,
+        'source_clock': 'host_realtime',
+        'clock_reference': {'clock_id': 'host_realtime', 'domain_id': 'dom-1'},
+        'paired_sensor_odom': False,
+        'color_from_depth': None,
+    }
+    ready(card)
+    card._runtime_inputs = dict(
+        extrinsic_mode='dynamic',
+        child_from_cloud=None,
+        cloud_frame='ob_camera_head_color_optical_frame',
+        child_frame='base_link',
+        clock_id='host_realtime',
+        capture_mount=capture_mount_cfg,
+    )
+    assert call(card, 'start_mapping', map_name='DynMount')['state'] == 'running'
+    first = call(card, 'stop_mapping')
+    card._config.pop('child_from_cloud', None)
+    card._runtime_inputs = None
+    card._rgb_input = {'topic': '/rgb', 'camera_info': rgb_camera()}
+    original = module.RtabmapNode
+    monkeypatch.setattr(module, 'RtabmapNode',
+                        lambda *args, restored_map=None, **kwargs: original(*args, **kwargs))
+
+    # 1) New saves persist capture_mount directly in 1.json and restore it on resume.
+    assert call(card, 'resume_mapping', map_name=first['map_name'])['state'] == 'running'
+    assert card._session_settings['extrinsic_mode'] == 'dynamic'
+    assert card._session_settings['capture_mount'] == capture_mount_cfg
+    call(card, 'stop_mapping')
+
+    # 2) Legacy saves without capture_mount (like 5f) reconstruct it from input_provenance.
+    import json
+    from pathlib import Path
+    meta_path = Path(module._ARCHIVE_DIR) / 'maps' / first['map_id'] / '1.json'
+    meta = json.loads(meta_path.read_text())
+    meta['resolved']['capture_mount'] = None
+    meta['resolved']['pose_capture_mount'] = None
+    meta['resolved']['input_provenance'] = {
+        'resolution': 'declared_capture_mount',
+        'extrinsic_source': mount,
+        'clock_reference': {'clock_id': 'host_realtime', 'domain_id': 'dom-1'},
+    }
+    meta_path.write_text(json.dumps(meta))
+    assert call(card, 'resume_mapping', map_name=first['map_name'])['state'] == 'running'
+    assert card._session_settings['extrinsic_mode'] == 'dynamic'
+    assert card._session_settings['capture_mount']['declaration'] == mount
+    assert card._session_settings['capture_mount']['source_clock'] == 'host_realtime'
+
 @pytest.mark.parametrize('action', ['select_map', 'load_map', 'delete_map', 'resume_mapping'])
 def test_select_and_delete_require_name_and_reject_ids(card, action):
     capture(card)

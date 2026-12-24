@@ -165,6 +165,10 @@ class PlaceRoute:
     final_approach_min_m: float | None = None
     escape_turn_sign: int = 0
     mppi_hold_s: float = 0.0
+    blocked_zones: list = field(default_factory=list)
+    route_block_s: float = 0.0
+    route_block_anchor: tuple[float, float] | None = None
+    blocked_replans: int = 0
     local_esdf: LocalEsdf = field(default_factory=LocalEsdf)
 
 
@@ -1285,8 +1289,11 @@ class NaviPlugin:
     def _replan_place(self, route, pose):
         escape_target = None
         reason = None
+        zones = tuple(route.blocked_zones)
         try:
-            path, used_soft = route.grid.plan_reference(pose[:2], route.path[-1], start_yaw=pose[2])
+            path, used_soft = route.grid.plan_reference(
+                pose[:2], route.path[-1], start_yaw=pose[2], blocked_zones=zones,
+            )
             if used_soft:
                 log.info("navi: replan using soft-guided reference trajectory from (%.2f, %.2f) (%d waypoints)",
                          pose[0], pose[1], len(path))
@@ -1313,6 +1320,21 @@ class NaviPlugin:
                 route.final_approach_min_m = None
                 route.escape_turn_sign = 0
                 route.mppi_hold_s = 0.0
+                route.route_block_s = 0.0
+                route.route_block_anchor = None
+                if not zones or not route.grid.path_enters_blocked_zones(path, zones):
+                    self._state.blocked_for_s = 0.0
+                    self._state.idle_for_s = 0.0
+                    self._state.reverse_stuck_s = 0.0
+                    self._state.reverse_escape_m = 0.0
+                    self._state.reverse_escaping = False
+                    self._state.reverse_cooldown_s = 0.0
+                else:
+                    log.info(
+                        "navi: replan found no alternate corridor bypassing %d blocked zone(s); "
+                        "retaining blocked timer",
+                        len(zones),
+                    )
                 if escape_target is None or escape_target != prev_escape:
                     route.escape_s = 0.
                 if escape_target is not None:
@@ -1843,6 +1865,70 @@ class NaviPlugin:
                     creep[0] = fvx
                     decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",
                                                    distance_m=distance, bearing=decision.bearing)
+        en_route = (
+            not at_goal
+            and not was_recovering
+            and not route.recovery
+            and decision.status not in (policy_mod.BLIND, policy_mod.ARRIVED, policy_mod.FAILED)
+            and goal_dist > max(0.85, self._config.obstacle_stop_m + 0.25)
+        )
+        if not en_route:
+            route.route_block_s = 0.0
+            route.route_block_anchor = None
+        else:
+            if (route.route_block_anchor is None
+                    or math.hypot(x - route.route_block_anchor[0], y - route.route_block_anchor[1]) >= 0.35):
+                route.route_block_anchor = (x, y)
+                route.route_block_s = 0.0
+            blocked_tick = (
+                decision.status == policy_mod.AVOIDING
+                or self._state.reactive.front_blocked
+                or not decision.values
+                or decision.values[0] <= 0.02
+            )
+            if blocked_tick:
+                route.route_block_s += max(0.0, dt)
+                if route.route_block_s >= 4.5 and route.blocked_replans < 5:
+                    stamp_dist = 0.75
+                    pts = decision.place_body_points
+                    if pts is not None and len(pts) > 0:
+                        import numpy as np
+                        arr = np.asarray(pts, dtype=float)
+                        if arr.ndim == 2 and arr.shape[1] >= 2:
+                            fx = arr[:, 0]
+                            fy = arr[:, 1]
+                            corridor = (
+                                np.isfinite(fx) & np.isfinite(fy)
+                                & (fx >= 0.15) & (fx <= 1.35)
+                                & (np.abs(fy) <= self._config.half_width_m + 0.15)
+                            )
+                            if corridor.any():
+                                cfx = fx[corridor]
+                                near_front = cfx <= float(np.min(cfx)) + 0.30
+                                stamp_dist = max(0.45, min(1.05, float(np.median(cfx[near_front]))))
+                    if distance > 1e-3:
+                        ux, uy = dx / distance, dy / distance
+                    else:
+                        ux, uy = math.cos(yaw), math.sin(yaw)
+                    bx = x + stamp_dist * ux
+                    by = y + stamp_dist * uy
+                    route.blocked_zones.append((bx, by, 0.85))
+                    if len(route.blocked_zones) > 12:
+                        route.blocked_zones.pop(0)
+                    route.blocked_replans += 1
+                    route.route_block_s = 0.0
+                    route.route_block_anchor = None
+                    log.info(
+                        "navi: passage blocked for >=4.5s near (%.2f, %.2f); "
+                        "stamping blocked zone #%d and replanning alternate route",
+                        bx, by, len(route.blocked_zones),
+                    )
+                    route.recovery = "planning"
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
+                    return wait_for_route("前方通道受阻，正在重新规划绕行路线")
+            else:
+                route.route_block_s = max(0.0, route.route_block_s - max(0.0, dt))
         if not at_goal:
             if goal_dist > near_goal_zone_m + .15:
                 route.near_goal_best_m = None

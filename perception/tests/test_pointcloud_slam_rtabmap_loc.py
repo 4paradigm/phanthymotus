@@ -259,3 +259,64 @@ def test_native_localizer_uses_dense_measured_depth_without_hole_fill(tmp_path, 
     out_depth = np.frombuffer(bytes(published[0].right.data), dtype='<u2').reshape(64, 64)
     assert int(out_depth[0, 0]) == 1500
     assert int(out_depth[10, 10]) == 0
+
+
+def test_on_native_localized_rejects_large_prox_and_weak_loop_jumps_while_applying_strong_loop():
+    import threading
+    from plugins.pointcloud_slam_navigation_ros import SavedNavigationNode
+
+    published = []
+    node = SimpleNamespace(
+        _condition=threading.Condition(),
+        _inactive=lambda: False,
+        _latest=(1_000_000_000, np.eye(4), 'base_link', 100.0),
+        _status={'state': 'localized'},
+        _anchor=(1_000_000_000, _planar_matrix(0.0, 0.0, 0.0), _planar_matrix(0.0, 0.0, 0.0), 100.0),
+        _miss_streak=0,
+        _last_diag={},
+        _has_rgb_sub=True,
+        _last_localized_pose=None,
+        _last_localized_anchor=None,
+        _publish_current=lambda: published.append(node._anchor[1].copy()),
+    )
+    odom = _planar_matrix(0.0, 0.0, 0.0)
+
+    # 1) Proximity-only 1.71 m outlier (loop=0, prox=43, inliers=24) must be rejected.
+    SavedNavigationNode._on_native_localized(
+        node, 2_000_000_000, _planar_matrix(1.71, 0.0, 0.0), odom, 101.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 43, 'visual_inliers': 24},
+    )
+    assert published == []
+    assert math.isclose(node._anchor[1][0, 3], 0.0, abs_tol=1e-6)
+
+    # 2) Weak RGB-D loop closure (< 30 inliers) with 1.5 m jump when freshly localized must be rejected.
+    SavedNavigationNode._on_native_localized(
+        node, 3_000_000_000, _planar_matrix(1.50, 0.0, 0.0), odom, 102.0,
+        {'loop_closure_id': 12, 'proximity_detection_id': 0, 'visual_inliers': 20},
+    )
+    assert published == []
+    assert math.isclose(node._anchor[1][0, 3], 0.0, abs_tol=1e-6)
+
+    # 3) Strong loop closure (loop=49, inliers=49) with 0.60 m error applies smoothly with 0.25 m cap.
+    SavedNavigationNode._on_native_localized(
+        node, 4_000_000_000, _planar_matrix(0.60, 0.0, 0.0), odom, 103.0,
+        {'loop_closure_id': 49, 'proximity_detection_id': 0, 'visual_inliers': 49},
+    )
+    assert len(published) == 1
+    assert math.isclose(node._anchor[1][0, 3], 0.25, abs_tol=1e-6)
+
+    # 4) Strong loop closure (loop=49, inliers=49) with 1.5 m error snaps immediately.
+    SavedNavigationNode._on_native_localized(
+        node, 5_000_000_000, _planar_matrix(1.75, 0.0, 0.0), odom, 104.0,
+        {'loop_closure_id': 49, 'proximity_detection_id': 0, 'visual_inliers': 49},
+    )
+    assert len(published) == 2
+    assert math.isclose(node._anchor[1][0, 3], 1.75, abs_tol=1e-6)
+
+    # 5) Moderate proximity match (0.50 m error, loop=0, inliers=24) blends gently (clamped 0.12 m).
+    SavedNavigationNode._on_native_localized(
+        node, 6_000_000_000, _planar_matrix(2.25, 0.0, 0.0), odom, 105.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 55, 'visual_inliers': 24},
+    )
+    assert len(published) == 3
+    assert math.isclose(node._anchor[1][0, 3], 1.87, abs_tol=1e-6)

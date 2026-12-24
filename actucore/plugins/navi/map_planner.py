@@ -773,12 +773,13 @@ class NavigationMap:
                 stack.append((best_i, i1))
         return [p for p, k in zip(points, keep) if k]
 
-    def _plan_soft(self, start, goal):
+    def _plan_soft(self, start, goal, *, blocked_zones=()):
         """Soft-cost A* reference trajectory when strict static clearance is pinched.
 
         Treats the saved map as a soft guidance field (free corridor center = 1x,
-        narrow free clearance = up to 6x, unknown = 12x, static occupied = 80x)
-        so local live RGB-D / LiDAR avoidance governs actual passability.
+        narrow free clearance = up to 6x, unknown = 12x, static occupied = 80x,
+        dynamic blocked zones = 500x) so local live RGB-D / LiDAR avoidance governs
+        actual passability and blocked passages steer rerouting onto alternates.
         """
         a = self._grid(start)
         b = self._grid(goal)
@@ -791,6 +792,39 @@ class NavigationMap:
         if source == target:
             return [tuple(start), tuple(goal)]
 
+        blocked_mask = None
+        if blocked_zones:
+            mask = np.zeros((self.height, self.width), dtype=bool)
+            for bx, by, radius_m in blocked_zones:
+                if radius_m <= 0:
+                    continue
+                gx_z, gy_z = self._grid((bx, by))
+                r_cells = radius_m / self.resolution
+                x0 = max(0, int(math.floor(gx_z - r_cells)))
+                x1 = min(self.width, int(math.ceil(gx_z + r_cells)) + 1)
+                y0 = max(0, int(math.floor(gy_z - r_cells)))
+                y1 = min(self.height, int(math.ceil(gy_z + r_cells)) + 1)
+                if x0 >= x1 or y0 >= y1:
+                    continue
+                xs = (np.arange(x0, x1, dtype=np.float64) + 0.5) - gx_z
+                ys = (np.arange(y0, y1, dtype=np.float64) + 0.5) - gy_z
+                mask[y0:y1, x0:x1] |= (xs[None, :] ** 2 + ys[:, None] ** 2) <= (r_cells * r_cells)
+            if mask.any():
+                # Keep a 0.32 m safety disk around start and goal reachable.
+                keep_r = 0.32 / self.resolution
+                for px_g, py_g in (a, b):
+                    x0 = max(0, int(math.floor(px_g - keep_r)))
+                    x1 = min(self.width, int(math.ceil(px_g + keep_r)) + 1)
+                    y0 = max(0, int(math.floor(py_g - keep_r)))
+                    y1 = min(self.height, int(math.ceil(py_g + keep_r)) + 1)
+                    if x0 >= x1 or y0 >= y1:
+                        continue
+                    xs = (np.arange(x0, x1, dtype=np.float64) + 0.5) - px_g
+                    ys = (np.arange(y0, y1, dtype=np.float64) + 0.5) - py_g
+                    mask[y0:y1, x0:x1] &= (xs[None, :] ** 2 + ys[:, None] ** 2) > (keep_r * keep_r)
+                if mask.any():
+                    blocked_mask = mask
+
         cells = self._cells
         edt = self._edt_sq
         rad = max(1e-3, self._radius)
@@ -800,6 +834,8 @@ class NavigationMap:
         band = max(1e-6, pref - rad)
 
         def cell_penalty(x, y):
+            if blocked_mask is not None and blocked_mask[y, x]:
+                return 500.0
             v = int(cells[y, x])
             if v >= 50:
                 return 80.0
@@ -853,14 +889,58 @@ class NavigationMap:
         world_pts = [tuple(start)] + [self._world((nx + .5, ny + .5)) for nx, ny in nodes[1:-1]] + [tuple(goal)]
         return self._simplify_polyline(world_pts, max(0.15, 1.5 * self.resolution))
 
-    def plan_reference(self, start, goal, start_yaw=None):
+    @staticmethod
+    def path_enters_blocked_zones(path, blocked_zones, *, margin_m=0.05):
+        """Return True if any interior sample of `path` enters a dynamic blocked zone.
+
+        When the robot starts inside a freshly stamped zone right in front of a
+        closed door, turning away to take an alternate corridor is allowed; only
+        moving deeper toward the zone center (through the blocked passage) counts
+        as entering it.
+        """
+        if not blocked_zones or not path or len(path) < 2:
+            return False
+        start = path[0]
+        goal = path[-1]
+        zone_limits = []
+        for bx, by, radius_m in blocked_zones:
+            if radius_m <= 0:
+                continue
+            start_dist = math.hypot(start[0] - bx, start[1] - by)
+            thresh = radius_m + margin_m
+            if start_dist <= thresh:
+                # Started inside this zone's outer halo: allow backing/turning away,
+                # flag only if the path pushes closer toward the blocked center.
+                zone_limits.append((bx, by, start_dist - 0.10, True))
+            else:
+                zone_limits.append((bx, by, thresh, False))
+        if not zone_limits:
+            return False
+        for seg_a, seg_b in zip(path[:-1], path[1:]):
+            seg_len = math.hypot(seg_b[0] - seg_a[0], seg_b[1] - seg_a[1])
+            steps = max(1, int(math.ceil(seg_len / 0.15)))
+            for i in range(steps + 1):
+                t = i / steps
+                px = seg_a[0] + t * (seg_b[0] - seg_a[0])
+                py = seg_a[1] + t * (seg_b[1] - seg_a[1])
+                if math.hypot(px - start[0], py - start[1]) < 0.35:
+                    continue
+                if math.hypot(px - goal[0], py - goal[1]) < 0.35:
+                    continue
+                for bx, by, limit, inside_start in zone_limits:
+                    dist = math.hypot(px - bx, py - by)
+                    if (dist < limit) if inside_start else (dist <= limit):
+                        return True
+        return False
+
+    def plan_reference(self, start, goal, start_yaw=None, *, blocked_zones=()):
         """Plan a soft-cost global reference trajectory without hard-wall detours.
 
         Returns `(path, used_soft_fallback)`. Uses soft-cost A* directly so real
         walls remain high-cost guides while stale static specks or temporary
         obstacles never force giant zigzag detours or sideways escape jumps.
         """
-        path = self._plan_soft(start, goal)
+        path = self._plan_soft(start, goal, blocked_zones=blocked_zones)
         used_soft = not self.has_margin(start, 0.0)
         return path, used_soft
 
