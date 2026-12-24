@@ -373,7 +373,8 @@ def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
         ],
     })
     assert res["ok"] is True
-    assert res["segments"] == 5
+    # First 3 consecutive motion segments (parallel, spline, arc) merge into 1 smooth run + wait + movej = 3
+    assert res["segments"] == 3
 
 
 def test_frames_session_scoped_clear_on_restart():

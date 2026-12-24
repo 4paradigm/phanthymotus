@@ -203,8 +203,14 @@ class TrajectoryPlanner:
         *,
         speed: float,
         blend_radius_m: float = 0.0,
+        periodic: bool = False,
     ) -> tuple[np.ndarray, float]:
-        """Resample a sequence of joint knots with velocity- and acceleration-limited S-curve timing."""
+        """Resample a sequence of joint knots with velocity- and acceleration-limited S-curve timing.
+
+        When ``periodic=True`` (closed-loop cycle), uses uniform arc-length parameterization
+        (``tau = u``) and circular zero-phase binomial smoothing ``[0.25, 0.5, 0.25]`` so the
+        robot glides continuously around the loop without stop-and-go pauses at segment seams.
+        """
         if isinstance(speed, bool) or not math.isfinite(float(speed)):
             raise PlanError("invalid_speed", "speed must be a finite number in [0.05, 1.0]")
         speed = max(0.05, min(1.0, float(speed)))
@@ -215,7 +221,7 @@ class TrajectoryPlanner:
 
         # Smooth interior corners in joint space when blend_radius_m > 0
         knots = [np.asarray(q, dtype=float).copy() for q in q_knots]
-        if blend_radius_m > 0.0 and len(knots) >= 3:
+        if blend_radius_m > 0.0 and len(knots) >= 3 and not periodic:
             alpha = min(0.35, float(blend_radius_m) * 4.0)
             smoothed = [knots[0]]
             for i in range(1, len(knots) - 1):
@@ -225,10 +231,6 @@ class TrajectoryPlanner:
 
         v_max = np.maximum(self.tree.act_max_vel * speed, 1e-3)
         a_max = np.maximum(2.0 * v_max, 1e-2)
-        # Parameterize interior knots by velocity-normalized arc time (never sum per-knot sqrt(dq),
-        # which inflates multi-knot duration by sqrt(N)); apply the 5th-order S-curve accel/decel once
-        # over the whole segment and interpolate with C1-continuous monotone cubic Hermite (PCHIP)
-        # tangents so interior knots have zero velocity/acceleration discontinuities and zero overshoot.
         m = len(knots)
         seg_dt: list[float] = []
         dq_total = np.zeros(self.tree.dof, dtype=float)
@@ -238,9 +240,12 @@ class TrajectoryPlanner:
             seg_dt.append(max(float(np.max(dq / v_max)), 1e-4))
 
         raw_vel_dur = sum(seg_dt)
-        t_vel = 1.875 * raw_vel_dur
-        t_acc = float(np.max(np.sqrt(5.7735 * dq_total / a_max)))
-        total_dur = max(t_vel, t_acc, 1.0 / self.control_hz)
+        if periodic:
+            total_dur = max(raw_vel_dur, 1.0 / self.control_hz)
+        else:
+            t_vel = 1.875 * raw_vel_dur
+            t_acc = float(np.max(np.sqrt(5.7735 * dq_total / a_max)))
+            total_dur = max(t_vel, t_acc, 1.0 / self.control_hz)
 
         # Normalized knot parameter s_k in [0, 1]
         s_knots = np.zeros(m, dtype=float)
@@ -250,7 +255,7 @@ class TrajectoryPlanner:
             s_knots[i + 1] = acc / raw_vel_dur if raw_vel_dur > 0.0 else float(i + 1) / max(1, m - 1)
         s_knots[-1] = 1.0
 
-        # Monotone-preserving PCHIP tangents dq/ds at each knot (zero at endpoints, C1 interior)
+        # Monotone-preserving PCHIP tangents dq/ds at each knot (cyclic at endpoints if periodic)
         h = np.maximum(np.diff(s_knots), 1e-9)
         slopes = np.array([(knots[i + 1] - knots[i]) / h[i] for i in range(m - 1)], dtype=float)
         tangents = np.zeros((m, self.tree.dof), dtype=float)
@@ -264,12 +269,23 @@ class TrajectoryPlanner:
             with np.errstate(divide="ignore", invalid="ignore"):
                 harm = np.where(np.abs(denom) > 1e-12, (w0 + w1) * s0 * s1 / denom, 0.0)
             tangents[i] = np.where(same_sign, harm, 0.0)
+        if periodic and m >= 3:
+            s0, s1 = slopes[-1], slopes[0]
+            same_sign = (s0 * s1) > 0.0
+            w0 = 2.0 * h[0] + h[-1]
+            w1 = h[0] + 2.0 * h[-1]
+            denom = w0 * s1 + w1 * s0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                harm = np.where(np.abs(denom) > 1e-12, (w0 + w1) * s0 * s1 / denom, 0.0)
+            t_wrap = np.where(same_sign, harm, 0.0)
+            tangents[0] = t_wrap
+            tangents[-1] = t_wrap
 
         n_steps = max(2, int(math.ceil(total_dur * self.control_hz)))
         samples = np.zeros((n_steps, self.tree.dof), dtype=float)
         for k in range(n_steps):
-            u = k / float(n_steps - 1)
-            s_curved = _min_jerk(u)
+            u = (k / float(n_steps)) if periodic else (k / float(n_steps - 1))
+            s_curved = u if periodic else _min_jerk(u)
             seg_idx = int(np.searchsorted(s_knots, s_curved, side="right")) - 1
             seg_idx = max(0, min(m - 2, seg_idx))
             hi = h[seg_idx]
@@ -286,6 +302,20 @@ class TrajectoryPlanner:
                 + h01 * knots[seg_idx + 1]
                 + h11 * hi * tangents[seg_idx + 1]
             )
+
+        # Zero-phase binomial smoothing [0.25, 0.5, 0.25] for corner rounding without phase lag
+        if periodic and n_steps >= 6:
+            for _ in range(3):
+                samples = 0.25 * np.roll(samples, -1, axis=0) + 0.5 * samples + 0.25 * np.roll(samples, 1, axis=0)
+        elif blend_radius_m > 0.0 and n_steps >= 6:
+            for _ in range(2):
+                interior = 0.25 * samples[:-2] + 0.5 * samples[1:-1] + 0.25 * samples[2:]
+                samples[1:-1] = interior
+
+        # Clamp non-continuous joints to declared limits after smoothing
+        for j in range(self.tree.dof):
+            if self.tree.act_types[j] != "continuous":
+                samples[:, j] = np.clip(samples[:, j], self.tree.act_lower[j], self.tree.act_upper[j])
         return samples, total_dur
 
     def _suggest_base_pose(self, p_cur: np.ndarray, p_des: np.ndarray) -> list[float]:
@@ -854,10 +884,35 @@ class TrajectoryPlanner:
         if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
             raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
 
-        # Ensure C0-continuous loop wrap when repeat != 1 and not ping_pong:
-        # 1) If seg[0] is an approach from the initial pose and seg[-1] already closes back
-        #    onto seg[1][0] (the end of seg[0]), loop from segment 1 instead of jumping back to seg[0][0].
-        # 2) Otherwise, if seg[-1][-1] != seg[loop_start_seg][0], append a smooth closing segment.
+        # Ensure C0-continuous loop wrap and merge consecutive motion segments so multi-step
+        # trajectories and repeat=-1 loops run continuously without stop-and-go pauses between edges.
+        def _merge_run(run: list[TrajectorySegment], *, is_periodic: bool) -> tuple[TrajectorySegment, float, float]:
+            merged_knots: list[np.ndarray] = []
+            for seg in run:
+                pts = seg.waypoints
+                n_p = pts.shape[0]
+                if n_p == 0:
+                    continue
+                # Subsample ~12 knots per segment to preserve geometry while removing per-segment S-curve stops
+                stride = max(1, n_p // 12)
+                indices = list(range(0, n_p, stride))
+                if indices[-1] != n_p - 1:
+                    indices.append(n_p - 1)
+                for idx_k in indices:
+                    q_k = pts[idx_k]
+                    if not merged_knots or float(np.max(np.abs(q_k - merged_knots[-1]))) > 1e-4:
+                        merged_knots.append(q_k.copy())
+            if is_periodic and len(merged_knots) >= 2 and float(np.max(np.abs(merged_knots[-1] - merged_knots[0]))) > 1e-4:
+                merged_knots.append(merged_knots[0].copy())
+            samples, dur = self._time_sync_joint_path(
+                merged_knots,
+                speed=speed,
+                blend_radius_m=0.02,
+                periodic=is_periodic,
+            )
+            clear = self._check_path_collision(samples, q_obs)
+            return TrajectorySegment(waypoints=samples, label="loop_periodic" if is_periodic else "blended"), dur, clear
+
         loop_start_seg = 0
         if int(repeat) != 1 and not ping_pong and segments:
             q_end = segments[-1].waypoints[-1]
@@ -866,13 +921,48 @@ class TrajectoryPlanner:
                 d_after_entry = float(np.max(np.abs(q_end - segments[1].waypoints[0])))
                 if d_after_entry < 0.08 and d_full > 0.08:
                     loop_start_seg = 1
-            q_loop_start = segments[loop_start_seg].waypoints[0]
-            if float(np.max(np.abs(q_end - q_loop_start))) > 0.03:
-                close_samples, close_dur = self._time_sync_joint_path([q_end.copy(), q_loop_start.copy()], speed=speed)
-                close_clear = self._check_path_collision(close_samples, q_obs)
-                segments.append(TrajectorySegment(waypoints=close_samples, label="loop_close"))
-                total_dur += close_dur
-                min_clear = min(min_clear, close_clear)
+            loop_body = segments[loop_start_seg:]
+            can_merge_loop = len(loop_body) >= 2 and all(
+                not s.stop_on_contact and s.label != "wait" for s in loop_body
+            )
+            if can_merge_loop:
+                merged_seg, merged_dur, merged_clear = _merge_run(loop_body, is_periodic=True)
+                prefix = segments[:loop_start_seg]
+                segments = prefix + [merged_seg]
+                total_dur = sum(s.waypoints.shape[0] / self.control_hz for s in prefix) + merged_dur
+                min_clear = min(min_clear, merged_clear)
+            else:
+                q_loop_start = segments[loop_start_seg].waypoints[0]
+                if float(np.max(np.abs(q_end - q_loop_start))) > 0.03:
+                    close_samples, close_dur = self._time_sync_joint_path([q_end.copy(), q_loop_start.copy()], speed=speed)
+                    close_clear = self._check_path_collision(close_samples, q_obs)
+                    segments.append(TrajectorySegment(waypoints=close_samples, label="loop_close"))
+                    total_dur += close_dur
+                    min_clear = min(min_clear, close_clear)
+        elif len(segments) >= 2:
+            # Merge contiguous non-wait, non-stop_on_contact runs into one smooth S-curve trajectory
+            new_segments: list[TrajectorySegment] = []
+            run: list[TrajectorySegment] = []
+
+            def _flush_run() -> None:
+                nonlocal min_clear
+                if len(run) >= 2:
+                    mseg, _, mclear = _merge_run(run, is_periodic=False)
+                    new_segments.append(mseg)
+                    min_clear = min(min_clear, mclear)
+                else:
+                    new_segments.extend(run)
+                run.clear()
+
+            for seg in segments:
+                if not seg.stop_on_contact and seg.label != "wait":
+                    run.append(seg)
+                else:
+                    _flush_run()
+                    new_segments.append(seg)
+            _flush_run()
+            segments = new_segments
+            total_dur = sum(s.waypoints.shape[0] / self.control_hz for s in segments)
 
         return PlannedTrajectory(
             segments=segments,
