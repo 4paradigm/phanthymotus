@@ -161,6 +161,10 @@ class PlaceRoute:
     near_goal_stall_s: float = 0.
     last_goal_dist_m: float | None = None
     last_yaw_err_rad: float | None = None
+    goal_position_locked: bool = False
+    final_approach_min_m: float | None = None
+    escape_turn_sign: int = 0
+    mppi_hold_s: float = 0.0
     local_esdf: LocalEsdf = field(default_factory=LocalEsdf)
 
 
@@ -1305,6 +1309,10 @@ class NaviPlugin:
                 route.escape_target = escape_target
                 route.near_goal_best_m = None
                 route.near_goal_stall_s = 0.
+                route.goal_position_locked = False
+                route.final_approach_min_m = None
+                route.escape_turn_sign = 0
+                route.mppi_hold_s = 0.0
                 if escape_target is None or escape_target != prev_escape:
                     route.escape_s = 0.
                 if escape_target is not None:
@@ -1504,8 +1512,28 @@ class NaviPlugin:
         error = math.atan2(dy, dx) - yaw
         yaw_err = math.atan2(math.sin(error), math.cos(error))
         on_final_leg = target == route.path[-1]
-        at_goal = on_final_leg and distance <= self._config.place_arrival_tolerance_m
         goal_dist = math.hypot(route.path[-1][0] - x, route.path[-1][1] - y)
+        tol = self._config.place_arrival_tolerance_m
+        unlock_m = max(tol + 0.30, 0.50)
+        if on_final_leg and goal_dist <= unlock_m:
+            route.final_approach_min_m = (
+                goal_dist if route.final_approach_min_m is None
+                else min(route.final_approach_min_m, goal_dist)
+            )
+        elif goal_dist > max(tol + 0.45, 0.65):
+            route.final_approach_min_m = None
+        overshot_goal = (
+            on_final_leg
+            and route.final_approach_min_m is not None
+            and route.final_approach_min_m <= tol + 0.15
+            and goal_dist <= tol + 0.20
+            and abs(yaw_err) > math.radians(105)
+        )
+        if (on_final_leg and distance <= tol) or overshot_goal:
+            route.goal_position_locked = True
+        elif route.goal_position_locked and goal_dist > unlock_m:
+            route.goal_position_locked = False
+        at_goal = bool(on_final_leg and route.goal_position_locked)
         route.last_goal_dist_m = goal_dist
         route.last_yaw_err_rad = yaw_err
         near_goal_zone_m = max(1.0, self._config.obstacle_stop_m + .45)
@@ -1600,13 +1628,18 @@ class NaviPlugin:
                 and abs(yaw_err) <= math.radians(85)
                 and decision.place_body_points is not None and len(decision.place_body_points) > 0
             )
+            if (decision.place_body_points is not None and len(decision.place_body_points) > 0
+                    and route.local_esdf.corridor_obstacle_near(self._config.half_width_m, lookahead_m=1.25)):
+                route.mppi_hold_s = 1.0
+            else:
+                route.mppi_hold_s = max(0.0, route.mppi_hold_s - max(0.0, dt))
             forward_near_obs = (
                 decision.status == policy_mod.APPROACHING
                 and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
                 and not self._state.reactive.front_blocked
                 and distance > 0.45 and abs(yaw_err) <= math.radians(75)
                 and decision.place_body_points is not None and len(decision.place_body_points) > 0
-                and route.local_esdf.corridor_obstacle_near(self._config.half_width_m, lookahead_m=1.25)
+                and route.mppi_hold_s > 0.0
             )
             if (not on_final_leg and distance > 0.60
                     and abs(yaw_err) > math.radians(25)
@@ -1638,24 +1671,36 @@ class NaviPlugin:
                     prev_vx=float(self._published_twist[0]),
                     prev_wz=float(self._published_twist[2]),
                 )
-                if mppi_cmd is not None and clear_live((mppi_cmd[0], 0.0, mppi_cmd[1])):
+                applied_mppi = None
+                if mppi_cmd is not None:
+                    if clear_live((mppi_cmd[0], 0.0, mppi_cmd[1])):
+                        applied_mppi = mppi_cmd
+                    else:
+                        slow_vx = max(self._config.floor_vx, mppi_cmd[0] * 0.6)
+                        if slow_vx > 0.0 and clear_live((slow_vx, 0.0, mppi_cmd[1])):
+                            applied_mppi = (slow_vx, mppi_cmd[1])
+                if applied_mppi is not None:
                     if front_brake_avoidable:
                         decision.values = [0.] * ACTION_DIM
                         decision.status = policy_mod.APPROACHING
                         decision.reason = "局部 MPPI 平滑绕障"
-                    decision.values[0], decision.values[5] = mppi_cmd[0], mppi_cmd[1]
+                    decision.values[0], decision.values[5] = applied_mppi[0], applied_mppi[1]
                 elif (front_brake_avoidable and not decision.static_reverse_candidate
                       and self._config.wz_max > 0.):
                     turn_dir = route.local_esdf.open_turn_sign(
-                        self._config.half_width_m, max(0.08, self._config.clearance_margin_m)
+                        self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
+                        prev_sign=route.escape_turn_sign,
                     )
                     if turn_dir is not None:
                         wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
                         if clear_live((0.0, 0.0, wz_esc)):
+                            route.escape_turn_sign = 1 if turn_dir > 0 else -1
                             decision.values = [0.] * ACTION_DIM
                             decision.values[5] = wz_esc
                             decision.status = policy_mod.AVOIDING
                             decision.reason = "前向受阻：朝实时开阔侧转向脱困"
+            if decision.values and decision.values[0] > 0.0:
+                route.escape_turn_sign = 0
         if decision.publishes and any(decision.values):
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
@@ -1760,7 +1805,8 @@ class NaviPlugin:
         # policy.py) and static NavigationMap + place_body_points clear().
         if (decision.status == policy_mod.AVOIDING
                 and (not decision.values or not any(decision.values))
-                and decision.static_reverse_candidate):
+                and decision.static_reverse_candidate
+                and (self._state.reverse_cooldown_s <= 0.0 or self._state.reverse_escaping)):
             rev_speed = max(self._config.reverse_escape_speed, self._config.floor_vx)
             rev_vx = max(self._config.vx_min, -rev_speed)
             max_static_rev_m = min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)

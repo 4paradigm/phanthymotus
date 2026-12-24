@@ -1732,3 +1732,65 @@ def test_place_rgbd_only_soft_guidance_and_full_ttl_without_lidar(place_card, mo
     pkt = s.packets[-1]
     assert pkt["values"][0] > 0.0
     assert pkt["ttl_ms"] == s.card._ttl_ms
+
+
+@pytest.mark.parametrize("place_card", ["door"], indirect=True)
+def test_place_goal_position_lock_and_overshoot_capture(place_card):
+    """Once inside goal tolerance during goal_yaw alignment, a 0.28 m jitter
+    must keep ALIGNING instead of abandoning alignment; overshooting past a goal
+    on final leg must lock arrival instead of triggering a 180-deg turnaround."""
+    import math
+    s = place_card
+    cells = np.zeros((60, 80), dtype=np.int8)
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "P0", "x": 1.5, "y": 0.0, "yaw": math.radians(90.0)}])
+    s.depth(distance=2.5)
+    s.odom(0.0)
+    s.pose(x=0.0, y=0.0, yaw=0.0)
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})["state"] == "running"
+
+    # 1) Enter tolerance (0.10 m <= 0.20 m) facing 0 deg while goal_yaw is 90 deg -> ALIGNING.
+    s.now[0] += 0.1
+    s.depth(distance=2.5)
+    s.odom(0.0)
+    s.pose(x=1.40, y=0.0, yaw=0.0)
+    s.card._tick()
+    assert s.card._place_route.goal_position_locked is True
+    assert s.card._last_decision.status == "aligning"
+
+    # 2) Simulate 0.28 m localization jitter back to x=1.12 (goal_dist=0.38 m < 0.50 m unlock):
+    #    must stay locked in ALIGNING rather than restarting approach.
+    s.now[0] += 0.1
+    s.depth(distance=2.5)
+    s.odom(0.0)
+    s.pose(x=1.12, y=0.0, yaw=0.0)
+    s.card._tick()
+    assert s.card._place_route.goal_position_locked is True
+    assert s.card._last_decision.status == "aligning"
+    assert s.packets[-1]["values"][0] == 0.0
+
+    # 3) Large drift (> 0.50 m unlock, x=0.80 -> goal_dist=0.70 m) unlocks position.
+    s.now[0] += 0.1
+    s.depth(distance=2.5)
+    s.odom(0.0)
+    s.pose(x=0.80, y=0.0, yaw=0.0)
+    s.card._tick()
+    assert s.card._place_route.goal_position_locked is False
+
+    # 4) Overshoot capture on final leg: pass at 0.28 m, then end 0.35 m PAST goal facing away
+    #    (yaw_err = 180 deg > 105 deg) -> locks arrival instead of turning around to go back.
+    s.now[0] += 0.1
+    s.depth(distance=2.5)
+    s.odom(0.0)
+    s.pose(x=1.50, y=0.28, yaw=0.0)
+    s.card._tick()
+    assert s.card._place_route.final_approach_min_m == pytest.approx(0.28, abs=1e-3)
+
+    s.now[0] += 0.1
+    s.depth(distance=2.5)
+    s.odom(0.0)
+    s.pose(x=1.85, y=0.0, yaw=0.0)
+    s.card._tick()
+    assert s.card._place_route.goal_position_locked is True
+    assert s.card._last_decision.status == "aligning"
+    assert s.packets[-1]["values"][0] == 0.0

@@ -175,7 +175,7 @@ class LocalEsdf:
         wall = self._sample_points([(x, sy) for x in (0.15, 0.45, 0.75)])
         return bool(float(wall.min()) < float(radius_m) + float(safety_margin_m) + 0.20)
 
-    def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08) -> float | None:
+    def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08, *, prev_sign: int = 0) -> float | None:
         """Return +1.0 (left) or -1.0 (right) for the clearer side when front is blocked."""
         left_pts = [(x, y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
         right_pts = [(x, -y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
@@ -184,6 +184,10 @@ class LocalEsdf:
         min_req = float(radius_m) + float(safety_margin_m)
         if max(left_clr, right_clr) < min_req:
             return None
+        if prev_sign > 0 and left_clr >= min_req and right_clr - left_clr < 0.12:
+            return 1.0
+        if prev_sign < 0 and right_clr >= min_req and left_clr - right_clr < 0.12:
+            return -1.0
         return 1.0 if left_clr >= right_clr else -1.0
 
     def mppi_step(
@@ -287,8 +291,10 @@ class LocalEsdf:
         progress = dist_now - dist_end
         heading_err = np.abs(np.arctan2(np.sin(goal_yaw_rad - theta[:, -1]), np.cos(goal_yaw_rad - theta[:, -1])))
 
-        penetration = np.maximum(0.0, soft_margin - esdf_vals)
-        obs_cost = 4.5 * np.mean(penetration * penetration, axis=1) + 1.8 * np.maximum(0.0, soft_margin - min_clear)
+        best_clear = float(np.max(min_clear[feasible]))
+        eff_soft_margin = min(soft_margin, max(min_req + 0.06, best_clear))
+        penetration = np.maximum(0.0, eff_soft_margin - esdf_vals)
+        obs_cost = 4.5 * np.mean(penetration * penetration, axis=1) + 1.8 * np.maximum(0.0, eff_soft_margin - min_clear)
         du_v = np.abs(vxs[:, 0] - prev_vx)
         du_w = np.abs(wzs[:, 0] - prev_wz)
         jitter = np.mean(np.abs(np.diff(wzs, axis=1)), axis=1)

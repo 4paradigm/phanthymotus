@@ -162,3 +162,132 @@ def test_open_turn_sign_picks_clearer_side_when_front_blocked():
     ])
     esdf.update(pts, now_s=1.0)
     assert esdf.open_turn_sign(radius_m=0.28, safety_margin_m=0.08) == 1.0
+
+
+def test_mppi_narrow_doorway_centers_and_advances_smoothly():
+    esdf = LocalEsdf(decay_s=2.5)
+    # 0.95 m glass doorway centered at y=0, walls at y <= -0.475 and y >= +0.475 across x in [0.45, 0.95].
+    xs = np.linspace(0.45, 0.95, 12)
+    ys_left = np.linspace(0.48, 1.30, 14)
+    ys_right = np.linspace(-1.30, -0.48, 14)
+    xx_l, yy_l = np.meshgrid(xs, ys_left)
+    xx_r, yy_r = np.meshgrid(xs, ys_right)
+    pts = np.vstack([
+        np.column_stack((xx_l.ravel(), yy_l.ravel())),
+        np.column_stack((xx_r.ravel(), yy_r.ravel())),
+    ])
+    esdf.update(pts, now_s=1.0)
+    # Slightly shifted goal heading (+12 deg) simulating 20 cm localization offset.
+    cmd = esdf.mppi_step(
+        goal_dist_m=2.0, goal_yaw_rad=math.radians(12.0),
+        vx_max=0.35, wz_max=0.50, floor_vx=0.10,
+        radius_m=0.25, safety_margin_m=0.08,
+    )
+    assert cmd is not None
+    vx, wz = cmd
+    assert vx >= 0.10
+    assert abs(wz) < 0.35
+
+
+def test_open_turn_sign_hysteresis_holds_prev_sign_within_tolerance():
+    esdf = LocalEsdf(decay_s=2.5)
+    # Right side slightly more open than left, but difference < 0.12 m -> prev_sign=1 holds left.
+    pts = np.array([
+        [0.45, 0.0],
+        [0.30, 0.85],   # left wall closer
+        [0.30, -0.92],  # right wall slightly farther
+    ])
+    esdf.update(pts, now_s=1.0)
+    assert esdf.open_turn_sign(radius_m=0.25, safety_margin_m=0.08, prev_sign=1) == 1.0
+    assert esdf.open_turn_sign(radius_m=0.25, safety_margin_m=0.08, prev_sign=-1) == -1.0
+
+
+def test_lidar_guarded_waypoint_ignores_low_depth_coverage_on_glass_door():
+    # All-NaN / sparse depth map simulating transparent glass door (coverage < 0.25),
+    # paired with fresh verified 360-deg LiDAR showing clear forward space.
+    sparse_depth = np.full((60, 80), np.nan, dtype=np.float32)
+    angles = np.linspace(-math.pi, math.pi, 180, endpoint=False)
+    clear_ring = np.column_stack((2.5 * np.cos(angles), 2.5 * np.sin(angles)))
+    cfg = policy_mod.Config(
+        reactive_rear_m=0.24, half_width_m=0.21,
+        obstacle_stop_m=0.60, vx_max=0.40, floor_vx=0.10,
+        coverage_min=0.25,
+        reactive_intrinsics=(80, 62., 40.),
+        reactive_vertical_intrinsics=(60, 62., 30.),
+    )
+    mount = np.eye(4, dtype=float)
+    mount[:3, :3] = np.array([[0., 0., 1.], [-1., 0., 0.], [0., -1., 0.]])
+    state = policy_mod.State(target="P0")
+    dec = policy_mod.decide_command(
+        detections=None,
+        depth={
+            "map": sparse_depth,
+            "paired_map": sparse_depth,
+            "source_ms": 1000,
+            "paired_source_ms": 1000,
+            "body_from_optical": mount,
+            "body_mount_required": True,
+            "lidar_verified_mount": True,
+            "lidar_points": clear_ring,
+        },
+        odom={"vx": 0., "vy": 0., "wz": 0.},
+        config=cfg, state=state, dt=0.1,
+        waypoint=policy_mod.MapWaypoint(2.0, 0.0, False),
+    )
+    assert dec.status != policy_mod.BLIND
+    assert dec.values is not None and dec.values[0] > 0.0
+
+
+def test_reverse_escape_cooldown_prevents_immediate_yoyo():
+    cfg = policy_mod.Config(
+        reactive_rear_m=0.24, half_width_m=0.21,
+        obstacle_stop_m=0.60, vx_max=0.40, vx_min=-0.40, floor_vx=0.20,
+        use_lateral=False, reverse_escape_wait_s=0.2, reverse_escape_max_m=0.25,
+        reactive_intrinsics=(80, 62., 40.),
+    )
+    clear = np.full((60, 80), 2.5, dtype=np.float32)
+    angles = np.linspace(-math.pi, math.pi, 180, endpoint=False)
+    clear_ring = np.column_stack((2.0 * np.cos(angles), 2.0 * np.sin(angles)))
+    state = policy_mod.State(target="P0")
+    # Enter reverse escape and accumulate >= 0.05 m.
+    for i in range(5):
+        state.reactive.near_points = np.array([[0.08, -0.10, float("nan"), 0.0],
+                                               [0.08, 0.10, float("nan"), 0.0]])
+        d = policy_mod.decide_command(
+            detections=None,
+            depth={"map": clear, "source_ms": 1000 + i * 100,
+                   "lidar_verified_mount": True, "lidar_points": clear_ring},
+            odom={"vx": -0.20 if i >= 2 else 0.0, "vy": 0., "wz": 0.},
+            config=cfg, state=state, dt=0.1,
+            waypoint=policy_mod.MapWaypoint(2.0, 0.0, False),
+        )
+    assert d.values[0] == pytest.approx(-0.20)
+    assert state.reverse_escaping is True
+    assert state.reverse_escape_m >= 0.05
+
+    # One tick becomes free (detaches from front_blocked) -> sets 4.0 s cooldown.
+    state.reactive.near_points = np.empty((0, 4), dtype=float)
+    policy_mod.decide_command(
+        detections=None,
+        depth={"map": clear, "source_ms": 1600,
+               "lidar_verified_mount": True, "lidar_points": clear_ring},
+        odom={"vx": 0.0, "vy": 0., "wz": 0.},
+        config=cfg, state=state, dt=0.1,
+        waypoint=policy_mod.MapWaypoint(2.0, 0.0, False),
+    )
+    assert state.reverse_escaping is False
+    assert state.reverse_cooldown_s > 3.5
+
+    # Re-blocked immediately while still stationary -> cooldown suppresses a second reverse!
+    for i in range(5):
+        state.reactive.near_points = np.array([[0.08, -0.10, float("nan"), 0.0],
+                                               [0.08, 0.10, float("nan"), 0.0]])
+        d2 = policy_mod.decide_command(
+            detections=None,
+            depth={"map": clear, "source_ms": 1700 + i * 100,
+                   "lidar_verified_mount": True, "lidar_points": clear_ring},
+            odom={"vx": 0.0, "vy": 0., "wz": 0.},
+            config=cfg, state=state, dt=0.1,
+            waypoint=policy_mod.MapWaypoint(2.0, 0.0, False),
+        )
+        assert d2.values[0] >= 0.0

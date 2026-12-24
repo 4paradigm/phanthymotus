@@ -575,7 +575,12 @@ class RtabmapNativeLocalizer:
         }
         emit = None
         with self._lock:
-            if loop_id > 0 or prox_id > 0:
+            confirmed = (
+                (loop_id > 0 or (prox_id > 0 and inliers >= 10))
+                if self._has_rgb
+                else (loop_id > 0 or prox_id > 0)
+            )
+            if confirmed:
                 self._confirmed_stamps[stamp_ns] = diag
                 while len(self._confirmed_stamps) > _MAX_SUBMITTED_CACHE:
                     self._confirmed_stamps.popitem(last=False)

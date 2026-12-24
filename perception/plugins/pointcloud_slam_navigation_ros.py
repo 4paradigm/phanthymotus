@@ -36,6 +36,39 @@ def _publish(publisher, payload):
 _MAX_MATCH_BRIDGE_S = 60.0
 
 
+def _smooth_planar_pose(pred_pose, meas_pose, *, alpha=0.35, max_xy_m=0.12,
+                        max_yaw_rad=math.radians(8.0), snap_xy_m=1.2,
+                        snap_yaw_rad=math.radians(45.0)):
+    """Blend a planar map pose correction into the odom-predicted pose with step clamps.
+
+    Large relocalization corrections (> snap_xy_m or > snap_yaw_rad) snap immediately
+    so genuine loop-closure recovery is never delayed.
+    """
+    px, py = float(pred_pose[0, 3]), float(pred_pose[1, 3])
+    mx, my = float(meas_pose[0, 3]), float(meas_pose[1, 3])
+    pyaw = math.atan2(float(pred_pose[1, 0]), float(pred_pose[0, 0]))
+    myaw = math.atan2(float(meas_pose[1, 0]), float(meas_pose[0, 0]))
+    err_x, err_y = mx - px, my - py
+    err_dist = math.hypot(err_x, err_y)
+    err_yaw = math.atan2(math.sin(myaw - pyaw), math.cos(myaw - pyaw))
+    if err_dist > snap_xy_m or abs(err_yaw) > snap_yaw_rad:
+        return meas_pose.copy()
+    step_x, step_y = err_x * alpha, err_y * alpha
+    step_d = math.hypot(step_x, step_y)
+    if step_d > max_xy_m and step_d > 1e-9:
+        scale = max_xy_m / step_d
+        step_x *= scale
+        step_y *= scale
+    step_yaw = max(-max_yaw_rad, min(max_yaw_rad, err_yaw * alpha))
+    nyaw = pyaw + step_yaw
+    c, s = math.cos(nyaw), math.sin(nyaw)
+    out = np.eye(4, dtype=float)
+    out[0, 0], out[0, 1], out[0, 3] = c, -s, px + step_x
+    out[1, 0], out[1, 1], out[1, 3] = s, c, py + step_y
+    out[2, 3] = float(meas_pose[2, 3])
+    return out
+
+
 class SavedNavigationNode(Node):
     def __init__(self, root, identity, places, project_stop, *, on_pose=None, on_status=None):
         super().__init__('pointcloud_slam_saved_navigation')
@@ -395,16 +428,24 @@ class SavedNavigationNode(Node):
             prev_anchor = self._anchor
             self._miss_streak = 0
             self._last_diag = dict(diag)
-            self._anchor = (stamp_ns, map_from_body, odom_at_match, received_mono)
-            self._last_localized_pose = (time.monotonic(), map_from_body.copy())
-            self._last_localized_anchor = (stamp_ns, map_from_body.copy(), odom_at_match.copy(), time.monotonic())
+            if prev_state == 'localized' and prev_anchor is not None:
+                try:
+                    pred = prev_anchor[1] @ np.linalg.solve(prev_anchor[2], odom_at_match)
+                    applied = _smooth_planar_pose(pred, map_from_body)
+                except np.linalg.LinAlgError:
+                    applied = map_from_body
+            else:
+                applied = map_from_body
+            self._anchor = (stamp_ns, applied, odom_at_match, received_mono)
+            self._last_localized_pose = (time.monotonic(), applied.copy())
+            self._last_localized_anchor = (stamp_ns, applied.copy(), odom_at_match.copy(), time.monotonic())
             self._publish_current()
             if prev_state != 'localized' and self._status.get('state') == 'localized':
                 log.info('[saved_nav] native RTAB-Map localized: loop=%s prox=%s inliers=%s xy=(%.2f,%.2f)',
                          diag.get('loop_closure_id'), diag.get('proximity_detection_id'),
-                         diag.get('visual_inliers'), float(map_from_body[0, 3]), float(map_from_body[1, 3]))
+                         diag.get('visual_inliers'), float(applied[0, 3]), float(applied[1, 3]))
             elif prev_anchor is not None:
-                shift = float(np.linalg.norm(map_from_body[:2, 3] - prev_anchor[1][:2, 3]))
+                shift = float(np.linalg.norm(applied[:2, 3] - prev_anchor[1][:2, 3]))
                 if shift >= 0.15:
                     log.info('[saved_nav] native RTAB-Map corrected pose by %.2fm (loop=%s prox=%s inliers=%s)',
                              shift, diag.get('loop_closure_id'), diag.get('proximity_detection_id'),
@@ -501,12 +542,16 @@ class SavedNavigationNode(Node):
                                     with self._condition:
                                         if (not self._inactive() and epoch == self._generation
                                                 and self._anchor is not None):
+                                            applied = _smooth_planar_pose(
+                                                guess, geo['pose'], alpha=0.50,
+                                                max_xy_m=0.12, max_yaw_rad=math.radians(8.0),
+                                            )
                                             shift = float(np.linalg.norm(
-                                                geo['pose'][:2, 3] - guess[:2, 3]))
-                                            self._anchor = (stamp, geo['pose'], odom, received)
-                                            self._last_localized_pose = (time.monotonic(), geo['pose'].copy())
+                                                applied[:2, 3] - guess[:2, 3]))
+                                            self._anchor = (stamp, applied, odom, received)
+                                            self._last_localized_pose = (time.monotonic(), applied.copy())
                                             self._last_localized_anchor = (
-                                                stamp, geo['pose'].copy(), odom.copy(), time.monotonic())
+                                                stamp, applied.copy(), odom.copy(), time.monotonic())
                                             self._publish_current()
                                             if shift >= 0.08:
                                                 log.info(

@@ -493,6 +493,7 @@ class State:
     reverse_stuck_s: float = 0.0
     reverse_escape_m: float = 0.0
     reverse_escaping: bool = False
+    reverse_cooldown_s: float = 0.0
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -1959,7 +1960,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         state.last_clearance, state.last_coverage = None, 1.0
     else:
         state.last_clearance, state.last_coverage = _clearance(depth, config)
-    if state.last_coverage < config.coverage_min:
+    if state.last_coverage < config.coverage_min and not (waypoint is not None and lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
 
     if lidar_only_bridge:
@@ -2471,11 +2472,19 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     # front_blocked and in-place pivoting blocked (turn_clear=False or
     # clearance < pivot_floor), verified rear corridor is open, and odometry
     # bounds total backup distance to <= reverse_escape_max_m (0.25 m).
+    if not state.reverse_escaping:
+        state.reverse_cooldown_s = max(0.0, state.reverse_cooldown_s - max(0.0, dt))
+    if (vx > 0.0 and not avoid.front_blocked
+            and state.last_clearance is not None
+            and state.last_clearance > forward_stop + 0.30):
+        state.reverse_cooldown_s = 0.0
+    can_start_reverse = state.reverse_cooldown_s <= 0.0 or state.reverse_escaping
     trapped_for_reverse = (
         avoid.front_blocked
         and pivot_blocked
         and not vx and not wz and not vy
         and can_exec_reverse
+        and can_start_reverse
         and odom is not None
         and lidar_mod.rear_clear_for_reverse(
             depth, rear=rear, half_width=_keepout_m(config),
@@ -2496,6 +2505,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                             k_fwd_effective=gain, k_yaw_effective=yaw_gain)
     else:
         if not pivot_blocked or not avoid.front_blocked or vx > 0.0:
+            if state.reverse_escaping and state.reverse_escape_m >= 0.05:
+                state.reverse_cooldown_s = 4.0
             state.reverse_stuck_s = 0.0
             state.reverse_escape_m = 0.0
             state.reverse_escaping = False
@@ -2506,6 +2517,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         and not vx and not wz
         and can_bypass
         and can_exec_reverse
+        and can_start_reverse
         and odom is not None
         and _rear_memory_clear(raw_obstacles, avoid.near_points, rear=rear, keepout=_keepout_m(config))
     )

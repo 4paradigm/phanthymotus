@@ -134,3 +134,60 @@ def test_scaled_intrinsics_rescales_for_mismatched_live_resolution():
     np.testing.assert_allclose(K_half, [[250.0, 0.0, 160.0], [0.0, 250.0, 120.0], [0.0, 0.0, 1.0]])
     K_same = _scaled_intrinsics(K, 640, 480, 640, 480)
     np.testing.assert_allclose(K_same, K)
+
+
+def test_native_localizer_rejects_weak_rgbd_proximity_hits(tmp_path):
+    db = tmp_path / '0.db'
+    db.write_bytes(b'')
+    emitted = []
+    loc = RtabmapNativeLocalizer(
+        node=None, database=db, has_rgb=True,
+        camera_info={'K': [500, 0, 320, 0, 500, 240, 0, 0, 1], 'width': 640, 'height': 480},
+        on_localized=lambda *args: emitted.append(args),
+    )
+    for idx, (loop_id, prox_id, inliers) in enumerate((
+        (0, 135, 0),
+        (0, 136, 7),
+        (0, 55, 22),
+        (42, 0, 15),
+    ), start=1):
+        t = idx * 1_000_000_000
+        loc._submitted[t] = (_planar_matrix(0.0, 0.0, 0.0), float(idx))
+        loc._handle_localization_pose(_pose_msg(t, float(idx), 0.0, 0.0))
+        loc._handle_info(_info_msg(t, loop_id=loop_id, prox_id=prox_id, inliers=inliers))
+    assert [e[4]['proximity_detection_id'] or e[4]['loop_closure_id'] for e in emitted] == [55, 42]
+
+    # Scan-only mode (has_rgb=False) keeps accepting proximity detections with 0 visual inliers.
+    scan_emitted = []
+    scan_loc = RtabmapNativeLocalizer(
+        node=None, database=db, has_rgb=False,
+        on_localized=lambda *args: scan_emitted.append(args),
+    )
+    t_s = 5_000_000_000
+    scan_loc._submitted[t_s] = (_planar_matrix(0.0, 0.0, 0.0), 5.0)
+    scan_loc._handle_localization_pose(_pose_msg(t_s, 1.0, 2.0, 0.0))
+    scan_loc._handle_info(_info_msg(t_s, loop_id=0, prox_id=55, inliers=0))
+    assert len(scan_emitted) == 1
+
+
+def test_smooth_planar_pose_clamps_small_jumps_and_snaps_large_relocalization():
+    from plugins.pointcloud_slam_navigation_ros import _smooth_planar_pose
+
+    pred = _planar_matrix(0.0, 0.0, 0.0)
+    # 0.40 m jump with alpha=0.35 -> 0.14 m, clamped to 0.12 m; 20 deg yaw -> 7 deg.
+    meas = _planar_matrix(0.40, 0.0, math.radians(20.0))
+    out = _smooth_planar_pose(pred, meas)
+    assert math.isclose(out[0, 3], 0.12, abs_tol=1e-6)
+    assert math.isclose(out[1, 3], 0.0, abs_tol=1e-6)
+    out_yaw = math.atan2(out[1, 0], out[0, 0])
+    assert math.isclose(out_yaw, math.radians(7.0), abs_tol=1e-6)
+
+    # Large relocalization (> 1.2 m) snaps immediately.
+    far_meas = _planar_matrix(1.5, -0.5, math.radians(10.0))
+    out_far = _smooth_planar_pose(pred, far_meas)
+    np.testing.assert_allclose(out_far, far_meas)
+
+    # Large heading jump (> 45 deg) snaps immediately.
+    rot_meas = _planar_matrix(0.1, 0.0, math.radians(60.0))
+    out_rot = _smooth_planar_pose(pred, rot_meas)
+    np.testing.assert_allclose(out_rot, rot_meas)
