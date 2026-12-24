@@ -746,8 +746,9 @@ class IKPlugin:
         ttl_ms = negotiate.ttl_ms(rate_hz, descriptor)
         # Cross-domain DDS/socket-bridge & OS/GC jitter on Jetson real hardware (measured on
         # Tianyi 2.0 10.100.129.72: 66 ms TTL at 30 Hz dropped 260/1212 = 21.5% frames and
-        # caused 5 watchdog holds) requires >= 120-150 ms headroom while staying strictly
-        # capped by the driver's declared max_command_ttl_ms and watchdog_ms.
+        # caused 5 watchdog holds) requires >= 150 ms headroom; trade-off: a driver will
+        # honour a command for up to 150 ms after generation, strictly bounded by the driver's
+        # declared `max_command_ttl_ms` / `watchdog_ms` (skipped when `ttl_cap == 0`).
         rate_desc = (descriptor or {}).get("rate") or {}
         try:
             watchdog_ms = int(float(rate_desc.get("watchdog_ms"))) if rate_desc.get("watchdog_ms") is not None else 0

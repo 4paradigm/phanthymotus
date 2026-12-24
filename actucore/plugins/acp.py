@@ -66,7 +66,8 @@ def post_acp(
         )
         with urllib.request.urlopen(request, timeout=timeout_s, context=context) as resp:
             resp.read()
-        log.info("%s ACP %s (%s): %s", tool, status, action_id, result.get("reason"))
+        reason = result.get("reason") if isinstance(result, dict) else None
+        log.info("%s ACP %s (%s): %s", tool, status, action_id, reason)
         return True
     except Exception as exc:          # noqa: BLE001
         log.warning("%s ACP callback failed (%s): %s", tool, action_id, exc)

@@ -88,7 +88,7 @@ driver: eef_grasp (独立末端抓取卡，屏蔽灵巧手 / 二指夹爪 / 吸�
 ## 五、安全阈值来源说明与真机验证前检查清单
 
 - **已实测依据**：`max_obs_age_ms = 1500` 基于 Tianyi 2.0 Jetson (`10.100.129.72`) 实测速率（VOP ~4.3 Hz、平均周期 ~230 ms 且偶发 ~800 ms 推理抖动，depth ~8 Hz、`torso_mount` ~11.5 Hz、joints ~27 Hz）设定——留出约 2~3 帧漏检与单次推理抖动余量，避免静态/缓动目标误判 `BLIND`，同时 `max_eef_age_ms = 500` 保持紧约束（并受下游驱动看门狗夹紧）。
-- **工程保守估算（`estimated`，待真机实测标定）**：`max_linear_speed_m_s=0.08`、`insert_speed_m_s=0.06`、`retreat_speed_m_s=0.08`、`pos_tolerance_m=0.015`、`rot_tolerance_rad=0.08`、`settle_s=0.20`、`min_table_z_m=0.02`、`table_margin_m=0.02`、`obstacle_margin_m=0.03`、`stuck_timeout_s=5.0`、`stuck_min_progress_m=0.005`（速度类上限均会被下游驱动 `descriptor.limits.max_velocity` 进一步夹紧）。
+- **工程保守估算（`estimated`，待真机实测标定）**：`max_linear_speed_m_s=0.08`、`insert_speed_m_s=0.06`、`retreat_speed_m_s=0.08`、`pos_tolerance_m=0.015`、`rot_tolerance_rad=0.08`、`settle_s=0.20`、`min_table_z_m=null`（默认自动：地面系兜底 `0.02 m`；上身/非地面系优先依赖深度自动桌面检测，无桌面平面时 fail-closed 停在 `BLIND` 拒绝运动）、`table_margin_m=0.02`、`obstacle_margin_m=0.03`、`stuck_timeout_s=5.0`、`stuck_min_progress_m=0.005`（速度类上限均会被下游驱动 `descriptor.limits.max_velocity` 进一步夹紧）。
 - 先在下游 `arm_servo` 卡片开启 `dry_run: true`，核对 `armnavi` 调试画面 `/actucore/armnavi/view` 中投影的 `OBJ`、`TCP_GOAL`、青色桌面沿与橙色障碍物圆是否与实际对齐。
 - 若相机动态外参声明 `accuracy_validated: false`，`armnavi.info()["degraded"]` 会给出显式告警，务必先低速验证。
 - 默认已采用保守首次联调线速度 `max_linear_speed_m_s = 0.08 m/s`；首次真机测试时可将 `insert_speed_m_s` 进一步降至 `0.03 m/s`，并确保急停/打断钩子（`stop_motion` + `ik.interrupt`）可用；验证稳定后再按需上调速度。

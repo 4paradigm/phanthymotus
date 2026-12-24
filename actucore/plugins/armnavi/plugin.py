@@ -1560,7 +1560,7 @@ class ArmNaviPlugin:
             return "grasp_state"
         if low.endswith(("/objects", "/vop")):
             return "objects"
-        if "mount" in low:
+        if low.endswith(("/body_mount", "/torso_mount", "/camera_mount")):
             return "camera_mount"
         return "json"
 
@@ -2287,7 +2287,8 @@ class ArmNaviPlugin:
                         self._acp_action_name = ""
                         self._clear_pick_locked()
                         return None, dec, completed_acp
-                    eff_prof = self._profile.for_arm(self._state.arm)
+                    retreat_base = self._approach_profile_base or self._profile
+                    eff_prof = retreat_base.for_arm(self._state.arm)
                     ret_dist = self._pick_opts.get("retreat_m") or eff_prof.retreat_m
                     prev_handoff = self._state.last_handoff
                     prev_arm = self._state.arm

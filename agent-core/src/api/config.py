@@ -769,6 +769,7 @@ async def _do_start_project_impl():
             return {}
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
+                                 input_bindings: list = None,
                                  control_interface: dict = None,
                                  control_interfaces: dict = None,
                                  camera_info: dict = None,
@@ -839,6 +840,11 @@ async def _do_start_project_impl():
             # End-effector geometry & approach declaration (`motus.eef_profile/1`)
             # emitted by an attached hand/gripper driver card on the canvas.
             args['eef_profile'] = eef_profile
+        if input_bindings:
+            # Per-input-topic declared port formats (`[{"topic": ..., "format": ...}]`)
+            # so multi-input manipulation cards (e.g. `armnavi`) classify `state/eef`,
+            # `state/grasp`, depth, and JSON inputs by declared format rather than topic suffix.
+            args['input_bindings'] = input_bindings
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -1051,6 +1057,27 @@ async def _do_start_project_impl():
         elif len(topics) == 1:
             return topics[0], [], unresolved
         return '', [], unresolved
+
+    def _resolve_input_bindings(card_id: str) -> list[dict]:
+        """Per-topic declared port formats for cards participating in `control/eef` or
+        `control/grasp` / `state/grasp` / `state/eef` links so consumers classify topics
+        strictly by declared format rather than guessing from topic-name suffixes."""
+        has_manip_edge = any(
+            (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
+            and str(c.get('format') or '') in ('control/eef', 'state/eef', 'control/grasp', 'state/grasp')
+            for c in connections
+        )
+        if not has_manip_edge:
+            return []
+        bindings: list[dict] = []
+        seen: set[str] = set()
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            topic = _topic_of_connection(conn)
+            fmt = str(conn.get('format') or '').strip()
+            if topic and fmt and topic not in seen:
+                seen.add(topic)
+                bindings.append({'topic': topic, 'format': fmt})
+        return bindings
 
     def _upstream_camera_info(card_id: str) -> dict:
         """What this card's sources say about the optics behind each input.
@@ -1466,6 +1493,7 @@ async def _do_start_project_impl():
             continue
 
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
+                                 input_bindings=_resolve_input_bindings(card.get('id', '')),
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')),

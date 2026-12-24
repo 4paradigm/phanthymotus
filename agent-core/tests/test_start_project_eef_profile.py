@@ -819,3 +819,82 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
             config.main.pop('services', None)
         else:
             config.main['services'] = old_services
+
+
+def test_start_project_passes_declared_input_bindings_for_custom_grasp_topic(monkeypatch):
+    """Agent Core must forward `input_bindings` with declared port formats so `armnavi`
+    recognizes any hand driver's `state/grasp` topic without relying on topic-name suffixes."""
+    starts = {}
+    CUSTOM_GRASP_TOPIC = '/vendor_gripper/custom_feedback_stream'
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'running' if cid in starts else 'idle', 'topic_out': []}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+                data['topic_out'] = [{'topic': CUSTOM_GRASP_TOPIC, 'format': 'state/grasp'}]
+            elif cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [
+                    {'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'},
+                    {'topic': '/actucore/armnavi/grasp', 'format': 'control/grasp'},
+                ]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'arm_servo'),
+            _card(HAND, 'eef_grasp'),
+        ],
+        'connections': [
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+            {'fromCardId': ARMNAVI, 'toCardId': HAND, 'fromPortIdx': '1',
+             'toPortIdx': '0', 'format': 'control/grasp', 'fromTopic': '/actucore/armnavi/grasp'},
+            {'fromCardId': HAND, 'toCardId': ARMNAVI, 'fromPortIdx': '0',
+             'toPortIdx': '4', 'format': 'state/grasp', 'fromTopic': CUSTOM_GRASP_TOPIC},
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is True
+    bindings = {b['topic']: b['format'] for b in starts[ARMNAVI].get('input_bindings', [])}
+    assert bindings.get(CUSTOM_GRASP_TOPIC) == 'state/grasp'
+    assert bindings.get('/actucore/ik/eef_pose') == 'state/eef'
+
