@@ -3037,9 +3037,13 @@ class IKPlugin:
                 try:
                     fv = float(jval)
                 except (TypeError, ValueError):
-                    return
+                    continue
                 if not math.isfinite(fv):
-                    return
+                    # Skip non-finite unrelated joints (e.g. phantom/unmapped motor IDs
+                    # reporting `inf` in whole-body `sensor/skeleton` payloads); any
+                    # controlled joint in `target_names` omitted here still fails closed
+                    # in the `missing` check immediately below.
+                    continue
                 parsed_map[str(jname)] = fv
             if parsed_map:
                 name_map = parsed_map

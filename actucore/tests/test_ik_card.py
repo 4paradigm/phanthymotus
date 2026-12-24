@@ -1995,3 +1995,34 @@ def test_scene_table_wire_contract_round_trips_between_armnavi_and_ik_collision(
     )
     assert res_alias_ahead.colliding is False
 
+
+def test_ik_skeleton_skips_unrelated_nonfinite_joints_but_fails_closed_on_controlled():
+    """Whole-body `sensor/skeleton` messages containing an unrelated phantom motor with
+    `q=inf` must not drop valid controlled arm joints, while a `NaN`/`inf` on any
+    controlled joint in `descriptor.joint_names` must still fail closed."""
+    card = IKPlugin({"urdf_xml": SEVEN_DOF_URDF}, executor=None)
+    desc = _single_arm_descriptor()
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+
+    now_ms = _now_ms()
+    good_joints = [{"name": n, "q": 0.1} for n in ARM_JOINTS]
+    # 1. Unrelated phantom motor with `q=inf` -> controlled arm joints accepted cleanly!
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "joints": good_joints + [{"idx": 27745, "name": "motor_27745", "q": float("inf")}],
+        "timestamp_ms": now_ms,
+    })))
+    gp = card.dispatch("ik", {"action": "get_pose"})
+    assert gp["ok"] is True, gp
+
+    # 2. Controlled arm joint with `q=inf` -> MUST fail closed and increment reject_count!
+    bad_joints = [{"name": n, "q": (float("inf") if i == 0 else 0.1)} for i, n in enumerate(ARM_JOINTS)]
+    prev_rej = card.dispatch("ik", {"action": "info"})["reject_count"]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "joints": bad_joints,
+        "timestamp_ms": now_ms + 50,
+    })))
+    info = card.dispatch("ik", {"action": "info"})
+    assert info["reject_count"] == prev_rej + 1
+    assert ARM_JOINTS[0] in info["last_reject_reason"]
+
+
