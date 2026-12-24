@@ -232,8 +232,8 @@ def recovery(desk, *detections):
     desk.driver.q = [.12, .25, 0., -2.35, 0., -.45, 0.] + desk.driver.q[7:]
     desk.home.write_text(json.dumps(dict(accid=desk.serial, target_q=desk.driver.q[:14])))
     desk.home_digest = sha256(desk.home.read_bytes()).hexdigest()
-    desk.versions = {SOLVERS["perception"]: ["v5", "v4"], SOLVERS["control"]: ["v4", "v3"]}
-    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / "v4/solver.py"))["solve"]
+    desk.versions = {SOLVERS["perception"]: ["v5", "v4"], SOLVERS["control"]: ["v7", "v6"]}
+    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / "v7/solver.py"))["solve"]
     observe, verify = iter(detections), desk.locate
     desk.locate = lambda data: verify(data) if data.get("mode") == "verify" else next(observe)
 
@@ -252,7 +252,8 @@ async def test_recover_after_two_pulls_replans_from_last_scan_and_reserves_final
     assert saved.telemetry_summary["detection"] == first
     assert saved.telemetry_summary["post_extract_detections"] == [second, clear]
     assert {"extract", "post_extract", "extract_2", "post_extract_2", "post_place"} <= saved.keyframes.keys()
-    assert [a["opening_mm"] for _, tool, a in desk.driver.motors if tool == "gripper"] == [76, 30, 76]
+    jaw = [(s, a["opening_mm"]) for s, tool, a in desk.driver.motors if tool == "gripper"]
+    assert jaw == [("extract_entry", 15), ("home", 76)] * 2 + [("grasp", 30), ("release", 76)]
     assert not await run.return_bottle(tuple(clear["target_pose"][:2]))
     assert len(desk.plans) == 3  # no horizontal reverse primitive
 
@@ -263,7 +264,7 @@ async def test_extract_dry_run_never_mutates_or_assumes_a_post_pull_pose(desk):
     assert run.stage == "dry_run" and run.telemetry["preflight_passed"]
     assert not run.telemetry["mutated"] and not desk.driver.motors
     assert desk.captures == ["pre_grasp"] and len(desk.plans) == 1
-    assert len(desk.driver.checks) == 15
+    assert len(desk.driver.checks) == 16  # Six dense paths and ten MoveJ chords.
     assert all(set(c) == {"action", "q_waypoints"} for c in desk.driver.checks)
 
 
@@ -272,7 +273,7 @@ async def test_two_extract_limit_blocks_a_third_pull(desk):
     run = await desk.run(**REAL)
     assert run.stage == "extract_incomplete" and run.operator_required
     assert len(desk.plans) == 2 and len(desk.scans) == 3
-    assert sum(stage == "extract_engage" for stage, _, _ in desk.driver.motors) == 2
+    assert sum(stage == "extract_engage" for stage, _, _ in desk.driver.motors) == 4
     assert desk.driver.motors[-1][0] == "home" and not desk.driver.status["holding"]
     assert (await desk.runtime.status())["operator_paused"]
 

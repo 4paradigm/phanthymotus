@@ -10,6 +10,8 @@ from typing import NamedTuple
 
 OPEN_MM = 76.0
 OPEN_BAND_MM = [OPEN_MM - 3., OPEN_MM + 3.]
+EXTRACT_JAW_MM = 15.0
+EXTRACT_JAW_BAND_MM = [EXTRACT_JAW_MM - 3., EXTRACT_JAW_MM + 3.]
 _FORWARD = ("lift_under_overhang", "pull_out_clear", "lift_above_counter", "cross_to_place")
 _REVERSE = ("lift_above_counter", "pull_out_clear", "lower_clear", "push_under_overhang")
 _EXTRACT = ("extract_entry", "extract_reach", "extract_engage", "extract_pull", "extract_clear", "home")
@@ -131,17 +133,20 @@ class FrontdeskMotion:
         _require(_number(gap) and 0 <= gap <= 91 and _number(jaw["speed"]), "bad gripper gap")
         return state, gap, jaw["speed"]
 
-    async def _idle(self, expected=None):
+    async def _idle(self, expected=None, *, extracting=False):
         arm = await self.call("arm_control", action="info")
         jaw, gap, speed = await self._jaw()
         _require(arm["state"] == jaw["state"] == "ready" and arm["motion_readiness"]["ready"] is True
                  and jaw["can_accept_motion"] is True and speed == 0, "motion owner not ready")
         if expected is None:
-            _require(gap <= 1 or 72. <= gap <= 86., "possibly loaded jaw")
+            # Only extraction can start with the jaw already set for the rake.
+            rake = extracting and EXTRACT_JAW_BAND_MM[0] <= gap <= EXTRACT_JAW_BAND_MM[1]
+            _require(gap <= 1 or 72. <= gap <= 86. or rake, "possibly loaded jaw")
         elif isinstance(expected, _Grip):
             expected.check(gap)
         else:
-            _require(abs(gap - expected) <= (3. if expected == OPEN_MM else 1.), "unexpected jaw gap")
+            tolerance = 3. if expected in (OPEN_MM, EXTRACT_JAW_MM) else 1.
+            _require(abs(gap - expected) <= tolerance, "unexpected jaw gap")
         return gap
 
     async def _dispatch(self, stage, target, gap, *, jaw_mm=None, hold_band_mm=None, max_rad_s=.25):
@@ -165,6 +170,8 @@ class FrontdeskMotion:
             elif jaw_mm == OPEN_MM:
                 # Let the driver verify a stable quantized opening, not a grasp.
                 args["hold_band_mm"] = OPEN_BAND_MM
+            elif jaw_mm == EXTRACT_JAW_MM:
+                args["hold_band_mm"] = EXTRACT_JAW_BAND_MM
         await self.checkpoint(stage)
         await self._status()
         reply = await self.call(tool, **args)
@@ -203,7 +210,7 @@ class FrontdeskMotion:
                     if hold_band_mm is not None:
                         _require(hold_band_mm[0] <= actual <= hold_band_mm[1], "jaw outside hold band")
                         return _Grip(actual, *hold_band_mm)
-                    _require(abs(actual - OPEN_MM) <= 3., "jaw not open")
+                    _require(abs(actual - jaw_mm) <= 3., "jaw missed target opening")
                 return
             _require(info["state"] in ("moving", "reporting"), "motion blocked")
             await asyncio.sleep(.15)
@@ -274,7 +281,7 @@ class FrontdeskMotion:
                 previous = target
         _require(previous == home, "missing home return")
         await self._status()
-        return await self._idle()
+        return await self._idle(extracting=source is None)
 
     async def execute_extract(self, solution: dict, *, dry_run: bool, telemetry: dict) -> None:
         async with self._session(dry_run, telemetry):
@@ -285,13 +292,14 @@ class FrontdeskMotion:
             if dry_run:
                 return
             telemetry["operator_required"] = True
-            if not OPEN_BAND_MM[0] <= gap <= OPEN_BAND_MM[1]:
-                await self._dispatch("extract_entry", None, gap, jaw_mm=OPEN_MM)
+            if not EXTRACT_JAW_BAND_MM[0] <= gap <= EXTRACT_JAW_BAND_MM[1]:
+                await self._dispatch("extract_entry", None, gap, jaw_mm=EXTRACT_JAW_MM)
             for step in steps:
                 stage = step["action"]
                 speed = .16 if stage in ("extract_engage", "extract_pull") else .25
                 for target in step["via_waypoints"]:
-                    await self._dispatch(stage, target, OPEN_MM, max_rad_s=speed)
+                    await self._dispatch(stage, target, EXTRACT_JAW_MM, max_rad_s=speed)
+            await self._dispatch("home", None, EXTRACT_JAW_MM, jaw_mm=OPEN_MM)
             await self._idle(OPEN_MM)
             await self.capture("extract")
             telemetry["operator_required"] = False

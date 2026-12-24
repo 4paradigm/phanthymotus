@@ -37,7 +37,7 @@ class Driver:
     def __init__(self, fault=None):
         self.fault = fault
         self.q, self.gap, self.clock = HOME, 0, 0
-        self.open_gap, self.held_gap = 76., 48.
+        self.open_gap, self.rake_gap, self.held_gap = 76., 15., 48.
         self.force_limit = 20
         self.status = dict(recovery="idle", busy=False, intrusion={"intruded": False},
                            calibration_verified=True, manual_unload_required=False,
@@ -117,12 +117,18 @@ class Driver:
             self.q = args["joint"] + self.q[-2:]
             reply.update(status="accepted", action="move")
         else:
-            closing = self.motors[-1][0] == "grasp"
+            stage = self.motors[-1][0]
+            closing = stage == "grasp"
             assert set(args) - {"hold_band_mm"} == {"side", "speed", "force", "opening_mm"}
-            assert args["side"] == "left" and (args["opening_mm"] < 76 if closing else args["opening_mm"] == 76)
+            assert args["side"] == "left"
+            if stage == "extract_entry":
+                assert args["opening_mm"] == 15. and args["hold_band_mm"] == [12., 18.]
+                self.gap = self.rake_gap
+            else:
+                assert args["opening_mm"] < 76 if closing else args["opening_mm"] == 76
+                self.gap = self.held_gap if closing else self.open_gap
             assert 0 < args["speed"] <= 25 and 0 < args["force"] <= 22
             assert self.force_limit is None or args["force"] <= self.force_limit
-            self.gap = self.held_gap if closing else self.open_gap
             reply.update(side="left", target_opening_mm=args["opening_mm"])
             if self.fault == "slip" and closing:
                 self.gap = 0
@@ -440,8 +446,8 @@ def test_extraction_preflights_every_dense_path_and_chord_without_scene_changes(
     assert all(action in {"info", "status", "check_safety"} for _, action in d.calls)
 
 
-@pytest.mark.parametrize("initial", [0., 76., 85.])
-def test_extract_checks_open_jaw_and_slows_contact_stages(initial):
+@pytest.mark.parametrize("initial", [0., 12., 15., 18., 76., 85.])
+def test_extract_rakes_narrow_and_reopens_only_after_home(initial):
     d, plan = Driver(), extraction()
     d.gap = initial
     extract(d, plan)
@@ -453,11 +459,70 @@ def test_extract_checks_open_jaw_and_slows_contact_stages(initial):
         speed = .16 if stage in ("extract_engage", "extract_pull") else .25
         assert move["time"] == pytest.approx(max(.5, abs(previous[0] - move["joint"][0]) / (.25*speed)))
         previous = move["joint"]
-    jaw = [a["opening_mm"] for _, tool, a in d.motors if tool == "gripper"]
-    assert jaw == ([] if initial == OPEN_MM else [OPEN_MM])
+    jaw = [(stage, a["opening_mm"], a["hold_band_mm"]) for stage, tool, a in d.motors if tool == "gripper"]
+    close = [] if 12. <= initial <= 18. else [("extract_entry", 15., [12., 18.])]
+    assert jaw == close + [("home", 76., [73., 79.])]
+    assert d.motors[-2][:2] == ("home", "arm_control") and d.motors[-1][1] == "gripper"
+    assert all(tool == "arm_control" for _, tool, _ in d.motors[len(close):-1])
     assert d.q == HOME and d.gap == OPEN_MM and d.captures == ["extract"]
     assert not d.telemetry["operator_required"] and not any(a.startswith("set_") for _, a in d.calls if a)
     assert all("objects" not in c and "holding" not in c for c in d.checks)
+
+
+@pytest.mark.parametrize("rake, opened", [(12., 73.), (18., 79.)])
+def test_extract_accepts_quantized_gaps_without_treating_rake_as_a_grasp(rake, opened):
+    d = Driver()
+    d.rake_gap, d.open_gap = rake, opened
+    extract(d, extraction())
+    assert d.gap == opened and d.captures == ["extract"]
+    assert "gripper_trajectory" not in d.telemetry and not d.status["holding"]
+
+
+@pytest.mark.parametrize("rake, opened", [(11.9, 76.), (18.1, 76.), (15., 72.9), (15., 79.1)])
+def test_extract_missed_jaw_target_blocks_motion_or_capture(rake, opened):
+    d = Driver()
+    d.rake_gap, d.open_gap = rake, opened
+    with pytest.raises(RuntimeError, match="jaw missed target"):
+        extract(d, extraction())
+    if rake != 15.:
+        assert len(d.motors) == 1 and d.motors[0][:2] == ("extract_entry", "gripper")
+    else:
+        assert d.motors[-1][:2] == ("home", "gripper") and d.q == HOME
+    assert not d.captures and d.telemetry["operator_required"]
+
+
+def test_rake_gap_does_not_authorize_an_ordinary_transfer():
+    d = Driver()
+    d.gap = 15.
+    with pytest.raises(RuntimeError, match="possibly loaded"):
+        d.run()
+    assert not d.motors
+
+
+@pytest.mark.parametrize("initial", [11.9, 18.1, 48.])
+def test_extract_rejects_a_potentially_loaded_jaw(initial):
+    d = Driver()
+    d.gap = initial
+    with pytest.raises(RuntimeError, match="possibly loaded"):
+        extract(d, extraction())
+    assert not d.motors and not d.captures
+
+
+def test_rake_gap_drift_after_entry_stops_before_reach():
+    d = Driver()
+    call = d.motion.call
+
+    async def drift(tool, **args):
+        reply = await call(tool, **args)
+        if tool == "arm_control" and args.get("action") == "move" and args["joint"][0] == .08:
+            d.gap = 20.
+        return reply
+
+    d.motion.call = drift
+    with pytest.raises(RuntimeError, match="unexpected jaw gap"):
+        extract(d, extraction())
+    assert d.motors[-1][:2] == ("extract_entry", "arm_control")
+    assert not d.captures and d.telemetry["operator_required"]
 
 
 @pytest.mark.parametrize("fault", ["mode", "sequence", "step", "short", "long", "head", "right", "start",
