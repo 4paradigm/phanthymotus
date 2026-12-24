@@ -188,7 +188,7 @@ class Config:
     head_floor_wz: float = 0.0
     head_approach_yaw_rad: float = 0.26   # ~15 deg during normal approach
     head_avoid_yaw_rad: float = 0.42      # ~24 deg during obstacle avoidance
-    head_obstacle_pitch_down_rad: float = 0.75  # ~43 deg total camera pitch-down for near-field obstacles
+    head_obstacle_pitch_down_rad: float = 0.65  # ~37.2 deg total camera pitch-down for near-field obstacles
     head_forward_max_yaw_rad: float = 0.61      # ~35 deg max yaw for forward corridor coverage
     head_forward_max_pitch_down_rad: float = 0.91  # ~52 deg max pitch-down for forward corridor coverage
     # Estimated (pending real-robot calibration): widened head yaw cap (~66 deg),
@@ -487,6 +487,9 @@ class State:
     # Coordinated head-base search state (`head_cmd` secondary output).
     head_search: HeadSearch = field(default_factory=HeadSearch)
     head_obstacle_look: bool = False
+    head_avoid_stall_s: float = 0.0
+    head_avoid_peek_phase: str = ""
+    head_avoid_peek_dir: float = 1.0
     startup_ground_checked: bool = False
     startup_ground_s: float = 0.0
     lidar_cover_hold_s: float = 0.0

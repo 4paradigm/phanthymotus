@@ -202,6 +202,21 @@ def _compute_yaw_rate(decision, config, odom, cam_yaw, target_yaw_body,
     return _bounded_rate(raw_wz, config.head_wz_max, config.head_floor_wz) if abs(raw_wz) > 0.02 else 0.0
 
 
+def _recenter_level_decision(config, cam_yaw, cam_pitch, reason: str):
+    """Smoothly recenter head yaw -> 0 and level pitch -> 0 within deadbands."""
+    from . import policy as P
+
+    wz = (_bounded_rate(-config.head_k_yaw * cam_yaw, config.head_wz_max, config.head_floor_wz)
+          if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad
+          else 0.0)
+    wy = (_bounded_rate(config.head_k_pitch_rad * (0.0 - cam_pitch), config.head_wy_max, config.head_floor_wy)
+          if cam_pitch is not None and config.head_wy_max > 0.0 and abs(cam_pitch) > config.head_pitch_deadband_rad
+          else 0.0)
+    if wz != 0.0 or wy != 0.0:
+        return P.HeadDecision(_rotate_twist(wy, wz), "recenter", reason, cam_yaw, cam_pitch, 0.0)
+    return None
+
+
 def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired_yaw,
                             wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front,
                             *, place_mode: bool = False):
@@ -277,6 +292,10 @@ def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired
                 and cam_pitch > config.head_forward_max_pitch_down_rad - 0.08
                 and wy > 0.0):
             wy = 0.0
+    elif (cam_pitch is not None and config.head_wy_max > 0.0
+          and abs(cam_pitch) > config.head_pitch_deadband_rad):
+        wy = _bounded_rate(config.head_k_pitch_rad * (0.0 - cam_pitch),
+                           config.head_wy_max, config.head_floor_wy)
 
     return P.HeadDecision(
         _rotate_twist(wy, wz), "gaze",
@@ -324,7 +343,25 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         )
 
     if decision.status in (P.IDLE, P.ARRIVED, P.FAILED) or not state.target:
-        return P.HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)
+        state.head_obstacle_look = False
+        state.head_avoid_stall_s = 0.0
+        state.head_avoid_peek_phase = ""
+        hold_head_target = (
+            state.mode == "rotate"
+            and state.rotate_actuator == "head"
+            and decision.status == P.ARRIVED
+        )
+        hard_fault_no_live_mount = (
+            decision.status == P.FAILED
+            and not (isinstance(depth, dict) and depth.get("head_mount_ms"))
+        )
+        if not hold_head_target and not hard_fault_no_live_mount:
+            recenter = _recenter_level_decision(
+                config, cam_yaw, cam_pitch, "任务结束，头部回正并恢复平视",
+            )
+            if recenter is not None:
+                return recenter
+        return P.HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch, 0.0)
 
     # Explicit `rotate_to` while both base and head_servo are wired.
     if state.mode == "rotate":
@@ -348,6 +385,59 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         return P.HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
 
     lidar_covers_front = P._lidar_guards_front(depth, config, state)
+    chassis_stopped_blocked = (
+        not lidar_covers_front
+        and decision.status == P.AVOIDING
+        and state.reactive.front_blocked
+        and (not decision.values or (abs(decision.values[0]) <= 0.02 and abs(decision.values[5]) <= 0.05))
+    )
+    if not chassis_stopped_blocked:
+        state.head_avoid_stall_s = 0.0
+        state.head_avoid_peek_phase = ""
+    elif config.head_wz_max > 0.0 and cam_yaw is not None:
+        state.head_avoid_stall_s += max(0.0, dt)
+        if state.head_avoid_stall_s >= 0.8 - 1e-9 and state.head_avoid_peek_phase != "done":
+            if state.head_avoid_peek_phase == "":
+                state.head_avoid_peek_phase = "first"
+                state.head_avoid_peek_dir = 1.0 if (route_yaw_error_rad or 0.0) >= 0.0 else -1.0
+            peek_limit = min(0.60, max(0.35, config.head_search_sweep_rad * 0.5))
+            tol = config.head_yaw_deadband_rad
+            phase = state.head_avoid_peek_phase
+            first_dir = state.head_avoid_peek_dir
+            if phase == "first" and (first_dir * cam_yaw >= peek_limit - tol or state.head_avoid_stall_s >= 2.8):
+                phase = "second"
+            if phase == "second" and (-first_dir * cam_yaw >= peek_limit - tol or state.head_avoid_stall_s >= 5.2):
+                phase = "center"
+            if phase == "center" and abs(cam_yaw) <= tol:
+                phase = "done"
+            state.head_avoid_peek_phase = phase
+            if phase != "done":
+                wy = (_bounded_rate(config.head_k_pitch_rad * (0.0 - cam_pitch),
+                                    config.head_wy_max, config.head_floor_wy)
+                      if cam_pitch is not None and config.head_wy_max > 0.0
+                      and abs(cam_pitch) > config.head_pitch_deadband_rad
+                      else 0.0)
+                if phase in ("first", "second"):
+                    target_yaw = (first_dir if phase == "first" else -first_dir) * peek_limit
+                    speed = min(0.45, config.head_wz_max)
+                    err = target_yaw - cam_yaw
+                    wz = (_bounded_rate(
+                        max(config.head_k_yaw, 1.2) * err if abs(err) <= 0.18 else math.copysign(speed, err),
+                        speed, config.head_floor_wz,
+                    ) if abs(err) > tol else 0.0)
+                    return P.HeadDecision(
+                        _rotate_twist(wy, wz), "scan",
+                        f"前方受阻静止：头部左右扫视探测开阔侧 (cam_yaw={cam_yaw:+.2f}->{target_yaw:+.2f})",
+                        cam_yaw, cam_pitch, target_yaw,
+                    )
+                wz = (_bounded_rate(-config.head_k_yaw * cam_yaw, config.head_wz_max, config.head_floor_wz)
+                      if abs(cam_yaw) > tol else 0.0)
+                return P.HeadDecision(
+                    _rotate_twist(wy, wz), "recenter",
+                    "侧向探测完成，头部回正准备绕行",
+                    cam_yaw, cam_pitch, 0.0,
+                )
+
     if (not place_mode
             and not state.startup_ground_checked
             and not lidar_covers_front
@@ -407,8 +497,9 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
                 and target_dist is not None
                 and target_dist <= config.arrival_distance_m + 0.40)
         )
-    bypassing = (decision.status == P.AVOIDING and state.reactive.side != 0)
-    approach_envelope = (min(max_avoid_yaw, 0.55)
+    bypassing = ((decision.status == P.AVOIDING and state.reactive.side != 0)
+                 or (place_mode and lidar_covers_front))
+    approach_envelope = (min(max_avoid_yaw, 0.45 if place_mode else 0.55)
                          if lidar_covers_front
                          else (min(config.head_approach_yaw_rad, fov_safe_yaw)
                                if fov_safe_yaw is not None else config.head_approach_yaw_rad))

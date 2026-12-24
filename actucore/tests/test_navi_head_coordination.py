@@ -1004,3 +1004,108 @@ def test_place_mode_without_lidar_keeps_head_centered_and_pauses_forward_drive_w
     )
     assert drive_ok.status != P.BLIND
     assert drive_ok.values[0] > 0.0
+
+
+def test_head_recenters_and_levels_after_arrival_stop_and_live_failure():
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    depth_crooked = {"body_from_optical": _mount_for(-0.34, 0.25)}
+    depth_level = {"body_from_optical": _mount_for(0.01, -0.01)}
+
+    # 1) ARRIVED in navigate mode recenters yaw -> 0 and levels pitch -> 0.
+    st_arr = P.State(target="P0", mode="navigate")
+    dec_arr = P.Decision([0.0] * 6, P.ARRIVED, "arrived")
+    h_arr = P.head_command(decision=dec_arr, detections=None, depth=depth_crooked,
+                           config=cfg, state=st_arr, dt=0.1, place_mode=True)
+    assert h_arr.mode == "recenter"
+    assert h_arr.desired_yaw_rad == pytest.approx(0.0)
+    assert h_arr.values[5] > 0.0 and h_arr.values[4] < 0.0
+    h_done = P.head_command(decision=dec_arr, detections=None, depth=depth_level,
+                            config=cfg, state=st_arr, dt=0.1, place_mode=True)
+    assert h_done.mode == "idle"
+    assert h_done.values == [0.0] * 6
+
+    # 2) IDLE / stopped (no target) also recenters & levels.
+    st_idle = P.State(target="", mode="navigate")
+    dec_idle = P.Decision([0.0] * 6, P.IDLE, "stopped")
+    h_idle = P.head_command(decision=dec_idle, detections=None, depth=depth_crooked,
+                            config=cfg, state=st_idle, dt=0.1)
+    assert h_idle.mode == "recenter"
+    assert h_idle.values[5] > 0.0 and h_idle.values[4] < 0.0
+
+    # 3) FAILED with live head_mount_ms recenters & levels; without it stays zero-twist idle.
+    st_fail = P.State(target="P0", mode="navigate")
+    dec_fail = P.Decision([0.0] * 6, P.FAILED, "blocked")
+    h_fail_nolive = P.head_command(decision=dec_fail, detections=None, depth=depth_crooked,
+                                   config=cfg, state=st_fail, dt=0.1)
+    assert h_fail_nolive.mode == "idle" and h_fail_nolive.values == [0.0] * 6
+    h_fail_live = P.head_command(decision=dec_fail, detections=None,
+                                 depth={**depth_crooked, "head_mount_ms": 1000},
+                                 config=cfg, state=st_fail, dt=0.1)
+    assert h_fail_live.mode == "recenter"
+    assert h_fail_live.values[5] > 0.0 and h_fail_live.values[4] < 0.0
+
+    # 4) Explicit rotate_to(actuator='head') holds its arrived pose instead of unwinding.
+    st_rot = P.State(target="person", mode="rotate", rotate_actuator="head")
+    h_rot = P.head_command(decision=dec_arr, detections=None, depth=depth_crooked,
+                           config=cfg, state=st_rot, dt=0.1)
+    assert h_rot.mode == "idle" and h_rot.values == [0.0] * 6
+
+
+def test_stopped_front_blocked_without_lidar_peeks_left_right_then_recenters():
+    cfg = P.Config(
+        half_fov_rad=0.576, half_width_m=0.275, obstacle_stop_m=0.60,
+        head_wz_max=1.0, head_wy_max=0.6, head_search_sweep_rad=1.0,
+    )
+    st = P.State(target="P0", mode="navigate")
+    st.reactive.front_blocked = True
+    stopped_avoid = P.Decision([0.0] * 6, P.AVOIDING, "front blocked")
+
+    # Wait 0.8 s stopped -> initiates first peek (+0.50 rad) while leveling pitch.
+    for _ in range(8):
+        h = P.head_command(decision=stopped_avoid, detections=None,
+                           depth={"body_from_optical": _mount_for(0.0, 0.20)},
+                           config=cfg, state=st, dt=0.1, place_mode=True,
+                           route_yaw_error_rad=0.1)
+    assert st.head_avoid_peek_phase == "first"
+    assert h.mode == "scan" and h.values[5] > 0.0 and h.values[4] < 0.0
+
+    # Reach first limit -> flips to second (-0.50 rad).
+    h2 = P.head_command(decision=stopped_avoid, detections=None,
+                        depth={"body_from_optical": _mount_for(0.49, 0.0)},
+                        config=cfg, state=st, dt=0.1, place_mode=True)
+    assert st.head_avoid_peek_phase == "second"
+    assert h2.mode == "scan" and h2.values[5] < 0.0
+
+    # Reach second limit -> recenters to 0.0.
+    h3 = P.head_command(decision=stopped_avoid, detections=None,
+                        depth={"body_from_optical": _mount_for(-0.49, 0.0)},
+                        config=cfg, state=st, dt=0.1, place_mode=True)
+    assert st.head_avoid_peek_phase == "center"
+    assert h3.mode == "recenter" and h3.values[5] > 0.0
+
+    # Centered -> marks done and stops sweeping.
+    h4 = P.head_command(decision=stopped_avoid, detections=None,
+                        depth={"body_from_optical": _mount_for(0.0, 0.0)},
+                        config=cfg, state=st, dt=0.1, place_mode=True)
+    assert st.head_avoid_peek_phase == "done"
+    assert h4.values[5] == pytest.approx(0.0)
+
+    # Resuming forward motion immediately resets peek state.
+    moving = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "go")
+    P.head_command(decision=moving, detections=None,
+                   depth={"body_from_optical": _mount_for(0.0, 0.0)},
+                   config=cfg, state=st, dt=0.1, place_mode=True)
+    assert st.head_avoid_peek_phase == "" and st.head_avoid_stall_s == 0.0
+
+
+def test_visual_obstacle_look_exits_and_levels_pitch_when_no_target_visible():
+    cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, obstacle_stop_m=0.6, slow_distance_m=1.5)
+    st = P.State(target="person", mode="navigate", head_obstacle_look=True,
+                 last_clearance=2.0, last_coverage=0.9)
+    clear_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "clear", distance_m=2.0)
+    h = P.head_command(decision=clear_dec, detections={"objects": []},
+                       depth={"body_from_optical": _mount_for(0.0, 0.45)},
+                       config=cfg, state=st, dt=0.1)
+    assert st.head_obstacle_look is False
+    assert h.mode == "gaze"
+    assert h.values[4] < 0.0  # lifts pitch smoothly back toward level (0.0)
