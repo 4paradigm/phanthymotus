@@ -38,6 +38,37 @@ def _card(cid, tool):
     return {'id': cid, 'toolName': tool, 'mcpId': f'mcp-{tool}'}
 
 
+@pytest.fixture(autouse=True)
+def _default_registered_mcp_metadata(monkeypatch):
+    """Populate `config.main['services']['mcp']` with declared tool metadata matching
+    production Agent Core (hand/gripper cards explicitly declare `control/grasp` /
+    `x-declares-eef-profile`)."""
+    old_services = config.main.get('services')
+    grasp_tools = ('eef_grasp', 'hand_l', 'hand_r', 'hand', 'gripper_l', 'gripper_r', 'eef_grasp_2')
+    config.main['services'] = {
+        'mcp': [
+            {
+                'id': f'mcp-{name}',
+                'tools': [{
+                    'name': name,
+                    'type': 'actuator',
+                    'x-declares-eef-profile': True,
+                    'topic_in': [{'format': 'control/grasp'}],
+                    'topic_out': [{'format': 'state/grasp'}],
+                }],
+            }
+            for name in grasp_tools
+        ]
+    }
+    try:
+        yield
+    finally:
+        if old_services is None:
+            config.main.pop('services', None)
+        else:
+            config.main['services'] = old_services
+
+
 def _conn(src, dst, fmt, topic):
     return {'fromCardId': src, 'toCardId': dst, 'fromPortIdx': '0',
             'toPortIdx': '0', 'format': fmt, 'fromTopic': topic}

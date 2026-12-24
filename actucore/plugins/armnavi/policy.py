@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -1543,6 +1543,10 @@ def step(
                 state.failed_reason = str(exc)
                 state.phase = FAILED
                 return Decision(flange_pose=None, status=FAILED, reason=str(exc))
+        # Note: RETREAT keeps `check_obstacles=False` inside `armnavi` so the newly grasped
+        # object (and its residual depth cluster at the hand) does not deadlock post-grasp
+        # vertical lift; environment obstacle + table checks remain enforced downstream by
+        # `ik` against the live `scene` payload (which already excludes the target clear radius).
         return _drive_toward_goal(
             state=state,
             live_tcp=live_tcp,

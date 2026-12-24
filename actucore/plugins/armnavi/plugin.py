@@ -985,11 +985,7 @@ class ArmNaviPlugin:
                 eff_profile = profile_mod.parse_profile(overrides, base=eff_profile, default_source="action_override")
             # Guard against callers (e.g. LLM retries) overriding standoff_m smaller than
             # protruding fingertip length, which would sweep fingers into the object before insert.
-            if (
-                args.get("standoff_m") is not None
-                and eff_profile.finger_length_m > 0.02
-                and eff_profile.name != "bare_flange"
-            ):
+            if args.get("standoff_m") is not None and eff_profile.finger_length_m > 0.02:
                 min_safe_standoff = round(float(eff_profile.finger_length_m) + 0.015, 4)
                 if eff_profile.standoff_m < min_safe_standoff:
                     eff_profile = profile_mod.parse_profile(
@@ -1858,12 +1854,12 @@ class ArmNaviPlugin:
             T_body_cam = camera_mod.resolve_body_from_camera(extr, flange_matrix_base=flange_mat)
         except camera_mod.CameraGeometryError:
             T_body_cam = None
-        table_z = (
-            self._last_scene.table.z_m
-            if (self._last_scene is not None and self._last_scene.table is not None)
-            else None
-        )
         with self._lock:
+            table_z = (
+                self._last_scene.table.z_m
+                if (self._last_scene is not None and self._last_scene.table is not None)
+                else None
+            )
             has_active_track = self._state.tracker.position is not None
         matched = policy_mod.match_objects(
             objects.get("objects"),
@@ -2061,8 +2057,9 @@ class ArmNaviPlugin:
             corridor_p0=corridor_p0,
             corridor_p1=corridor_p1,
         )
-        self._last_scene = snap
-        self._last_scene_depth_ms = depth_ms
+        with self._lock:
+            self._last_scene = snap
+            self._last_scene_depth_ms = depth_ms
         return snap
 
     def next_command(self, *, now_ms: int | None = None, dt: float | None = None) -> tuple[dict | None, policy_mod.Decision]:

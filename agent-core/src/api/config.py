@@ -1138,15 +1138,11 @@ async def _do_start_project_impl():
 
     def _might_declare_eef_profile(target_card: dict) -> bool:
         """Return True only when a card explicitly declares end-effector capability
-        in its tool metadata (`control/grasp` or `state/grasp` ports, or
-        `x-declares-eef-profile: true`) — never by guessing tool names.
-
-        When the MCP registry is completely empty (e.g. lightweight unit tests without
-        `services.mcp`), fall back to True so isolated tests still resolve `info()`.
+        in its registered MCP tool metadata (`control/grasp` or `state/grasp` ports,
+        or `x-declares-eef-profile: true`) — never by guessing tool names or falling
+        back to probing every card on the canvas.
         """
         mcps = (config.main.get('services', {}) or {}).get('mcp', []) or []
-        if not mcps:
-            return True
         mcp_id = target_card.get('mcpId') or ''
         tool_name = str(target_card.get('toolName') or '')
         for mcp in mcps:
