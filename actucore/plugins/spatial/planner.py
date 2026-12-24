@@ -882,7 +882,10 @@ class TrajectoryPlanner:
             part = str(step["part"])
             if part not in self.tree.parts:
                 raise PlanError("unknown_part", f"unknown part {part!r}")
-            target_m = np.asarray(step["target_m"], dtype=float).reshape(3)
+            raw_t = step.get("target_m") if step.get("target_m") is not None else step.get("position")
+            if raw_t is None:
+                raise PlanError("missing_target", "look_at step requires target_m (or position)")
+            target_m = np.asarray(raw_t, dtype=float).reshape(3)
             sr = self.solver.solve_ik(
                 q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
             )
@@ -948,7 +951,10 @@ class TrajectoryPlanner:
                 pose_parts.append(pname)
                 tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
             elif stype == "look_at":
-                t_m = np.asarray(sub["target_m"], dtype=float).reshape(3)
+                raw_t = sub.get("target_m") if sub.get("target_m") is not None else sub.get("position")
+                if raw_t is None:
+                    raise PlanError("missing_target", "look_at step requires target_m (or position)")
+                t_m = np.asarray(raw_t, dtype=float).reshape(3)
                 tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
             elif stype == "aperture":
                 tasks.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(sub["value"])))

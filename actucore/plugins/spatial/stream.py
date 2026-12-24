@@ -432,6 +432,11 @@ class MotionEngine:
                     dq_clamped = np.clip(dq, -v_cap * dt, v_cap * dt)
                     self._qd_cmd = dq_clamped / dt
                     self._q_cmd = self._q_cmd + dq_clamped
+                    # Clamp to declared joint limits so a joint starting slightly outside
+                    # soft bounds recovers inward instead of being rejected by downstream ControlSink.
+                    for i in range(self.tree.dof):
+                        if self.tree.act_types[i] != "continuous":
+                            self._q_cmd[i] = max(self.tree.act_lower[i], min(self.tree.act_upper[i], self._q_cmd[i]))
                     out_q = self._q_cmd.copy()
                     out_obs_ms = int(joint_obs_stamp_ms)
 
