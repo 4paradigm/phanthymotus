@@ -99,6 +99,26 @@ ISSUES_MISSING = (
 # explores, not to absorb the gateway's bad minute.
 LLM_RETRY_DELAYS = (1.0, 4.0, 10.0)
 
+# How the router words its rejection of a thinking config on Claude Opus 5.5:
+# "Claude Opus 5.5 requires thinking.type=adaptive without budget_tokens".
+# Opus 5.5 accepts adaptive thinking only; `budget_tokens` is a 400.
+#
+# We never send `budget_tokens`. The router writes it, and only intermittently.
+# From 12-18 (LLM_MODEL moved to opus-5-5) about one review in three died this
+# way, on a plain "auto" round anywhere from round 3 to round 26. Most of those
+# calls ran ~128 s before the 400 arrived, and a few took 2 s. That pattern looks
+# like the router failing over to a second upstream that turns
+# `reasoning_effort` into a `{type: enabled, budget_tokens}` thinking block. A
+# direct probe always reaches the first upstream, so the bad path cannot be
+# reproduced on demand.
+#
+# Confirmed 12-23, after the relaxed retry shipped. Some relaxed retries landed
+# on that same failover path and failed there with "does not support
+# non-default temperature" instead. So that upstream applies Opus 5.5's rules
+# strictly, while the main path drops whatever it does not support. See the
+# temperature note in `_request_body`.
+THINKING_REJECTED_MARKERS = ("budget_tokens", "thinking.type=adaptive")
+
 # The written review is the point of the log, so it gets a larger cap than a
 # tool result. Still bounded: review_trace trims per field as a backstop — and
 # only since that backstop was raised above this number does this cap do
@@ -748,22 +768,41 @@ class ReviewAgent:
             shared_base_files=self._facts.shared_base_files,
         )
 
-    def _request_body(self, messages: list[dict], tool_choice) -> dict:
+    def _request_body(self, messages: list[dict], tool_choice,
+                      relaxed: bool = False) -> dict:
         body = {
             "model": self._cfg.llm_model,
             "messages": _sanitize(messages),
             "tools": tk.SCHEMAS,
             "tool_choice": tool_choice,
-            "temperature": 0.3,
             "max_tokens": self._cfg.llm_max_tokens,
         }
+        claude = "claude" in self._cfg.llm_model.lower()
+        # Opus 5.5 rejects any non-default temperature ("does not support
+        # non-default temperature"). The router's main path dropped the field
+        # without saying so, which is why 0.3 looked fine. Its failover path
+        # forwards the field, and on 12-23 that killed every review whose
+        # relaxed retry landed there. Other models keep 0.3.
+        if not claude:
+            body["temperature"] = 0.3
         # The router runs Claude at its maximum thinking budget unless told
-        # otherwise, and honours only `reasoning_effort` (a `thinking` object
-        # is ignored). Measured on 12-17: a 300-word answer from opus took
-        # 23.7 s, all 3000 tokens spent thinking and no text; at "medium"
-        # 16.6 s, at "low" 12.0 s.
-        if self._cfg.llm_reasoning_effort:
+        # otherwise, and honours only `reasoning_effort`. Measured on 12-17: a
+        # 300-word answer from opus took 23.7 s, all 3000 tokens spent thinking
+        # and no text; at "medium" 16.6 s, at "low" 12.0 s.
+        #
+        # `relaxed` is the retry after a THINKING_REJECTED_MARKERS 400. It drops
+        # `reasoning_effort`, which is the field the router turns into
+        # `budget_tokens`, and leaves only the explicit adaptive config.
+        if self._cfg.llm_reasoning_effort and not relaxed:
             body["reasoning_effort"] = self._cfg.llm_reasoning_effort
+        # Claude models get an explicit adaptive thinking config, so any upstream
+        # that forwards `thinking` sends the one form Opus 5.5 accepts and
+        # synthesises nothing from `reasoning_effort`. On the router's main path
+        # it changes nothing: probed 12-23, `adaptive` with and without
+        # `reasoning_effort` both answer 200. GPT models are left alone because
+        # `thinking` is not a parameter there.
+        if claude:
+            body["thinking"] = {"type": "adaptive"}
         return body
 
     def _trace_round(self, rnd: int, started: float, usage: dict, assistant: dict):
@@ -806,37 +845,56 @@ class ReviewAgent:
         slow model, which is the wrong thing to go debugging.
         """
         last: Exception | None = None
+        relaxed = False
         for i, delay in enumerate((*LLM_RETRY_DELAYS, None)):
             try:
-                return await self._call(client, messages, tool_choice)
+                return await self._call(client, messages, tool_choice, relaxed)
             except (TransientLLMError, httpx.TransportError) as e:
                 last = e
-                if delay is None:
-                    break
-                # Never sleep past the review budget: the round loop's own
-                # deadline check would then report a timeout, hiding the fact
-                # that the gateway was the problem.
-                if time.monotonic() + delay > self._deadline:
-                    logger.warning(
-                        f"round {rnd}: no budget left to retry after {e}"
-                    )
-                    break
-                logger.warning(
-                    f"round {rnd}: transient LLM failure "
-                    f"({i + 1}/{len(LLM_RETRY_DELAYS)}), retrying in {delay}s: {e}"
-                )
+            except RuntimeError as e:
+                # A router failover rejected the thinking config (see
+                # THINKING_REJECTED_MARKERS). The request is fine, so send it
+                # again at once without the field that gets rewritten. Only
+                # once: if the relaxed request is rejected too, nothing more on
+                # this side can help, and the error should surface.
+                if relaxed or not any(m in str(e) for m in THINKING_REJECTED_MARKERS):
+                    raise
+                relaxed = True
+                last = e
+                logger.warning(f"round {rnd}: thinking config rejected, "
+                               f"retrying without reasoning_effort: {e}")
                 self._trace.event(
                     "llm_retry", round=rnd, attempt=i + 1,
-                    limit=len(LLM_RETRY_DELAYS), delay=delay,
+                    limit=len(LLM_RETRY_DELAYS), delay=0, relaxed=True,
                     error=f"{type(e).__name__}: {e}",
                 )
-                await asyncio.sleep(delay)
+                continue
+            if delay is None:
+                break
+            # Never sleep past the review budget: the round loop's own
+            # deadline check would then report a timeout, hiding the fact
+            # that the gateway was the problem.
+            if time.monotonic() + delay > self._deadline:
+                logger.warning(
+                    f"round {rnd}: no budget left to retry after {last}"
+                )
+                break
+            logger.warning(
+                f"round {rnd}: transient LLM failure "
+                f"({i + 1}/{len(LLM_RETRY_DELAYS)}), retrying in {delay}s: {last}"
+            )
+            self._trace.event(
+                "llm_retry", round=rnd, attempt=i + 1,
+                limit=len(LLM_RETRY_DELAYS), delay=delay,
+                error=f"{type(last).__name__}: {last}",
+            )
+            await asyncio.sleep(delay)
         assert last is not None
         raise last
 
     async def _call(
         self, client: httpx.AsyncClient, messages: list[dict],
-        tool_choice: str | dict = "auto",
+        tool_choice: str | dict = "auto", relaxed: bool = False,
     ) -> tuple[dict, dict]:
         """One model call. Returns (assistant message, usage).
 
@@ -849,7 +907,7 @@ class ReviewAgent:
                 "Authorization": f"Bearer {self._cfg.llm_api_key}",
                 "Content-Type": "application/json",
             },
-            json=self._request_body(messages, tool_choice),
+            json=self._request_body(messages, tool_choice, relaxed),
         )
         # Shares the diagnosable failure messages with the single-call path: a
         # gateway answering 200 with its web UI otherwise surfaces as
