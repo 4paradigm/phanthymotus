@@ -441,7 +441,7 @@ class WholeBodyQPSolver:
 
         if self.collision is not None and self.collision.enabled:
             _, min_clear, close_pairs = self.collision.evaluate(fk)
-            A_cbf, b_cbf = self.collision.cbf_inequalities(fk, close_pairs=close_pairs)
+            A_cbf, b_cbf = self.collision.cbf_inequalities(fk, close_pairs=close_pairs, active_cols=allowed)
             if A_cbf.shape[0] > 0:
                 A_list.append(A_cbf)
                 b_list.append(b_cbf)

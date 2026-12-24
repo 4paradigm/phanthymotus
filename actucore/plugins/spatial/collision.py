@@ -410,6 +410,7 @@ class CollisionChecker:
         gain_gamma: float = 4.0,
         activation_dist_m: float = 0.06,
         close_pairs: list[CollisionPairInfo] | None = None,
+        active_cols: set[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build linear CBF constraints ``A @ qd >= b`` keeping clearance >= margin_m."""
         if close_pairs is None:
@@ -422,6 +423,7 @@ class CollisionChecker:
 
         rows: list[np.ndarray] = []
         rhs: list[float] = []
+        act_list = sorted(active_cols) if active_cols is not None else None
         for pair in close:
             J_b = np.zeros((3, self.tree.dof), dtype=float)
             J_a = np.zeros((3, self.tree.dof), dtype=float)
@@ -434,7 +436,11 @@ class CollisionChecker:
                 loc_a = T_a[:3, :3].T @ (pair.point_a - T_a[:3, 3])
                 J_a = self.tree.link_jacobian(pair.link_a, fk, loc_a)[:3, :]
             j_row = pair.normal_a_to_b @ (J_b - J_a)
-            if float(np.linalg.norm(j_row)) < 1e-8:
+            # Ignore pairs that cannot be affected by the currently moving joints
+            if act_list is not None:
+                if not act_list or float(np.linalg.norm(j_row[act_list])) < 1e-8:
+                    continue
+            elif float(np.linalg.norm(j_row)) < 1e-8:
                 continue
             rows.append(j_row)
             rhs.append(-float(gain_gamma) * (pair.clearance_m - self.margin_m))
