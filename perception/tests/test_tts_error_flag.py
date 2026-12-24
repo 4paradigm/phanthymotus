@@ -60,30 +60,40 @@ def test_fire_hook_keeps_only_the_newest_hooks_when_backed_up(monkeypatch):
     oldest pending hook is dropped to make room for the newest."""
     import queue
 
-    monkeypatch.setattr(tts, "_HOOK_QUEUE_MAX", 8)
-    monkeypatch.setattr(tts, "_HOOK_QUEUE", queue.Queue(maxsize=8))
+    # A queue and a sender that belong to this test alone. The module-level
+    # sender is left alone, so nothing started here outlives the test.
+    test_queue = queue.Queue(maxsize=8)
+    monkeypatch.setattr(tts, "_HOOK_QUEUE", test_queue)
     monkeypatch.setattr(tts, "_HOOK_SENDER", None)
-    sent, release = [], threading.Event()
+    in_post, release = threading.Event(), threading.Event()
 
     def slow_post(path, payload, timeout):
-        sent.append(payload["hook"])
-        assert release.wait(5)   # hold the sender: the backlog builds up behind it
+        in_post.set()             # the sender is holding this hook
+        release.wait(5)
 
     monkeypatch.setattr(tts, "_post_json", slow_post)
-    names = [f"h{i}" for i in range(40)]
     try:
+        tts.fire_hook("h0")
+        # The sender has taken h0 and is stuck on it, so every hook fired from
+        # here on can only wait in the queue: the count no longer depends on
+        # when the sender thread happens to be scheduled.
+        assert in_post.wait(3)
+
+        names = [f"h{i}" for i in range(1, 41)]
         for name in names:
             tts.fire_hook(name)
-        assert _wait_until(lambda: len(sent) >= 1), "the sender took the first hook"
-
-        held = [sent[-1]] + [item[0] for item in list(tts._HOOK_QUEUE.queue)]
-        assert len(held) <= 8, "at most _HOOK_QUEUE_MAX hooks are held at once"
-        # What survives is the tail of the call sequence: one in flight, the
-        # rest waiting, the oldest dropped.
-        assert held == names[len(names) - len(held):]
+        assert test_queue.qsize() == 8
+        assert [item[0] for item in list(test_queue.queue)] == names[-8:]
     finally:
         release.set()
-        _wait_until(lambda: tts._HOOK_QUEUE.qsize() == 0)
+        with tts._HOOK_SENDER_LOCK:
+            sender = tts._HOOK_SENDER
+        if sender is not None:
+            # Queued behind the hooks still waiting, so the sender delivers
+            # those first and then exits instead of blocking on an empty queue.
+            test_queue.put(tts._HOOK_STOP)
+            sender.join(5)
+            assert not sender.is_alive()
 
 
 def test_speak_lists_the_error_flag():

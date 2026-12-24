@@ -140,7 +140,7 @@ def _error_chain(error: BaseException) -> str:
 
 def _release_actions(items) -> None:
     """Cancel ACP actions for utterances that will never be played."""
-    for text, action_id, *_language in items:
+    for text, action_id, *_rest in items:
         _complete_action(action_id, text, 0, interrupted=True)
 
 

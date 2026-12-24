@@ -146,11 +146,15 @@ def _post_json(path: str, payload: dict, timeout: float) -> None:
 # out its 2 s timeout, so speech queues hooks faster than the sender drains them
 # (two per ~3 s utterance). The bound keeps the backlog small and, once
 # agent-core is back, what it replays is the recent state rather than minutes of
-# stale on_speaking / on_idle pairs.
-_HOOK_QUEUE_MAX = 32
+# stale on_speaking / on_idle pairs. In normal operation one or two hooks wait,
+# so the bound is never reached. Read once, here, to size the queue.
+_HOOK_QUEUE_MAX = 8
 _HOOK_QUEUE: queue.Queue = queue.Queue(maxsize=_HOOK_QUEUE_MAX)
 _HOOK_SENDER: threading.Thread | None = None
 _HOOK_SENDER_LOCK = threading.Lock()
+# Enqueued to tell a sender thread to exit. Tests start their own sender and
+# stop it with this; the module-level sender never receives one.
+_HOOK_STOP = object()
 
 
 def _send_hook(name: str, params: dict | None) -> None:
@@ -165,8 +169,10 @@ def _send_hook(name: str, params: dict | None) -> None:
 
 def _hook_sender() -> None:
     while True:
-        name, params = _HOOK_QUEUE.get()
-        _send_hook(name, params)
+        item = _HOOK_QUEUE.get()
+        if item is _HOOK_STOP:
+            return
+        _send_hook(*item)
 
 
 def fire_hook(name: str, params: dict | None = None) -> None:
@@ -189,8 +195,9 @@ def fire_hook(name: str, params: dict | None = None) -> None:
     fire concurrently.
 
     The queue is bounded. When it is full the oldest pending hook is dropped to
-    make room, so a backlog never grows without limit and never delays the
-    newest state for long. The sender never blocks on it.
+    make room, so a backlog never grows without limit. The sender never blocks
+    on it. While agent-core is unreachable the newest hook can still wait
+    behind a full queue of timing-out calls, about _HOOK_QUEUE_MAX * 2 s.
     """
     global _HOOK_SENDER
     with _HOOK_SENDER_LOCK:
@@ -269,9 +276,6 @@ TOOLS = [
                     "type": "string",
                     "description": "Text to synthesize (required for action=speak)"
                 },
-                # vits2-zh-en only; every other engine ignores it. A plain string,
-                # not an enum: the canvas debug panel preselects an enum's first
-                # value, which would force a reading on every test speak instead of auto.
                 # Read by the card bound to on_speaking, not by the TTS: the A3
                 # face_play card shows its error face first when the sentence
                 # reports a failure. A tool failure the LLM explains in a normal
@@ -284,6 +288,9 @@ TOOLS = [
                                    "network or a device is down, a request could not be done. "
                                    "Does not change how the text is spoken"
                 },
+                # vits2-zh-en only; every other engine ignores it. A plain string,
+                # not an enum: the canvas debug panel preselects an enum's first
+                # value, which would force a reading on every test speak instead of auto.
                 "reading_language": {
                     "type": "string",
                     "description": "Optional, action=speak, vits2-zh-en only. Leave empty: "
