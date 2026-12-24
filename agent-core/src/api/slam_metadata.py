@@ -8,8 +8,10 @@ from copy import deepcopy
 
 POSE = 'state/odom'
 CLOUD = 'sensor/pointcloud2'
+DEPTH = 'image/depth-zlib'
 RGB = 'image/jpeg'
-SUPPORTED = {POSE, CLOUD, RGB}
+GEOMETRY = {CLOUD, DEPTH}
+SUPPORTED = {POSE, CLOUD, DEPTH, RGB}
 
 
 class SlamRoutingError(ValueError):
@@ -101,7 +103,7 @@ def collect_slam_inputs(connections, resolved_info, topic_of_connection, *, inpu
             raise SlamRoutingError(f'{topic}: live source port topic mismatch')
         fmt = port.get('format') or conn.get('format')
         if fmt not in SUPPORTED:
-            raise SlamRoutingError(f'{topic}: expected {POSE}, {CLOUD} or {RGB}, got {fmt!r}')
+            raise SlamRoutingError(f'{topic}: expected {POSE}, {CLOUD}, {DEPTH} or {RGB}, got {fmt!r}')
         if port.get('format') and conn.get('format') and conn['format'] != fmt:
             raise SlamRoutingError(f'{topic}: saved wire format conflicts with live port ({fmt})')
         if topic in bindings:
@@ -127,7 +129,7 @@ def collect_slam_inputs(connections, resolved_info, topic_of_connection, *, inpu
                 raise SlamRoutingError(f'{topic}: input_metadata topic/format mismatch')
             metadata[topic] = deepcopy(claim)
 
-        if fmt == CLOUD:
+        if fmt in GEOMETRY:
             declarations = info.get('camera_info')
             found = [d for d in (declarations if isinstance(declarations, list) else [])
                      if isinstance(d, dict) and d.get('topic') == topic]

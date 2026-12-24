@@ -102,6 +102,7 @@ def infer_geometry(odom_sample, cloud_frame, cloud_stamp_ns, *, manual=None,
 
 def discover_runtime_geometry(executor, odom_topic, cloud_topic, *,
                               manual=None, max_gap_ms=200, timeout_s=5.0, camera_info=None,
+                              cloud_format='sensor/pointcloud2',
                               input_registry=None, handoff=None):
     """Temporarily subscribe on the already-running executor.
 
@@ -111,8 +112,9 @@ def discover_runtime_geometry(executor, odom_topic, cloud_topic, *,
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from std_msgs.msg import String
-    from sensor_msgs.msg import PointCloud2
+    from sensor_msgs.msg import CompressedImage, PointCloud2
     from utils.ros_lifecycle import dispose_node
+    cloud_type = CompressedImage if cloud_format == 'image/depth-zlib' else PointCloud2
 
     probe = None
     lock, wake = threading.Lock(), threading.Event()
@@ -138,6 +140,9 @@ def discover_runtime_geometry(executor, odom_topic, cloud_topic, *,
             frame = msg.header.frame_id
             if not isinstance(frame, str):
                 return
+            if not frame and cloud_format == 'image/depth-zlib' and isinstance(camera_info, dict):
+                vendor = camera_info.get('vendor') if isinstance(camera_info.get('vendor'), dict) else {}
+                frame = str(vendor.get('frame_id') or camera_info.get('frame_id') or '')
         except (AttributeError, ValueError, TypeError):
             return
         with lock:
@@ -149,11 +154,11 @@ def discover_runtime_geometry(executor, odom_topic, cloud_topic, *,
         if input_registry is None:
             probe = Node('pointcloud_slam_config_probe_' + uuid.uuid4().hex[:8])
             probe.create_subscription(String, odom_topic, on_odom, qos_profile_sensor_data)
-            probe.create_subscription(PointCloud2, cloud_topic, on_cloud, qos_profile_sensor_data)
+            probe.create_subscription(cloud_type, cloud_topic, on_cloud, qos_profile_sensor_data)
             executor.add_node(probe)
         else:
             leases.append(input_registry.acquire(odom_topic,String,{'format': 'state/odom'},on_odom))
-            leases.append(input_registry.acquire(cloud_topic,PointCloud2,camera_info or {},on_cloud))
+            leases.append(input_registry.acquire(cloud_topic,cloud_type,camera_info or {},on_cloud))
         deadline = time.monotonic() + timeout_s
         last_error = ''
         while time.monotonic() < deadline:

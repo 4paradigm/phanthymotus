@@ -392,7 +392,8 @@ class RtabmapNativeLocalizer:
             self._pending_poses.clear()
 
     def submit(self, stamp_ns: int, cloud_points: np.ndarray, body_from_cloud: np.ndarray,
-               odom_from_body: np.ndarray, *, received_mono: float, rgb_bytes: bytes | None = None):
+               odom_from_body: np.ndarray, *, received_mono: float, rgb_bytes: bytes | None = None,
+               measured_depth=None):
         """Feed one paired scan (+ optional RGB JPEG) and odometry sample to RTAB-Map."""
         if not self.is_alive():
             return False
@@ -477,11 +478,30 @@ class RtabmapNativeLocalizer:
                 if bgr is not None and bgr.ndim == 3 and bgr.shape[0] >= 64 and bgr.shape[1] >= 64:
                     img_h, img_w = int(bgr.shape[0]), int(bgr.shape[1])
                     K_scaled = _scaled_intrinsics(self._K, self._width, self._height, img_w, img_h)
-                    depth_m = project_depth(pts_cloud, self._color_from_depth, K_scaled, img_w, img_h)
-                    valid = np.isfinite(depth_m) & (depth_m > 0.0)
-                    scaled = np.where(valid, np.rint(depth_m * np.float32(1000.0)), np.float32(0.0))
-                    np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
-                    depth_mm = _fill_sparse_depth_holes(scaled.astype('<u2'))
+                    if measured_depth is not None:
+                        depth_arr, _model, min_d, max_d = measured_depth
+                        depth_f32 = np.asarray(depth_arr, dtype=np.float32)
+                        if (depth_f32.shape == (img_h, img_w)
+                                and np.allclose(self._color_from_depth, np.eye(4), atol=1e-3, rtol=0.)):
+                            valid = (np.isfinite(depth_f32) & (depth_f32 > np.float32(0.0))
+                                     & (depth_f32 >= np.float32(min_d)) & (depth_f32 <= np.float32(max_d)))
+                            scaled = np.where(valid, np.rint(depth_f32 * np.float32(1000.0)), np.float32(0.0))
+                            np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
+                            depth_mm = scaled.astype('<u2')
+                        else:
+                            from .pointcloud_slam_rgb import project_measured_depth
+                            depth_m = project_measured_depth(
+                                measured_depth, self._color_from_depth, K_scaled, img_w, img_h)
+                            valid = np.isfinite(depth_m) & (depth_m > 0.0)
+                            scaled = np.where(valid, np.rint(depth_m * np.float32(1000.0)), np.float32(0.0))
+                            np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
+                            depth_mm = scaled.astype('<u2')
+                    else:
+                        depth_m = project_depth(pts_cloud, self._color_from_depth, K_scaled, img_w, img_h)
+                        valid = np.isfinite(depth_m) & (depth_m > 0.0)
+                        scaled = np.where(valid, np.rint(depth_m * np.float32(1000.0)), np.float32(0.0))
+                        np.clip(scaled, np.float32(0.0), np.float32(65535.0), out=scaled)
+                        depth_mm = _fill_sparse_depth_holes(scaled.astype('<u2'))
 
                     left, right = Image(), Image()
                     left.header = data.header

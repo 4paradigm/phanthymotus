@@ -15,6 +15,8 @@ POSE_PROFILE = 'motus_slam/1'
 INPUT_SCHEMA = 'motus.slam_input/1'
 FRAME_SCHEMA = 'motus.slam_frame/1'
 CLOUD_FORMAT = 'sensor/pointcloud2'
+DEPTH_FORMAT = 'image/depth-zlib'
+GEOMETRY_FORMATS = (CLOUD_FORMAT, DEPTH_FORMAT)
 POSE_FORMAT = 'state/odom'
 CLOUD_SEMANTICS = ('depth_frame', 'scan')
 OBSERVATION_MODELS = ('pinhole', 'lidar')
@@ -83,8 +85,8 @@ def validate_input_port(port):
     """Validate wire routing; descriptive source/time/geometry labels are optional."""
     if not isinstance(port, dict) or port.get('schema') != INPUT_SCHEMA:
         raise SpatialSlamError('input.schema must be motus.slam_input/1')
-    if port.get('format') not in (POSE_FORMAT,CLOUD_FORMAT):
-        raise SpatialSlamError('input format must be native pose or PointCloud2')
+    if port.get('format') not in (POSE_FORMAT, *GEOMETRY_FORMATS):
+        raise SpatialSlamError('input format must be native pose, PointCloud2, or depth-zlib')
     return port
 
 
@@ -138,7 +140,7 @@ def resolve_inputs(metadata, bindings):
         inputs[topic] = deepcopy(declaration)
         inputs[topic]['topic']=topic
     pose = next(d for d in inputs.values() if d['format'] == 'state/odom')
-    cloud = next(d for d in inputs.values() if d['format'] == 'sensor/pointcloud2')
+    cloud = next(d for d in inputs.values() if d['format'] in GEOMETRY_FORMATS)
     extrinsic = pose.get('extrinsic')
     if extrinsic is None:
         extrinsic = cloud.get('extrinsic')

@@ -83,6 +83,7 @@ class SavedNavigationNode(Node):
         self._generation = 0
         self._miss_streak = 0
         self._latest_rgb = None
+        self._latest_depth = None
         self._has_rgb_sub = False
         self._last_localized_pose = None
         self._last_localized_anchor = None
@@ -99,10 +100,12 @@ class SavedNavigationNode(Node):
         self._stream = self._mounts = None
 
     def bind(self, topics, settings, contract, declarations, registry):
-        odom, cloud = (next(t for t, f in topics.items() if f == fmt)
-                       for fmt in ('state/odom', 'sensor/pointcloud2'))
+        odom = next(t for t, f in topics.items() if f == 'state/odom')
+        cloud, cloud_fmt = next((t, f) for t, f in topics.items()
+                                if f in ('sensor/pointcloud2', 'image/depth-zlib'))
+        self._cloud_format = cloud_fmt
         self._settings, self._contract = settings, contract
-        self._camera = declarations.get(cloud) or {}
+        self._camera = dict(declarations.get(cloud) or {})
         if not self._camera.get('K'):
             rgb_decl = next((declarations.get(t) for t, f in topics.items()
                              if f == 'image/jpeg' and isinstance(declarations.get(t), dict)
@@ -120,8 +123,13 @@ class SavedNavigationNode(Node):
             self._configure_stream(settings)
         if contract and contract.get('frame_metadata_topic'):
             self.create_subscription(String, contract['frame_metadata_topic'], self._metadata, _QOS)
+        if cloud_fmt == 'image/depth-zlib':
+            from sensor_msgs.msg import CompressedImage
+            cloud_kind, cloud_cb = CompressedImage, self._depth_cloud
+        else:
+            cloud_kind, cloud_cb = PointCloud2, self._cloud
         for topic, kind, qos, callback in ((odom, String, _POSE_QOS, self._odom),
-                                            (cloud, PointCloud2, _QOS, self._cloud)):
+                                            (cloud, cloud_kind, _QOS, cloud_cb)):
             if registry:
                 declaration = (contract or {}).get('inputs', {}).get(topic) or declarations.get(topic) or {}
                 if topic == odom:
@@ -321,6 +329,34 @@ class SavedNavigationNode(Node):
         return (pose.pose_reference == 'body' or (not pose.pose_reference
                 and isinstance(pose.child_frame_id, str)
                 and pose.child_frame_id.rsplit('/', 1)[-1] in ('base_link', 'base_footprint')))
+
+    def _depth_cloud(self, msg, context=None):
+        if self._inactive():
+            return
+        try:
+            from .pointcloud_normalization import decode_depth_to_cloud
+            stamp, frame, points, _, measured_depth = decode_depth_to_cloud(
+                msg, self._camera,
+                max_points=min(20000, int(self._settings['max_cloud_points'])),
+            )
+            if context is not None and context.time_basis == 'receipt_estimated':
+                stamp = context.observation_stamp_ns
+            with self._condition:
+                if self._inactive():
+                    return
+                self._latest_depth = (stamp, measured_depth)
+                if self._stream is None and not self._resolve_stream(frame, stamp):
+                    return
+                now = time.monotonic()
+                received = self._received(context, now)
+                if self._mounts:
+                    self._mounts.cloud(stamp, frame, points, len(points), self._stream,
+                                       now=now, received=received, measurement_now_ns=None)
+                else:
+                    self._stream.cloud(stamp, frame, points, now=now, received=received)
+        except (ValueError, TypeError) as error:
+            with self._condition:
+                self._status['reason'] = str(error)
 
     def _cloud(self, msg, context=None):
         if self._inactive():
@@ -522,15 +558,22 @@ class SavedNavigationNode(Node):
                                 now_mono = time.monotonic()
                                 rgb_bytes = (self._latest_rgb[1] if (self._latest_rgb is not None
                                              and now_mono - self._latest_rgb[0] <= 1.5) else None)
+                                latest_depth = self._latest_depth
                                 anchor_snap = self._anchor
                             epoch, stamp, points, matrix, odom, received, _, _ = item
+                            matched_depth = (
+                                latest_depth[1]
+                                if latest_depth is not None and latest_depth[0] == stamp
+                                else None
+                            )
                             if generation != epoch:
                                 native_loc.reset_odom_cache()
                                 generation = epoch
                             if not native_loc.is_alive():
                                 raise RuntimeError('native RTAB-Map localizer exited unexpectedly')
                             native_loc.submit(stamp, points, matrix, odom,
-                                              received_mono=received, rgb_bytes=rgb_bytes)
+                                              received_mono=received, rgb_bytes=rgb_bytes,
+                                              measured_depth=matched_depth)
                             geo_tracker = geo_box[0]
                             if (geo_tracker is not None and anchor_snap is not None
                                     and now_mono - anchor_snap[3] >= 4.0

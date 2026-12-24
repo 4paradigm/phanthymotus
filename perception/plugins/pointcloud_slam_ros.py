@@ -41,7 +41,7 @@ _POSE_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=POSE_QUE
 log = logging.getLogger(__name__)
 
 
-def discover_input_bindings(input_topics):
+def discover_input_bindings(input_topics, *, camera_infos=None):
     """Resolve native publisher types, allowing one second for DDS discovery."""
     if (not isinstance(input_topics, list) or len(input_topics) not in (2, 3) or
             any(not isinstance(topic, str) or not topic.strip() for topic in input_topics) or
@@ -50,11 +50,13 @@ def discover_input_bindings(input_topics):
     formats = {'sensor_msgs/msg/PointCloud2': 'sensor/pointcloud2',
                'std_msgs/msg/String': 'state/odom',
                'sensor_msgs/msg/CompressedImage': 'image/jpeg'}
+    infos = camera_infos if isinstance(camera_infos, dict) else {}
     node = Node('pointcloud_slam_input_discovery')
     try:
         deadline = time.monotonic() + 1.
         while True:
             bindings = {}
+            compressed = []
             for topic in input_topics:
                 # Core may monitor even a native cloud through a String subscriber.
                 # Only publisher endpoints identify the connected producer's type.
@@ -63,12 +65,27 @@ def discover_input_bindings(input_topics):
                     continue
                 if len(types) != 1 or not types <= formats.keys():
                     raise ValueError('ambiguous or unsupported native ROS input type: ' + topic)
-                bindings[topic] = formats[next(iter(types))]
+                msg_type = next(iter(types))
+                if msg_type == 'sensor_msgs/msg/CompressedImage':
+                    compressed.append(topic)
+                    decl = infos.get(topic)
+                    if isinstance(decl, dict) and decl.get('format') == 'image/depth-zlib':
+                        bindings[topic] = 'image/depth-zlib'
+                    else:
+                        bindings[topic] = 'image/jpeg'
+                else:
+                    bindings[topic] = formats[msg_type]
             if len(bindings) == len(input_topics):
+                if (len(compressed) == 2
+                        and all(bindings[t] == 'image/jpeg' for t in compressed)):
+                    depth_hits = [t for t in compressed if 'depth' in t.lower()]
+                    if len(depth_hits) == 1:
+                        bindings[depth_hits[0]] = 'image/depth-zlib'
                 kinds = list(bindings.values())
-                if (kinds.count('state/odom') != 1 or kinds.count('sensor/pointcloud2') != 1 or
-                        kinds.count('image/jpeg') != len(input_topics)-2):
-                    raise ValueError('native ROS inputs require one String pose and one PointCloud2 cloud')
+                geom_count = kinds.count('sensor/pointcloud2') + kinds.count('image/depth-zlib')
+                if (kinds.count('state/odom') != 1 or geom_count != 1 or
+                        kinds.count('image/jpeg') != len(input_topics) - 2):
+                    raise ValueError('native ROS inputs require one String pose and one PointCloud2 or depth-zlib input')
                 return bindings
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -159,10 +176,12 @@ class RtabmapNode(Node):
     """
     def __init__(self, odom_topic, cloud_topic, settings, *, session_dir,
                  input_contract=None, capture_stop=None, input_registry=None, input_declarations=None,
-                 restored_map=None):
+                 restored_map=None, cloud_format='sensor/pointcloud2'):
         self._restored_map = deepcopy(restored_map)
         self._input_registry, self._input_leases = input_registry, []
         self._odom_topic = odom_topic
+        self._cloud_format = cloud_format
+        self._cloud_camera = deepcopy((input_declarations or {}).get(cloud_topic) or {})
         from nav_msgs.msg import Odometry
         from geometry_msgs.msg import TransformStamped
         from tf2_msgs.msg import TFMessage
@@ -307,8 +326,10 @@ class RtabmapNode(Node):
                 self.create_subscription(String, self._settings['capture_mount']['declaration']['topic'],
                                          self._capture_mount, _QOS)
             self._map_pub = self.create_publisher(UInt8MultiArray, self._map_topic, _QOS)
+            cloud_kind = CompressedImage if self._cloud_format == 'image/depth-zlib' else PointCloud2
+            cloud_cb = self._depth_cloud if self._cloud_format == 'image/depth-zlib' else self._cloud
             for topic, kind, callback in ((odom_topic, String, self._odom),
-                                          (cloud_topic, PointCloud2, self._cloud)):
+                                          (cloud_topic, cloud_kind, cloud_cb)):
                 if input_registry is None:
                     self.create_subscription(kind, topic, callback, _POSE_QOS if topic == odom_topic else _QOS)
                 else:
@@ -482,7 +503,22 @@ class RtabmapNode(Node):
                 self.stream.last_error = str(error)
         self._wake.set()
 
-    def _cloud(self, msg, context=None):
+    def _depth_cloud(self, msg, context=None):
+        if self._stopped():
+            return
+        try:
+            from .pointcloud_normalization import decode_depth_to_cloud
+            _, _, _, cloud_msg, measured_depth = decode_depth_to_cloud(
+                msg, self._cloud_camera,
+                max_depth_m=float(self._settings.get('max_mapping_range_m', 5.5)),
+            )
+            self._cloud(cloud_msg, context=context, measured_depth=measured_depth)
+        except ValueError as error:
+            with self._lock:
+                self.stream.last_error = str(error)
+            self._wake.set()
+
+    def _cloud(self, msg, context=None, *, measured_depth=None):
         if self._stopped():
             return
         try:
@@ -503,9 +539,12 @@ class RtabmapNode(Node):
                 if not self._stopped():
                     key = (stamp, frame, payload_digest)
                     # Keep measured depth with its cloud across the bounded pose wait.
-                    depth = (self._input_registry.derived_depth(context)
-                             if self._rgb is not None and context is not None and self._input_registry is not None
-                             else None)
+                    depth = (
+                        measured_depth if measured_depth is not None
+                        else (self._input_registry.derived_depth(context)
+                              if self._rgb is not None and context is not None and self._input_registry is not None
+                              else None)
+                    )
                     self._cloud_ingress[key] = (received, context, depth, payload_digest)
                     while len(self._cloud_ingress) > self.stream.max_pending*3:self._cloud_ingress.popitem(last=False)
                     if self._rgb is not None:

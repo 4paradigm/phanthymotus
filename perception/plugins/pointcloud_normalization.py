@@ -235,3 +235,92 @@ def normalize_cloud(message, source_context, validated_source_digest, *, max_poi
                           transformations=transforms)
     return NormalizedCloud(out, digest, out_digest,
                            validated_source_digest == digest, context, points)
+
+
+def decode_depth_to_cloud(msg, camera_info, *, min_depth_m=0.1, max_depth_m=6.0, max_points=30000):
+    """Decode one compressed `image/depth-zlib` message into metric XYZ points,
+    a lightweight dense `PointCloud2` message, and the full dense `measured_depth` tuple.
+    """
+    from array import array
+    from types import SimpleNamespace
+    from .camera_geometry import CameraModel, decode_depth_zlib, depth_scale
+    from .pointcloud_math import backproject_depth, decimation_stride, filter_far_depth_outliers, pinhole_of
+
+    if not isinstance(camera_info, dict):
+        raise ValueError('depth input requires camera_info with intrinsics and dimensions')
+    stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
+    sec, nsec = getattr(stamp, 'sec', None), getattr(stamp, 'nanosec', None)
+    if type(sec) is not int or type(nsec) is not int or not 0 <= nsec < 1_000_000_000:
+        raise ValueError('depth frame needs an integer timestamp')
+    stamp_ns = sec * 1_000_000_000 + nsec
+
+    raw_frame = getattr(getattr(msg, 'header', None), 'frame_id', '')
+    vendor = camera_info.get('vendor') if isinstance(camera_info.get('vendor'), dict) else {}
+    frame = str(raw_frame or vendor.get('frame_id') or camera_info.get('frame_id') or '')
+
+    width = int(camera_info['width'])
+    height = int(camera_info['height'])
+    if width <= 0 or height <= 0:
+        raise ValueError('depth camera_info dimensions must be positive')
+    fmt = str(getattr(msg, 'format', '') or '').lower()
+    floating = ('32fc1' in fmt) or ('f32' in fmt)
+    raw = decode_depth_zlib(bytes(msg.data), width, height, floating=floating)
+    scale = 1.0 if floating else float(depth_scale(camera_info))
+    depth_m = raw.astype(np.float32) * np.float32(scale)
+
+    try:
+        source_model = CameraModel(camera_info)
+        fx = float(source_model.K[0, 0])
+        fy = float(source_model.K[1, 1])
+        cx = float(source_model.K[0, 2])
+        cy = float(source_model.K[1, 2])
+    except ValueError:
+        fx, fy, cx, cy = pinhole_of(camera_info, width, height)
+        source_model = (float(fx), float(fy), float(cx), float(cy))
+
+    stride = decimation_stride(width, height, int(max_points))
+    xyz = backproject_depth(depth_m, fx, fy, cx, cy, stride, float(min_depth_m), float(max_depth_m))
+    xyz = filter_far_depth_outliers(xyz)
+    points = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
+    points = points[np.isfinite(points).all(axis=1)]
+    if not len(points):
+        raise ValueError('depth frame has no finite points')
+
+    raw_bytes = np.ascontiguousarray(points, dtype='<f4').tobytes()
+    header = deepcopy(msg.header)
+    header.frame_id = frame
+    try:
+        from sensor_msgs.msg import PointCloud2, PointField
+        fields = [
+            PointField(name=name, offset=i * 4, datatype=7, count=1)
+            for i, name in enumerate(('x', 'y', 'z'))
+        ]
+        cloud_msg = PointCloud2(
+            header=header,
+            height=1,
+            width=len(points),
+            fields=fields,
+            is_bigendian=False,
+            point_step=12,
+            row_step=len(points) * 12,
+            is_dense=True,
+            data=array('B', raw_bytes),
+        )
+    except Exception:
+        fields = [
+            SimpleNamespace(name=name, offset=i * 4, datatype=7, count=1)
+            for i, name in enumerate(('x', 'y', 'z'))
+        ]
+        cloud_msg = SimpleNamespace(
+            header=header,
+            height=1,
+            width=len(points),
+            fields=fields,
+            is_bigendian=False,
+            point_step=12,
+            row_step=len(points) * 12,
+            is_dense=True,
+            data=array('B', raw_bytes),
+        )
+    measured_depth = (depth_m, source_model, float(min_depth_m), float(max_depth_m))
+    return stamp_ns, frame, points, cloud_msg, measured_depth

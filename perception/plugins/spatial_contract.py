@@ -48,7 +48,7 @@ def resolve_v2_inputs(metadata, bindings):
         if not isinstance(value,dict) or value.get('format')!=fmt:
             raise ValueError('invalid spatial input format: '+topic)
     pose=next(d for d in inputs.values() if d['format']=='state/odom')
-    cloud=next(d for d in inputs.values() if d['format']=='sensor/pointcloud2')
+    cloud=next(d for d in inputs.values() if d['format'] in ('sensor/pointcloud2','image/depth-zlib'))
     frame=cloud.get('frame_id') or pose.get('child_frame_id') or 'input'
     child=pose.get('child_frame_id') or frame
     mount=pose.get('extrinsic') or cloud.get('extrinsic')

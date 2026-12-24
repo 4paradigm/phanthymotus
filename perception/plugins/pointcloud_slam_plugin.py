@@ -58,6 +58,13 @@ _ACTIONS = {
 _LOAD_MAP_TIMEOUT_S = 25.0
 
 
+_GEOMETRY_FORMATS = ('sensor/pointcloud2', 'image/depth-zlib')
+
+
+def _geometry_binding(bindings):
+    return next((t, f) for t, f in bindings.items() if f in _GEOMETRY_FORMATS)
+
+
 def _complete_acp_action(action_id: str, status: str, result: dict) -> None:
     """Notify Agent Core asynchronously that a load_map ACP action terminated."""
     if not action_id:
@@ -272,11 +279,18 @@ class PointCloudSlamPlugin:
             self._lock.release()
 
     def _inputs(self):
-        # Stable positional ports preserve canvas wires across lifecycle refreshes.
+        # Stable positional ports preserve canvas wires across lifecycle refreshes:
+        # 0: state/odom, 1: sensor/pointcloud2 (LiDAR), 2: image/jpeg, 3: image/depth-zlib (direct RGB-D).
         topics = {fmt: topic for topic, fmt in self._topics.items()}
-        return [{'format': fmt, **({'optional': True} if fmt == 'image/jpeg' else {}),
-                 **({'topic': topics[fmt]} if fmt in topics else {})}
-                for fmt in ('state/odom', 'sensor/pointcloud2', 'image/jpeg')]
+        ports = []
+        for fmt in ('state/odom', 'sensor/pointcloud2', 'image/jpeg', 'image/depth-zlib'):
+            entry = {'format': fmt}
+            if fmt != 'state/odom':
+                entry['optional'] = True
+            if fmt in topics:
+                entry['topic'] = topics[fmt]
+            ports.append(entry)
+        return ports
 
     def _outputs(self):
         # The live and saved preview share the first port, including when
@@ -602,13 +616,21 @@ class PointCloudSlamPlugin:
             raise ValueError('ROS executor unavailable')
         topics = args.get('input_topics')
         legacy = 'input_bindings' not in args
-        bindings = discover_input_bindings(topics) if legacy else args.get('input_bindings')
-        if (not isinstance(topics, list) or len(topics) not in (2, 3) or len(set(topics)) != len(topics) or
-                not isinstance(bindings, dict) or set(bindings) != set(topics) or
-                sorted(bindings.values()) != sorted(
-                    ['state/odom', 'sensor/pointcloud2'] +
-                    (['image/jpeg'] if len(topics) == 3 else []))):
-            raise ValueError('one format-resolved odometry and one PointCloud2 input required, '
+        if legacy:
+            legacy_cameras = args.get('camera_infos') if 'camera_infos' in args else args.get('camera_info')
+            try:
+                bindings = discover_input_bindings(topics, camera_infos=legacy_cameras)
+            except TypeError:
+                bindings = discover_input_bindings(topics)
+        else:
+            bindings = args.get('input_bindings')
+        if not isinstance(topics, list) or len(topics) not in (2, 3) or len(set(topics)) != len(topics) or not isinstance(bindings, dict) or set(bindings) != set(topics):
+            raise ValueError('one format-resolved odometry and one PointCloud2 or depth-zlib input required, '
+                             'with at most one optional RGB image/jpeg input')
+        kinds = list(bindings.values())
+        geom_count = kinds.count('sensor/pointcloud2') + kinds.count('image/depth-zlib')
+        if kinds.count('state/odom') != 1 or geom_count != 1 or kinds.count('image/jpeg') != len(topics) - 2:
+            raise ValueError('one format-resolved odometry and one PointCloud2 or depth-zlib input required, '
                              'with at most one optional RGB image/jpeg input')
         odom = next(t for t, f in bindings.items() if f == 'state/odom')
         self._resolved_inputs = None
@@ -626,7 +648,7 @@ class PointCloudSlamPlugin:
             if legacy and 'camera_infos' not in args:
                 cameras = args.get('camera_info')
             camera = cameras.get(rgb_topic) if isinstance(cameras, dict) else None
-            cloud_topic = next(t for t, f in bindings.items() if f == 'sensor/pointcloud2')
+            cloud_topic, _ = _geometry_binding(bindings)
             depth = cameras.get(cloud_topic) if isinstance(cameras, dict) else None
             if (isinstance(camera, dict) and isinstance(depth, dict) and
                     camera_parameter(camera, 'color_from_depth') is None):
@@ -734,17 +756,20 @@ class PointCloudSlamPlugin:
                 self._config.get(key) is None for key in
                 ('cloud_frame', 'child_frame', 'clock_id', 'child_from_cloud')):
             odom_topic = next(t for t, f in self._topics.items() if f == 'state/odom')
-            cloud_topic = next(t for t, f in self._topics.items() if f == 'sensor/pointcloud2')
+            cloud_topic, cloud_fmt = _geometry_binding(self._topics)
             cameras = self._project_inputs.get('camera_infos', {})
             camera = cameras.get(cloud_topic) if isinstance(cameras, dict) else None
             if camera is not None and (not isinstance(camera, dict) or
-                    camera.get('topic') != cloud_topic or camera.get('format') != 'sensor/pointcloud2'):
-                raise ValueError('connected cloud camera_info topic/format mismatch')
+                    camera.get('topic') != cloud_topic or camera.get('format') != cloud_fmt):
+                raise ValueError('connected geometry camera_info topic/format mismatch')
+            geo_kw = {'camera_info': camera} if camera is not None else {}
+            if cloud_fmt != 'sensor/pointcloud2':
+                geo_kw['cloud_format'] = cloud_fmt
             self._runtime_inputs, self._runtime_provenance = discover_runtime_geometry(
                 self._executor, odom_topic, cloud_topic,
                 manual=self._config.get('child_from_cloud'),
                 max_gap_ms=self._config['max_gap_ms'],
-                **({'camera_info': camera} if camera is not None else {}),
+                **geo_kw,
                 **({'input_registry': self._input_registry, 'handoff': handoff} if self._input_registry else {}))
         self._validate(self._settings())
         if resume and self._rgb_input is None:
@@ -782,9 +807,12 @@ class PointCloudSlamPlugin:
         self._require_mapping_inputs(settings)
         node = None
         try:
+            cloud_topic, cloud_fmt = _geometry_binding(self._topics)
+            extra_node_kw = {'cloud_format': cloud_fmt} if cloud_fmt != 'sensor/pointcloud2' else {}
             node = RtabmapNode(next(t for t, f in self._topics.items() if f == 'state/odom'),
-                next(t for t, f in self._topics.items() if f == 'sensor/pointcloud2'), settings,
+                cloud_topic, settings,
                 session_dir=str(session), input_contract=self._resolved_inputs, capture_stop=self._capture_stop,
+                **extra_node_kw,
                 **({'restored_map': restored} if restored is not None else {}),
                 **({"input_registry": self._input_registry,
                     "input_declarations":self._project_inputs.get("camera_infos",{})} if self._input_registry else {}))

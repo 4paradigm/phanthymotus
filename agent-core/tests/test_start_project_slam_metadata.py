@@ -587,3 +587,42 @@ def test_optional_rgb_diagnostic_uses_camel_case_to_port_index():
     result = collect_slam_inputs([wire], info, lambda c: c['fromTopic'], input_ports=input_ports)
     assert len(result['optional_input_diagnostics']) == 1
     assert result['optional_input_diagnostics'][0]['port_index'] == 2
+
+
+def test_collect_slam_inputs_routes_direct_depth_zlib_with_camera_info():
+    input_ports = [
+        {'format': 'state/odom'},
+        {'format': 'sensor/pointcloud2', 'optional': True},
+        {'format': 'image/jpeg', 'optional': True},
+        {'format': 'image/depth-zlib', 'optional': True},
+    ]
+    conns = [
+        {'fromCardId': 'vo', 'fromPortIdx': '0', 'toCardId': 'slam', 'toPortIdx': '0',
+         'fromTopic': '/rgbd/odom', 'format': 'state/odom'},
+        {'fromCardId': 'cam', 'fromPortIdx': '0', 'toCardId': 'slam', 'toPortIdx': '2',
+         'fromTopic': '/cam/rgb', 'format': 'image/jpeg'},
+        {'fromCardId': 'cam', 'fromPortIdx': '1', 'toCardId': 'slam', 'toPortIdx': '3',
+         'fromTopic': '/cam/depth', 'format': 'image/depth-zlib'},
+    ]
+    depth_info = {'schema': 'motus.camera/1', 'topic': '/cam/depth', 'format': 'image/depth-zlib',
+                  'width': 640, 'height': 480, 'K': [500, 0, 320, 0, 500, 240, 0, 0, 1]}
+    rgb_info = {'schema': 'motus.camera/1', 'topic': '/cam/rgb', 'format': 'image/jpeg',
+                'width': 640, 'height': 480, 'K': [500, 0, 320, 0, 500, 240, 0, 0, 1]}
+    info = {
+        'vo': {'topic_out': [{'topic': '/rgbd/odom', 'format': 'state/odom'}]},
+        'cam': {
+            'topic_out': [
+                {'topic': '/cam/rgb', 'format': 'image/jpeg'},
+                {'topic': '/cam/depth', 'format': 'image/depth-zlib'},
+            ],
+            'camera_info': [rgb_info, depth_info],
+        },
+    }
+    result = collect_slam_inputs(conns, info, lambda c: c['fromTopic'], input_ports=input_ports)
+    assert result['input_bindings'] == {
+        '/rgbd/odom': 'state/odom',
+        '/cam/rgb': 'image/jpeg',
+        '/cam/depth': 'image/depth-zlib',
+    }
+    assert result['camera_infos']['/cam/depth']['format'] == 'image/depth-zlib'
+    assert result['camera_infos']['/cam/rgb']['format'] == 'image/jpeg'

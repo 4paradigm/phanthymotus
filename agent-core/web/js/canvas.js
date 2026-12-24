@@ -589,8 +589,9 @@ export async function initCanvas(initialMcps) {
 function _withSlamRgbInput(topics, declarations, tool) {
   const ports = topics || [];
   if (tool?.inputSchema?.['x-slam-input-contract'] !== 'motus.slam_input/1') return ports;
-  // Expose RGB on older SLAM cards without changing saved topics or wire indices.
-  const missing = (declarations || []).filter(port => port.optional && port.format === 'image/jpeg' &&
+  // Expose optional RGB and direct depth ports on older SLAM cards without changing saved topics or wire indices.
+  const missing = (declarations || []).filter(port => port.optional &&
+    (port.format === 'image/jpeg' || port.format === 'image/depth-zlib') &&
     !ports.some(saved => saved.format === port.format));
   return missing.length ? [...ports, ...missing] : ports;
 }

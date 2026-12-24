@@ -100,7 +100,9 @@ def capture(card):
 def test_card_starts_mapping_with_cloud_and_existing_odom_without_rgbd(card):
     ready(card)
     info = call(card, 'info')
-    assert {item['format'] for item in info['topic_in'] if not item.get('optional')} == {'sensor/pointcloud2', 'state/odom'}
+    assert {item['format'] for item in info['topic_in']} == {
+        'sensor/pointcloud2', 'state/odom', 'image/jpeg', 'image/depth-zlib'}
+    assert [item['format'] for item in info['topic_in'] if not item.get('optional')] == ['state/odom']
     assert info['backend'] == 'rtabmap'
     assert call(card, 'start_mapping', map_name='Hall')['state'] == 'running'
     assert card._node.inputs == ('/pose', '/cloud')
@@ -138,7 +140,7 @@ def test_legacy_core_roles_use_native_publisher_discovery(card, monkeypatch):
     monkeypatch.setattr(module, 'discover_input_bindings', lambda topics:
         {'/cloud': 'sensor/pointcloud2', '/pose': 'state/odom'})
     assert call(card, 'start', input_topics=['/cloud', '/pose'], input_topic='/cloud')['state'] == 'ready'
-    assert len(call(card, 'info')['topic_in']) == 3
+    assert len(call(card, 'info')['topic_in']) == 4
 
 
 def test_missing_native_runtime_prevents_false_ready(card, monkeypatch):
@@ -1138,7 +1140,7 @@ def rgb_arguments(camera=None):
 def assert_rgb_port(card, topic=None):
     ports = call(card, 'info')['topic_in']
     assert [port['format'] for port in ports] == [
-        'state/odom', 'sensor/pointcloud2', 'image/jpeg']
+        'state/odom', 'sensor/pointcloud2', 'image/jpeg', 'image/depth-zlib']
     assert ports[2] == {'format': 'image/jpeg', 'optional': True,
                         **({'topic': topic} if topic else {})}
 
@@ -1763,6 +1765,57 @@ def test_grid_fills_only_small_isolated_unknown_speckles():
     assert np.all(grid[0:2, 6:8] == -1)
     assert np.all(grid[12:14, 3:5] == -1)
     assert grid[12, 5] == 100
+
+
+def test_decode_depth_to_cloud_and_card_accepts_depth_zlib_exclusively(card):
+    import zlib
+    import numpy as np
+    from types import SimpleNamespace
+    from plugins.pointcloud_normalization import decode_depth_to_cloud
+
+    depth_mm = np.full((32, 40), 1500, dtype='<u2')
+    depth_mm[0, 0] = 0
+    msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=200), frame_id='cam_depth_opt'),
+        format='16UC1; depth-zlib',
+        data=zlib.compress(depth_mm.tobytes()),
+    )
+    cam_info = {
+        'schema': 'motus.camera/1', 'topic': '/cam/depth', 'format': 'image/depth-zlib',
+        'width': 40, 'height': 32, 'K': [40.0, 0.0, 20.0, 0.0, 40.0, 16.0, 0.0, 0.0, 1.0],
+        'depth_scale_m': 0.001,
+    }
+    stamp_ns, frame, points, cloud_msg, measured = decode_depth_to_cloud(msg, cam_info, max_depth_m=5.0)
+    assert stamp_ns == 10_000_000_200
+    assert frame == 'cam_depth_opt'
+    assert len(points) > 100
+    assert cloud_msg.width == len(points)
+    assert cloud_msg.point_step == 12
+    assert measured[0].shape == (32, 40)
+    assert abs(float(measured[0][16, 20]) - 1.5) < 1e-4
+    assert float(measured[0][0, 0]) == 0.0
+
+    # Card _prepare accepts state/odom + image/depth-zlib (+ optional image/jpeg) without PointCloud2.
+    rgb_info = {
+        'schema': 'motus.camera/1', 'topic': '/cam/rgb', 'format': 'image/jpeg',
+        'width': 40, 'height': 32, 'K': [40.0, 0.0, 20.0, 0.0, 40.0, 16.0, 0.0, 0.0, 1.0],
+    }
+    depth_args = {
+        'input_topics': ['/pose', '/cam/depth', '/cam/rgb'],
+        'input_bindings': {'/pose': 'state/odom', '/cam/depth': 'image/depth-zlib', '/cam/rgb': 'image/jpeg'},
+        'camera_infos': {'/cam/depth': cam_info, '/cam/rgb': rgb_info},
+    }
+    assert call(card, 'start', **depth_args)['state'] == 'ready'
+    assert {item['format'] for item in call(card, 'info')['topic_in'] if 'topic' in item} == {
+        'state/odom', 'image/depth-zlib', 'image/jpeg'}
+
+    # Connecting BOTH sensor/pointcloud2 and image/depth-zlib simultaneously is rejected.
+    both_args = {
+        'input_topics': ['/pose', '/cloud', '/cam/depth'],
+        'input_bindings': {'/pose': 'state/odom', '/cloud': 'sensor/pointcloud2', '/cam/depth': 'image/depth-zlib'},
+    }
+    err = call(card, 'start', **both_args)
+    assert err['state'] == 'error'
 
 
 def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds_beyond():

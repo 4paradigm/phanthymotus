@@ -191,3 +191,71 @@ def test_smooth_planar_pose_clamps_small_jumps_and_snaps_large_relocalization():
     rot_meas = _planar_matrix(0.1, 0.0, math.radians(60.0))
     out_rot = _smooth_planar_pose(pred, rot_meas)
     np.testing.assert_allclose(out_rot, rot_meas)
+
+
+def test_native_localizer_uses_dense_measured_depth_without_hole_fill(tmp_path, monkeypatch):
+    import sys
+    import cv2
+
+    class _FakeMsg:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+            if not hasattr(self, 'header'):
+                self.header = SimpleNamespace(stamp=_stamp(0), frame_id='')
+            if not hasattr(self, 'transform'):
+                self.transform = SimpleNamespace(
+                    translation=SimpleNamespace(x=0., y=0., z=0.),
+                    rotation=SimpleNamespace(x=0., y=0., z=0., w=1.),
+                )
+            if not hasattr(self, 'pose'):
+                self.pose = SimpleNamespace(
+                    pose=SimpleNamespace(
+                        position=SimpleNamespace(x=0., y=0., z=0.),
+                        orientation=SimpleNamespace(x=0., y=0., z=0., w=1.),
+                        covariance=[0.] * 36,
+                    ),
+                    covariance=[0.] * 36,
+                )
+            if not hasattr(self, 'imu_local_transform'):
+                self.imu_local_transform = SimpleNamespace(rotation=SimpleNamespace(w=0.))
+            if not hasattr(self, 'laser_scan_local_transform'):
+                self.laser_scan_local_transform = SimpleNamespace(rotation=SimpleNamespace(w=1.))
+
+    for mod_name, attrs in (
+        ('geometry_msgs.msg', {'TransformStamped': _FakeMsg}),
+        ('nav_msgs.msg', {'Odometry': _FakeMsg}),
+        ('rtabmap_msgs.msg', {'SensorData': _FakeMsg}),
+        ('sensor_msgs.msg', {'CameraInfo': _FakeMsg, 'Image': _FakeMsg, 'PointCloud2': _FakeMsg, 'PointField': _FakeMsg}),
+        ('tf2_msgs.msg', {'TFMessage': _FakeMsg}),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(**attrs))
+
+    db = tmp_path / '0.db'
+    db.write_bytes(b'')
+    published = []
+    loc = RtabmapNativeLocalizer(
+        node=None, database=db, has_rgb=True,
+        camera_info={'K': [60.0, 0.0, 32.0, 0.0, 60.0, 32.0, 0.0, 0.0, 1.0], 'width': 64, 'height': 64},
+    )
+    loc._closed = False
+    loc._process = SimpleNamespace(poll=lambda: None)
+    loc._tf_pub = SimpleNamespace(publish=lambda m: None)
+    loc._odom_pub = SimpleNamespace(publish=lambda m: None)
+    loc._sensor_pub = SimpleNamespace(publish=lambda m: published.append(m))
+
+    # Build valid 64x64 JPEG + aligned dense depth map with a 0-hole right next to 1.5 m.
+    img = np.full((64, 64, 3), 128, dtype=np.uint8)
+    ok, buf = cv2.imencode('.jpg', img)
+    assert ok
+    depth_m = np.full((64, 64), 1.5, dtype=np.float32)
+    depth_m[10, 10] = 0.0  # genuine missing pixel MUST remain 0 (no sparse dilation/hole-fill)
+    measured = (depth_m, (60.0, 60.0, 32.0, 32.0), 0.1, 6.0)
+    pts = np.array([[0.0, 0.0, 1.5]], dtype=np.float32)
+    sent = loc.submit(1_000_000_000, pts, np.eye(4), np.eye(4),
+                      received_mono=1.0, rgb_bytes=buf.tobytes(), measured_depth=measured)
+    assert sent is True
+    assert len(published) == 1
+    out_depth = np.frombuffer(bytes(published[0].right.data), dtype='<u2').reshape(64, 64)
+    assert int(out_depth[0, 0]) == 1500
+    assert int(out_depth[10, 10]) == 0
