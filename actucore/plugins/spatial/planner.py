@@ -93,12 +93,14 @@ class TrajectoryPlanner:
         collision: CollisionChecker | None = None,
         *,
         control_hz: float = 50.0,
+        max_torso_tilt_rad: float = math.radians(20.0),
     ):
         self.tree = tree
         self.solver = solver
         self.frames = frames
         self.collision = collision
         self.control_hz = max(10.0, float(control_hz))
+        self.max_torso_tilt_rad = max(math.radians(5.0), float(max_torso_tilt_rad))
 
     # ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -107,21 +109,15 @@ class TrajectoryPlanner:
         path: np.ndarray,
         q_obs: dict[str, float] | None,
         *,
-        max_torso_tilt_rad: float = math.radians(15.0),
+        max_torso_tilt_rad: float | None = None,
     ) -> float:
         """Full-path conservative collision, torso-tilt, and radial CoM stability check.
 
-        Samples by joint-space displacement (<=0.025 rad / <=0.005 m max per check,
-        always including endpoints) so 50 Hz trajectories with <1 mm inter-frame
-        motion are not redundantly re-evaluated 400+ times while preserving full
-        collision coverage well inside the 20 mm safety margin.
-
-        Unified safety bounds (estimated conservative defaults, allowing recovery
-        back toward upright / inside support if starting outside):
-        - ``max_torso_tilt_rad = 30 deg`` for rotational multi-link torsos.
-        - Radial CoM ``||com_xy|| <= support_radius_m`` across ALL motion paths
-          whenever the driver declares ``support_radius_m`` and URDF has mass > 1 kg.
+        Derives joint-space sampling stride from ``0.5 * collision.margin_m / max_reach_m``
+        so tip displacement between checked frames stays strictly inside half the safety
+        margin across any robot scale (mini arms to 2 m industrial arms).
         """
+        tilt_limit = self.max_torso_tilt_rad if max_torso_tilt_rad is None else float(max_torso_tilt_rad)
         min_clear = float("inf")
         check_col = self.collision is not None and self.collision.enabled
         check_tilt = self.tree.has_rotational_torso_pitch
@@ -140,16 +136,18 @@ class TrajectoryPlanner:
             else:
                 check_com = False
 
+        margin_ref = self.collision.margin_m if (self.collision is not None and self.collision.margin_m > 0.0) else 0.02
+        dq_stride = max(0.005, min(0.05, 0.5 * margin_ref / max(0.25, self.tree.max_reach_m)))
         check_indices = [0]
         last_q = path[0]
         for idx in range(1, n_pts - 1):
-            if float(np.max(np.abs(path[idx] - last_q))) >= 0.015:
+            if float(np.max(np.abs(path[idx] - last_q))) >= dq_stride:
                 check_indices.append(idx)
                 last_q = path[idx]
         if n_pts > 1:
             check_indices.append(n_pts - 1)
 
-        tilt_cap = max(max_torso_tilt_rad, start_tilt + math.radians(1.0))
+        tilt_cap = max(tilt_limit, start_tilt + math.radians(1.0))
         com_cap = max(float(self.tree.support_radius_m), start_com_r + 0.005) if check_com else float("inf")
 
         for idx in check_indices:
@@ -159,9 +157,9 @@ class TrajectoryPlanner:
                 if tilt > tilt_cap + 1e-4:
                     raise PlanError(
                         "torso_tilt_exceeded",
-                        f"planned path tilts torso to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(max_torso_tilt_rad):.1f} deg)",
+                        f"planned path tilts torso to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(tilt_limit):.1f} deg)",
                         tilt_deg=round(math.degrees(tilt), 2),
-                        limit_deg=round(math.degrees(max_torso_tilt_rad), 1),
+                        limit_deg=round(math.degrees(tilt_limit), 1),
                         sample_index=idx,
                         hint="Use move(part='torso', position=[null, null, z]) so IK keeps multi-link torsos upright.",
                     )
@@ -437,7 +435,7 @@ class TrajectoryPlanner:
                         probe_safe, _, _ = self.collision.evaluate(fk_probe)
                     if probe_safe and (
                         not self.tree.has_rotational_torso_pitch
-                        or self.tree.torso_tilt_rad(fk_probe) <= math.radians(15.0)
+                        or self.tree.torso_tilt_rad(fk_probe) <= self.max_torso_tilt_rad
                     ):
                         t_part = torso_parts[0] if torso_parts else "torso"
                         t_joints = {

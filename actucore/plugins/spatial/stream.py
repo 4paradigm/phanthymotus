@@ -27,6 +27,10 @@ from .kinematics import KinematicTree, quat_xyzw_to_matrix
 from .planner import PlannedTrajectory
 from .qp_solver import TaskTarget, WholeBodyQPSolver
 
+DEFAULT_FOLLOWING_ERROR_RAD = 0.35
+DEFAULT_FOLLOWING_ERROR_M = 0.02
+DEFAULT_STREAM_WATCHDOG_MS = 350.0
+
 
 @dataclass
 class ActiveActionEvent:
@@ -45,9 +49,9 @@ class MotionEngine:
         frames: FrameRegistry,
         *,
         control_hz: float = 50.0,
-        following_error_rad: float = 0.35,
-        following_error_m: float = 0.02,
-        stream_watchdog_ms: float = 350.0,
+        following_error_rad: float = DEFAULT_FOLLOWING_ERROR_RAD,
+        following_error_m: float = DEFAULT_FOLLOWING_ERROR_M,
+        stream_watchdog_ms: float = DEFAULT_STREAM_WATCHDOG_MS,
         on_event: Callable[[ActiveActionEvent], None] | None = None,
     ):
         self.tree = tree

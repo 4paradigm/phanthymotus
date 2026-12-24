@@ -19,9 +19,15 @@ from .collision import CollisionChecker
 from .frames import FrameRegistry
 from .kinematics import KinematicTree, matrix_to_quat_xyzw
 from .planner import PlanError, TrajectoryPlanner
-from .qp_solver import WholeBodyQPSolver
+from .qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import build_tool_schema
-from .stream import ActiveActionEvent, MotionEngine
+from .stream import (
+    DEFAULT_FOLLOWING_ERROR_M,
+    DEFAULT_FOLLOWING_ERROR_RAD,
+    DEFAULT_STREAM_WATCHDOG_MS,
+    ActiveActionEvent,
+    MotionEngine,
+)
 
 log = logging.getLogger(__name__)
 
@@ -61,9 +67,18 @@ class SpatialActionSequencePlugin:
         self._string_msg_cls: Any = None
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
-        self._control_hz = float(self._cfg.get("control_hz") or 50.0)
-        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.35)
-        self._following_error_m = float(self._cfg.get("following_error_m") or 0.02)
+        self._control_hz = float(self._cfg.get("control_hz") if self._cfg.get("control_hz") is not None else 50.0)
+        self._following_error_rad = float(
+            self._cfg.get("following_error_rad") if self._cfg.get("following_error_rad") is not None else DEFAULT_FOLLOWING_ERROR_RAD
+        )
+        self._following_error_m = float(
+            self._cfg.get("following_error_m") if self._cfg.get("following_error_m") is not None else DEFAULT_FOLLOWING_ERROR_M
+        )
+        self._max_torso_tilt_deg = float(
+            self._cfg.get("max_torso_tilt_deg") if self._cfg.get("max_torso_tilt_deg") is not None else 20.0
+        )
+        self._max_joint_age_s: float = 0.5
+        self._part_z_ranges: dict[str, list[float]] = {}
         self._workspace_z_min_m = self._cfg.get("workspace_z_min_m")
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
         self._collision_margin_m = float(self._cfg.get("collision_margin_m") or 0.02)
@@ -134,7 +149,16 @@ class SpatialActionSequencePlugin:
             enabled=self._self_collision_check,
         )
         solver = WholeBodyQPSolver(tree, collision)
-        planner = TrajectoryPlanner(tree, solver, self._frames, collision, control_hz=self._control_hz)
+        desc_tilt = descriptor.get("max_torso_tilt_deg") if isinstance(descriptor, dict) else None
+        tilt_deg = float(desc_tilt) if (isinstance(desc_tilt, (int, float)) and not isinstance(desc_tilt, bool) and math.isfinite(float(desc_tilt)) and float(desc_tilt) > 0) else self._max_torso_tilt_deg
+        tilt_rad = math.radians(tilt_deg)
+        planner = TrajectoryPlanner(
+            tree, solver, self._frames, collision, control_hz=self._control_hz, max_torso_tilt_rad=tilt_rad
+        )
+        rate_cfg = descriptor.get("rate") if isinstance(descriptor, dict) and isinstance(descriptor.get("rate"), dict) else {}
+        wd_ms = float(rate_cfg.get("watchdog_ms") or DEFAULT_STREAM_WATCHDOG_MS)
+        obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or 333.0)
+        max_joint_age_s = max(0.2, 1.5 * obs_age_ms / 1000.0)
         engine = MotionEngine(
             tree,
             solver,
@@ -142,8 +166,46 @@ class SpatialActionSequencePlugin:
             control_hz=self._control_hz,
             following_error_rad=self._following_error_rad,
             following_error_m=self._following_error_m,
+            stream_watchdog_ms=wd_ms,
             on_event=self._on_motion_event,
         )
+        # Precompute upright Z range for shared torso/lift parts (works for both prismatic rails and multi-link legs)
+        z_ranges: dict[str, list[float]] = {}
+        q_zero = np.array(
+            [
+                0.0 if tree.act_types[i] == "continuous" else max(float(tree.act_lower[i]), min(float(tree.act_upper[i]), 0.0))
+                for i in range(tree.dof)
+            ],
+            dtype=float,
+        )
+        fk_z0 = tree.forward_kinematics(q_zero)
+        z_span = max(0.5, float(tree.max_reach_m))
+        for pname, spec in tree.parts.items():
+            if spec.cost_tier == 1 and spec.tip_link in fk_z0:
+                p0, R0 = tree.part_pose(pname, fk_z0)
+                z0 = float(p0[2])
+                zs = [z0]
+                rot_target = R0 if tree.has_rotational_torso_pitch else None
+                for dz in (-z_span, z_span):
+                    sr = solver.solve_ik(
+                        q_zero,
+                        [
+                            TaskTarget(
+                                part=pname,
+                                mode="pose",
+                                position=np.array([0.0, 0.0, z0 + dz]),
+                                rotation=rot_target,
+                                pos_mask=np.array([False, False, True]),
+                            )
+                        ],
+                        allow_shared_ancestors=True,
+                        max_iters=40,
+                        restarts=2,
+                    )
+                    fk_s = tree.forward_kinematics(sr.q_next)
+                    if not tree.has_rotational_torso_pitch or tree.torso_tilt_rad(fk_s) <= tilt_rad + 1e-3:
+                        zs.append(float(tree.part_pose(pname, fk_s)[0][2]))
+                z_ranges[pname] = [round(min(zs), 3), round(max(zs), 3)]
         with self._lock:
             self._urdf_xml = urdf_xml
             self._downstream_descriptor = dict(descriptor or {})
@@ -152,6 +214,8 @@ class SpatialActionSequencePlugin:
             self._solver = solver
             self._planner = planner
             self._engine = engine
+            self._max_joint_age_s = max_joint_age_s
+            self._part_z_ranges = z_ranges
             self._eff_workspace_z_min_m = self._workspace_z_min_m
             self._eff_self_collision_check = self._self_collision_check
             self._eff_collision_margin_m = self._collision_margin_m
@@ -542,18 +606,8 @@ class SpatialActionSequencePlugin:
                 "controllable_axes": list(spec.controllable_axes),
                 "joints": joints_info,
             }
-            # For shared torso/lift parts (cost_tier==1), estimate reachable upright Z range from URDF limits
-            if spec.cost_tier == 1 and spec.tip_link in fk:
-                z_samples = [float(p[2])]
-                for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-                    q_s = q_meas.copy()
-                    for idx in spec.act_indices:
-                        if tree.act_types[idx] != "continuous":
-                            q_s[idx] = tree.act_lower[idx] + frac * (tree.act_upper[idx] - tree.act_lower[idx])
-                    fk_s = tree.forward_kinematics(q_s, q_obs)
-                    if not tree.has_rotational_torso_pitch or tree.torso_tilt_rad(fk_s) <= math.radians(30.0):
-                        z_samples.append(float(tree.part_pose(pname, fk_s)[0][2]))
-                part_entry["z_range_m"] = [round(min(z_samples), 3), round(max(z_samples), 3)]
+            if pname in self._part_z_ranges:
+                part_entry["z_range_m"] = list(self._part_z_ranges[pname])
             parts_out[pname] = part_entry
         floor_z = self._collision.floor_z_m if self._collision is not None else None
         out: dict[str, Any] = {
@@ -883,8 +937,8 @@ class SpatialActionSequencePlugin:
                         cmd_pub = self._cmd_pub
                     if engine is None or tree is None or q_meas is None or cmd_pub is None:
                         continue
-                    # Local freshness bound: never publish commands when joint feedback is stale (>500 ms)
-                    if joint_mono <= 0.0 or (time.monotonic() - joint_mono) > 0.5:
+                    # Local freshness bound derived from downstream rate.max_obs_age_ms
+                    if joint_mono <= 0.0 or (time.monotonic() - joint_mono) > self._max_joint_age_s:
                         continue
                     q_cmd, obs_ms = engine.step_tick(period, q_meas, q_obs, joint_obs_stamp_ms=joint_stamp_ms)
                     if q_cmd is None or obs_ms is None:
