@@ -51,14 +51,17 @@ class SolverRunnerPlugin(SolverCard):
             raise ValueError("camera calibration required")
         with tempfile.TemporaryDirectory() as tmp:
             if "frame" in args:
-                frame = args["frame"]
-                try:
-                    path = check_under_roots(frame["path"], self.cfg)
-                except BadInput as exc:
-                    raise ValueError(exc.detail) from exc
-                if not Path(path).is_file():
-                    raise ValueError("missing camera snapshot")
-                frame = {**frame, "path": path}
+                frame = dict(args["frame"])
+                for key in ("path", "depth_path"):
+                    if key == "depth_path" and frame.get(key) is None:
+                        continue
+                    try:
+                        path = check_under_roots(frame[key], self.cfg)
+                    except BadInput as exc:
+                        raise ValueError(exc.detail) from exc
+                    if not Path(path).is_file():
+                        raise ValueError(f"missing camera snapshot: {key}")
+                    frame[key] = path
             else:
                 frame = self._snapshot(topic, Path(tmp) / "frame.jpg")
             inputs = {**args.get("inputs", {}), "frame": frame, "calibration": calibration}

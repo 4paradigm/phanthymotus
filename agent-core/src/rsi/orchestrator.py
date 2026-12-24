@@ -170,7 +170,8 @@ class RSILoopOrchestrator:
             if (episode.env != self.env or episode.task_id != baseline.task_id
                     or episode.candidate_version != expected):
                 raise _Halt("incomparable_batch")
-            if self.env == "real":
+            # Real runs always require a reset; simulations must opt in explicitly.
+            if self.env == "real" or (self.resetter and self.env in self.resetter.allowed_envs):
                 if await self._call(self.resetter.reset, episode) != READY_FOR_NEXT:
                     raise _Halt(OPERATOR_ASSIST_REQUIRED)
             batch.append(episode)

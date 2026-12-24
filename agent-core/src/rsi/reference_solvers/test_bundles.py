@@ -1,0 +1,15 @@
+"""Run each bundle’s standalone pytest suite through the actual isolated solver gate."""
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.parametrize("kind, name", [("control", "tron2_bottle_grasp"), ("perception", "tron2_bottle_locator")])
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_reference_solver(kind, name, version, monkeypatch):
+    refs = Path(__file__).resolve().parent
+    monkeypatch.syspath_prepend(str(refs.parents[3]))
+    from perception.utils.solver_runtime import SolverRuntime
+
+    worker = SolverRuntime(refs, kind)
+    assert worker.execute("validate", name, version) == {"version": version}

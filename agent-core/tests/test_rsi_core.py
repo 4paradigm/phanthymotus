@@ -139,8 +139,8 @@ async def test_visual_veto_and_dual_success():
         assert not verdict.success and verdict.failure_tag == tag
 
 
-def resetter(primitive, alerts):
-    return HybridResetter(primitive, x_bounds=(0.2, 0.3), y_bounds=(-0.4, -0.2), alert=alerts.append)
+def resetter(primitive, alerts, **options):
+    return HybridResetter(primitive, x_bounds=(0.2, 0.3), y_bounds=(-0.4, -0.2), alert=alerts.append, **options)
 
 
 async def test_confirmed_return_is_bounded():
@@ -149,6 +149,47 @@ async def test_confirmed_return_is_bounded():
     assert await resetter(primitive, alerts).reset(episode(env="real")) == READY_FOR_NEXT
     (x, y), = primitive.await_args.args
     assert 0.2 <= x <= 0.3 and -0.4 <= y <= -0.2 and not alerts
+
+
+@pytest.mark.parametrize("envs", [(), set(), "real", None, ("real", "test"), ("sim", 1), ([],)])
+def test_resetter_rejects_invalid_environments(envs):
+    with pytest.raises(ValueError, match="allowed_envs"):
+        resetter(AsyncMock(), [], allowed_envs=envs)
+
+
+async def test_resetter_env_policy_is_frozen_and_defaults_to_real():
+    primitive, alerts = AsyncMock(return_value=True), []
+    assert await resetter(primitive, alerts).reset(episode()) == OPERATOR_ASSIST_REQUIRED
+    assert alerts[-1]["reason"] == "not_real"
+    envs = {"sim"}
+    robot = resetter(primitive, alerts, allowed_envs=envs)
+    envs.add("real")
+    assert robot.allowed_envs == frozenset({"sim"})
+    assert await robot.reset(episode(env="real")) == OPERATOR_ASSIST_REQUIRED
+    assert alerts[-1]["reason"] == "disallowed_env"
+    primitive.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fault", ["hard_latch", "knocked_over", "out_of_bounds", "safety_abort", "miss"])
+async def test_opted_in_sim_still_requires_safe_placement(fault):
+    primitive, alerts = AsyncMock(return_value=True), []
+    robot = resetter(primitive, alerts, allowed_envs=("real", "sim"))
+    trial = episode(success=fault != "miss", abort=ABORT if fault == "safety_abort" else None)
+    if fault in ("hard_latch", "knocked_over", "out_of_bounds"):
+        trial.telemetry_summary[fault] = True
+    assert await robot.reset(trial) == OPERATOR_ASSIST_REQUIRED
+    assert robot.paused and alerts[-1]["reason"] == ("unconfirmed_placement" if fault == "safety_abort" else fault)
+    primitive.assert_not_awaited()
+
+
+@pytest.mark.parametrize("envs, returns", [(("real",), 0), (("real", "sim"), 1)])
+async def test_sim_loop_returns_only_with_explicit_opt_in(ledger, envs, returns):
+    primitive, alerts = AsyncMock(return_value=True), []
+    robot = resetter(primitive, alerts, allowed_envs=envs)
+    run = loop(ledger, [episode()], resetter=robot, reflector=AsyncMock(return_value=[]))
+    await run.run()
+    assert primitive.await_count == returns and not robot.paused and not alerts
+    assert ledger.get("e0").env == "sim"
 
 
 @pytest.mark.parametrize("fault", ["knocked_over", "out_of_bounds", "hard_latch", "return_failed", "return_error"])

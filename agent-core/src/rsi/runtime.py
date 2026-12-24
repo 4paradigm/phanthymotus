@@ -5,6 +5,7 @@ import asyncio
 import difflib
 import json
 import os
+import re
 from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
@@ -186,6 +187,44 @@ def _versions(folder: Path, staged: list[str]) -> dict:
         return {**empty, "pointer_error": True}
 
 
+def _manifest_text(src: Path) -> str:
+    text = _file(src / "manifest.json")
+    manifest = json.loads(text)
+    if (not isinstance(manifest, dict) or manifest.get("kind") != src.parent.parent.name
+            or manifest.get("name") != src.parent.name or manifest.get("version") != src.name):
+        raise ValueError("solver identity mismatch")
+    return text
+
+
+def _export_files(src: Path) -> dict[str, str]:
+    files = {"manifest.json": _manifest_text(src), "solver.py": _file(src / "solver.py")}
+    test = src / "test_solver.py"
+    if test.exists() or test.is_symlink():
+        files[test.name] = _file(test)
+    return files
+
+
+def _version_key(name: str) -> tuple:
+    match = re.fullmatch(r"v([0-9]+)", name)
+    return (0, int(match[1]), name) if match else (1, name)
+
+
+def _predecessor(src: Path) -> tuple[str | None, dict[str, str]]:
+    folder = src.parent
+    staged = [p.name for p in folder.iterdir() if not p.is_symlink() and p.is_dir()]
+    state = _versions(folder, staged)
+    key = _version_key(src.name)
+    candidates = sorted((v for v in staged if _version_key(v) < key), key=_version_key, reverse=True)
+    if state["active"] == src.name and state["previous"] not in (None, src.name):
+        candidates.insert(0, state["previous"])
+    for version in candidates:
+        try:
+            return version, _export_files(solver_dir(folder.parent, folder.name, version))
+        except (OSError, ValueError):
+            continue  # Skip incomplete, unsafe or misidentified predecessor snapshots.
+    return None, {}
+
+
 class RSIRuntime:
     def __init__(self, ledger: EpisodeLedger | None = None, solvers_root: str | Path | None = None, *,
                  mcp_call: Caller = _mcp_call, registry: dict | None = None,
@@ -235,11 +274,9 @@ class RSIRuntime:
                 for path in sorted(folder.iterdir()):
                     try:
                         solver_dir(root, folder.name, path.name)
-                        manifest = json.loads(_file(path / "manifest.json"))
+                        _manifest_text(path)
                         code = path / "solver.py"
-                        if (code.is_file() and not code.is_symlink() and isinstance(manifest, dict)
-                                and manifest.get("kind") == kind
-                                and manifest.get("name") == folder.name and manifest.get("version") == path.name):
+                        if code.is_file() and not code.is_symlink():
                             versions.append(path.name)
                     except (OSError, ValueError):
                         continue
@@ -312,28 +349,42 @@ class RSIRuntime:
                 raise
             return {"state": "ok", "solver_name": solver_name, "version": version}
 
-    def export_solver_pr_diff(self, kind: str, solver_name: str, version: str) -> dict:
+    def export_solver_pr_diff(self, kind: str, solver_name: str, version: str, *,
+                              base_version: str | None = None) -> dict:
         if kind not in KINDS:
             raise ValueError("unknown solver kind")
-        src = solver_dir(self.root / kind, solver_name, version)
-        dest = f"agent-core/src/rsi/reference_solvers/{solver_name}/{version}"
-        files, diff = {}, []
+        root = self.root / kind
+        src = solver_dir(root, solver_name, version)
+        target = _export_files(src)
+        if base_version is None:
+            base_version, base = _predecessor(src)
+        else:
+            if base_version == version:
+                raise ValueError("base version must differ from target")
+            base = _export_files(solver_dir(root, solver_name, base_version))
+
+        dest = f"agent-core/src/rsi/reference_solvers/{solver_name}"
+        files = {f"{dest}/{version}/{name}": text for name, text in target.items()}
+        diff = []
         for name in ("manifest.json", "solver.py", "test_solver.py"):
-            if name == "test_solver.py" and not (src / name).exists() and not (src / name).is_symlink():
+            old, new = base.get(name), target.get(name)
+            if old == new:
                 continue
-            text = _file(src / name)
-            if name == "manifest.json":
-                manifest = json.loads(text)
-                if (not isinstance(manifest, dict) or manifest.get("kind") != kind
-                        or manifest.get("name") != solver_name or manifest.get("version") != version):
-                    raise ValueError("solver identity mismatch")
-            path = f"{dest}/{name}"
-            files[path] = text
-            diff.extend([f"diff --git a/{path} b/{path}\n", "new file mode 100644\n"])
-            diff.extend(difflib.unified_diff([], text.splitlines(keepends=True), "/dev/null", f"b/{path}"))
-            if not text.endswith("\n"):
-                diff.append("\n\\ No newline at end of file\n")
-        return {"files": files, "diff": "".join(diff)}
+            left = f"a/{dest}/{base_version if old is not None else version}/{name}"
+            right = f"b/{dest}/{version if new is not None else base_version}/{name}"
+            diff.append(f"diff --git {left} {right}\n")
+            if old is None:
+                diff.append("new file mode 100644\n")
+                left = "/dev/null"
+            elif new is None:
+                diff.append("deleted file mode 100644\n")
+                right = "/dev/null"
+            for line in difflib.unified_diff((old or "").splitlines(keepends=True),
+                                             (new or "").splitlines(keepends=True), left, right):
+                diff.append(line)
+                if not line.endswith("\n"):
+                    diff.append("\n\\ No newline at end of file\n")
+        return {"files": files, "diff": "".join(diff), "base_version": base_version}
 
 
 _runtime: RSIRuntime | None = None

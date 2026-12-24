@@ -264,6 +264,7 @@ def test_api_solver_switch_and_applicable_pr_export(dashboard, tmp_path, monkeyp
     assert client.get("/api/rsi/status").json()["active_solvers"][0]["active"] == "v1"
     assert client.get(url + "/v3/export-diff").status_code == 404
     response = client.get(url + "/v1/export-diff").json()
+    assert response["base_version"] is None and response["diff"].count("new file mode 100644") == 3
     assert len(response["files"]) == 3 and "active.json" not in response["diff"]
     assert "--- /dev/null" in response["diff"] and "+def solve(x)" in response["diff"]
     if shutil.which("git"):
@@ -272,6 +273,55 @@ def test_api_solver_switch_and_applicable_pr_export(dashboard, tmp_path, monkeyp
     src.unlink()
     src.symlink_to(__file__)
     assert client.get(url + "/v1/export-diff").status_code == 404
+
+
+def test_export_prefers_verified_history_then_natural_predecessor(tmp_path):
+    root = tmp_path / "control"
+    first = stage(root)
+    second = stage(root, "v2", code="def solve(x): return 2")
+    stage(root, "v10", code="def solve(x): return 10")
+    (stage(root, "v9") / "manifest.json").write_text('{}')
+    pointer = first.parent / "active.json"
+    with closing(EpisodeLedger(tmp_path)) as ledger:
+        service = RSIRuntime(ledger, tmp_path)
+        export = service.export_solver_pr_diff
+        auto = export("control", "pick", "v10")
+        assert auto["base_version"] == "v2"
+        assert auto["diff"].count("\\ No newline at end of file") == 2
+        assert "/test_solver.py" not in auto["diff"] and len(auto["files"]) == 3
+        pointer.write_text(json.dumps({"active": {"version": "v10"}, "previous": {"version": "v1"}}))
+        assert export("control", "pick", "v10")["base_version"] == "v1"
+        assert export("control", "pick", "v10", base_version="v2") == auto
+        pointer.write_text("not json")
+        assert export("control", "pick", "v10") == auto
+        (second / "test_solver.py").unlink()
+        removed = export("control", "pick", "v2")
+        assert "deleted file mode 100644" in removed["diff"] and "+++ /dev/null" in removed["diff"]
+        assert len(removed["files"]) == 2
+        added = export("control", "pick", "v10")
+        assert "new file mode 100644" in added["diff"] and "--- /dev/null" in added["diff"]
+        assert len(added["files"]) == 3
+
+
+def test_api_predecessor_export_and_invalid_bases(dashboard, tmp_path):
+    client, calls, _ = dashboard
+    url = "/api/rsi/solvers/control/pick/v2/export-diff"
+    root = tmp_path / "solvers/control/pick"
+    (root / "v2/solver.py").write_text("def solve(x): return 2\n")
+    result = client.get(url).json()
+    assert result["base_version"] == "v1"
+    assert client.get(url, params={"base_version": "v1"}).json() == result
+    dest = "agent-core/src/rsi/reference_solvers/pick"
+    assert f"--- a/{dest}/v1/solver.py\n+++ b/{dest}/v2/solver.py\n@@" in result["diff"]
+    assert "-def solve(x)" in result["diff"] and "+def solve(x): return 2" in result["diff"]
+    assert "new file mode" not in result["diff"] and len(result["files"]) == 3
+    assert client.get(url, params={"base_version": "missing"}).status_code == 404
+    (root / "alias").symlink_to(root / "v1", target_is_directory=True)
+    (root / "v1/manifest.json").write_text(json.dumps({"name": "pick", "version": "v1", "kind": "perception"}))
+    for bad in ("v1", "v2", "alias", "active.json", "../v1", "", "x" * 65):
+        assert client.get(url, params={"base_version": bad}).status_code == 422
+    assert client.get(url).json()["base_version"] is None
+    assert not calls
 
 
 async def test_loader_does_not_rollback_incumbent_on_failed_validation():

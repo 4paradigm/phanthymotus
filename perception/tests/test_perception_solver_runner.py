@@ -99,6 +99,19 @@ def test_version_gate_and_snapshot_roundtrip(tmp_path, call):
     assert call("run", inputs={"confidence": 2})["state"] == "error"
 
 
+def test_depth_snapshot_obeys_the_same_image_roots(tmp_path, call):
+    stage(tmp_path)
+    assert call("activate", version="v1")["state"] == "ok"
+    depth = tmp_path / "depth.npy"
+    frame = {"path": str(tmp_path / "latest.jpg"), "depth_path": str(depth)}
+    assert call("run", frame=frame)["state"] == "error"
+    depth.symlink_to(__file__)
+    assert call("run", frame=frame)["state"] == "error"
+    depth.unlink()
+    depth.write_bytes(b"aligned depth")
+    assert call("run", frame=frame)["result"]["frame"] == frame
+
+
 def test_live_camera_uses_latest_frame_and_releases_node(bundle, tmp_path, call, monkeypatch):
     stage(tmp_path)
     assert call("activate", version="v1")["state"] == "ok"

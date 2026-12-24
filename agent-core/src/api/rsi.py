@@ -115,9 +115,11 @@ async def rollback(kind: Kind, solver_name: str):
 
 
 @router.get("/solvers/{kind}/{solver_name}/{version}/export-diff")
-async def export_diff(kind: Kind, solver_name: str, version: str):
+async def export_diff(kind: Kind, solver_name: str, version: str,
+                      base_version: str | None = Query(None, min_length=1, max_length=64)):
     with _errors():
-        return await asyncio.to_thread(get_runtime().export_solver_pr_diff, kind, solver_name, version)
+        return await asyncio.to_thread(get_runtime().export_solver_pr_diff, kind, solver_name, version,
+                                       base_version=base_version)
 
 
 @router.post("/clear-pause")
