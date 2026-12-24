@@ -248,6 +248,13 @@ def compute_approach_direction(
         delta_xy = np.array([target[0] - origin[0], target[1] - origin[1], 0.0], dtype=np.float64)
         if float(np.linalg.norm(delta_xy)) < 1e-4:
             delta_xy = np.array([target[0] - current[0], target[1] - current[1], 0.0], dtype=np.float64)
+        # On side-mounted humanoid arms (|shoulder_y| > 8 cm), never twist the wrist
+        # outward away from the torso when the target sits outside the shoulder line —
+        # approach straight forward (+X) instead while still allowing natural inward angles.
+        if abs(float(origin[1])) > 0.08 and delta_xy[0] > 0.05:
+            side_sign = 1.0 if float(origin[1]) >= 0.0 else -1.0
+            if side_sign * float(delta_xy[1]) > 0.0:
+                delta_xy[1] = 0.0
         horiz = unit_vector(delta_xy, fallback=(1.0, 0.0, 0.0))
         if abs(approach_tilt_rad) > 1e-6:
             c, s = math.cos(approach_tilt_rad), math.sin(approach_tilt_rad)

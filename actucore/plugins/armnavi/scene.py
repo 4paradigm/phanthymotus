@@ -124,7 +124,7 @@ class SceneEstimator:
         max_depth_m: float = 2.20,
         table_bin_m: float = 0.025,
         table_band_m: float = 0.030,
-        min_table_inliers: int = 35,
+        min_table_inliers: int = 60,
         table_ttl_s: float = 15.0,
         obstacle_voxel_m: float = 0.05,
         min_voxel_points: int = 2,
@@ -271,8 +271,19 @@ class SceneEstimator:
             back_x = float(np.percentile(xs, 95))
             min_y = float(np.percentile(ys, 5))
             max_y = float(np.percentile(ys, 95))
-            if (back_x - front_x) < 0.08 and (max_y - min_y) < 0.14:
+            if (back_x - front_x) < 0.14 or (max_y - min_y) < 0.18:
                 continue
+            if target_pos_base is not None:
+                tx, ty = float(target_pos_base[0]), float(target_pos_base[1])
+                # A supporting tabletop must actually extend under/near the target horizontally;
+                # reject small background patches far behind or off to the side of a mid-air target.
+                if (
+                    front_x > tx + 0.08
+                    or back_x < tx - 0.12
+                    or min_y > ty + 0.18
+                    or max_y < ty - 0.18
+                ):
+                    continue
             z_med = float(np.median(slab[:, 2]))
             # Score prefers dense flat surfaces; when target is known, prefer surfaces
             # closer below the target (supporting tabletop over floor far below).

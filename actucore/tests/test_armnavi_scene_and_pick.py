@@ -1365,6 +1365,93 @@ def test_require_table_surface_false_approach_surfaces_degraded_and_proceeds():
     assert cmd is not None and dec.status in (policy_mod.APPROACHING, policy_mod.TRANSIT), dec
 
 
+def test_table_free_and_far_background_patch_skip_pre_lift_and_clamp_outward_side_twist():
+    """1. A small horizontal background patch behind a mid-air target must NOT be detected as a tabletop.
+    2. Without a blocking tabletop, hanging-arm approach skips `pre_lift` and glides directly.
+    3. On a side-mounted arm, `approach_mode='side'` never twists outward away from the torso."""
+    intr, extr = _overhead_camera(cam_pos=(0.75, 0.35, 0.90), frame="torso_link")
+    # Build depth map with NO table under target (0.58, 0.29, -0.07), only a patch
+    # behind the target at x in [0.84, 0.99], y in [0.27, 0.63], z = -0.125
+    h, w = intr.height, intr.width
+    depth = np.full((h, w), np.nan, dtype=np.float32)
+    for gx in np.linspace(0.84, 0.98, 25):
+        for gy in np.linspace(0.28, 0.62, 25):
+            proj = cam_mod.base_to_pixel((gx, gy, -0.125), extr, intr)
+            if proj is not None:
+                pu, pv, pz = proj
+                u0, u1 = max(0, int(pu) - 6), max(0, min(w, int(pu) + 7))
+                v0, v1 = max(0, int(pv) - 6), max(0, min(h, int(pv) + 7))
+                if u1 > u0 and v1 > v0:
+                    depth[v0:v1, u0:u1] = float(pz)
+
+    est = scene_mod.SceneEstimator()
+    snap = est.update(
+        depth_m=depth,
+        intrinsics=intr,
+        extrinsics=extr,
+        frame="torso_link",
+        workspace_lower=(-0.6, -0.85, -0.90),
+        workspace_upper=(0.75, 0.85, 0.65),
+        stamp_ms=1_700_000_000_000,
+        now_s=1_700_000_000.0,
+        target_pos_base=np.array([0.58, 0.29, -0.07]),
+    )
+    assert snap.table is None, f"far background patch behind target must not become a table: {snap.table}"
+
+    # 2. Hanging arm in table-free scene skips pre_lift cleanly
+    prof = prof_mod.PRESETS["dexterous_hand"]
+    cfg = policy_mod.Config(
+        min_table_z_m=-0.90,
+        table_z_floor_unconfigured=True,
+        auto_table_avoidance=True,
+        require_table_surface=False,
+        workspace_lower=(-0.61, -0.85, -0.90),
+        workspace_upper=(0.75, 0.85, 0.65),
+        arm_workspaces={"arm_l": {"shoulder_origin": (0.0, 0.145, -0.02), "max_reach_m": 0.72}},
+        confirm_hits=1,
+        confirm_window=1,
+    )
+    st = policy_mod.State(
+        mode=policy_mod.MODE_APPROACH,
+        target="bottle",
+        arm="arm_l",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(policy_mod.tracker_config_from(cfg)),
+    )
+    obs = Observation3D(position_base=np.array([0.58, 0.29, -0.07]), depth_m=0.65, extent_m=(0.065, 0.20), confidence=0.9)
+    dec = policy_mod.step(
+        candidates_3d=[obs],
+        live_flange_pose=(0.02, 0.21, -0.66, 0.0, 0.0, 0.0, 1.0),
+        has_extrinsics=True,
+        config=cfg,
+        state=st,
+        dt=0.066,
+        scene=scene_mod.SceneSnapshot(frame="torso_link", table=None),
+    )
+    assert dec.status == policy_mod.APPROACHING
+    assert st.pre_lift_flange is None and st.pre_lift_done is True
+
+    # 3. Side approach on left arm clamps outward +Y twist to 0 while keeping inward -Y angle
+    d_out = geom_mod.compute_approach_direction(
+        approach_mode="side",
+        target_pos_base=(0.58, 0.35, -0.07),
+        current_tcp_pos_base=(0.02, 0.21, -0.66),
+        approach_tilt_rad=0.0,
+        shoulder_origin_base=(0.0, 0.145, -0.02),
+    )
+    assert abs(float(d_out[1])) < 1e-6 and float(d_out[0]) > 0.99
+    d_in = geom_mod.compute_approach_direction(
+        approach_mode="side",
+        target_pos_base=(0.58, 0.02, -0.07),
+        current_tcp_pos_base=(0.02, 0.21, -0.66),
+        approach_tilt_rad=0.0,
+        shoulder_origin_base=(0.0, 0.145, -0.02),
+    )
+    assert float(d_in[1]) < -0.15
+
+
+
 
 
 

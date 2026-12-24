@@ -31,6 +31,7 @@ from .geometry import (
     pose_distance,
     pose_to_matrix,
     quat_to_matrix,
+    slerp,
     step_pose_toward,
     tcp_to_flange,
     unit_vector,
@@ -2474,27 +2475,33 @@ def step(
     if not state.pre_lift_done:
         if state.pre_lift_flange is None:
             sh, max_reach = arm_reach_spec(config, state.arm)
-            below_table = tbl is not None and live_flange_pose[2] < (tbl.z_m + 0.04)
-            below_target = live_flange_pose[2] < approach_flange[2] - 0.14
+            # Only pre-lift behind the table edge when a REAL tabletop actually blocks
+            # the upward path between the hanging arm and the approach standoff pose.
+            # In table-free scenes (e.g. mid-air handover) or when a background plane
+            # sits behind the target, glide directly toward `approach_tcp` instead of
+            # lifting horizontally in place (which forces elbow/wrist singularity).
+            table_blocks_rise = (
+                tbl is not None
+                and live_flange_pose[2] < (tbl.z_m + 0.04)
+                and approach_flange[0] > (tbl.front_x_m - 0.12)
+            )
             if (
                 max_reach > 1e-6
                 and abs(sh[1]) > 0.08
-                and (below_table or below_target)
+                and table_blocks_rise
                 and horiz_dist > 0.18
                 and approach_flange[0] > sh[0] + 0.16
             ):
                 side_sign = 1.0 if sh[1] >= 0.0 else -1.0
-                max_safe_x = approach_flange[0]
-                if tbl is not None:
-                    # Keep both the wrist AND extended fingertips strictly behind the
-                    # depth-measured table front edge while rising below tabletop height.
-                    tcp_dist = math.sqrt(
-                        state.profile.tcp_offset[0] ** 2
-                        + state.profile.tcp_offset[1] ** 2
-                        + state.profile.tcp_offset[2] ** 2
-                    )
-                    tool_fwd_clear = min(0.24, max(0.10, tcp_dist + max(0.0, state.profile.finger_length_m) + 0.02))
-                    max_safe_x = min(max_safe_x, tbl.front_x_m - tool_fwd_clear)
+                # Keep both the wrist AND extended fingertips strictly behind the
+                # depth-measured table front edge while rising below tabletop height.
+                tcp_dist = math.sqrt(
+                    state.profile.tcp_offset[0] ** 2
+                    + state.profile.tcp_offset[1] ** 2
+                    + state.profile.tcp_offset[2] ** 2
+                )
+                tool_fwd_clear = min(0.24, max(0.10, tcp_dist + max(0.0, state.profile.finger_length_m) + 0.02))
+                max_safe_x = min(approach_flange[0], tbl.front_x_m - tool_fwd_clear)
                 # Lift naturally forward-and-up in front of the shoulder (bending the elbow
                 # forward rather than swinging 30 cm sideways near the straight-down singularity,
                 # which jammed left_elbow_pitch at +13.3 deg hyper-extension on Tianyi 2.0).
@@ -2503,10 +2510,35 @@ def step(
                 min_lift_x = min(sh[0] + 0.16, max(sh[0] + 0.06, max_safe_x))
                 lift_x = max(min_lift_x, min(max_safe_x, sh[0] + 0.32 * max_reach))
                 lift_y = sh[1] + side_sign * (0.12 * max_reach)
-                min_clear_z = approach_flange[2] + max(0.06, config.transit_clearance_m)
-                if tbl is not None:
-                    min_clear_z = max(min_clear_z, tbl.z_m + config.table_margin_m + max(0.08, config.transit_clearance_m))
+                # Rise just high enough to clear the measured tabletop edge safely,
+                # never overshooting above `approach_flange[2]` into shoulder/elbow singularity.
+                table_clear_z = tbl.z_m + config.table_margin_m + max(0.08, config.transit_clearance_m)
+                if approach_flange[2] >= table_clear_z:
+                    min_clear_z = min(
+                        approach_flange[2],
+                        tbl.z_m + max(0.12, config.table_margin_m + 0.10),
+                    )
+                else:
+                    min_clear_z = table_clear_z
                 lift_z = min(config.workspace_upper[2] - 0.05, min_clear_z)
+                # Gradually blend wrist orientation during the initial table-clearance rise
+                # instead of forcing 100% of the final side-grasp twist close to the chest.
+                lift_quat = slerp(live_flange_pose[3:7], approach_flange[3:7], 0.50)
+                # Ensure the TCP (palm/fingertips) also clears the tabletop height before gliding forward
+                probe_tcp = flange_to_tcp((lift_x, lift_y, lift_z, *lift_quat), state.profile.tcp_offset)
+                tcp_min_z = tbl.z_m + config.table_margin_m + 0.05
+                if probe_tcp[2] < tcp_min_z:
+                    lift_z = min(config.workspace_upper[2] - 0.05, lift_z + (tcp_min_z - probe_tcp[2]))
+                # Keep shoulder-to-wrist radius >= 0.45 * max_reach (~0.32 m on 0.72 m arm)
+                # by abducting outward in Y when `lift_x` is pulled close to the chest behind
+                # a near table edge; otherwise a 2-link arm folds past elbow limit (-140 deg)!
+                min_radius = 0.45 * max_reach
+                dx_l = lift_x - sh[0]
+                dz_l = lift_z - sh[2]
+                cur_r = math.sqrt(dx_l * dx_l + (lift_y - sh[1]) ** 2 + dz_l * dz_l)
+                if cur_r < min_radius:
+                    rem_sq = max(0.0, min_radius * min_radius - dx_l * dx_l - dz_l * dz_l)
+                    lift_y = sh[1] + side_sign * max(abs(lift_y - sh[1]), math.sqrt(rem_sq))
                 dv = np.array([lift_x - sh[0], lift_y - sh[1], lift_z - sh[2]], dtype=np.float64)
                 dnorm = float(np.linalg.norm(dv))
                 if dnorm > 0.80 * max_reach:
@@ -2517,7 +2549,7 @@ def step(
                 lift_x = max(config.workspace_lower[0] + 0.02, min(config.workspace_upper[0] - 0.02, lift_x))
                 lift_y = max(config.workspace_lower[1] + 0.02, min(config.workspace_upper[1] - 0.02, lift_y))
                 lift_z = max(config.workspace_lower[2] + 0.02, min(config.workspace_upper[2] - 0.02, lift_z))
-                cand_flange = (lift_x, lift_y, lift_z, *approach_flange[3:7])
+                cand_flange = (lift_x, lift_y, lift_z, *lift_quat)
                 cand_tcp = flange_to_tcp(cand_flange, state.profile.tcp_offset)
                 if not _check_pose_safety(
                     cand_tcp,
