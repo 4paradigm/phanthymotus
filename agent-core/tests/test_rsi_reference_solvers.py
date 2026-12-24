@@ -12,6 +12,9 @@ V6 = runpy.run_path(str(GRASP / "v6/solver.py"))["solve"]
 V7 = runpy.run_path(str(GRASP / "v7/solver.py"))["solve"]
 V8 = runpy.run_path(str(GRASP / "v8/solver.py"))
 V9 = runpy.run_path(str(GRASP / "v9/solver.py"))
+V10 = runpy.run_path(str(GRASP / "v10/solver.py"))
+# Left D405 optical center in the TCP frame from the sh-tron2 safety model.
+D405_OFFSET = [.101184167, .012620250, .111697481]
 
 
 def fallen(x, y, yaw):
@@ -51,7 +54,7 @@ def test_hook_shift_is_only_for_deep_sideways_bottles(x, y, yaw, hook_y):
 @pytest.mark.parametrize("degrees", range(0, 180, 30))
 def test_open_zone_stand_up_is_identical_to_v6(degrees):
     data = fallen(.40, .10, math.radians(degrees))
-    assert V9["solve"](data) == V8["solve"](data) == V7(data) == V6(data)
+    assert V10["solve"](data) == V9["solve"](data) == V8["solve"](data) == V7(data) == V6(data)
 
 
 def test_upright_transfer_and_return_are_identical_to_v6():
@@ -59,7 +62,7 @@ def test_upright_transfer_and_return_are_identical_to_v6():
     data.update(pose_type="upright", target_pose=[.40, .10, -.440+.089])
     del data["bottle_yaw_rad"]
     assert V7(data) == V6(data)
-    assert V9["solve"](data) == V8["solve"](data)
+    assert V10["solve"](data) == V9["solve"](data) == V8["solve"](data)
 
 
 @pytest.mark.parametrize("x, y, yaw", [
@@ -89,7 +92,7 @@ def test_v8_s0_return_splits_only_the_reverse_lower_clear_chord():
                 table_z_m=-.450, upper_z_m=-.163, overhang_bottom_z_m=-.185,
                 q_start=[.12, .25, 0., -2.35, 0., -.45, 0.] + [.10]*9)
     result = V8["solve"](data)
-    assert V9["solve"](data) == result
+    assert V10["solve"](data) == V9["solve"](data) == result
     lower = next(step for step in result["reverse"] if step["action"] == "lower_clear")
     mid, end = lower.pop("via_waypoints")
     assert mid in lower["q_waypoints"][1:-1] and end == lower["q_waypoints"][-1]
@@ -118,12 +121,10 @@ def test_v9_blade_clears_the_roof_in_episode_993b69d6():
 def test_v9_d405_stays_below_lip_between_engagement_targets():
     path = V9["solve"](fallen(.523, .115, 1.53))["extract_plan"]
     mid, end = path[2]["via_waypoints"]
-    # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
-    offset = [.101184167, .012620250, .111697481]
     heights = []
     for q in np.linspace(mid, end, 201):
         tcp, rot, *_ = V9["_fk"](q)
-        x, _, z = tcp + rot @ offset
+        x, _, z = tcp + rot @ D405_OFFSET
         if x >= .510:
             heights.append(z)
     assert heights and max(heights) <= -.255
@@ -152,3 +153,59 @@ def test_v9_pitch_changes_at_650_mm_nominal_reach(x, reach, beta):
     for q, pitch in zip(path[2]["via_waypoints"], ((3. + beta)/2, beta), strict=True):
         _, rot, *_ = V9["_fk"](np.array(q))
         assert rot[2, 2] == pytest.approx(math.sin(math.radians(pitch)), abs=.002)
+
+
+@pytest.mark.parametrize("table", [-.440, -.450])
+@pytest.mark.parametrize("x, y, yaw", [
+    (.450, .100, 1.57), (.500, .110, 1.57), (.530, .115, 1.53),
+    (.545, .115, 1.57), (.560, .115, 1.57), (.585, .153, 2.04), (.590, .100, 1.57),
+])
+def test_v10_front_reach_clears_bottle_along_both_movej_chords(table, x, y, yaw):
+    data = fallen(x, y, yaw)
+    data.update(table_z_m=table, target_pose=[x, y, table+.031])
+    entry, reach, engage = V10["solve"](data)["extract_plan"][:3]
+    assert entry["center"][2] == reach["center"][2] == pytest.approx(table+.115)
+    assert reach["center"][0] == pytest.approx(min(x+.115, .665))
+    assert engage["center"][:2] == reach["center"][:2]
+    start = entry["q_waypoints"][-1]
+    mid, end = reach["via_waypoints"]
+    assert end[3] <= -.175
+    # A pair of high Cartesian endpoints alone does not bound the MoveJ dip.
+    for a, b in ((start, mid), (mid, end)):
+        for q in np.linspace(a, b, 201):
+            tcp, rot, *_ = V10["_fk"](q)
+            assert tcp[2] - .050*rot[2, 2] >= table + .105
+
+
+@pytest.mark.parametrize("table", [-.440, -.450])
+@pytest.mark.parametrize("x, y, yaw", [(.530, .115, 1.53), (.560, .115, 1.57), (.585, .153, 2.04)])
+def test_v10_drops_before_pitching_across_the_lip(table, x, y, yaw):
+    data = fallen(x, y, yaw)
+    data.update(table_z_m=table, target_pose=[x, y, table+.031])
+    engage = V10["solve"](data)["extract_plan"][2]
+    mid, end = engage["via_waypoints"]
+    tcp, rot, *_ = V10["_fk"](np.array(mid))
+    assert tcp[2] - .050*rot[2, 2] == pytest.approx(engage["center"][2] + .022, abs=.0002)
+    assert rot[2, 2] == pytest.approx(math.sin(math.radians(5)), abs=.002)
+
+    heights = []
+    for a, b in ((engage["q_waypoints"][0], mid), (mid, end)):
+        for q in np.linspace(a, b, 201):
+            tcp, rot, *_ = V10["_fk"](q)
+            cam_x, _, cam_z = tcp + rot @ D405_OFFSET
+            if cam_x >= .520:
+                heights.append(cam_z)
+    assert heights and max(heights) <= -.255
+
+
+@pytest.mark.parametrize("table", [-.440, -.450])
+@pytest.mark.parametrize("x, y, yaw", [
+    (.590001, .115, 1.57), (.600, .100, 1.57), (.625, .080, 1.57), (.658, .055, 1.55),
+])
+def test_v10_deep_reach_preserves_v9_under_lip(table, x, y, yaw):
+    data = fallen(x, y, yaw)
+    data.update(table_z_m=table, target_pose=[x, y, table+.031])
+    result = V10["solve"](data)
+    assert result == V9["solve"](data)
+    hi = min(table+.085, data["overhang_bottom_z_m"]-.180)
+    assert result["extract_plan"][1]["center"][2] == pytest.approx(hi)
