@@ -623,7 +623,7 @@ class SpatialActionSequencePlugin:
                 position=args.get("position"),
                 quat_xyzw=args.get("quat_xyzw"),
                 motion=str(args.get("motion") or "auto"),
-                speed=float(args.get("speed") if args.get("speed") is not None else 1.0),
+                speed=float(args.get("speed") if args.get("speed") is not None else 0.7),
                 stop_on_contact=bool(args.get("stop_on_contact", False)),
                 q_obs=q_obs,
             )
@@ -661,7 +661,7 @@ class SpatialActionSequencePlugin:
                 part=str(args.get("part") or ""),
                 target=args["target"],
                 mode=str(args.get("mode") or "absolute"),
-                speed=float(args.get("speed") if args.get("speed") is not None else 1.0),
+                speed=float(args.get("speed") if args.get("speed") is not None else 0.7),
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, KeyError) as exc:
@@ -701,7 +701,7 @@ class SpatialActionSequencePlugin:
                 steps=steps,
                 repeat=int(args.get("repeat") if args.get("repeat") is not None else 1),
                 ping_pong=ping_pong,
-                speed=float(args.get("speed") if args.get("speed") is not None else 1.0),
+                speed=float(args.get("speed") if args.get("speed") is not None else 0.7),
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, KeyError, json.JSONDecodeError) as exc:
