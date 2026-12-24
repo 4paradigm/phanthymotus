@@ -562,16 +562,6 @@ class SpatialActionSequencePlugin:
         except PlanError as exc:
             return exc.to_dict()
         fk = tree.forward_kinematics(q_meas, q_obs)
-        # Compute URDF neutral zero-pose FK (0 clamped into joint limits) so the Agent
-        # knows each part's natural resting position (e.g. arms hanging down) without guessing.
-        q_zero = np.array(
-            [
-                0.0 if tree.act_types[i] == "continuous" else max(float(tree.act_lower[i]), min(float(tree.act_upper[i]), 0.0))
-                for i in range(tree.dof)
-            ],
-            dtype=float,
-        )
-        fk_zero = tree.forward_kinematics(q_zero, q_obs)
         with self._lock:
             z_ranges = dict(self._part_z_ranges)
             floor_z = self._collision.floor_z_m if self._collision is not None else None
@@ -579,7 +569,17 @@ class SpatialActionSequencePlugin:
         parts_out: dict[str, Any] = {}
         for pname, spec in tree.parts.items():
             p, R = tree.part_pose(pname, fk) if spec.tip_link in fk else (np.zeros(3), np.eye(3))
-            p_zero = tree.part_pose(pname, fk_zero)[0] if spec.tip_link in fk_zero else p
+            # Zero ONLY this part's own joints while preserving all other joints (e.g. current torso pose!)
+            # so zero_pose_position_m is always reachable without moving the torso.
+            q_part_zero = q_meas.copy()
+            for idx_z in spec.act_indices:
+                q_part_zero[idx_z] = (
+                    0.0
+                    if tree.act_types[idx_z] == "continuous"
+                    else max(float(tree.act_lower[idx_z]), min(float(tree.act_upper[idx_z]), 0.0))
+                )
+            fk_part_zero = tree.forward_kinematics(q_part_zero, q_obs)
+            p_zero = tree.part_pose(pname, fk_part_zero)[0] if spec.tip_link in fk_part_zero else p
             q_xyzw = matrix_to_quat_xyzw(R)
             joints_info = []
             for i in spec.act_indices:
