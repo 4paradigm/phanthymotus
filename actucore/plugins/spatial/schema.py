@@ -25,11 +25,11 @@ def build_tool_schema(
         "description": (
             "通用全身空间动作控制卡片（Space → Control，自动适配单/双臂、垂直滑轨/旋转腰腿/头部/夹爪等 URDF 构型，"
             "内置 S 曲线平滑、Task-Space QP、严格分体隔离与 URDF 全链 CBF 自碰撞避让）。"
-            "【调用原则】1) 先调 get_state 读当前位姿（position_m、zero_pose_position_m、pointing_dir_in_base、z_range_m、body_landmarks_m）；"
+            "【调用原则】1) 先调 get_state 读当前位姿（position_m、zero_pose_position_m、pointing_dir_in_base、z_range_m、body_landmarks_m、reach_m）；"
             "2) 空间移动/放手复位优先用 move（参考 zero_pose_position_m），且**不要随意编造 quat_xyzw**（留空即 3-DoF 位置控制，最可靠）；"
-            "3) 调躯干/升降高度优先用 move 传 position:[null, null, z]（z 须在 z_range_m 内，勿锁死 X/Y）；"
-            "4) 抬头/低头/转头看方向优先用 execute 的 look_at（看高处 z 大=抬头，看低处 z 小=低头）；"
-            "5) 仅在明确关节方向（参考 axis_in_base 右手定则）或按 suggested_torso 调整时用 movej。"
+            "3) 双臂同时动作（如左手画圆、右手画方）必须把多部位放进 execute 的 parallel 组（支持混合 move/arc/movej/look_at），不要串行交替；"
+            "4) 调躯干/升降高度优先用 move 传 position:[null, null, z]（z 须在 z_range_m 内，勿锁死 X/Y）；"
+            "5) 抬头/低头/转头优先用 look_at（target_m/target 传前方三维点，z 大=抬头、z 小=低头）；仅在明确关节方向（参考 axis_in_base）时用 movej。"
         ),
         "topic_in": [
             {"format": "sensor/skeleton", "desc": "接 joints 全身实时关节状态（必需，通过连线传入绝对话题）"},

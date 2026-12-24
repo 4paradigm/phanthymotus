@@ -913,9 +913,9 @@ class KinematicTree:
             if spec.tip_link in fk:
                 p, _ = self.part_pose(pname, fk)
                 out[pname] = [round(float(v), 4) for v in p]
-            # For multi-joint limb chains (>=3 DoF, e.g. arms), expose chain root (shoulder/mount)
+            # For multi-joint limb chains (>=3 DoF, cost_tier==0, e.g. arms), expose chain root (shoulder/mount)
             # and midpoint (elbow) 3D positions so the Agent clearly understands full-body spatial layout.
-            if spec.task_kind == "pose" and len(spec.act_indices) >= 3:
+            if spec.task_kind == "pose" and spec.cost_tier == 0 and len(spec.act_indices) >= 3:
                 root_j = self.joints.get(self.act_joint_names[spec.act_indices[0]])
                 mid_j = self.joints.get(self.act_joint_names[spec.act_indices[len(spec.act_indices) // 2]])
                 if root_j is not None and root_j.child in fk:

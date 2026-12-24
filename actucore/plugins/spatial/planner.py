@@ -462,6 +462,22 @@ class TrajectoryPlanner:
                 raise PlanError("unknown_part", f"unknown part {part!r}; available: {sorted(self.tree.parts)}")
             target_parts = [part]
 
+        # If caller invokes move(part='head', position=[x, y, z]) on a gaze-only (look_at) part,
+        # route directly to look_at so the head naturally turns toward the 3D point instead of failing.
+        if len(target_parts) == 1 and self.tree.parts[target_parts[0]].task_kind == "look_at" and position is not None:
+            return self._plan_single_step(
+                q_start,
+                {
+                    "type": "look_at",
+                    "part": target_parts[0],
+                    "target_m": position,
+                    "speed": speed,
+                    "stop_on_contact": stop_on_contact,
+                },
+                default_speed=speed,
+                q_obs=q_obs,
+            )
+
         fk0 = self.tree.forward_kinematics(q_start, q_obs)
         tasks: list[TaskTarget] = []
         p_starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -1049,26 +1065,38 @@ class TrajectoryPlanner:
             part = str(step["part"])
             if part not in self.tree.parts:
                 raise PlanError("unknown_part", f"unknown part {part!r}")
-            raw_t = step.get("target_m") if step.get("target_m") is not None else step.get("position")
+            raw_t = (
+                step.get("target_m")
+                if step.get("target_m") is not None
+                else (step.get("target") if step.get("target") is not None else step.get("position"))
+            )
             if raw_t is None:
-                raise PlanError("missing_target", "look_at step requires target_m (or position)")
+                raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
             target_m = np.asarray(raw_t, dtype=float).reshape(3)
             sr = self.solver.solve_ik(
                 q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
             )
+            clamped_gaze = False
             if not sr.converged:
-                raise PlanError(
-                    "out_of_reach",
-                    f"look_at target unreachable for part {part!r} (rot_err={sr.max_rot_err_rad:.3f} rad)",
-                    part=part,
-                    hint="target lies outside the part's gaze limits; turn base/torso or choose a target in front",
-                )
+                # If target is in the forward hemisphere (<75 deg residual), look as far as joint limits allow
+                # (e.g. "look up" at the ceiling) instead of refusing to move; reject targets behind the robot.
+                if sr.feasible and sr.max_rot_err_rad < math.radians(75.0):
+                    clamped_gaze = True
+                else:
+                    raise PlanError(
+                        "out_of_reach",
+                        f"look_at target unreachable for part {part!r} (rot_err={sr.max_rot_err_rad:.3f} rad)",
+                        part=part,
+                        hint="target lies behind the part's gaze hemisphere; turn base/torso first",
+                    )
             samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
             min_clear = self._check_path_collision(samples, q_obs)
+            meta = {"clamped_to_gaze_limit": True, "gaze_residual_rad": round(sr.max_rot_err_rad, 3)} if clamped_gaze else {}
             return PlannedTrajectory(
                 segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"look_at:{part}")],
                 duration_s=dur,
                 min_clearance_m=min_clear,
+                meta=meta,
             )
         if stype == "aperture":
             part = str(step["part"])
@@ -1170,9 +1198,13 @@ class TrajectoryPlanner:
                 joint_interp[pname] = (q_s_part, q_g_part, j_mask)
                 tasks.append(TaskTarget(part=pname, mode="joint", joint_values=q_g_part, joint_mask=j_mask))
             elif stype == "look_at":
-                raw_t = sub.get("target_m") if sub.get("target_m") is not None else sub.get("position")
+                raw_t = (
+                    sub.get("target_m")
+                    if sub.get("target_m") is not None
+                    else (sub.get("target") if sub.get("target") is not None else sub.get("position"))
+                )
                 if raw_t is None:
-                    raise PlanError("missing_target", "look_at step requires target_m (or position)")
+                    raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
                 t_m = np.asarray(raw_t, dtype=float).reshape(3)
                 tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
             elif stype == "aperture":
