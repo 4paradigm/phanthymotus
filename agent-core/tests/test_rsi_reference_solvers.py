@@ -13,6 +13,7 @@ V7 = runpy.run_path(str(GRASP / "v7/solver.py"))["solve"]
 V8 = runpy.run_path(str(GRASP / "v8/solver.py"))
 V9 = runpy.run_path(str(GRASP / "v9/solver.py"))
 V10 = runpy.run_path(str(GRASP / "v10/solver.py"))
+V11 = runpy.run_path(str(GRASP / "v11/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -209,3 +210,35 @@ def test_v10_deep_reach_preserves_v9_under_lip(table, x, y, yaw):
     assert result == V9["solve"](data)
     hi = min(table+.085, data["overhang_bottom_z_m"]-.180)
     assert result["extract_plan"][1]["center"][2] == pytest.approx(hi)
+
+
+@pytest.mark.parametrize("table", [-.440, -.450])
+def test_v11_live_05f5bf5c_descends_beside_the_bottle(table):
+    data = fallen(.5419, .1236, 2.22)
+    data.update(table_z_m=table, target_pose=[.5419, .1236, table+.031])
+    path = V11["solve"](data)["extract_plan"]
+    _, reach, engage, pull, clear, _ = path
+    assert [len(step["via_waypoints"]) for step in path] == [2, 2, 1, 3, 1, 2]
+    yf = .1236 + abs(math.sin(2.22))*.089 + .031 + .042
+    assert reach["center"] == pytest.approx([.6219, yf, min(table+.072, -.371)])
+    assert engage["center"] == pytest.approx([.6219, yf, min(table+.036, -.407)])
+    assert pull["center"] == pytest.approx([.395, .10, min(table+.038, -.405)])
+    assert clear["center"] == pytest.approx([.395, .10, -.355])
+    for q in np.linspace(reach["q_waypoints"][-1], engage["q_waypoints"][-1], 101):
+        tcp, rot, *_ = V11["_fk"](q)
+        assert (tcp + rot @ D405_OFFSET)[2] <= -.255
+
+
+@pytest.mark.parametrize("x, y, yaw", [
+    (.610001, .10, 0.), (.625, .08, 1.57), (.658, .055, 1.55), (.695, .10, 1.57),
+])
+def test_v11_deep_extraction_matches_v10(x, y, yaw):
+    data = fallen(x, y, yaw)
+    assert V11["solve"](data) == V10["solve"](data)
+
+
+def test_v11_changed_fold_does_not_affect_upright_motion():
+    data = fallen(.40, .10, 0.)
+    data.update(pose_type="upright", target_pose=[.40, .10, -.440+.089])
+    del data["bottle_yaw_rad"]
+    assert V11["solve"](data) == V10["solve"](data)
