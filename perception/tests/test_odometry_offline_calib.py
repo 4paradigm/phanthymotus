@@ -177,3 +177,19 @@ def test_runtime_prior_warm_start_hooks():
     )
     assert fusion._noise_profile == {'sigma_a': 0.22, 'sigma_w': 0.015}
     assert fusion._imu_time_offset_ns == 25_000_000
+
+
+def test_load_offline_prior_default_dir_and_explicit_opt_out(tmp_path, monkeypatch):
+    from plugins import odometry_offline_calib as mod
+
+    prior_dir = tmp_path / 'odometry_priors'
+    OdometryPriorStore(prior_dir).save('default', {
+        'external_scale': [1.05, 1, 1, 1, 1, 1.0],
+        'external_bias': [0, 0, 0, 0, 0, 0.01],
+    })
+    monkeypatch.setattr(mod, 'DEFAULT_PRIOR_DIR', str(prior_dir))
+    monkeypatch.delenv('MOTUS_ODOM_PRIOR_DIR', raising=False)
+
+    loaded = mod.load_offline_prior({})
+    assert loaded is not None and math.isclose(loaded['external_scale'][0], 1.05, abs_tol=1e-6)
+    assert mod.load_offline_prior({'offline_prior': None}) is None

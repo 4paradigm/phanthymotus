@@ -989,13 +989,18 @@ class PointCloudSlamPlugin:
                         self._session_settings, self._map_name, self._bound_map_id, save_request,
                         append_to_bound=self._bound_map_id is not None)
                     try:
-                        from .odometry_offline_calib import update_prior_from_saved_map
+                        from .odometry_offline_calib import default_prior_dir, update_prior_from_saved_map
+                        prior_dir = (
+                            default_prior_dir()
+                            if os.environ.get('MOTUS_ODOM_PRIOR_DIR')
+                            else Path(_ARCHIVE_DIR) / 'odometry_priors'
+                        )
                         for seg in artifacts['segments']:
                             db_path = seg.get('database')
                             if db_path:
                                 update_prior_from_saved_map(
                                     db_path,
-                                    prior_dir=Path(_ARCHIVE_DIR) / 'odometry_priors',
+                                    prior_dir=prior_dir,
                                     map_id=map_id,
                                 )
                     except Exception:

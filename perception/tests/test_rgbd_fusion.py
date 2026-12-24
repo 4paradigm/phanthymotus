@@ -636,3 +636,18 @@ def test_vertical_velocity_damping_suppresses_flat_gait_z_drift():
     assert 0.0 < f.v[2] < 0.3
     # Horizontal velocity unaffected.
     np.testing.assert_allclose(f.v[:2], [0., 0.], atol=1e-12)
+
+
+def test_short_term_fusion_applies_cam_imu_time_offset_to_imu_queries(monkeypatch):
+    seen = []
+    fusion = ShortTermFusion(
+        'seg', 'cam', 'host', K,
+        offline_prior={'cam_imu_time_offset_s': 0.05},
+    )
+    orig_status = fusion.imu.status
+    def fake_status(now_ns):
+        seen.append(('status', now_ns))
+        return orig_status(now_ns)
+    monkeypatch.setattr(fusion.imu, 'status', fake_status)
+    fusion._expire(2_000_000_000)
+    assert seen == [('status', 1_950_000_000)]

@@ -247,7 +247,10 @@ class RgbLoopInput:
             try:
                 header_stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
                 sec, nano = getattr(header_stamp, 'sec', None), getattr(header_stamp, 'nanosec', None)
-                if sec is nano is None:
+                if (context is not None and getattr(context, 'time_basis', None) == 'receipt_estimated'
+                        and type(getattr(context, 'observation_stamp_ns', None)) is int):
+                    stamp = context.observation_stamp_ns
+                elif sec is nano is None:
                     stamp = now_ns
                 elif type(sec) is int and type(nano) is int and 0 <= nano < 10**9:
                     stamp = sec*10**9 + nano

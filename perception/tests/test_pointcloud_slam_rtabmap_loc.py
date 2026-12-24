@@ -388,7 +388,7 @@ def test_rgb_timestamp_matching_consensus_and_db_cache(tmp_path):
     assert math.isclose(node._anchor[1][0, 3], 0.96, abs_tol=1e-6)
     assert node._candidate_anchor is None
 
-    # 3) _prepare_readonly_db caches and reuses unchanged source DB.
+    # 3) _prepare_readonly_db caches and reuses unchanged source DB in temp dir (never archive dir).
     src = tmp_path / '0.db'
     src.write_bytes(b'fake-sqlite-bytes')
     d1 = tmp_path / 't1'
@@ -398,3 +398,111 @@ def test_rgb_timestamp_matching_consensus_and_db_cache(tmp_path):
     p1 = _prepare_readonly_db(src, d1)
     p2 = _prepare_readonly_db(src, d2)
     assert p1 == p2 and p1.read_bytes() == b'fake-sqlite-bytes'
+    assert not (src.parent / '.loc_cache').exists()
+
+
+def test_matching_anti_degradation_and_localizer_fixes(tmp_path):
+    from collections import OrderedDict, deque
+    import threading
+    from plugins.pointcloud_slam_navigation_ros import SavedNavigationNode
+    from plugins.pointcloud_slam_rtabmap_loc import RtabmapNativeLocalizer
+
+    # 1) Cross-clock-domain RGB fallback (e.g. receipt_estimated host stamp vs raw camera header).
+    node_clk = SimpleNamespace(
+        _rgb_frames=deque([
+            (5_000_000_000, 10.00, b'raw_a'),
+            (5_050_000_000, 10.05, b'raw_b'),
+        ]),
+        _rgb_miss_streak=0,
+        _last_rgb_fallback_log=0.0,
+    )
+    assert SavedNavigationNode._match_rgb_for_stamp(
+        node_clk, 1_700_000_000_000_000_000, 10.08, scan_received_mono=10.04,
+    ) == b'raw_b'
+
+    # 2) Graded anti-starvation fallback: searching accepts 200 ms skew; 3 misses avoid starvation.
+    node_fb = SimpleNamespace(
+        _rgb_frames=deque([(1_000_000_000, 10.00, b'skewed')]),
+        _rgb_miss_streak=0,
+        _last_rgb_fallback_log=0.0,
+    )
+    assert SavedNavigationNode._match_rgb_for_stamp(
+        node_fb, 1_200_000_000, 10.10, scan_received_mono=10.05, searching=False,
+    ) is None
+    assert node_fb._rgb_miss_streak == 1
+    assert SavedNavigationNode._match_rgb_for_stamp(
+        node_fb, 1_200_000_000, 10.10, scan_received_mono=10.05, searching=True,
+    ) == b'skewed'
+    node_fb._rgb_miss_streak = 3
+    assert SavedNavigationNode._match_rgb_for_stamp(
+        node_fb, 1_500_000_000, 10.10, scan_received_mono=10.05, searching=False,
+    ) == b'skewed'
+
+    # 3) Depth ring buffer hits exact delayed scan stamp even after newer depth frames arrive.
+    node_d = SimpleNamespace(_depth_frames=OrderedDict([
+        (1_000_000_000, 'd1'),
+        (1_100_000_000, 'd2'),
+        (1_200_000_000, 'd3'),
+    ]))
+    assert SavedNavigationNode._match_depth_for_stamp(node_d, 1_000_000_000) == 'd1'
+    assert SavedNavigationNode._match_depth_for_stamp(node_d, 1_120_000_000) == 'd2'
+    assert SavedNavigationNode._match_depth_for_stamp(node_d, 1_800_000_000) is None
+
+    # 4) submit() with has_rgb=True and rgb_bytes=None must NOT consume _last_send_mono throttle slot.
+    loc = RtabmapNativeLocalizer.__new__(RtabmapNativeLocalizer)
+    loc._has_rgb = True
+    loc._last_send_mono = 0.0
+    loc._lock = threading.Lock()
+    loc.is_alive = lambda: True
+    assert loc.submit(1_000_000_000, np.zeros((1, 3), dtype=np.float32), np.eye(4), np.eye(4),
+                      received_mono=10.0, rgb_bytes=None) is False
+    assert loc._last_send_mono == 0.0
+
+    # 5) _handle_info reads Proximity/Visual_inliers/ even when Loop/Visual_inliers/ is 0.0.
+    captured = []
+    loc._closed = False
+    loc._confirmed_stamps = OrderedDict()
+    loc._pending_poses = OrderedDict({2_000_000_000: (np.eye(4), 10.0)})
+    loc._submitted = OrderedDict({2_000_000_000: (np.eye(4), 10.0)})
+    loc._locked = False
+    loc._last_hit_mono = 0.0
+    loc._on_info = lambda s, d: captured.append(('info', d))
+    loc._on_localized = lambda *args: captured.append(('loc', args[4]))
+    info_msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=2, nanosec=0)),
+        loop_closure_id=0,
+        proximity_detection_id=12,
+        ref_id=5,
+        stats_keys=['Loop/Visual_inliers/', 'Proximity/Visual_inliers/'],
+        stats_values=[0.0, 24.0],
+    )
+    loc._handle_info(info_msg)
+    assert any(k == 'loc' and d['visual_inliers'] == 24 for k, d in captured)
+
+    # 6) Weak confirming frame (loop=0, inliers=15) must NOT confirm a buffered proximity candidate.
+    published = []
+    node = SimpleNamespace(
+        _condition=threading.Condition(),
+        _inactive=lambda: False,
+        _latest=(1_000_000_000, np.eye(4), 'base_link', 100.0),
+        _status={'state': 'localized'},
+        _anchor=(1_000_000_000, _planar_matrix(0.0, 0.0, 0.0), _planar_matrix(0.0, 0.0, 0.0), 100.0),
+        _candidate_anchor=None,
+        _miss_streak=0,
+        _last_diag={},
+        _has_rgb_sub=True,
+        _last_localized_pose=None,
+        _last_localized_anchor=None,
+        _publish_current=lambda: published.append(node._anchor[1].copy()),
+    )
+    odom = _planar_matrix(0.0, 0.0, 0.0)
+    SavedNavigationNode._on_native_localized(
+        node, 2_000_000_000, _planar_matrix(0.90, 0.0, 0.0), odom, 101.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 70, 'visual_inliers': 28},
+    )
+    assert node._candidate_anchor is not None
+    SavedNavigationNode._on_native_localized(
+        node, 3_000_000_000, _planar_matrix(0.92, 0.0, 0.0), odom, 102.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 71, 'visual_inliers': 15},
+    )
+    assert published == []

@@ -392,3 +392,16 @@ def test_numeric_rgb_ignores_age_and_descriptive_context(kind):
         wait_for(lambda: result.info()['decoded'] == 1)
         assert result.take(10**19,10**19)[0] == STAMP
     finally: result.close()
+
+
+def test_receipt_estimated_context_normalizes_rgb_stamp():
+    result = helper()
+    try:
+        msg = message()
+        obs_stamp = 1_700_000_000_123_456_789
+        context = SimpleNamespace(time_basis='receipt_estimated', observation_stamp_ns=obs_stamp)
+        result.image(msg, context, now_ns=obs_stamp)
+        wait_for(lambda: result.info()['decoded'] == 1)
+        assert result.take(obs_stamp, obs_stamp)[0] == obs_stamp
+    finally:
+        result.close()

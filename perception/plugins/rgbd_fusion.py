@@ -495,7 +495,7 @@ class ShortTermFusion:
 
     def _expire(self, stamp):
         """Capture-time bounds, checked before this frame can refresh them."""
-        if self.state != 'lost' and self.imu.status(stamp) == 'lost':
+        if self.state != 'lost' and self.imu.status(stamp - self._imu_time_offset_ns) == 'lost':
             self.fault('IMU stale or invalid: '+str(self.imu.reason))
         if self.filter is not None and self.state != 'lost':
             if self.last_frame and stamp-self.last_frame > self._frame_silence_ns():
@@ -583,7 +583,8 @@ class ShortTermFusion:
             prior = self.warm_prior
             gravity = prior.get('g')
             if gravity is None and self.imu is not None and self.imu.state == 'active':
-                q_imu = self.imu.orientation_at(stamp, stamp, max_extrapolation_ns=50_000_000)
+                imu_query = stamp - self._imu_time_offset_ns
+                q_imu = self.imu.orientation_at(imu_query, imu_query, max_extrapolation_ns=50_000_000)
                 if q_imu is not None:
                     _, r_vis = pose_values(pose)
                     up_cam = rotation_from_quaternion(q_imu).T @ np.array([0., 0., 1.])

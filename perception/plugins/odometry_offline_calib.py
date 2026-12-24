@@ -169,10 +169,17 @@ class OdometryPriorStore:
         return path
 
 
+DEFAULT_PRIOR_DIR = '/models/pointcloud_slam/odometry_priors'
+
+
+def default_prior_dir() -> Path:
+    return Path(os.environ.get('MOTUS_ODOM_PRIOR_DIR') or DEFAULT_PRIOR_DIR)
+
+
 def load_offline_prior(calibration: dict | None = None) -> dict | None:
-    """Resolve an optional offline prior from calibration dict, explicit path, or env dir."""
+    """Resolve an optional offline prior from calibration dict, explicit path, or prior dir."""
     if isinstance(calibration, dict):
-        if isinstance(calibration.get('offline_prior'), dict):
+        if 'offline_prior' in calibration:
             return _validate_prior(calibration['offline_prior'])
         explicit = calibration.get('offline_prior_path')
         if isinstance(explicit, (str, Path)) and explicit:
@@ -182,10 +189,7 @@ def load_offline_prior(calibration: dict | None = None) -> dict | None:
                     return _validate_prior(json.loads(p.read_text(encoding='utf-8')))
             except Exception:
                 return None
-    env_dir = os.environ.get('MOTUS_ODOM_PRIOR_DIR')
-    if env_dir:
-        return OdometryPriorStore(env_dir).load('default')
-    return None
+    return OdometryPriorStore(default_prior_dir()).load('default')
 
 
 def calibrate_imu_static(gyro_rad_s, accel_m_s2, dt_s: float) -> dict:
@@ -244,10 +248,10 @@ def calibrate_cam_imu_time_offset(
     grid_dt_s: float = 0.005,
     min_correlation: float = 0.70,
 ) -> dict:
-    """Estimate fixed time delay `t_cam_true = t_cam + offset` via yaw-rate xcorr.
+    """Estimate fixed time delay `t_cam ≈ t_imu + cam_imu_time_offset_s` via yaw-rate xcorr.
 
-    Positive `cam_imu_time_offset_s` means camera timestamps lag IMU timestamps
-    (i.e. a physical turn appears at a larger stamp on the camera than the IMU).
+    Shifting IMU timestamps by `+cam_imu_time_offset_s` aligns the IMU timeline
+    onto the camera timeline (positive means camera timestamps lag IMU timestamps).
     """
     tc = np.asarray(cam_stamps_s, dtype=np.float64)
     wc = np.asarray(cam_wz, dtype=np.float64)

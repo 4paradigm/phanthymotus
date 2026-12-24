@@ -1,6 +1,6 @@
 """Read-only saved-map localization using the mapping card's live sensor alignment."""
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 import json
 import logging
 import math
@@ -84,8 +84,10 @@ class SavedNavigationNode(Node):
         self._generation = 0
         self._miss_streak = 0
         self._latest_rgb = None
-        self._rgb_frames = deque(maxlen=12)
-        self._latest_depth = None
+        self._rgb_frames = deque(maxlen=45)
+        self._rgb_miss_streak = 0
+        self._last_rgb_fallback_log = 0.0
+        self._depth_frames = OrderedDict()
         self._has_rgb_sub = False
         self._last_localized_pose = None
         self._last_localized_anchor = None
@@ -243,6 +245,8 @@ class SavedNavigationNode(Node):
         self._pending = self._anchor = self._latest = None
         self._last_localized_anchor = None
         self._candidate_anchor = None
+        self._rgb_miss_streak = 0
+        self._depth_frames.clear()
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         if had_origin and self._status['state'] in ('localized', 'lost'):
@@ -348,7 +352,9 @@ class SavedNavigationNode(Node):
             with self._condition:
                 if self._inactive():
                     return
-                self._latest_depth = (stamp, measured_depth)
+                self._depth_frames[stamp] = measured_depth
+                while len(self._depth_frames) > 16:
+                    self._depth_frames.popitem(last=False)
                 if self._stream is None and not self._resolve_stream(frame, stamp):
                     return
                 now = time.monotonic()
@@ -419,9 +425,25 @@ class SavedNavigationNode(Node):
                 self._latest_rgb = (now, raw)
                 self._rgb_frames.append((stamp_ns, now, raw))
 
+    def _match_depth_for_stamp(self, stamp_ns: int, max_skew_ns: int = 50_000_000):
+        """Return measured depth matching `stamp_ns`, preferring exact match over nearest within skew."""
+        cutoff = stamp_ns - 1_000_000_000
+        for k in [k for k in self._depth_frames if k < cutoff]:
+            self._depth_frames.pop(k, None)
+        exact = self._depth_frames.get(stamp_ns)
+        if exact is not None:
+            return exact
+        if not self._depth_frames:
+            return None
+        best_k = min(self._depth_frames, key=lambda k: abs(k - stamp_ns))
+        return self._depth_frames[best_k] if abs(best_k - stamp_ns) <= max_skew_ns else None
+
     def _match_rgb_for_stamp(self, stamp_ns: int, now_mono: float, *,
-                             max_skew_ns: int = 80_000_000, max_age_s: float = 1.5):
-        """Return RGB bytes timestamp-matched to `stamp_ns`, or None if out of skew."""
+                             scan_received_mono=None,
+                             max_skew_ns: int = 80_000_000,
+                             max_age_s: float = 1.5,
+                             searching: bool = False):
+        """Return RGB bytes timestamp-matched to `stamp_ns`, with clock-domain & anti-starvation fallbacks."""
         frames = [f for f in self._rgb_frames if now_mono - f[1] <= max_age_s]
         if not frames:
             return None
@@ -429,7 +451,38 @@ class SavedNavigationNode(Node):
             stamped = [f for f in frames if f[0] > 0]
             if stamped:
                 best = min(stamped, key=lambda f: abs(f[0] - stamp_ns))
-                return best[2] if abs(best[0] - stamp_ns) <= max_skew_ns else None
+                skew = abs(best[0] - stamp_ns)
+                if skew <= max_skew_ns:
+                    self._rgb_miss_streak = 0
+                    return best[2]
+                miss_streak = int(getattr(self, '_rgb_miss_streak', 0))
+                # Cross-clock-domain fallback (e.g. receipt_estimated scan vs raw camera header stamp).
+                if skew > 2_000_000_000 and scan_received_mono is not None:
+                    best_r = min(frames, key=lambda f: abs(f[1] - scan_received_mono))
+                    recv_tol = 0.25 if (searching or miss_streak >= 3) else 0.15
+                    if abs(best_r[1] - scan_received_mono) <= recv_tol:
+                        self._rgb_miss_streak = 0
+                        last_log = float(getattr(self, '_last_rgb_fallback_log', 0.0))
+                        if now_mono - last_log >= 5.0:
+                            self._last_rgb_fallback_log = now_mono
+                            log.warning(
+                                '[saved_nav] RGB/Depth clock domain mismatch (skew=%.2fs); '
+                                'matched by receipt time (dt=%.0fms)',
+                                skew / 1e9, abs(best_r[1] - scan_received_mono) * 1000.0,
+                            )
+                        return best_r[2]
+                # Graded anti-starvation fallback while searching or after consecutive misses.
+                if searching or miss_streak >= 3:
+                    if skew <= 250_000_000:
+                        self._rgb_miss_streak = 0
+                        return best[2]
+                    if miss_streak >= 3 and scan_received_mono is not None:
+                        best_r = min(frames, key=lambda f: abs(f[1] - scan_received_mono))
+                        if abs(best_r[1] - scan_received_mono) <= 0.25 or (now_mono - best_r[1]) <= 0.5:
+                            self._rgb_miss_streak = 0
+                            return best_r[2]
+                self._rgb_miss_streak = miss_streak + 1
+                return None
         # Fallback for legacy unstamped RGB messages (e.g. unit test mocks).
         unstamped = [f for f in frames if f[0] == 0 and now_mono - f[1] <= 0.5]
         return unstamped[-1][2] if unstamped else None
@@ -529,7 +582,12 @@ class SavedNavigationNode(Node):
                                 c_yaw = abs(math.atan2(math.sin(myaw - cyaw_p), math.cos(myaw - cyaw_p)))
                             except np.linalg.LinAlgError:
                                 c_xy, c_yaw = float('inf'), float('inf')
-                            if c_xy <= 0.30 and c_yaw <= math.radians(12.0):
+                            confirm_ok = (
+                                (not self._has_rgb_sub)
+                                or (loop_id > 0 and inliers >= 18)
+                                or (loop_id <= 0 and inliers >= 25)
+                            )
+                            if confirm_ok and c_xy <= 0.30 and c_yaw <= math.radians(12.0):
                                 self._candidate_anchor = None
                                 applied = map_from_body.copy()
                                 log.info(
@@ -704,16 +762,15 @@ class SavedNavigationNode(Node):
                                     return
                                 item, self._pending = self._pending, None
                                 now_mono = time.monotonic()
-                                latest_depth = self._latest_depth
                                 anchor_snap = self._anchor
                             epoch, stamp, points, matrix, odom, received, _, _ = item
                             with self._condition:
-                                rgb_bytes = self._match_rgb_for_stamp(stamp, now_mono)
-                            matched_depth = (
-                                latest_depth[1]
-                                if latest_depth is not None and latest_depth[0] == stamp
-                                else None
-                            )
+                                rgb_bytes = self._match_rgb_for_stamp(
+                                    stamp, now_mono,
+                                    scan_received_mono=received,
+                                    searching=(anchor_snap is None),
+                                )
+                                matched_depth = self._match_depth_for_stamp(stamp)
                             if generation != epoch:
                                 native_loc.reset_odom_cache()
                                 generation = epoch

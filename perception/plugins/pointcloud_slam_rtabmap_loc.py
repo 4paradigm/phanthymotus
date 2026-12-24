@@ -41,24 +41,30 @@ _MAX_SUBMITTED_CACHE = 64
 
 
 def _prepare_readonly_db(source_db: Path, tmpdir: Path) -> Path:
-    """Reuse a content-keyed cached copy of `source_db` to avoid re-copying ~250 MB on load_map."""
+    """Reuse a bounded temp-dir cache of `source_db` without mutating map archive folders."""
     try:
         st = source_db.stat()
         key = hashlib.sha256(f'{source_db}:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()[:16]
-        for cache_root in (source_db.parent / '.loc_cache', Path(tempfile.gettempdir()) / 'motus_rtabmap_loc_cache'):
-            try:
-                cache_root.mkdir(parents=True, exist_ok=True)
-                cached = cache_root / f'{key}.db'
-                if cached.is_file() and cached.stat().st_size == st.st_size:
-                    for suffix in ('-wal', '-shm', '-journal'):
-                        Path(str(cached) + suffix).unlink(missing_ok=True)
-                    return cached
-                tmp_copy = cache_root / f'{key}.tmp.{os.getpid()}'
-                shutil.copy2(source_db, tmp_copy)
-                os.replace(tmp_copy, cached)
-                return cached
-            except OSError:
-                continue
+        cache_root = Path(tempfile.gettempdir()) / 'motus_rtabmap_loc_cache'
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cached = cache_root / f'{key}.db'
+        if cached.is_file() and cached.stat().st_size == st.st_size:
+            for suffix in ('-wal', '-shm', '-journal'):
+                Path(str(cached) + suffix).unlink(missing_ok=True)
+            return cached
+        # Keep at most 2 cached DBs total (evict oldest entries before copying a new one).
+        existing = sorted(
+            (p for p in cache_root.glob('*.db') if p != cached),
+            key=lambda p: p.stat().st_mtime_ns,
+        )
+        while len(existing) >= 2:
+            old = existing.pop(0)
+            for suffix in ('', '-wal', '-shm', '-journal'):
+                Path(str(old) + suffix).unlink(missing_ok=True)
+        tmp_copy = cache_root / f'{key}.tmp.{os.getpid()}'
+        shutil.copy2(source_db, tmp_copy)
+        os.replace(tmp_copy, cached)
+        return cached
     except OSError:
         pass
     fallback = tmpdir / '0.db'
@@ -424,6 +430,8 @@ class RtabmapNativeLocalizer:
         """Feed one paired scan (+ optional RGB JPEG) and odometry sample to RTAB-Map."""
         if not self.is_alive():
             return False
+        if self._has_rgb and not rgb_bytes:
+            return False
         now = time.monotonic()
         min_interval = _SEARCH_SEND_INTERVAL_S if searching else _MIN_SEND_INTERVAL_S
         with self._lock:
@@ -615,7 +623,9 @@ class RtabmapNativeLocalizer:
         loop_id = int(getattr(msg, 'loop_closure_id', 0) or 0)
         prox_id = int(getattr(msg, 'proximity_detection_id', 0) or 0)
         stats = dict(zip(getattr(msg, 'stats_keys', []), getattr(msg, 'stats_values', [])))
-        inliers = int(stats.get('Loop/Visual_inliers/', stats.get('Proximity/Visual_inliers/', 0)) or 0)
+        loop_inliers = int(float(stats.get('Loop/Visual_inliers/') or 0))
+        prox_inliers = int(float(stats.get('Proximity/Visual_inliers/') or 0))
+        inliers = loop_inliers if (loop_id > 0 and loop_inliers > 0) else max(loop_inliers, prox_inliers)
         diag = {
             'backend': 'rtabmap_native',
             'loop_closure_id': loop_id,
