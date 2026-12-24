@@ -226,6 +226,17 @@ class TestBuildNarrationMessages(unittest.TestCase):
     def test_no_last_report_line_when_empty(self):
         self.assertNotIn('不要重复你上次', self._build('ctx')[1]['content'])
 
+    def test_error_marker_rule_separates_final_failure_from_ongoing_attempts(self):
+        """标记的判断标准是用户听完的感受，不是过程中有没有报过错：尝试中的
+        一次失败、后面还在继续，不加标记；只有确定做不成才加。两个例子都要在，
+        模型照着例子判断比照着抽象规则判断准。"""
+        body = self._build('ctx')[1]['content']
+        self.assertIn('出过错不等于要加标记', body)
+        self.assertIn('不加标记。例：「第一家店关门了，正在看附近还有哪几家开着」', body)
+        self.assertIn('例：「联网查天气失败了，现在查不了」', body)
+        # 规则里不能只剩「失败」就加：那会把「关门了，换一家」也标成报错。
+        self.assertNotIn('工具报错、查不到、设备或网络出了', body)
+
 
 class TestFeedbackMessage(unittest.TestCase):
     def test_shape(self):
@@ -829,11 +840,18 @@ class TestReportProgress(_Fixture):
     def test_failure_report_carries_the_error_flag(self):
         """播报在说「做不成了」时带 error，绑定的播报卡（perception tts）再随
         on_speaking 交给表情 / 灯光卡；标记本身不能念出来。"""
-        self._stub('[ERROR] 导航到前台失败了，路被挡住，换条路线再试')
+        self._stub('[ERROR] 联网查天气失败了，现在查不了')
         self._run()
-        self.assertEqual(self.fired[0][1], {'text': '导航到前台失败了，路被挡住，换条路线再试',
+        self.assertEqual(self.fired[0][1], {'text': '联网查天气失败了，现在查不了',
                                             'error': True})
-        self.assertEqual(ell._last_report_text_global, '导航到前台失败了，路被挡住，换条路线再试')
+        self.assertEqual(ell._last_report_text_global, '联网查天气失败了，现在查不了')
+
+    def test_report_that_keeps_going_carries_no_error_flag(self):
+        """尝试中的一次失败、后面还在继续，是进展：不加标记，也就不带 error。
+        报错表情只在这一步确定做不成、要明确告诉用户的时候才出现。"""
+        self._stub('第一家店关门了，正在看附近还有哪几家开着')
+        self._run()
+        self.assertEqual(self.fired[0][1], {'text': '第一家店关门了，正在看附近还有哪几家开着'})
 
     def test_split_narration_error(self):
         self.assertEqual(ell._split_narration_error('[error]查不到'), ('查不到', True))

@@ -102,6 +102,16 @@ def test_speak_lists_the_error_flag():
     assert "error" in schema["x-action-params"]["speak"]["params"]
 
 
+def test_speak_error_flag_description_excludes_ongoing_attempts():
+    """The LLM sets `error` from this description. A failed attempt that is being
+    retried or worked around is progress, not a failure the user has to be told
+    about, so the description must say to leave the flag false while that goes on."""
+    description = tts.TOOLS[0]["inputSchema"]["properties"]["error"]["description"]
+    assert "could not be done" in description
+    assert "still going" in description
+    assert "retried or worked around" in description
+
+
 class _Node:
     state = "running"
 

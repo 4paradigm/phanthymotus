@@ -283,9 +283,11 @@ TOOLS = [
                 "error": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Optional, action=speak. Set true when this sentence tells the "
-                                   "user that something failed: a lookup returned nothing, the "
-                                   "network or a device is down, a request could not be done. "
+                    "description": "Optional, action=speak. Set true only when this sentence tells "
+                                   "the user that something could not be done: it was tried and "
+                                   "the result is final, or the network or a device is down. Leave "
+                                   "it false while the task is still going, including after a "
+                                   "failed attempt that is being retried or worked around. "
                                    "Does not change how the text is spoken"
                 },
                 # vits2-zh-en only; every other engine ignores it. A plain string,
