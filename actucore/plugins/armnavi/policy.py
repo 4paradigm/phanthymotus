@@ -1440,15 +1440,39 @@ def _tapered_linear_speed(pos_err: float, max_speed: float, config: Config) -> f
     return max(min(config.min_linear_speed_m_s, max_speed), max_speed * frac)
 
 
+def _lowest_tool_z(tcp_pose: tuple[float, ...], profile: EEFProfile) -> float:
+    """Estimate the lowest world-Z point of the hand/gripper (palm center, lower
+    envelope edge, and extended fingertips) so table-edge clearance checks protect
+    the actual fingertips rather than only the wrist or palm center."""
+    z_tcp = float(tcp_pose[2])
+    R_tcp = quat_to_matrix(tcp_pose[3:7])
+    z_axis_z = float(R_tcp[2, 2])
+    tip_z = z_tcp + z_axis_z * max(0.0, float(profile.finger_length_m))
+    # Lower edge of palm/pinky sits ~envelope_radius below TCP when palm is horizontal
+    palm_lower_z = z_tcp - max(0.0, float(profile.envelope_radius_m))
+    tip_lower_z = tip_z - 0.5 * max(0.0, float(profile.envelope_radius_m))
+    return min(z_tcp, tip_z, palm_lower_z, tip_lower_z)
+
+
 def _pose_reached(
     live_tcp: tuple[float, ...],
     goal_tcp: tuple[float, ...],
     profile: EEFProfile,
     config: Config,
+    *,
+    mode: str = "",
+    stuck_for_s: float = 0.0,
 ) -> tuple[bool, float, float]:
     pos_err, rot_err = pose_distance(live_tcp, goal_tcp)
-    rot_ok = (profile.orientation_mode == "position_only") or (rot_err <= config.rot_tolerance_rad)
-    return (pos_err <= config.pos_tolerance_m and rot_ok), pos_err, rot_err
+    # Normal arrival uses the crisp `config.pos_tolerance_m` (15 mm) so full insert depth
+    # is achieved whenever the arm can reach it. If close-range `align_and_insert` stalls
+    # for >= 1.2 s under humanoid gravity droop while already within 22 mm / 6.9 deg,
+    # accept arrival cleanly instead of timing out at 5 s and skipping `grasp`.
+    droop_settled = mode == MODE_ALIGN_INSERT and stuck_for_s >= 1.2
+    pos_tol = max(config.pos_tolerance_m, 0.022) if droop_settled else config.pos_tolerance_m
+    rot_tol = max(config.rot_tolerance_rad, 0.12) if droop_settled else config.rot_tolerance_rad
+    rot_ok = (profile.orientation_mode == "position_only") or (rot_err <= rot_tol)
+    return (pos_err <= pos_tol and rot_ok), pos_err, rot_err
 
 
 def _drive_toward_goal(
@@ -1494,7 +1518,14 @@ def _drive_toward_goal(
             target_pos_base=target_pos_base,
         )
 
-    reached, pos_err, rot_err = _pose_reached(live_tcp, goal_tcp, state.profile, config)
+    reached, pos_err, rot_err = _pose_reached(
+        live_tcp,
+        goal_tcp,
+        state.profile,
+        config,
+        mode=state.mode,
+        stuck_for_s=state.stuck_for_s,
+    )
     if reached and allow_arrival:
         state.settled_for_s += dt
         if state.settled_for_s >= config.settle_s:
@@ -1995,12 +2026,26 @@ def step(
                         base_tcp[2] + float(lateral[2]),
                         *base_tcp[3:7],
                     )
-            state.goal_tcp_pose = compute_insert_tcp_pose(
+            goal_ins = compute_insert_tcp_pose(
                 base_tcp,
                 insert_depth_m=state.insert_depth_m,
                 offset_tcp=state.insert_offset_tcp,
                 rot_tcp=state.insert_rot_tcp,
             )
+            # For horizontal/side approaches (`approach_mode != 'top_down'`), keep the
+            # axial insertion level (`dz >= 0`) instead of plunging downward along the
+            # 10 deg approach tilt into the tabletop, and ensure the lowest fingertip/pinky
+            # stays cleanly above the detected tabletop throughout insertion.
+            if state.profile.approach_mode != "top_down":
+                ins_z = max(float(goal_ins[2]), float(base_tcp[2]))
+                if scene is not None and scene.table is not None:
+                    probe_ins = (goal_ins[0], goal_ins[1], ins_z, *goal_ins[3:7])
+                    low_z = _lowest_tool_z(probe_ins, state.profile)
+                    min_low_z = scene.table.z_m + config.table_margin_m + 0.025
+                    if low_z < min_low_z:
+                        ins_z = min(config.workspace_upper[2] - 0.03, ins_z + (min_low_z - low_z))
+                goal_ins = (goal_ins[0], goal_ins[1], ins_z, *goal_ins[3:7])
+            state.goal_tcp_pose = goal_ins
         return _drive_toward_goal(
             state=state,
             live_tcp=live_tcp,
@@ -2494,20 +2539,21 @@ def step(
             ):
                 side_sign = 1.0 if sh[1] >= 0.0 else -1.0
                 # Keep both the wrist AND extended fingertips strictly behind the
-                # depth-measured table front edge while rising below tabletop height.
+                # physical table front edge while rising (extra +6 cm absorbs 5th-percentile
+                # depth edge inset and head-camera pitch bias so fingertips never hook the edge).
                 tcp_dist = math.sqrt(
                     state.profile.tcp_offset[0] ** 2
                     + state.profile.tcp_offset[1] ** 2
                     + state.profile.tcp_offset[2] ** 2
                 )
-                tool_fwd_clear = min(0.24, max(0.10, tcp_dist + max(0.0, state.profile.finger_length_m) + 0.02))
+                tool_fwd_clear = min(0.28, max(0.12, tcp_dist + max(0.0, state.profile.finger_length_m) + 0.06))
                 max_safe_x = min(approach_flange[0], tbl.front_x_m - tool_fwd_clear)
                 # Lift naturally forward-and-up in front of the shoulder (bending the elbow
                 # forward rather than swinging 30 cm sideways near the straight-down singularity,
                 # which jammed left_elbow_pitch at +13.3 deg hyper-extension on Tianyi 2.0).
                 # When standing very close to a table (`max_safe_x < sh[0] + 0.16`), pull
                 # `lift_x` back down to `sh[0] + 0.06` so long fingertips clear `front_x`.
-                min_lift_x = min(sh[0] + 0.16, max(sh[0] + 0.06, max_safe_x))
+                min_lift_x = min(sh[0] + 0.16, max(sh[0] + 0.04, max_safe_x))
                 lift_x = max(min_lift_x, min(max_safe_x, sh[0] + 0.32 * max_reach))
                 lift_y = sh[1] + side_sign * (0.12 * max_reach)
                 # Rise just high enough to clear the measured tabletop edge safely,
@@ -2523,12 +2569,14 @@ def step(
                 lift_z = min(config.workspace_upper[2] - 0.05, min_clear_z)
                 # Gradually blend wrist orientation during the initial table-clearance rise
                 # instead of forcing 100% of the final side-grasp twist close to the chest.
-                lift_quat = slerp(live_flange_pose[3:7], approach_flange[3:7], 0.50)
-                # Ensure the TCP (palm/fingertips) also clears the tabletop height before gliding forward
+                lift_quat = slerp(live_flange_pose[3:7], approach_flange[3:7], 0.55)
+                # Ensure the LOWEST physical point of the hand (extended middle fingertip &
+                # lower palm/pinky edge) clears the tabletop by >= +6 cm before gliding forward!
                 probe_tcp = flange_to_tcp((lift_x, lift_y, lift_z, *lift_quat), state.profile.tcp_offset)
-                tcp_min_z = tbl.z_m + config.table_margin_m + 0.05
-                if probe_tcp[2] < tcp_min_z:
-                    lift_z = min(config.workspace_upper[2] - 0.05, lift_z + (tcp_min_z - probe_tcp[2]))
+                low_tool_z = _lowest_tool_z(probe_tcp, state.profile)
+                min_low_z = tbl.z_m + config.table_margin_m + 0.05
+                if low_tool_z < min_low_z:
+                    lift_z = min(config.workspace_upper[2] - 0.05, lift_z + (min_low_z - low_tool_z))
                 # Keep shoulder-to-wrist radius >= 0.45 * max_reach (~0.32 m on 0.72 m arm)
                 # by abducting outward in Y when `lift_x` is pulled close to the chest behind
                 # a near table edge; otherwise a 2-link arm folds past elbow limit (-140 deg)!
@@ -2568,7 +2616,13 @@ def step(
                 state.pre_lift_done = True
 
         if not state.pre_lift_done and state.pre_lift_flange is not None:
-            if live_flange_pose[2] >= state.pre_lift_flange[2] - 0.04:
+            # Never exit pre_lift while ANY fingertip/pinky edge is still below or level
+            # with the tabletop — prevents fingertips from hooking under the table front edge!
+            tips_clear_table = (
+                tbl is None
+                or _lowest_tool_z(live_tcp, state.profile) >= (tbl.z_m + config.table_margin_m + 0.025)
+            )
+            if live_flange_pose[2] >= state.pre_lift_flange[2] - 0.015 and tips_clear_table:
                 state.pre_lift_done = True
                 state.pre_lift_flange = None
                 state.transit_done = True

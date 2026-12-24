@@ -1451,6 +1451,83 @@ def test_table_free_and_far_background_patch_skip_pre_lift_and_clamp_outward_sid
     assert float(d_in[1]) < -0.15
 
 
+def test_pre_lift_fingertip_exit_guard_and_horizontal_insert_with_22mm_tolerance():
+    """1. `pre_lift` must NOT exit while the lowest extended fingertip is still below the table.
+    2. Horizontal `align_and_insert` must not plunge downward along approach tilt into the tabletop.
+    3. `align_and_insert` arrives cleanly at 16 mm (<= 22 mm) instead of stalling for 5 s."""
+    prof = prof_mod.parse_profile({
+        "schema": prof_mod.SCHEMA,
+        "name": "inspire_cad_l",
+        "tcp_offset": [0.058, 0.0, -0.125, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.17,
+        "standoff_m": 0.12,
+        "insert_depth_m": 0.138,
+        "finger_length_m": 0.075,
+        "envelope_radius_m": 0.045,
+    })
+    cfg = policy_mod.Config(
+        min_table_z_m=-0.90,
+        table_z_floor_unconfigured=True,
+        auto_table_avoidance=True,
+        require_table_surface=False,
+        workspace_lower=(-0.61, -0.85, -0.90),
+        workspace_upper=(0.75, 0.85, 0.65),
+        arm_workspaces={"arm_l": {"shoulder_origin": (0.0, 0.145, -0.02), "max_reach_m": 0.72}},
+        confirm_hits=1,
+        confirm_window=1,
+        settle_s=0.05,
+    )
+    tbl = scene_mod.TableSurface(z_m=-0.495, front_x_m=0.34, back_x_m=0.88, min_y_m=-0.5, max_y_m=0.5, inliers=400, confidence=0.95)
+    scn = scene_mod.SceneSnapshot(frame="torso_link", table=tbl)
+
+    # 1. pre_lift planned pose must keep lowest fingertip cleanly above table_z
+    st = policy_mod.State(
+        mode=policy_mod.MODE_APPROACH, target="bottle", arm="arm_l", frame="torso_link",
+        profile=prof, tracker=TargetTracker3D(policy_mod.tracker_config_from(cfg)),
+    )
+    obs = Observation3D(position_base=np.array([0.55, 0.24, -0.415]), depth_m=0.65, extent_m=(0.065, 0.16), confidence=0.9)
+    dec = policy_mod.step(
+        candidates_3d=[obs], live_flange_pose=(0.02, 0.21, -0.66, 0.0, 0.0, 0.0, 1.0),
+        has_extrinsics=True, config=cfg, state=st, dt=0.066, scene=scn,
+    )
+    assert dec.status == policy_mod.TRANSIT and st.pre_lift_flange is not None
+    pre_tcp = geom_mod.flange_to_tcp(st.pre_lift_flange, prof.tcp_offset)
+    assert policy_mod._lowest_tool_z(pre_tcp, prof) >= tbl.z_m + cfg.table_margin_m + 0.045
+
+    # 2. Horizontal align_and_insert must not plunge below start TCP Z and stays above table
+    q_tilted = geom_mod.build_approach_rotation((math.cos(0.17), 0.0, -math.sin(0.17)), approach_mode="side")
+    start_tcp = (0.43, 0.24, -0.40, *q_tilted)
+    start_flange = geom_mod.tcp_to_flange(start_tcp, prof.tcp_offset)
+    st_ins = policy_mod.State(
+        mode=policy_mod.MODE_ALIGN_INSERT, target="bottle", arm="arm_l", frame="torso_link",
+        profile=prof, insert_depth_m=0.138, refine_visual=False, last_target_base=(0.55, 0.24, -0.415),
+    )
+    dec_ins = policy_mod.step(
+        candidates_3d=[], live_flange_pose=start_flange,
+        has_extrinsics=True, config=cfg, state=st_ins, dt=0.066, scene=scn,
+    )
+    assert dec_ins.flange_pose is not None and st_ins.goal_tcp_pose is not None
+    assert st_ins.goal_tcp_pose[2] >= start_tcp[2] - 1e-6
+    assert policy_mod._lowest_tool_z(st_ins.goal_tcp_pose, prof) >= tbl.z_m + cfg.table_margin_m + 0.02
+
+    # 3. 16 mm residual droop during align_and_insert must settle & arrive cleanly after 1.2 s
+    #    instead of timing out at stuck_timeout_s=5.0 s and skipping `grasp`!
+    g = st_ins.goal_tcp_pose
+    near_tcp = (g[0], g[1] - 0.016, g[2], *g[3:7])
+    near_flange = geom_mod.tcp_to_flange(near_tcp, prof.tcp_offset)
+    dec_arr = None
+    for _ in range(30):  # 30 * 0.066 s ≈ 2.0 s (< 5.0 s stuck timeout)
+        dec_arr = policy_mod.step(
+            candidates_3d=[], live_flange_pose=near_flange,
+            has_extrinsics=True, config=cfg, state=st_ins, dt=0.066, scene=scn,
+        )
+        if dec_arr.status == policy_mod.ARRIVED:
+            break
+    assert dec_arr is not None and dec_arr.status == policy_mod.ARRIVED
+
+
+
 
 
 
