@@ -495,10 +495,35 @@ class SpatialActionSequencePlugin:
 
     # ── ROS 2 Runtime Loop (optional in host unit tests) ─────────────────────
 
+    def _on_skeleton_ros(self, msg) -> None:
+        try:
+            payload = json.loads(msg.data)
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        names: list[str] = []
+        positions: list[float] = []
+        raw_joints = payload.get("joints")
+        if isinstance(raw_joints, list):
+            for entry in raw_joints:
+                if isinstance(entry, dict) and entry.get("name") and entry.get("q") is not None:
+                    names.append(str(entry["name"]))
+                    positions.append(float(entry["q"]))
+        elif isinstance(raw_joints, dict):
+            for k, v in raw_joints.items():
+                if v is not None:
+                    names.append(str(k))
+                    positions.append(float(v))
+        elif isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list):
+            names = [str(n) for n in payload["name"]]
+            positions = [float(p) for p in payload["position"]]
+        if names and len(names) == len(positions):
+            self.update_joint_state(names, positions)
+
     def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict) -> None:
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-        from sensor_msgs.msg import JointState
         from std_msgs.msg import String
 
         node = Node(f"actucore_spatial_{uuid.uuid4().hex[:6]}")
@@ -517,12 +542,7 @@ class SpatialActionSequencePlugin:
         cmd_pub = node.create_publisher(String, self._cmd_topic, best_effort)
         state_pub = node.create_publisher(String, self._state_topic, best_effort)
         subs = [
-            node.create_subscription(
-                JointState,
-                skeleton_topic,
-                lambda msg: self.update_joint_state(list(msg.name), list(msg.position)),
-                best_effort,
-            )
+            node.create_subscription(String, skeleton_topic, self._on_skeleton_ros, best_effort)
         ]
         if eef_topic:
             subs.append(node.create_subscription(String, eef_topic, self._on_eef_ros, best_effort))
