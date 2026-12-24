@@ -1878,3 +1878,49 @@ def test_place_stamps_blocked_zone_and_replans_alternate_corridor_before_timeout
     assert max(p[1] for p in route.path) >= 1.0, (route.blocked_zones, route.path)
     assert s.card._state.blocked_for_s == 0.0
     assert not s.card._state.failed_reason
+
+
+def test_place_in_place_alignment_turn_does_not_stamp_fake_blocked_zone(place_card):
+    """Rotating in place to face a waypoint behind the robot must not count as a blocked passage."""
+    import math
+
+    s = place_card
+    s.grid(places=[{"name": "P2", "x": 3.5, "y": 0.0}])
+    s.depth(distance=3.0)
+    # Robot faces 180 deg away from P2 in completely clear space.
+    s.pose(x=0.0, y=0.0, yaw=math.pi)
+    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P2"})
+    assert res["state"] == "running", res
+    route = s.card._place_route
+    for _ in range(55):
+        s.now[0] += 0.1
+        s.depth(distance=3.0)
+        s.pose(x=0.0, y=0.0, yaw=math.pi)
+        s.card._tick()
+    assert route.blocked_zones == [], f"unexpected fake blocked zones during turn: {route.blocked_zones}"
+    assert route.route_block_s == 0.0
+
+
+def test_place_cross_track_replan_is_non_blocking(place_card):
+    """Moderate 1.5..2.5 m detour refreshes the route in background without hard-braking."""
+    import time as real_time
+
+    s = place_card
+    s.grid(places=[{"name": "P2", "x": 3.5, "y": 0.0}])
+    s.depth(distance=3.0)
+    s.pose(x=0.0, y=0.0, yaw=0.0)
+    res = s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P2"})
+    assert res["state"] == "running", res
+    route = s.card._place_route
+    # Move 1.8 m off-track in open free space.
+    s.now[0] += 0.1
+    s.depth(distance=3.0)
+    s.pose(x=0.5, y=1.8, yaw=0.0)
+    s.card._tick()
+    assert route.recovery == ""
+    assert s.card._last_decision.status != plugin.policy_mod.BLIND
+    deadline = real_time.monotonic() + 2.0
+    while route.replanning and real_time.monotonic() < deadline:
+        real_time.sleep(0.01)
+    assert route.replanning is False
+    assert route.recovery == ""

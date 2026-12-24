@@ -169,6 +169,7 @@ class PlaceRoute:
     route_block_s: float = 0.0
     route_block_anchor: tuple[float, float] | None = None
     blocked_replans: int = 0
+    replanning: bool = False
     local_esdf: LocalEsdf = field(default_factory=LocalEsdf)
 
 
@@ -1300,6 +1301,7 @@ class NaviPlugin:
         except ValueError as error:
             path, reason = None, str(error)
         with self._lock:
+            route.replanning = False
             if self._place_route is not route or self._state.failed_reason:
                 return
             try:
@@ -1309,7 +1311,7 @@ class NaviPlugin:
                 return
             same_spot = (math.hypot(current[0] - pose[0], current[1] - pose[1]) < .05
                          and abs(math.remainder(current[2] - pose[2], 2. * math.pi)) < math.radians(5))
-            route.recovery = "reconnect" if not same_spot else ""
+            route.recovery = "" if (path is not None and escape_target is None) else ("reconnect" if not same_spot else "")
             if path is not None:
                 prev_escape = route.escape_target
                 route.path, route.index, route.replan_failures = path, 1, 0
@@ -1518,12 +1520,20 @@ class NaviPlugin:
                 (x, y), route.path, route.index, lookahead_m,
             )
             if cross_track > 1.5:
-                # Robot detoured substantially off the reference trajectory around a
-                # real obstacle; asynchronously refresh the global reference path.
-                route.recovery = "planning"
-                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                 daemon=True, name="navi_place_replan").start()
-                return wait_for_route("偏离参考轨迹较远，正在重新规划路径")
+                if route.recovery or cross_track > 2.5:
+                    # Post-loss recovery or large jump across a wall: pause briefly
+                    # while refreshing the global reference trajectory.
+                    route.replanning = True
+                    route.recovery = "planning"
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
+                    return wait_for_route("偏离参考轨迹较远，正在重新规划路径")
+                if not route.replanning:
+                    # Moderate local-avoidance detour (1.5..2.5 m): refresh reference
+                    # trajectory in background without hard-braking.
+                    route.replanning = True
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
         was_recovering = bool(route.recovery)
         if was_recovering:
             route.near_goal_best_m = None
@@ -1880,15 +1890,24 @@ class NaviPlugin:
                     or math.hypot(x - route.route_block_anchor[0], y - route.route_block_anchor[1]) >= 0.35):
                 route.route_block_anchor = (x, y)
                 route.route_block_s = 0.0
+            turning_in_place = (
+                not self._state.reactive.front_blocked
+                and decision.values is not None
+                and abs(decision.values[5]) >= max(0.05, self._config.floor_wz)
+                and (decision.status == policy_mod.ALIGNING or abs(yaw_err) > math.radians(45))
+            )
             blocked_tick = (
-                decision.status == policy_mod.AVOIDING
-                or self._state.reactive.front_blocked
-                or not decision.values
-                or decision.values[0] <= 0.02
+                not turning_in_place
+                and (
+                    decision.status == policy_mod.AVOIDING
+                    or self._state.reactive.front_blocked
+                    or not decision.values
+                    or decision.values[0] <= 0.02
+                )
             )
             if blocked_tick:
                 route.route_block_s += max(0.0, dt)
-                if route.route_block_s >= 4.5 and route.blocked_replans < 5:
+                if route.route_block_s >= 4.5 and route.blocked_replans < 5 and not route.replanning:
                     stamp_dist = 0.75
                     pts = decision.place_body_points
                     if pts is not None and len(pts) > 0:
@@ -1912,9 +1931,14 @@ class NaviPlugin:
                         ux, uy = math.cos(yaw), math.sin(yaw)
                     bx = x + stamp_dist * ux
                     by = y + stamp_dist * uy
-                    route.blocked_zones.append((bx, by, 0.85))
-                    if len(route.blocked_zones) > 12:
-                        route.blocked_zones.pop(0)
+                    duplicate = any(
+                        math.hypot(bx - zx, by - zy) < 0.60
+                        for zx, zy, _ in route.blocked_zones
+                    )
+                    if not duplicate:
+                        route.blocked_zones.append((bx, by, 0.85))
+                        if len(route.blocked_zones) > 12:
+                            route.blocked_zones.pop(0)
                     route.blocked_replans += 1
                     route.route_block_s = 0.0
                     route.route_block_anchor = None
@@ -1923,6 +1947,7 @@ class NaviPlugin:
                         "stamping blocked zone #%d and replanning alternate route",
                         bx, by, len(route.blocked_zones),
                     )
+                    route.replanning = True
                     route.recovery = "planning"
                     threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
                                      daemon=True, name="navi_place_replan").start()

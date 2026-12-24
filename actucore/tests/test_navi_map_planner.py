@@ -342,3 +342,33 @@ def test_plan_reference_reroutes_around_dynamic_blocked_zone_and_detects_dead_en
     dead_path, _ = single.plan_reference((1.5, 2.0), (10.5, 2.0), blocked_zones=dead_end_zones)
     assert dead_path[0] == (1.5, 2.0) and dead_path[-1] == (10.5, 2.0)
     assert single.path_enters_blocked_zones(dead_path, dead_end_zones) is True
+
+
+def test_plan_reference_crosses_short_unknown_gap_instead_of_giant_detour():
+    import numpy as np
+
+    # Direct corridor (y=2..4) has a 1.0 m unknown gap at x=6; a much longer
+    # all-free detour loops down to y=12..14. Soft A* should cross the short gap.
+    w, h = 16, 16
+    cells = np.full((h, w), 100, dtype=np.int8)
+    cells[1:5, 1:15] = 0       # direct top corridor
+    cells[1:5, 7:9] = -1       # ~1.0 m unknown depth gap (0.5 m/cell -> 2 cells)
+    cells[1:15, 1:3] = 0       # west connector
+    cells[1:15, 13:15] = 0     # east connector
+    cells[12:15, 1:15] = 0     # long south detour
+    payload = {
+        "schema": "motus.navigation_map/1",
+        "map_id": "gap_map",
+        "frame_id": "map",
+        "segment_id": "seg1",
+        "revision": 1,
+        "width": w,
+        "height": h,
+        "resolution_m": 0.5,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+        "places": [],
+    }
+    grid = NavigationMap(payload, 0.30, 0.05)
+    path, _ = grid.plan_reference((1.0, 1.5), (7.0, 1.5))
+    assert max(p[1] for p in path) < 3.0, f"expected direct corridor across short gap, got {path}"

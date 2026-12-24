@@ -651,3 +651,17 @@ def test_short_term_fusion_applies_cam_imu_time_offset_to_imu_queries(monkeypatc
     monkeypatch.setattr(fusion.imu, 'status', fake_status)
     fusion._expire(2_000_000_000)
     assert seen == [('status', 1_950_000_000)]
+
+
+def test_from_prior_warm_relock_survives_1s_bridge_under_sigma_limit():
+    from plugins.rgbd_odometry_contract import SIGMA_LIMIT_M
+
+    f = InertialFilter.from_prior(
+        1_000_000_000, pose(), [0.25, 0.0, 0.0], [0.0, 0.0, -G],
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+    )
+    for _ in range(100):
+        f.propagate(0.01, [0.0, 0.0, 0.0], [0.0, 0.0, G])
+    cov = np.array(f.camera_pose()['covariance']).reshape(6, 6)
+    sigma_p = float(np.sqrt(max(0.0, np.linalg.eigvalsh(cov[:3, :3]).max())))
+    assert sigma_p < SIGMA_LIMIT_M, f"warm re-lock sigma {sigma_p:.3f}m exceeded {SIGMA_LIMIT_M}m in 1s"

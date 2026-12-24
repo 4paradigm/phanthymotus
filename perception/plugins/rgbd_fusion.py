@@ -177,7 +177,7 @@ class InertialFilter:
         obj.rejection = None
         obj.last_gyro_norm = 0.0
         obj._base_sigma_a, obj._base_sigma_w = cls._parse_noise_profile(noise_profile)
-        obj.P = np.diag([.01**2]*3 + [.15**2]*3 + [.04**2]*3 + [.02**2]*3 + [.2**2]*3)
+        obj.P = np.diag([.008**2]*3 + [.08**2]*3 + [.025**2]*3 + [.015**2]*3 + [.12**2]*3)
         return obj
 
     def propagate(self, dt, gyro, force):

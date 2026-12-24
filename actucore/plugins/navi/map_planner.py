@@ -180,6 +180,38 @@ class NavigationMap:
         self._cells = cells
         self._blocked = cells != 0
         self._edt_sq = _edt_sq(self._blocked, max_radius=max(self._preferred_radius, self._radius))
+        rad = max(1e-3, self._radius)
+        pref = max(rad, self._preferred_radius)
+        pref_sq = pref * pref
+        band = max(1e-6, pref - rad)
+        d = np.sqrt(np.maximum(np.float32(0.0), self._edt_sq))
+        closeness = np.clip((pref - d) / band, 0.0, 1.0)
+        free_cost = np.where(
+            self._edt_sq >= pref_sq,
+            np.float32(1.0),
+            np.where(
+                d < rad,
+                np.float32(2.0) + np.float32(4.0) * (np.float32(1.0) - d / np.float32(rad)),
+                np.float32(1.0) + np.float32(2.0) * closeness * closeness,
+            ),
+        )
+        # Unknown cells within ~0.8 m of mapped free space (and not touching an
+        # occupied wall) represent short depth-mapping gaps inside real corridors
+        # (4.5x) rather than deep unexplored rooms (14.0x).
+        gap_r = max(2, int(round(0.8 / self.resolution)))
+        free_dist_sq = _edt_sq(cells == 0, max_radius=gap_r)
+        occ_adj = _edt_sq(cells >= 50, max_radius=1) <= np.float32(1.0)
+        unk_cost = np.where(
+            (free_dist_sq <= np.float32(gap_r * gap_r)) & (~occ_adj),
+            np.float32(4.5),
+            np.float32(14.0),
+        )
+        soft_cost = np.where(
+            cells >= 50,
+            np.float32(80.0),
+            np.where(cells < 0, unk_cost, free_cost),
+        )
+        self._soft_base_cost = soft_cost.astype(np.float32, copy=False).ravel().tolist()
         places = payload.get("places")
         if not isinstance(places, list):
             raise ValueError("invalid navigation map places")
@@ -787,23 +819,26 @@ class NavigationMap:
         sy = min(self.height - 1, max(0, int(math.floor(a[1]))))
         gx = min(self.width - 1, max(0, int(math.floor(b[0]))))
         gy = min(self.height - 1, max(0, int(math.floor(b[1]))))
-        source = (sx, sy)
-        target = (gx, gy)
+        w = self.width
+        h = self.height
+        size = w * h
+        source = sy * w + sx
+        target = gy * w + gx
         if source == target:
             return [tuple(start), tuple(goal)]
 
         blocked_mask = None
         if blocked_zones:
-            mask = np.zeros((self.height, self.width), dtype=bool)
+            mask = np.zeros((h, w), dtype=bool)
             for bx, by, radius_m in blocked_zones:
                 if radius_m <= 0:
                     continue
                 gx_z, gy_z = self._grid((bx, by))
                 r_cells = radius_m / self.resolution
                 x0 = max(0, int(math.floor(gx_z - r_cells)))
-                x1 = min(self.width, int(math.ceil(gx_z + r_cells)) + 1)
+                x1 = min(w, int(math.ceil(gx_z + r_cells)) + 1)
                 y0 = max(0, int(math.floor(gy_z - r_cells)))
-                y1 = min(self.height, int(math.ceil(gy_z + r_cells)) + 1)
+                y1 = min(h, int(math.ceil(gy_z + r_cells)) + 1)
                 if x0 >= x1 or y0 >= y1:
                     continue
                 xs = (np.arange(x0, x1, dtype=np.float64) + 0.5) - gx_z
@@ -814,9 +849,9 @@ class NavigationMap:
                 keep_r = 0.32 / self.resolution
                 for px_g, py_g in (a, b):
                     x0 = max(0, int(math.floor(px_g - keep_r)))
-                    x1 = min(self.width, int(math.ceil(px_g + keep_r)) + 1)
+                    x1 = min(w, int(math.ceil(px_g + keep_r)) + 1)
                     y0 = max(0, int(math.floor(py_g - keep_r)))
-                    y1 = min(self.height, int(math.ceil(py_g + keep_r)) + 1)
+                    y1 = min(h, int(math.ceil(py_g + keep_r)) + 1)
                     if x0 >= x1 or y0 >= y1:
                         continue
                     xs = (np.arange(x0, x1, dtype=np.float64) + 0.5) - px_g
@@ -825,60 +860,47 @@ class NavigationMap:
                 if mask.any():
                     blocked_mask = mask
 
-        cells = self._cells
-        edt = self._edt_sq
-        rad = max(1e-3, self._radius)
-        pref = max(rad, self._preferred_radius)
-        rad_sq = rad * rad
-        pref_sq = pref * pref
-        band = max(1e-6, pref - rad)
+        if blocked_mask is not None:
+            cost_grid = list(self._soft_base_cost)
+            for idx in np.flatnonzero(blocked_mask.ravel()).tolist():
+                cost_grid[idx] = 500.0
+        else:
+            cost_grid = self._soft_base_cost
 
-        def cell_penalty(x, y):
-            if blocked_mask is not None and blocked_mask[y, x]:
-                return 500.0
-            v = int(cells[y, x])
-            if v >= 50:
-                return 80.0
-            if v < 0:
-                return 12.0
-            d2 = float(edt[y, x])
-            if d2 >= pref_sq:
-                return 1.0
-            d = math.sqrt(max(0.0, d2))
-            if d < rad:
-                return 2.0 + 4.0 * (1.0 - d / rad)
-            closeness = max(0.0, min(1.0, (pref - d) / band))
-            return 1.0 + 2.0 * closeness * closeness
-
-        costs = {source: 0.0}
-        parents = {}
+        costs = [math.inf] * size
+        parents = [-1] * size
+        costs[source] = 0.0
+        sqrt2 = math.sqrt(2.0)
+        diag_delta = sqrt2 - 1.0
         queue = [(math.hypot(gx - sx, gy - sy), 0.0, source)]
-        max_expansions = min(self.width * self.height, 250_000)
+        max_expansions = min(size, 250_000)
         expanded = 0
         found = False
+        heappop = heapq.heappop
+        heappush = heapq.heappush
         while queue and expanded < max_expansions:
-            _, cost, node = heapq.heappop(queue)
+            _, cost, node = heappop(queue)
             if node == target:
                 found = True
                 break
             if cost != costs[node]:
                 continue
             expanded += 1
-            x, y = node
+            y, x = divmod(node, w)
             for dx, dy in _STEPS:
-                nx, ny = x + dx, y + dy
-                if not (0 <= nx < self.width and 0 <= ny < self.height):
-                    continue
-                nxt = (nx, ny)
-                step = (math.sqrt(2) if dx and dy else 1.0) * cell_penalty(nx, ny)
-                new_cost = cost + step
-                if new_cost >= costs.get(nxt, math.inf):
-                    continue
-                costs[nxt] = new_cost
-                parents[nxt] = node
-                hx, hy = abs(nx - gx), abs(ny - gy)
-                heuristic = max(hx, hy) + (math.sqrt(2) - 1.0) * min(hx, hy)
-                heapq.heappush(queue, (new_cost + heuristic, new_cost, nxt))
+                nx = x + dx
+                ny = y + dy
+                if 0 <= nx < w and 0 <= ny < h:
+                    nxt = ny * w + nx
+                    step = (sqrt2 if (dx and dy) else 1.0) * cost_grid[nxt]
+                    new_cost = cost + step
+                    if new_cost < costs[nxt]:
+                        costs[nxt] = new_cost
+                        parents[nxt] = node
+                        hx = nx - gx if nx >= gx else gx - nx
+                        hy = ny - gy if ny >= gy else gy - ny
+                        heuristic = (hx if hx >= hy else hy) + diag_delta * (hy if hx >= hy else hx)
+                        heappush(queue, (new_cost + heuristic, new_cost, nxt))
 
         if not found:
             return [tuple(start), tuple(goal)]
@@ -886,7 +908,9 @@ class NavigationMap:
         while nodes[-1] != source:
             nodes.append(parents[nodes[-1]])
         nodes.reverse()
-        world_pts = [tuple(start)] + [self._world((nx + .5, ny + .5)) for nx, ny in nodes[1:-1]] + [tuple(goal)]
+        world_pts = [tuple(start)] + [
+            self._world(((n % w) + .5, (n // w) + .5)) for n in nodes[1:-1]
+        ] + [tuple(goal)]
         return self._simplify_polyline(world_pts, max(0.15, 1.5 * self.resolution))
 
     @staticmethod

@@ -205,8 +205,8 @@ class LocalEsdf:
         prev_vx: float = 0.0,
         prev_wz: float = 0.0,
         dt: float = 0.12,
-        horizon_steps: int = 12,
-        n_samples: int = 192,
+        horizon_steps: int = 10,
+        n_samples: int = 96,
         temperature: float = 0.45,
     ) -> tuple[float, float] | None:
         """Vectorized Model Predictive Path Integral (MPPI) local controller over the rolling ESDF.
