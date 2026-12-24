@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from plugins.control_stream import message as ctrl_msg
+from plugins.control_stream import negotiate as ctrl_negotiate
 from .collision import CollisionChecker
 from .frames import FrameRegistry
 from .kinematics import KinematicTree, matrix_to_quat_xyzw
@@ -49,12 +50,12 @@ class SpatialActionSequencePlugin:
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._cmd_pub = None
-        self._state_pub = None
         self._subs: list[Any] = []
         self._seq = 0
+        self._error: str | None = None
+        self._eef_reject_count: int = 0
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
-        self._state_topic = str(self._cfg.get("state_topic") or "/actucore/spatial_action_sequence/state")
         self._control_hz = float(self._cfg.get("control_hz") or 50.0)
         self._assist_scope = str(self._cfg.get("assist_scope") or "upper_body")
         self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.35)
@@ -97,13 +98,22 @@ class SpatialActionSequencePlugin:
                 frame_enum=self._frames.list_names(),
                 custom_frame_enum=self._frames.custom_names(),
                 cmd_topic=self._cmd_topic,
-                state_topic=self._state_topic,
             )
         ]
 
     # ── Model initialization (also callable directly in offline tests) ───────
 
     def load_model(self, urdf_xml: str, descriptor: dict[str, Any]) -> None:
+        if isinstance(descriptor, dict) and descriptor:
+            dof = int(descriptor.get("dof") or len(descriptor.get("joint_names") or ()))
+            caps = {
+                "control_mode": "joint_position",
+                "action_dim": dof,
+                "control_hz": self._control_hz,
+            }
+            problems = ctrl_negotiate.check(caps, descriptor, label="spatial_action_sequence")
+            if problems:
+                raise ValueError("; ".join(problems))
         tree = KinematicTree(urdf_xml, descriptor, tcp_offsets=self._cfg.get("tcp_offsets"))
         desc_floor = descriptor.get("floor_z_m") if isinstance(descriptor, dict) else None
         collision = CollisionChecker(
@@ -145,12 +155,27 @@ class SpatialActionSequencePlugin:
         now_mono: float | None = None,
         stamp_ms: int | None = None,
     ) -> None:
-        """Ingest latest full-body joint state (splits into q_meas and q_obs)."""
-        q_map = {str(n): float(p) for n, p in zip(names, positions)}
+        """Ingest latest full-body joint state (fail-closed on NaN/Inf or incomplete actuated joints)."""
+        if not names or len(names) != len(positions):
+            return
+        q_map: dict[str, float] = {}
+        for n, p in zip(names, positions):
+            if isinstance(p, bool) or not isinstance(p, (int, float)):
+                return
+            pf = float(p)
+            if not math.isfinite(pf):
+                return
+            q_map[str(n)] = pf
+        valid_stamp: int | None = None
+        if stamp_ms is not None and not isinstance(stamp_ms, bool):
+            try:
+                sf = float(stamp_ms)
+                if math.isfinite(sf) and sf > 0:
+                    valid_stamp = int(sf)
+            except (TypeError, ValueError):
+                valid_stamp = None
         with self._lock:
             self._q_obs = q_map
-            self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
-            self._last_joint_stamp_ms = int(stamp_ms) if stamp_ms is not None else int(time.time() * 1000)
             if self._tree is not None:
                 q_arr = np.zeros(self._tree.dof, dtype=float)
                 all_present = True
@@ -159,8 +184,13 @@ class SpatialActionSequencePlugin:
                         q_arr[i] = q_map[jn]
                     else:
                         all_present = False
-                if all_present:
+                if all_present and np.all(np.isfinite(q_arr)):
                     self._q_meas = q_arr
+                    self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
+                    self._last_joint_stamp_ms = valid_stamp
+            else:
+                self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
+                self._last_joint_stamp_ms = valid_stamp
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
@@ -204,7 +234,7 @@ class SpatialActionSequencePlugin:
                 topic_in.append({"format": "sensor/skeleton", "topic": self._bound_skeleton_topic})
             if self._bound_eef_topic:
                 topic_in.append({"format": "control/eef", "topic": self._bound_eef_topic})
-            return {
+            out = {
                 "ok": True,
                 "running": self._running,
                 "control_hz": self._control_hz,
@@ -212,6 +242,8 @@ class SpatialActionSequencePlugin:
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
                 "workspace_z_min_m": self._eff_workspace_z_min_m,
+                "floor_guard_active": self._collision.floor_z_m is not None if self._collision is not None else False,
+                "com_guard_active": self._tree.support_radius_m is not None if self._tree is not None else False,
                 "self_collision_check": self._eff_self_collision_check,
                 "collision_margin_m": self._eff_collision_margin_m,
                 "urdf_topic": self._eff_urdf_topic_override or self._downstream_descriptor.get("urdf_topic", ""),
@@ -220,11 +252,15 @@ class SpatialActionSequencePlugin:
                 "parts": list(self._tree.parts.keys()) if self._tree is not None else [],
                 "frames": self._frames.list_names(),
                 "cmd_topic": self._cmd_topic,
-                "state_topic": self._state_topic,
             }
+            if self._error:
+                out["error"] = self._error
+            return out
 
     def _handle_config(self, args: dict) -> dict:
-        unknown = [k for k in args if k != "action" and k not in _ALL_CONFIG_KEYS]
+        # Ignore framework-injected metadata keys (e.g. canvas instance_id)
+        _META_KEYS = {"action", "instance_id", "card_id"}
+        unknown = [k for k in args if k not in _META_KEYS and k not in _ALL_CONFIG_KEYS]
         if unknown:
             return {"ok": False, "error": f"unknown config keys: {unknown}"}
 
@@ -238,19 +274,27 @@ class SpatialActionSequencePlugin:
                     return {"ok": False, "error": f"invalid assist_scope {val!r}"}
                 parsed_hot["assist_scope"] = val
             if "following_error_rad" in args:
-                v = float(args["following_error_rad"])
-                if not math.isfinite(v) or v <= 0.0:
-                    return {"ok": False, "error": "following_error_rad must be positive finite"}
+                raw_v = args["following_error_rad"]
+                if isinstance(raw_v, bool):
+                    return {"ok": False, "error": "following_error_rad must be a number, not bool"}
+                v = float(raw_v)
+                if not math.isfinite(v) or v <= 0.0 or v > 2.0:
+                    return {"ok": False, "error": "following_error_rad must be in (0, 2.0]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
-                v = float(args["following_error_m"])
-                if not math.isfinite(v) or v <= 0.0:
-                    return {"ok": False, "error": "following_error_m must be positive finite"}
+                raw_v = args["following_error_m"]
+                if isinstance(raw_v, bool):
+                    return {"ok": False, "error": "following_error_m must be a number, not bool"}
+                v = float(raw_v)
+                if not math.isfinite(v) or v <= 0.0 or v > 0.5:
+                    return {"ok": False, "error": "following_error_m must be in (0, 0.5]"}
                 parsed_hot["following_error_m"] = v
             if "workspace_z_min_m" in args:
                 raw_z = args["workspace_z_min_m"]
                 if raw_z is None or raw_z == "":
                     parsed_restart["workspace_z_min_m"] = None
+                elif isinstance(raw_z, bool):
+                    return {"ok": False, "error": "workspace_z_min_m must be finite number or null"}
                 else:
                     v = float(raw_z)
                     if not math.isfinite(v):
@@ -265,9 +309,12 @@ class SpatialActionSequencePlugin:
                 else:
                     return {"ok": False, "error": "self_collision_check must be boolean"}
             if "collision_margin_m" in args:
-                v = float(args["collision_margin_m"])
-                if not math.isfinite(v) or v < 0.0:
-                    return {"ok": False, "error": "collision_margin_m must be >= 0"}
+                raw_m = args["collision_margin_m"]
+                if isinstance(raw_m, bool):
+                    return {"ok": False, "error": "collision_margin_m must be a number, not bool"}
+                v = float(raw_m)
+                if not math.isfinite(v) or v < 0.0 or v > 0.5:
+                    return {"ok": False, "error": "collision_margin_m must be in [0, 0.5]"}
                 parsed_restart["collision_margin_m"] = v
             if "urdf_topic" in args:
                 t = str(args["urdf_topic"] or "").strip()
@@ -343,6 +390,10 @@ class SpatialActionSequencePlugin:
         if eef_topic and not _is_abs_topic(eef_topic):
             return {"ok": False, "error": f"invalid control/eef topic {eef_topic!r}; must be absolute ROS topic"}
 
+        # Idempotent restart: cleanly tear down any previous ROS node/worker before re-binding
+        if self._running or self._node is not None or self._worker is not None:
+            self._handle_stop()
+
         # Clear session-scoped external frames on fresh start (fail-closed)
         self._frames.clear()
 
@@ -359,12 +410,15 @@ class SpatialActionSequencePlugin:
 
         with self._lock:
             self._running = True
+            self._error = None
             self._bound_skeleton_topic = skeleton_topic
             self._bound_eef_topic = eef_topic
             self._stop_ev.clear()
-        if self._executor is not None and self._worker is None:
-            self._worker = threading.Thread(target=self._control_loop, name="spatial-control-loop", daemon=True)
-            self._worker.start()
+            if self._engine is not None:
+                self._engine.clear_stop_latch()
+            if self._executor is not None and self._worker is None:
+                self._worker = threading.Thread(target=self._control_loop, name="spatial-control-loop", daemon=True)
+                self._worker.start()
 
         return {"ok": True, "running": True, "skeleton_topic": skeleton_topic, "eef_topic": eef_topic or None}
 
@@ -381,7 +435,6 @@ class SpatialActionSequencePlugin:
             node = self._node
             self._node = None
             self._cmd_pub = None
-            self._state_pub = None
             self._subs = []
         if engine is not None:
             engine.stop_motion("all")
@@ -402,8 +455,10 @@ class SpatialActionSequencePlugin:
 
     # ── Spatial Action Handlers ──────────────────────────────────────────────
 
-    def _require_ready(self) -> tuple[KinematicTree, TrajectoryPlanner, MotionEngine, np.ndarray, dict[str, float]]:
+    def _require_ready(self, *, require_running: bool = True) -> tuple[KinematicTree, TrajectoryPlanner, MotionEngine, np.ndarray, dict[str, float]]:
         with self._lock:
+            if require_running and not self._running:
+                raise PlanError("card_not_running", "card is stopped; call start first")
             if self._tree is None or self._planner is None or self._engine is None:
                 raise PlanError("model_not_ready", "URDF model and downstream control_interface not loaded yet; start card first")
             if self._q_meas is None:
@@ -412,7 +467,7 @@ class SpatialActionSequencePlugin:
 
     def _handle_get_state(self) -> dict:
         try:
-            tree, _, _, q_meas, q_obs = self._require_ready()
+            tree, _, _, q_meas, q_obs = self._require_ready(require_running=False)
         except PlanError as exc:
             return exc.to_dict()
         fk = tree.forward_kinematics(q_meas, q_obs)
@@ -441,7 +496,7 @@ class SpatialActionSequencePlugin:
                 "controllable_axes": list(spec.controllable_axes),
                 "joints": joints_info,
             }
-        floor_z = self._collision.infer_floor_z(fk) if self._collision is not None else None
+        floor_z = self._collision.floor_z_m if self._collision is not None else None
         return {
             "ok": True,
             "base_frame": tree.base_frame_info,
@@ -595,30 +650,55 @@ class SpatialActionSequencePlugin:
 
     def _on_skeleton_ros(self, msg) -> None:
         try:
-            payload = json.loads(msg.data)
-        except Exception:
-            return
-        if not isinstance(payload, dict):
-            return
-        names: list[str] = []
-        positions: list[float] = []
-        raw_joints = payload.get("joints")
-        if isinstance(raw_joints, list):
-            for entry in raw_joints:
-                if isinstance(entry, dict) and entry.get("name") and entry.get("q") is not None:
-                    names.append(str(entry["name"]))
-                    positions.append(float(entry["q"]))
-        elif isinstance(raw_joints, dict):
-            for k, v in raw_joints.items():
-                if v is not None:
-                    names.append(str(k))
-                    positions.append(float(v))
-        elif isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list):
-            names = [str(n) for n in payload["name"]]
-            positions = [float(p) for p in payload["position"]]
-        if names and len(names) == len(positions):
-            stamp_ms = payload.get("stamp_ms")
-            self.update_joint_state(names, positions, stamp_ms=int(stamp_ms) if isinstance(stamp_ms, (int, float)) else None)
+            raw = getattr(msg, "data", "")
+            if not isinstance(raw, str) or len(raw) > 65536:
+                return
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                return
+            names: list[str] = []
+            positions: list[float] = []
+            raw_joints = payload.get("joints")
+            if isinstance(raw_joints, list):
+                for entry in raw_joints:
+                    if isinstance(entry, dict) and entry.get("name") and entry.get("q") is not None:
+                        q_val = entry["q"]
+                        if isinstance(q_val, bool) or not isinstance(q_val, (int, float)):
+                            return
+                        qf = float(q_val)
+                        if not math.isfinite(qf):
+                            return
+                        names.append(str(entry["name"]))
+                        positions.append(qf)
+            elif isinstance(raw_joints, dict):
+                for k, v in raw_joints.items():
+                    if v is not None:
+                        if isinstance(v, bool) or not isinstance(v, (int, float)):
+                            return
+                        vf = float(v)
+                        if not math.isfinite(vf):
+                            return
+                        names.append(str(k))
+                        positions.append(vf)
+            elif isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list):
+                if len(payload["name"]) != len(payload["position"]):
+                    return
+                for n, p in zip(payload["name"], payload["position"]):
+                    if isinstance(p, bool) or not isinstance(p, (int, float)):
+                        return
+                    pf = float(p)
+                    if not math.isfinite(pf):
+                        return
+                    names.append(str(n))
+                    positions.append(pf)
+            if names and len(names) == len(positions):
+                stamp_ms = payload.get("stamp_ms")
+                valid_stamp: int | None = None
+                if isinstance(stamp_ms, (int, float)) and not isinstance(stamp_ms, bool) and math.isfinite(float(stamp_ms)):
+                    valid_stamp = int(stamp_ms)
+                self.update_joint_state(names, positions, stamp_ms=valid_stamp)
+        except Exception as exc:
+            log.warning("dropping malformed sensor/skeleton message: %s", exc)
 
     def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict) -> None:
         from rclpy.node import Node
@@ -639,7 +719,6 @@ class SpatialActionSequencePlugin:
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
         cmd_pub = node.create_publisher(String, self._cmd_topic, best_effort)
-        state_pub = node.create_publisher(String, self._state_topic, best_effort)
         subs = [
             node.create_subscription(String, skeleton_topic, self._on_skeleton_ros, best_effort)
         ]
@@ -651,12 +730,13 @@ class SpatialActionSequencePlugin:
             self._urdf_event.clear()
 
             def _on_urdf(msg):
-                if msg.data and self._tree is None:
-                    try:
-                        self.load_model(msg.data, descriptor)
+                try:
+                    data = getattr(msg, "data", "")
+                    if isinstance(data, str) and data and self._tree is None:
+                        self.load_model(data, descriptor)
                         self._urdf_event.set()
-                    except Exception as exc:
-                        log.warning("failed to load URDF from %s: %s", urdf_topic, exc)
+                except Exception as exc:
+                    log.warning("failed to load URDF from %s: %s", urdf_topic, exc)
 
             subs.append(node.create_subscription(String, urdf_topic, _on_urdf, latched))
 
@@ -664,55 +744,79 @@ class SpatialActionSequencePlugin:
         with self._lock:
             self._node = node
             self._cmd_pub = cmd_pub
-            self._state_pub = state_pub
             self._subs = subs
 
     def _on_eef_ros(self, msg) -> None:
         try:
-            payload = json.loads(msg.data)
-        except Exception:
-            return
-        with self._lock:
-            engine = self._engine
-            q_meas = self._q_meas.copy() if self._q_meas is not None else None
-            q_obs = dict(self._q_obs)
-        if engine is not None and q_meas is not None:
-            engine.ingest_eef_message(payload, q_meas, q_obs)
+            raw = getattr(msg, "data", "")
+            if not isinstance(raw, str) or len(raw) > 65536:
+                return
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                return
+            with self._lock:
+                engine = self._engine
+                q_meas = self._q_meas.copy() if self._q_meas is not None else None
+                q_obs = dict(self._q_obs)
+            if engine is not None and q_meas is not None:
+                ok, reason = engine.ingest_eef_message(payload, q_meas, q_obs)
+                if not ok:
+                    self._eef_reject_count += 1
+                    if self._eef_reject_count == 1 or self._eef_reject_count % 50 == 0:
+                        log.warning("control/eef rejected (%d): %s", self._eef_reject_count, reason)
+        except Exception as exc:
+            log.warning("dropping malformed control/eef message: %s", exc)
 
     def _control_loop(self) -> None:
         period = 1.0 / max(10.0, self._control_hz)
-        while not self._stop_ev.wait(period):
+        try:
+            while not self._stop_ev.wait(period):
+                try:
+                    with self._lock:
+                        engine = self._engine
+                        tree = self._tree
+                        q_meas = self._q_meas.copy() if self._q_meas is not None else None
+                        q_obs = dict(self._q_obs)
+                        joint_stamp_ms = self._last_joint_stamp_ms
+                        cmd_pub = self._cmd_pub
+                    if engine is None or tree is None or q_meas is None or cmd_pub is None:
+                        continue
+                    q_cmd, obs_ms = engine.step_tick(period, q_meas, q_obs, joint_obs_stamp_ms=joint_stamp_ms)
+                    if q_cmd is None or obs_ms is None:
+                        continue
+                    if not np.all(np.isfinite(q_cmd)):
+                        raise ValueError("non-finite joint command produced by motion engine")
+                    self._seq += 1
+                    now_ms = int(time.time() * 1000)
+                    ttl = ctrl_negotiate.ttl_ms(self._downstream_descriptor, self._control_hz) if self._downstream_descriptor else max(120, int(period * 1000 * 6))
+                    wire = ctrl_msg.build(
+                        seq=self._seq,
+                        values=q_cmd.tolist(),
+                        mode="joint_position",
+                        dof=tree.dof,
+                        source="mcp__actucore__spatial_action_sequence",
+                        stamp_ms=now_ms,
+                        obs_stamp_ms=obs_ms,
+                        ttl_ms=ttl,
+                    )
+                    from std_msgs.msg import String
+                    out = String()
+                    out.data = json.dumps(wire)
+                    cmd_pub.publish(out)
+                except Exception as exc:
+                    log.error("spatial control loop fault; stopping motion: %s", exc)
+                    with self._lock:
+                        self._error = str(exc)[:300]
+                        self._running = False
+                        self._stop_ev.set()
+                        eng = self._engine
+                    if eng is not None:
+                        eng.stop_motion("all")
+                    break
+        finally:
             with self._lock:
-                engine = self._engine
-                tree = self._tree
-                q_meas = self._q_meas.copy() if self._q_meas is not None else None
-                q_obs = dict(self._q_obs)
-                joint_stamp_ms = self._last_joint_stamp_ms
-                cmd_pub = self._cmd_pub
-            if engine is None or tree is None or q_meas is None or cmd_pub is None:
-                continue
-            q_cmd, obs_ms = engine.step_tick(period, q_meas, q_obs, joint_obs_stamp_ms=joint_stamp_ms)
-            if q_cmd is None or obs_ms is None:
-                continue
-            self._seq += 1
-            now_ms = int(time.time() * 1000)
-            wire = ctrl_msg.build(
-                seq=self._seq,
-                values=q_cmd.tolist(),
-                mode="joint_position",
-                dof=tree.dof,
-                source="mcp__actucore__spatial_action_sequence",
-                stamp_ms=now_ms,
-                obs_stamp_ms=obs_ms,
-                ttl_ms=max(120, int(period * 1000 * 6)),
-            )
-            try:
-                from std_msgs.msg import String
-                out = String()
-                out.data = json.dumps(wire)
-                cmd_pub.publish(out)
-            except Exception:
-                pass
+                if self._worker is threading.current_thread():
+                    self._worker = None
 
     def _on_motion_event(self, event: ActiveActionEvent) -> None:
         threading.Thread(

@@ -11,7 +11,6 @@ def build_tool_schema(
     frame_enum: Iterable[str] = ("base", "relative"),
     custom_frame_enum: Iterable[str] = (),
     cmd_topic: str = "/actucore/spatial_action_sequence/cmd",
-    state_topic: str = "/actucore/spatial_action_sequence/state",
 ) -> dict:
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
@@ -40,7 +39,6 @@ def build_tool_schema(
         ],
         "topic_out": [
             {"topic": cmd_topic, "format": "control/joint"},
-            {"topic": state_topic, "format": "data/json"},
         ],
         "configSchema": {
             "type": "object",
@@ -113,13 +111,11 @@ def build_tool_schema(
                 },
                 "part": {
                     "type": "string",
-                    "enum": parts,
-                    "description": "自动加载可动部件（move 选 all 仅限 frame=relative）",
+                    "description": f"可动部件名（当前：{', '.join(parts)}，完整列表以 get_state().parts 为准；move 选 all 仅限 frame=relative）",
                 },
                 "frame": {
                     "type": "string",
-                    "enum": frames,
-                    "description": "参考系（base / relative / 已注册外部系）",
+                    "description": f"参考系（{', '.join(frames)} 或 set_frame 注册的外部系）",
                 },
                 "motion": {
                     "type": "string",
@@ -167,8 +163,7 @@ def build_tool_schema(
                 },
                 "parent": {
                     "type": "string",
-                    "enum": parents,
-                    "description": "父参考系（默认 base）",
+                    "description": f"父参考系（默认 base，可选：{', '.join(parents)}）",
                 },
                 "translation_m": {
                     "type": "array",
@@ -181,8 +176,7 @@ def build_tool_schema(
                 },
                 "frame_name": {
                     "type": "string",
-                    "enum": removable if removable else ["(none)"],
-                    "description": "要删除的自定义外部参考系名",
+                    "description": f"要删除的自定义外部参考系名（当前：{', '.join(removable) if removable else '无'}）",
                 },
             },
             "x-action-params": {

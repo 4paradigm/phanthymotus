@@ -607,11 +607,17 @@ class KinematicTree:
                 max_r = r
         return max_r
 
-    def _estimate_support_radius_m(self) -> float:
+    def _estimate_support_radius_m(self) -> float | None:
+        """Return driver-declared CoM support polygon radius, or None (never invent a fail-open default)."""
         declared = self.descriptor.get("support_radius_m")
-        if isinstance(declared, (int, float)) and not isinstance(declared, bool) and float(declared) > 0.02:
+        if (
+            isinstance(declared, (int, float))
+            and not isinstance(declared, bool)
+            and math.isfinite(float(declared))
+            and float(declared) > 0.02
+        ):
             return float(declared)
-        return 0.18
+        return None
 
     def _build_subtree_links(self) -> list[tuple[str, ...]]:
         subtrees: list[tuple[str, ...]] = []

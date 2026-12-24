@@ -9,7 +9,20 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 
 执行模型（VLA 策略、导航、抓取策略、locomotion、whole-body control）以**卡片**的形式挂在这里，聚合成一个 MCP HTTP server，由 Agent Core 通过 MCP JSON-RPC 调用。
 
-**当前提供 `vla` 与 `navi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
+**当前提供 `vla`、`navi` 与 `spatial`（`spatial_action_sequence`）卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
+
+## `spatial_action_sequence` 卡片（`PREFIX = "spatial"`）
+
+通用跨构型全身空间控制卡片（`Space → Control`），将三维空间目标、组合轨迹或关节目标转换为 50 Hz `motus.control/1` `joint_position` 流（`control/joint`）：
+
+- **输入与输出**：必选 `sensor/skeleton`（画布显式传入绝对话题，禁止飞线）、可选 `control/eef`（多部件 `tasks` 实时流，强制 `obs_stamp_ms`）；输出 `control/joint`（默认 `/actucore/spatial_action_sequence/cmd`）。启动时调用 `control_stream/negotiate.check` 与下游驱动 `control_interface` 对账。
+- **7 个动作**：`get_state`、`move`（`auto`/`joint`/`linear`/`avoid`）、`movej`、`execute`（`move`/`movej`/`arc`/`spline`/`wait` 及并行编排）、`stop_motion`、`set_frame`、`remove_frame`；同时支持 `interrupt` 钩子。
+- **安全与协同语义**：
+  - `assist_scope`（`local_only` / `upper_body` / `whole_body`）：配置项为安全上限，动作级仅可向下收紧。
+  - **硬约束 QP + 下发前复核**：Task-Space QP 返回可行性状态，不可行或 `evaluate(q_next)` 越界时原地保持。
+  - **显式地面与质心保护**：仅在配置 `workspace_z_min_m` 或驱动描述符声明 `floor_z_m` / `support_radius_m` 时启用，未声明时显式关闭并在 `info()` 标明 `floor_guard_active` / `com_guard_active`。
+  - **接触守护**：严格按配置阈值（`following_error_rad` / `following_error_m`）检查，`stop_on_contact=false` 报 `blocked_by_contact` 并原地重锚，`stop_on_contact=true` 按探测到位返回成功。
+  - **停止锁存**：`stop_motion` / 中断钩子锁存停止状态，阻止上游持续推流自动恢复，直至重新 `start` 或显式离散动作解锁。
 
 ## `vla` 卡片
 

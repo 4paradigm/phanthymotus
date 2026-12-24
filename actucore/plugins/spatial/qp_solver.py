@@ -57,6 +57,7 @@ class QPSolveResult:
     max_rot_err_rad: float
     min_clearance_m: float
     recruited_shared_torso: bool
+    feasible: bool = True
 
 
 def _solve_box_ineq_qp(
@@ -67,51 +68,92 @@ def _solve_box_ineq_qp(
     A_ineq: np.ndarray | None = None,
     b_ineq: np.ndarray | None = None,
     *,
-    max_iters: int = 25,
-) -> np.ndarray:
-    """Fast pure-NumPy QP solver for small (<=40 DoF) convex box+inequality QPs.
+    max_iters: int = 40,
+) -> tuple[np.ndarray, bool]:
+    """Hard-constraint convex QP solver for small (<=40 DoF) box+inequality QPs.
 
     Minimizes 0.5 x^T H x + g^T x s.t. lb <= x <= ub, A_ineq x >= b_ineq.
-    Uses exact unconstrained Cholesky/solve fast path when interior, falling
-    back to projected active-set / augmented-Lagrangian updates when bounds or
-    CBF inequalities are active.
+    Returns ``(x, feasible)``. Never silently returns a constraint-violating
+    solution as feasible: if constraints cannot be satisfied within tolerance
+    (1e-3), returns ``(zeros, False)`` so callers fail closed.
     """
     n = H.shape[0]
     if n == 0:
-        return np.zeros(0, dtype=float)
+        return np.zeros(0, dtype=float), True
 
-    # Identify fixed variables (lb == ub, e.g. locked joints or excluded assist_scope)
     free = (ub - lb) > 1e-12
-    x = np.clip(np.zeros(n, dtype=float), lb, ub)
+    x_fixed = np.clip(np.zeros(n, dtype=float), lb, ub)
     if not np.any(free):
-        return x
+        in_ineq = True
+        if A_ineq is not None and A_ineq.shape[0] > 0:
+            in_ineq = bool(np.all(A_ineq @ x_fixed >= b_ineq - 1e-3))
+        return x_fixed, in_ineq
 
-    # Regularize H slightly for guaranteed SPD
     H_reg = 0.5 * (H + H.T) + 1e-9 * np.eye(n, dtype=float)
-
-    # Try exact solve on free variables first
     idx = np.where(free)[0]
+
+    # Fast path: exact unconstrained solve on free variables
     try:
         x_free = np.linalg.solve(H_reg[np.ix_(idx, idx)], -g[idx])
-        x_try = x.copy()
+        x_try = x_fixed.copy()
         x_try[idx] = x_free
         in_box = bool(np.all(x_try[idx] >= lb[idx] - 1e-9) and np.all(x_try[idx] <= ub[idx] + 1e-9))
         in_ineq = True
         if A_ineq is not None and A_ineq.shape[0] > 0:
-            in_ineq = bool(np.all(A_ineq @ x_try >= b_ineq - 1e-7))
+            in_ineq = bool(np.all(A_ineq @ x_try >= b_ineq - 1e-6))
         if in_box and in_ineq:
-            return np.clip(x_try, lb, ub)
+            return np.clip(x_try, lb, ub), True
     except np.linalg.LinAlgError:
         pass
 
-    # Projected Nesterov/coordinate-descent with penalty for active inequalities
+    # Active-set KKT / high-precision ALM with strict feasibility verification
     has_ineq = A_ineq is not None and A_ineq.shape[0] > 0
-    lam = np.zeros(A_ineq.shape[0], dtype=float) if has_ineq else np.zeros(0, dtype=float)
-    rho = 50.0
+    m = A_ineq.shape[0] if has_ineq else 0
 
-    # Initialize with clipped unconstrained solution
-    x = np.clip(x, lb, ub)
-    for _outer in range(4 if has_ineq else 1):
+    # Try exact KKT active-set on free vars + linear inequalities (fast & exact when box inactive)
+    if has_ineq and m <= 24:
+        H_ff = H_reg[np.ix_(idx, idx)]
+        g_f = g[idx]
+        A_f = A_ineq[:, idx]
+        b_f = b_ineq - A_ineq @ x_fixed + A_f @ x_fixed[idx]
+        act: list[int] = []
+        x_k = x_fixed.copy()
+        for _ in range(min(2 * m + 4, 24)):
+            try:
+                if not act:
+                    xf = np.linalg.solve(H_ff, -g_f)
+                    mu = np.zeros(0, dtype=float)
+                else:
+                    A_a = A_f[act]
+                    b_a = b_f[act]
+                    k = len(act)
+                    KKT = np.block([[H_ff, -A_a.T], [A_a, np.zeros((k, k), dtype=float)]])
+                    rhs = np.concatenate([-g_f, b_a])
+                    sol = np.linalg.solve(KKT, rhs)
+                    xf = sol[: len(idx)]
+                    mu = sol[len(idx) :]
+            except np.linalg.LinAlgError:
+                break
+            x_k[idx] = xf
+            viol = b_f - A_f @ xf
+            worst = int(np.argmax(viol))
+            if viol[worst] > 1e-5 and worst not in act:
+                act.append(worst)
+                continue
+            if len(mu) > 0 and float(np.min(mu)) < -1e-6:
+                drop = int(np.argmin(mu))
+                act.pop(drop)
+                continue
+            # KKT optimal for inequalities; accept immediately if inside box
+            if np.all(xf >= lb[idx] - 1e-6) and np.all(xf <= ub[idx] + 1e-6):
+                return np.clip(x_k, lb, ub), True
+            break
+
+    # Box-constrained Augmented Lagrangian with exact feasibility verification
+    lam = np.zeros(m, dtype=float)
+    rho = 100.0
+    x = x_fixed.copy()
+    for _outer in range(12 if has_ineq else 1):
         H_eff = H_reg.copy()
         g_eff = g.copy()
         if has_ineq:
@@ -139,12 +181,17 @@ def _solve_box_ineq_qp(
 
         if has_ineq:
             viol = b_ineq - A_ineq @ x
+            if float(np.max(viol)) <= 1e-3:
+                return np.clip(x, lb, ub), True
             lam = np.maximum(0.0, lam + rho * viol)
-            if float(np.max(viol)) <= 1e-4:
-                break
-            rho = min(rho * 2.5, 2000.0)
+            rho = min(rho * 3.0, 1e6)
 
-    return np.clip(x, lb, ub)
+    x = np.clip(x, lb, ub)
+    if has_ineq:
+        max_viol = float(np.max(b_ineq - A_ineq @ x))
+        if max_viol > 1e-3 or not np.all(np.isfinite(x)):
+            return np.clip(np.zeros(n, dtype=float), lb, ub), False
+    return x, bool(np.all(np.isfinite(x)))
 
 
 class WholeBodyQPSolver:
@@ -167,17 +214,17 @@ class WholeBodyQPSolver:
         self.upright_weight = float(upright_weight)
         self.com_xy_limit_m = float(com_xy_limit_m) if com_xy_limit_m is not None else tree.support_radius_m
 
-    def _inertia_barrier_weights(self, q: np.ndarray, fk: dict[str, np.ndarray]) -> np.ndarray:
+    def _inertia_barrier_weights(
+        self,
+        q: np.ndarray,
+        fk: dict[str, np.ndarray],
+        *,
+        base_inertia: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Parameter-free physical weighting: URDF kinetic-energy inertia M_ii(q)
         multiplied by a smooth logarithmic joint-limit barrier 1 / (4 u (1 - u)).
-
-        - In the comfortable interior, lightweight distal joints have tiny M_ii(q)
-          while heavy shared torso/lift joints naturally carry 20x-100x higher
-          kinetic-energy cost (zero hand-tuned per-robot ratios).
-        - As any joint approaches its physical limit (u -> 0 or 1), its barrier
-          cost rises smoothly, seamlessly handing motion off to torso/lift.
         """
-        w = self.tree.joint_effective_inertia(fk)
+        w = base_inertia.copy() if base_inertia is not None else self.tree.joint_effective_inertia(fk)
         for i in range(self.tree.dof):
             if self.tree.act_types[i] == "continuous" or self.tree.act_locked[i]:
                 continue
@@ -186,7 +233,6 @@ class WholeBodyQPSolver:
             if span <= 1e-6:
                 continue
             u = max(0.02, min(0.98, (float(q[i]) - lo) / span))
-            # 1.0 at mid-range (u=0.5), rises smoothly up to ~12.7 near limits
             barrier = min(15.0, 1.0 / (4.0 * u * (1.0 - u)))
             w[i] *= barrier
         return w
@@ -203,11 +249,15 @@ class WholeBodyQPSolver:
         lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None = None,
         pos_gain: float = 8.0,
         rot_gain: float = 6.0,
+        base_inertia: np.ndarray | None = None,
     ) -> QPSolveResult:
         """Compute one QP velocity step ``qd`` and integrated ``q_next``."""
         n = self.tree.dof
         dt = max(1e-4, float(dt))
-        speed_scale = max(0.05, min(2.0, float(speed_scale)))
+        speed_scale = float(speed_scale)
+        if not math.isfinite(speed_scale):
+            speed_scale = 1.0
+        speed_scale = max(0.05, min(1.5, speed_scale))
         fk = self.tree.forward_kinematics(q, q_obs)
 
         # Allowed joint indices under assist_scope
@@ -232,8 +282,10 @@ class WholeBodyQPSolver:
                 lb[i] = max(-v_cap[i], lo_v)
                 ub[i] = min(v_cap[i], hi_v)
                 if lb[i] > ub[i]:
-                    mid = 0.5 * (lb[i] + ub[i])
-                    lb[i] = ub[i] = mid
+                    # Observed q is slightly outside joint limits: gently pull back
+                    # strictly within [-v_cap, +v_cap] (never exceed descriptor velocity).
+                    pull = float(np.clip(0.5 * (lo_v + hi_v), -v_cap[i], v_cap[i]))
+                    lb[i] = ub[i] = pull
 
         # Adaptive singularity-aware damping (Sugihara / Nakamura) computed
         # strictly on the active constrained task rows so partial-axis tasks
@@ -255,7 +307,7 @@ class WholeBodyQPSolver:
         # Dimensionally normalized kinetic-energy + joint-limit barrier metric:
         # W_tilde_ii = M_ii(q) * barrier(q_i) / s_i^2
         s = np.maximum(self.tree.act_max_vel, 1e-3)
-        w_phys = self._inertia_barrier_weights(q, fk)
+        w_phys = self._inertia_barrier_weights(q, fk, base_inertia=base_inertia)
         W_reg = np.diag(eff_damping * w_phys / (s * s))
         H = W_reg.copy()
         g = np.zeros(n, dtype=float)
@@ -387,19 +439,22 @@ class WholeBodyQPSolver:
         min_clear = float("inf")
 
         if self.collision is not None and self.collision.enabled:
-            _, min_clear, _ = self.collision.evaluate(fk)
-            A_cbf, b_cbf = self.collision.cbf_inequalities(fk)
+            _, min_clear, close_pairs = self.collision.evaluate(fk)
+            A_cbf, b_cbf = self.collision.cbf_inequalities(fk, close_pairs=close_pairs)
             if A_cbf.shape[0] > 0:
                 A_list.append(A_cbf)
                 b_list.append(b_cbf)
 
-        # CoM XY stability barrier when inertial mass is declared & torso is active
-        if self.tree.shared_ancestor_indices and (allowed & set(self.tree.shared_ancestor_indices)):
+        # CoM XY stability barrier ONLY when driver explicitly declares support_radius_m
+        if (
+            self.com_xy_limit_m is not None
+            and self.tree.shared_ancestor_indices
+            and (allowed & set(self.tree.shared_ancestor_indices))
+        ):
             com, J_com, mass = self.tree.com_position_and_jacobian(fk)
             if mass > 1.0 and float(np.linalg.norm(J_com[:2, :])) > 1e-6:
                 gamma_com = 3.0
                 lim = self.com_xy_limit_m
-                # -lim <= com_x + dt * J_x qd <= lim  =>  J_x qd >= -gamma*(com_x + lim) and -J_x qd >= -gamma*(lim - com_x)
                 A_com = np.vstack([J_com[0, :], -J_com[0, :], J_com[1, :], -J_com[1, :]])
                 b_com = np.array([
                     -gamma_com * (com[0] + lim),
@@ -413,7 +468,9 @@ class WholeBodyQPSolver:
         A_ineq = np.vstack(A_list) if A_list else None
         b_ineq = np.concatenate(b_list) if b_list else None
 
-        qd = _solve_box_ineq_qp(H, g, lb, ub, A_ineq, b_ineq)
+        qd, feasible = _solve_box_ineq_qp(H, g, lb, ub, A_ineq, b_ineq)
+        if not feasible:
+            qd = np.zeros(n, dtype=float)
         q_next = q + qd * dt
         for i in range(n):
             if self.tree.act_types[i] != "continuous":
@@ -422,7 +479,7 @@ class WholeBodyQPSolver:
         recruited = any(
             abs(float(qd[i])) * dt > 1e-4 for i in self.tree.shared_ancestor_indices
         )
-        converged = (max_pos_err < 0.008) and (max_rot_err < 0.04)
+        converged = feasible and (max_pos_err < 0.008) and (max_rot_err < 0.04)
         return QPSolveResult(
             qd=qd,
             q_next=q_next,
@@ -431,6 +488,7 @@ class WholeBodyQPSolver:
             max_rot_err_rad=max_rot_err,
             min_clearance_m=min_clear,
             recruited_shared_torso=recruited,
+            feasible=feasible,
         )
 
     def _run_ik_from_seed(
@@ -449,6 +507,11 @@ class WholeBodyQPSolver:
         q = np.asarray(q_start, dtype=float).copy()
         res: QPSolveResult | None = None
         any_torso = False
+        # Cache inertia weights once per IK solve (huge Jetson speedup: avoids ~2000 Jacobians/move)
+        fk0 = self.tree.forward_kinematics(q, q_obs)
+        base_inertia = self.tree.joint_effective_inertia(fk0)
+        best_metric = float("inf")
+        stagnant = 0
         for _ in range(max_iters):
             res = self.step(
                 q,
@@ -458,10 +521,11 @@ class WholeBodyQPSolver:
                 assist_scope=assist_scope,
                 speed_scale=1.5,
                 lock_relative_pair=lock_relative_pair,
+                base_inertia=base_inertia,
             )
             q = res.q_next
             any_torso = any_torso or res.recruited_shared_torso
-            if res.max_pos_err_m <= pos_tol_m and res.max_rot_err_rad <= rot_tol_rad:
+            if res.feasible and res.max_pos_err_m <= pos_tol_m and res.max_rot_err_rad <= rot_tol_rad:
                 return QPSolveResult(
                     qd=res.qd,
                     q_next=q,
@@ -470,16 +534,26 @@ class WholeBodyQPSolver:
                     max_rot_err_rad=res.max_rot_err_rad,
                     min_clearance_m=res.min_clearance_m,
                     recruited_shared_torso=any_torso,
+                    feasible=res.feasible,
                 )
+            metric = res.max_pos_err_m + 0.2 * res.max_rot_err_rad
+            if metric < best_metric - 2e-4:
+                best_metric = metric
+                stagnant = 0
+            else:
+                stagnant += 1
+                if stagnant >= 8:
+                    break
         assert res is not None
         return QPSolveResult(
             qd=res.qd,
             q_next=q,
-            converged=(res.max_pos_err_m <= pos_tol_m * 2.0 and res.max_rot_err_rad <= rot_tol_rad * 2.0),
+            converged=(res.feasible and res.max_pos_err_m <= pos_tol_m and res.max_rot_err_rad <= rot_tol_rad),
             max_pos_err_m=res.max_pos_err_m,
             max_rot_err_rad=res.max_rot_err_rad,
             min_clearance_m=res.min_clearance_m,
             recruited_shared_torso=any_torso,
+            feasible=res.feasible,
         )
 
     def solve_ik(

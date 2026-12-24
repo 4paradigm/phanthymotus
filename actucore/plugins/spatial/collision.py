@@ -1,13 +1,20 @@
-"""Conservative URDF capsule collision checker with CBF distance Jacobians.
+"""URDF capsule collision checker with CBF distance Jacobians.
 
 Design guarantees:
-- Outer-bounding conservative capsules for ``<box>``, ``<cylinder>``,
-  ``<sphere>`` (never shrunk inward).
-- No hardcoded arm-reach frame skipping.
-- Supports self-collision, static ``workspace_z_min_m`` table plane,
-  dynamic ``attached_objects`` (held cup/box bound to a link), and external
-  spherical obstacles.
-- Provides exact distance gradients ``J_d(q)`` for Task-Space QP CBF barriers.
+- Strict outer-bounding capsules for primitive ``<box>``, ``<cylinder>``,
+  ``<sphere>`` geometry (``half = 0.5 * L`` so box corners never poke outside).
+- For links with only ``<mesh>`` geometry (no primitives), synthesizes
+  kinematic-bone capsules along parent->child joint segments as a geometric
+  estimate (not an exact mesh hull).
+- Excludes only 1-hop parent-child links (and fixed-joint rigid clusters) plus
+  any ``disabled_collision_pairs`` explicitly declared by the driver — never
+  permanently prunes non-adjacent arm-vs-torso pairs just because nominal pose
+  clearance is close to ``margin_m``.
+- Explicit floor/table guard: active only when ``workspace_z_min_m`` or
+  ``descriptor.floor_z_m`` is explicitly provided (never guesses from root link
+  names and never disables itself when links cross below the floor).
+- Provides exact distance gradients ``J_d(q)`` for Task-Space QP CBF barriers,
+  reusing ``evaluate()`` results so each QP step checks collisions once.
 """
 
 from __future__ import annotations
@@ -15,7 +22,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import xml.etree.ElementTree as ET
-from typing import Iterable
 
 import numpy as np
 
@@ -87,7 +93,7 @@ def segment_segment_closest_points(
 
 
 class CollisionChecker:
-    """Whole-body self-collision, table-plane, attached-object & external obstacle checker."""
+    """Whole-body self-collision and explicit floor/table plane checker."""
 
     def __init__(
         self,
@@ -102,19 +108,16 @@ class CollisionChecker:
         self.margin_m = max(0.0, float(margin_m))
         self.workspace_z_min_m = float(workspace_z_min_m) if workspace_z_min_m is not None else None
         self.descriptor_floor_z_m = float(descriptor_floor_z_m) if descriptor_floor_z_m is not None else None
+        # Explicit-only floor Z: never inferred heuristically from root names or disabled on penetration.
+        self.floor_z_m: float | None = (
+            self.workspace_z_min_m if self.workspace_z_min_m is not None else self.descriptor_floor_z_m
+        )
         self.enabled = bool(enabled)
 
         self.capsules: list[Capsule] = self._parse_capsules(tree.urdf_xml)
-        self.attached_objects: dict[str, Capsule] = {}
-        self.external_spheres: list[tuple[str, np.ndarray, float]] = []
-
-        # Partition links into actuated-movable links vs support/base/leg links
         self._upper_movable_links: set[str] = self._find_actuated_descendants()
-        self._support_links: set[str] = set(self.tree.links) - self._upper_movable_links
-        self._floor_excluded_links: set[str] = set()
-        self._build_floor_exclusions()
+        self._floor_excluded_links: set[str] = self._build_floor_exclusions()
 
-        # Build adjacent/fixed-connected exclusion set + initial nominal-pose contact filter
         self._excluded_pairs: set[tuple[str, str]] = self._build_excluded_pairs()
         self.check_pairs: list[tuple[int, int]] = []
         self._rebuild_pairs()
@@ -136,65 +139,22 @@ class CollisionChecker:
                 stack.append(cj.child)
         return descendants
 
-    def _build_floor_exclusions(self) -> None:
-        """Exclude base-bolted links that already rest on the floor at q_nom."""
-        fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
-        floor_nom = self.infer_floor_z(fk_nom)
-        if floor_nom is None:
-            return
+    def _build_floor_exclusions(self) -> set[str]:
+        """Exclude only links directly bolted to root_link via 1-hop fixed/base joint."""
+        excluded: set[str] = set()
+        if self.floor_z_m is None:
+            return excluded
         tip_links = {p.tip_link for p in self.tree.parts.values()}
-        for cap in self.capsules:
-            if cap.link not in self._upper_movable_links or cap.link in tip_links:
+        fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
+        for cj in self.tree.children_by_link.get(self.tree.root_link, []):
+            if cj.child in tip_links:
                 continue
-            if cap.link not in fk_nom:
-                continue
-            pa1, pa2 = self._world_seg(cap, fk_nom)
-            low_z = min(float(pa1[2]), float(pa2[2])) - cap.radius
-            if low_z < floor_nom + self.margin_m:
-                self._floor_excluded_links.add(cap.link)
-
-    def infer_floor_z(self, fk: dict[str, np.ndarray]) -> float | None:
-        """Determine ground/table Z in root frame without robot-specific hardcoding.
-
-        Priority:
-        1. Explicit ``workspace_z_min_m`` card config.
-        2. Driver-declared ``descriptor.floor_z_m``.
-        3. Dynamic minimum Z across non-actuated support links (chassis, wheels,
-           legs/feet) in the current observed pose ``fk``, with a floating
-           upper-body URDF guard so a pelvis/torso root without legs is never
-           mistaken for the floor.
-        """
-        if self.workspace_z_min_m is not None:
-            return self.workspace_z_min_m
-        if self.descriptor_floor_z_m is not None:
-            return self.descriptor_floor_z_m
-        if not self._support_links:
-            return None
-
-        support_z = float("inf")
-        for cap in self.capsules:
-            if cap.link in self._support_links and cap.link in fk and not cap.is_synthetic:
-                pa1, pa2 = self._world_seg(cap, fk)
-                support_z = min(support_z, float(pa1[2]) - cap.radius, float(pa2[2]) - cap.radius)
-        for lname in self._support_links:
-            if lname in fk:
-                support_z = min(support_z, float(fk[lname][2, 3]))
-        if not math.isfinite(support_z):
-            return None
-
-        root_z = float(fk[self.tree.root_link][2, 3]) if self.tree.root_link in fk else 0.0
-        # Floating upper-body URDF guard (e.g. pelvis_link root with no legs in URDF):
-        # if no support link extends below root_link AND either root is a mid-body
-        # frame or an upper movable link already hangs below support_z, do not
-        # falsely clamp arms above z=0.
-        if support_z >= root_z - 0.02:
-            rlow = self.tree.root_link.lower()
-            if any(tok in rlow for tok in ("pelvis", "torso", "waist", "chest", "trunk")):
-                return None
-            for lname in self._upper_movable_links:
-                if lname in fk and float(fk[lname][2, 3]) < support_z - 0.02:
-                    return None
-        return support_z
+            for cap in self.capsules:
+                if cap.link == cj.child and cap.link in fk_nom:
+                    pa1, pa2 = self._world_seg(cap, fk_nom)
+                    if min(float(pa1[2]), float(pa2[2])) - cap.radius < self.floor_z_m + self.margin_m:
+                        excluded.add(cj.child)
+        return excluded
 
     def _parse_capsules(self, urdf_xml: str) -> list[Capsule]:
         root = ET.fromstring(urdf_xml)
@@ -205,7 +165,6 @@ class CollisionChecker:
             if not lname:
                 continue
             col_els = link_el.findall("collision")
-            # Fallback to visual only if no collision tags exist on this link
             if not col_els:
                 col_els = link_el.findall("visual")
             for cel in col_els:
@@ -234,7 +193,8 @@ class CollisionChecker:
                 elif cyl is not None:
                     r = float(cyl.attrib.get("radius", "0.03"))
                     length = float(cyl.attrib.get("length", "0.05"))
-                    half = max(0.0, 0.5 * length - r)
+                    # Strict outer-bounding capsule: half = 0.5 * length encloses cylinder rims
+                    half = 0.5 * length
                     p1 = (T @ np.array([0.0, 0.0, -half, 1.0]))[:3]
                     p2 = (T @ np.array([0.0, 0.0, half, 1.0]))[:3]
                     caps.append(Capsule(lname, p1, p2, r))
@@ -244,9 +204,9 @@ class CollisionChecker:
                     dims = [sx, sy, sz]
                     long_ax = int(np.argmax(dims))
                     other = [dims[k] for k in range(3) if k != long_ax]
-                    # Conservative outer-bounding radius (0.5 * hypot, never shrunk inward)
+                    # Strict outer-bounding capsule: r = 0.5*hypot, half = 0.5*L encloses all 8 box corners
                     r = 0.5 * math.hypot(other[0], other[1])
-                    half = max(0.0, 0.5 * dims[long_ax] - r)
+                    half = 0.5 * dims[long_ax]
                     v = np.zeros(3, dtype=float)
                     v[long_ax] = half
                     p1 = (T @ np.array([-v[0], -v[1], -v[2], 1.0]))[:3]
@@ -254,8 +214,7 @@ class CollisionChecker:
                     caps.append(Capsule(lname, p1, p2, r))
                     covered_links.add(lname)
 
-        # Kinematic-bone fallback for pure-<mesh> URDF links (e.g. Cruzr Y1) that
-        # have no primitive <box>/<cylinder>/<sphere> geometry.
+        # Geometric-estimate kinematic-bone fallback for links with only <mesh> geometry
         tip_links = {p.tip_link for p in self.tree.parts.values()}
         for lname in sorted(self.tree.links):
             if lname in covered_links:
@@ -267,27 +226,76 @@ class CollisionChecker:
             for cj in self.tree.children_by_link.get(lname, []):
                 seg_len = float(np.linalg.norm(cj.origin_xyz))
                 if seg_len >= 0.02:
-                    caps.append(Capsule(lname, np.zeros(3, dtype=float), cj.origin_xyz.copy(), bone_r, is_synthetic=True))
+                    r_seg = min(bone_r, max(0.02, 0.35 * seg_len))
+                    inset = min(r_seg, 0.3 * seg_len)
+                    u_dir = cj.origin_xyz / seg_len
+                    caps.append(
+                        Capsule(
+                            lname,
+                            u_dir * inset,
+                            cj.origin_xyz - u_dir * inset,
+                            r_seg,
+                            is_synthetic=True,
+                        )
+                    )
                     added = True
             if not added and (lname in tip_links or mass > 0.05):
-                caps.append(Capsule(lname, np.zeros(3, dtype=float), np.zeros(3, dtype=float), 0.04, is_synthetic=True))
+                caps.append(Capsule(lname, np.zeros(3, dtype=float), np.zeros(3, dtype=float), 0.025, is_synthetic=True))
         return caps
 
     def _build_excluded_pairs(self) -> set[tuple[str, str]]:
+        """Exclude only 1-hop parent-child links, fixed-joint clusters, and driver-declared disabled pairs."""
         excluded: set[tuple[str, str]] = set()
-        # Exclude parent-child and grandparent-grandchild links in URDF tree (hop <= 2)
-        adj: dict[str, set[str]] = {}
+        # 1. Fixed-joint connected components form a single rigid body
+        fixed_adj: dict[str, set[str]] = {}
         for uj in self.tree.joints.values():
-            adj.setdefault(uj.parent, set()).add(uj.child)
-            adj.setdefault(uj.child, set()).add(uj.parent)
-        for link in adj:
-            # 1-hop and 2-hop neighbors
-            n1 = adj[link]
-            n2: set[str] = set()
-            for nb in n1:
-                n2 |= adj.get(nb, set())
-            for other in (n1 | n2 | {link}):
-                a, b = sorted((link, other))
+            a, b = sorted((uj.parent, uj.child))
+            excluded.add((a, b))
+            if uj.joint_type == "fixed":
+                fixed_adj.setdefault(uj.parent, set()).add(uj.child)
+                fixed_adj.setdefault(uj.child, set()).add(uj.parent)
+        # Merge rigid clusters connected purely by fixed joints
+        visited: set[str] = set()
+        cluster_of: dict[str, int] = {}
+        cid = 0
+        for link in self.tree.links:
+            if link in visited:
+                continue
+            comp: list[str] = []
+            stack = [link]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                comp.append(cur)
+                cluster_of[cur] = cid
+                for nb in fixed_adj.get(cur, ()):
+                    if nb not in visited:
+                        stack.append(nb)
+            for i in range(len(comp)):
+                for j in range(i, len(comp)):
+                    a, b = sorted((comp[i], comp[j]))
+                    excluded.add((a, b))
+            cid += 1
+
+        # 2. Exclude links in adjacent rigid clusters separated by 1 movable joint
+        cluster_links: dict[int, list[str]] = {}
+        for ln, c in cluster_of.items():
+            cluster_links.setdefault(c, []).append(ln)
+        for uj in self.tree.joints.values():
+            cp = cluster_of.get(uj.parent)
+            cc = cluster_of.get(uj.child)
+            if cp is not None and cc is not None and cp != cc:
+                for la in cluster_links[cp]:
+                    for lb in cluster_links[cc]:
+                        a, b = sorted((la, lb))
+                        excluded.add((a, b))
+
+        # 3. Explicit driver-declared disabled collision pairs (SRDF-style)
+        for pair in self.tree.descriptor.get("disabled_collision_pairs") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                a, b = sorted((str(pair[0]), str(pair[1])))
                 excluded.add((a, b))
         return excluded
 
@@ -306,12 +314,12 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                # Skip pairs that are already within margin_m at nominal URDF pose
-                # (e.g. tight housings or compact 3-hop arm links at home).
+                # Only skip pairs that are deeply interpenetrating rigid housings at q_nom (<-15 mm),
+                # never prune non-adjacent arm-vs-torso pairs that are merely close to margin_m.
                 pa1, pa2 = self._world_seg(ca, fk_nom)
                 pb1, pb2 = self._world_seg(cb, fk_nom)
                 _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                if dist - ca.radius - cb.radius < self.margin_m:
+                if dist - ca.radius - cb.radius < -0.015:
                     continue
                 self.check_pairs.append((i, j))
 
@@ -322,29 +330,6 @@ class CollisionChecker:
         p = T[:3, 3]
         return p + R @ cap.p1_local, p + R @ cap.p2_local
 
-    # ── Dynamic attached objects & external obstacles ────────────────────────
-
-    def attach_object(self, object_id: str, link: str, size_xyz: Iterable[float], offset_xyz: Iterable[float] = (0, 0, 0)) -> None:
-        sx, sy, sz = [float(x) for x in size_xyz]
-        off = np.asarray(list(offset_xyz), dtype=float).reshape(3)
-        dims = [sx, sy, sz]
-        long_ax = int(np.argmax(dims))
-        other = [dims[k] for k in range(3) if k != long_ax]
-        r = 0.5 * math.hypot(other[0], other[1])
-        half = max(0.0, 0.5 * dims[long_ax] - r)
-        v = np.zeros(3, dtype=float)
-        v[long_ax] = half
-        self.attached_objects[str(object_id)] = Capsule(link, off - v, off + v, r)
-
-    def detach_object(self, object_id: str) -> None:
-        self.attached_objects.pop(str(object_id), None)
-
-    def set_external_spheres(self, spheres: Iterable[tuple[str, Iterable[float], float]]) -> None:
-        self.external_spheres = [
-            (str(name), np.asarray(list(center), dtype=float).reshape(3), float(radius))
-            for name, center, radius in spheres
-        ]
-
     # ── Evaluation & CBF constraints ─────────────────────────────────────────
 
     def evaluate(
@@ -353,7 +338,7 @@ class CollisionChecker:
         *,
         activation_dist_m: float = 0.08,
     ) -> tuple[bool, float, list[CollisionPairInfo]]:
-        """Evaluate all active collision pairs + table plane + external spheres.
+        """Evaluate all active self-collision pairs + explicit floor plane.
 
         Returns ``(is_safe, min_clearance_m, active_close_pairs)``.
         """
@@ -362,83 +347,58 @@ class CollisionChecker:
 
         min_clear = float("inf")
         close: list[CollisionPairInfo] = []
+        thresh = self.margin_m + activation_dist_m
 
-        # 1. Self-collision pairs
+        # Precompute world segments once per capsule (avoids O(n^2) redundant matmuls)
+        segs: list[tuple[np.ndarray, np.ndarray] | None] = [
+            self._world_seg(cap, fk) if cap.link in fk else None
+            for cap in self.capsules
+        ]
+
+        # 1. Self-collision pairs with fast AABB broad-phase rejection
         for i, j in self.check_pairs:
-            ca, cb = self.capsules[i], self.capsules[j]
-            if ca.link not in fk or cb.link not in fk:
+            sa = segs[i]
+            sb = segs[j]
+            if sa is None or sb is None:
                 continue
-            pa1, pa2 = self._world_seg(ca, fk)
-            pb1, pb2 = self._world_seg(cb, fk)
+            ca, cb = self.capsules[i], self.capsules[j]
+            pa1, pa2 = sa
+            pb1, pb2 = sb
+            pad = ca.radius + cb.radius + thresh
+            if (
+                max(pa1[0], pa2[0]) + pad < min(pb1[0], pb2[0])
+                or max(pb1[0], pb2[0]) + pad < min(pa1[0], pa2[0])
+                or max(pa1[1], pa2[1]) + pad < min(pb1[1], pb2[1])
+                or max(pb1[1], pb2[1]) + pad < min(pa1[1], pa2[1])
+                or max(pa1[2], pa2[2]) + pad < min(pb1[2], pb2[2])
+                or max(pb1[2], pb2[2]) + pad < min(pa1[2], pa2[2])
+            ):
+                continue
             c1, c2, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
             clear = dist - ca.radius - cb.radius
             if clear < min_clear:
                 min_clear = clear
-            if clear < self.margin_m + activation_dist_m:
+            if clear < thresh:
                 diff = c2 - c1
                 dn = float(np.linalg.norm(diff))
                 nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
                 close.append(CollisionPairInfo(ca.link, cb.link, clear, c1, c2, nrm))
 
-        # 2. Attached objects vs robot links + table
-        all_dynamic = list(self.attached_objects.values())
-        for acap in all_dynamic:
-            if acap.link not in fk:
-                continue
-            pa1, pa2 = self._world_seg(acap, fk)
-            for cap in self.capsules:
-                if cap.link == acap.link or cap.link not in fk:
+        # 2. Explicit floor/table plane for ALL actuated-movable links
+        if self.floor_z_m is not None:
+            z_min = self.floor_z_m
+            for idx, cap in enumerate(self.capsules):
+                sa = segs[idx]
+                if sa is None or cap.link not in self._upper_movable_links or cap.link in self._floor_excluded_links:
                     continue
-                if tuple(sorted((acap.link, cap.link))) in self._excluded_pairs:
-                    continue
-                pb1, pb2 = self._world_seg(cap, fk)
-                c1, c2, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                clear = dist - acap.radius - cap.radius
-                if clear < min_clear:
-                    min_clear = clear
-                if clear < self.margin_m + activation_dist_m:
-                    diff = c2 - c1
-                    dn = float(np.linalg.norm(diff))
-                    nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
-                    close.append(CollisionPairInfo(acap.link, cap.link, clear, c1, c2, nrm))
-
-        # 3. Ground/table plane for ALL actuated-movable links (elbows, forearms,
-        # wrists, head, torso) + attached objects, using 3-tier floor inference.
-        z_min = self.infer_floor_z(fk)
-        if z_min is not None:
-            for cap in self.capsules + all_dynamic:
-                if cap.link not in fk:
-                    continue
-                is_attached = cap in all_dynamic
-                if not is_attached:
-                    if cap.link not in self._upper_movable_links or cap.link in self._floor_excluded_links:
-                        continue
-                pa1, pa2 = self._world_seg(cap, fk)
+                pa1, pa2 = sa
                 low_pt = pa1 if pa1[2] <= pa2[2] else pa2
                 clear = float(low_pt[2]) - cap.radius - z_min
                 if clear < min_clear:
                     min_clear = clear
-                if clear < self.margin_m + activation_dist_m:
+                if clear < thresh:
                     table_pt = np.array([low_pt[0], low_pt[1], z_min], dtype=float)
-                    # Normal pointing from floor/table to link (+Z) so separating velocity is +Z
                     close.append(CollisionPairInfo("workspace_table", cap.link, clear, table_pt, low_pt, np.array([0.0, 0.0, 1.0])))
-
-        # 4. External spherical obstacles
-        if self.external_spheres:
-            for obs_name, obs_c, obs_r in self.external_spheres:
-                for cap in self.capsules + all_dynamic:
-                    if cap.link not in fk:
-                        continue
-                    pa1, pa2 = self._world_seg(cap, fk)
-                    c1, _, dist = segment_segment_closest_points(pa1, pa2, obs_c, obs_c)
-                    clear = dist - cap.radius - obs_r
-                    if clear < min_clear:
-                        min_clear = clear
-                    if clear < self.margin_m + activation_dist_m:
-                        diff = c1 - obs_c
-                        dn = float(np.linalg.norm(diff))
-                        nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
-                        close.append(CollisionPairInfo(obs_name, cap.link, clear, obs_c, c1, nrm))
 
         is_safe = min_clear >= self.margin_m
         return is_safe, min_clear, close
@@ -449,16 +409,20 @@ class CollisionChecker:
         *,
         gain_gamma: float = 4.0,
         activation_dist_m: float = 0.06,
+        close_pairs: list[CollisionPairInfo] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build linear CBF constraints ``A @ qd >= b`` keeping clearance >= margin_m."""
-        _, _, close = self.evaluate(fk, activation_dist_m=activation_dist_m)
+        if close_pairs is None:
+            _, _, close = self.evaluate(fk, activation_dist_m=activation_dist_m)
+        else:
+            cutoff = self.margin_m + activation_dist_m
+            close = [p for p in close_pairs if p.clearance_m < cutoff]
         if not close:
             return np.zeros((0, self.tree.dof), dtype=float), np.zeros(0, dtype=float)
 
         rows: list[np.ndarray] = []
         rhs: list[float] = []
         for pair in close:
-            # d_dot = nrm . (v_b - v_a) >= -gamma * (clear - margin_m)
             J_b = np.zeros((3, self.tree.dof), dtype=float)
             J_a = np.zeros((3, self.tree.dof), dtype=float)
             if pair.link_b in fk:

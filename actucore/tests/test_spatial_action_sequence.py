@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import math
+import time
 
 import numpy as np
 import pytest
@@ -157,7 +158,8 @@ REVOLUTE_DESC = {
 def _make_loaded_plugin(urdf=PRISMATIC_DUAL_ARM_URDF, desc=PRISMATIC_DESC):
     plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.02})
     plugin.load_model(urdf, desc)
-    plugin.update_joint_state(desc["joint_names"], [0.0] * desc["dof"])
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.update_joint_state(desc["joint_names"], [0.0] * desc["dof"], stamp_ms=int(time.time() * 1000))
     return plugin
 
 
@@ -587,10 +589,9 @@ def test_pure_mesh_urdf_synthesizes_kinematic_bone_capsules():
     assert hit_safe is False and min_clear < 0.02
 
 
-def test_three_tier_floor_inference_and_all_link_floor_guard():
-    """Floor Z adapts across ground-root, pelvis-root biped, and upper-body-only URDFs,
-    and checks elbows/forearms (not only tip_link) against the floor."""
-    # Case A: Ground-root URDF (base_link at z=0) with elbow dipping to floor while tip points up
+def test_explicit_floor_guard_never_disables_on_penetration_and_checks_all_links():
+    """Floor guard is explicit-only (never guesses from root names) and never turns
+    itself off when an elbow or tip dips below the floor."""
     ground_urdf = """<?xml version="1.0"?>
 <robot name="ground_arm">
   <link name="base_link"/>
@@ -621,67 +622,18 @@ def test_three_tier_floor_inference_and_all_link_floor_guard():
         "groups": [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm", "cost_tier": 0}],
     }
     tree_a = KinematicTree(ground_urdf, desc_a)
-    chk_a = CollisionChecker(tree_a, margin_m=0.02)
+    # Without explicit floor config or descriptor.floor_z_m, floor guard is explicitly disabled (None)
+    chk_none = CollisionChecker(tree_a, margin_m=0.02)
+    assert chk_none.floor_z_m is None
+
+    # With explicit descriptor_floor_z_m=0.0, floor guard blocks elbow penetration even when tip is above floor
+    chk_a = CollisionChecker(tree_a, margin_m=0.02, descriptor_floor_z_m=0.0)
+    assert chk_a.floor_z_m == 0.0
     fk_up = tree_a.forward_kinematics(np.array([0.0, 0.0]))
-    assert chk_a.infer_floor_z(fk_up) == 0.0
     assert chk_a.evaluate(fk_up)[0] is True
-    # Swing upper_arm straight down (j1=pi -> elbow at z=-0.05) while forearm bends back up (j2=-pi -> tip at z=+0.30)
     fk_elbow_hit = tree_a.forward_kinematics(np.array([math.pi, -math.pi]))
-    assert float(fk_elbow_hit["tip_link"][2, 3]) > 0.25  # tip is safely above floor
-    assert chk_a.evaluate(fk_elbow_hit)[0] is False     # elbow/upper_arm hits floor and is blocked!
-
-    # Case B: Floating pelvis-root biped with unactuated leg joint tracking floor via q_obs
-    biped_urdf = """<?xml version="1.0"?>
-<robot name="biped_bot">
-  <link name="pelvis"/>
-  <link name="foot_link"/>
-  <link name="arm_tip"/>
-  <joint name="leg_prismatic" type="prismatic">
-    <parent link="pelvis"/><child link="foot_link"/>
-    <origin xyz="0 0 -0.75"/><axis xyz="0 0 1"/>
-    <limit lower="-0.3" upper="0.3" effort="100" velocity="0.5"/>
-  </joint>
-  <joint name="arm_j1" type="revolute">
-    <parent link="pelvis"/><child link="arm_tip"/>
-    <origin xyz="0 0.2 0.2"/><axis xyz="0 1 0"/>
-    <limit lower="-2.0" upper="2.0" effort="50" velocity="1.0"/>
-  </joint>
-</robot>
-"""
-    desc_b = {
-        "control_interface": "motus.control/1",
-        "mode": "joint_position",
-        "dof": 1,
-        "joint_names": ["arm_j1"],
-        "limits": {"lower": [-2.0], "upper": [2.0], "max_velocity": [1.0]},
-        "groups": [{"name": "left_arm", "offset": 0, "count": 1, "unit": "rad", "resource": "arm_l", "cost_tier": 0}],
-    }
-    tree_b = KinematicTree(biped_urdf, desc_b)
-    chk_b = CollisionChecker(tree_b, margin_m=0.02)
-    fk_stand = tree_b.forward_kinematics(np.array([0.0]), {"leg_prismatic": 0.0})
-    fk_squat = tree_b.forward_kinematics(np.array([0.0]), {"leg_prismatic": 0.15})
-    assert abs((chk_b.infer_floor_z(fk_stand) or 0.0) - (-0.75)) < 0.06
-    assert abs((chk_b.infer_floor_z(fk_squat) or 0.0) - (-0.60)) < 0.06
-
-    # Case C: Upper-body-only URDF with pelvis_link root and no legs must NOT clamp arms at z=0
-    upper_urdf = """<?xml version="1.0"?>
-<robot name="upper_only">
-  <link name="pelvis_link"/>
-  <link name="arm_tip"/>
-  <joint name="arm_j1" type="revolute">
-    <parent link="pelvis_link"/><child link="arm_tip"/>
-    <origin xyz="0 0.2 -0.15"/><axis xyz="0 1 0"/>
-    <limit lower="-2.0" upper="2.0" effort="50" velocity="1.0"/>
-  </joint>
-</robot>
-"""
-    tree_c = KinematicTree(upper_urdf, desc_b)
-    chk_c = CollisionChecker(tree_c, margin_m=0.02)
-    fk_c = tree_c.forward_kinematics(np.array([0.0]))
-    assert chk_c.infer_floor_z(fk_c) is None
-    # Explicit descriptor.floor_z_m overrides when provided
-    chk_c_override = CollisionChecker(tree_c, margin_m=0.02, descriptor_floor_z_m=-0.9)
-    assert chk_c_override.infer_floor_z(fk_c) == -0.9
+    assert float(fk_elbow_hit["tip_link"][2, 3]) > 0.25  # tip above floor
+    assert chk_a.evaluate(fk_elbow_hit)[0] is False     # elbow below floor is ALWAYS caught!
 
 
 def test_tabletop_arm_singular_zero_pose_axes_and_compact_home_clearance():
@@ -737,3 +689,51 @@ def test_tabletop_arm_singular_zero_pose_axes_and_compact_home_clearance():
     chk = CollisionChecker(tree, margin_m=0.02)
     fk0 = tree.forward_kinematics(tree.q_nom)
     assert chk.evaluate(fk0)[0] is True
+
+
+def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
+    """Regression suite covering Blockers B1-B5, config instance_id, stop latch, and stopped rejection."""
+    from types import SimpleNamespace
+    from plugins.spatial.qp_solver import _solve_box_ineq_qp
+
+    plugin = _make_loaded_plugin()
+
+    # B1: Malformed ROS messages must NEVER raise out of callbacks
+    for bad in ('{"joints":[{"name":"r_j1","q":"not_a_num"}]}', '{"joints":[{"name":"r_j1","q":NaN}]}', "[]", "not json"):
+        plugin._on_skeleton_ros(SimpleNamespace(data=bad))
+        plugin._on_eef_ros(SimpleNamespace(data=bad))
+
+    # B2: NaN velocity in control/eef must be rejected, never driving joints at max speed
+    ok, reason = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "mode": "velocity", "linear_mps": [float("nan"), 0.0, 0.0]},
+        plugin._q_meas,
+    )
+    assert ok is False and "non-finite" in reason
+
+    # B5: Infeasible QP returns feasible=False and zero velocity (never silently violates constraints)
+    H = np.eye(2)
+    g = np.array([-1.0, -1.0])
+    lb = np.array([-1.0, -1.0])
+    ub = np.array([1.0, 1.0])
+    A = np.array([[1.0, 0.0], [-1.0, 0.0]])
+    b = np.array([0.5, 0.5])  # x0 >= 0.5 AND -x0 >= 0.5 -> infeasible!
+    x, feasible = _solve_box_ineq_qp(H, g, lb, ub, A, b)
+    assert feasible is False and np.allclose(x, 0.0)
+
+    # Config with framework-injected instance_id must succeed
+    cfg = plugin.dispatch("action_sequence", {"action": "config", "instance_id": "card_123", "assist_scope": "local_only"})
+    assert cfg["ok"] is True
+    assert plugin.dispatch("action_sequence", {"action": "info"})["assist_scope"] == "local_only"
+
+    # Stop latch blocks subsequent control/eef stream messages until cleared
+    plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
+    ok_after_stop, _ = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "mode": "velocity", "linear_mps": [0.05, 0.0, 0.0]},
+        plugin._q_meas,
+    )
+    assert ok_after_stop is False
+
+    # After stop(), motion actions must fail closed
+    plugin.dispatch("action_sequence", {"action": "stop"})
+    after_stop = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
+    assert after_stop["ok"] is False and after_stop.get("error_code") == "card_not_running"

@@ -173,8 +173,10 @@ class TrajectoryPlanner:
         speed: float,
         blend_radius_m: float = 0.0,
     ) -> tuple[np.ndarray, float]:
-        """Resample a sequence of joint knots with S-curve jerk-limited timing."""
-        speed = max(0.05, min(2.0, float(speed)))
+        """Resample a sequence of joint knots with velocity- and acceleration-limited S-curve timing."""
+        if isinstance(speed, bool) or not math.isfinite(float(speed)):
+            raise PlanError("invalid_speed", "speed must be a finite number in [0.05, 1.0]")
+        speed = max(0.05, min(1.0, float(speed)))
         if len(q_knots) == 0:
             return np.zeros((0, self.tree.dof), dtype=float), 0.0
         if len(q_knots) == 1:
@@ -191,13 +193,14 @@ class TrajectoryPlanner:
             knots = smoothed
 
         v_max = np.maximum(self.tree.act_max_vel * speed, 1e-3)
-        # Compute total duration from slowest joint across each segment (with S-curve 1.875 peak factor)
+        a_max = np.maximum(2.0 * v_max, 1e-2)
+        # 5th-order S-curve: peak velocity = 1.875 * |dq| / T, peak accel = 5.7735 * |dq| / T^2
         seg_durations: list[float] = []
         for i in range(len(knots) - 1):
             dq = np.abs(knots[i + 1] - knots[i])
-            # Peak velocity of minimum-jerk S-curve is 1.875 * |dq| / T
-            t_seg = float(np.max(1.875 * dq / v_max))
-            seg_durations.append(max(t_seg, 1.0 / self.control_hz))
+            t_vel = float(np.max(1.875 * dq / v_max))
+            t_acc = float(np.max(np.sqrt(5.7735 * dq / a_max)))
+            seg_durations.append(max(t_vel, t_acc, 1.0 / self.control_hz))
 
         total_dur = sum(seg_durations)
         n_steps = max(2, int(math.ceil(total_dur * self.control_hz)))
@@ -746,6 +749,8 @@ class TrajectoryPlanner:
             min_clear = min(min_clear, seg_plan.min_clearance_m)
             any_torso = any_torso or seg_plan.recruited_shared_torso
 
+        if isinstance(repeat, bool) or int(repeat) < 1:
+            raise PlanError("invalid_repeat", f"repeat must be an integer >= 1 (got {repeat!r})")
         return PlannedTrajectory(
             segments=segments,
             duration_s=total_dur,

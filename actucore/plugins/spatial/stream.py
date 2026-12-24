@@ -79,16 +79,15 @@ class MotionEngine:
         self._stream_scope: str = self.assist_scope_ceiling
         self._stream_obs_stamp_ms: int = 0
         self._stream_rx_mono: float = 0.0
-        self._chassis_moving: bool = False
+        self._stopped_latch: bool = False
 
         # Default part for legacy single-arm control/eef payloads
         pose_parts = [p.name for p in tree.parts.values() if p.task_kind == "pose" and p.cost_tier == 0]
         self._default_part: str = pose_parts[0] if pose_parts else (next(iter(tree.parts), ""))
 
-    def set_chassis_moving(self, moving: bool) -> None:
-        """Safety interlock: while chassis is moving, lock shared torso/lift (local_only)."""
+    def clear_stop_latch(self) -> None:
         with self._lock:
-            self._chassis_moving = bool(moving)
+            self._stopped_latch = False
 
     def configure(
         self,
@@ -108,8 +107,10 @@ class MotionEngine:
     def start_trajectory(self, action_id: str, traj: PlannedTrajectory, q_meas: np.ndarray) -> None:
         with self._lock:
             prev_id = self._active_action_id
-            if self._q_cmd is None:
-                self._q_cmd = np.asarray(q_meas, dtype=float).copy()
+            # Always re-anchor to live measured pose so preempted trajectories never jump
+            self._q_cmd = np.asarray(q_meas, dtype=float).copy()
+            self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
+            self._stopped_latch = False
             self._active_action_id = action_id
             self._traj = traj
             self._seg_idx = 0
@@ -145,6 +146,7 @@ class MotionEngine:
             self._traj = None
             self._stream_tasks = []
             self._mode = "idle"
+            self._stopped_latch = True
             self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
         if prev_id:
             self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "part": target_part}))
@@ -160,11 +162,22 @@ class MotionEngine:
         now_mono: float | None = None,
     ) -> tuple[bool, str]:
         """Parse and accept one ``control/eef`` message (multi-part or legacy single-arm)."""
+        if not isinstance(msg, dict):
+            return False, "control/eef payload must be a JSON object"
+        with self._lock:
+            if self._stopped_latch:
+                return False, "motion is latched stopped; call start or a new discrete action to clear"
+        if not np.all(np.isfinite(q_meas)):
+            return False, "non-finite measured joint state"
+
         obs_stamp = msg.get("obs_stamp_ms")
         if obs_stamp is None or isinstance(obs_stamp, bool):
             return False, "missing mandatory obs_stamp_ms"
         try:
-            obs_ms = int(obs_stamp)
+            obs_f = float(obs_stamp)
+            if not np.isfinite(obs_f) or obs_f <= 0:
+                return False, "invalid obs_stamp_ms"
+            obs_ms = int(obs_f)
         except (TypeError, ValueError):
             return False, "invalid obs_stamp_ms"
 
@@ -181,11 +194,20 @@ class MotionEngine:
         elif isinstance(msg.get("targets"), dict):
             raw_tasks = msg["targets"]
         else:
-            # Backward-compatible legacy single-arm control/eef format
             pname = str(msg.get("part") or self._default_part)
             if not pname:
                 return False, "no controllable part available"
             raw_tasks = {pname: msg}
+
+        def _vec3(raw, label: str) -> np.ndarray:
+            if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+                raise ValueError(f"{label} must be a 3-element numeric list")
+            if any(isinstance(v, bool) for v in raw):
+                raise ValueError(f"{label} elements must be numbers, not bool")
+            arr = np.asarray([float(v) for v in raw], dtype=float)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{label} contains non-finite value")
+            return arr
 
         parsed: list[TaskTarget] = []
         for pname, spec in raw_tasks.items():
@@ -201,67 +223,87 @@ class MotionEngine:
             elif mode_raw == "eef_delta":
                 mode_raw = "delta"
 
-            if mode_raw == "pose":
-                p0, R0 = self.tree.part_pose(pname, fk)
-                pos_in = spec.get("position")
-                quat_in = spec.get("quat_xyzw")
-                if pos_in is None and isinstance(spec.get("pose"), (list, tuple)):
-                    pose_v = list(spec["pose"])
-                    pos_in = pose_v[:3]
-                    quat_in = pose_v[3:7] if len(pose_v) >= 7 else None
-                try:
+            try:
+                if mode_raw == "pose":
+                    p0, R0 = self.tree.part_pose(pname, fk)
+                    pos_in = spec.get("position")
+                    quat_in = spec.get("quat_xyzw")
+                    if pos_in is None and isinstance(spec.get("pose"), (list, tuple)):
+                        pose_v = list(spec["pose"])
+                        pos_in = pose_v[:3]
+                        quat_in = pose_v[3:7] if len(pose_v) >= 7 else None
                     p_des, p_mask, R_des = self.frames.transform_pose_to_base(
                         frame, pos_in, quat_in, current_pos=p0, current_R=R0
                     )
-                except Exception as exc:
-                    return False, str(exc)
-                parsed.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+                    if not np.all(np.isfinite(p_des)) or (R_des is not None and not np.all(np.isfinite(R_des))):
+                        return False, f"non-finite pose for {pname!r}"
+                    parsed.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
 
-            elif mode_raw == "delta":
-                p0, R0 = self.tree.part_pose(pname, fk)
-                dp = np.asarray(spec.get("delta_position") or spec.get("position") or [0, 0, 0], dtype=float).reshape(3)
-                p_des = p0 + self.frames.transform_vector_to_base(frame, dp)
-                dr = spec.get("delta_rot_rad")
-                R_des = None
-                if dr is not None:
-                    dr_v = self.frames.transform_vector_to_base(frame, dr)
-                    ang = float(np.linalg.norm(dr_v))
-                    if ang > 1e-9:
-                        from .kinematics import axis_angle_to_matrix
-                        R_des = axis_angle_to_matrix(dr_v / ang, ang) @ R0
-                    else:
-                        R_des = R0.copy()
-                parsed.append(TaskTarget(part=pname, mode="delta", position=p_des, pos_mask=np.ones(3, dtype=bool), rotation=R_des))
+                elif mode_raw == "delta":
+                    p0, R0 = self.tree.part_pose(pname, fk)
+                    dp = _vec3(spec.get("delta_position") if spec.get("delta_position") is not None else spec.get("position", [0, 0, 0]), "delta_position")
+                    p_des = p0 + self.frames.transform_vector_to_base(frame, dp)
+                    dr = spec.get("delta_rot_rad")
+                    R_des = None
+                    if dr is not None:
+                        dr_v = self.frames.transform_vector_to_base(frame, _vec3(dr, "delta_rot_rad"))
+                        ang = float(np.linalg.norm(dr_v))
+                        if ang > 1e-9:
+                            from .kinematics import axis_angle_to_matrix
+                            R_des = axis_angle_to_matrix(dr_v / ang, ang) @ R0
+                        else:
+                            R_des = R0.copy()
+                    parsed.append(TaskTarget(part=pname, mode="delta", position=p_des, pos_mask=np.ones(3, dtype=bool), rotation=R_des))
 
-            elif mode_raw == "velocity":
-                lin = spec.get("linear_mps") or spec.get("linear")
-                ang = spec.get("angular_radps") or spec.get("angular")
-                lin_b = self.frames.transform_vector_to_base(frame, lin) if lin is not None else None
-                ang_b = self.frames.transform_vector_to_base(frame, ang) if ang is not None else None
-                parsed.append(TaskTarget(part=pname, mode="velocity", linear_vel=lin_b, angular_vel=ang_b))
+                elif mode_raw == "velocity":
+                    lin = spec.get("linear_mps") if spec.get("linear_mps") is not None else spec.get("linear")
+                    ang = spec.get("angular_radps") if spec.get("angular_radps") is not None else spec.get("angular")
+                    lin_b = self.frames.transform_vector_to_base(frame, _vec3(lin, "linear_mps")) if lin is not None else None
+                    ang_b = self.frames.transform_vector_to_base(frame, _vec3(ang, "angular_radps")) if ang is not None else None
+                    if lin_b is None and ang_b is None:
+                        return False, f"velocity task for {pname!r} requires linear_mps or angular_radps"
+                    parsed.append(TaskTarget(part=pname, mode="velocity", linear_vel=lin_b, angular_vel=ang_b))
 
-            elif mode_raw == "look_at":
-                t_m = spec.get("target_m") or spec.get("position")
-                if t_m is None:
-                    return False, f"look_at task for {pname!r} requires target_m"
-                p0, R0 = self.tree.part_pose(pname, fk)
-                p_des, _, _ = self.frames.transform_pose_to_base(frame, t_m, None, current_pos=p0, current_R=R0)
-                parsed.append(TaskTarget(part=pname, mode="look_at", position=p_des))
+                elif mode_raw == "look_at":
+                    t_m = spec.get("target_m") if spec.get("target_m") is not None else spec.get("position")
+                    if t_m is None:
+                        return False, f"look_at task for {pname!r} requires target_m"
+                    _vec3(t_m, "target_m")
+                    p0, R0 = self.tree.part_pose(pname, fk)
+                    p_des, _, _ = self.frames.transform_pose_to_base(frame, t_m, None, current_pos=p0, current_R=R0)
+                    parsed.append(TaskTarget(part=pname, mode="look_at", position=p_des))
 
-            elif mode_raw == "aperture":
-                if "value" not in spec:
-                    return False, f"aperture task for {pname!r} requires value"
-                parsed.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(spec["value"])))
+                elif mode_raw == "aperture":
+                    if "value" not in spec or isinstance(spec["value"], bool):
+                        return False, f"aperture task for {pname!r} requires numeric value"
+                    av = float(spec["value"])
+                    if not np.isfinite(av):
+                        return False, f"aperture value for {pname!r} must be finite"
+                    parsed.append(TaskTarget(part=pname, mode="aperture", aperture_value=av))
 
-            elif mode_raw == "joint":
-                vals = spec.get("values") or spec.get("target")
-                if vals is None:
-                    return False, f"joint task for {pname!r} requires values"
-                arr = np.asarray([0.0 if v is None else float(v) for v in vals], dtype=float)
-                mask = np.asarray([v is not None for v in vals], dtype=bool)
-                parsed.append(TaskTarget(part=pname, mode="joint", joint_values=arr, joint_mask=mask))
-            else:
-                return False, f"unsupported control/eef task mode {mode_raw!r}"
+                elif mode_raw == "joint":
+                    vals = spec.get("values") if spec.get("values") is not None else spec.get("target")
+                    if not isinstance(vals, (list, tuple)) or not vals:
+                        return False, f"joint task for {pname!r} requires non-empty values list"
+                    arr_list: list[float] = []
+                    mask_list: list[bool] = []
+                    for v in vals:
+                        if v is None:
+                            arr_list.append(0.0)
+                            mask_list.append(False)
+                        else:
+                            if isinstance(v, bool):
+                                return False, f"joint value for {pname!r} must be number, not bool"
+                            fv = float(v)
+                            if not np.isfinite(fv):
+                                return False, f"joint value for {pname!r} must be finite"
+                            arr_list.append(fv)
+                            mask_list.append(True)
+                    parsed.append(TaskTarget(part=pname, mode="joint", joint_values=np.asarray(arr_list, dtype=float), joint_mask=np.asarray(mask_list, dtype=bool)))
+                else:
+                    return False, f"unsupported control/eef task mode {mode_raw!r}"
+            except (TypeError, ValueError, KeyError) as exc:
+                return False, str(exc)
 
         with self._lock:
             prev_id = self._active_action_id
@@ -281,20 +323,24 @@ class MotionEngine:
     # ── 50 Hz Tick ───────────────────────────────────────────────────────────
 
     def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
-        """Unit-separated, velocity-aware following error check (rad vs m).
+        """Strict unit-separated following error check (rad vs m), fail-closed on NaN/Inf.
 
-        Derives per-joint guard from configured floor/estimate and declared
-        `act_max_vel` so heavy/fast joints tolerate nominal WBC tracking lag
-        without false stops while slow/prismatic joints remain tight.
+        Threshold basis (estimated conservative defaults, hot-configurable via config):
+        - ``following_error_rad = 0.35`` (~20 deg) accommodates Kuavo 5-W WBC tracking
+          lag during 0.5-1.0 rad/s arm/waist motion while catching hard collisions.
+        - ``following_error_m = 0.02`` (20 mm) for prismatic lifts/grippers.
+        Enforced strictly without silent auto-widening.
         """
         for i in range(self.tree.dof):
             if self.tree.act_locked[i]:
                 continue
-            err = abs(float(q_cmd[i] - q_meas[i]))
+            qc = float(q_cmd[i])
+            qm = float(q_meas[i])
+            if not (np.isfinite(qc) and np.isfinite(qm)):
+                return True, i, float("inf")
+            err = abs(qc - qm)
             base_lim = self.following_error_m if self.tree.act_units[i] == "m" else self.following_error_rad
-            # Velocity-scaled allowance (nominal ~0.12s lag at current commanded speed, capped at 1.5x base_lim)
-            dyn_lim = max(base_lim, min(1.5 * base_lim, abs(float(self._qd_cmd[i])) * 0.25 + 0.5 * base_lim))
-            if err > dyn_lim:
+            if err > base_lim:
                 return True, i, err
         return False, -1, 0.0
 
@@ -378,9 +424,9 @@ class MotionEngine:
                     n_pts = seg.waypoints.shape[0]
                     idx = (n_pts - 1 - self._pt_idx) if self._reverse else self._pt_idx
                     q_target = seg.waypoints[idx].copy()
-                    # C1 velocity-continuous slew toward waypoint
+                    # Slew strictly within declared act_max_vel (never exceed descriptor velocity)
                     dq = q_target - self._q_cmd
-                    v_cap = self.tree.act_max_vel * 1.25
+                    v_cap = self.tree.act_max_vel
                     dq_clamped = np.clip(dq, -v_cap * dt, v_cap * dt)
                     self._qd_cmd = dq_clamped / dt
                     self._q_cmd = self._q_cmd + dq_clamped
@@ -428,18 +474,25 @@ class MotionEngine:
                     self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
                     self._mode = "idle"
                     return None, None
-                eff_scope = "local_only" if self._chassis_moving else self._stream_scope
                 res = self.solver.step(
                     self._q_cmd,
                     self._stream_tasks,
                     dt=dt,
                     q_obs=q_obs,
-                    assist_scope=eff_scope,
+                    assist_scope=self._stream_scope,
                 )
-                self._qd_cmd = res.qd
-                self._q_cmd = res.q_next
-                out_q = self._q_cmd.copy()
-                out_obs_ms = self._stream_obs_stamp_ms
+                # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe)
+                fk_next = self.tree.forward_kinematics(res.q_next, q_obs)
+                is_safe, _, _ = self.solver.collision.evaluate(fk_next)
+                if not res.feasible or not is_safe or not np.all(np.isfinite(res.q_next)):
+                    self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
+                    out_q = self._q_cmd.copy()
+                    out_obs_ms = self._stream_obs_stamp_ms
+                else:
+                    self._qd_cmd = res.qd
+                    self._q_cmd = res.q_next
+                    out_q = self._q_cmd.copy()
+                    out_obs_ms = self._stream_obs_stamp_ms
 
         if event_to_emit is not None:
             self._emit(event_to_emit)
