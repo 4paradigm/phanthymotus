@@ -69,6 +69,14 @@ def test_assemble_joins_content_and_tool_call_fragments():
     assert "thinking" not in msg["content"]
 
 
+def test_a_call_without_arguments_gets_an_empty_object():
+    text = sse(delta({"tool_calls": [{"index": 0, "id": "t", "type": "function",
+                                      "function": {"name": "file_diff", "arguments": ""}}]}),
+               delta(finish="tool_calls"))
+    call = assemble_stream(lines(text))["choices"][0]["message"]["tool_calls"][0]
+    assert call["function"]["arguments"] == "{}"
+
+
 def test_error_chunk_is_transient_and_carries_request_id():
     text = sse(delta({"content": "x"}), {"error": {"message": "upstream reset"}},
                done=False)

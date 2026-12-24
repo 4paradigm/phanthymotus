@@ -429,6 +429,12 @@ def assemble_stream(lines, endpoint: str = "", rid: str = "") -> dict:
         raise TransientLLMError(message)
     message = {"role": "assistant", "content": "".join(content)}
     if calls:
+        # A call to a tool with no parameters streams no argument fragments at
+        # all (seen live on `file_diff`), where the non-streaming answer says
+        # "{}". The message goes back into the transcript, so keep it valid JSON.
+        for c in calls.values():
+            if not c["function"]["arguments"].strip():
+                c["function"]["arguments"] = "{}"
         message["tool_calls"] = [calls[i] for i in sorted(calls)]
     return {
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
