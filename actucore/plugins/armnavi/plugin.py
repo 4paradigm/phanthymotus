@@ -150,6 +150,7 @@ class ArmNaviPlugin:
         self._last_tick = 0.0
         self._acp_action_id = ""
         self._acp_action_name = ""
+        self._acp_failures: int = 0
 
         # Config + End-effector profile
         self._config = self._build_policy_config()
@@ -232,13 +233,16 @@ class ArmNaviPlugin:
         self._view_stop = threading.Event()
 
     def _build_policy_config(self) -> policy_mod.Config:
-        return policy_mod.Config(
+        cfg = policy_mod.Config(
             **{
                 k: v
                 for k, v in self._cfg.items()
                 if k in policy_mod.Config.__dataclass_fields__ and v is not None
             }
         )
+        if self._cfg.get("min_table_z_m") is not None:
+            cfg.explicit_min_table_z = True
+        return cfg
 
     def _initial_profile(self) -> profile_mod.EEFProfile:
         raw_profile = self._cfg.get("eef_profile")
@@ -684,6 +688,7 @@ class ArmNaviPlugin:
             self._published = 0
             self._paused = False
             self._last_error = ""
+            self._acp_failures = 0
             self._last_decision = None
             self._last_tick = 0.0
             self._state_gen += 1
@@ -1676,9 +1681,11 @@ class ArmNaviPlugin:
                 self._cfg["min_table_z_m"] = None
                 self._config.min_table_z_m = policy_mod.Config.min_table_z_m
                 self._explicit_min_table_z = False
+                self._config.explicit_min_table_z = False
                 changed["min_table_z_m"] = None
             elif "min_table_z_m" in pending_cfg:
                 self._explicit_min_table_z = True
+                self._config.explicit_min_table_z = True
             if "min_depth_m" in pending_cfg or "max_depth_m" in pending_cfg:
                 self._scene_estimator.configure(
                     min_depth_m=pending_cfg.get("min_depth_m"),
@@ -1801,6 +1808,10 @@ class ArmNaviPlugin:
                 f"当前视野未检测到桌面平面，按地面/工作空间下界 ({self._config.min_table_z_m:.2f} m) "
                 "与 3D 障碍物保护运行（若面前存在深色/反光桌请配置 min_table_z_m 或开启 require_table_surface=true）"
             )
+        if self._acp_failures > 0:
+            out.append(
+                f"ACP 完成事件回调累计失败 {self._acp_failures} 次 —— 请检查 Agent Core 连通性（AGENT_CORE_URL）"
+            )
         # Deduplicate while preserving order
         seen: set[str] = set()
         return [n for n in out if not (n in seen or seen.add(n))]
@@ -1832,8 +1843,10 @@ class ArmNaviPlugin:
         low = topic.lower()
         fmt_norm = str(fmt or "").strip().lower()
         if fmt_norm:
-            if fmt_norm in ("image/depth-zlib", "image/depth-z16"):
+            if fmt_norm == "image/depth-zlib":
                 return "depth_map"
+            if fmt_norm == "image/depth-z16":
+                return "retired_depth_z16"
             if fmt_norm == "image/jpeg":
                 return "image"
             if fmt_norm in ("state/eef", "state/joint"):
@@ -1878,6 +1891,11 @@ class ArmNaviPlugin:
         for topic in topics:
             topic_fmt = fmt_by_topic.get(topic, "")
             role = self._role_of(topic, topic_fmt)
+            if role == "retired_depth_z16":
+                return binding, (
+                    f"深度输入是 image/depth-z16：{topic}。该格式已停用 —— "
+                    "请把驱动镜像更新到含 phanthymotus-driver#419 的版本，改发 image/depth-zlib"
+                )
             if role == "depth_map":
                 binding["depth_map"] = topic
                 self._depth_format = str(topic_fmt or "image/depth-zlib").strip().lower()
@@ -1928,10 +1946,7 @@ class ArmNaviPlugin:
                 intr = self._intrinsics
             w = intr.width if intr is not None else None
             h = intr.height if intr is not None else None
-            if self._depth_format == "image/depth-z16":
-                arr = depth_mod.decode_z16(raw, width=w, height=h)
-            else:
-                arr = depth_mod.decode_zlib(raw, width=w, height=h)
+            arr = depth_mod.decode_zlib(raw, width=w, height=h)
         except Exception:  # noqa: BLE001
             return
         with self._obs_lock:
@@ -3006,13 +3021,16 @@ class ArmNaviPlugin:
     def _post_acp(self, action_id: str, status: str, result: dict):
         from ..acp import post_acp
 
-        post_acp(
+        ok = post_acp(
             action_id,
             self.PREFIX,
             status,
             result,
             timeout_s=_ACP_CALLBACK_TIMEOUT_S,
         )
+        if not ok:
+            with self._lock:
+                self._acp_failures += 1
 
     # ── Background debug view publisher (human-only; never stalls control) ───
 

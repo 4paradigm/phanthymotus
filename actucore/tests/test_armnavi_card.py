@@ -1493,9 +1493,34 @@ def test_config_action_resets_min_table_z_and_updates_scene_depth_bounds():
 
 
 def test_role_of_respects_data_json_format_even_when_topic_ends_with_image():
-    """Explicit `format='data/json'` must never be overridden by a `/image` or `/depth` suffix."""
+    """Explicit `format='data/json'` must never be overridden by a `/image` or `/depth` suffix,
+    and retired `image/depth-z16` must be rejected loudly at start."""
     card = ArmNaviPlugin({}, executor=None)
     assert card._role_of("/custom/vop/image", "data/json") == "json"
     assert card._role_of("/custom/vop/depth", "data/json") == "json"
-    assert card._role_of("/cam/depth", "image/depth-z16") == "depth_map"
+    assert card._role_of("/cam/depth", "image/depth-zlib") == "depth_map"
+    assert card._role_of("/cam/depth", "image/depth-z16") == "retired_depth_z16"
+
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": {
+            "control_interface": "motus.control/1",
+            "mode": "eef_pose",
+            "dof": 7,
+            "frame": "base_link",
+            "rate": {"expected_hz": 15.0, "max_hz": 30.0, "watchdog_ms": 500},
+            "limits": {"lower": [-1.2, -1.2, -0.4, -1, -1, -1, -1], "upper": [1.2, 1.2, 1.5, 1, 1, 1, 1]},
+        },
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "input_bindings": [
+            {"topic": "/cam/objects", "format": "data/json"},
+            {"topic": "/cam/depth", "format": "image/depth-z16"},
+            {"topic": "/actucore/ik/eef_pose", "format": "state/eef"},
+        ],
+        "camera_info": _camera_info_eye_to_hand(),
+    })
+    assert res["state"] == "error"
+    assert "image/depth-z16" in res["message"]
+    assert "image/depth-zlib" in res["message"]
+
 

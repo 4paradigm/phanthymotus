@@ -118,8 +118,6 @@ def half_vfov(declaration: dict) -> tuple:
             return math.atan((h / 2.0) / fy), "derived-from-K"
 
     angle = declaration.get("half_vfov_rad")
-    if angle is None:
-        angle = declaration.get("half_fov_v_rad")
     if angle is not None:
         if isinstance(angle, bool) or not isinstance(angle, (int, float)):
             return None, f"half_vfov_rad 不是数字：{angle!r}"

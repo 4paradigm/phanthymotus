@@ -1238,5 +1238,133 @@ def test_scene_estimator_clusters_corridor_obstacles_without_table():
     assert all(x < 0.52 for x in xs), snap.obstacles
 
 
+def test_base_link_place_on_table_refuses_without_table_or_explicit_min_table_z():
+    """On a ground frame (`base_link`), `place(relation='table'|'left_of'|...)` must NOT
+    silently treat the default 0.02 m ground floor as a tabletop when `scene.table is None`
+    and `explicit_min_table_z` is False."""
+    prof = prof_mod.PRESETS["parallel_gripper"]
+    cfg = policy_mod.Config(min_table_z_m=0.02, explicit_min_table_z=False, auto_table_avoidance=False)
+    policy_mod.adopt_descriptor(cfg, {"frame": "base_link"}, explicit_min_table_z=False)
+    assert cfg.table_z_floor_unconfigured is False
+    assert cfg.explicit_min_table_z is False
+
+    live_tcp = (0.45, 0.0, 0.35, 0.0, 0.0, 0.0, 1.0)
+    held = policy_mod.HeldPayload(target="cup", obj_in_tcp=(0.0, 0.0, 0.05), bottom_offset_z=0.08)
+
+    h, r, _, err = policy_mod.compute_place_poses(
+        live_tcp,
+        held=held,
+        relation="table",
+        offset_xyz=(0.0, 0.0, 0.0),
+        release_clearance_m=0.015,
+        profile=prof,
+        config=cfg,
+        scene=scene_mod.SceneSnapshot(frame="base_link", table=None),
+    )
+    assert h is None and r is None and "桌面高度" in err
+
+    # With `auto_table_avoidance=True`, MODE_PLACE waits in BLIND until depth table arrives
+    cfg_wait = policy_mod.Config(min_table_z_m=0.02, explicit_min_table_z=False, auto_table_avoidance=True)
+    st = policy_mod.State(mode=policy_mod.MODE_PLACE, frame="base_link", profile=prof, place_relation="table")
+    dec = policy_mod.step(
+        candidates_3d=[],
+        live_flange_pose=geom_mod.tcp_to_flange(live_tcp, prof.tcp_offset),
+        has_extrinsics=True,
+        config=cfg_wait,
+        state=st,
+        dt=0.05,
+        scene=scene_mod.SceneSnapshot(frame="base_link", table=None),
+    )
+    assert dec.flange_pose is None and dec.status == policy_mod.BLIND
+
+    # Explicitly setting `min_table_z_m` (even equal to 0.02) enables table fallback
+    cfg_exp = policy_mod.Config(min_table_z_m=0.02)
+    policy_mod.adopt_descriptor(cfg_exp, {"frame": "base_link"}, explicit_min_table_z=True)
+    assert cfg_exp.explicit_min_table_z is True
+    h2, r2, _, err2 = policy_mod.compute_place_poses(
+        live_tcp,
+        held=held,
+        relation="table",
+        offset_xyz=(0.0, 0.0, 0.0),
+        release_clearance_m=0.015,
+        profile=prof,
+        config=cfg_exp,
+        scene=scene_mod.SceneSnapshot(frame="base_link", table=None),
+    )
+    assert err2 == "" and h2 is not None and r2 is not None
+
+
+def test_require_table_surface_false_approach_surfaces_degraded_and_proceeds():
+    """With `require_table_surface=False` on `torso_link` and no detected tabletop,
+    `info()['degraded']` must warn the operator while `approach` proceeds under the
+    ground/workspace floor + 3D corridor obstacles."""
+    intr, extr = _overhead_camera(cam_pos=(0.45, 0.0, 0.55), frame="torso_link")
+    card = ArmNaviPlugin(
+        {"rate_hz": 15.0, "require_table_surface": False, "confirm_hits": 1, "confirm_window": 1},
+        executor=None,
+    )
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0, "watchdog_ms": 500},
+        "limits": {
+            "lower": [-0.3, -0.6, -0.6, -1.0, -1.0, -1.0, -1.0],
+            "upper": [0.85, 0.6, 0.6, 1.0, 1.0, 1.0, 1.0],
+        },
+    }
+    cam_info = {
+        "/cam/depth": {
+            "schema": "motus.camera/1",
+            "id": "head",
+            "format": "image/depth-zlib",
+            "width": intr.width,
+            "height": intr.height,
+            "K": [intr.fx, 0, intr.cx, 0, intr.fy, intr.cy, 0, 0, 1],
+            "extrinsics": {
+                "schema": "motus.camera_extrinsics/1",
+                "mount": "eye_to_hand",
+                "parent_frame": "torso_link",
+                "matrix": extr.matrix.tolist(),
+                "source": "measured",
+            },
+        },
+        "/cam/objects": {"schema": "motus.camera/1", "id": "head", "format": "data/json"},
+    }
+    start_res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+    })
+    assert start_res["state"] == "running", start_res
+
+    # Before any tabletop is detected, degraded must surface the table-free fallback warning
+    degraded = card.dispatch("armnavi", {"action": "info"})["degraded"]
+    assert any("未检测到桌面平面" in d for d in degraded), degraded
+
+    # Feed a table-free depth map containing only a target patch at (0.50, 0.0, -0.05)
+    h, w = intr.height, intr.width
+    depth = np.full((h, w), np.nan, dtype=np.float32)
+    proj = cam_mod.base_to_pixel((0.50, 0.0, -0.05), extr, intr)
+    assert proj is not None
+    pu, pv, pz = proj
+    depth[max(0, int(pv) - 18):min(h, int(pv) + 18), max(0, int(pu) - 18):min(w, int(pu) + 18)] = float(pz)
+    t_ms = 1_700_000_000_000
+    with card._obs_lock:
+        card._depth_map = depth
+        card._depth_ms = t_ms
+    card.ingest_json({"frame": "torso_link", "pose": [0.25, 0.0, 0.05, 0.0, 0.0, 0.0, 1.0], "stamp_ms": t_ms}, now_ms=t_ms)
+    card.ingest_json({
+        "objects": [{"name": "cup", "confidence": 0.9, "bbox_norm": [pu / w - 0.04, pv / h - 0.04, pu / w + 0.04, pv / h + 0.04]}],
+        "timestamp": t_ms / 1000.0,
+    }, now_ms=t_ms)
+    assert card.dispatch("armnavi", {"action": "approach", "target": "cup"})["state"] == "running"
+    cmd, dec = card.next_command(now_ms=t_ms, dt=0.066)
+    assert cmd is not None and dec.status in (policy_mod.APPROACHING, policy_mod.TRANSIT), dec
+
+
+
 
 

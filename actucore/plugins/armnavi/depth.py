@@ -1,8 +1,9 @@
 """Depth decoding and manipulation-grade target 3D sampling (ROS-free).
 
-Supports `image/depth-zlib` (little-endian uint16 millimetres, 0 = invalid) at
-standard 640x480 or any camera-declared `(width, height)`, plus uncompressed
-`image/depth-z16`.
+Supports `image/depth-zlib` (zlib-compressed little-endian uint16 millimetres,
+0 = invalid) at standard 640x480 or any camera-declared `(width, height)`.
+(`image/depth-z16` as a wire format is retired in `phanthymotus-driver#419`;
+`decode_z16` decodes the uncompressed uint16-mm buffer after zlib inflation.)
 
 Zero always means "no reading", never "0 m". Every sampler returns `None` when
 insufficient valid depth pixels exist inside the target box.

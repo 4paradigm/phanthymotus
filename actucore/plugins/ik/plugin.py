@@ -773,13 +773,25 @@ class IKPlugin:
         except (TypeError, ValueError, OverflowError):
             max_cmd_ttl = watchdog_ms
         ttl_cap = min(v for v in (max_cmd_ttl, watchdog_ms) if v > 0) if (max_cmd_ttl > 0 or watchdog_ms > 0) else 0
-        # Apply the 150 ms cross-domain jitter floor consistently whether or not the
-        # downstream driver declares `watchdog_ms` / `max_command_ttl_ms`, while still
-        # honouring any explicit downstream cap when declared (note: if a driver sets
-        # `watchdog_ms < 150`, `ttl_cap` takes precedence and the 150 ms floor does not hold).
-        ttl_ms = max(ttl_ms, 150)
+        # Apply configurable cross-domain jitter floor (`min_ttl_ms`, default 150 ms;
+        # set 0 to disable) consistently whether or not the downstream driver declares
+        # `watchdog_ms` / `max_command_ttl_ms`. When a downstream cap is declared it
+        # always takes precedence; when omitted (`ttl_cap == 0`), bound by 250 ms so
+        # stale commands never stay valid unboundedly.
+        raw_min_ttl = self._cfg.get("min_ttl_ms", 150)
+        if raw_min_ttl is None or isinstance(raw_min_ttl, bool):
+            min_ttl_ms = 150
+        else:
+            try:
+                f_min_ttl = float(raw_min_ttl)
+                min_ttl_ms = max(0, min(250, int(f_min_ttl))) if math.isfinite(f_min_ttl) else 150
+            except (TypeError, ValueError, OverflowError):
+                min_ttl_ms = 150
+        ttl_ms = max(ttl_ms, min_ttl_ms)
         if ttl_cap > 0:
             ttl_ms = min(ttl_cap, ttl_ms)
+        else:
+            ttl_ms = min(250, ttl_ms)
 
         prev_descriptor = self._descriptor
         with self._lock:

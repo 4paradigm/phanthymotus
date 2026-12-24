@@ -412,6 +412,10 @@ plugins:
     # 单臂驱动留空即可。
     arm_group: ""
     rate_hz: null
+    # 跨域 DDS/socket-bridge 抖动 TTL 下限（ms）：Tianyi 2.0 真机 30 Hz 实测 66 ms 丢帧 21.5%，
+    # 150 ms 零丢帧；仍严格受下游 descriptor.rate.watchdog_ms / max_command_ttl_ms 上限约束
+    # （未声明上限时硬夹至 250 ms；设为 0 可关闭该下限）。
+    min_ttl_ms: 150
     priority: 50
     resource: arm
     # 连续性与收敛门禁（保守工程估计值，沿用 PR #544 默认参数）

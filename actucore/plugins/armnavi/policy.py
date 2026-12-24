@@ -108,6 +108,7 @@ class Config:
 
     # Safety guards (base_link / torso_link coordinates; all margins estimated pending machine tuning)
     min_table_z_m: float = 0.02            # estimated floor fallback when auto_table_avoidance has no depth plane
+    explicit_min_table_z: bool = False     # True only when operator configured min_table_z_m or driver declared table_z_m
     table_z_floor_unconfigured: bool = False  # set by adopt_descriptor on non-ground frames without table_z_m
     auto_table_avoidance: bool = True
     require_table_surface: bool = False    # True = fail-closed on non-ground frames when no tabletop is seen; False = allow table-free scenes (mid-air handover/shelf) bounded by ground/workspace floor + 3D corridor obstacles
@@ -460,6 +461,7 @@ def adopt_descriptor(
     # level, so tabletop targets naturally sit at negative Z. Prefer an explicit
     # descriptor `table_z_m` surface if provided; otherwise rely on depth auto-table
     # detection (fail-closed in BLIND when absent) and emit a clear degraded warning.
+    config.explicit_min_table_z = bool(explicit_min_table_z)
     config.table_z_floor_unconfigured = False
     if not explicit_min_table_z and frame and not _is_ground_or_table_base_frame(frame):
         declared_table_z = descriptor.get("table_z_m")
@@ -469,6 +471,7 @@ def adopt_descriptor(
             and math.isfinite(float(declared_table_z))
         ):
             config.min_table_z_m = float(declared_table_z)
+            config.explicit_min_table_z = True
             notes.append(
                 f"下游上身坐标系 {descriptor.get('frame')!r} 声明了桌面高度 "
                 f"table_z_m={config.min_table_z_m:.2f} m，已采纳为 min_table_z_m"
@@ -1705,7 +1708,7 @@ def compute_place_poses(
     table_z: float | None = None
     if scene is not None and scene.table is not None:
         table_z = float(scene.table.z_m)
-    elif not config.table_z_floor_unconfigured:
+    elif config.explicit_min_table_z and not config.table_z_floor_unconfigured:
         table_z = float(config.min_table_z_m)
 
     if dest_pos is None and rel != "table":
@@ -2015,26 +2018,33 @@ def step(
     # ── Mode 2b: PLACE (lock destination -> hover transit -> vertical descend) ──
     if state.mode == MODE_PLACE:
         # Relations that land directly on the tabletop (`table`, `left_of`, `right_of`,
-        # `front_of`) ALWAYS require a valid tabletop plane (or explicit `min_table_z_m`);
-        # `on` / `into` use the destination object's own 3D top height and only require a
-        # tabletop plane when `require_table_surface=True`.
-        needs_table_plane = (
+        # `front_of`) ALWAYS require a valid detected tabletop plane or an explicit
+        # operator/driver `min_table_z_m` / `table_z_m` — never fall back to the default
+        # `base_link` 0.02 m ground floor. `on` / `into` use the destination object's own
+        # 3D top height and only require a tabletop plane when `require_table_surface=True`.
+        needs_table_surface = (
             state.place_relation in ("table", "left_of", "right_of", "front_of")
-            or config.require_table_surface
+            and not config.explicit_min_table_z
         )
-        if config.table_z_floor_unconfigured:
+        if config.table_z_floor_unconfigured and not config.auto_table_avoidance:
+            state.failed_reason = (
+                "上身/非地面坐标系未配置桌面高度 min_table_z_m，且已关闭深度自动桌面检测，"
+                "无防撞桌保护，拒绝执行放置"
+            )
+            state.phase = FAILED
+            return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+        if needs_table_surface or (config.table_z_floor_unconfigured and config.require_table_surface):
             if not config.auto_table_avoidance:
                 state.failed_reason = (
-                    "上身/非地面坐标系未配置桌面高度 min_table_z_m，且已关闭深度自动桌面检测，"
-                    "无防撞桌保护，拒绝执行放置"
+                    "缺少桌面高度信息（深度桌面自动检测已关闭且未显式配置 min_table_z_m），拒绝执行放置"
                 )
                 state.phase = FAILED
                 return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
-            if needs_table_plane and (scene is None or scene.table is None):
+            if scene is None or scene.table is None:
                 state.acquiring_for_s += dt
                 if state.acquiring_for_s >= config.acquire_timeout_s:
                     state.failed_reason = (
-                        f"上身/非地面坐标系未配置 min_table_z_m，且在 {config.acquire_timeout_s:g} s 内"
+                        f"未显式配置桌面高度 min_table_z_m，且在 {config.acquire_timeout_s:g} s 内"
                         "未能通过深度图检测到有效桌面平面，拒绝放置"
                     )
                     state.phase = FAILED

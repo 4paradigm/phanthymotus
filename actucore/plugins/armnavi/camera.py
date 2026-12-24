@@ -156,7 +156,16 @@ def parse_intrinsics(
         if vf is not None and vf_src not in ("derived-from-aspect", "derived-from-K"):
             fy = (h / 2.0) / math.tan(vf)
         else:
-            fy = fx
+            alt_vf = declaration.get("half_fov_v_rad")
+            if (
+                not isinstance(alt_vf, bool)
+                and isinstance(alt_vf, (int, float))
+                and math.isfinite(float(alt_vf))
+                and 0.0 < float(alt_vf) < math.pi / 2.0
+            ):
+                fy = (h / 2.0) / math.tan(float(alt_vf))
+            else:
+                fy = fx
         notes.append("相机未提供内参矩阵 K，按声明的 half_fov_rad 推导焦距并假设光心居中")
         return (
             Intrinsics(

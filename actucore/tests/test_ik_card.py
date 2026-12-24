@@ -1903,8 +1903,8 @@ def test_ik_config_validation_and_stream_scene_clear():
 
 def test_ik_ttl_floor_applies_consistently_when_driver_omits_watchdog_and_ttl_cap():
     """When downstream descriptor declares neither `watchdog_ms` nor `max_command_ttl_ms`
-    (`ttl_cap == 0`), IK must still apply the 150 ms cross-domain jitter floor and surface
-    the effective `ttl_ms` in `info()`."""
+    (`ttl_cap == 0`), IK applies the configurable `min_ttl_ms` floor (default 150 ms)
+    bounded at 250 ms, and honours `min_ttl_ms=0` to disable the floor."""
     desc = _single_arm_descriptor(expected_hz=30.0)
     desc["rate"].pop("watchdog_ms", None)
     desc["rate"].pop("max_command_ttl_ms", None)
@@ -1916,7 +1916,26 @@ def test_ik_ttl_floor_applies_consistently_when_driver_omits_watchdog_and_ttl_ca
     })
     assert res["state"] == "running", res
     info = card.dispatch("ik", {"action": "info"})
-    assert info["ttl_ms"] >= 150
+    assert 150 <= info["ttl_ms"] <= 250
+
+    # Configurable min_ttl_ms=0 disables the floor (stays at nominal ~66 ms for 30 Hz)
+    card_no_floor = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "rate_hz": 30.0, "min_ttl_ms": 0}, executor=None)
+    res2 = card_no_floor.dispatch("ik", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/robot/joints"],
+    })
+    assert res2["state"] == "running", res2
+    assert card_no_floor.dispatch("ik", {"action": "info"})["ttl_ms"] < 100
+
+    # Even with an oversized min_ttl_ms and no downstream cap, TTL is capped at 250 ms
+    card_high = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "rate_hz": 30.0, "min_ttl_ms": 999}, executor=None)
+    assert card_high.dispatch("ik", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/robot/joints"],
+    })["state"] == "running"
+    assert card_high.dispatch("ik", {"action": "info"})["ttl_ms"] == 250
 
 
 def test_scene_table_wire_contract_round_trips_between_armnavi_and_ik_collision():
