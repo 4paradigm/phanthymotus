@@ -310,6 +310,16 @@ class ArmNaviPlugin:
                         "type": "number",
                         "description": "本次抵近的 TCP 安全余量（米），不填则沿用当前 eef_profile（带手指末端自动保护下限 >= finger_length + 0.015m）",
                     },
+                    "input_topics": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "画布启动传入的输入话题列表",
+                    },
+                    "input_bindings": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "画布启动传入的输入话题与声明格式映射（[{topic, format}]）",
+                    },
                     "approach_mode": {
                         "type": "string",
                         "enum": ["auto", *profile_mod.APPROACH_MODES],

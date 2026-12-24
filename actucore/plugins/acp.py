@@ -20,14 +20,24 @@ log = logging.getLogger(__name__)
 DEFAULT_ACP_CALLBACK_TIMEOUT_S = 5.0
 
 
-def _sanitize_json(value):
+def _sanitize_json(value, *, path: str = "", dropped: list[str] | None = None):
     """Replace non-finite floats (NaN/Inf) with None so `allow_nan=False` never drops an ACP completion."""
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        if math.isfinite(value):
+            return value
+        if dropped is not None:
+            dropped.append(path or "<root>")
+        return None
     if isinstance(value, dict):
-        return {k: _sanitize_json(v) for k, v in value.items()}
+        return {
+            k: _sanitize_json(v, path=f"{path}.{k}" if path else str(k), dropped=dropped)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
-        return [_sanitize_json(v) for v in value]
+        return [
+            _sanitize_json(v, path=f"{path}[{i}]", dropped=dropped)
+            for i, v in enumerate(value)
+        ]
     return value
 
 
@@ -48,16 +58,25 @@ def post_acp(
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     try:
-        payload = json.dumps(
-            _sanitize_json({
+        sanitized_fields: list[str] = []
+        body = _sanitize_json(
+            {
                 "action_id": action_id,
                 "status": status,
                 "result": result,
                 "tool": tool,
                 "ts": time.time(),
-            }),
-            allow_nan=False,
-        ).encode()
+            },
+            dropped=sanitized_fields,
+        )
+        if sanitized_fields:
+            log.warning(
+                "%s ACP (%s) sanitized non-finite float(s) to null: %s",
+                tool,
+                action_id,
+                ", ".join(sanitized_fields[:8]),
+            )
+        payload = json.dumps(body, allow_nan=False).encode()
         request = urllib.request.Request(
             f"{url}/api/acp/complete",
             data=payload,

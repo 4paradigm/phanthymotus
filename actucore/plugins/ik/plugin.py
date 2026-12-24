@@ -507,6 +507,10 @@ class IKPlugin:
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "input_bindings": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                    },
                     "control_interface": {"type": "object"},
                     "urdf_xml": {"type": "string"},
                 },
