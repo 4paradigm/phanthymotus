@@ -214,7 +214,7 @@ class LocalEsdf:
             return None
         min_req = float(half_width_m) + float(safety_margin_m)
         min_gap = 2.0 * (float(half_width_m) + 0.04)
-        max_gap = 1.65
+        max_gap = 1.30
         ys = np.linspace(-1.40, 1.40, 57, dtype=np.float64)
         best = None
         for x in (0.65, 0.90, 1.15, 1.40):

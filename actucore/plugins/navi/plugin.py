@@ -1714,18 +1714,18 @@ class NaviPlugin:
                         max(0.08, self._config.clearance_margin_m),
                     )) is not None):
                 # Dedicated doorway centering mode: align cleanly to the geometric
-                # centerline of a narrow doorway and traverse steadily without
-                # lateral wall-repulsion veering.
+                # centerline of a narrow doorway (< 1.30 m) and traverse steadily
+                # without lateral wall-repulsion veering or corridor oscillation.
                 door_x, door_y, _ = door
-                door_yaw = max(-0.45, min(0.45, math.atan2(door_y, max(0.55, door_x))))
-                aligned = abs(door_y) <= 0.10 and abs(door_yaw) <= math.radians(10)
+                door_yaw = max(-0.25, min(0.25, math.atan2(door_y, max(0.70, door_x))))
+                aligned = abs(door_y) <= 0.12 and abs(door_yaw) <= math.radians(10)
                 door_vx = max(
                     self._config.floor_vx,
-                    min(self._config.vx_max, 0.22 if aligned else 0.18),
+                    min(self._config.vx_max, 0.24 if aligned else 0.20),
                 )
-                door_wz = max(
-                    -self._config.wz_max,
-                    min(self._config.wz_max, (0.9 if aligned else 1.3) * door_yaw),
+                door_wz = (
+                    0.0 if aligned
+                    else max(-0.18, min(0.18, 0.65 * door_yaw))
                 )
                 if 0.0 < abs(door_wz) < self._config.floor_wz_moving:
                     door_wz = (math.copysign(self._config.floor_wz_moving, door_wz)
@@ -1892,6 +1892,23 @@ class NaviPlugin:
                     )
         if decision.values and abs(decision.values[1]) > 1e-6:
             self._state.reverse_stuck_s = 0.0
+        # Wall-hugging pivot deadlock escape: when in-place rotation is blocked
+        # by a wall beside/behind the chassis (`not front_blocked`, `cmd == (0,0)`),
+        # pull straight forward slightly to open pivot clearance before resuming turn.
+        if (decision.status == policy_mod.AVOIDING
+                and (not decision.values or not any(decision.values))
+                and not self._state.reactive.front_blocked
+                and not on_final_leg
+                and "原地转向净空不足" in (decision.reason or "")):
+            pull_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.6, 0.18))
+            if pull_vx > 0.0 and clear_live((pull_vx, 0.0, 0.0)):
+                pull_cmd = [0.] * ACTION_DIM
+                pull_cmd[0] = pull_vx
+                decision = policy_mod.Decision(
+                    pull_cmd, policy_mod.AVOIDING, "贴墙避障：先向前拉出转向净空",
+                    distance_m=decision.distance_m, bearing=decision.bearing,
+                    place_body_points=decision.place_body_points,
+                )
         # Static-map-guarded bounded short reverse escape for place_route
         # without LiDAR when trapped in front+pivot deadlock with no lateral
         # escape: requires both rear blind-zone memory clear (checked in
@@ -3335,7 +3352,7 @@ class NaviPlugin:
                 feedback_age = self._odom_max_age_ms
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
                 depth_age = self._config.max_depth_age_ms or max_age
-                registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
+                registered_age = max(depth_age, 1050) if self._config.max_depth_age_ms is None else depth_age
                 fresh_verified_lidar = (
                     self._lidar_points is not None
                     and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms
