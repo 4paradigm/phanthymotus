@@ -2002,3 +2002,20 @@ def test_detect_doorway_center_finds_offset_doorway_and_ignores_open_corridor():
     ])
     esdf2.update(wide, now_s=1.0)
     assert esdf2.detect_doorway_center(goal_yaw_rad=0.0, half_width_m=0.33, safety_margin_m=0.08) is None
+
+
+def test_turn_side_blocked_guard_never_overrides_uturn():
+    """Facing 150-180 deg away from doorway with a side wall must U-turn, never drive forward."""
+    import math
+    from plugins.navi.local_esdf import LocalEsdf
+
+    esdf = LocalEsdf()
+    # Right-side wall at y=-0.65, straight ahead clear.
+    xs = np.linspace(0.0, 1.2, 25)
+    wall = np.column_stack([xs, np.full_like(xs, -0.65)])
+    esdf.update(wall, now_s=1.0)
+    # 90-deg corridor turn -> guard fires when side wall blocks turn.
+    assert esdf.turn_side_blocked_ahead_clear(-math.radians(90), 0.33, 0.08) is True
+    # 150-deg / 180-deg U-turn -> guard must NOT fire.
+    assert esdf.turn_side_blocked_ahead_clear(-math.radians(150), 0.33, 0.08) is False
+    assert esdf.turn_side_blocked_ahead_clear(math.radians(175), 0.33, 0.08) is False

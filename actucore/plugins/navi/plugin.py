@@ -1690,7 +1690,8 @@ class NaviPlugin:
                 and route.mppi_hold_s > 0.0
             )
             if (not on_final_leg and distance > 0.60
-                    and abs(yaw_err) > math.radians(25)
+                    and math.radians(25) < abs(yaw_err) < math.radians(110)
+                    and self._published_twist[0] > 0.05
                     and not self._state.reactive.front_blocked
                     and decision.place_body_points is not None and len(decision.place_body_points) > 0
                     and route.local_esdf.turn_side_blocked_ahead_clear(

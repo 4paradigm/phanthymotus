@@ -164,7 +164,7 @@ class LocalEsdf:
         straight ahead is genuinely open, and the desired turn side is still a
         solid wall (the real corner has not opened yet).
         """
-        if abs(yaw_err_rad) < math.radians(25):
+        if abs(yaw_err_rad) < math.radians(25) or abs(yaw_err_rad) >= math.radians(110):
             return False
         fwd = self._sample_points([(x, 0.0) for x in (0.30, 0.55, 0.80, 1.00)])
         if float(fwd.min()) < float(radius_m) + float(safety_margin_m) + 0.15:
