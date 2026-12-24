@@ -401,9 +401,10 @@ plugins:
     # 之前不创建 ROS 节点与控制线程，所有运动接口均 fail-closed。
     enabled: true
     control_hz: 50.0
-    # 估计保守接触守护阈值（Kuavo 5-W #026 稳态跟踪误差 <=0.005 rad、movej
-    # 瞬态峰值 ~0.09 rad；0.25 rad / 0.02 m 兼顾柔顺 WBC 滞后与硬碰撞急停）。
-    following_error_rad: 0.25
+    # 实测标定的接触守护阈值（Kuavo 5-W #026 上 0.25 rad 在 speed=0.9 自由空间
+    # 挥臂时因 WBC 柔顺平滑滞后触发误报 blocked_by_contact；0.35 rad 为实测可稳定
+    # 通过全速自由运动且能及时截停硬碰撞的下界，棱柱关节按 0.02 m）。
+    following_error_rad: 0.35
     following_error_m: 0.02
     self_collision_check: true
     collision_margin_m: 0.02

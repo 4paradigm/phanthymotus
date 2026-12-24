@@ -59,7 +59,7 @@ class SpatialActionSequencePlugin:
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
         self._control_hz = float(self._cfg.get("control_hz") or 50.0)
-        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.25)
+        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.35)
         self._following_error_m = float(self._cfg.get("following_error_m") or 0.02)
         self._workspace_z_min_m = self._cfg.get("workspace_z_min_m")
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
@@ -280,9 +280,9 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Bounded ceiling: 0.45 rad (~26 deg, <=1.8x default 0.25 rad) so wire config cannot disable the contact guard
-                if not math.isfinite(v) or v <= 0.0 or v > 0.45:
-                    return {"ok": False, "error": "following_error_rad must be in (0, 0.45]"}
+                # Bounded ceiling: 0.50 rad (~29 deg, <=1.43x empirically validated 0.35 rad default)
+                if not math.isfinite(v) or v <= 0.0 or v > 0.50:
+                    return {"ok": False, "error": "following_error_rad must be in (0, 0.5]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
