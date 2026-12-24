@@ -514,6 +514,7 @@ class IKPlugin:
                         "items": {"type": "object"},
                     },
                     "control_interface": {"type": "object"},
+                    "eef_profile": {"type": "object"},
                     "urdf_xml": {"type": "string"},
                 },
                 "required": ["action"],

@@ -2960,7 +2960,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
       else if (val === 'false') args[key] = false;
       else if (
         (val.startsWith('[') || val.startsWith('{'))
-        && (!propDef.type || propTypes.includes('array') || propTypes.includes('object'))
+        && (propTypes.includes('array') || propTypes.includes('object'))
       ) {
         try { args[key] = JSON.parse(val); } catch { args[key] = val; }
       }

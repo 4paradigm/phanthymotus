@@ -50,7 +50,7 @@ driver: eef_grasp (独立末端抓取卡，屏蔽灵巧手 / 二指夹爪 / 吸�
 }
 ```
 
-- `agent-core` 启动项目时自动把画布上手驱动声明的 `eef_profile` 同时下发给参与 `control/eef` 连线的 `armnavi` 和 `ik`（前者用于 TCP 抵近换算，后者用于将外挂手部纳入自碰撞胶囊体检测）。
+- `agent-core` 启动项目时自动把画布上手驱动声明的 `eef_profile` 同时下发给参与 `control/eef` 连线的 `armnavi` 和 `ik`（前者用于 TCP 抵近换算，后者用于将外挂手部纳入自碰撞胶囊体检测）。手/夹爪驱动须保证在 `start()` 之前调用 `info()` 即可返回静态 `eef_profile`（`agent-core` 在发现阶段按 `control/grasp`/`state/grasp` 端口或 `x-declares-eef-profile: true` 惰性探测 `info()`，不改变画布启动拓扑顺序）。
 - `armnavi` 对所有手执行同一条抵近公式：
   $$p_{\text{tcp,approach}} = p_{\text{obj}} - d_{\text{standoff}} \cdot \hat{a}, \qquad T_{\text{base}\to\text{flange}} = T_{\text{base}\to\text{tcp}} \cdot \left(T_{\text{flange}\to\text{tcp}}\right)^{-1}$$
 - 换手时无需改 `armnavi` 代码：二指夹爪自动从上方抵近并补偿 15 cm 轴向偏移，灵巧手自动从侧方抵近并补偿掌心偏移与 90° 朝向，且抵近完成时都会返回统一结构的 `handoff` 载荷（目标基坐标、估算尺寸、当前 TCP/法兰位姿、接近轴方向、建议推进深度）。

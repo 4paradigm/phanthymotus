@@ -161,6 +161,18 @@ class SceneEstimator:
         self._memory.clear()
         self._last_snapshot = None
 
+    def configure(
+        self,
+        *,
+        min_depth_m: float | None = None,
+        max_depth_m: float | None = None,
+    ) -> None:
+        """Update valid depth range bounds in one place."""
+        if min_depth_m is not None:
+            self._min_depth_m = float(min_depth_m)
+        if max_depth_m is not None:
+            self._max_depth_m = float(max_depth_m)
+
     @property
     def last_snapshot(self) -> SceneSnapshot | None:
         return self._last_snapshot

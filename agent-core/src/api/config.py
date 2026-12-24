@@ -1158,7 +1158,8 @@ async def _do_start_project_impl():
                 timeout_s=2.0,
             )
             data = payload_of(info_res) or {}
-        except Exception:
+        except Exception as exc:
+            print(f'[start_project] eef_profile pre-start info probe failed for {target_cid} ({tool_name}): {exc}')
             data = {}
         standalone_info_cache[target_cid] = data if isinstance(data, dict) else {}
         return standalone_info_cache[target_cid]
@@ -1237,18 +1238,24 @@ async def _do_start_project_impl():
                     peer_eef_cards.add(conn['toCardId'])
                 elif conn.get('toCardId') == card_id and conn.get('fromCardId'):
                     peer_eef_cards.add(conn['fromCardId'])
-        # Cards wired directly to our card or our control/eef chain take priority
+        # Cards wired directly to our card or our control/eef chain take priority.
+        # Restrict inbound links strictly to `state/grasp` or cards whose metadata
+        # explicitly declares EEF capability so wired sensors (`camera`/`vop`/`depth`)
+        # are never dragged into `chain_grasp_cards` or probed before start.
+        cards_by_id = {c.get('id'): c for c in cards if c.get('id')}
         chain_grasp_cards = {
             c.get('toCardId') for c in connections
             if str(c.get('format') or '') == 'control/grasp'
             and c.get('fromCardId') in peer_eef_cards and c.get('toCardId')
         } | {
             c.get('fromCardId') for c in connections
-            if (
-                str(c.get('format') or '') == 'state/grasp'
-                and c.get('toCardId') in peer_eef_cards
-            ) or c.get('toCardId') == card_id
-            if c.get('fromCardId')
+            if c.get('fromCardId') and (
+                (str(c.get('format') or '') == 'state/grasp' and c.get('toCardId') in peer_eef_cards)
+                or (
+                    c.get('toCardId') == card_id
+                    and _might_declare_eef_profile(cards_by_id.get(c.get('fromCardId'), {}))
+                )
+            )
         }
         other_grasp_cards = {
             c.get('toCardId') for c in connections

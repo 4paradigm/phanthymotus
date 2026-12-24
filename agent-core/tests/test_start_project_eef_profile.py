@@ -778,6 +778,8 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
     config.main['services'] = {
         'mcp': [
             {'id': 'mcp-tts', 'tools': [{'name': 'tts', 'type': 'processor', 'topic_in': [], 'topic_out': []}]},
+            {'id': 'mcp-vop', 'tools': [{'name': 'vop', 'type': 'processor', 'topic_in': [], 'topic_out': [{'format': 'data/json'}]}]},
+            {'id': 'mcp-camera_depth', 'tools': [{'name': 'camera_depth', 'type': 'sensor', 'topic_in': [], 'topic_out': [{'format': 'image/depth-zlib'}]}]},
             {'id': 'mcp-head', 'tools': [{'name': 'head', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
             # Named like a hand, but declares no grasp ports or `x-declares-eef-profile` -> must NOT be guessed by name
             {'id': 'mcp-hand_gesture', 'tools': [{'name': 'hand_gesture', 'type': 'actuator', 'topic_in': [], 'topic_out': []}]},
@@ -789,11 +791,30 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
             }]},
         ]
     }
+    pre_start_probed = []
+    started_cids = set()
+    orig_call = _call
+
+    async def _tracking_call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            started_cids.add(cid)
+        elif action == 'info' and cid not in started_cids:
+            pre_start_probed.append(cid)
+        return await orig_call(mcp_id, req, timeout_s=timeout_s)
+
+    mcp.mcp_call_tool = _tracking_call
     try:
+        # Wire `HAND`, `HEAD`, `FAKE_HAND`, `TTS` downstream of `ARMNAVI` / `IK` (and
+        # `VOP` on a non-grasp edge into `IK`) so none of them have started yet when
+        # `IK` resolves `_canvas_eef_profile`! Only the declared grasp card (`HAND`)
+        # may be probed pre-start; `TTS`, `HEAD`, `FAKE_HAND`, and `VOP` must NOT be.
         config.main['canvas_layout'] = {
             'cards': [
-                _card(ARMNAVI, 'armnavi'),
                 _card(IK, 'ik'),
+                _card(ARMNAVI, 'armnavi'),
+                _card(VOP, 'vop'),
                 _card(SERVO, 'arm_servo'),
                 _card(HAND, 'eef_grasp'),
                 _card(HEAD, 'head'),
@@ -804,16 +825,26 @@ def test_start_project_skips_probing_registered_non_actuator_standalone_cards(mo
                 _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
                 {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
                  'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+                # Non-grasp inbound edge to `IK` whose source hasn't started yet:
+                # previously dragged `VOP` into `chain_grasp_cards` via `or toCardId == card_id`.
+                _conn(ARMNAVI, VOP, 'image/jpeg', '/actucore/armnavi/view'),
+                _conn(VOP, IK, 'data/json', '/cam/objects'),
+                _conn(ARMNAVI, HAND, 'control/grasp', '/actucore/armnavi/grasp'),
+                _conn(ARMNAVI, HEAD, 'data/json', '/actucore/armnavi/meta1'),
+                _conn(ARMNAVI, FAKE_HAND, 'data/json', '/actucore/armnavi/meta2'),
+                _conn(ARMNAVI, TTS, 'data/json', '/actucore/armnavi/meta3'),
                 _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
             ],
         }
         ok = asyncio.run(config_api._do_start_project())
         assert ok is True
-        # Declared grasp card is probed; unrelated cards and name-only actuators are NOT probed
-        assert HAND in probed
-        assert probed.count(TTS) <= 1
-        assert probed.count(HEAD) <= 1
-        assert probed.count(FAKE_HAND) <= 1
+        # Declared grasp card is probed before start; unrelated cards AND non-grasp
+        # inbound cards (`vop`) are NEVER probed before start.
+        assert HAND in pre_start_probed
+        assert TTS not in pre_start_probed
+        assert HEAD not in pre_start_probed
+        assert FAKE_HAND not in pre_start_probed
+        assert VOP not in pre_start_probed
     finally:
         if old_services is None:
             config.main.pop('services', None)

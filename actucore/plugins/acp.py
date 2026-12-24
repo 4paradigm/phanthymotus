@@ -3,6 +3,11 @@
 Used by finite-action processor cards (`navi`, `ik`, `armnavi`) to report
 completion or failure to Agent Core's `/api/acp/complete` endpoint off the
 control timer thread.
+
+Note: non-finite floats (`NaN`/`Inf`) in the result payload are sanitized to
+JSON `null` (`None`) so strict `allow_nan=False` serialization never drops a
+completion callback; callers consuming numeric result fields should tolerate
+`None`.
 """
 
 from __future__ import annotations

@@ -1468,10 +1468,11 @@ class ArmNaviPlugin:
                 changed["min_table_z_m"] = None
             elif "min_table_z_m" in pending_cfg:
                 self._explicit_min_table_z = True
-            if "min_depth_m" in pending_cfg:
-                self._scene_estimator._min_depth_m = float(pending_cfg["min_depth_m"])
-            if "max_depth_m" in pending_cfg:
-                self._scene_estimator._max_depth_m = float(pending_cfg["max_depth_m"])
+            if "min_depth_m" in pending_cfg or "max_depth_m" in pending_cfg:
+                self._scene_estimator.configure(
+                    min_depth_m=pending_cfg.get("min_depth_m"),
+                    max_depth_m=pending_cfg.get("max_depth_m"),
+                )
             if any(k in pending_cfg for k in ("confirm_hits", "confirm_window", "gate_radius_m", "max_coast_s", "min_confidence", "sustain_confidence")):
                 self._state.tracker.cfg = policy_mod.tracker_config_from(self._config)
             if any(k in pending_cfg for k in ("profile_preset", "standoff_m", "eef_profile")):
