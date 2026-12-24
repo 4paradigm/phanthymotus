@@ -444,7 +444,8 @@ class CollisionChecker:
             elif float(np.linalg.norm(j_row)) < 1e-8:
                 continue
             rows.append(j_row)
-            rhs.append(-float(gain_gamma) * (pair.clearance_m - self.margin_m))
+            # Target a 2 mm internal buffer above margin_m so CBF-riding paths stay strictly >= margin_m
+            rhs.append(-float(gain_gamma) * (pair.clearance_m - (self.margin_m + 0.002)))
 
         if not rows:
             return np.zeros((0, self.tree.dof), dtype=float), np.zeros(0, dtype=float)
