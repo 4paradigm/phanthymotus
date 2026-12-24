@@ -20,14 +20,14 @@ from plugins.control_stream import negotiate as ctrl_negotiate
 from .collision import CollisionChecker
 from .frames import FrameRegistry
 from .kinematics import KinematicTree, matrix_to_quat_xyzw
-from .planner import ASSIST_SCOPE_ORDER, PlanError, TrajectoryPlanner
+from .planner import PlanError, TrajectoryPlanner
 from .qp_solver import WholeBodyQPSolver
 from .schema import build_tool_schema
 from .stream import ActiveActionEvent, MotionEngine
 
 log = logging.getLogger(__name__)
 
-_HOT_CONFIG_KEYS = frozenset(("assist_scope", "following_error_rad", "following_error_m"))
+_HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
 _RESTART_CONFIG_KEYS = frozenset(("workspace_z_min_m", "self_collision_check", "collision_margin_m", "urdf_topic"))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 
@@ -57,7 +57,6 @@ class SpatialActionSequencePlugin:
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
         self._control_hz = float(self._cfg.get("control_hz") or 50.0)
-        self._assist_scope = str(self._cfg.get("assist_scope") or "upper_body")
         self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.35)
         self._following_error_m = float(self._cfg.get("following_error_m") or 0.02)
         self._workspace_z_min_m = self._cfg.get("workspace_z_min_m")
@@ -130,7 +129,6 @@ class SpatialActionSequencePlugin:
             solver,
             self._frames,
             control_hz=self._control_hz,
-            assist_scope_ceiling=self._assist_scope,
             following_error_rad=self._following_error_rad,
             following_error_m=self._following_error_m,
             on_event=self._on_motion_event,
@@ -238,7 +236,6 @@ class SpatialActionSequencePlugin:
                 "ok": True,
                 "running": self._running,
                 "control_hz": self._control_hz,
-                "assist_scope": self._assist_scope,
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
                 "workspace_z_min_m": self._eff_workspace_z_min_m,
@@ -258,9 +255,9 @@ class SpatialActionSequencePlugin:
             return out
 
     def _handle_config(self, args: dict) -> dict:
-        # Ignore framework-injected metadata keys (e.g. canvas instance_id)
+        # Ignore framework-injected metadata/trace keys (e.g. instance_id, _trace_id)
         _META_KEYS = {"action", "instance_id", "card_id"}
-        unknown = [k for k in args if k not in _META_KEYS and k not in _ALL_CONFIG_KEYS]
+        unknown = [k for k in args if k not in _META_KEYS and not str(k).startswith("_") and k not in _ALL_CONFIG_KEYS]
         if unknown:
             return {"ok": False, "error": f"unknown config keys: {unknown}"}
 
@@ -268,11 +265,6 @@ class SpatialActionSequencePlugin:
         parsed_hot: dict[str, Any] = {}
         parsed_restart: dict[str, Any] = {}
         try:
-            if "assist_scope" in args:
-                val = str(args["assist_scope"]).strip().lower()
-                if val not in ASSIST_SCOPE_ORDER:
-                    return {"ok": False, "error": f"invalid assist_scope {val!r}"}
-                parsed_hot["assist_scope"] = val
             if "following_error_rad" in args:
                 raw_v = args["following_error_rad"]
                 if isinstance(raw_v, bool):
@@ -338,7 +330,6 @@ class SpatialActionSequencePlugin:
                     setattr(self, eff_attr, v)
             if self._engine is not None:
                 self._engine.configure(
-                    assist_scope_ceiling=self._assist_scope,
                     following_error_rad=self._following_error_rad,
                     following_error_m=self._following_error_m,
                 )
@@ -502,7 +493,6 @@ class SpatialActionSequencePlugin:
             "base_frame": tree.base_frame_info,
             "floor_z_m": round(float(floor_z), 4) if floor_z is not None else None,
             "frames": self._frames.list_names(),
-            "assist_scope": self._assist_scope,
             "body_landmarks_m": tree.body_landmarks_m(fk),
             "parts": parts_out,
         }
@@ -518,8 +508,6 @@ class SpatialActionSequencePlugin:
                 quat_xyzw=args.get("quat_xyzw"),
                 motion=str(args.get("motion") or "auto"),
                 speed=float(args.get("speed") if args.get("speed") is not None else 1.0),
-                assist_scope=args.get("assist_scope"),
-                assist_scope_ceiling=self._assist_scope,
                 stop_on_contact=bool(args.get("stop_on_contact", False)),
                 q_obs=q_obs,
             )
@@ -591,7 +579,6 @@ class SpatialActionSequencePlugin:
                 repeat=int(args.get("repeat") if args.get("repeat") is not None else 1),
                 ping_pong=ping_pong,
                 speed=float(args.get("speed") if args.get("speed") is not None else 1.0),
-                assist_scope_ceiling=self._assist_scope,
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, KeyError, json.JSONDecodeError) as exc:

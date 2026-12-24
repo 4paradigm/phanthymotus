@@ -18,7 +18,7 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 - **输入与输出**：必选 `sensor/skeleton`（画布显式传入绝对话题，禁止飞线）、可选 `control/eef`（多部件 `tasks` 实时流，强制 `obs_stamp_ms`）；输出 `control/joint`（默认 `/actucore/spatial_action_sequence/cmd`）。启动时调用 `control_stream/negotiate.check` 与下游驱动 `control_interface` 对账。
 - **7 个动作**：`get_state`、`move`（`auto`/`joint`/`linear`/`avoid`）、`movej`、`execute`（`move`/`movej`/`arc`/`spline`/`wait` 及并行编排）、`stop_motion`、`set_frame`、`remove_frame`；同时支持 `interrupt` 钩子。
 - **安全与协同语义**：
-  - `assist_scope`（`local_only` / `upper_body` / `whole_body`）：配置项为安全上限，动作级仅可向下收紧。
+  - **严格 `part` 隔离 + 三级可达性诊断**：单步 `move` 永远只动所选 `part`（绝不静默动腰）；当目标超出单臂臂展但调整腰/升降柱可达时返回 `torso_adjustment_required` 与 `suggested_torso`（由 Agent 决定是否调腰或 `execute` 并行协同），仍不可达时返回 `out_of_reach` 与 `suggested_base_pose`。
   - **硬约束 QP + 下发前复核**：Task-Space QP 返回可行性状态，不可行或 `evaluate(q_next)` 越界时原地保持。
   - **显式地面与质心保护**：仅在配置 `workspace_z_min_m` 或驱动描述符声明 `floor_z_m` / `support_radius_m` 时启用，未声明时显式关闭并在 `info()` 标明 `floor_guard_active` / `com_guard_active`。
   - **接触守护**：严格按配置阈值（`following_error_rad` / `following_error_m`）检查，`stop_on_contact=false` 报 `blocked_by_contact` 并原地重锚，`stop_on_contact=true` 按探测到位返回成功。

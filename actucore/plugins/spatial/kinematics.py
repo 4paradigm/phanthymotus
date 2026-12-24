@@ -886,17 +886,18 @@ class KinematicTree:
                 out["torso"] = [round(float(v), 4) for v in T[:3, 3]]
         return out
 
-    def active_indices_for_scope(self, part_names: Iterable[str], assist_scope: str) -> set[int]:
-        """Determine which q_act indices are allowed to move under `assist_scope`."""
-        scope = str(assist_scope or "upper_body").lower()
+    def active_indices_for_parts(self, part_names: Iterable[str], *, include_shared: bool = False) -> set[int]:
+        """Return actuated indices belonging strictly to ``part_names``.
+
+        Shared torso/lift ancestors are ONLY included when ``include_shared=True``
+        (used exclusively by read-only reachability diagnostics to suggest a
+        torso adjustment to the Agent — never to silently move torso during an
+        arm command).
+        """
         allowed: set[int] = set()
         for pn in part_names:
             if pn in self.parts:
                 allowed.update(self.parts[pn].act_indices)
-        if scope in ("upper_body", "whole_body"):
+        if include_shared:
             allowed.update(self.shared_ancestor_indices)
-        if scope == "whole_body":
-            for i in range(self.dof):
-                if self.act_cost_tier[i] == 2:
-                    allowed.add(i)
         return {i for i in allowed if not self.act_locked[i]}

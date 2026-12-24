@@ -32,25 +32,6 @@ from .kinematics import (
 )
 from .qp_solver import TaskTarget, WholeBodyQPSolver
 
-ASSIST_SCOPE_ORDER = {"local_only": 0, "upper_body": 1, "whole_body": 2}
-
-
-def resolve_assist_scope(requested: str | None, upper_bound: str) -> str:
-    """Enforce that per-call assist_scope can only tighten, never exceed config ceiling."""
-    ub = str(upper_bound or "upper_body").strip().lower()
-    if ub not in ASSIST_SCOPE_ORDER:
-        ub = "upper_body"
-    if not requested:
-        return ub
-    req = str(requested).strip().lower()
-    if req not in ASSIST_SCOPE_ORDER:
-        raise ValueError(f"invalid assist_scope {requested!r}; expected one of {sorted(ASSIST_SCOPE_ORDER)}")
-    if ASSIST_SCOPE_ORDER[req] > ASSIST_SCOPE_ORDER[ub]:
-        raise ValueError(
-            f"assist_scope {req!r} exceeds configured safety ceiling {ub!r} (only tightening is allowed)"
-        )
-    return req
-
 
 def _min_jerk(u: float) -> float:
     u = max(0.0, min(1.0, float(u)))
@@ -337,12 +318,9 @@ class TrajectoryPlanner:
         quat_xyzw: Iterable[float] | None = None,
         motion: str = "auto",
         speed: float = 1.0,
-        assist_scope: str | None = None,
-        assist_scope_ceiling: str = "upper_body",
         stop_on_contact: bool = False,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
-        scope = resolve_assist_scope(assist_scope, assist_scope_ceiling)
         motion_mode = str(motion or "auto").strip().lower()
         if motion_mode not in ("auto", "joint", "linear", "avoid"):
             raise PlanError("invalid_motion", f"unknown motion mode {motion!r}; expected auto|joint|linear|avoid")
@@ -391,24 +369,52 @@ class TrajectoryPlanner:
             p_goals[pname] = (p_des, p_mask, R_des)
             tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
 
-        # Solve goal IK first
-        ik_res = self.solver.solve_ik(q_start, tasks, q_obs=q_obs, assist_scope=scope)
+        # Solve goal IK strictly for the commanded part(s) (never silently move torso)
+        ik_res = self.solver.solve_ik(q_start, tasks, q_obs=q_obs, allow_shared_ancestors=False)
         if not ik_res.converged:
             first_p = target_parts[0]
             p0 = p_starts[first_p][0]
             p_des = p_goals[first_p][0]
-            hint = (
-                "try assist_scope='upper_body' or move base closer"
-                if scope == "local_only" and self.tree.shared_ancestor_indices
-                else "target is outside workspace; move robot base closer using suggested_base_pose"
-            )
+            # Tier-2 read-only diagnostic probe: check if adjusting shared torso/lift makes target reachable
+            torso_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
+            if self.tree.shared_ancestor_indices and not any(pn in torso_parts for pn in target_parts):
+                probe = self.solver.solve_ik(
+                    q_start, tasks, q_obs=q_obs, allow_shared_ancestors=True, max_iters=50
+                )
+                if probe.converged:
+                    fk_probe = self.tree.forward_kinematics(probe.q_next, q_obs)
+                    probe_safe = True
+                    if self.collision is not None and self.collision.enabled:
+                        probe_safe, _, _ = self.collision.evaluate(fk_probe)
+                    if probe_safe and (
+                        not self.tree.has_rotational_torso_pitch
+                        or self.tree.torso_tilt_rad(fk_probe) <= math.radians(45.0)
+                    ):
+                        t_part = torso_parts[0] if torso_parts else "torso"
+                        t_joints = {
+                            self.tree.act_joint_names[i]: round(float(probe.q_next[i]), 4)
+                            for i in self.tree.shared_ancestor_indices
+                        }
+                        suggested_torso: dict[str, Any] = {"part": t_part, "joints": t_joints}
+                        if t_part in self.tree.parts and self.tree.parts[t_part].tip_link in fk_probe:
+                            tp, _ = self.tree.part_pose(t_part, fk_probe)
+                            suggested_torso["position_m"] = [round(float(v), 4) for v in tp]
+                        raise PlanError(
+                            "torso_adjustment_required",
+                            f"{part} cannot reach target at current torso pose (shortfall={ik_res.max_pos_err_m:.4f} m), "
+                            f"but CAN reach it after adjusting {t_part}",
+                            part=part,
+                            shortfall_m=round(float(ik_res.max_pos_err_m), 4),
+                            suggested_torso=suggested_torso,
+                            hint=f"Adjust {t_part} first (move/movej to suggested_torso), or execute [{t_part}, {part}] in parallel.",
+                        )
             raise PlanError(
                 "out_of_reach",
                 f"target unreachable (pos_err={ik_res.max_pos_err_m:.4f} m, rot_err={ik_res.max_rot_err_rad:.3f} rad)",
                 part=part,
                 shortfall_m=round(float(ik_res.max_pos_err_m), 4),
                 suggested_base_pose=self._suggest_base_pose(p0, p_des),
-                hint=hint,
+                hint="target is outside workspace; move robot base closer using suggested_base_pose",
             )
 
         q_goal = ik_res.q_next
@@ -435,7 +441,7 @@ class TrajectoryPlanner:
                     p_mid = (1.0 - a) * p0 + a * p_des
                     R_mid = _slerp(R0, R_des, a) if R_des is not None else None
                     step_tasks.append(TaskTarget(part=pn, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
-                sr = self.solver.solve_ik(q_cur, step_tasks, q_obs=q_obs, assist_scope=scope, max_iters=35)
+                sr = self.solver.solve_ik(q_cur, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=35)
                 if not sr.converged and motion_mode == "linear":
                     raise PlanError(
                         "linear_path_failed",
@@ -445,7 +451,7 @@ class TrajectoryPlanner:
                 q_cur = sr.q_next
                 knots.append(q_cur.copy())
         elif effective_motion == "avoid":
-            allowed = self.tree.active_indices_for_scope(target_parts, scope)
+            allowed = self.tree.active_indices_for_parts(target_parts, include_shared=False)
             knots = self._birrt_avoid(q_start, q_goal, allowed, q_obs)
         else:
             knots = [q_start.copy(), q_goal.copy()]
@@ -456,8 +462,8 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=ik_res.recruited_shared_torso,
-            meta={"motion": effective_motion, "assist_scope": scope},
+            recruited_shared_torso=False,
+            meta={"motion": effective_motion},
         )
 
     def plan_movej(
@@ -528,12 +534,14 @@ class TrajectoryPlanner:
                 continue
             lo, hi = self.tree.act_lower[idx], self.tree.act_upper[idx]
             if q_goal[idx] < lo - 1e-6 or q_goal[idx] > hi + 1e-6:
+                lo_in = math.ceil(float(lo) * 1e4) / 1e4
+                hi_in = math.floor(float(hi) * 1e4) / 1e4
                 raise PlanError(
                     "joint_limit_exceeded",
-                    f"joint {self.tree.act_joint_names[idx]!r} target {q_goal[idx]:.4f} {self.tree.act_units[idx]} outside [{lo:.4f}, {hi:.4f}]",
+                    f"joint {self.tree.act_joint_names[idx]!r} target {q_goal[idx]:.4f} {self.tree.act_units[idx]} outside [{lo_in:.4f}, {hi_in:.4f}]",
                     joint=self.tree.act_joint_names[idx],
                     unit=self.tree.act_units[idx],
-                    limits=[round(lo, 4), round(hi, 4)],
+                    limits=[lo_in, hi_in],
                 )
 
         samples, dur = self._time_sync_joint_path([q_start.copy(), q_goal], speed=speed)
@@ -560,13 +568,10 @@ class TrajectoryPlanner:
         pitch_m: float = 0.0,
         frame: str = "base",
         speed: float = 1.0,
-        assist_scope: str | None = None,
-        assist_scope_ceiling: str = "upper_body",
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         if part not in self.tree.parts:
             raise PlanError("unknown_part", f"unknown part {part!r}")
-        scope = resolve_assist_scope(assist_scope, assist_scope_ceiling)
         r = float(radius)
         if r <= 1e-4:
             raise PlanError("invalid_radius", "arc radius must be > 0")
@@ -598,7 +603,7 @@ class TrajectoryPlanner:
                 q_cur,
                 [TaskTarget(part=part, mode="pose", position=p_k)],
                 q_obs=q_obs,
-                assist_scope=scope,
+                allow_shared_ancestors=False,
                 max_iters=35,
             )
             if not sr.converged:
@@ -624,8 +629,6 @@ class TrajectoryPlanner:
         waypoints: list[Iterable[float]],
         frame: str = "base",
         speed: float = 1.0,
-        assist_scope: str | None = None,
-        assist_scope_ceiling: str = "upper_body",
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         """C2 Catmull-Rom cubic spline through Cartesian waypoints (MoveP)."""
@@ -633,7 +636,6 @@ class TrajectoryPlanner:
             raise PlanError("unknown_part", f"unknown part {part!r}")
         if len(waypoints) < 2:
             raise PlanError("invalid_waypoints", "spline requires at least 2 waypoints")
-        scope = resolve_assist_scope(assist_scope, assist_scope_ceiling)
 
         fk0 = self.tree.forward_kinematics(q_start, q_obs)
         p0, R0 = self.tree.part_pose(part, fk0)
@@ -668,7 +670,7 @@ class TrajectoryPlanner:
                 q_cur,
                 [TaskTarget(part=part, mode="pose", position=p_k)],
                 q_obs=q_obs,
-                assist_scope=scope,
+                allow_shared_ancestors=False,
                 max_iters=35,
             )
             if not sr.converged:
@@ -696,7 +698,6 @@ class TrajectoryPlanner:
         repeat: int = 1,
         ping_pong: bool = False,
         speed: float = 1.0,
-        assist_scope_ceiling: str = "upper_body",
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         if not isinstance(steps, list) or not steps:
@@ -715,19 +716,15 @@ class TrajectoryPlanner:
                     sub_steps = raw_step
                     lock_rel = False
                     step_speed = speed
-                    step_scope = None
                 else:
                     sub_steps = raw_step.get("parallel") or []
                     lock_rel = bool(raw_step.get("lock_relative_pose", False))
                     step_speed = float(raw_step.get("speed", speed))
-                    step_scope = raw_step.get("assist_scope")
                 seg_plan = self._plan_parallel_group(
                     q_cur,
                     sub_steps,
                     lock_relative_pose=lock_rel,
                     default_speed=step_speed,
-                    default_scope=step_scope,
-                    assist_scope_ceiling=assist_scope_ceiling,
                     q_obs=q_obs,
                 )
             elif isinstance(raw_step, dict):
@@ -735,7 +732,6 @@ class TrajectoryPlanner:
                     q_cur,
                     raw_step,
                     default_speed=speed,
-                    assist_scope_ceiling=assist_scope_ceiling,
                     q_obs=q_obs,
                 )
             else:
@@ -766,7 +762,6 @@ class TrajectoryPlanner:
         step: dict[str, Any],
         *,
         default_speed: float,
-        assist_scope_ceiling: str,
         q_obs: dict[str, float] | None,
     ) -> PlannedTrajectory:
         stype = str(step.get("type") or "").strip().lower()
@@ -785,8 +780,6 @@ class TrajectoryPlanner:
                 quat_xyzw=step.get("quat_xyzw"),
                 motion=str(step.get("motion", "auto")),
                 speed=step_speed,
-                assist_scope=step.get("assist_scope"),
-                assist_scope_ceiling=assist_scope_ceiling,
                 stop_on_contact=bool(step.get("stop_on_contact", False)),
                 q_obs=q_obs,
             )
@@ -810,8 +803,6 @@ class TrajectoryPlanner:
                 pitch_m=float(step.get("pitch_m", 0.0)),
                 frame=str(step.get("frame", "base")),
                 speed=step_speed,
-                assist_scope=step.get("assist_scope"),
-                assist_scope_ceiling=assist_scope_ceiling,
                 q_obs=q_obs,
             )
         if stype == "spline":
@@ -821,8 +812,6 @@ class TrajectoryPlanner:
                 waypoints=list(step["waypoints"]),
                 frame=str(step.get("frame", "base")),
                 speed=step_speed,
-                assist_scope=step.get("assist_scope"),
-                assist_scope_ceiling=assist_scope_ceiling,
                 q_obs=q_obs,
             )
         if stype == "look_at":
@@ -831,7 +820,7 @@ class TrajectoryPlanner:
                 raise PlanError("unknown_part", f"unknown part {part!r}")
             target_m = np.asarray(step["target_m"], dtype=float).reshape(3)
             sr = self.solver.solve_ik(
-                q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, assist_scope="local_only"
+                q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
             )
             samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
             min_clear = self._check_path_collision(samples, q_obs)
@@ -868,13 +857,10 @@ class TrajectoryPlanner:
         *,
         lock_relative_pose: bool,
         default_speed: float,
-        default_scope: str | None,
-        assist_scope_ceiling: str,
         q_obs: dict[str, float] | None,
     ) -> PlannedTrajectory:
         if not sub_steps:
             raise PlanError("empty_parallel", "parallel step group cannot be empty")
-        scope = resolve_assist_scope(default_scope, assist_scope_ceiling)
         fk0 = self.tree.forward_kinematics(q_cur, q_obs)
 
         # Build joint coupled targets across all sub-steps in this parallel group
@@ -933,7 +919,7 @@ class TrajectoryPlanner:
                 else:
                     step_tasks.append(t)
             sr = self.solver.solve_ik(
-                q_iter, step_tasks, q_obs=q_obs, assist_scope=scope, max_iters=45, lock_relative_pair=lock_pair
+                q_iter, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=45, lock_relative_pair=lock_pair
             )
             if not sr.converged:
                 raise PlanError("parallel_ik_failed", f"coupled parallel step failed at {s}/{n_steps} (err={sr.max_pos_err_m:.4f} m)")

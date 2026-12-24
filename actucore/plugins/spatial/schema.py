@@ -43,13 +43,6 @@ def build_tool_schema(
         "configSchema": {
             "type": "object",
             "properties": {
-                "assist_scope": {
-                    "type": "string",
-                    "default": "upper_body",
-                    "enum": ["local_only", "upper_body", "whole_body"],
-                    "scope": "instance",
-                    "description": "全局默认与最高安全上限（动作级仅可向下收紧，热更新）",
-                },
                 "following_error_rad": {
                     "type": "number",
                     "default": 0.35,
@@ -182,11 +175,11 @@ def build_tool_schema(
             "x-action-params": {
                 "get_state": {
                     "params": [],
-                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 base_frame.axes、assist_scope 上限、所有 parts 位姿/controllable_axes/关节列表/可达边界、body_landmarks_m 与当前会话 frames。",
+                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 base_frame.axes、floor_z_m、所有 parts 位姿/controllable_axes/关节列表/可达边界、body_landmarks_m 与当前会话 frames。",
                 },
                 "move": {
                     "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（全量预检，失败返回可行动诊断如 suggested_base_pose；API 可传 dry_run、stop_on_contact、assist_scope）：part='all' 仅限 frame='relative'；position 支持 null 轴通配；quat_xyzw 留空为 3-DoF。",
+                    "description": "单步空间移动（严格只动所选 part，永不擅自动腰；若单臂不可达但调腰可达会返回 torso_adjustment_required 与 suggested_torso，仍不可达返回 out_of_reach 与 suggested_base_pose；API 可传 dry_run、stop_on_contact）：part='all' 仅限 frame='relative'；position 支持 null 轴通配；quat_xyzw 留空为 3-DoF。",
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],
@@ -194,7 +187,7 @@ def build_tool_schema(
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检，API 可传 dry_run）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；并发简写 [a,b] 或 {\"parallel\":[a,b],\"lock_relative_pose\":true}；每步支持 frame/speed/assist_scope/stop_on_contact。",
+                    "description": "执行动作序列（全量预检，API 可传 dry_run）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；需要腰+手协同时显式并行 [torso, right_arm] 或 {\"parallel\":[a,b],\"lock_relative_pose\":true}；每步支持 frame/speed/stop_on_contact。",
                 },
                 "stop_motion": {
                     "params": ["part"],

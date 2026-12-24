@@ -24,7 +24,7 @@ import numpy as np
 
 from .frames import FrameRegistry
 from .kinematics import KinematicTree, quat_xyzw_to_matrix
-from .planner import PlannedTrajectory, resolve_assist_scope
+from .planner import PlannedTrajectory
 from .qp_solver import TaskTarget, WholeBodyQPSolver
 
 
@@ -45,7 +45,6 @@ class MotionEngine:
         frames: FrameRegistry,
         *,
         control_hz: float = 50.0,
-        assist_scope_ceiling: str = "upper_body",
         following_error_rad: float = 0.35,
         following_error_m: float = 0.02,
         stream_watchdog_ms: float = 350.0,
@@ -55,7 +54,6 @@ class MotionEngine:
         self.solver = solver
         self.frames = frames
         self.control_hz = max(10.0, float(control_hz))
-        self.assist_scope_ceiling = str(assist_scope_ceiling or "upper_body")
         self.following_error_rad = max(0.01, float(following_error_rad))
         self.following_error_m = max(0.002, float(following_error_m))
         self.stream_watchdog_ms = max(50.0, float(stream_watchdog_ms))
@@ -76,7 +74,6 @@ class MotionEngine:
 
         # Streaming state (control/eef multi-part tasks)
         self._stream_tasks: list[TaskTarget] = []
-        self._stream_scope: str = self.assist_scope_ceiling
         self._stream_obs_stamp_ms: int = 0
         self._stream_rx_mono: float = 0.0
         self._stopped_latch: bool = False
@@ -92,13 +89,10 @@ class MotionEngine:
     def configure(
         self,
         *,
-        assist_scope_ceiling: str | None = None,
         following_error_rad: float | None = None,
         following_error_m: float | None = None,
     ) -> None:
         with self._lock:
-            if assist_scope_ceiling is not None:
-                self.assist_scope_ceiling = str(assist_scope_ceiling)
             if following_error_rad is not None:
                 self.following_error_rad = max(0.01, float(following_error_rad))
             if following_error_m is not None:
@@ -182,10 +176,6 @@ class MotionEngine:
             return False, "invalid obs_stamp_ms"
 
         frame = str(msg.get("frame") or "base").strip()
-        try:
-            scope = resolve_assist_scope(msg.get("assist_scope"), self.assist_scope_ceiling)
-        except ValueError as exc:
-            return False, str(exc)
 
         fk = self.tree.forward_kinematics(q_meas, q_obs)
         raw_tasks: dict[str, dict[str, Any]] = {}
@@ -312,7 +302,6 @@ class MotionEngine:
             if self._q_cmd is None:
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
             self._stream_tasks = parsed
-            self._stream_scope = scope
             self._stream_obs_stamp_ms = obs_ms
             self._stream_rx_mono = now_mono if now_mono is not None else time.monotonic()
             self._mode = "stream"
@@ -479,7 +468,7 @@ class MotionEngine:
                     self._stream_tasks,
                     dt=dt,
                     q_obs=q_obs,
-                    assist_scope=self._stream_scope,
+                    allow_shared_ancestors=False,
                 )
                 # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe)
                 fk_next = self.tree.forward_kinematics(res.q_next, q_obs)

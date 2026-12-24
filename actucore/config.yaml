@@ -398,7 +398,6 @@ plugins:
   spatial:
     enabled: true
     control_hz: 50.0
-    assist_scope: upper_body
     following_error_rad: 0.35
     following_error_m: 0.02
     self_collision_check: true

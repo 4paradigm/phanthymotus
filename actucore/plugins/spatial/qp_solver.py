@@ -244,7 +244,7 @@ class WholeBodyQPSolver:
         *,
         dt: float,
         q_obs: dict[str, float] | None = None,
-        assist_scope: str = "upper_body",
+        allow_shared_ancestors: bool = False,
         speed_scale: float = 1.0,
         lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None = None,
         pos_gain: float = 8.0,
@@ -260,9 +260,10 @@ class WholeBodyQPSolver:
         speed_scale = max(0.05, min(1.5, speed_scale))
         fk = self.tree.forward_kinematics(q, q_obs)
 
-        # Allowed joint indices under assist_scope
+        # Strictly move only the explicitly commanded part(s)' own joints unless
+        # allow_shared_ancestors=True (used for read-only reachability probes).
         task_parts = [t.part for t in tasks if t.part in self.tree.parts]
-        allowed = self.tree.active_indices_for_scope(task_parts, assist_scope)
+        allowed = self.tree.active_indices_for_parts(task_parts, include_shared=allow_shared_ancestors)
 
         # Velocity & joint-position box bounds
         v_cap = self.tree.act_max_vel * speed_scale
@@ -497,7 +498,7 @@ class WholeBodyQPSolver:
         tasks: list[TaskTarget],
         *,
         q_obs: dict[str, float] | None,
-        assist_scope: str,
+        allow_shared_ancestors: bool,
         max_iters: int,
         pos_tol_m: float,
         rot_tol_rad: float,
@@ -518,7 +519,7 @@ class WholeBodyQPSolver:
                 tasks,
                 dt=dt,
                 q_obs=q_obs,
-                assist_scope=assist_scope,
+                allow_shared_ancestors=allow_shared_ancestors,
                 speed_scale=1.5,
                 lock_relative_pair=lock_relative_pair,
                 base_inertia=base_inertia,
@@ -562,24 +563,17 @@ class WholeBodyQPSolver:
         tasks: list[TaskTarget],
         *,
         q_obs: dict[str, float] | None = None,
-        assist_scope: str = "upper_body",
+        allow_shared_ancestors: bool = False,
         max_iters: int = 80,
         pos_tol_m: float = 0.005,
         rot_tol_rad: float = 0.03,
         dt: float = 0.05,
         lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None = None,
     ) -> QPSolveResult:
-        """Iterative whole-body IK with generic singularity-escape multi-start.
-
-        When local differential IK from ``q_seed`` stalls at a kinematic
-        singularity (e.g. fully straight leg/knee, straight elbow, or wrist
-        gimbal lock), deterministically retries from interior-biased seeds
-        derived purely from URDF joint limits (zero per-joint hardcoding),
-        picking the closest converged solution to ``q_seed``.
-        """
+        """Iterative whole-body IK with generic singularity-escape multi-start."""
         q0 = np.asarray(q_seed, dtype=float).copy()
         best = self._run_ik_from_seed(
-            q0, tasks, q_obs=q_obs, assist_scope=assist_scope, max_iters=max_iters,
+            q0, tasks, q_obs=q_obs, allow_shared_ancestors=allow_shared_ancestors, max_iters=max_iters,
             pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, dt=dt, lock_relative_pair=lock_relative_pair,
         )
         if best.converged:
@@ -587,7 +581,7 @@ class WholeBodyQPSolver:
 
         # Build generic interior-escape seeds strictly on active joints
         task_parts = [t.part for t in tasks if t.part in self.tree.parts]
-        allowed = sorted(self.tree.active_indices_for_scope(task_parts, assist_scope))
+        allowed = sorted(self.tree.active_indices_for_parts(task_parts, include_shared=allow_shared_ancestors))
         if not allowed:
             return best
 
@@ -618,7 +612,7 @@ class WholeBodyQPSolver:
         converged_candidates: list[QPSolveResult] = []
         for seed in escape_seeds:
             cand = self._run_ik_from_seed(
-                seed, tasks, q_obs=q_obs, assist_scope=assist_scope, max_iters=max_iters,
+                seed, tasks, q_obs=q_obs, allow_shared_ancestors=allow_shared_ancestors, max_iters=max_iters,
                 pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, dt=dt, lock_relative_pair=lock_relative_pair,
             )
             if cand.converged:

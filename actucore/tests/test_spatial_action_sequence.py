@@ -260,21 +260,47 @@ def test_move_part_all_fail_closed_on_base_allowed_on_relative():
     assert ok["ok"] is True
 
 
-def test_assist_scope_ceiling_tightening_only():
+def test_strict_part_isolation_and_torso_adjustment_diagnostic():
+    """move(part='right_arm') NEVER silently moves torso; when out of solo arm reach
+    but reachable by adjusting torso/lift, returns torso_adjustment_required + suggested_torso."""
     plugin = _make_loaded_plugin()
-    # Set safety ceiling to local_only
-    cfg = plugin.dispatch("action_sequence", {"action": "config", "assist_scope": "local_only"})
-    assert cfg["ok"] is True
-    # Requesting upper_body must be rejected
-    bad = plugin.dispatch("action_sequence", {
+    # 1. Reachable by right_arm alone -> torso stays strictly at 0.0
+    st0 = plugin.dispatch("action_sequence", {"action": "get_state"})
+    r0 = st0["parts"]["right_arm"]["position_m"]
+    ok = plugin.dispatch("action_sequence", {
         "action": "move",
         "part": "right_arm",
-        "frame": "relative",
-        "position": [0.0, 0.0, 0.05],
-        "assist_scope": "upper_body",
+        "frame": "base",
+        "position": [0.5675, -0.1904, 1.1755],
+        "dry_run": True,
     })
-    assert bad["ok"] is False
-    assert "ceiling" in bad["error"]
+    assert ok["ok"] is True
+    assert ok["recruited_shared_torso"] is False
+
+    # 2. Target requires raising prismatic torso lift (keeping full X extension while z + 0.30 m)
+    diag = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "base",
+        "position": [r0[0], r0[1], r0[2] + 0.30],
+        "dry_run": True,
+    })
+    assert diag["ok"] is False
+    assert diag["error_code"] == "torso_adjustment_required"
+    assert "suggested_torso" in diag
+    assert diag["suggested_torso"]["joints"]["prismatic_joint"] > 0.1
+
+    # 3. Target way beyond even torso+arm reach -> out_of_reach with suggested_base_pose
+    far = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "base",
+        "position": [3.0, 0.0, 1.0],
+        "dry_run": True,
+    })
+    assert far["ok"] is False
+    assert far["error_code"] == "out_of_reach"
+    assert "suggested_base_pose" in far
 
 
 def test_movej_pure_targets_and_magic_string_rejected():
@@ -302,15 +328,27 @@ def test_movej_pure_targets_and_magic_string_rejected():
 
 
 def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
-    plugin = _make_loaded_plugin()
+    # Give right/left arms a 0.15 m distal forearm beyond j3 so the 3-DoF arms span full 3D XYZ
+    urdf_3d = PRISMATIC_DUAL_ARM_URDF.replace(
+        '<joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_eef"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>',
+        '<link name="r_wrist"/><joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_wrist"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>\n  <joint name="r_tip_fix" type="fixed"><parent link="r_wrist"/><child link="r_eef"/><origin xyz="0.15 0 0"/></joint>',
+    )
+    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01})
+    plugin.load_model(urdf_3d, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    q_init = [0.0] * PRISMATIC_DESC["dof"]
+    for jn, val in (("l_j2", -0.5), ("r_j1", -0.3), ("r_j2", 0.5), ("r_j3", 0.6)):
+        q_init[PRISMATIC_DESC["joint_names"].index(jn)] = val
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_init, stamp_ms=int(time.time() * 1000))
     res = plugin.dispatch("action_sequence", {
         "action": "execute",
         "dry_run": True,
         "steps": [
             {
                 "parallel": [
-                    {"type": "move", "part": "left_arm", "frame": "relative", "position": [0.0, 0.0, 0.08]},
-                    {"type": "move", "part": "right_arm", "frame": "relative", "position": [0.0, 0.0, 0.08]},
+                    {"type": "move", "part": "left_arm", "frame": "relative", "position": [0.0, 0.0, 0.04]},
+                    {"type": "move", "part": "right_arm", "frame": "relative", "position": [0.0, 0.0, 0.04]},
+                    {"type": "move", "part": "torso", "frame": "relative", "position": [None, None, 0.04]},
                 ],
                 "lock_relative_pose": True,
             },
@@ -318,14 +356,14 @@ def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
                 "type": "spline",
                 "part": "right_arm",
                 "frame": "relative",
-                "waypoints": [[0.0, 0.02, 0.02], [0.0, 0.04, 0.0]],
+                "waypoints": [[-0.015, 0.015, 0.01], [-0.015, 0.015, -0.01]],
             },
             {
                 "type": "arc",
                 "part": "right_arm",
                 "frame": "relative",
-                "center": [-0.04, 0.0, 0.0],
-                "radius": 0.04,
+                "center": [-0.03, 0.0, 0.0],
+                "radius": 0.03,
                 "plane": "xy",
                 "angle_deg": 45.0,
                 "pitch_m": 0.01,
@@ -720,10 +758,13 @@ def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
     x, feasible = _solve_box_ineq_qp(H, g, lb, ub, A, b)
     assert feasible is False and np.allclose(x, 0.0)
 
-    # Config with framework-injected instance_id must succeed
-    cfg = plugin.dispatch("action_sequence", {"action": "config", "instance_id": "card_123", "assist_scope": "local_only"})
+    # Config with framework-injected instance_id & _trace_id must succeed
+    cfg = plugin.dispatch(
+        "action_sequence",
+        {"action": "config", "instance_id": "card_123", "_trace_id": "trace-abc", "following_error_rad": 0.25},
+    )
     assert cfg["ok"] is True
-    assert plugin.dispatch("action_sequence", {"action": "info"})["assist_scope"] == "local_only"
+    assert plugin.dispatch("action_sequence", {"action": "info"})["following_error_rad"] == 0.25
 
     # Stop latch blocks subsequent control/eef stream messages until cleared
     plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
