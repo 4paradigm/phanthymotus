@@ -312,12 +312,14 @@ class MotionEngine:
     # ── 50 Hz Tick ───────────────────────────────────────────────────────────
 
     def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
-        """Strict unit-separated following error check (rad vs m), fail-closed on NaN/Inf.
+        """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
 
-        Threshold basis (estimated conservative defaults, hot-configurable via config):
-        - ``following_error_rad = 0.35`` (~20 deg) accommodates Kuavo 5-W WBC tracking
-          lag during 0.5-1.0 rad/s arm/waist motion while catching hard collisions.
-        - ``following_error_m = 0.02`` (20 mm) for prismatic lifts/grippers.
+        Threshold basis (empirical conservative defaults, hot-configurable within bounded ceilings):
+        - ``following_error_rad = 0.35`` (~20 deg): Kuavo 5-W #026 measured <=0.005 rad
+          tracking lag at 0.5-1.0 rad/s; 0.35 rad gives headroom for compliant WBC lag
+          while catching hard collisions promptly.
+        - ``following_error_m = 0.02`` (20 mm) for prismatic lifts/grippers (checked via
+          URDF joint type ``act_types[i] == "prismatic"``, never trusting group unit strings).
         Enforced strictly without silent auto-widening.
         """
         for i in range(self.tree.dof):
@@ -328,7 +330,7 @@ class MotionEngine:
             if not (np.isfinite(qc) and np.isfinite(qm)):
                 return True, i, float("inf")
             err = abs(qc - qm)
-            base_lim = self.following_error_m if self.tree.act_units[i] == "m" else self.following_error_rad
+            base_lim = self.following_error_m if self.tree.act_types[i] == "prismatic" else self.following_error_rad
             if err > base_lim:
                 return True, i, err
         return False, -1, 0.0

@@ -778,3 +778,97 @@ def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
     plugin.dispatch("action_sequence", {"action": "stop"})
     after_stop = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
     assert after_stop["ok"] is False and after_stop.get("error_code") == "card_not_running"
+    # get_state must report running=False after stop
+    st_stopped = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert st_stopped["ok"] is True and st_stopped["running"] is False
+
+
+def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
+    import json
+    from plugins.spatial.qp_solver import TaskTarget
+
+    # 1. Prismatic following-error must follow URDF joint type, even if descriptor group unit says "rad"
+    mislabeled_desc = json.loads(json.dumps(PRISMATIC_DESC))
+    mislabeled_desc["groups"][0]["unit"] = "rad"
+    plugin = SpatialActionSequencePlugin({"control_hz": 50.0})
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, mislabeled_desc)
+    plugin._running = True
+    # 0.05 m error on prismatic lift_joint must trip following_error_m=0.02 even though group unit="rad"
+    q_cmd = np.zeros(plugin._tree.dof)
+    q_cmd[0] = 0.05
+    exceeded, bad_idx, _ = plugin._engine._check_following_error(q_cmd, np.zeros(plugin._tree.dof))
+    assert exceeded is True and bad_idx == 0
+
+    # 2. sensor/skeleton without stamp_ms stamps at arrival time so trajectories do not silently stall
+    class _Msg:
+        data = json.dumps({"joints": [{"name": n, "q": 0.0} for n in plugin._tree.act_joint_names]})
+
+    plugin._on_skeleton_ros(_Msg())
+    assert plugin._last_joint_stamp_ms is not None and plugin._last_joint_stamp_ms > 0
+    assert plugin.dispatch("action_sequence", {"action": "info"})["last_joint_age_ms"] is not None
+
+    # 3. Following error wire ceiling rejects inert values (>0.6 rad / >0.08 m)
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_rad": 1.5})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.2})["ok"] is False
+
+    # 4. execute(repeat=-1) is refused fail-closed so x-completion never hangs until 120 s timeout
+    res_loop = plugin.dispatch(
+        "action_sequence",
+        {
+            "action": "execute",
+            "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}],
+            "repeat": -1,
+            "ping_pong": True,
+        },
+    )
+    assert res_loop["ok"] is False and res_loop.get("error_code") == "invalid_repeat"
+
+    # 5. Rotational torso movej rejects >30 deg backward tilt while allowing recovery toward upright
+    p_rot = SpatialActionSequencePlugin({"control_hz": 50.0})
+    desc_rot = json.loads(json.dumps(REVOLUTE_DESC))
+    desc_rot["support_radius_m"] = 0.30
+    p_rot.load_model(REVOLUTE_TORSO_URDF, desc_rot)
+    p_rot._running = True
+    q0 = {n: 0.0 for n in p_rot._tree.act_joint_names}
+    p_rot.update_joint_state(list(q0.keys()), list(q0.values()), stamp_ms=int(time.time() * 1000))
+    st0 = p_rot.dispatch("action_sequence", {"action": "get_state"})
+    assert st0["running"] is True and "torso_tilt_deg" in st0 and "custom_frames" in st0
+    # 0.75 rad (~43 deg) waist pitch must be rejected by movej posture guard
+    bad_tilt = p_rot.dispatch(
+        "action_sequence",
+        {"action": "movej", "part": "torso", "mode": "absolute", "target": {"waist_pitch": 0.75}},
+    )
+    assert bad_tilt["ok"] is False and bad_tilt["error_code"] == "torso_tilt_exceeded"
+    # Recovery from a tilted start back to 0.0 rad must be allowed
+    q_tilted = dict(q0)
+    q_tilted["waist_pitch"] = 0.70
+    p_rot.update_joint_state(list(q_tilted.keys()), list(q_tilted.values()), stamp_ms=int(time.time() * 1000))
+    recover = p_rot.dispatch(
+        "action_sequence",
+        {"action": "movej", "part": "torso", "mode": "absolute", "target": {"waist_pitch": 0.0}, "dry_run": True},
+    )
+    assert recover["ok"] is True
+
+    # 6. Radial CoM barrier rejects diagonal point (0.28, 0.28) where r=0.396 > 0.30 (even though |x|,|y| <= 0.30)
+    # Verify via QP step when CoM is outside circular support_radius_m
+    tree = p_rot._tree
+    solver = p_rot._solver
+    assert solver.com_xy_limit_m == pytest.approx(0.30)
+    # Inject a known mass & diagonal CoM > 0.30 via monkeypatch-free synthetic check on solver radial constraint
+    q_arr = np.zeros(tree.dof)
+    orig_com = tree.com_position_and_jacobian
+    J_fake = np.zeros((3, tree.dof))
+    J_fake[0, 0] = 1.0
+    J_fake[1, 0] = 1.0
+    tree.com_position_and_jacobian = lambda fk: (np.array([0.28, 0.28, 0.8]), J_fake, 20.0)
+    try:
+        # Ask joint 0 to move +1 (further out diagonally): radial CBF must force qd[0] <= 0 (inward!)
+        res_qp = solver.step(
+            q_arr,
+            [TaskTarget(part="torso", mode="pose", position=np.array([1.0, 1.0, 0.8]))],
+            dt=0.02,
+            allow_shared_ancestors=True,
+        )
+        assert res_qp.qd[0] < 0.0
+    finally:
+        tree.com_position_and_jacobian = orig_com

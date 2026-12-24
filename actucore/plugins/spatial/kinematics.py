@@ -291,23 +291,34 @@ class KinematicTree:
                 else:
                     self.act_cost_tier[i] = 0
 
-        # Nominal resting posture: keep at least 10% interior margin from asymmetric
-        # limits so joints like straight knees [0, 1.5] or straight elbows [-2.0, 0]
-        # do not sit right on a kinematic singularity / hard boundary.
+        # Nominal resting posture: prefer driver-declared descriptor['rest_pose']
+        # when valid; otherwise initialize to a safe 10% interior point (avoiding
+        # asymmetric boundary singularities offline) and update to the robot's
+        # first measured posture at start() via set_nominal_pose().
         self.q_nom = np.zeros(self.dof, dtype=float)
-        for i in range(self.dof):
-            lo, hi = self.act_lower[i], self.act_upper[i]
-            if self.act_types[i] == "continuous" or self.act_locked[i]:
-                self.q_nom[i] = 0.0 if self.act_types[i] == "continuous" else lo
-            else:
-                span = hi - lo
-                margin = 0.10 * span
-                inner_lo = lo + margin
-                inner_hi = hi - margin
-                if inner_lo <= 0.0 <= inner_hi:
-                    self.q_nom[i] = 0.0
+        self.q_nom_source = "interior_fallback"
+        desc_rest = descriptor.get("rest_pose") if isinstance(descriptor, dict) else None
+        if (
+            isinstance(desc_rest, (list, tuple))
+            and len(desc_rest) == self.dof
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in desc_rest)
+        ):
+            self.q_nom = np.asarray([float(v) for v in desc_rest], dtype=float)
+            self.q_nom_source = "descriptor"
+        else:
+            for i in range(self.dof):
+                lo, hi = self.act_lower[i], self.act_upper[i]
+                if self.act_types[i] == "continuous" or self.act_locked[i]:
+                    self.q_nom[i] = 0.0 if self.act_types[i] == "continuous" else lo
                 else:
-                    self.q_nom[i] = max(inner_lo, min(inner_hi, 0.0))
+                    span = hi - lo
+                    margin = 0.10 * span
+                    inner_lo = lo + margin
+                    inner_hi = hi - margin
+                    if inner_lo <= 0.0 <= inner_hi:
+                        self.q_nom[i] = 0.0
+                    else:
+                        self.q_nom[i] = max(inner_lo, min(inner_hi, 0.0))
 
         # Build parts, shared ancestor chains, base_frame, and controllable axes
         self.tcp_offsets: dict[str, np.ndarray] = {
@@ -323,6 +334,15 @@ class KinematicTree:
         self.base_frame_info: dict = self._build_base_frame_info()
         # Precompute downstream link subtree for each actuated joint (for diagonal kinetic-energy inertia)
         self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()
+
+    def set_nominal_pose(self, q_meas: np.ndarray) -> None:
+        """Seed nominal posture regularizer from measured start pose unless descriptor declared rest_pose."""
+        if self.q_nom_source == "descriptor":
+            return
+        q = np.asarray(q_meas, dtype=float)
+        if q.shape == (self.dof,) and np.all(np.isfinite(q)):
+            self.q_nom = q.copy()
+            self.q_nom_source = "measured_start"
 
     # ── URDF Parsing ─────────────────────────────────────────────────────────
 

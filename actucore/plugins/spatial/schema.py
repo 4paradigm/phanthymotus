@@ -139,11 +139,12 @@ def build_tool_schema(
                 "repeat": {
                     "type": "integer",
                     "default": 1,
-                    "description": "重复次数（默认 1，-1 持续循环）",
+                    "minimum": 1,
+                    "description": "重复次数（默认 1，正整数）",
                 },
                 "ping_pong": {
-                    "type": "string",
-                    "enum": ["false", "true"],
+                    "type": "boolean",
+                    "default": False,
                     "description": "是否沿路径原路往返",
                 },
                 "speed": {
@@ -183,7 +184,7 @@ def build_tool_schema(
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],
-                    "description": "关节空间直接目标（全量限位与自碰撞预检，API 可传 dry_run）：target 只收 {\"关节名\":值} 或 [q1,q2,...]（单位 m/rad，支持 null 保持）；mode 选 absolute / relative。",
+                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检，API 可传 dry_run）：target 只收 {\"关节名\":值} 或 [q1,q2,...]（单位 m/rad，支持 null 保持）；mode 选 absolute / relative。注意：调整多连杆躯干高度请优先用 move(part='torso', position=[null,null,z]) 以自动保持上身直立。",
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],

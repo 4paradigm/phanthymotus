@@ -5,11 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
-import ssl
 import threading
 import time
-import urllib.request
 import uuid
 from typing import Any
 
@@ -17,6 +14,7 @@ import numpy as np
 
 from plugins.control_stream import message as ctrl_msg
 from plugins.control_stream import negotiate as ctrl_negotiate
+from plugins.control_stream.acp import post_acp_complete
 from .collision import CollisionChecker
 from .frames import FrameRegistry
 from .kinematics import KinematicTree, matrix_to_quat_xyzw
@@ -54,6 +52,7 @@ class SpatialActionSequencePlugin:
         self._seq = 0
         self._error: str | None = None
         self._eef_reject_count: int = 0
+        self._missing_stamp_warned: bool = False
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
         self._control_hz = float(self._cfg.get("control_hz") or 50.0)
@@ -113,7 +112,7 @@ class SpatialActionSequencePlugin:
             problems = ctrl_negotiate.check(caps, descriptor, label="spatial_action_sequence")
             if problems:
                 raise ValueError("; ".join(problems))
-        tree = KinematicTree(urdf_xml, descriptor, tcp_offsets=self._cfg.get("tcp_offsets"))
+        tree = KinematicTree(urdf_xml, descriptor)
         desc_floor = descriptor.get("floor_z_m") if isinstance(descriptor, dict) else None
         collision = CollisionChecker(
             tree,
@@ -183,7 +182,10 @@ class SpatialActionSequencePlugin:
                     else:
                         all_present = False
                 if all_present and np.all(np.isfinite(q_arr)):
+                    was_none = self._q_meas is None
                     self._q_meas = q_arr
+                    if was_none:
+                        self._tree.set_nominal_pose(q_arr)
                     self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
                     self._last_joint_stamp_ms = valid_stamp
             else:
@@ -249,6 +251,11 @@ class SpatialActionSequencePlugin:
                 "parts": list(self._tree.parts.keys()) if self._tree is not None else [],
                 "frames": self._frames.list_names(),
                 "cmd_topic": self._cmd_topic,
+                "last_joint_age_ms": (
+                    round((time.monotonic() - self._last_joint_mono) * 1000.0, 1)
+                    if self._last_joint_mono > 0.0
+                    else None
+                ),
             }
             if self._error:
                 out["error"] = self._error
@@ -270,16 +277,18 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                if not math.isfinite(v) or v <= 0.0 or v > 2.0:
-                    return {"ok": False, "error": "following_error_rad must be in (0, 2.0]"}
+                # Bounded ceiling: 0.6 rad (~34 deg, <=1.7x default 0.35 rad) so wire config cannot disable the contact guard
+                if not math.isfinite(v) or v <= 0.0 or v > 0.6:
+                    return {"ok": False, "error": "following_error_rad must be in (0, 0.6]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_m must be a number, not bool"}
                 v = float(raw_v)
-                if not math.isfinite(v) or v <= 0.0 or v > 0.5:
-                    return {"ok": False, "error": "following_error_m must be in (0, 0.5]"}
+                # Bounded ceiling: 0.08 m (80 mm, 4x default 0.02 m) for prismatic axes
+                if not math.isfinite(v) or v <= 0.0 or v > 0.08:
+                    return {"ok": False, "error": "following_error_m must be in (0, 0.08]"}
                 parsed_hot["following_error_m"] = v
             if "workspace_z_min_m" in args:
                 raw_z = args["workspace_z_min_m"]
@@ -488,14 +497,19 @@ class SpatialActionSequencePlugin:
                 "joints": joints_info,
             }
         floor_z = self._collision.floor_z_m if self._collision is not None else None
-        return {
+        out: dict[str, Any] = {
             "ok": True,
+            "running": self._running,
             "base_frame": tree.base_frame_info,
             "floor_z_m": round(float(floor_z), 4) if floor_z is not None else None,
             "frames": self._frames.list_names(),
+            "custom_frames": self._frames.list_custom_dicts(),
             "body_landmarks_m": tree.body_landmarks_m(fk),
             "parts": parts_out,
         }
+        if tree.has_rotational_torso_pitch:
+            out["torso_tilt_deg"] = round(math.degrees(tree.torso_tilt_rad(fk)), 2)
+        return out
 
     def _handle_move(self, args: dict) -> dict:
         try:
@@ -594,11 +608,23 @@ class SpatialActionSequencePlugin:
                 "recruited_shared_torso": plan.recruited_shared_torso,
             }
 
+        if plan.repeat == -1:
+            # Infinite background loop: omit action_id so Agent Core x-completion
+            # does not hold an ACP pending until the 120 s timeout and report failure.
+            engine.start_trajectory(None, plan, q_meas)
+            return {
+                "ok": True,
+                "status": "looping",
+                "segments": len(plan.segments),
+                "duration_s": round(plan.duration_s, 3),
+                "repeat": plan.repeat,
+                "ping_pong": plan.ping_pong,
+            }
         action_id = f"sas_exec_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {
             "ok": True,
-            "status": "looping" if plan.repeat == -1 else "accepted",
+            "status": "accepted",
             "action_id": action_id,
             "segments": len(plan.segments),
             "duration_s": round(plan.duration_s, 3),
@@ -681,8 +707,18 @@ class SpatialActionSequencePlugin:
             if names and len(names) == len(positions):
                 stamp_ms = payload.get("stamp_ms")
                 valid_stamp: int | None = None
-                if isinstance(stamp_ms, (int, float)) and not isinstance(stamp_ms, bool) and math.isfinite(float(stamp_ms)):
+                if isinstance(stamp_ms, (int, float)) and not isinstance(stamp_ms, bool) and math.isfinite(float(stamp_ms)) and float(stamp_ms) > 0:
                     valid_stamp = int(stamp_ms)
+                else:
+                    # Drivers following README_dev.md sensor/skeleton without stamp_ms:
+                    # stamp at ROS arrival time and log once so discrete trajectories do not silently stall.
+                    valid_stamp = int(time.time() * 1000)
+                    if not self._missing_stamp_warned:
+                        self._missing_stamp_warned = True
+                        log.warning(
+                            "sensor/skeleton payload on %s has no stamp_ms; stamping with ROS arrival time",
+                            self._bound_skeleton_topic,
+                        )
                 self.update_joint_state(names, positions, stamp_ms=valid_stamp)
         except Exception as exc:
             log.warning("dropping malformed sensor/skeleton message: %s", exc)
@@ -816,23 +852,4 @@ class SpatialActionSequencePlugin:
     @staticmethod
     def _post_acp_complete(action_id: str, status: str, result: dict) -> None:
         """POST completion off the 50 Hz control thread to Agent Core /api/acp/complete."""
-        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        payload = json.dumps({
-            "action_id": action_id,
-            "status": status,
-            "result": result,
-            "tool": "spatial_action_sequence",
-            "ts": time.time(),
-        }).encode()
-        req = urllib.request.Request(
-            f"{url}/api/acp/complete",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            urllib.request.urlopen(req, timeout=5.0, context=ctx).read()
-        except Exception as exc:
-            log.debug("spatial ACP callback failed (%s): %s", status, exc)
+        post_acp_complete("spatial_action_sequence", action_id, status, result, timeout_s=5.0)

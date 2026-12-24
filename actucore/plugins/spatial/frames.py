@@ -56,6 +56,10 @@ class FrameRegistry:
         with self._lock:
             return sorted(self._frames.keys())
 
+    def list_custom_dicts(self) -> dict[str, dict]:
+        with self._lock:
+            return {name: self._frames[name].to_dict() for name in sorted(self._frames.keys())}
+
     def set_frame(
         self,
         name: str,

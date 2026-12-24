@@ -462,7 +462,8 @@ class WholeBodyQPSolver:
                 A_list.append(A_cbf)
                 b_list.append(b_cbf)
 
-        # CoM XY stability barrier ONLY when driver explicitly declares support_radius_m
+        # Radial CoM XY stability barrier ONLY when driver explicitly declares support_radius_m.
+        # Enforces ||com_xy|| <= lim (circular support polygon, not an oversized circumscribing box).
         if (
             self.com_xy_limit_m is not None
             and self.tree.shared_ancestor_indices
@@ -472,13 +473,16 @@ class WholeBodyQPSolver:
             if mass > 1.0 and float(np.linalg.norm(J_com[:2, :])) > 1e-6:
                 gamma_com = 3.0
                 lim = self.com_xy_limit_m
-                A_com = np.vstack([J_com[0, :], -J_com[0, :], J_com[1, :], -J_com[1, :]])
-                b_com = np.array([
-                    -gamma_com * (com[0] + lim),
-                    -gamma_com * (lim - com[0]),
-                    -gamma_com * (com[1] + lim),
-                    -gamma_com * (lim - com[1]),
-                ], dtype=float)
+                r_cur = math.hypot(float(com[0]), float(com[1]))
+                if r_cur > 1e-4:
+                    n_rad = np.array([com[0] / r_cur, com[1] / r_cur], dtype=float)
+                    A_com = (-(n_rad @ J_com[:2, :])).reshape(1, -1)
+                    b_com = np.array([-gamma_com * (lim - r_cur)], dtype=float)
+                else:
+                    # Inscribed square inside the circle when CoM is at the origin (r_cur ~= 0)
+                    lim_in = lim * 0.7071067811865475
+                    A_com = np.vstack([J_com[0, :], -J_com[0, :], J_com[1, :], -J_com[1, :]])
+                    b_com = np.array([-gamma_com * lim_in] * 4, dtype=float)
                 A_list.append(A_com)
                 b_list.append(b_com)
 
