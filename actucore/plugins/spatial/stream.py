@@ -143,8 +143,11 @@ class MotionEngine:
             self._stopped_latch = True
             self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
         if prev_id:
-            self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "part": target_part}))
-        return {"ok": True, "stopped": True, "part": target_part, "global_estop": False}
+            self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "scope": "all", "requested_part": target_part}))
+        out: dict[str, Any] = {"ok": True, "stopped": True, "part": "all", "scope": "all", "global_estop": False}
+        if target_part != "all":
+            out["requested_part"] = target_part
+        return out
 
     # ── Multi-part control/eef ingestion ─────────────────────────────────────
 
@@ -222,6 +225,13 @@ class MotionEngine:
                         pose_v = list(spec["pose"])
                         pos_in = pose_v[:3]
                         quat_in = pose_v[3:7] if len(pose_v) >= 7 else None
+                    elif pos_in is None and isinstance(spec.get("values"), (list, tuple)) and len(spec["values"]) >= 3:
+                        # Support standard motus.control/1 eef_pose values=[x,y,z,qx,qy,qz,qw]
+                        val_v = list(spec["values"])
+                        pos_in = val_v[:3]
+                        quat_in = val_v[3:7] if len(val_v) >= 7 else None
+                    if pos_in is None and quat_in is None:
+                        return False, f"pose task for {pname!r} requires position, pose, or values"
                     p_des, p_mask, R_des = self.frames.transform_pose_to_base(
                         frame, pos_in, quat_in, current_pos=p0, current_R=R0
                     )
@@ -299,7 +309,8 @@ class MotionEngine:
             prev_id = self._active_action_id
             self._active_action_id = None
             self._traj = None
-            if self._q_cmd is None:
+            if self._q_cmd is None or self._mode != "stream":
+                # Always re-anchor to measured pose on idle/trajectory -> stream transition
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
             self._stream_tasks = parsed
             self._stream_obs_stamp_ms = obs_ms
@@ -435,7 +446,7 @@ class MotionEngine:
                                     self._seg_idx = len(self._traj.segments) - 1
                                 else:
                                     self._loop_count += 1
-                                    if self._traj.repeat == -1 or self._loop_count < self._traj.repeat:
+                                    if self._loop_count < self._traj.repeat:
                                         self._seg_idx = 0
                                     else:
                                         act_id = self._active_action_id
@@ -449,7 +460,7 @@ class MotionEngine:
                             if self._seg_idx < 0:
                                 self._reverse = False
                                 self._loop_count += 1
-                                if self._traj.repeat == -1 or self._loop_count < self._traj.repeat:
+                                if self._loop_count < self._traj.repeat:
                                     self._seg_idx = 0
                                 else:
                                     act_id = self._active_action_id

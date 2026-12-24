@@ -198,8 +198,6 @@ class KinematicTree:
         self,
         urdf_xml: str,
         descriptor: dict | None = None,
-        *,
-        tcp_offsets: dict[str, Iterable[float]] | None = None,
     ):
         self.urdf_xml = urdf_xml
         self.descriptor = dict(descriptor or {})
@@ -291,40 +289,31 @@ class KinematicTree:
                 else:
                     self.act_cost_tier[i] = 0
 
-        # Nominal resting posture: prefer driver-declared descriptor['rest_pose']
-        # when valid; otherwise initialize to a safe 10% interior point (avoiding
-        # asymmetric boundary singularities offline) and update to the robot's
+        # Nominal resting posture: initialize to a safe 10% interior point (avoiding
+        # asymmetric boundary singularities offline), then update to the robot's
         # first measured posture at start() via set_nominal_pose().
         self.q_nom = np.zeros(self.dof, dtype=float)
         self.q_nom_source = "interior_fallback"
-        desc_rest = descriptor.get("rest_pose") if isinstance(descriptor, dict) else None
-        if (
-            isinstance(desc_rest, (list, tuple))
-            and len(desc_rest) == self.dof
-            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in desc_rest)
-        ):
-            self.q_nom = np.asarray([float(v) for v in desc_rest], dtype=float)
-            self.q_nom_source = "descriptor"
-        else:
-            for i in range(self.dof):
-                lo, hi = self.act_lower[i], self.act_upper[i]
-                if self.act_types[i] == "continuous" or self.act_locked[i]:
-                    self.q_nom[i] = 0.0 if self.act_types[i] == "continuous" else lo
+        for i in range(self.dof):
+            lo, hi = self.act_lower[i], self.act_upper[i]
+            if self.act_types[i] == "continuous" or self.act_locked[i]:
+                self.q_nom[i] = 0.0 if self.act_types[i] == "continuous" else lo
+            else:
+                span = hi - lo
+                margin = 0.10 * span
+                inner_lo = lo + margin
+                inner_hi = hi - margin
+                if inner_lo <= 0.0 <= inner_hi:
+                    self.q_nom[i] = 0.0
                 else:
-                    span = hi - lo
-                    margin = 0.10 * span
-                    inner_lo = lo + margin
-                    inner_hi = hi - margin
-                    if inner_lo <= 0.0 <= inner_hi:
-                        self.q_nom[i] = 0.0
-                    else:
-                        self.q_nom[i] = max(inner_lo, min(inner_hi, 0.0))
+                    self.q_nom[i] = max(inner_lo, min(inner_hi, 0.0))
 
-        # Build parts, shared ancestor chains, base_frame, and controllable axes
-        self.tcp_offsets: dict[str, np.ndarray] = {
-            k: np.asarray(v, dtype=float).reshape(3)
-            for k, v in (tcp_offsets or {}).items()
+        # Precompute static 4x4 <origin xyz rpy> transforms once per joint (before _build_parts FK calls)
+        self._origin_transforms: dict[str, np.ndarray] = {
+            uj.name: make_transform(rpy_to_matrix(uj.origin_rpy), uj.origin_xyz)
+            for uj in self._topo_joints
         }
+        self.tcp_offsets: dict[str, np.ndarray] = {}
         self.parts: dict[str, PartSpec] = {}
         self.shared_ancestor_indices: tuple[int, ...] = ()
         self._build_parts()
@@ -336,9 +325,7 @@ class KinematicTree:
         self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()
 
     def set_nominal_pose(self, q_meas: np.ndarray) -> None:
-        """Seed nominal posture regularizer from measured start pose unless descriptor declared rest_pose."""
-        if self.q_nom_source == "descriptor":
-            return
+        """Seed nominal posture regularizer from measured start pose."""
         q = np.asarray(q_meas, dtype=float)
         if q.shape == (self.dof,) and np.all(np.isfinite(q)):
             self.q_nom = q.copy()
@@ -756,20 +743,33 @@ class KinematicTree:
         """Compute 4x4 homogeneous transforms of every URDF link in root_link frame."""
         q_map = self._joint_value_map(q_act, q_obs)
         transforms: dict[str, np.ndarray] = {self.root_link: np.eye(4, dtype=float)}
+        origin_tf = self._origin_transforms
         for uj in self._topo_joints:
             T_parent = transforms.get(uj.parent)
             if T_parent is None:
                 continue
-            R_orig = rpy_to_matrix(uj.origin_rpy)
-            T_orig = make_transform(R_orig, uj.origin_xyz)
+            T_base = T_parent @ origin_tf[uj.name]
+            jtype = uj.joint_type
+            if jtype == "fixed":
+                transforms[uj.child] = T_base
+                continue
             val = q_map.get(uj.name, 0.0)
-            if uj.joint_type in ("revolute", "continuous"):
-                T_motion = make_transform(axis_angle_to_matrix(uj.axis, val), np.zeros(3))
-            elif uj.joint_type == "prismatic":
-                T_motion = make_transform(np.eye(3), uj.axis * val)
+            if jtype in ("revolute", "continuous"):
+                if abs(val) < 1e-12:
+                    transforms[uj.child] = T_base
+                else:
+                    T_out = T_base.copy()
+                    T_out[:3, :3] = T_base[:3, :3] @ axis_angle_to_matrix(uj.axis, val)
+                    transforms[uj.child] = T_out
+            elif jtype == "prismatic":
+                if abs(val) < 1e-12:
+                    transforms[uj.child] = T_base
+                else:
+                    T_out = T_base.copy()
+                    T_out[:3, 3] = T_base[:3, 3] + T_base[:3, :3] @ (uj.axis * val)
+                    transforms[uj.child] = T_out
             else:
-                T_motion = np.eye(4, dtype=float)
-            transforms[uj.child] = T_parent @ T_orig @ T_motion
+                transforms[uj.child] = T_base
         return transforms
 
     def part_pose(
@@ -815,8 +815,18 @@ class KinematicTree:
                 J[:3, idx] += scale * axis_w
             elif uj.joint_type in ("revolute", "continuous"):
                 p_j = T_child[:3, 3]
-                J[:3, idx] += scale * np.cross(axis_w, p_tip - p_j)
-                J[3:, idx] += scale * axis_w
+                dx = float(p_tip[0] - p_j[0])
+                dy = float(p_tip[1] - p_j[1])
+                dz = float(p_tip[2] - p_j[2])
+                ax = float(axis_w[0])
+                ay = float(axis_w[1])
+                az = float(axis_w[2])
+                J[0, idx] += scale * (ay * dz - az * dy)
+                J[1, idx] += scale * (az * dx - ax * dz)
+                J[2, idx] += scale * (ax * dy - ay * dx)
+                J[3, idx] += scale * ax
+                J[4, idx] += scale * ay
+                J[5, idx] += scale * az
         return J
 
     def gaze_jacobian_and_error(

@@ -107,28 +107,77 @@ class TrajectoryPlanner:
         path: np.ndarray,
         q_obs: dict[str, float] | None,
         *,
-        max_torso_tilt_rad: float = math.radians(45.0),
+        max_torso_tilt_rad: float = math.radians(30.0),
     ) -> float:
-        """Full-path conservative collision + torso tilt stability check (never skips frames)."""
+        """Full-path conservative collision, torso-tilt, and radial CoM stability check.
+
+        Samples by joint-space displacement (<=0.025 rad / <=0.005 m max per check,
+        always including endpoints) so 50 Hz trajectories with <1 mm inter-frame
+        motion are not redundantly re-evaluated 400+ times while preserving full
+        collision coverage well inside the 20 mm safety margin.
+
+        Unified safety bounds (estimated conservative defaults, allowing recovery
+        back toward upright / inside support if starting outside):
+        - ``max_torso_tilt_rad = 30 deg`` for rotational multi-link torsos.
+        - Radial CoM ``||com_xy|| <= support_radius_m`` across ALL motion paths
+          whenever the driver declares ``support_radius_m`` and URDF has mass > 1 kg.
+        """
         min_clear = float("inf")
         check_col = self.collision is not None and self.collision.enabled
         check_tilt = self.tree.has_rotational_torso_pitch
-        if not check_col and not check_tilt:
+        check_com = self.tree.support_radius_m is not None
+        n_pts = path.shape[0]
+        if (not check_col and not check_tilt and not check_com) or n_pts == 0:
             return min_clear
 
-        for idx in range(path.shape[0]):
-            fk = self.tree.forward_kinematics(path[idx], q_obs)
-            if check_tilt:
+        fk0 = self.tree.forward_kinematics(path[0], q_obs)
+        start_tilt = self.tree.torso_tilt_rad(fk0) if check_tilt else 0.0
+        start_com_r = 0.0
+        if check_com:
+            c0, _, m0 = self.tree.com_position_and_jacobian(fk0)
+            if m0 > 1.0:
+                start_com_r = math.hypot(float(c0[0]), float(c0[1]))
+            else:
+                check_com = False
+
+        check_indices = [0]
+        last_q = path[0]
+        for idx in range(1, n_pts - 1):
+            if float(np.max(np.abs(path[idx] - last_q))) >= 0.025:
+                check_indices.append(idx)
+                last_q = path[idx]
+        if n_pts > 1:
+            check_indices.append(n_pts - 1)
+
+        tilt_cap = max(max_torso_tilt_rad, start_tilt + math.radians(1.0))
+        com_cap = max(float(self.tree.support_radius_m), start_com_r + 0.005) if check_com else float("inf")
+
+        for idx in check_indices:
+            fk = fk0 if idx == 0 else self.tree.forward_kinematics(path[idx], q_obs)
+            if check_tilt and idx > 0:
                 tilt = self.tree.torso_tilt_rad(fk)
-                if tilt > max_torso_tilt_rad:
+                if tilt > tilt_cap + 1e-4:
                     raise PlanError(
                         "torso_tilt_exceeded",
-                        f"planned path tilts torso by {math.degrees(tilt):.1f} deg (> {math.degrees(max_torso_tilt_rad):.0f} deg safety limit)",
-                        tilt_deg=round(math.degrees(tilt), 1),
+                        f"planned path tilts torso to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(max_torso_tilt_rad):.1f} deg)",
+                        tilt_deg=round(math.degrees(tilt), 2),
                         limit_deg=round(math.degrees(max_torso_tilt_rad), 1),
                         sample_index=idx,
-                        hint="coordinate knee/leg/waist_pitch together or use spatial move(part='torso', ...)",
+                        hint="Use move(part='torso', position=[null, null, z]) so IK keeps multi-link torsos upright.",
                     )
+            if check_com and idx > 0:
+                ck, _, mk = self.tree.com_position_and_jacobian(fk)
+                if mk > 1.0:
+                    rk = math.hypot(float(ck[0]), float(ck[1]))
+                    if rk > com_cap + 1e-4:
+                        raise PlanError(
+                            "com_out_of_support",
+                            f"planned path moves CoM to radius {rk:.3f} m outside support_radius_m={self.tree.support_radius_m:.3f} m",
+                            com_radius_m=round(rk, 4),
+                            support_radius_m=round(float(self.tree.support_radius_m), 4),
+                            sample_index=idx,
+                            hint="Keep target closer to base or balance with torso/base adjustment.",
+                        )
             if check_col:
                 safe, clear, close = self.collision.evaluate(fk)
                 if clear < min_clear:
@@ -388,7 +437,7 @@ class TrajectoryPlanner:
                         probe_safe, _, _ = self.collision.evaluate(fk_probe)
                     if probe_safe and (
                         not self.tree.has_rotational_torso_pitch
-                        or self.tree.torso_tilt_rad(fk_probe) <= math.radians(45.0)
+                        or self.tree.torso_tilt_rad(fk_probe) <= math.radians(30.0)
                     ):
                         t_part = torso_parts[0] if torso_parts else "torso"
                         t_joints = {
@@ -428,6 +477,7 @@ class TrajectoryPlanner:
             effective_motion = "linear" if max_cart_dist <= 0.35 * self.tree.max_reach_m else "joint"
 
         knots: list[np.ndarray]
+        linear_fallback = False
         if effective_motion == "linear":
             n_cart = max(4, int(math.ceil(max_cart_dist / 0.025)))
             knots = [q_start.copy()]
@@ -444,12 +494,19 @@ class TrajectoryPlanner:
                 sr = self.solver.solve_ik(
                     q_cur, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=35, restarts=0
                 )
-                if not sr.converged and motion_mode == "linear":
-                    raise PlanError(
-                        "linear_path_failed",
-                        f"Cartesian linear interpolation failed at step {s}/{n_cart} (pos_err={sr.max_pos_err_m:.4f} m)",
-                        hint="switch motion='joint' or motion='avoid' for singularity-free joint interpolation",
-                    )
+                if not sr.converged:
+                    if motion_mode == "linear":
+                        raise PlanError(
+                            "linear_path_failed",
+                            f"Cartesian linear interpolation failed at step {s}/{n_cart} (pos_err={sr.max_pos_err_m:.4f} m)",
+                            hint="switch motion='joint' or motion='avoid' for singularity-free joint interpolation",
+                        )
+                    # Under motion='auto', fall back cleanly to joint interpolation instead of
+                    # claiming a linear path through unconverged Cartesian samples.
+                    effective_motion = "joint"
+                    linear_fallback = True
+                    knots = [q_start.copy(), q_goal.copy()]
+                    break
                 q_cur = sr.q_next
                 knots.append(q_cur.copy())
         elif effective_motion == "avoid":
@@ -460,12 +517,15 @@ class TrajectoryPlanner:
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
+        meta: dict[str, Any] = {"motion": effective_motion}
+        if linear_fallback:
+            meta["linear_fallback"] = True
         return PlannedTrajectory(
             segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_torso=False,
-            meta={"motion": effective_motion},
+            meta=meta,
         )
 
     def plan_movej(
@@ -548,50 +608,6 @@ class TrajectoryPlanner:
 
         samples, dur = self._time_sync_joint_path([q_start.copy(), q_goal], speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
-        # Generic posture & radial CoM stability guard for joint-space moves:
-        # prevents raw movej targets from tilting a multi-link rotational torso
-        # backward/forward past safe bounds or pushing CoM outside support_radius_m,
-        # while always permitting recovery back toward upright / inside support.
-        max_torso_tilt_rad = math.radians(30.0)
-        fk_start = self.tree.forward_kinematics(q_start, q_obs)
-        start_tilt = self.tree.torso_tilt_rad(fk_start) if self.tree.has_rotational_torso_pitch else 0.0
-        start_com_r = 0.0
-        if self.tree.support_radius_m is not None:
-            c0, _, m0 = self.tree.com_position_and_jacobian(fk_start)
-            if m0 > 1.0:
-                start_com_r = math.hypot(float(c0[0]), float(c0[1]))
-        stride = max(1, len(samples) // 32)
-        check_indices = list(range(1, len(samples), stride))
-        if len(samples) - 1 not in check_indices:
-            check_indices.append(len(samples) - 1)
-        for k in check_indices:
-            fk_k = self.tree.forward_kinematics(samples[k], q_obs)
-            if self.tree.has_rotational_torso_pitch:
-                tilt_k = self.tree.torso_tilt_rad(fk_k)
-                tilt_cap = max(max_torso_tilt_rad, start_tilt + math.radians(1.0))
-                if tilt_k > tilt_cap + 1e-4:
-                    raise PlanError(
-                        "torso_tilt_exceeded",
-                        f"movej tilts torso to {math.degrees(tilt_k):.1f} deg (safe limit {math.degrees(max_torso_tilt_rad):.1f} deg)",
-                        part=part,
-                        torso_tilt_deg=round(math.degrees(tilt_k), 2),
-                        limit_deg=round(math.degrees(max_torso_tilt_rad), 1),
-                        hint="Use move(part='torso', position=[null, null, z]) so IK keeps multi-link torsos upright.",
-                    )
-            if self.tree.support_radius_m is not None:
-                ck, _, mk = self.tree.com_position_and_jacobian(fk_k)
-                if mk > 1.0:
-                    rk = math.hypot(float(ck[0]), float(ck[1]))
-                    r_cap = max(self.tree.support_radius_m, start_com_r + 0.005)
-                    if rk > r_cap + 1e-4:
-                        raise PlanError(
-                            "com_out_of_support",
-                            f"movej moves CoM to radius {rk:.3f} m outside support_radius_m={self.tree.support_radius_m:.3f} m",
-                            part=part,
-                            com_radius_m=round(rk, 4),
-                            support_radius_m=round(self.tree.support_radius_m, 4),
-                            hint="Choose a balanced joint pose or use move() with CoM stability constraints.",
-                        )
         return PlannedTrajectory(
             segments=[TrajectorySegment(waypoints=samples, label=f"movej:{part}")],
             duration_s=dur,

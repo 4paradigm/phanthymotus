@@ -396,9 +396,14 @@ plugins:
     max_coast_s: 1.2
 
   spatial:
+    # 与 vla / navi 一致默认列出工具供画布连线；卡片在显式 start（传入绝对
+    # sensor/skeleton 话题 + 下游 motus.control/1 descriptor 且完成 URDF 加载）
+    # 之前不创建 ROS 节点与控制线程，所有运动接口均 fail-closed。
     enabled: true
     control_hz: 50.0
-    following_error_rad: 0.35
+    # 估计保守接触守护阈值（Kuavo 5-W #026 稳态跟踪误差 <=0.005 rad、movej
+    # 瞬态峰值 ~0.09 rad；0.25 rad / 0.02 m 兼顾柔顺 WBC 滞后与硬碰撞急停）。
+    following_error_rad: 0.25
     following_error_m: 0.02
     self_collision_check: true
     collision_margin_m: 0.02

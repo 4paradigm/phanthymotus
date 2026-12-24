@@ -52,11 +52,14 @@ class SpatialActionSequencePlugin:
         self._seq = 0
         self._error: str | None = None
         self._eef_reject_count: int = 0
+        self._skeleton_err_count: int = 0
+        self._eef_err_count: int = 0
         self._missing_stamp_warned: bool = False
+        self._string_msg_cls: Any = None
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
         self._control_hz = float(self._cfg.get("control_hz") or 50.0)
-        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.35)
+        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.25)
         self._following_error_m = float(self._cfg.get("following_error_m") or 0.02)
         self._workspace_z_min_m = self._cfg.get("workspace_z_min_m")
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
@@ -277,9 +280,9 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Bounded ceiling: 0.6 rad (~34 deg, <=1.7x default 0.35 rad) so wire config cannot disable the contact guard
-                if not math.isfinite(v) or v <= 0.0 or v > 0.6:
-                    return {"ok": False, "error": "following_error_rad must be in (0, 0.6]"}
+                # Bounded ceiling: 0.45 rad (~26 deg, <=1.8x default 0.25 rad) so wire config cannot disable the contact guard
+                if not math.isfinite(v) or v <= 0.0 or v > 0.45:
+                    return {"ok": False, "error": "following_error_rad must be in (0, 0.45]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
@@ -407,6 +410,14 @@ class SpatialActionSequencePlugin:
             self._start_ros(skeleton_topic, eef_topic, descriptor)
             if self._tree is None and (self._urdf_topic_override or descriptor.get("urdf_topic")):
                 self._urdf_event.wait(timeout=3.0)
+            if self._tree is None:
+                self._handle_stop()
+                return {
+                    "ok": False,
+                    "running": False,
+                    "error_code": "model_not_ready",
+                    "error": "URDF model failed to load within timeout; check urdf_topic or downstream descriptor",
+                }
 
         with self._lock:
             self._running = True
@@ -448,6 +459,7 @@ class SpatialActionSequencePlugin:
             except Exception:
                 pass
         self._frames.clear()
+        self._urdf_event.clear()
         return {"ok": True, "running": False}
 
     def shutdown(self) -> None:
@@ -575,7 +587,14 @@ class SpatialActionSequencePlugin:
 
         action_id = f"sas_movej_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
-        return {"ok": True, "status": "accepted", "action_id": action_id, "duration_s": round(plan.duration_s, 3)}
+        return {
+            "ok": True,
+            "status": "accepted",
+            "action_id": action_id,
+            "duration_s": round(plan.duration_s, 3),
+            "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
+            "recruited_shared_torso": plan.recruited_shared_torso,
+        }
 
     def _handle_execute(self, args: dict) -> dict:
         try:
@@ -608,18 +627,6 @@ class SpatialActionSequencePlugin:
                 "recruited_shared_torso": plan.recruited_shared_torso,
             }
 
-        if plan.repeat == -1:
-            # Infinite background loop: omit action_id so Agent Core x-completion
-            # does not hold an ACP pending until the 120 s timeout and report failure.
-            engine.start_trajectory(None, plan, q_meas)
-            return {
-                "ok": True,
-                "status": "looping",
-                "segments": len(plan.segments),
-                "duration_s": round(plan.duration_s, 3),
-                "repeat": plan.repeat,
-                "ping_pong": plan.ping_pong,
-            }
         action_id = f"sas_exec_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {
@@ -721,13 +728,16 @@ class SpatialActionSequencePlugin:
                         )
                 self.update_joint_state(names, positions, stamp_ms=valid_stamp)
         except Exception as exc:
-            log.warning("dropping malformed sensor/skeleton message: %s", exc)
+            self._skeleton_err_count += 1
+            if self._skeleton_err_count == 1 or self._skeleton_err_count % 50 == 0:
+                log.warning("dropping malformed sensor/skeleton message (%d): %s", self._skeleton_err_count, exc)
 
     def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict) -> None:
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
+        self._string_msg_cls = String
         node = Node(f"actucore_spatial_{uuid.uuid4().hex[:6]}")
         best_effort = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -788,7 +798,9 @@ class SpatialActionSequencePlugin:
                     if self._eef_reject_count == 1 or self._eef_reject_count % 50 == 0:
                         log.warning("control/eef rejected (%d): %s", self._eef_reject_count, reason)
         except Exception as exc:
-            log.warning("dropping malformed control/eef message: %s", exc)
+            self._eef_err_count += 1
+            if self._eef_err_count == 1 or self._eef_err_count % 50 == 0:
+                log.warning("dropping malformed control/eef message (%d): %s", self._eef_err_count, exc)
 
     def _control_loop(self) -> None:
         period = 1.0 / max(10.0, self._control_hz)
@@ -822,8 +834,11 @@ class SpatialActionSequencePlugin:
                         obs_stamp_ms=obs_ms,
                         ttl_ms=ttl,
                     )
-                    from std_msgs.msg import String
-                    out = String()
+                    StringCls = self._string_msg_cls
+                    if StringCls is None:
+                        from std_msgs.msg import String as StringCls
+                        self._string_msg_cls = StringCls
+                    out = StringCls()
                     out.data = json.dumps(wire)
                     cmd_pub.publish(out)
                 except Exception as exc:

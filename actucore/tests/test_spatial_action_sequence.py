@@ -872,3 +872,15 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
         assert res_qp.qd[0] < 0.0
     finally:
         tree.com_position_and_jacobian = orig_com
+
+    # 7. control/eef pose task without position/pose/values fails closed (never silently holds)
+    ok_empty, reason_empty = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "mode": "eef_pose"},
+        plugin._q_meas,
+    )
+    assert ok_empty is False and "requires" in reason_empty
+
+    # 8. stop_motion(part='left_arm') on discrete trajectory reports scope='all' accurately
+    plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})
+    stop_res = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "left_arm"})
+    assert stop_res["ok"] is True and stop_res["scope"] == "all" and stop_res["requested_part"] == "left_arm"

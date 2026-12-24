@@ -323,6 +323,18 @@ class CollisionChecker:
                 if dist - ca.radius - cb.radius < 0.0:
                     continue
                 self.check_pairs.append((i, j))
+        # Precompute vectorized index & radius-sum arrays for fast AABB broad-phase
+        if self.check_pairs:
+            self._pair_i = np.array([p[0] for p in self.check_pairs], dtype=np.intp)
+            self._pair_j = np.array([p[1] for p in self.check_pairs], dtype=np.intp)
+            self._pair_rad_sum = np.array(
+                [self.capsules[i].radius + self.capsules[j].radius for i, j in self.check_pairs],
+                dtype=float,
+            )
+        else:
+            self._pair_i = np.zeros(0, dtype=np.intp)
+            self._pair_j = np.zeros(0, dtype=np.intp)
+            self._pair_rad_sum = np.zeros(0, dtype=float)
 
     @staticmethod
     def _world_seg(cap: Capsule, fk: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -350,49 +362,54 @@ class CollisionChecker:
         close: list[CollisionPairInfo] = []
         thresh = self.margin_m + activation_dist_m
 
-        # Precompute world segments once per capsule (avoids O(n^2) redundant matmuls)
-        segs: list[tuple[np.ndarray, np.ndarray] | None] = [
-            self._world_seg(cap, fk) if cap.link in fk else None
-            for cap in self.capsules
-        ]
+        # Precompute world segments once per capsule into (N, 3) arrays for vectorized AABB broad-phase
+        n_cap = len(self.capsules)
+        p1_arr = np.zeros((n_cap, 3), dtype=float)
+        p2_arr = np.zeros((n_cap, 3), dtype=float)
+        present = np.zeros(n_cap, dtype=bool)
+        for idx, cap in enumerate(self.capsules):
+            T = fk.get(cap.link)
+            if T is not None:
+                R = T[:3, :3]
+                p = T[:3, 3]
+                p1_arr[idx] = p + R @ cap.p1_local
+                p2_arr[idx] = p + R @ cap.p2_local
+                present[idx] = True
 
-        # 1. Self-collision pairs with fast AABB broad-phase rejection
-        for i, j in self.check_pairs:
-            sa = segs[i]
-            sb = segs[j]
-            if sa is None or sb is None:
-                continue
-            ca, cb = self.capsules[i], self.capsules[j]
-            pa1, pa2 = sa
-            pb1, pb2 = sb
-            pad = ca.radius + cb.radius + thresh
-            if (
-                max(pa1[0], pa2[0]) + pad < min(pb1[0], pb2[0])
-                or max(pb1[0], pb2[0]) + pad < min(pa1[0], pa2[0])
-                or max(pa1[1], pa2[1]) + pad < min(pb1[1], pb2[1])
-                or max(pb1[1], pb2[1]) + pad < min(pa1[1], pa2[1])
-                or max(pa1[2], pa2[2]) + pad < min(pb1[2], pb2[2])
-                or max(pb1[2], pb2[2]) + pad < min(pa1[2], pa2[2])
-            ):
-                continue
-            c1, c2, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-            clear = dist - ca.radius - cb.radius
-            if clear < min_clear:
-                min_clear = clear
-            if clear < thresh:
-                diff = c2 - c1
-                dn = float(np.linalg.norm(diff))
-                nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
-                close.append(CollisionPairInfo(ca.link, cb.link, clear, c1, c2, nrm))
+        # 1. Self-collision pairs with vectorized NumPy AABB broad-phase rejection
+        if self._pair_i.size > 0:
+            aabb_min = np.minimum(p1_arr, p2_arr)
+            aabb_max = np.maximum(p1_arr, p2_arr)
+            pi = self._pair_i
+            pj = self._pair_j
+            pad = (self._pair_rad_sum + thresh)[:, None]
+            active_mask = (
+                present[pi]
+                & present[pj]
+                & np.all(aabb_max[pi] + pad >= aabb_min[pj], axis=1)
+                & np.all(aabb_max[pj] + pad >= aabb_min[pi], axis=1)
+            )
+            for k in np.flatnonzero(active_mask):
+                i = int(pi[k])
+                j = int(pj[k])
+                ca, cb = self.capsules[i], self.capsules[j]
+                c1, c2, dist = segment_segment_closest_points(p1_arr[i], p2_arr[i], p1_arr[j], p2_arr[j])
+                clear = dist - ca.radius - cb.radius
+                if clear < min_clear:
+                    min_clear = clear
+                if clear < thresh:
+                    diff = c2 - c1
+                    dn = float(np.linalg.norm(diff))
+                    nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
+                    close.append(CollisionPairInfo(ca.link, cb.link, clear, c1, c2, nrm))
 
         # 2. Explicit floor/table plane for ALL actuated-movable links
         if self.floor_z_m is not None:
             z_min = self.floor_z_m
             for idx, cap in enumerate(self.capsules):
-                sa = segs[idx]
-                if sa is None or cap.link not in self._upper_movable_links or cap.link in self._floor_excluded_links:
+                if not present[idx] or cap.link not in self._upper_movable_links or cap.link in self._floor_excluded_links:
                     continue
-                pa1, pa2 = sa
+                pa1, pa2 = p1_arr[idx], p2_arr[idx]
                 low_pt = pa1 if pa1[2] <= pa2[2] else pa2
                 clear = float(low_pt[2]) - cap.radius - z_min
                 if clear < min_clear:
