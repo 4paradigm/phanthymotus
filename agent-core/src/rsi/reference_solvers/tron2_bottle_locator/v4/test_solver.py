@@ -330,6 +330,28 @@ def test_directional_clearance_behind_front_and_too_close(tmp_path, xy, isolated
     assert target["isolated"] is isolated
 
 
+def test_calibrated_staggered_neighbor_requires_rear_and_lateral_clearance():
+    xy = np.array([.608, .004])
+    radial = xy - [0., .16758]
+    radial /= np.linalg.norm(radial)
+    lateral = np.array([-radial[1], radial[0]])
+
+    def isolated(*neighbors):
+        # Test the neighbor gate independently of the raw clutter veto below.
+        candidates = [dict(target_pose=[*p, LOW+.088], bottle_height_m=.176, bottle_radius_m=.031,
+                           confidence=.95) for p in (xy, *neighbors)]
+        solver._select(candidates, (np.empty((0, 3)),), LOW, -.191, .563, None, None, None)
+        return candidates[0]["isolated"]
+
+    rear = [.628, -.060]
+    side = xy + .0666*lateral
+    assert isolated(rear)
+    assert not isolated(side)
+    assert not isolated(rear, side)
+    assert not isolated(xy + .031*radial - .054*lateral)  # below 63 mm
+    assert not isolated(xy + .049*radial - .046*lateral)  # not far enough sideways
+
+
 @pytest.mark.parametrize("xy", [(.488, .032), (.422, .113)])
 def test_unclassified_clutter_in_approach_or_pull_blocks(tmp_path, xy):
     result = check(render(tmp_path, B1, (*xy, LOW, .06, .018, GRAY), pet=True))

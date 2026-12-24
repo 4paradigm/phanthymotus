@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 
 OPEN_MM = 76.0
+OPEN_BAND_MM = [OPEN_MM - 3., OPEN_MM + 3.]
 _FORWARD = ("lift_under_overhang", "pull_out_clear", "lift_above_counter", "cross_to_place")
 _REVERSE = ("lift_above_counter", "pull_out_clear", "lower_clear", "push_under_overhang")
 _JOINTS = [f"{part}_{side}_Joint" for side in "LR" for part in (
@@ -159,6 +160,9 @@ class FrontdeskMotion:
             tool, args = "gripper", dict(side="left", opening_mm=jaw_mm, speed=speed, force=force)
             if hold_band_mm is not None:
                 args["hold_band_mm"] = hold_band_mm
+            elif jaw_mm == OPEN_MM:
+                # Let the driver verify a stable quantized opening, not a grasp.
+                args["hold_band_mm"] = OPEN_BAND_MM
         await self.checkpoint(stage)
         await self._status()
         reply = await self.call(tool, **args)

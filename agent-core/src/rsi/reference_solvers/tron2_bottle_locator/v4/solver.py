@@ -360,8 +360,9 @@ def _select(candidates, cloud, low, bottom, lip, rgb, projection, origin):
         delta = np.asarray(neighbors).reshape(-1, 2) - [x, y]
         gaps = np.linalg.norm(delta, axis=1)
         gap = min(gaps, default=1.)
-        isolated = gap >= .072 and np.all((gaps >= .090) | (delta @ u_rad > .025)
-                                          | (np.abs(delta @ u_lat) > r+.026))
+        along, perp = delta @ u_rad, np.abs(delta @ u_lat)
+        min_gaps = np.where((along > .028) & (perp > r+.020), .063, .072)
+        isolated = np.all((gaps >= min_gaps) & ((gaps >= .090) | (along > .025) | (perp > r+.026)))
         if cloud is not None:
             xyz = cloud[0]
             # The fingers approach from the shoulder. The pull then heads

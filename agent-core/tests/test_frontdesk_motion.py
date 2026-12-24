@@ -115,7 +115,7 @@ class Driver:
             self.q = args["joint"] + self.q[-2:]
             reply.update(status="accepted", action="move")
         else:
-            closing = "hold_band_mm" in args
+            closing = self.motors[-1][0] == "grasp"
             assert set(args) - {"hold_band_mm"} == {"side", "speed", "force", "opening_mm"}
             assert args["side"] == "left" and (args["opening_mm"] < 76 if closing else args["opening_mm"] == 76)
             assert 0 < args["speed"] <= 25 and 0 < args["force"] <= 20
@@ -217,6 +217,23 @@ def test_uncertainty_never_retries_or_releases(fault, count):
         assert d.gap == 48 and d.status["holding"] is not None
 
 
+def test_quantized_open_uses_driver_band_without_recording_a_grasp():
+    d = Driver()
+    d.open_gap = 83 * 85 / 94  # LimX settles at raw 83 for the 76 mm command.
+    dispatch = d.motion._dispatch
+
+    async def check_open(*args, **kwargs):
+        result = await dispatch(*args, **kwargs)
+        if kwargs.get("jaw_mm") == OPEN_MM:
+            assert result is None
+        return result
+
+    d.motion._dispatch = check_open
+    d.run()
+    assert [(stage, a["opening_mm"], a["hold_band_mm"]) for stage, tool, a in d.motors if tool == "gripper"] == [
+        ("pre_grasp", 76., [73., 79.]), ("grasp", 34., [36., 64.]), ("release", 76., [73., 79.])]
+
+
 @pytest.mark.parametrize("initial", [72., 76., 78.7, 80.5, 85., 86.])
 def test_already_open_jaw_needs_no_initial_command(initial):
     d = Driver()
@@ -242,7 +259,7 @@ def test_compliant_grip_uses_measured_gap(r, command, band, actual):
     plan["held_object"]["radius"] = r
     d.held_gap = actual
     d.run(plan=plan)
-    close, = [a for _, tool, a in d.motors if tool == "gripper" and "hold_band_mm" in a]
+    close, = [a for stage, tool, a in d.motors if tool == "gripper" and stage == "grasp"]
     assert close["opening_mm"] == command and close["hold_band_mm"] == band
     assert d.telemetry["gripper_trajectory"]["held_gap_mm"] == actual
     assert d.telemetry["gripper_trajectory"]["lift_samples"] == [actual/1000]*5
