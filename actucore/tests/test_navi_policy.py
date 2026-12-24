@@ -1984,3 +1984,49 @@ def test_stale_depth_lidar_guard_caps_conservatively_without_age_or_depth_map():
         dt=0.1, waypoint=wp,
     )
     assert d_blind.status == P.BLIND and d_blind.values == [0.0] * 6
+
+
+def test_round_chassis_with_live_360_lidar_pivots_when_turn_circle_clear():
+    """A round chassis (turn_radius_m=0.32, half_width=0.275, rear=0.55) with
+    live 360-deg verified LiDAR facing a wall 0.18 m ahead of the nose (0.455 m
+    from chassis center, well outside the 0.3475 m swept turn circle) must
+    pivot toward the waypoint instead of deadlocking on the far camera stop_line."""
+    cfg = P.Config(
+        vx_max=0.50, wz_max=0.60, floor_vx=0.0, floor_wz=0.12, floor_wz_moving=0.0,
+        half_width_m=0.275, turn_radius_m=0.32,
+        stop_distance_m=0.60, obstacle_stop_m=0.60,
+        reactive_intrinsics=(80, 62., 40.),
+        reactive_vertical_intrinsics=(60, 62., 30.),
+    )
+    mount = _forward_body_mount()
+    dm = np.full((60, 80), 4.0, dtype=np.float32)
+    # 360-deg LiDAR ring at 2.0 m except a front wall at x_body = 0.455 m (0.18 m ahead of nose).
+    angles = np.linspace(-math.pi, math.pi, 72, endpoint=False)
+    pts = np.column_stack((2.0 * np.cos(angles), 2.0 * np.sin(angles)))
+    front_arc = np.abs(angles) <= 0.35
+    pts[front_arc, 0] = 0.455
+    pts[front_arc, 1] = 0.455 * np.tan(angles[front_arc])
+    wp = P.MapWaypoint(distance_m=3.0, yaw_error_rad=math.radians(120), at_goal=False)
+    state = P.State(target="place", mode="place", startup_ground_checked=True)
+    d = P.decide_command(
+        detections=None,
+        depth={"map": dm, "source_ms": 1000, "age_ms": 40, "body_from_optical": mount,
+               "lidar_points": pts, "lidar_verified_mount": True},
+        odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+        config=cfg, state=state, dt=0.1, waypoint=wp,
+    )
+    assert d.values is not None and d.values[0] == 0.0 and d.values[5] > 0.0
+
+
+def test_advance_avoidance_does_not_freeze_near_points_when_360_lidar_live():
+    """With live 360-deg verified LiDAR, stationary blind-zone memory decays at
+    normal 1.0x rate instead of 0.05x (30 s freeze)."""
+    cfg = P.Config(half_width_m=0.275, turn_radius_m=0.32)
+    st = P.State(target="place", mode="place")
+    st.reactive.near_points = np.array([[0.10, 0.0, 0.35, 0.0]], dtype=float)
+    ring = _clear_lidar_ring(radius_m=3.0, n=72)
+    P.advance_avoidance(
+        {"vx": 0.0, "vy": 0.0, "wz": 0.0}, st, cfg, dt=0.5, place=True,
+        depth={"lidar_points": ring, "lidar_verified_mount": True},
+    )
+    assert st.reactive.near_points[0, 3] == pytest.approx(0.5)

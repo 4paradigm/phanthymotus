@@ -1615,10 +1615,12 @@ def _ego_twist(odom, state: State):
     return tuple(out), measured
 
 
-def advance_avoidance(odom, state, config, dt, *, place=False):
+def advance_avoidance(odom, state, config, dt, *, place=False, depth=None):
     ego, measured = _ego_twist(odom, state)
     rear = config.reactive_rear_m or 2. * config.half_width_m
-    reactive.advance_detour(state.reactive, ego, dt, rear, preserve_still=place and measured)
+    has_live_360_lidar = depth is not None and lidar_mod.total_verified_returns(depth) >= 24
+    reactive.advance_detour(state.reactive, ego, dt, rear,
+                            preserve_still=(place and measured and not has_live_360_lidar))
     return ego, measured
 
 
@@ -1830,7 +1832,7 @@ def _coasted_person_mask(obstacles: np.ndarray, track, config: Config, rear: flo
 
 
 def observe_place_obstacles(depth, odom, config, state, dt):
-    ego, _ = advance_avoidance(odom, state, config, dt, place=True)
+    ego, _ = advance_avoidance(odom, state, config, dt, place=True, depth=depth)
     if depth is not None and depth.get("map") is not None:
         _reactive_decision(None, depth, config, state, None, ego, dt, config.floor_vx, odom,
                            observe_only=True)
@@ -2406,6 +2408,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         target_speed = 0.0
 
     pivot_floor = _pivot_floor(forward_stop)
+    if (use_body and config.turn_radius_m is not None
+            and lidar_mod.total_verified_returns(depth) >= 24):
+        # Round chassis with live 360-deg verified LiDAR: turning_clear()
+        # already checks the full 360-deg swept turn circle. Keep a tight
+        # physical nose floor instead of blocking pivots on a far stop_line.
+        swept_nose = (float(config.turn_radius_m) + 0.10 * config.half_width_m) - rear / 2.0
+        pivot_floor = min(pivot_floor, max(0.08, swept_nose + 0.04))
     side_cov = (1., 1.) if bands_only else depth_mod.side_coverage(depth_map)
 
     vx, wz = reactive.command(
@@ -2629,7 +2638,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
     # is also the only way the coast clock advances while the card is blind —
     # otherwise a camera that stopped publishing would leave a track coasting
     # for ever, and the robot driving towards a prediction nobody is checking.
-    ego, ego_measured = advance_avoidance(odom, state, config, dt, place=waypoint is not None)
+    ego, ego_measured = advance_avoidance(odom, state, config, dt, place=waypoint is not None, depth=depth)
     track = None
     if waypoint is None:
         track = _update_visual_track(detections, depth, config, state, ego, ego_measured, dt)

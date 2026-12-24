@@ -1783,6 +1783,26 @@ class NaviPlugin:
                             decision.values[5] = wz_esc
                             decision.status = policy_mod.AVOIDING
                             decision.reason = "前向受阻：朝实时开阔侧转向脱困"
+            elif (decision.status == policy_mod.AVOIDING
+                  and self._state.reactive.front_blocked
+                  and not any(decision.values)
+                  and distance > 0.45
+                  and abs(yaw_err) > math.radians(85)
+                  and not decision.static_reverse_candidate
+                  and self._config.wz_max > 0.
+                  and decision.place_body_points is not None and len(decision.place_body_points) > 0):
+                turn_dir = route.local_esdf.open_turn_sign(
+                    self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
+                    prev_sign=route.escape_turn_sign, goal_yaw_rad=yaw_err,
+                )
+                if turn_dir is not None:
+                    wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
+                    if clear_live((0.0, 0.0, wz_esc)):
+                        route.escape_turn_sign = 1 if turn_dir > 0 else -1
+                        decision.values = [0.] * ACTION_DIM
+                        decision.values[5] = wz_esc
+                        decision.status = policy_mod.AVOIDING
+                        decision.reason = "前向受阻：朝实时开阔侧转向脱困"
             if decision.values and decision.values[0] > 0.0:
                 route.escape_turn_sign = 0
         if decision.publishes and any(decision.values):
