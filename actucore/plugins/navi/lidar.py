@@ -105,21 +105,12 @@ def _parse_scan_interface(iface: dict | None):
     mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
     my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
     myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
-    identity_mount = (
-        not mount
-        or (all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k]) for k in ("x", "y", "yaw"))
-            and mx == 0.0 and my == 0.0 and myaw == 0.0)
-    )
     verified_mount = (
         iface.get("schema") == "motus.scan/1"
         and mount.get("source") in _VERIFIED_MOUNT_SOURCES
         and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
                 for k in ("x", "y", "yaw"))
-    ) or (
-        eff_frame in ("base_link", "base_footprint")
-        and identity_mount
-        and (not mount or iface.get("schema") == "motus.scan/1")
-    )
+    ) or (not mount and eff_frame in ("base_link", "base_footprint"))
     box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else None
     return mx, my, myaw, verified_mount, eff_frame, box
 
