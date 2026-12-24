@@ -369,25 +369,6 @@ class SpatialActionSequencePlugin:
                 if not math.isfinite(v) or v <= 0.0 or v > 0.08:
                     return {"ok": False, "error": "following_error_m must be in (0, 0.08]"}
                 parsed_hot["following_error_m"] = v
-            if "workspace_z_min_m" in args:
-                raw_z = args["workspace_z_min_m"]
-                if raw_z is None or raw_z == "":
-                    parsed_restart["workspace_z_min_m"] = None
-                elif isinstance(raw_z, bool):
-                    return {"ok": False, "error": "workspace_z_min_m must be finite number or null"}
-                else:
-                    v = float(raw_z)
-                    if not math.isfinite(v):
-                        return {"ok": False, "error": "workspace_z_min_m must be finite or null"}
-                    parsed_restart["workspace_z_min_m"] = v
-            if "self_collision_check" in args:
-                raw_b = args["self_collision_check"]
-                if isinstance(raw_b, bool):
-                    parsed_restart["self_collision_check"] = raw_b
-                elif isinstance(raw_b, str) and raw_b.strip().lower() in ("true", "false"):
-                    parsed_restart["self_collision_check"] = raw_b.strip().lower() == "true"
-                else:
-                    return {"ok": False, "error": "self_collision_check must be boolean"}
             if "collision_margin_m" in args:
                 raw_m = args["collision_margin_m"]
                 if isinstance(raw_m, bool):

@@ -1,7 +1,9 @@
 """Shared ACP completion callback helper for ActuCore cards.
 
-Posts ``/api/acp/complete`` off the 50 Hz control loop thread so a transient
-HTTP delay never stalls command publication or trips downstream watchdogs.
+Synchronous loopback POST to Agent Core ``/api/acp/complete``; callers invoke
+it on a daemon thread so a transient HTTP delay never stalls the 50 Hz control
+loop. Kept inside ``actucore/plugins/control_stream`` so ActuCore plugins share
+one helper without adding Dockerfile cross-directory copy entries.
 """
 
 from __future__ import annotations
@@ -15,6 +17,10 @@ import urllib.request
 
 log = logging.getLogger(__name__)
 
+_TLS = ssl.create_default_context()
+_TLS.check_hostname = False
+_TLS.verify_mode = ssl.CERT_NONE
+
 
 def post_acp_complete(
     tool: str,
@@ -26,9 +32,6 @@ def post_acp_complete(
 ) -> None:
     """POST an ACP completion event to Agent Core ``/api/acp/complete``."""
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
     payload = json.dumps(
         {
             "action_id": action_id,
@@ -44,7 +47,7 @@ def post_acp_complete(
         headers={"Content-Type": "application/json"},
     )
     try:
-        urllib.request.urlopen(req, timeout=timeout_s, context=ctx).read()
+        urllib.request.urlopen(req, timeout=timeout_s, context=_TLS).read()
         log.info("%s ACP %s: %s", tool, status, result.get("reason", ""))
     except Exception as error:  # noqa: BLE001
         log.warning("%s ACP callback failed (%s): %s", tool, status, error)

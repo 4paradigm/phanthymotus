@@ -147,8 +147,10 @@ class TrajectoryPlanner:
         if n_pts > 1:
             check_indices.append(n_pts - 1)
 
-        tilt_cap = max(tilt_limit, start_tilt + math.radians(1.0))
-        com_cap = max(float(self.tree.support_radius_m), start_com_r + 0.005) if check_com else float("inf")
+        # Recovery-only ceiling: if starting inside the safe set, enforce the limit strictly;
+        # if already outside, allow only non-worsening paths back toward the safe set (zero outward slack).
+        tilt_cap = max(tilt_limit, start_tilt)
+        com_cap = max(float(self.tree.support_radius_m), start_com_r) if check_com else float("inf")
 
         for idx in check_indices:
             fk = fk0 if idx == 0 else self.tree.forward_kinematics(path[idx], q_obs)

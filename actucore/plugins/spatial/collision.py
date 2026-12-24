@@ -341,18 +341,19 @@ class CollisionChecker:
                     if dist2 - ca.radius - cb.radius < 0.0:
                         continue
                 self.check_pairs.append((i, j))
-        # Precompute vectorized index & radius-sum arrays for fast AABB broad-phase
+        # Precompute vectorized index & radius-sum arrays as one atomic tuple for lock-free reads in evaluate()
         if self.check_pairs:
-            self._pair_i = np.array([p[0] for p in self.check_pairs], dtype=np.intp)
-            self._pair_j = np.array([p[1] for p in self.check_pairs], dtype=np.intp)
-            self._pair_rad_sum = np.array(
+            pair_i = np.array([p[0] for p in self.check_pairs], dtype=np.intp)
+            pair_j = np.array([p[1] for p in self.check_pairs], dtype=np.intp)
+            pair_rad_sum = np.array(
                 [self.capsules[i].radius + self.capsules[j].radius for i, j in self.check_pairs],
                 dtype=float,
             )
         else:
-            self._pair_i = np.zeros(0, dtype=np.intp)
-            self._pair_j = np.zeros(0, dtype=np.intp)
-            self._pair_rad_sum = np.zeros(0, dtype=float)
+            pair_i = np.zeros(0, dtype=np.intp)
+            pair_j = np.zeros(0, dtype=np.intp)
+            pair_rad_sum = np.zeros(0, dtype=float)
+        self._pair_arrays = (pair_i, pair_j, pair_rad_sum)
 
     @staticmethod
     def _world_seg(cap: Capsule, fk: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -395,12 +396,11 @@ class CollisionChecker:
                 present[idx] = True
 
         # 1. Self-collision pairs with vectorized NumPy AABB broad-phase rejection
-        if self._pair_i.size > 0:
+        pi, pj, prad = self._pair_arrays
+        if pi.size > 0:
             aabb_min = np.minimum(p1_arr, p2_arr)
             aabb_max = np.maximum(p1_arr, p2_arr)
-            pi = self._pair_i
-            pj = self._pair_j
-            pad = (self._pair_rad_sum + thresh)[:, None]
+            pad = (prad + thresh)[:, None]
             active_mask = (
                 present[pi]
                 & present[pj]
