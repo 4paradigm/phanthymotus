@@ -291,3 +291,60 @@ def test_reverse_escape_cooldown_prevents_immediate_yoyo():
             waypoint=policy_mod.MapWaypoint(2.0, 0.0, False),
         )
         assert d2.values[0] >= 0.0
+
+
+def test_reactive_corridor_side_slowdown_preserves_forward_floor_in_dwa_mode():
+    from plugins.navi import reactive as reactive_mod
+
+    # Wall running 0.02 m outside width (= half_width + margin) on the right side.
+    xs = np.linspace(0.0, 1.2, 16)
+    width = 0.25 + 0.025
+    wall = np.column_stack((xs, np.full_like(xs, width + 0.02)))
+    state = reactive_mod.Avoidance()
+    vx, wz = reactive_mod.command(
+        wall, target_yaw=0.0, target_room=2.0, state=state,
+        front=0.0, rear=0.50, half_width=0.25, margin=0.025,
+        speed=0.35, yaw_limit=0.60, braking=0.45, hold=0.25,
+        forward_floor=0.10, yaw_floor=0.0, standstill_floor=0.15,
+        yaw_gain=1.0, measured=(0.25, 0.0, 0.0), dt=0.1,
+        use_dwa=True, forward_stop=0.45, target_observed=True,
+        front_clearance=2.5,
+    )
+    assert state.side_limited is True
+    assert vx >= 0.45 * 0.35 - 1e-3
+
+
+def test_paired_waypoint_with_fresh_lidar_skips_unprojected_raw_floor_veto():
+    # Raw unprojected depth shows close floor return (0.30 m), while paired
+    # body-projected depth and verified 360-deg LiDAR are completely clear (2.5 m).
+    raw_floor = np.full((60, 80), 0.30, dtype=np.float32)
+    paired_clear = np.full((60, 80), 2.50, dtype=np.float32)
+    angles = np.linspace(-math.pi, math.pi, 180, endpoint=False)
+    clear_ring = np.column_stack((2.5 * np.cos(angles), 2.5 * np.sin(angles)))
+    cfg = policy_mod.Config(
+        reactive_rear_m=0.24, half_width_m=0.21,
+        obstacle_stop_m=0.60, vx_max=0.40, floor_vx=0.10,
+        reactive_intrinsics=(80, 62., 40.),
+        reactive_vertical_intrinsics=(60, 62., 30.),
+    )
+    mount = np.eye(4, dtype=float)
+    mount[:3, :3] = np.array([[0., 0., 1.], [-1., 0., 0.], [0., -1., 0.]])
+    state = policy_mod.State(target="P0")
+    dec = policy_mod.decide_command(
+        detections=None,
+        depth={
+            "map": raw_floor,
+            "paired_map": paired_clear,
+            "source_ms": 1000,
+            "paired_source_ms": 1000,
+            "body_from_optical": mount,
+            "body_mount_required": True,
+            "lidar_verified_mount": True,
+            "lidar_points": clear_ring,
+        },
+        odom={"vx": 0., "vy": 0., "wz": 0.},
+        config=cfg, state=state, dt=0.1,
+        waypoint=policy_mod.MapWaypoint(2.0, 0.0, False),
+    )
+    assert state.unpaired_front_stop_ms is None
+    assert dec.values is not None and dec.values[0] > 0.0

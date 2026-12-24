@@ -1794,3 +1794,37 @@ def test_place_goal_position_lock_and_overshoot_capture(place_card):
     assert s.card._place_route.goal_position_locked is True
     assert s.card._last_decision.status == "aligning"
     assert s.packets[-1]["values"][0] == 0.0
+
+
+def test_place_fresh_lidar_keeps_full_ttl_across_700ms_map_pose_pause(place_card):
+    """When verified 360-deg LiDAR is fresh and max_depth_age_ms is unset,
+    a 700 ms map_pose pause (< 1500 ms pose_max_age_ms) must keep full ttl_ms
+    and continuous forward motion without short_delivery or BLIND brakes."""
+    s = place_card
+    s.grid(places=[{"name": "P0", "x": 3.0, "y": 0.}])
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0., pose_age_ms=30, match_age_ms=80)
+    angles = np.linspace(-np.pi, np.pi, 72, endpoint=False)
+    lidar_pts = np.column_stack((3.5 * np.cos(angles), -3.5 * np.sin(angles))).astype(np.float32)
+    lidar_meta = {"verified_mount": True, "far_returns": lidar_pts}
+    s.card._store_lidar_scan(lidar_pts, lidar_meta, int(s.now[0] * 1000))
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "P0"})["state"] == "running"
+
+    s.now[0] += 0.70
+    now_ms = int(s.now[0] * 1000)
+    s.depth(distance=2.5)
+    s.card._store_lidar_scan(lidar_pts, lidar_meta, now_ms)
+    s.card._tick()
+    pkt = s.packets[-1]
+    assert pkt["values"][0] > 0.0
+    assert pkt["ttl_ms"] == s.card._ttl_ms
+    assert not s.card._uncertain_step
+    assert s.card._place_route.recovery == ""
+
+    # Still fail-closed once monotonic pose_max_age_ms (1500 ms) is exceeded.
+    s.now[0] += 0.90
+    now_ms = int(s.now[0] * 1000)
+    s.depth(distance=2.5)
+    s.card._store_lidar_scan(lidar_pts, lidar_meta, now_ms)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6

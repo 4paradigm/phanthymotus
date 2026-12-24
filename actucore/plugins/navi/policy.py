@@ -1914,6 +1914,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 scan.phase = "first"
                 scan.first_side = -state.last_seen_side
                 return Decision(stop, SEARCHING, "等待头部优先扫视寻找目标")
+    lidar_covers_front = lidar_only_bridge or (use_body and _lidar_guards_front(depth, config, state, dt))
     current_target_close = False
     if waiting_for_mount or "paired_map" in depth:
         # This frame can veto an older pair. Only a registered frame at
@@ -1922,8 +1923,12 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         current_target_close = current_range is not None and current_range <= config.arrival_distance_m
         if current_target_close:
             state.unpaired_target_stop_ms = max(source_ms, state.unpaired_target_stop_ms or 0)
-        if depth_mod.front_obstructed(depth_map, config.obstacle_stop_m + restart_margin,
-                                      _keepout_m(config), config.half_fov_rad, config.reactive_intrinsics):
+        skip_unprojected_front = (
+            waypoint is not None and not waiting_for_mount and lidar_covers_front
+        )
+        if (not skip_unprojected_front
+                and depth_mod.front_obstructed(depth_map, config.obstacle_stop_m + restart_margin,
+                                               _keepout_m(config), config.half_fov_rad, config.reactive_intrinsics)):
             state.unpaired_front_stop_ms = max(source_ms, state.unpaired_front_stop_ms or 0)
             avoid.front_blocked = True
             state.last_clearance = None
@@ -1934,7 +1939,6 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
         return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
-    lidar_covers_front = lidar_only_bridge or (use_body and _lidar_guards_front(depth, config, state, dt))
     if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if not state.startup_ground_checked:

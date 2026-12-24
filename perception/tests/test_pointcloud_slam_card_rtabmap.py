@@ -1598,6 +1598,24 @@ def test_explicit_lost_odometry_with_a_retained_pose_cannot_localize(navigation_
     assert [stamp for stamp, _ in f.scans] == [1_000_000_000, 1_300_000_000]
 
 
+@pytest.mark.parametrize('pause_status', ['recovering', 'coasting'])
+def test_transient_vo_pause_retains_localized_anchor_while_lost_resets(navigation_inputs, pause_status):
+    import math
+    f = navigation_inputs
+    f.odom(1000, fused=True)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.clock.now += 0.2
+    f.odom(1200, status=pause_status, fused=True)
+    assert f.pose()['status'] == 'localized'
+    f.clock.now += 0.2
+    f.odom(1400, x=0.1, fused=True)
+    assert f.pose()['status'] == 'localized'
+    assert math.isclose(f.pose()['x'], 0.1, abs_tol=1e-6)
+    f.odom(1500, status='lost', fused=True)
+    assert f.pose()['status'] == 'lost'
+
+
 def test_unwitnessed_pose_bracket_cannot_cross_declared_navigation_segments(navigation_inputs):
     f = navigation_inputs
     f.odom(1000, x=10., legacy=True)

@@ -266,6 +266,11 @@ class SavedNavigationNode(Node):
             if status is None:
                 status = vendor.get('status')
             if status is not None and status != 'tracking':
+                if status in ('recovering', 'coasting') and self._anchor is not None:
+                    # Bounded in-segment VO pause: retain current anchor briefly
+                    # instead of instantly emitting lost and slamming the brakes.
+                    # _expire_pose / pose_age_ms still enforce fail-closed expiry.
+                    return
                 # A producer can retain its last numeric pose while reporting loss.
                 packet = None
         self._stream.odom(packet, now=now, received=received, context=context, origin_key=self._pose_origin)

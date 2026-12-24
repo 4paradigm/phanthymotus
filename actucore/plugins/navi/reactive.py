@@ -510,7 +510,11 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
                   & (lateral >= 0.))
     side_room = float(np.min((lateral + .15 * np.maximum(f_all - stop_line, 0.))[close_side], initial=math.inf))
     side_buffer = .10
-    side_speed = speed * min(1., side_room / side_buffer)
+    if use_dwa and side_room >= .01:
+        side_factor = min(1., max(.45, side_room / side_buffer))
+    else:
+        side_factor = min(1., side_room / side_buffer)
+    side_speed = speed * side_factor
     state.side_limited = side_speed < speed
     speed = side_speed
 
