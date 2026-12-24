@@ -320,8 +320,9 @@ def test_dim_color_with_intact_wall_prefers_cylinder_or_rgb_plane(tmp_path, fill
     assert check(outline(tmp_path, h, fill))["method"] == "rgb_plane"
 
 
-# Mirror the 80.4 mm offset through B1, then test a separate visible pair 68.5 mm apart.
-@pytest.mark.parametrize("xy,isolated", [(B2[:2], True), ((.527, .088), False), ((.583, -.050), False)])
+# Mirrored 80.4 mm pair, staggered rear rim, and a sub-63 mm gap.
+@pytest.mark.parametrize("xy,isolated", [(B2[:2], True), ((.527, .088), False),
+                                        ((.583, -.050), True), ((.570, -.048), False)])
 def test_directional_clearance_behind_front_and_too_close(tmp_path, xy, isolated):
     neighbor = (*xy, *B2[2:])
     result = check(render(tmp_path, B1, neighbor, pet=True))
@@ -330,22 +331,32 @@ def test_directional_clearance_behind_front_and_too_close(tmp_path, xy, isolated
     assert target["isolated"] is isolated
 
 
-def test_calibrated_staggered_neighbor_requires_rear_and_lateral_clearance():
-    xy = np.array([.608, .004])
+def test_calibrated_staggered_neighbor_requires_rear_and_lateral_clearance(tmp_path):
+    xy = np.array([.608, .002])
     radial = xy - [0., .16758]
     radial /= np.linalg.norm(radial)
     lateral = np.array([-radial[1], radial[0]])
 
-    def isolated(*neighbors):
-        # Test the neighbor gate independently of the raw clutter veto below.
+    def isolated(*neighbors, points=None):
         candidates = [dict(target_pose=[*p, LOW+.088], bottle_height_m=.176, bottle_radius_m=.031,
                            confidence=.95) for p in (xy, *neighbors)]
-        solver._select(candidates, (np.empty((0, 3)),), LOW, -.191, .563, None, None, None)
+        cloud = (points if points is not None else np.empty((0, 3)),)
+        solver._select(candidates, cloud, LOW, -.191, .563, None, None, None)
         return candidates[0]["isolated"]
 
-    rear = [.628, -.060]
+    # Use the calibrated centers with every valid depth return, including the rear rim.
+    rear = [.629, -.059]
+    data = render(tmp_path, (*xy, *B1[2:]), (*rear, *B2[2:]))
+    camera = np.array(data["calibration"]["T_base_from_cam"])
+    rays = camera[:3, :3] @ np.linalg.inv(data["calibration"]["K"])
+    xyz, _, _ = solver._cloud(np.load(data["frame"]["depth_path"]), camera[:3, 3], rays)
+    assert isolated(rear, points=xyz)
+    # Eight returns in front of the centerline, outside the pull-out corridor.
+    front = xy - .020*radial - .0484*lateral
+    clutter = [[*front, LOW+z] for z in np.linspace(.03, .08, 8)]
+    assert not isolated(rear, points=np.vstack((xyz, clutter)))
+
     side = xy + .0666*lateral
-    assert isolated(rear)
     assert not isolated(side)
     assert not isolated(rear, side)
     assert not isolated(xy + .031*radial - .054*lateral)  # below 63 mm

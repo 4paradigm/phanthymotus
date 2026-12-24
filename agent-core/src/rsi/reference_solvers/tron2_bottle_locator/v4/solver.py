@@ -371,7 +371,7 @@ def _select(candidates, cloud, low, bottom, lip, rgb, projection, origin):
             offsets = xyz[mask, :2] - [x, y]
             dist = np.linalg.norm(offsets, axis=1)
             along = offsets @ u_rad
-            approach = ((along >= -.085) & (along <= .015) & (np.abs(offsets @ u_lat) < r+.025)
+            approach = ((along >= -.085) & (along <= 0.) & (np.abs(offsets @ u_lat) < r+.025)
                         & (dist > r+.008))
             pull = np.array([min(.415, lip-r-.025, x)-x, .12-y])
             t = np.clip((offsets @ pull) / max(pull @ pull, 1e-12), 0., 1.)
