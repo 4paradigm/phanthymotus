@@ -1945,7 +1945,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if not state.startup_ground_checked:
-        if lidar_covers_front or config.head_wy_max <= 0.0 or not use_body:
+        if waypoint is not None or lidar_covers_front or config.head_wy_max <= 0.0 or not use_body:
             state.startup_ground_checked = True
         else:
             _, cam_pitch_now = _camera_yaw_pitch(depth)
@@ -2395,6 +2395,15 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                     "头部偏角超出窄视场车身视野，等待头部回正再前进",
                     distance_m=distance, bearing=bearing,
                 )
+
+    # During a large-angle U-turn on a saved-map route (|yaw_err| > 60 deg),
+    # never let reactive bypass latch a sideways heading and drive forward away
+    # from the reference path — finish pivoting in place toward the path first.
+    if waypoint is not None and abs(waypoint.yaw_error_rad) > math.radians(60):
+        state.reactive.remaining = 0.0
+        state.reactive.target_heading = None
+        state.reactive.side = 0
+        target_speed = 0.0
 
     pivot_floor = _pivot_floor(forward_stop)
     side_cov = (1., 1.) if bands_only else depth_mod.side_coverage(depth_map)
