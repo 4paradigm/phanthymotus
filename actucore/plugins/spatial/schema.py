@@ -54,7 +54,7 @@ def build_tool_schema(
                 },
                 "following_error_rad": {
                     "type": "number",
-                    "default": 0.15,
+                    "default": 0.35,
                     "scope": "instance",
                     "description": "旋转关节跟踪误差阻挡阈值（rad，超限原地重锚报 blocked_by_contact，热更新）",
                 },

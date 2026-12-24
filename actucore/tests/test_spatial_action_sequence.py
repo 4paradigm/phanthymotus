@@ -421,3 +421,68 @@ def test_real_cruzr_and_kuavo_urdf_when_present():
         assert tree.parts["torso"].controllable_axes == ("z",)
         assert tree.has_rotational_torso_pitch is False
         assert 0 in tree.shared_ancestor_indices
+
+
+def test_singularity_escape_straight_arm_and_straight_leg():
+    """Verify generic multi-start escapes both straight-arm and straight-leg singularities."""
+    # 1. Straight 2-link arm retracting strictly along its axis (pure singularity at q=[0,0])
+    straight_arm_urdf = """<?xml version="1.0"?>
+    <robot name="straight_arm">
+      <link name="base_link"/><link name="l1"/><link name="eef"/>
+      <joint name="j1" type="revolute">
+        <parent link="base_link"/><child link="l1"/>
+        <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.0" upper="2.0" velocity="1.0"/>
+      </joint>
+      <joint name="j2" type="revolute">
+        <parent link="l1"/><child link="eef"/>
+        <origin xyz="0.3 0 0"/><axis xyz="0 1 0"/><limit lower="0.0" upper="2.2" velocity="1.0"/>
+      </joint>
+      <link name="tip"/>
+      <joint name="tip_f" type="fixed"><parent link="eef"/><child link="tip"/><origin xyz="0.3 0 0"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 2,
+        "joint_names": ["j1", "j2"],
+        "groups": [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm"}],
+    }
+    tree = KinematicTree(straight_arm_urdf, desc)
+    solver = WholeBodyQPSolver(tree)
+    # At q=[0,0], tip is at [0.6, 0, 0] (fully straight, dX/dq = 0!). Retract to [0.45, 0, 0]:
+    res = solver.solve_ik(
+        np.array([0.0, 0.0]),
+        [TaskTarget(part="arm", mode="pose", position=np.array([0.45, 0.0, 0.0]))],
+    )
+    assert res.converged is True
+    assert res.max_pos_err_m < 0.006
+
+    # 2. Real Kuavo 5-W straight-leg squat (-5cm Z from q=0) if URDF is present
+    kuavo_urdf = Path("/Users/4paradigm/Desktop/shixi/unified-odom-driver/lejurobot/kuavo5-w/resource/kuavo5w_model.urdf")
+    if kuavo_urdf.is_file():
+        kdesc = {
+            "control_interface": "motus.control/1",
+            "mode": "joint_position",
+            "dof": 18,
+            "joint_names": [
+                "knee_joint", "leg_joint", "waist_pitch_joint", "waist_yaw_joint",
+                *(f"zarm_l{i}_joint" for i in range(1, 8)),
+                *(f"zarm_r{i}_joint" for i in range(1, 8)),
+            ],
+            "groups": [
+                {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body"},
+                {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l"},
+                {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r"},
+            ],
+        }
+        ktree = KinematicTree(kuavo_urdf.read_text(encoding="utf-8"), kdesc)
+        ksolver = WholeBodyQPSolver(ktree)
+        q0 = np.zeros(18)
+        p0, _ = ktree.part_pose("torso", ktree.forward_kinematics(q0))
+        target = np.array([p0[0], p0[1], p0[2] - 0.05])
+        kres = ksolver.solve_ik(
+            q0,
+            [TaskTarget(part="torso", mode="pose", position=target, pos_mask=np.array([False, False, True]))],
+        )
+        assert kres.converged is True, f"Kuavo straight-leg squat failed: err={kres.max_pos_err_m}"

@@ -156,8 +156,8 @@ class WholeBodyQPSolver:
         collision: CollisionChecker | None = None,
         *,
         damping: float = 1e-3,
-        posture_weight: float = 0.02,
-        upright_weight: float = 0.35,
+        posture_weight: float = 0.002,
+        upright_weight: float = 0.03,
         com_xy_limit_m: float = 0.18,
     ):
         self.tree = tree
@@ -228,11 +228,28 @@ class WholeBodyQPSolver:
                     mid = 0.5 * (lb[i] + ub[i])
                     lb[i] = ub[i] = mid
 
+        # Adaptive singularity-aware damping (Sugihara / Nakamura) computed
+        # strictly on the active constrained task rows so partial-axis tasks
+        # (e.g. Z-only torso) are never falsely penalized for unconstrained axes.
+        eff_damping = self.damping
+        if tasks:
+            first_t = tasks[0]
+            if first_t.part in self.tree.parts and first_t.mode in ("pose", "delta", "velocity"):
+                ps = self.tree.parts[first_t.part]
+                J0 = self.tree.link_jacobian(ps.tip_link, fk, ps.tcp_offset)[:3, :]
+                rows = np.where(first_t.pos_mask)[0] if first_t.pos_mask is not None else np.array([0, 1, 2])
+                act_cols = sorted(allowed)
+                if act_cols and len(rows) > 0:
+                    sv = np.linalg.svd(J0[np.ix_(rows, act_cols)], compute_uv=False)
+                    s_min = float(sv[-1]) if sv.size > 0 else 0.0
+                    if s_min < 0.05:
+                        eff_damping += 0.015 * math.exp(-((s_min / 0.025) ** 2))
+
         # Dimensionally normalized regularization: W_tilde_ii = w_role_i / s_i^2
         # so m/s, rad/s, and ratio/s are commensurable!
         s = np.maximum(self.tree.act_max_vel, 1e-3)
         w_role = self._role_weights()
-        W_reg = np.diag(self.damping * w_role / (s * s))
+        W_reg = np.diag(eff_damping * w_role / (s * s))
         H = W_reg.copy()
         g = np.zeros(n, dtype=float)
 
@@ -409,21 +426,20 @@ class WholeBodyQPSolver:
             recruited_shared_torso=recruited,
         )
 
-    def solve_ik(
+    def _run_ik_from_seed(
         self,
-        q_seed: np.ndarray,
+        q_start: np.ndarray,
         tasks: list[TaskTarget],
         *,
-        q_obs: dict[str, float] | None = None,
-        assist_scope: str = "upper_body",
-        max_iters: int = 80,
-        pos_tol_m: float = 0.005,
-        rot_tol_rad: float = 0.03,
-        dt: float = 0.05,
-        lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None = None,
+        q_obs: dict[str, float] | None,
+        assist_scope: str,
+        max_iters: int,
+        pos_tol_m: float,
+        rot_tol_rad: float,
+        dt: float,
+        lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None,
     ) -> QPSolveResult:
-        """Iterative whole-body IK using the same Task-Space QP."""
-        q = np.asarray(q_seed, dtype=float).copy()
+        q = np.asarray(q_start, dtype=float).copy()
         res: QPSolveResult | None = None
         any_torso = False
         for _ in range(max_iters):
@@ -458,3 +474,79 @@ class WholeBodyQPSolver:
             min_clearance_m=res.min_clearance_m,
             recruited_shared_torso=any_torso,
         )
+
+    def solve_ik(
+        self,
+        q_seed: np.ndarray,
+        tasks: list[TaskTarget],
+        *,
+        q_obs: dict[str, float] | None = None,
+        assist_scope: str = "upper_body",
+        max_iters: int = 80,
+        pos_tol_m: float = 0.005,
+        rot_tol_rad: float = 0.03,
+        dt: float = 0.05,
+        lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None = None,
+    ) -> QPSolveResult:
+        """Iterative whole-body IK with generic singularity-escape multi-start.
+
+        When local differential IK from ``q_seed`` stalls at a kinematic
+        singularity (e.g. fully straight leg/knee, straight elbow, or wrist
+        gimbal lock), deterministically retries from interior-biased seeds
+        derived purely from URDF joint limits (zero per-joint hardcoding),
+        picking the closest converged solution to ``q_seed``.
+        """
+        q0 = np.asarray(q_seed, dtype=float).copy()
+        best = self._run_ik_from_seed(
+            q0, tasks, q_obs=q_obs, assist_scope=assist_scope, max_iters=max_iters,
+            pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, dt=dt, lock_relative_pair=lock_relative_pair,
+        )
+        if best.converged:
+            return best
+
+        # Build generic interior-escape seeds strictly on active joints
+        task_parts = [t.part for t in tasks if t.part in self.tree.parts]
+        allowed = sorted(self.tree.active_indices_for_scope(task_parts, assist_scope))
+        if not allowed:
+            return best
+
+        q_mid = q0.copy()
+        for i in allowed:
+            if self.tree.act_types[i] != "continuous":
+                q_mid[i] = 0.5 * (self.tree.act_lower[i] + self.tree.act_upper[i])
+
+        rng = np.random.default_rng(7)
+        escape_seeds: list[np.ndarray] = [
+            q0 + 0.15 * (q_mid - q0),
+            q0 + 0.35 * (q_mid - q0),
+        ]
+        for _ in range(2):
+            q_rand = q0.copy()
+            for i in allowed:
+                if self.tree.act_types[i] == "continuous":
+                    q_rand[i] = q0[i] + float(rng.uniform(-0.35, 0.35))
+                else:
+                    span = self.tree.act_upper[i] - self.tree.act_lower[i]
+                    q_rand[i] = np.clip(
+                        q0[i] + float(rng.uniform(-0.25, 0.25)) * span,
+                        self.tree.act_lower[i],
+                        self.tree.act_upper[i],
+                    )
+            escape_seeds.append(q_rand)
+
+        converged_candidates: list[QPSolveResult] = []
+        for seed in escape_seeds:
+            cand = self._run_ik_from_seed(
+                seed, tasks, q_obs=q_obs, assist_scope=assist_scope, max_iters=max_iters,
+                pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, dt=dt, lock_relative_pair=lock_relative_pair,
+            )
+            if cand.converged:
+                converged_candidates.append(cand)
+            elif (cand.max_pos_err_m + cand.max_rot_err_rad) < (best.max_pos_err_m + best.max_rot_err_rad):
+                best = cand
+
+        if converged_candidates:
+            # Pick converged solution with smallest normalized displacement from q0
+            s = np.maximum(self.tree.act_max_vel, 1e-3)
+            return min(converged_candidates, key=lambda c: float(np.linalg.norm((c.q_next - q0) / s)))
+        return best

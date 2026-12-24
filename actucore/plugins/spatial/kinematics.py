@@ -291,13 +291,23 @@ class KinematicTree:
                 else:
                     self.act_cost_tier[i] = 0
 
-        # Nominal resting posture (mid-range clipped to 0 when 0 is inside bounds)
+        # Nominal resting posture: keep at least 10% interior margin from asymmetric
+        # limits so joints like straight knees [0, 1.5] or straight elbows [-2.0, 0]
+        # do not sit right on a kinematic singularity / hard boundary.
         self.q_nom = np.zeros(self.dof, dtype=float)
         for i in range(self.dof):
-            if self.act_lower[i] <= 0.0 <= self.act_upper[i]:
-                self.q_nom[i] = 0.0
+            lo, hi = self.act_lower[i], self.act_upper[i]
+            if self.act_types[i] == "continuous" or self.act_locked[i]:
+                self.q_nom[i] = 0.0 if self.act_types[i] == "continuous" else lo
             else:
-                self.q_nom[i] = 0.5 * (self.act_lower[i] + self.act_upper[i])
+                span = hi - lo
+                margin = 0.10 * span
+                inner_lo = lo + margin
+                inner_hi = hi - margin
+                if inner_lo <= 0.0 <= inner_hi:
+                    self.q_nom[i] = 0.0
+                else:
+                    self.q_nom[i] = max(inner_lo, min(inner_hi, 0.0))
 
         # Build parts, shared ancestor chains, base_frame, and controllable axes
         self.tcp_offsets: dict[str, np.ndarray] = {

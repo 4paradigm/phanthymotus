@@ -53,7 +53,7 @@ class SpatialActionSequencePlugin:
         self._state_topic = str(self._cfg.get("state_topic") or "/actucore/spatial_action_sequence/state")
         self._control_hz = float(self._cfg.get("control_hz") or 50.0)
         self._assist_scope = str(self._cfg.get("assist_scope") or "upper_body")
-        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.15)
+        self._following_error_rad = float(self._cfg.get("following_error_rad") or 0.35)
         self._following_error_m = float(self._cfg.get("following_error_m") or 0.02)
         self._workspace_z_min_m = self._cfg.get("workspace_z_min_m")
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))

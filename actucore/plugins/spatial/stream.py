@@ -46,7 +46,7 @@ class MotionEngine:
         *,
         control_hz: float = 50.0,
         assist_scope_ceiling: str = "upper_body",
-        following_error_rad: float = 0.15,
+        following_error_rad: float = 0.35,
         following_error_m: float = 0.02,
         stream_watchdog_ms: float = 350.0,
         on_event: Callable[[ActiveActionEvent], None] | None = None,
