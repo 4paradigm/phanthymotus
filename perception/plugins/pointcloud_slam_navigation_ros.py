@@ -686,11 +686,21 @@ class SavedNavigationNode(Node):
                                 snap_xy_m=float('inf'), snap_yaw_rad=float('inf'),
                             )
             else:
-                # Cold-start consensus guard: prevent single-frame low-inlier false
-                # relocalizations (e.g. loop=2 inliers=26 off by 3 m / 180 deg) from
-                # locking a wrong initial pose. High-confidence matches (inliers >= 45)
-                # lock immediately; weaker matches require a 2nd consistent match within 6 s.
+                # Cold-start consensus guard: prevent single-frame low-inlier or
+                # proximity-only (loop=0) false relocalizations from locking a wrong
+                # initial pose. RGB cold starts require a global BoW loop closure
+                # (loop_id > 0); high-confidence matches (inliers >= 45) lock
+                # immediately, weaker matches require a 2nd consistent match within 6 s.
+                loop_id = int(diag.get('loop_closure_id') or 0)
                 inliers = int(diag.get('visual_inliers') or 0)
+                if self._has_rgb_sub and loop_id <= 0:
+                    log.info(
+                        '[saved_nav] ignoring proximity-only cold match '
+                        '(prox=%s inliers=%s xy=(%.2f,%.2f)); awaiting global loop closure',
+                        diag.get('proximity_detection_id'), inliers,
+                        float(map_from_body[0, 3]), float(map_from_body[1, 3]),
+                    )
+                    return
                 if self._has_rgb_sub and inliers < 45:
                     cand = getattr(self, '_cold_candidate', None)
                     confirmed = False

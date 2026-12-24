@@ -1976,3 +1976,29 @@ def test_open_turn_sign_prefers_goal_side_when_both_sides_feasible():
     esdf.update(pts, now_s=1.0)
     assert esdf.open_turn_sign(0.30, 0.08, goal_yaw_rad=0.5) == 1.0
     assert esdf.open_turn_sign(0.30, 0.08, goal_yaw_rad=-0.5) == -1.0
+
+
+def test_detect_doorway_center_finds_offset_doorway_and_ignores_open_corridor():
+    from plugins.navi.local_esdf import LocalEsdf
+
+    esdf = LocalEsdf()
+    # Doorway at x=0.90 m centered at y=+0.15 m (width 1.10 m: jambs at y=-0.40 and y=+0.70).
+    left_wall = np.column_stack([np.full(20, 0.90), np.linspace(0.70, 1.50, 20)])
+    right_wall = np.column_stack([np.full(20, 0.90), np.linspace(-1.50, -0.40, 20)])
+    esdf.update(np.vstack([left_wall, right_wall]), now_s=1.0)
+    door = esdf.detect_doorway_center(goal_yaw_rad=0.0, half_width_m=0.33, safety_margin_m=0.08)
+    assert door is not None
+    door_x, door_y, gap_w = door
+    assert abs(door_x - 0.90) <= 0.15
+    assert 0.05 <= door_y <= 0.25
+    assert 0.95 <= gap_w <= 1.25
+
+    # Wide 2.2 m open corridor should NOT trigger narrow doorway mode.
+    esdf2 = LocalEsdf()
+    xs = np.linspace(0.0, 1.5, 30)
+    wide = np.vstack([
+        np.column_stack([xs, np.full_like(xs, 1.10)]),
+        np.column_stack([xs, np.full_like(xs, -1.10)]),
+    ])
+    esdf2.update(wide, now_s=1.0)
+    assert esdf2.detect_doorway_center(goal_yaw_rad=0.0, half_width_m=0.33, safety_margin_m=0.08) is None

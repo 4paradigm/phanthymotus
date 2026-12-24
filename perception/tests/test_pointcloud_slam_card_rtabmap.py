@@ -2518,7 +2518,12 @@ def test_cold_start_relocalization_rejects_single_low_inlier_and_confirms_consen
 
     pose_wrong = np.eye(4)
     pose_wrong[0, 3], pose_wrong[1, 3] = -0.16, -0.11
-    # Single low-inlier match (inliers=26) must be buffered, not locked.
+    # Proximity-only (loop=0) match must NEVER trigger RGB cold start lock even if repeated.
+    node._on_native_localized(90, pose_wrong, np.eye(4), 9.0, {'loop_closure_id': 0, 'proximity_detection_id': 573, 'visual_inliers': 33})
+    node._on_native_localized(95, pose_wrong, np.eye(4), 9.5, {'loop_closure_id': 0, 'proximity_detection_id': 573, 'visual_inliers': 35})
+    assert node._anchor is None and not published
+
+    # Single low-inlier global loop match (inliers=26) must be buffered, not locked.
     node._on_native_localized(100, pose_wrong, np.eye(4), 10.0, {'loop_closure_id': 2, 'visual_inliers': 26})
     assert node._anchor is None and not published
 

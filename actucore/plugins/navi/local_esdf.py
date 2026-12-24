@@ -197,6 +197,57 @@ class LocalEsdf:
                 return -1.0
         return 1.0 if left_clr >= right_clr else -1.0
 
+    def detect_doorway_center(
+        self,
+        goal_yaw_rad: float,
+        half_width_m: float,
+        safety_margin_m: float = 0.08,
+    ) -> tuple[float, float, float] | None:
+        """Detect a narrow doorway/passage gap ahead along `goal_yaw_rad`.
+
+        Scans forward lateral slices (`x in 0.65..1.40 m`) in body frame for a
+        clear passable gap bounded on BOTH left and right by doorframe/wall
+        obstacles (`width in [2*(half_width + 0.04), 1.65 m]`).
+        Returns `(door_x, y_center, gap_width)` in body frame, or `None`.
+        """
+        if abs(goal_yaw_rad) > math.radians(38):
+            return None
+        min_req = float(half_width_m) + float(safety_margin_m)
+        min_gap = 2.0 * (float(half_width_m) + 0.04)
+        max_gap = 1.65
+        ys = np.linspace(-1.40, 1.40, 57, dtype=np.float64)
+        best = None
+        for x in (0.65, 0.90, 1.15, 1.40):
+            pts = np.column_stack((np.full_like(ys, x), ys))
+            vals = self._sample_points(pts)
+            # Obstacle wall cells have near-zero ESDF distance (<= 0.08 m).
+            obs = vals <= 0.08
+            if not obs.any():
+                continue
+            # Reference centerline projected to slice x.
+            ref_y = float(np.clip(x * math.tan(goal_yaw_rad), -0.75, 0.75))
+            # Find nearest obstacle on left (y > ref_y) and right (y < ref_y).
+            left_idx = np.where(obs & (ys > ref_y + 0.15))[0]
+            right_idx = np.where(obs & (ys < ref_y - 0.15))[0]
+            if len(left_idx) == 0 or len(right_idx) == 0:
+                continue
+            y_left = float(ys[left_idx[0]])
+            y_right = float(ys[right_idx[-1]])
+            gap_w = y_left - y_right
+            if not (min_gap <= gap_w <= max_gap):
+                continue
+            y_center = 0.5 * (y_left + y_right)
+            center_clr = float(self._sample_points([(x, y_center)])[0])
+            if center_clr < min_req:
+                continue
+            # Also confirm the approach segment toward (x, y_center) is clear.
+            mid_clr = float(self._sample_points([(0.5 * x, 0.5 * y_center)])[0])
+            if mid_clr < min_req - 0.03:
+                continue
+            best = (x, y_center, gap_w)
+            break
+        return best
+
     def mppi_step(
         self,
         goal_dist_m: float,

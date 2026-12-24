@@ -1702,6 +1702,41 @@ class NaviPlugin:
                     decision.values[0] = glide_vx
                     decision.status = policy_mod.APPROACHING
                     decision.reason = "实景转角未开：沿走廊直行待路口开启"
+            elif (not on_final_leg
+                    and not self._state.reactive.front_blocked
+                    and decision.status == policy_mod.APPROACHING
+                    and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
+                    and abs(yaw_err) <= math.radians(35)
+                    and live_near_pts is not None and len(live_near_pts) > 0
+                    and (door := route.local_esdf.detect_doorway_center(
+                        yaw_err, self._config.half_width_m,
+                        max(0.08, self._config.clearance_margin_m),
+                    )) is not None):
+                # Dedicated doorway centering mode: align cleanly to the geometric
+                # centerline of a narrow doorway and traverse steadily without
+                # lateral wall-repulsion veering.
+                door_x, door_y, _ = door
+                door_yaw = max(-0.45, min(0.45, math.atan2(door_y, max(0.55, door_x))))
+                aligned = abs(door_y) <= 0.10 and abs(door_yaw) <= math.radians(10)
+                door_vx = max(
+                    self._config.floor_vx,
+                    min(self._config.vx_max, 0.22 if aligned else 0.18),
+                )
+                door_wz = max(
+                    -self._config.wz_max,
+                    min(self._config.wz_max, (0.9 if aligned else 1.3) * door_yaw),
+                )
+                if 0.0 < abs(door_wz) < self._config.floor_wz_moving:
+                    door_wz = (math.copysign(self._config.floor_wz_moving, door_wz)
+                               if abs(door_wz) >= 0.5 * self._config.floor_wz_moving else 0.0)
+                if clear_live((door_vx, 0.0, door_wz)):
+                    decision.values = [0.] * ACTION_DIM
+                    decision.values[0] = door_vx
+                    decision.values[5] = door_wz
+                    decision.status = policy_mod.APPROACHING
+                    decision.reason = ("过门对准：沿门洞中心线平稳通过"
+                                       if aligned else "过门对准：修正横向偏移对正门洞")
+                    route.mppi_hold_s = 0.0
             elif forward_near_obs or front_brake_avoidable:
                 mppi_vx_max = (
                     min(self._config.vx_max, float(decision.values[0]))
@@ -3565,7 +3600,8 @@ class NaviPlugin:
         if not any(head_dec.values):
             obs_ms = now_ms
         elif head_dec.mode in ("recenter", "scan") and (depth or {}).get("head_mount_ms"):
-            obs_ms = int(depth["head_mount_ms"])
+            hms = int(depth["head_mount_ms"])
+            obs_ms = hms if 0 <= now_ms - hms <= 250 else now_ms
         elif head_dec.mode == "recenter" and (depth or {}).get("body_from_optical") is not None:
             # Recentring uses the camera pose even when VOP has stopped.
             obs_ms = depth.get("paired_received_ms") or depth.get("received_ms") or obs_ms
@@ -3642,7 +3678,7 @@ class NaviPlugin:
         pose_ms = self._map_pose.get("stamp_ms") or match_ms
         obs_ms = (
             safety_ms
-            if lidar_fresh and self._config.max_depth_age_ms is None
+            if lidar_fresh
             else min(self._map_pose_received_ms, safety_ms)
         )
         pose_age = self._map_pose.get("pose_age_ms")
