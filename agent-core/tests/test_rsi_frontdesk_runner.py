@@ -45,6 +45,7 @@ class Desk:
         self.versions = {name: ["v3", "v2"] for name in SOLVERS.values()}
         self.calls, self.scans, self.plans, self.captures = [], [], [], []
         self.picks = [[.42, .10], [.46, .18]]
+        self.radius = .030
         self.occupied, self.bad_slot, self.latch_at = [], False, None
         self.serial = "DACH_TRON2A_379"
         self.home = tmp_path / "home.json"
@@ -117,7 +118,7 @@ class Desk:
         return dict(reachable=True, clearance_ok=True, isolated=True, table_z_m=data["table_z_m"],
                     occupied_slots=self.occupied, unknown_slots=[], confidence=self.score,
                     target_pose=[*xy, data["table_z_m"]+.09], place_pose=[*slot, data["upper_z_m"]+.09],
-                    bottle_height_m=.18, bottle_radius_m=.03)
+                    bottle_height_m=.18, bottle_radius_m=self.radius)
 
     async def run(self, **kwargs):
         reply = await self.runtime.start_loop(**kwargs)
@@ -145,7 +146,7 @@ async def test_only_pure_left_gripper_info_uses_lifecycle_read(monkeypatch):
     info = dict(action="info", side="left")
     assert (await _mcp_call("robot", "gripper", info))["read_only"]
     client.call_tool_direct.assert_awaited_once_with("robot", "gripper", info)
-    for command in [dict(side="left", opening_mm=34., hold_band_mm=[36., 64.], speed=20, force=20),
+    for command in [dict(side="left", opening_mm=28., hold_band_mm=[32., 64.], speed=20, force=20),
                     dict(info, opening_mm=76.)]:
         await _mcp_call("robot", "gripper", command)
         client.call_tool.assert_awaited_with("mcp__robot__gripper", command)
@@ -212,10 +213,31 @@ async def test_deliver_all_rescans_reserves_and_stops_at_empty(desk):
         assert e.verdict.success and not e.aborted and e.trace
         assert set(e.keyframes) == {"pre_grasp", "grasp", "hover_marble", "post_place"}
         assert e.verdict.judge_evidence["visual"]["on_target"]
-        assert e.verdict.judge_evidence["held_band"] == pytest.approx([.036, .064])
+        assert e.verdict.judge_evidence["held_band"] == pytest.approx([.032, .064])
         assert e.telemetry_summary["gripper_trajectory"]["lift_samples"] == [.048]*5
     assert desk.driver.status["holding"] is None and desk.driver.gap == 76
     assert sum(tool == "arm_control" for _, tool, _ in desk.driver.motors) == 24
+
+
+async def test_soft_pet_raw_42_passes_motion_and_judge(desk):
+    desk.radius = .031
+    desk.driver.held_gap = 37.979  # raw 42 on sh-tron2
+    episode = (await desk.run(**REAL)).episode
+    assert episode.verdict.success
+    assert episode.verdict.judge_evidence["held_band"] == pytest.approx([.034, .066])
+    assert episode.telemetry_summary["gripper_trajectory"]["held_gap_mm"] == 37.979
+
+
+@pytest.mark.parametrize("gap", [29., 30., 33.9])
+async def test_pet_miss_stops_before_lifting(desk, gap):
+    desk.radius = .031
+    desk.driver.held_gap = gap
+    run = await desk.run(**REAL)
+    assert not run.episode.verdict.success and run.operator_required
+    stage, tool, close = desk.driver.motors[-1]
+    assert (stage, tool) == ("grasp", "gripper")
+    assert close["opening_mm"] == 30 and close["hold_band_mm"] == [34, 66]
+    assert desk.driver.status["holding"] is None
 
 
 async def test_refuses_occupied_or_unconfirmed_visual(desk):
@@ -298,7 +320,7 @@ async def test_native_evolution_stage_gate_reset_and_regression_rollback(desk, g
 async def test_stop_during_closure_syncs_payload_without_another_motor_call(desk):
     async def stop_after_close(mid, tool, args):
         result = await desk.call(mid, tool, args)
-        if tool == "gripper" and args.get("hold_band_mm") == [36, 64]:
+        if tool == "gripper" and args.get("hold_band_mm") == [32, 64]:
             desk.runtime._frontdesk.stop_requested = True
         return result
 

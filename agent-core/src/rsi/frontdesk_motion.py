@@ -114,7 +114,7 @@ class FrontdeskMotion:
         _require(_number(scale) and 0 < scale <= 1, "invalid guard speed")
         force = result.get("max_gripper_force")
         _require(force is None or type(force) is int and force > 0, "invalid guard force")
-        return scale, min(30, force or 30)
+        return scale, min(22, force or 22)
 
     async def _jaw(self):
         state = await self.call("gripper", action="info", side="left")
@@ -245,8 +245,9 @@ class FrontdeskMotion:
                  and held["axis_in_tcp"] == [1, 0, 0] and held["offset_in_tcp"] == [0, 0, -.041],
                  "inconsistent payload")
         diameter_mm = radius * 2000
-        close_mm = max(20., round(diameter_mm - 26., 1))
-        hold_band_mm = [round(diameter_mm - 24., 1), round(diameter_mm + 4., 1)]
+        # Allow soft PET to compress, but keep a free-air close 4 mm below the hold band.
+        close_mm = max(18., round(diameter_mm - 32., 1))
+        hold_band_mm = [round(diameter_mm - 28., 1), round(diameter_mm + 4., 1)]
         source, dest = ({**contact, "center": p} for p in ((place, pick) if reverse else (pick, place)))
         await self._status()
         base = self._objects

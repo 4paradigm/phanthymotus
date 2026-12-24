@@ -38,6 +38,7 @@ class Driver:
         self.fault = fault
         self.q, self.gap, self.clock = HOME, 0, 0
         self.open_gap, self.held_gap = 76., 48.
+        self.force_limit = 20
         self.status = dict(recovery="idle", busy=False, intrusion={"intruded": False},
                            calibration_verified=True, manual_unload_required=False,
                            motion_uncertain=False, static_obstacles=["desk"], holding=None,
@@ -65,7 +66,7 @@ class Driver:
                 if self.fault == "collision" and len(self.checks) == 9:
                     return dict(safe=False, kind="external_collision", min_clearance_m=-.01,
                                 closest_pair=["wrist", "desk"])
-                return dict(safe=True, kind="safe", recommended_speed_scale=.25, max_gripper_force=20)
+                return dict(safe=True, kind="safe", recommended_speed_scale=.25, max_gripper_force=self.force_limit)
             if action in ("set_contactable", "set_holding"):
                 assert self.stage and not self.active and self.telemetry["operator_required"]
                 if action == "set_contactable":
@@ -118,7 +119,8 @@ class Driver:
             closing = self.motors[-1][0] == "grasp"
             assert set(args) - {"hold_band_mm"} == {"side", "speed", "force", "opening_mm"}
             assert args["side"] == "left" and (args["opening_mm"] < 76 if closing else args["opening_mm"] == 76)
-            assert 0 < args["speed"] <= 25 and 0 < args["force"] <= 20
+            assert 0 < args["speed"] <= 25 and 0 < args["force"] <= 22
+            assert self.force_limit is None or args["force"] <= self.force_limit
             self.gap = self.held_gap if closing else self.open_gap
             reply.update(side="left", target_opening_mm=args["opening_mm"])
             if self.fault == "slip" and closing:
@@ -162,10 +164,10 @@ def test_verified_transfer(reverse):
     assert d.status["holding"] is None and d.status["contactable"] == [OTHER]
     assert d.q == HOME and d.gap == OPEN_MM == 76
     assert [a["opening_mm"] for _, tool, a in d.motors if tool == "gripper"] == (
-        [34, 76] if reverse else [76, 34, 76])
+        [28, 76] if reverse else [76, 28, 76])
     assert [tool for stage, tool, _ in d.motors if stage == "grasp"] == ["arm_control", "gripper"]
     assert d.telemetry == {"operator_required": False, "safety_aborts": [],
-                           "gripper_trajectory": {"held_gap_mm": 48., "hold_band_mm": [36., 64.],
+                           "gripper_trajectory": {"held_gap_mm": 48., "hold_band_mm": [32., 64.],
                                                   "lift_samples": [.048] * 5, "released_at_end": True}}
 
 
@@ -231,7 +233,7 @@ def test_quantized_open_uses_driver_band_without_recording_a_grasp():
     d.motion._dispatch = check_open
     d.run()
     assert [(stage, a["opening_mm"], a["hold_band_mm"]) for stage, tool, a in d.motors if tool == "gripper"] == [
-        ("pre_grasp", 76., [73., 79.]), ("grasp", 34., [36., 64.]), ("release", 76., [73., 79.])]
+        ("pre_grasp", 76., [73., 79.]), ("grasp", 28., [32., 64.]), ("release", 76., [73., 79.])]
 
 
 @pytest.mark.parametrize("initial", [72., 76., 78.7, 80.5, 85., 86.])
@@ -252,7 +254,10 @@ def test_jaw_too_narrow_or_open_miss_blocks_approach(initial, opened):
     assert all(tool == "gripper" for _, tool, _ in d.motors)
 
 
-@pytest.mark.parametrize("r,command,band,actual", [(.03, 34, [36, 64], 42), (.032, 38, [40, 68], 56)])
+@pytest.mark.parametrize("r,command,band,actual", [
+    (.03, 28, [32, 64], 42), (.031, 30, [34, 66], 37.979), (.031, 30, [34, 66], 42.5),
+    (.031, 30, [34, 66], 52), (.032, 32, [36, 68], 56),
+])
 def test_compliant_grip_uses_measured_gap(r, command, band, actual):
     d, plan = Driver(), solution()
     plan["contactable_object"]["half_extents_or_radius_height"] = [r, .22]
@@ -265,14 +270,22 @@ def test_compliant_grip_uses_measured_gap(r, command, band, actual):
     assert d.telemetry["gripper_trajectory"]["lift_samples"] == [actual/1000]*5
 
 
-@pytest.mark.parametrize("actual,fault", [(35.9, None), (64.1, None), (48, "speed"), (48, "unverified")])
+@pytest.mark.parametrize("guard,expected", [(None, 22), (40, 22), (18, 18)])
+def test_pet_force_respects_lower_guard_limit(guard, expected):
+    d = Driver()
+    d.force_limit = guard
+    d.run()
+    assert [a["force"] for _, tool, a in d.motors if tool == "gripper"] == [expected]*3
+
+
+@pytest.mark.parametrize("actual,fault", [(31.9, None), (64.1, None), (48, "speed"), (48, "unverified")])
 def test_grip_requires_stopped_verified_in_band_feedback(actual, fault):
     d = Driver()
     d.held_gap = actual
 
     async def feedback(tool, **args):
         reply = await d.call(tool, **args)
-        if tool == "gripper" and reply.get("motion") and reply["motion"]["target_opening_mm"] == 34:
+        if tool == "gripper" and reply.get("motion") and reply["motion"]["target_opening_mm"] == 28:
             if fault == "speed":
                 reply["data"]["left"]["speed"] = 1
             if fault == "unverified":
@@ -285,7 +298,7 @@ def test_grip_requires_stopped_verified_in_band_feedback(actual, fault):
     assert d.motors[-1][:2] == ("grasp", "gripper")
 
 
-@pytest.mark.parametrize("held,next_gap", [(48., 52.1), (38., 35.9), (62., 64.1)])
+@pytest.mark.parametrize("held,next_gap", [(48., 52.1), (34., 31.9), (62., 64.1)])
 def test_loaded_gap_cannot_drift_or_leave_band(held, next_gap):
     d = Driver()
     d.held_gap = held
