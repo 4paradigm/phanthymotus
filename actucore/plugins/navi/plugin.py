@@ -1787,15 +1787,33 @@ class NaviPlugin:
                 route.escape_turn_sign = 0
         if decision.publishes and any(decision.values):
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
-            # Rate-limit yaw transitions during MPPI engagement/handoff so
-            # local obstacle avoidance never causes 100 ms sign-flip jerks.
-            if (route.mppi_hold_s > 0.0 and vx > 0.05 and self._published_twist[0] > 0.05
-                    and not self._state.reactive.front_blocked):
-                prev_wz = float(self._published_twist[2])
-                max_dwz = max(0.22, 1.8 * max(0.0, dt))
+            # Asymmetric cruise slew-rate smoother: never delay emergency braking
+            # (vx <= 0), but smooth continuous forward speed and yaw transitions
+            # across reactive/MPPI/doorway handoffs to eliminate step jerks.
+            prev_vx = float(self._published_twist[0])
+            prev_wz = float(self._published_twist[2])
+            if (vx > 0.05 and prev_vx > 0.05
+                    and not self._state.reactive.front_blocked
+                    and decision.place_body_points is not None
+                    and len(decision.place_body_points) > 0):
+                max_dvx_up = max(0.06, 0.60 * max(0.0, dt))
+                max_dvx_dn = max(0.08, 0.80 * max(0.0, dt))
+                if vx - prev_vx > max_dvx_up:
+                    cand_vx = prev_vx + max_dvx_up
+                    if clear_live((cand_vx, vy, wz)):
+                        vx = cand_vx
+                        decision.values[0] = vx
+                elif prev_vx - vx > max_dvx_dn:
+                    cand_vx = max(self._config.floor_vx, prev_vx - max_dvx_dn)
+                    if clear_live((cand_vx, vy, wz)):
+                        vx = cand_vx
+                        decision.values[0] = vx
+                max_dwz = max(0.18, 1.8 * max(0.0, dt))
                 if abs(wz - prev_wz) > max_dwz:
-                    wz = prev_wz + math.copysign(max_dwz, wz - prev_wz)
-                    decision.values[5] = wz
+                    cand_wz = prev_wz + math.copysign(max_dwz, wz - prev_wz)
+                    if clear_live((vx, vy, cand_wz)):
+                        wz = cand_wz
+                        decision.values[5] = wz
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
             # from being silently zeroed out, and prevent chattering around 0 deg.
             # Live RGB-D (+ optional LiDAR) inside policy_mod.decide_command governs
