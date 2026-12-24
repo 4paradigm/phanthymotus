@@ -14,6 +14,7 @@ V8 = runpy.run_path(str(GRASP / "v8/solver.py"))
 V9 = runpy.run_path(str(GRASP / "v9/solver.py"))
 V10 = runpy.run_path(str(GRASP / "v10/solver.py"))
 V11 = runpy.run_path(str(GRASP / "v11/solver.py"))
+V12 = runpy.run_path(str(GRASP / "v12/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -242,3 +243,46 @@ def test_v11_changed_fold_does_not_affect_upright_motion():
     data.update(pose_type="upright", target_pose=[.40, .10, -.440+.089])
     del data["bottle_yaw_rad"]
     assert V11["solve"](data) == V10["solve"](data)
+
+
+@pytest.mark.parametrize("table", [-.440, -.450])
+def test_v12_dach_wrist_limit_on_bottle_3(table):
+    data = fallen(.4217, .0482, .9726)
+    data.update(table_z_m=table, target_pose=[.4217, .0482, table+.031],
+                upper_z_m=-.163, place_pose=[.675, .105, -.163+.089])
+
+    def peak(solver):
+        path = solver["solve"](data)["plan"]
+        return max(abs(q[5]) + abs(q[6]) for step in path
+                   for key in ("q_waypoints", "via_waypoints") for q in step.get(key, []))
+
+    assert peak(V11) > 1.45
+    assert peak(V12) <= 1.45
+
+
+@pytest.mark.parametrize("table", [-.440, -.450])
+def test_v12_bottle_1_crosses_behind_the_back_before_pulling(table):
+    x, y, phi = .4374, .0946, 2.83
+    data = fallen(x, y, phi)
+    data.update(table_z_m=table, target_pose=[x, y, table+.031])
+    _, reach, contact, pull, clear, _ = V12["solve"](data)["extract_plan"]
+    xe, yf, z = contact["center"]
+    hook, mid, out = pull["via_waypoints"]
+    assert xe >= x + abs(math.cos(phi))*.089 + .031
+    assert z == pytest.approx(table+.032)
+    assert reach["center"][:2] == pytest.approx([xe, yf])
+    assert pull["center"] == pytest.approx([.380, .110, table+.034])
+    assert clear["center"][:2] == pytest.approx([.380, .110])
+    tcp, rot, *_ = V12["_fk"](np.array(hook))
+    assert tcp - .050*rot[:, 2] == pytest.approx([xe, y, z], abs=.0002)
+    axis = np.array([math.cos(phi), math.sin(phi), 0.])
+    approach = [reach["q_waypoints"][0], *reach["via_waypoints"], contact["q_waypoints"][-1]]
+    for a, b in zip(approach, approach[1:]):
+        for q in np.linspace(a, b, 101):
+            assert V12["_bottle_gap"](q, data["target_pose"], axis, .058, .031) >= .015
+    for q in np.linspace(contact["q_waypoints"][-1], hook, 101):
+        assert V12["_bottle_gap"](q, data["target_pose"], axis, .058, .031) >= 0.
+    for step in (reach, contact, pull):
+        for q in step["q_waypoints"]:
+            tcp, rot, *_ = V12["_fk"](np.array(q))
+            assert (tcp + rot @ D405_OFFSET)[2] <= data["overhang_bottom_z_m"] - .070
