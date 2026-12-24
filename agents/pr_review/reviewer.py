@@ -358,6 +358,84 @@ def describe_http_failure(resp: "httpx.Response", endpoint: str) -> dict:
     return data
 
 
+def assemble_stream(lines, endpoint: str = "", rid: str = "") -> dict:
+    """Fold an SSE chat-completions stream into the non-streaming response shape.
+
+    The review loop streams because the router waits ~120 s for a non-streaming
+    answer and then fails over to an upstream that rejects Opus 5.5 requests the
+    first one accepts (see THINKING_REJECTED_MARKERS in review_agent.py). With a
+    stream the first byte arrives in seconds and that timeout never fires. The
+    rest of the loop keeps reading `choices[0].message` and `usage`, so the
+    stream is rebuilt into exactly that.
+
+    `tool_calls` arrive in fragments keyed by `index`: the id and name once, the
+    arguments as pieces of a JSON string. `usage` comes in a last chunk with no
+    choices (`stream_options.include_usage`). `reasoning_content` is dropped, as
+    the non-streaming path never returned it either.
+
+    A gateway reports a mid-stream failure as a `{"error": ...}` chunk. That and
+    a stream that stops before `[DONE]` with no finish_reason are both raised as
+    transient: the request was accepted, so a second attempt can succeed.
+    """
+    content: list[str] = []
+    calls: dict[int, dict] = {}
+    finish = None
+    usage = None
+    done = False
+    for line in lines:
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            done = True
+            break
+        if not payload:
+            continue
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            message = f"stream error from {endpoint}: {json.dumps(chunk['error'])[:300]}"
+            if rid:
+                message += f" [{REQUEST_ID_HEADER}: {rid}]"
+            raise TransientLLMError(message)
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", len(calls)), {
+                    "id": "", "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] = fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+    if not done and finish is None:
+        message = f"stream from {endpoint} ended before the response was complete"
+        if rid:
+            message += f" [{REQUEST_ID_HEADER}: {rid}]"
+        raise TransientLLMError(message)
+    message = {"role": "assistant", "content": "".join(content)}
+    if calls:
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    return {
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": usage or {},
+    }
+
+
 def explain_empty_completion(data: dict) -> str:
     """Why a completion came back with neither text nor tool calls.
 
