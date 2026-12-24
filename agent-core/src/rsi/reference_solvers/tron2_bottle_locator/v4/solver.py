@@ -407,7 +407,10 @@ def _slot_state(xy, upper, lip, height, rgb, depth, cloud, origin, projection):
             return None
         if depth is None or color:
             return rgb[pixels].astype(float)
-        return depth[pixels] - (points-origin) @ projection[2]
+        # RealSense no-returns reduce coverage, not clearance. Match _cloud.
+        z = depth[pixels].astype(float)
+        z = np.where((z > 0) & (z < 3), z, np.nan)
+        return z - (points - origin) @ projection[2]
 
     # Observe the footprint and swept cylinder; a missing or foreground
     # return is not evidence of a clear surface. Allow sparse depth speckle.

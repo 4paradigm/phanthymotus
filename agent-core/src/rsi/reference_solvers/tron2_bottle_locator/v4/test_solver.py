@@ -261,16 +261,32 @@ def test_dim_lobby_clear_water_four_upright_one_fallen(tmp_path):
     assert not result["occupied_slots"] and not result["unknown_slots"]
 
 
-@pytest.mark.parametrize("count,occupied", [(7, False), (8, True)])
-def test_raised_returns_in_veined_slot(tmp_path, count, occupied):
+@pytest.fixture
+def veined_slot(tmp_path):
     data = render(tmp_path, veins=True)
     rgb = np.asarray(Image.open(data["frame"]["path"]))
     depth = np.load(data["frame"]["depth_path"])
     camera = np.array(data["calibration"]["T_base_from_cam"])
     projection = np.array(data["calibration"]["K"]) @ camera[:3, :3].T
+    return rgb, depth, camera[:3, 3], projection
+
+
+@pytest.mark.parametrize("stride,z,expected", [(14, 0., "free"), (5, 0., "unknown"),
+                                               (5, 3., "unknown"), (14, .4, "unknown")])
+def test_slot_volume_no_return_vs_foreground(veined_slot, stride, z, expected):
+    rgb, depth, origin, projection = veined_slot
+    # Rows above the footprint cover 58/896 (6.5%) or 141/896 (15.7%) volume
+    # probes at these strides. A valid 0.4 m foreground return must still block.
+    depth[:200, ::stride] = z
+    assert solver._slot_state(SLOT, HIGH, .563, .18, rgb, depth, None, origin, projection) == expected
+
+
+@pytest.mark.parametrize("count,occupied", [(7, False), (8, True)])
+def test_raised_returns_in_veined_slot(veined_slot, count, occupied):
+    rgb, depth, origin, projection = veined_slot
     points = np.tile([*SLOT, HIGH+.021], (count, 1))
     points[:, 0] += np.arange(count)*.002
-    state = solver._slot_state(SLOT, HIGH, .563, .18, rgb, depth, (points,), camera[:3, 3], projection)
+    state = solver._slot_state(SLOT, HIGH, .563, .18, rgb, depth, (points,), origin, projection)
     assert state == ("occupied" if occupied else "free")
 
 
