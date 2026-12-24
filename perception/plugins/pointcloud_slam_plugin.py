@@ -211,7 +211,6 @@ class PointCloudSlamPlugin:
                 dispose_node(self._executor, node, label=self.PREFIX)
                 raise
             self._status_node, self._status_publisher = node, publisher
-        self._schedule_prewarm()
 
     def _publish_status(self):
         from std_msgs.msg import String
@@ -427,6 +426,27 @@ class PointCloudSlamPlugin:
         except Exception:
             return None
 
+    def _prewarm_camera_info(self):
+        """Extract merged camera intrinsics from current project inputs for pre-warming."""
+        inputs = self._project_inputs or {}
+        declarations = inputs.get('camera_infos') or {}
+        if not isinstance(declarations, dict) or not declarations:
+            return None
+        cloud = next((t for t, f in self._topics.items() if f in _GEOMETRY_FORMATS), None)
+        cam = dict(declarations.get(cloud) or {}) if cloud else {}
+        if not cam.get('K'):
+            rgb_decl = next((declarations.get(t) for t, f in self._topics.items()
+                             if f == 'image/jpeg' and isinstance(declarations.get(t), dict)
+                             and declarations.get(t).get('K')), None)
+            if rgb_decl is not None:
+                cam = dict(rgb_decl, **cam)
+            else:
+                any_decl = next((v for v in declarations.values()
+                                 if isinstance(v, dict) and v.get('K')), None)
+                if any_decl is not None:
+                    cam = dict(any_decl, **cam)
+        return cam or None
+
     def _schedule_prewarm(self, database_path=None):
         """Start a background warm-standby C++ RTAB-Map localizer for instant load_map."""
         if not self._config.get('prewarm_localizer', True):
@@ -442,11 +462,17 @@ class PointCloudSlamPlugin:
         if db is None or not db.is_file():
             return
         db = db.resolve()
+        has_rgb = any(f == 'image/jpeg' for f in self._topics.values())
+        camera_info = self._prewarm_camera_info()
+        if has_rgb and not (isinstance(camera_info, dict) and camera_info.get('K')):
+            # Wait until camera intrinsics are known so we never pre-warm a scan-only
+            # localizer for an RGB-connected canvas.
+            return
         with self._warm_lock:
-            if self._warm_db == db and (
+            if (self._warm_db == db and bool(self._warm_has_rgb) == bool(has_rgb) and (
                 (self._warm_localizer is not None and self._warm_localizer.is_alive())
                 or not self._warm_done.is_set()
-            ):
+            )):
                 return
             old_loc = self._warm_localizer
             self._warm_localizer = None
@@ -456,7 +482,7 @@ class PointCloudSlamPlugin:
             self._warm_stop = stop_ev
             self._warm_done = done_ev
             self._warm_db = db
-            self._warm_has_rgb = True
+            self._warm_has_rgb = bool(has_rgb)
 
         if old_loc is not None:
             try:
@@ -467,7 +493,10 @@ class PointCloudSlamPlugin:
         def _worker():
             loc = None
             try:
-                loc = RtabmapNativeLocalizer(None, db, has_rgb=True)
+                loc = RtabmapNativeLocalizer(None, db, camera_info=camera_info, has_rgb=has_rgb)
+                if bool(loc._has_rgb) != bool(has_rgb):
+                    loc.close()
+                    return
                 ok = loc.start(stop_event=stop_ev)
                 if not ok or stop_ev.is_set():
                     loc.close()
@@ -480,7 +509,8 @@ class PointCloudSlamPlugin:
                 if not adopted_or_kept:
                     loc.close()
                 else:
-                    log.info('[pointcloud_slam] pre-warmed native RTAB-Map localizer for %s', db.name)
+                    log.info('[pointcloud_slam] pre-warmed native RTAB-Map localizer for %s (rgb=%s)',
+                             db.name, loc._has_rgb)
             except Exception as exc:
                 log.warning('[pointcloud_slam] pre-warm localizer skipped: %s', exc)
                 if loc is not None:
@@ -521,7 +551,12 @@ class PointCloudSlamPlugin:
             if self._warm_db == target and self._warm_localizer is not None:
                 loc, self._warm_localizer = self._warm_localizer, None
                 self._warm_db = None
-                return loc if loc.is_alive() else None
+                if loc.is_alive() and bool(getattr(loc, '_has_rgb', False)) == bool(has_rgb):
+                    return loc
+                try:
+                    loc.close()
+                except Exception:
+                    pass
         return None
 
     def _close_warm_localizer(self):

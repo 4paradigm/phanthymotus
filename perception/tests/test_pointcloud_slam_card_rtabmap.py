@@ -2427,8 +2427,9 @@ def test_load_map_prewarm_adoption_and_ready_timer_reset(tmp_path, monkeypatch):
     db_b.write_bytes(b'b')
 
     class _FakeLocalizer:
-        def __init__(self):
+        def __init__(self, has_rgb=True):
             self.closed = False
+            self._has_rgb = has_rgb
 
         def is_alive(self):
             return not self.closed
@@ -2437,7 +2438,7 @@ def test_load_map_prewarm_adoption_and_ready_timer_reset(tmp_path, monkeypatch):
             self.closed = True
 
     plugin = plugin_mod.PointCloudSlamPlugin({}, executor=None)
-    warm_a = _FakeLocalizer()
+    warm_a = _FakeLocalizer(has_rgb=True)
     with plugin._warm_lock:
         plugin._warm_db = db_a.resolve()
         plugin._warm_localizer = warm_a
@@ -2448,6 +2449,16 @@ def test_load_map_prewarm_adoption_and_ready_timer_reset(tmp_path, monkeypatch):
     adopted = plugin._take_warm_localizer(db_a, has_rgb=True)
     assert adopted is warm_a
     assert not warm_a.closed
+
+    # Scan-only warm localizer must NEVER be adopted by an RGB navigation session.
+    warm_scan_only = _FakeLocalizer(has_rgb=False)
+    with plugin._warm_lock:
+        plugin._warm_db = db_a.resolve()
+        plugin._warm_localizer = warm_scan_only
+        plugin._warm_has_rgb = True
+        plugin._warm_done.set()
+    assert plugin._take_warm_localizer(db_a, has_rgb=True) is None
+    assert warm_scan_only.closed
 
     # Mismatched DB closes old standby localizer and returns None.
     warm_a2 = _FakeLocalizer()
