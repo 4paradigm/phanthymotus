@@ -482,7 +482,7 @@ class PointCloudSlamPlugin:
                 else:
                     log.info('[pointcloud_slam] pre-warmed native RTAB-Map localizer for %s', db.name)
             except Exception as exc:
-                log.debug('[pointcloud_slam] pre-warm localizer skipped: %s', exc)
+                log.warning('[pointcloud_slam] pre-warm localizer skipped: %s', exc)
                 if loc is not None:
                     try:
                         loc.close()
@@ -894,6 +894,8 @@ class PointCloudSlamPlugin:
             self._close_navigation()
             self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])
                                    if p['segment_id'] == self._view.selected_segment_id])
+        else:
+            self._schedule_prewarm()
         return {'state': 'ready', 'backend': 'rtabmap', 'topic_out': self._outputs()}
 
     def _start_mapping(self, args, *, resume):

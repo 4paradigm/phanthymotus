@@ -2469,3 +2469,13 @@ def test_load_map_prewarm_adoption_and_ready_timer_reset(tmp_path, monkeypatch):
     assert plugin._load_action is not None and plugin._load_action['ready_armed'] is True
     assert done.wait(timeout=1.0)
     assert completed and completed[0][1] == 'failed' and completed[0][2]['state'] == 'timeout'
+
+    # RtabmapNativeLocalizer initializes all attributes before rebind().
+    from plugins.pointcloud_slam_rtabmap_loc import RtabmapNativeLocalizer
+    loc = RtabmapNativeLocalizer(None, db_a, has_rgb=False)
+    assert loc._namespace.startswith('/pointcloud_slam_loc_')
+    assert loc._process is None
+    cb = lambda *a: None
+    loc.rebind(on_localized=cb, on_info=cb)
+    assert loc._on_localized is cb and loc._on_info is cb
+    loc.close()
