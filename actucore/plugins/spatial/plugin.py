@@ -265,6 +265,8 @@ class SpatialActionSequencePlugin:
         # ROS 2 wiring when running inside live ActuCore runtime
         if self._executor is not None:
             self._start_ros(skeleton_topic, eef_topic, descriptor)
+            if self._tree is None and (self._urdf_topic_override or descriptor.get("urdf_topic")):
+                self._urdf_event.wait(timeout=3.0)
 
         with self._lock:
             self._running = True
