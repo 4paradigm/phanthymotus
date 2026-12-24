@@ -32,7 +32,7 @@ from .planner import PlannedTrajectory
 from .qp_solver import TaskTarget, WholeBodyQPSolver
 
 DEFAULT_FOLLOWING_ERROR_RAD = 0.35
-DEFAULT_FOLLOWING_ERROR_M = 0.02
+DEFAULT_FOLLOWING_ERROR_M = 0.05
 DEFAULT_STREAM_WATCHDOG_MS = 350.0
 
 
@@ -344,11 +344,13 @@ class MotionEngine:
     def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
         """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
 
-        Threshold basis (estimated conservative defaults; hard-contact stop latency not yet measured):
-        - ``following_error_rad = 0.35`` (~20 deg): estimated above Kuavo 5-W #026 free-space
-          WBC smoothing lag (where 0.25 rad false-tripped at speed=0.9).
-        - ``following_error_m = 0.02`` (20 mm) for prismatic lifts/grippers (checked via URDF
-          joint type ``act_types[i] == "prismatic"``).
+        Threshold basis (aligned with ``actucore/config.yaml``):
+        - ``following_error_rad = 0.35`` (~20 deg): Kuavo 5-W #026 measured WBC free-space lag
+          reaches 0.360–0.361 rad at speed=1.0 and <=0.25 rad at default speed=0.5 (40% headroom);
+          with threshold lowered to 0.04 rad on #026, ``blocked_by_contact`` fired and re-anchored
+          in <100 ms at 0.066 rad excursion.
+        - ``following_error_m = 0.05`` (50 mm) for prismatic rails/grippers (checked via URDF
+          ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
         Enforced strictly without silent auto-widening.
         """
         for i in range(self.tree.dof):

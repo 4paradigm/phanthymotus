@@ -211,7 +211,7 @@ def test_start_rejects_flying_wires():
     plugin = SpatialActionSequencePlugin({})
     assert plugin.dispatch("action_sequence", {"action": "start"})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "start", "input_topic": "relative/topic"})["ok"] is False
-    ok = plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    ok = plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     assert ok["ok"] is True
 
 
@@ -430,7 +430,7 @@ def test_multipart_control_eef_stream_and_unit_contact_guard():
         q_zero, part="torso", frame="base", position=[None, None, 1.0], stop_on_contact=True
     )
     engine.start_trajectory("act_guarded", plan, q_zero)
-    engine._q_cmd[0] = 0.05  # simulated 5 cm command vs 0.0 m measured -> > 0.02 m limit
+    engine._q_cmd[0] = 0.06  # simulated 6 cm command vs 0.0 m measured -> > 0.05 m limit
     q_hold, obs_ms_hold = engine.step_tick(0.02, q_zero, now_mono=10.10, joint_obs_stamp_ms=1735050000999)
     assert q_hold is not None and abs(q_hold[0]) < 1e-9
     assert obs_ms_hold == 1735050000999
@@ -442,6 +442,7 @@ def test_string_list_input_topics_and_info_topic_in():
     res = plugin.dispatch("action_sequence", {
         "action": "start",
         "input_topics": ["/robot/state/joints", "/upstream/control/eef"],
+        "downstream_descriptor": PRISMATIC_DESC,
     })
     assert res["ok"] is True
     assert res["skeleton_topic"] == "/robot/state/joints"
@@ -794,9 +795,9 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     plugin = SpatialActionSequencePlugin({"control_hz": 50.0})
     plugin.load_model(PRISMATIC_DUAL_ARM_URDF, mislabeled_desc)
     plugin._running = True
-    # 0.05 m error on prismatic lift_joint must trip following_error_m=0.02 even though group unit="rad"
+    # 0.06 m error on prismatic lift_joint must trip following_error_m=0.05 even though group unit="rad"
     q_cmd = np.zeros(plugin._tree.dof)
-    q_cmd[0] = 0.05
+    q_cmd[0] = 0.06
     exceeded, bad_idx, _ = plugin._engine._check_following_error(q_cmd, np.zeros(plugin._tree.dof))
     assert exceeded is True and bad_idx == 0
 
@@ -936,3 +937,38 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
         },
     )
     assert par_mix["ok"] is True, par_mix
+
+
+def test_start_without_downstream_descriptor_fails_closed_and_loop_block_isolates_approach():
+    # 1. Start without downstream descriptor must fail closed
+    plugin_fresh = SpatialActionSequencePlugin({}, executor=None)
+    res_no_desc = plugin_fresh.dispatch("action_sequence", {"action": "start", "input_topics": ["/robot/skeleton"]})
+    assert res_no_desc["ok"] is False
+    assert res_no_desc["running"] is False
+    assert res_no_desc["error_code"] == "missing_control_interface"
+
+    with pytest.raises(ValueError):
+        plugin_fresh.load_model(PRISMATIC_DUAL_ARM_URDF, {})
+
+    # 2. Explicit loop block keeps approach move outside the repeating cycle
+    plugin = SpatialActionSequencePlugin({"self_collision_check": False})
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    plan = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[
+            {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.3, 0.2, 0.1]},
+            {
+                "type": "loop",
+                "repeat": -1,
+                "steps": [
+                    {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.4, 0.3, 0.1]},
+                    {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.3, 0.2, 0.1]},
+                ],
+            },
+        ],
+    )
+    assert plan.repeat == -1
+    assert plan.loop_start_seg == 1
+    assert len(plan.segments) == 2

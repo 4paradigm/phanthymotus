@@ -862,6 +862,62 @@ class TrajectoryPlanner:
         any_torso = False
 
         for step_idx, raw_step in enumerate(steps):
+            # Explicit sub-sequence loop block: {"type": "loop", "repeat": -1, "ping_pong": false, "steps": [...]}
+            # Allows approach moves BEFORE the loop so only the pattern inside `loop.steps` repeats!
+            if isinstance(raw_step, dict) and str(raw_step.get("type") or "").strip().lower() == "loop":
+                loop_substeps = raw_step.get("steps") or []
+                if not isinstance(loop_substeps, list) or not loop_substeps:
+                    raise PlanError("empty_steps", f"loop block at step {step_idx} requires non-empty steps")
+                sub_rep = raw_step.get("repeat", -1)
+                if isinstance(sub_rep, bool) or (int(sub_rep) != -1 and int(sub_rep) < 1):
+                    raise PlanError("invalid_repeat", f"loop repeat must be -1 or >= 1 (got {sub_rep!r})")
+                sub_pp = bool(raw_step.get("ping_pong", False))
+                sub_speed = float(raw_step.get("speed", speed))
+                sub_plan = self.plan_execute(
+                    q_cur,
+                    steps=loop_substeps,
+                    repeat=int(sub_rep),
+                    ping_pong=sub_pp,
+                    speed=sub_speed,
+                    q_obs=q_obs,
+                )
+                if int(sub_rep) == -1:
+                    if step_idx != len(steps) - 1:
+                        raise PlanError("unreachable_steps_after_loop", "infinite loop (repeat=-1) must be the last step")
+                    prefix_count = len(segments)
+                    for seg in sub_plan.segments:
+                        if seg.waypoints.shape[0] > 0:
+                            segments.append(seg)
+                            q_cur = seg.waypoints[-1].copy()
+                    total_dur += sub_plan.duration_s
+                    min_clear = min(min_clear, sub_plan.min_clearance_m)
+                    any_torso = any_torso or sub_plan.recruited_shared_torso
+                    return PlannedTrajectory(
+                        segments=segments,
+                        duration_s=total_dur,
+                        min_clearance_m=min_clear,
+                        recruited_shared_torso=any_torso,
+                        repeat=-1,
+                        ping_pong=sub_pp,
+                        loop_start_seg=prefix_count + sub_plan.loop_start_seg,
+                    )
+                # Finite repeat loop block: unroll sub_rep cycles seamlessly
+                for _ in range(int(sub_rep)):
+                    for seg in sub_plan.segments:
+                        if seg.waypoints.shape[0] > 0:
+                            segments.append(seg)
+                            q_cur = seg.waypoints[-1].copy()
+                    if sub_pp:
+                        for seg in reversed(sub_plan.segments):
+                            if seg.waypoints.shape[0] > 0:
+                                rev = TrajectorySegment(waypoints=seg.waypoints[::-1].copy(), stop_on_contact=seg.stop_on_contact, label=seg.label)
+                                segments.append(rev)
+                                q_cur = rev.waypoints[-1].copy()
+                total_dur += sub_plan.duration_s * int(sub_rep) * (2 if sub_pp else 1)
+                min_clear = min(min_clear, sub_plan.min_clearance_m)
+                any_torso = any_torso or sub_plan.recruited_shared_torso
+                continue
+
             # Parallel group: either [stepA, stepB] or {"parallel": [stepA, stepB], "lock_relative_pose": true}
             if isinstance(raw_step, list) or (isinstance(raw_step, dict) and "parallel" in raw_step):
                 if isinstance(raw_step, list):
@@ -933,10 +989,13 @@ class TrajectoryPlanner:
         if int(repeat) != 1 and not ping_pong and segments:
             q_end = segments[-1].waypoints[-1]
             d_full = float(np.max(np.abs(q_end - segments[0].waypoints[0])))
-            if len(segments) >= 2:
-                d_after_entry = float(np.max(np.abs(q_end - segments[1].waypoints[0])))
-                if d_after_entry < 0.08 and d_full > 0.08:
-                    loop_start_seg = 1
+            # Scan k = 1 .. N-1 to find the earliest entry boundary where the loop closes back
+            # (handles both 1-step parallel approach and multi-step sequential arm-raising approach).
+            if len(segments) >= 2 and d_full > 0.08:
+                for k in range(1, len(segments)):
+                    if float(np.max(np.abs(q_end - segments[k].waypoints[0]))) < 0.15:
+                        loop_start_seg = k
+                        break
             loop_body = segments[loop_start_seg:]
             can_merge_loop = len(loop_body) >= 2 and all(
                 not s.stop_on_contact and s.label != "wait" for s in loop_body

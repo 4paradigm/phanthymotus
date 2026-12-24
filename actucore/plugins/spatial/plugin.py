@@ -129,18 +129,18 @@ class SpatialActionSequencePlugin:
     # ── Model initialization (also callable directly in offline tests) ───────
 
     def load_model(self, urdf_xml: str, descriptor: dict[str, Any]) -> None:
-        if isinstance(descriptor, dict) and descriptor:
-            dof = int(descriptor.get("dof") or len(descriptor.get("joint_names") or ()))
-            caps = {
-                "control_mode": "joint_position",
-                "action_dim": dof,
-                "control_hz": self._control_hz,
-            }
-            problems = ctrl_negotiate.check(caps, descriptor, label="spatial_action_sequence")
-            if problems:
-                raise ValueError("; ".join(problems))
-        tree = KinematicTree(urdf_xml, descriptor)
-        desc_floor = descriptor.get("floor_z_m") if isinstance(descriptor, dict) else None
+        desc = descriptor if isinstance(descriptor, dict) else {}
+        dof = int(desc.get("dof") or len(desc.get("joint_names") or ()))
+        caps = {
+            "control_mode": "joint_position",
+            "action_dim": dof,
+            "control_hz": self._control_hz,
+        }
+        problems = ctrl_negotiate.check(caps, desc, label="spatial_action_sequence")
+        if problems:
+            raise ValueError("; ".join(problems))
+        tree = KinematicTree(urdf_xml, desc)
+        desc_floor = desc.get("floor_z_m")
         collision = CollisionChecker(
             tree,
             margin_m=self._collision_margin_m,
@@ -458,6 +458,28 @@ class SpatialActionSequencePlugin:
         self._frames.clear()
 
         descriptor = args.get("downstream_descriptor") or args.get("control_interface") or {}
+        if not (isinstance(descriptor, dict) and descriptor) and self._tree is None:
+            return {
+                "ok": False,
+                "running": False,
+                "error_code": "missing_control_interface",
+                "error": "start requires a valid downstream control_interface (motus.control/1); fail-closed",
+            }
+        if isinstance(descriptor, dict) and descriptor:
+            dof = int(descriptor.get("dof") or len(descriptor.get("joint_names") or ()))
+            caps = {
+                "control_mode": "joint_position",
+                "action_dim": dof,
+                "control_hz": self._control_hz,
+            }
+            problems = ctrl_negotiate.check(caps, descriptor, label="spatial_action_sequence")
+            if problems:
+                return {
+                    "ok": False,
+                    "running": False,
+                    "error_code": "control_interface_incompatible",
+                    "error": "; ".join(problems),
+                }
         urdf_xml = str(args.get("urdf_xml") or "")
         if urdf_xml and descriptor:
             self.load_model(urdf_xml, descriptor)
@@ -550,6 +572,10 @@ class SpatialActionSequencePlugin:
             dtype=float,
         )
         fk_zero = tree.forward_kinematics(q_zero, q_obs)
+        with self._lock:
+            z_ranges = dict(self._part_z_ranges)
+            floor_z = self._collision.floor_z_m if self._collision is not None else None
+            running = self._running
         parts_out: dict[str, Any] = {}
         for pname, spec in tree.parts.items():
             p, R = tree.part_pose(pname, fk) if spec.tip_link in fk else (np.zeros(3), np.eye(3))
@@ -587,8 +613,8 @@ class SpatialActionSequencePlugin:
                 "controllable_axes": list(spec.controllable_axes),
                 "joints": joints_info,
             }
-            if pname in self._part_z_ranges:
-                part_entry["z_range_m"] = list(self._part_z_ranges[pname])
+            if pname in z_ranges:
+                part_entry["z_range_m"] = list(z_ranges[pname])
             if spec.task_kind == "pose" and len(spec.act_indices) >= 3:
                 chain_len = sum(
                     float(np.linalg.norm(tree.joints[tree.act_joint_names[idx]].origin_xyz))
@@ -598,10 +624,9 @@ class SpatialActionSequencePlugin:
                 if chain_len > 0.05:
                     part_entry["reach_m"] = round(chain_len, 3)
             parts_out[pname] = part_entry
-        floor_z = self._collision.floor_z_m if self._collision is not None else None
         out: dict[str, Any] = {
             "ok": True,
-            "running": self._running,
+            "running": running,
             "base_frame": tree.base_frame_info,
             "floor_z_m": round(float(floor_z), 4) if floor_z is not None else None,
             "frames": self._frames.list_names(),
@@ -623,7 +648,7 @@ class SpatialActionSequencePlugin:
                 position=args.get("position"),
                 quat_xyzw=args.get("quat_xyzw"),
                 motion=str(args.get("motion") or "auto"),
-                speed=float(args.get("speed") if args.get("speed") is not None else 0.7),
+                speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
                 stop_on_contact=bool(args.get("stop_on_contact", False)),
                 q_obs=q_obs,
             )
@@ -661,7 +686,7 @@ class SpatialActionSequencePlugin:
                 part=str(args.get("part") or ""),
                 target=args["target"],
                 mode=str(args.get("mode") or "absolute"),
-                speed=float(args.get("speed") if args.get("speed") is not None else 0.7),
+                speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, KeyError) as exc:
@@ -701,7 +726,7 @@ class SpatialActionSequencePlugin:
                 steps=steps,
                 repeat=int(args.get("repeat") if args.get("repeat") is not None else 1),
                 ping_pong=ping_pong,
-                speed=float(args.get("speed") if args.get("speed") is not None else 0.7),
+                speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, KeyError, json.JSONDecodeError) as exc:

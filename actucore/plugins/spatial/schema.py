@@ -56,7 +56,7 @@ def build_tool_schema(
                 },
                 "following_error_m": {
                     "type": "number",
-                    "default": 0.02,
+                    "default": 0.05,
                     "scope": "instance",
                     "description": "平移滑轨跟踪误差阻挡阈值（m，超限原地重锚报 blocked_by_contact，热更新）",
                 },
@@ -129,7 +129,7 @@ def build_tool_schema(
                 },
                 "steps": {
                     "type": "array",
-                    "description": "动作序列 JSON（每步必填 type，例：[{\"type\":\"move\",\"part\":\"<part>\",\"frame\":\"base\",\"position\":[0.4,-0.2,1.0]}]；并发用 [...] 或 {\"parallel\":[...]}）",
+                    "description": "动作序列 JSON（每步必填 type；双臂同步用 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}；仅循环部分动作时前面放抬手入场步，循环体用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹，避免把入场路径也重复）",
                 },
                 "repeat": {
                     "type": "integer",
@@ -143,7 +143,8 @@ def build_tool_schema(
                 },
                 "speed": {
                     "type": "number",
-                    "description": "可选速度倍率（默认 1.0，放慢填 0.1~1.0）",
+                    "default": 0.5,
+                    "description": "可选速度倍率（默认 0.5，范围 0.05~1.0）",
                 },
                 "name": {
                     "type": "string",
@@ -184,7 +185,7 @@ def build_tool_schema(
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；多部件同时动作直接用 parallel 块（支持混用 move/movej/look_at/aperture，如 {\"parallel\":[...],\"lock_relative_pose\":false}）；每步支持 frame/speed/stop_on_contact；repeat=-1 持续循环直至 stop_motion。",
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact。",
                 },
                 "stop_motion": {
                     "params": ["part"],
