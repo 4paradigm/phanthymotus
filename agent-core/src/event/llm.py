@@ -1486,6 +1486,58 @@ def _waiting_facts() -> str:
 
 # ── Tiered Retention helpers ──────────────────────────────────────────────────
 
+_STATUS_BLOCK_RE = re.compile(r'<status\b[^>]*/>|<status\b.*?</status>', re.S)
+_EVENT_BLOCK_RE = re.compile(
+    r'<event source="([^"]*)" channel="([^"]*)" ts="[^"]*">\n(.*?)\n</event>', re.S)
+_NOTICE_RE = re.compile(r'\[system notification source=([^\]]*)\]\n(.*)', re.S)
+
+
+def _is_sensor_payload(source: str, text: str) -> bool:
+    """来自 topic 的传感器事件。语音、用户消息和 ACP 动作回执都不算。"""
+    if not source.startswith('dds:/') or collector._infer_channel({'source': source, 'text': text}) != 'sensor':
+        return False
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return False
+    return (isinstance(payload, dict) and payload.get('type') != 'action_complete'
+            and 'action_id' not in payload)
+
+
+def _is_quiet_sensor_turn(turn: list[dict]) -> bool:
+    """这一轮是不是「只来了传感器事件，模型什么都没做就 finish」。
+
+    这种轮次放进历史，对模型来说就是「这个事件不用理」的样例。U1 前台上 skill 要求有人
+    走近就招呼，历史里攒了两条以上这种样例后，9 次走近只开口 1 次；拿掉之后重放每次都开口。
+    只认得准的：混进了语音、用户消息、动作回执，或者模型说了话、调了别的工具，都照常保留。
+    """
+    called = False
+    seen = False
+    for msg in turn:
+        role, content = msg.get('role'), msg.get('content')
+        if role == 'user':
+            if not isinstance(content, str):
+                return False
+            notice = _NOTICE_RE.fullmatch(content)
+            if notice:
+                events = [notice.groups()]
+            else:
+                body = _STATUS_BLOCK_RE.sub('', content, count=1)
+                if _EVENT_BLOCK_RE.sub('', body).strip():
+                    return False
+                events = [(src, text) for src, _, text in _EVENT_BLOCK_RE.findall(body)]
+            if not events or not all(_is_sensor_payload(*e) for e in events):
+                return False
+            seen = True
+        elif role == 'assistant':
+            calls = msg.get('tool_calls') or []
+            if (content or '').strip() or any(
+                    (c.get('function') or {}).get('name') != 'finish' for c in calls):
+                return False
+            called = called or bool(calls)
+    return seen and called
+
+
 def _degrade_turn(turn: list[dict]) -> list[dict]:
     """降质 turn：tool results 截短，tool_calls 的 arguments 压短。用于 tier2 历史。
 
@@ -2342,7 +2394,8 @@ class Event:
     def _build_history(self) -> list[dict]:
         """从 _turns 构建 L3 历史：summary + 未压缩轮次（最近 tier1 轮全量，其余降质）。
 
-        _turns 里只有还没进摘要的轮次，这里**全部**放进去，不再按 tier1 + tier2 截窗口。
+        _turns 里只有还没进摘要的轮次，除了没回应的传感器轮（见 _is_quiet_sensor_turn），
+        这里**全部**放进去，不再按 tier1 + tier2 截窗口。
         以前截窗口，压缩又要攒够几轮才触发，于是窗口和摘要之间总有一两轮谁都不包含；
         后台压缩进行中这段缺口更长。现在一轮只有被摘要覆盖之后才会离开 _turns，
         模型看到的历史始终是连续的。长度由压缩的触发条件控制
@@ -2351,9 +2404,11 @@ class Event:
         llm_cfg = config.main.get('event', {}).get('llm', {})
         tier1 = llm_cfg.get('tier1_turns', 6)
 
-        n = len(self._turns)
-        recent = self._turns[-tier1:] if n > tier1 else self._turns
-        medium = self._turns[:max(0, n - tier1)]
+        # 只是不给模型看：_turns、落库和摘要都照旧，search_history 和归档不受影响
+        turns = [t for t in self._turns if not _is_quiet_sensor_turn(t)]
+        n = len(turns)
+        recent = turns[-tier1:] if n > tier1 else turns
+        medium = turns[:max(0, n - tier1)]
 
         history = []
         # 前置历史摘要（如果有）
