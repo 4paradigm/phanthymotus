@@ -441,7 +441,9 @@ class TrajectoryPlanner:
                     p_mid = (1.0 - a) * p0 + a * p_des
                     R_mid = _slerp(R0, R_des, a) if R_des is not None else None
                     step_tasks.append(TaskTarget(part=pn, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
-                sr = self.solver.solve_ik(q_cur, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=35)
+                sr = self.solver.solve_ik(
+                    q_cur, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=35, restarts=0
+                )
                 if not sr.converged and motion_mode == "linear":
                     raise PlanError(
                         "linear_path_failed",
@@ -605,6 +607,7 @@ class TrajectoryPlanner:
                 q_obs=q_obs,
                 allow_shared_ancestors=False,
                 max_iters=35,
+                restarts=0,
             )
             if not sr.converged:
                 raise PlanError("out_of_reach", f"arc waypoint {k}/{n_pts} unreachable (err={sr.max_pos_err_m:.4f} m)")
@@ -672,6 +675,7 @@ class TrajectoryPlanner:
                 q_obs=q_obs,
                 allow_shared_ancestors=False,
                 max_iters=35,
+                restarts=0,
             )
             if not sr.converged:
                 raise PlanError("out_of_reach", f"spline sample {idx + 1}/{len(dense)} unreachable")
@@ -919,7 +923,7 @@ class TrajectoryPlanner:
                 else:
                     step_tasks.append(t)
             sr = self.solver.solve_ik(
-                q_iter, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=45, lock_relative_pair=lock_pair
+                q_iter, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=45, lock_relative_pair=lock_pair, restarts=0
             )
             if not sr.converged:
                 raise PlanError("parallel_ik_failed", f"coupled parallel step failed at {s}/{n_steps} (err={sr.max_pos_err_m:.4f} m)")
