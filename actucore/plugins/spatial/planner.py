@@ -125,28 +125,45 @@ class TrajectoryPlanner:
         self,
         path: np.ndarray,
         q_obs: dict[str, float] | None,
+        *,
+        max_torso_tilt_rad: float = math.radians(45.0),
     ) -> float:
-        """Full-path conservative collision check (never skips frames)."""
-        if self.collision is None or not self.collision.enabled:
-            return float("inf")
+        """Full-path conservative collision + torso tilt stability check (never skips frames)."""
         min_clear = float("inf")
+        check_col = self.collision is not None and self.collision.enabled
+        check_tilt = self.tree.has_rotational_torso_pitch
+        if not check_col and not check_tilt:
+            return min_clear
+
         for idx in range(path.shape[0]):
             fk = self.tree.forward_kinematics(path[idx], q_obs)
-            safe, clear, close = self.collision.evaluate(fk)
-            if clear < min_clear:
-                min_clear = clear
-            if not safe:
-                worst = min(close, key=lambda c: c.clearance_m) if close else None
-                pair = [worst.link_a, worst.link_b] if worst else ["unknown", "unknown"]
-                raise PlanError(
-                    "self_collision",
-                    f"planned path violates collision margin ({clear:.4f} m < {self.collision.margin_m:.4f} m) on {pair}",
-                    pair=pair,
-                    clearance_m=round(float(clear), 4),
-                    margin_m=round(float(self.collision.margin_m), 4),
-                    sample_index=idx,
-                    hint="try motion='avoid', adjust waypoint, or raise workspace_z_min_m clearance",
-                )
+            if check_tilt:
+                tilt = self.tree.torso_tilt_rad(fk)
+                if tilt > max_torso_tilt_rad:
+                    raise PlanError(
+                        "torso_tilt_exceeded",
+                        f"planned path tilts torso by {math.degrees(tilt):.1f} deg (> {math.degrees(max_torso_tilt_rad):.0f} deg safety limit)",
+                        tilt_deg=round(math.degrees(tilt), 1),
+                        limit_deg=round(math.degrees(max_torso_tilt_rad), 1),
+                        sample_index=idx,
+                        hint="coordinate knee/leg/waist_pitch together or use spatial move(part='torso', ...)",
+                    )
+            if check_col:
+                safe, clear, close = self.collision.evaluate(fk)
+                if clear < min_clear:
+                    min_clear = clear
+                if not safe:
+                    worst = min(close, key=lambda c: c.clearance_m) if close else None
+                    pair = [worst.link_a, worst.link_b] if worst else ["unknown", "unknown"]
+                    raise PlanError(
+                        "self_collision",
+                        f"planned path violates collision margin ({clear:.4f} m < {self.collision.margin_m:.4f} m) on {pair}",
+                        pair=pair,
+                        clearance_m=round(float(clear), 4),
+                        margin_m=round(float(self.collision.margin_m), 4),
+                        sample_index=idx,
+                        hint="try motion='avoid', adjust waypoint, or raise workspace_z_min_m clearance",
+                    )
         return min_clear
 
     def _time_sync_joint_path(
@@ -202,8 +219,8 @@ class TrajectoryPlanner:
         dist = math.hypot(dx, dy)
         if dist < 1e-4:
             return [0.0, 0.0, 0.0]
-        # Suggest moving base most of the horizontal shortfall toward target
-        step = max(0.0, dist - 0.35)
+        comfort = 0.4 * self.tree.max_reach_m
+        step = max(0.0, dist - comfort)
         yaw = math.atan2(dy, dx)
         return [round(dx * (step / dist), 3), round(dy * (step / dist), 3), round(yaw, 3)]
 
@@ -399,7 +416,7 @@ class TrajectoryPlanner:
         )
         effective_motion = motion_mode
         if effective_motion == "auto":
-            effective_motion = "linear" if max_cart_dist <= 0.35 else "joint"
+            effective_motion = "linear" if max_cart_dist <= 0.35 * self.tree.max_reach_m else "joint"
 
         knots: list[np.ndarray]
         if effective_motion == "linear":
@@ -812,7 +829,12 @@ class TrajectoryPlanner:
                 q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, assist_scope="local_only"
             )
             samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
-            return PlannedTrajectory(segments=[TrajectorySegment(waypoints=samples, label=f"look_at:{part}")], duration_s=dur)
+            min_clear = self._check_path_collision(samples, q_obs)
+            return PlannedTrajectory(
+                segments=[TrajectorySegment(waypoints=samples, label=f"look_at:{part}")],
+                duration_s=dur,
+                min_clearance_m=min_clear,
+            )
         if stype == "aperture":
             part = str(step["part"])
             if part not in self.tree.parts:
@@ -822,8 +844,17 @@ class TrajectoryPlanner:
             for idx in self.tree.parts[part].act_indices:
                 q_goal[idx] = max(self.tree.act_lower[idx], min(self.tree.act_upper[idx], val))
             samples, dur = self._time_sync_joint_path([q_cur.copy(), q_goal], speed=step_speed)
-            return PlannedTrajectory(segments=[TrajectorySegment(waypoints=samples, label=f"aperture:{part}")], duration_s=dur)
-        raise PlanError("unknown_step_type", f"unsupported step type {stype!r}")
+            min_clear = self._check_path_collision(samples, q_obs)
+            return PlannedTrajectory(
+                segments=[TrajectorySegment(waypoints=samples, label=f"aperture:{part}")],
+                duration_s=dur,
+                min_clearance_m=min_clear,
+            )
+        raise PlanError(
+            "unknown_step_type",
+            f"unsupported step type {stype!r}; each step dict must set 'type' to move|movej|arc|spline|wait|look_at|aperture",
+            example={"type": "move", "part": "right_arm", "frame": "base", "position": [0.4, -0.2, 1.0]},
+        )
 
     def _plan_parallel_group(
         self,

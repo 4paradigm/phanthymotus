@@ -101,6 +101,7 @@ def build_tool_schema(
                         "stop",
                         "info",
                         "config",
+                        "interrupt",
                         "get_state",
                         "move",
                         "movej",
@@ -144,7 +145,7 @@ def build_tool_schema(
                 },
                 "steps": {
                     "type": "array",
-                    "description": "动作序列 JSON：move/movej/arc/spline/wait/look_at/aperture；并发 [...] 或 {\"parallel\":[...]}",
+                    "description": "动作序列 JSON（每步必填 type，例：[{\"type\":\"move\",\"part\":\"right_arm\",\"frame\":\"base\",\"position\":[0.4,-0.2,1.0]}]；并发用 [...] 或 {\"parallel\":[...]}）",
                 },
                 "repeat": {
                     "type": "integer",
@@ -214,5 +215,12 @@ def build_tool_schema(
                     "description": "删除自定义外部参考系（内置 base 与 relative 不可删除）。",
                 },
             },
+            "x-completion": {"actions": ["move", "movej", "execute"], "timeout": 120},
+            "x-hooks": {
+                "on_interrupt_motion": {"action": "stop_motion"},
+                "on_interrupt_all": {"action": "stop_motion"},
+            },
+            "x-is-dangerous": True,
+            "x-resource": ["whole_body"],
         },
     }

@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
+import ssl
 import threading
 import time
+import urllib.request
 import uuid
 from typing import Any
 
@@ -59,6 +63,13 @@ class SpatialActionSequencePlugin:
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
         self._collision_margin_m = float(self._cfg.get("collision_margin_m") or 0.02)
         self._urdf_topic_override = str(self._cfg.get("urdf_topic") or "")
+        # Effective restart-scoped values (only updated when model is rebuilt / restarted)
+        self._eff_workspace_z_min_m = self._workspace_z_min_m
+        self._eff_self_collision_check = self._self_collision_check
+        self._eff_collision_margin_m = self._collision_margin_m
+        self._eff_urdf_topic_override = self._urdf_topic_override
+        self._bound_skeleton_topic = ""
+        self._bound_eef_topic = ""
 
         self._frames = FrameRegistry()
         self._tree: KinematicTree | None = None
@@ -70,6 +81,7 @@ class SpatialActionSequencePlugin:
         self._q_meas: np.ndarray | None = None
         self._q_obs: dict[str, float] = {}
         self._last_joint_mono: float = 0.0
+        self._last_joint_stamp_ms: int | None = None
         self._downstream_descriptor: dict[str, Any] = {}
         self._urdf_xml: str = ""
         self._urdf_event = threading.Event()
@@ -119,13 +131,24 @@ class SpatialActionSequencePlugin:
             self._solver = solver
             self._planner = planner
             self._engine = engine
+            self._eff_workspace_z_min_m = self._workspace_z_min_m
+            self._eff_self_collision_check = self._self_collision_check
+            self._eff_collision_margin_m = self._collision_margin_m
+            self._eff_urdf_topic_override = self._urdf_topic_override
 
-    def update_joint_state(self, names: list[str], positions: list[float], now_mono: float | None = None) -> None:
+    def update_joint_state(
+        self,
+        names: list[str],
+        positions: list[float],
+        now_mono: float | None = None,
+        stamp_ms: int | None = None,
+    ) -> None:
         """Ingest latest full-body joint state (splits into q_meas and q_obs)."""
         q_map = {str(n): float(p) for n, p in zip(names, positions)}
         with self._lock:
             self._q_obs = q_map
             self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
+            self._last_joint_stamp_ms = int(stamp_ms) if stamp_ms is not None else int(time.time() * 1000)
             if self._tree is not None:
                 q_arr = np.zeros(self._tree.dof, dtype=float)
                 all_present = True
@@ -174,6 +197,11 @@ class SpatialActionSequencePlugin:
 
     def _handle_info(self) -> dict:
         with self._lock:
+            topic_in = []
+            if self._bound_skeleton_topic:
+                topic_in.append({"format": "sensor/skeleton", "topic": self._bound_skeleton_topic})
+            if self._bound_eef_topic:
+                topic_in.append({"format": "control/eef", "topic": self._bound_eef_topic})
             return {
                 "ok": True,
                 "running": self._running,
@@ -181,10 +209,11 @@ class SpatialActionSequencePlugin:
                 "assist_scope": self._assist_scope,
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
-                "workspace_z_min_m": self._workspace_z_min_m,
-                "self_collision_check": self._self_collision_check,
-                "collision_margin_m": self._collision_margin_m,
-                "urdf_topic": self._urdf_topic_override or self._downstream_descriptor.get("urdf_topic", ""),
+                "workspace_z_min_m": self._eff_workspace_z_min_m,
+                "self_collision_check": self._eff_self_collision_check,
+                "collision_margin_m": self._eff_collision_margin_m,
+                "urdf_topic": self._eff_urdf_topic_override or self._downstream_descriptor.get("urdf_topic", ""),
+                "topic_in": topic_in,
                 "model_loaded": self._tree is not None,
                 "parts": list(self._tree.parts.keys()) if self._tree is not None else [],
                 "frames": self._frames.list_names(),
@@ -197,22 +226,67 @@ class SpatialActionSequencePlugin:
         if unknown:
             return {"ok": False, "error": f"unknown config keys: {unknown}"}
 
-        restart_needed: list[str] = []
-        with self._lock:
+        # Validate & coerce before mutating any state
+        parsed_hot: dict[str, Any] = {}
+        parsed_restart: dict[str, Any] = {}
+        try:
             if "assist_scope" in args:
                 val = str(args["assist_scope"]).strip().lower()
                 if val not in ASSIST_SCOPE_ORDER:
                     return {"ok": False, "error": f"invalid assist_scope {val!r}"}
-                self._assist_scope = val
+                parsed_hot["assist_scope"] = val
             if "following_error_rad" in args:
-                self._following_error_rad = max(0.01, float(args["following_error_rad"]))
+                v = float(args["following_error_rad"])
+                if not math.isfinite(v) or v <= 0.0:
+                    return {"ok": False, "error": "following_error_rad must be positive finite"}
+                parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
-                self._following_error_m = max(0.002, float(args["following_error_m"]))
-            for k in _RESTART_CONFIG_KEYS:
-                if k in args:
-                    setattr(self, f"_{k}" if k != "urdf_topic" else "_urdf_topic_override", args[k])
-                    if self._running:
-                        restart_needed.append(k)
+                v = float(args["following_error_m"])
+                if not math.isfinite(v) or v <= 0.0:
+                    return {"ok": False, "error": "following_error_m must be positive finite"}
+                parsed_hot["following_error_m"] = v
+            if "workspace_z_min_m" in args:
+                raw_z = args["workspace_z_min_m"]
+                if raw_z is None or raw_z == "":
+                    parsed_restart["workspace_z_min_m"] = None
+                else:
+                    v = float(raw_z)
+                    if not math.isfinite(v):
+                        return {"ok": False, "error": "workspace_z_min_m must be finite or null"}
+                    parsed_restart["workspace_z_min_m"] = v
+            if "self_collision_check" in args:
+                raw_b = args["self_collision_check"]
+                if isinstance(raw_b, bool):
+                    parsed_restart["self_collision_check"] = raw_b
+                elif isinstance(raw_b, str) and raw_b.strip().lower() in ("true", "false"):
+                    parsed_restart["self_collision_check"] = raw_b.strip().lower() == "true"
+                else:
+                    return {"ok": False, "error": "self_collision_check must be boolean"}
+            if "collision_margin_m" in args:
+                v = float(args["collision_margin_m"])
+                if not math.isfinite(v) or v < 0.0:
+                    return {"ok": False, "error": "collision_margin_m must be >= 0"}
+                parsed_restart["collision_margin_m"] = v
+            if "urdf_topic" in args:
+                t = str(args["urdf_topic"] or "").strip()
+                if t and not _is_abs_topic(t):
+                    return {"ok": False, "error": f"urdf_topic {t!r} must be empty or absolute ROS topic"}
+                parsed_restart["urdf_topic"] = t
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+        restart_needed: list[str] = []
+        with self._lock:
+            for k, v in parsed_hot.items():
+                setattr(self, f"_{k}", v)
+            for k, v in parsed_restart.items():
+                attr = "_urdf_topic_override" if k == "urdf_topic" else f"_{k}"
+                setattr(self, attr, v)
+                if self._running:
+                    restart_needed.append(k)
+                else:
+                    eff_attr = "_eff_urdf_topic_override" if k == "urdf_topic" else f"_eff_{k}"
+                    setattr(self, eff_attr, v)
             if self._engine is not None:
                 self._engine.configure(
                     assist_scope_ceiling=self._assist_scope,
@@ -222,7 +296,12 @@ class SpatialActionSequencePlugin:
         return {"ok": True, "restart_required": restart_needed}
 
     def _collect_input_topics(self, args: dict) -> tuple[str, str]:
-        """Require explicit absolute skeleton topic (no flying wires / hardcoded defaults)."""
+        """Require explicit absolute skeleton topic (no flying wires / hardcoded defaults).
+
+        Accepts ``input_topics`` as a dict, a list of ``{"format","topic"}`` dicts,
+        OR a list of plain topic strings (agent-core's standard positional wiring:
+        ``input_topics[0]`` = ``sensor/skeleton``, ``input_topics[1]`` = ``control/eef``).
+        """
         raw_topics = args.get("input_topics")
         skeleton_topic = ""
         eef_topic = ""
@@ -230,6 +309,7 @@ class SpatialActionSequencePlugin:
             skeleton_topic = str(raw_topics.get("sensor/skeleton") or raw_topics.get("skeleton") or "")
             eef_topic = str(raw_topics.get("control/eef") or raw_topics.get("eef") or "")
         elif isinstance(raw_topics, list):
+            plain_strings: list[str] = []
             for entry in raw_topics:
                 if isinstance(entry, dict):
                     fmt = str(entry.get("format") or "")
@@ -238,6 +318,13 @@ class SpatialActionSequencePlugin:
                         skeleton_topic = t
                     elif fmt == "control/eef" and not eef_topic:
                         eef_topic = t
+                elif isinstance(entry, str) and entry.strip():
+                    plain_strings.append(entry.strip())
+            if plain_strings:
+                if not skeleton_topic:
+                    skeleton_topic = plain_strings[0]
+                if len(plain_strings) >= 2 and not eef_topic:
+                    eef_topic = plain_strings[1]
         if not skeleton_topic:
             skeleton_topic = str(args.get("input_topic") or args.get("skeleton_topic") or "")
         if not eef_topic:
@@ -270,6 +357,8 @@ class SpatialActionSequencePlugin:
 
         with self._lock:
             self._running = True
+            self._bound_skeleton_topic = skeleton_topic
+            self._bound_eef_topic = eef_topic
             self._stop_ev.clear()
         if self._executor is not None and self._worker is None:
             self._worker = threading.Thread(target=self._control_loop, name="spatial-control-loop", daemon=True)
@@ -281,6 +370,8 @@ class SpatialActionSequencePlugin:
         # Detach worker and ROS handles under lock, join/destroy outside lock!
         with self._lock:
             self._running = False
+            self._bound_skeleton_topic = ""
+            self._bound_eef_topic = ""
             self._stop_ev.set()
             worker = self._worker
             self._worker = None
@@ -332,7 +423,10 @@ class SpatialActionSequencePlugin:
                     "name": tree.act_joint_names[i],
                     "value": round(float(q_meas[i]), 5),
                     "unit": tree.act_units[i],
-                    "limits": [round(float(tree.act_lower[i]), 4), round(float(tree.act_upper[i]), 4)],
+                    "limits": [
+                        math.ceil(float(tree.act_lower[i]) * 1e4) / 1e4,
+                        math.floor(float(tree.act_upper[i]) * 1e4) / 1e4,
+                    ],
                 }
                 for i in spec.act_indices
             ]
@@ -519,7 +613,8 @@ class SpatialActionSequencePlugin:
             names = [str(n) for n in payload["name"]]
             positions = [float(p) for p in payload["position"]]
         if names and len(names) == len(positions):
-            self.update_joint_state(names, positions)
+            stamp_ms = payload.get("stamp_ms")
+            self.update_joint_state(names, positions, stamp_ms=int(stamp_ms) if isinstance(stamp_ms, (int, float)) else None)
 
     def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict) -> None:
         from rclpy.node import Node
@@ -588,10 +683,11 @@ class SpatialActionSequencePlugin:
                 tree = self._tree
                 q_meas = self._q_meas.copy() if self._q_meas is not None else None
                 q_obs = dict(self._q_obs)
+                joint_stamp_ms = self._last_joint_stamp_ms
                 cmd_pub = self._cmd_pub
             if engine is None or tree is None or q_meas is None or cmd_pub is None:
                 continue
-            q_cmd, obs_ms = engine.step_tick(period, q_meas, q_obs)
+            q_cmd, obs_ms = engine.step_tick(period, q_meas, q_obs, joint_obs_stamp_ms=joint_stamp_ms)
             if q_cmd is None or obs_ms is None:
                 continue
             self._seq += 1
@@ -615,14 +711,33 @@ class SpatialActionSequencePlugin:
                 pass
 
     def _on_motion_event(self, event: ActiveActionEvent) -> None:
+        threading.Thread(
+            target=self._post_acp_complete,
+            args=(event.action_id, event.status, event.payload),
+            daemon=True,
+            name="spatial-acp",
+        ).start()
+
+    @staticmethod
+    def _post_acp_complete(action_id: str, status: str, result: dict) -> None:
+        """POST completion off the 50 Hz control thread to Agent Core /api/acp/complete."""
+        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        payload = json.dumps({
+            "action_id": action_id,
+            "status": status,
+            "result": result,
+            "tool": "spatial_action_sequence",
+            "ts": time.time(),
+        }).encode()
+        req = urllib.request.Request(
+            f"{url}/api/acp/complete",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
         try:
-            from main import sse_push
-            sse_push({
-                "type": "acp_event",
-                "tool": "spatial_action_sequence",
-                "action_id": event.action_id,
-                "status": event.status,
-                "result": event.payload,
-            })
-        except Exception:
-            pass
+            urllib.request.urlopen(req, timeout=5.0, context=ctx).read()
+        except Exception as exc:
+            log.debug("spatial ACP callback failed (%s): %s", status, exc)

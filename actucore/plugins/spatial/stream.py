@@ -121,7 +121,25 @@ class MotionEngine:
             self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "preempted"}))
 
     def stop_motion(self, part: str = "all") -> dict[str, Any]:
+        target_part = str(part or "all").strip()
+        prev_id = None
         with self._lock:
+            if target_part != "all" and self._mode == "stream" and self._stream_tasks:
+                remaining = [t for t in self._stream_tasks if t.part != target_part]
+                self._stream_tasks = remaining
+                if target_part in self.tree.parts:
+                    for idx in self.tree.parts[target_part].act_indices:
+                        self._qd_cmd[idx] = 0.0
+                if not remaining:
+                    self._mode = "idle"
+                    self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
+                return {
+                    "ok": True,
+                    "stopped": True,
+                    "part": target_part,
+                    "remaining_stream_parts": [t.part for t in remaining],
+                    "global_estop": False,
+                }
             prev_id = self._active_action_id
             self._active_action_id = None
             self._traj = None
@@ -129,8 +147,8 @@ class MotionEngine:
             self._mode = "idle"
             self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
         if prev_id:
-            self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "part": part}))
-        return {"ok": True, "stopped": True, "part": part, "global_estop": False}
+            self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "part": target_part}))
+        return {"ok": True, "stopped": True, "part": target_part, "global_estop": False}
 
     # ── Multi-part control/eef ingestion ─────────────────────────────────────
 
@@ -263,13 +281,20 @@ class MotionEngine:
     # ── 50 Hz Tick ───────────────────────────────────────────────────────────
 
     def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
-        """Unit-separated following error check (rad vs m)."""
+        """Unit-separated, velocity-aware following error check (rad vs m).
+
+        Derives per-joint guard from configured floor/estimate and declared
+        `act_max_vel` so heavy/fast joints tolerate nominal WBC tracking lag
+        without false stops while slow/prismatic joints remain tight.
+        """
         for i in range(self.tree.dof):
             if self.tree.act_locked[i]:
                 continue
             err = abs(float(q_cmd[i] - q_meas[i]))
-            lim = self.following_error_m if self.tree.act_units[i] == "m" else self.following_error_rad
-            if err > lim:
+            base_lim = self.following_error_m if self.tree.act_units[i] == "m" else self.following_error_rad
+            # Velocity-scaled allowance (nominal ~0.12s lag at current commanded speed, capped at 1.5x base_lim)
+            dyn_lim = max(base_lim, min(1.5 * base_lim, abs(float(self._qd_cmd[i])) * 0.25 + 0.5 * base_lim))
+            if err > dyn_lim:
                 return True, i, err
         return False, -1, 0.0
 
@@ -279,6 +304,7 @@ class MotionEngine:
         q_meas: np.ndarray,
         q_obs: dict[str, float] | None = None,
         now_mono: float | None = None,
+        joint_obs_stamp_ms: int | None = None,
     ) -> tuple[np.ndarray | None, int | None]:
         """Advance one control tick. Returns ``(q_cmd, obs_stamp_ms)`` or ``(None, None)`` when idle."""
         now = now_mono if now_mono is not None else time.monotonic()
@@ -334,9 +360,12 @@ class MotionEngine:
                             },
                         )
                 out_q = self._q_cmd.copy()
-                out_obs_ms = int(time.time() * 1000)
+                out_obs_ms = joint_obs_stamp_ms
 
             elif self._mode == "trajectory" and self._traj is not None:
+                if joint_obs_stamp_ms is None:
+                    # Never fabricate obs_stamp_ms=now when joint capture time is missing
+                    return None, None
                 if not self._traj.segments:
                     act_id = self._active_action_id
                     self._active_action_id = None
@@ -356,7 +385,7 @@ class MotionEngine:
                     self._qd_cmd = dq_clamped / dt
                     self._q_cmd = self._q_cmd + dq_clamped
                     out_q = self._q_cmd.copy()
-                    out_obs_ms = int(time.time() * 1000)
+                    out_obs_ms = int(joint_obs_stamp_ms)
 
                     self._pt_idx += 1
                     if self._pt_idx >= n_pts:

@@ -319,7 +319,10 @@ class KinematicTree:
         self._build_parts()
         self.has_rotational_torso_pitch: bool = self._detect_rotational_torso_pitch()
         self.max_reach_m: float = self._estimate_max_reach_m()
+        self.support_radius_m: float = self._estimate_support_radius_m()
         self.base_frame_info: dict = self._build_base_frame_info()
+        # Precompute downstream link subtree for each actuated joint (for diagonal kinetic-energy inertia)
+        self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()
 
     # ── URDF Parsing ─────────────────────────────────────────────────────────
 
@@ -590,6 +593,87 @@ class KinematicTree:
             if r > max_r:
                 max_r = r
         return max_r
+
+    def _estimate_support_radius_m(self) -> float:
+        declared = self.descriptor.get("support_radius_m")
+        if isinstance(declared, (int, float)) and not isinstance(declared, bool) and float(declared) > 0.02:
+            return float(declared)
+        return 0.18
+
+    def _build_subtree_links(self) -> list[tuple[str, ...]]:
+        subtrees: list[tuple[str, ...]] = []
+        for jname in self.act_joint_names:
+            uj = self.joints.get(jname)
+            if uj is None:
+                subtrees.append(())
+                continue
+            links: list[str] = []
+            q = [uj.child]
+            seen = {uj.child}
+            while q:
+                cur = q.pop(0)
+                links.append(cur)
+                for cj in self.children_by_link.get(cur, []):
+                    if cj.child not in seen:
+                        seen.add(cj.child)
+                        q.append(cj.child)
+            subtrees.append(tuple(links))
+        return subtrees
+
+    def joint_effective_inertia(self, fk: dict[str, np.ndarray]) -> np.ndarray:
+        """Diagonal kinetic-energy inertia M_ii(q) derived from URDF <inertial>.
+
+        Lightweight distal wrist/arm joints naturally have tiny M_ii(q), while
+        heavy shared torso/lift joints carrying the entire upper body naturally
+        have 20x-100x larger M_ii(q) — zero hand-tuned per-robot weight ratios.
+        Falls back to geometric subtree size when <inertial> is absent.
+        """
+        M_diag = np.ones(self.dof, dtype=float)
+        has_mass = bool(self.inertials)
+        for i, jname in enumerate(self.act_joint_names):
+            uj = self.joints.get(jname)
+            if uj is None or uj.child not in fk:
+                continue
+            T_j = fk[uj.child]
+            p_j = T_j[:3, 3]
+            axis_w = T_j[:3, :3] @ uj.axis
+            inertia = 0.0
+            for lname in self._subtree_links[i]:
+                T_l = fk.get(lname)
+                if T_l is None:
+                    continue
+                if has_mass:
+                    inert = self.inertials.get(lname)
+                    if inert is None or inert.mass <= 0.0:
+                        continue
+                    p_c = T_l[:3, 3] + T_l[:3, :3] @ inert.com_xyz
+                    m = inert.mass
+                else:
+                    p_c = T_l[:3, 3]
+                    m = 1.0
+                if uj.joint_type == "prismatic":
+                    inertia += m
+                else:
+                    v = np.cross(axis_w, p_c - p_j)
+                    inertia += m * (float(np.dot(v, v)) + 0.005)
+            M_diag[i] = max(inertia, 1e-3)
+        # Normalize so median tier-0 arm inertia is ~1.0 (dimensionless physical ratio)
+        arm_vals = [M_diag[i] for i in range(self.dof) if self.act_cost_tier[i] == 0 and not self.act_locked[i]]
+        ref = float(np.median(arm_vals)) if arm_vals else float(np.median(M_diag))
+        return np.clip(M_diag / max(ref, 1e-4), 0.25, 200.0)
+
+    def torso_tilt_rad(self, fk: dict[str, np.ndarray]) -> float:
+        """Tilt angle (rad) of shared torso +Z axis from vertical (0 when no rotational pitch)."""
+        if not self.has_rotational_torso_pitch or not self.shared_ancestor_indices:
+            return 0.0
+        torso_link = self._deepest_link_for_joints(
+            self.act_joint_names[i] for i in self.shared_ancestor_indices
+        )
+        T = fk.get(torso_link)
+        if T is None:
+            return 0.0
+        cos_tilt = max(-1.0, min(1.0, float(T[2, 2])))
+        return math.acos(cos_tilt)
 
     def _build_base_frame_info(self) -> dict:
         declared = self.descriptor.get("base_axes")

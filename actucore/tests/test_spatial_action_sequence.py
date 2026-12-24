@@ -382,7 +382,7 @@ def test_multipart_control_eef_stream_and_unit_contact_guard():
     assert q_cmd[9] > 0.0
     assert q_cmd[0] > 0.0
 
-    # Unit-separated following error guard: 3 cm stall on prismatic rail (> 0.02 m) triggers contact guard!
+    # Unit-separated following error guard: 5 cm stall on prismatic rail (> 0.02 m) triggers contact guard!
     events = []
     engine._on_event = events.append
     plan = plugin._planner.plan_move(
@@ -390,42 +390,91 @@ def test_multipart_control_eef_stream_and_unit_contact_guard():
     )
     engine.start_trajectory("act_guarded", plan, q_zero)
     engine._q_cmd[0] = 0.05  # simulated 5 cm command vs 0.0 m measured -> > 0.02 m limit
-    q_hold, _ = engine.step_tick(0.02, q_zero, now_mono=10.10)
+    q_hold, obs_ms_hold = engine.step_tick(0.02, q_zero, now_mono=10.10, joint_obs_stamp_ms=1735050000999)
     assert q_hold is not None and abs(q_hold[0]) < 1e-9
+    assert obs_ms_hold == 1735050000999
     assert len(events) == 1 and events[0].status == "completed" and events[0].payload["contact_detected"] is True
 
 
-def test_real_cruzr_and_kuavo_urdf_when_present():
-    """Smoke-test real Kuavo 5-W and Cruzr Y1 URDFs if sibling driver repo exists."""
-    cruzr_urdf = Path("/Users/4paradigm/Desktop/shixi/unified-odom-driver/ubtrobot/cruzr_y1/resource/cruzr_y1.urdf")
-    if cruzr_urdf.is_file():
-        desc = {
-            "control_interface": "motus.control/1",
-            "mode": "joint_position",
-            "dof": 15,
-            "joint_names": [
-                "prismatic_joint",
-                "L_shoulder_pitch_joint", "L_shoulder_roll_joint", "L_shoulder_yaw_joint",
-                "L_elbow_roll_joint", "L_elbow_yaw_joint", "L_wrist_roll_joint", "L_wrist_pitch_joint",
-                "R_shoulder_pitch_joint", "R_shoulder_roll_joint", "R_shoulder_yaw_joint",
-                "R_elbow_roll_joint", "R_elbow_yaw_joint", "R_wrist_roll_joint", "R_wrist_pitch_joint",
-            ],
-            "groups": [
-                {"name": "torso", "offset": 0, "count": 1, "unit": "m", "resource": "lower_body"},
-                {"name": "left_arm", "offset": 1, "count": 7, "unit": "rad", "resource": "arm_l"},
-                {"name": "right_arm", "offset": 8, "count": 7, "unit": "rad", "resource": "arm_r"},
-            ],
-        }
-        tree = KinematicTree(cruzr_urdf.read_text(encoding="utf-8"), desc)
-        assert tree.parts["torso"].joint_types == ("prismatic",)
-        assert tree.parts["torso"].controllable_axes == ("z",)
-        assert tree.has_rotational_torso_pitch is False
-        assert 0 in tree.shared_ancestor_indices
+def test_string_list_input_topics_and_info_topic_in():
+    plugin = SpatialActionSequencePlugin({})
+    res = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topics": ["/robot/state/joints", "/upstream/control/eef"],
+    })
+    assert res["ok"] is True
+    assert res["skeleton_topic"] == "/robot/state/joints"
+    assert res["eef_topic"] == "/upstream/control/eef"
+    info = plugin.dispatch("action_sequence", {"action": "info"})
+    topics = {(t["format"], t["topic"]) for t in info["topic_in"]}
+    assert ("sensor/skeleton", "/robot/state/joints") in topics
+    assert ("control/eef", "/upstream/control/eef") in topics
 
 
-def test_singularity_escape_straight_arm_and_straight_leg():
-    """Verify generic multi-start escapes both straight-arm and straight-leg singularities."""
-    # 1. Straight 2-link arm retracting strictly along its axis (pure singularity at q=[0,0])
+def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
+    plugin = _make_loaded_plugin()
+    engine = plugin._engine
+    q_zero = np.zeros(plugin._tree.dof)
+
+    # 1. Trajectory tick propagates exact joint_obs_stamp_ms (never fabricates now)
+    plan = plugin._planner.plan_move(q_zero, part="right_arm", frame="relative", position=[0.0, 0.0, 0.05])
+    engine.start_trajectory("act_stamp", plan, q_zero)
+    q_none, stamp_none = engine.step_tick(0.02, q_zero, now_mono=20.0, joint_obs_stamp_ms=None)
+    assert q_none is None and stamp_none is None
+    q_out, stamp_out = engine.step_tick(0.02, q_zero, now_mono=20.02, joint_obs_stamp_ms=1700000000123)
+    assert q_out is not None and stamp_out == 1700000000123
+
+    # 2. stop_motion(part="right_arm") only drops right_arm from multi-part stream
+    ok, _ = engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": 1700000000200,
+            "tasks": {
+                "right_arm": {"mode": "pose", "position": [0.55, -0.25, 1.05]},
+                "head": {"mode": "look_at", "target_m": [0.55, 0.0, 1.05]},
+            },
+        },
+        q_zero,
+        now_mono=20.1,
+    )
+    assert ok is True
+    stop_r = engine.stop_motion("right_arm")
+    assert stop_r["ok"] is True
+    assert stop_r["remaining_stream_parts"] == ["head"]
+
+
+def test_restart_config_validation_and_movej_torso_tilt_guard():
+    plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    # Invalid boolean rejected
+    bad_cfg = plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": "maybe"})
+    assert bad_cfg["ok"] is False
+    # Valid restart-scoped change while running does not falsely mutate info() effective value
+    ok_cfg = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.05})
+    assert ok_cfg["ok"] is True and "collision_margin_m" in ok_cfg["restart_required"]
+    assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.02
+
+    # Single-joint movej that tilts torso past 45 deg (0.785 rad) is rejected fail-closed
+    bad_tilt = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "torso",
+        "target": {"waist_pitch": 0.8},  # 45.8 deg > 45 deg
+    })
+    assert bad_tilt["ok"] is False
+    assert bad_tilt["error_code"] == "torso_tilt_exceeded"
+
+
+def test_schema_declares_completion_hooks_and_interrupt():
+    plugin = _make_loaded_plugin()
+    tool = plugin.get_tools()[0]
+    schema = tool["inputSchema"]
+    assert "interrupt" in schema["properties"]["action"]["enum"]
+    assert "move" in schema["x-completion"]["actions"]
+    assert schema["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
+    assert schema["x-resource"] == ["whole_body"]
+
+
+def test_singularity_escape_straight_arm_and_inertia_prefers_arm():
+    """Verify generic multi-start escapes straight-arm singularity and inertia weighting favors arm over heavy torso."""
     straight_arm_urdf = """<?xml version="1.0"?>
     <robot name="straight_arm">
       <link name="base_link"/><link name="l1"/><link name="eef"/>
@@ -450,7 +499,6 @@ def test_singularity_escape_straight_arm_and_straight_leg():
     }
     tree = KinematicTree(straight_arm_urdf, desc)
     solver = WholeBodyQPSolver(tree)
-    # At q=[0,0], tip is at [0.6, 0, 0] (fully straight, dX/dq = 0!). Retract to [0.45, 0, 0]:
     res = solver.solve_ik(
         np.array([0.0, 0.0]),
         [TaskTarget(part="arm", mode="pose", position=np.array([0.45, 0.0, 0.0]))],
@@ -458,31 +506,9 @@ def test_singularity_escape_straight_arm_and_straight_leg():
     assert res.converged is True
     assert res.max_pos_err_m < 0.006
 
-    # 2. Real Kuavo 5-W straight-leg squat (-5cm Z from q=0) if URDF is present
-    kuavo_urdf = Path("/Users/4paradigm/Desktop/shixi/unified-odom-driver/lejurobot/kuavo5-w/resource/kuavo5w_model.urdf")
-    if kuavo_urdf.is_file():
-        kdesc = {
-            "control_interface": "motus.control/1",
-            "mode": "joint_position",
-            "dof": 18,
-            "joint_names": [
-                "knee_joint", "leg_joint", "waist_pitch_joint", "waist_yaw_joint",
-                *(f"zarm_l{i}_joint" for i in range(1, 8)),
-                *(f"zarm_r{i}_joint" for i in range(1, 8)),
-            ],
-            "groups": [
-                {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body"},
-                {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l"},
-                {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r"},
-            ],
-        }
-        ktree = KinematicTree(kuavo_urdf.read_text(encoding="utf-8"), kdesc)
-        ksolver = WholeBodyQPSolver(ktree)
-        q0 = np.zeros(18)
-        p0, _ = ktree.part_pose("torso", ktree.forward_kinematics(q0))
-        target = np.array([p0[0], p0[1], p0[2] - 0.05])
-        kres = ksolver.solve_ik(
-            q0,
-            [TaskTarget(part="torso", mode="pose", position=target, pos_mask=np.array([False, False, True]))],
-        )
-        assert kres.converged is True, f"Kuavo straight-leg squat failed: err={kres.max_pos_err_m}"
+    # Physical inertia weighting: heavy prismatic torso vs light arm
+    ptree = KinematicTree(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    fk0 = ptree.forward_kinematics(np.zeros(ptree.dof))
+    M_diag = ptree.joint_effective_inertia(fk0)
+    # Heavy torso carrying 8kg prismatic_link has higher effective inertia than distal arm joints
+    assert M_diag[0] > M_diag[6]

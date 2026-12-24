@@ -158,30 +158,37 @@ class WholeBodyQPSolver:
         damping: float = 1e-3,
         posture_weight: float = 0.002,
         upright_weight: float = 0.03,
-        com_xy_limit_m: float = 0.18,
+        com_xy_limit_m: float | None = None,
     ):
         self.tree = tree
         self.collision = collision
         self.damping = float(damping)
         self.posture_weight = float(posture_weight)
         self.upright_weight = float(upright_weight)
-        self.com_xy_limit_m = float(com_xy_limit_m)
+        self.com_xy_limit_m = float(com_xy_limit_m) if com_xy_limit_m is not None else tree.support_radius_m
 
-    def _role_weights(self) -> np.ndarray:
-        """Role regularization weights (higher = resist moving more).
+    def _inertia_barrier_weights(self, q: np.ndarray, fk: dict[str, np.ndarray]) -> np.ndarray:
+        """Parameter-free physical weighting: URDF kinetic-energy inertia M_ii(q)
+        multiplied by a smooth logarithmic joint-limit barrier 1 / (4 u (1 - u)).
 
-        Arms (tier 0) have cost 1.0; shared torso/lift (tier 1) have higher
-        regularization so arms do primary reaching and torso recruits smoothly
-        when needed; mobile base (tier 2) has highest regularization.
+        - In the comfortable interior, lightweight distal joints have tiny M_ii(q)
+          while heavy shared torso/lift joints naturally carry 20x-100x higher
+          kinetic-energy cost (zero hand-tuned per-robot ratios).
+        - As any joint approaches its physical limit (u -> 0 or 1), its barrier
+          cost rises smoothly, seamlessly handing motion off to torso/lift.
         """
-        w = np.ones(self.tree.dof, dtype=float)
+        w = self.tree.joint_effective_inertia(fk)
         for i in range(self.tree.dof):
-            tier = int(self.tree.act_cost_tier[i])
-            if tier == 1:
-                # 1/0.20 = 5.0 penalty relative to arm
-                w[i] = 5.0
-            elif tier >= 2:
-                w[i] = 20.0
+            if self.tree.act_types[i] == "continuous" or self.tree.act_locked[i]:
+                continue
+            lo, hi = self.tree.act_lower[i], self.tree.act_upper[i]
+            span = hi - lo
+            if span <= 1e-6:
+                continue
+            u = max(0.02, min(0.98, (float(q[i]) - lo) / span))
+            # 1.0 at mid-range (u=0.5), rises smoothly up to ~12.7 near limits
+            barrier = min(15.0, 1.0 / (4.0 * u * (1.0 - u)))
+            w[i] *= barrier
         return w
 
     def step(
@@ -245,11 +252,11 @@ class WholeBodyQPSolver:
                     if s_min < 0.05:
                         eff_damping += 0.015 * math.exp(-((s_min / 0.025) ** 2))
 
-        # Dimensionally normalized regularization: W_tilde_ii = w_role_i / s_i^2
-        # so m/s, rad/s, and ratio/s are commensurable!
+        # Dimensionally normalized kinetic-energy + joint-limit barrier metric:
+        # W_tilde_ii = M_ii(q) * barrier(q_i) / s_i^2
         s = np.maximum(self.tree.act_max_vel, 1e-3)
-        w_role = self._role_weights()
-        W_reg = np.diag(eff_damping * w_role / (s * s))
+        w_phys = self._inertia_barrier_weights(q, fk)
+        W_reg = np.diag(eff_damping * w_phys / (s * s))
         H = W_reg.copy()
         g = np.zeros(n, dtype=float)
 
