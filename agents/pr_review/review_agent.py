@@ -534,6 +534,13 @@ def _sanitize(messages: list[dict]) -> list[dict]:
 class ReviewAgent:
     """One review: bounded rounds of tool use, ending in a written review."""
 
+    # Set by the first thinking rejection and kept for the rest of the review.
+    # While the router's main upstream is circuit-broken, every call lands on
+    # the strict backup, so a per-call flag paid a ~1 s 400 on every round: on
+    # 12-24 one review took 11 of them in a row. A class default so agents built
+    # without __init__ (the tests) start unrelaxed too.
+    _relaxed = False
+
     def __init__(
         self,
         config: Config,
@@ -846,8 +853,8 @@ class ReviewAgent:
         slow model, which is the wrong thing to go debugging.
         """
         last: Exception | None = None
-        relaxed = False
         for i, delay in enumerate((*LLM_RETRY_DELAYS, None)):
+            relaxed = self._relaxed
             try:
                 return await self._call(client, messages, tool_choice, relaxed)
             except (TransientLLMError, httpx.TransportError) as e:
@@ -855,15 +862,17 @@ class ReviewAgent:
             except RuntimeError as e:
                 # A router failover rejected the thinking config (see
                 # THINKING_REJECTED_MARKERS). The request is fine, so send it
-                # again at once without the field that gets rewritten. Only
-                # once: if the relaxed request is rejected too, nothing more on
-                # this side can help, and the error should surface.
+                # again at once without the field that gets rewritten, and
+                # keep it off for the rest of the review (see `_relaxed`). If
+                # the relaxed request is rejected too, nothing more on this side
+                # can help, and the error should surface.
                 if relaxed or not any(m in str(e) for m in THINKING_REJECTED_MARKERS):
                     raise
-                relaxed = True
+                self._relaxed = True
                 last = e
                 logger.warning(f"round {rnd}: thinking config rejected, "
-                               f"retrying without reasoning_effort: {e}")
+                               f"dropping reasoning_effort for the rest of "
+                               f"this review: {e}")
                 self._trace.event(
                     "llm_retry", round=rnd, attempt=i + 1,
                     limit=len(LLM_RETRY_DELAYS), delay=0, relaxed=True,
