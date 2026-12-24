@@ -33,9 +33,17 @@ from typing import Sequence
 
 import numpy as np
 
+from ..camera_optics import (
+    SCHEMA,
+    camera_id,
+    for_topic,
+    half_fov,
+    half_vfov,
+    horizontal_intrinsics,
+    vertical_intrinsics,
+)
 from .geometry import invert_transform, is_finite_seq, normalize_quat, quat_to_matrix
 
-SCHEMA = "motus.camera/1"
 EXTRINSICS_SCHEMA = "motus.camera_extrinsics/1"
 MOUNT_MODES = ("eye_to_hand", "eye_in_hand")
 
@@ -81,22 +89,6 @@ class Extrinsics:
     child_frame: str = ""
 
 
-def for_topic(declarations, topic: str) -> dict:
-    if isinstance(declarations, dict):
-        entry = declarations.get(topic)
-        return entry if isinstance(entry, dict) else {}
-    for entry in declarations or ():
-        if isinstance(entry, dict) and entry.get("topic") == topic:
-            return entry
-    return {}
-
-
-def camera_id(declaration: dict) -> str:
-    if not isinstance(declaration, dict):
-        return ""
-    return str(declaration.get("id") or "")
-
-
 def parse_intrinsics(
     declaration: dict | None,
     *,
@@ -104,7 +96,8 @@ def parse_intrinsics(
     fallback_width: int = 640,
     fallback_height: int = 480,
 ) -> tuple[Intrinsics, list[str]]:
-    """Extract pinhole intrinsics from `motus.camera/1` or return a documented fallback."""
+    """Extract pinhole intrinsics from `motus.camera/1` via shared `camera_optics`,
+    or return a documented fallback."""
     notes: list[str] = []
     if not isinstance(declaration, dict) or not declaration:
         fx = (fallback_width / 2.0) / math.tan(fallback_half_fov_rad)
@@ -141,37 +134,27 @@ def parse_intrinsics(
             notes,
         )
 
+    h_intr = horizontal_intrinsics(declaration)
+    v_intr = vertical_intrinsics(declaration)
+    if h_intr is not None and v_intr is not None:
+        w_k, fx, cx = h_intr
+        h_k, fy, cy = v_intr
+        return Intrinsics(width=int(w_k), height=int(h_k), fx=float(fx), fy=float(fy), cx=float(cx), cy=float(cy), source="K"), notes
+
     width = declaration.get("width")
     height = declaration.get("height")
     w = int(width) if isinstance(width, int) and not isinstance(width, bool) and width > 0 else fallback_width
     h = int(height) if isinstance(height, int) and not isinstance(height, bool) and height > 0 else fallback_height
 
-    K = declaration.get("K")
-    if isinstance(K, (list, tuple)) and len(K) == 9 and is_finite_seq(K):
-        fx, cx, fy, cy = float(K[0]), float(K[2]), float(K[4]), float(K[5])
-        if fx > 0.0 and fy > 0.0 and 0.0 <= cx < w and 0.0 <= cy < h:
-            return Intrinsics(width=w, height=h, fx=fx, fy=fy, cx=cx, cy=cy, source="K"), notes
+    if declaration.get("K") is not None:
         notes.append("相机声明的 K 矩阵数值异常，尝试退回视场角")
 
-    hfov = declaration.get("half_fov_rad")
-    vfov = declaration.get("half_fov_v_rad")
-    if (
-        hfov is not None
-        and not isinstance(hfov, bool)
-        and isinstance(hfov, (int, float))
-        and math.isfinite(float(hfov))
-        and 0.0 < float(hfov) < math.pi / 2.0
-    ):
-        hf = float(hfov)
+    hf, _ = half_fov(declaration)
+    if hf is not None:
         fx = (w / 2.0) / math.tan(hf)
-        if (
-            vfov is not None
-            and not isinstance(vfov, bool)
-            and isinstance(vfov, (int, float))
-            and math.isfinite(float(vfov))
-            and 0.0 < float(vfov) < math.pi / 2.0
-        ):
-            fy = (h / 2.0) / math.tan(float(vfov))
+        vf, vf_src = half_vfov(declaration)
+        if vf is not None and vf_src not in ("derived-from-aspect", "derived-from-K"):
+            fy = (h / 2.0) / math.tan(vf)
         else:
             fy = fx
         notes.append("相机未提供内参矩阵 K，按声明的 half_fov_rad 推导焦距并假设光心居中")

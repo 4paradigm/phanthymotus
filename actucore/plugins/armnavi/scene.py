@@ -382,7 +382,11 @@ class SceneEstimator:
                     & (pts[:, 2] <= z_ceil)
                 )
             elif corridor_p0 is not None and corridor_p1 is not None:
-                c_x_max = min(workspace_upper[0], max(float(corridor_p0[0]), float(corridor_p1[0])) - 0.03)
+                # Include points along the corridor AND directly under/around the target
+                # (`+0.08 m` past `corridor_p1.x`, with the target itself excluded by
+                # `target_clear_radius_m`) so an un-fitted dark/narrow table edge under
+                # the target still clusters as an obstacle while distant walls stay ignored.
+                c_x_max = min(workspace_upper[0], max(float(corridor_p0[0]), float(corridor_p1[0])) + 0.08)
                 c_x_min = max(0.14, workspace_lower[0])
                 if c_x_max > c_x_min:
                     mask = (

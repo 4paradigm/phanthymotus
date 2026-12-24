@@ -289,7 +289,12 @@ def _order_feedback_cycle(remaining, connections):
     if relaxed_feedback:
         desc = ', '.join(f'{s} --{f}--> {d}' for s, d, f in relaxed_feedback)
         print(f'[start-project] relaxed state/* feedback edge(s) to break control loop: {desc}')
-    ordered2, leftover2 = _kahn(pass2_conns, leftover)
+    ordered2, leftover2 = _kahn(
+        pass2_conns,
+        leftover,
+        priority_first=relaxed_consumers - relaxed_producers,
+        priority_last=relaxed_producers - relaxed_consumers,
+    )
     return ordered + ordered2, leftover2
 
 
@@ -1180,7 +1185,7 @@ async def _do_start_project_impl():
         except Exception as exc:
             err_msg = str(exc) or type(exc).__name__
             probe_errors[target_cid] = f'{target_cid} ({tool_name}): {err_msg}'
-            print(f'[start_project] eef_profile pre-start info probe failed for {target_cid} ({tool_name}): {exc}')
+            print(f'[start-project] eef_profile pre-start info probe failed for {target_cid} ({tool_name}): {exc}')
             # Never cache a transient probe failure as `{}` so a subsequent card in the
             # same project start can retry and so callers see why `eef_profile` was missed.
             return {}
@@ -1210,11 +1215,15 @@ async def _do_start_project_impl():
                 schema = tool.get('inputSchema')
                 if isinstance(schema, dict) and schema.get('x-declares-eef-profile'):
                     return True
-                ports = list(tool.get('topic_in') or []) + list(tool.get('topic_out') or [])
-                port_fmts = {
-                    str(p.get('format') or '') for p in ports if isinstance(p, dict)
+                in_fmts = {
+                    str(p.get('format') or '') for p in (tool.get('topic_in') or []) if isinstance(p, dict)
                 }
-                return bool(port_fmts & {'control/grasp', 'state/grasp'})
+                out_fmts = {
+                    str(p.get('format') or '') for p in (tool.get('topic_out') or []) if isinstance(p, dict)
+                }
+                # Only hand/gripper drivers consume `control/grasp` or publish `state/grasp`
+                # (avoid matching planners like `armnavi` whose ports are reversed).
+                return ('control/grasp' in in_fmts) or ('state/grasp' in out_fmts)
         return False
 
     async def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:

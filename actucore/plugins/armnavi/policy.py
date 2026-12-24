@@ -2142,6 +2142,9 @@ def step(
             else:
                 if live_tcp[2] < hover_tcp[2] - 0.03 and horiz_dist > 0.05:
                     lift_goal = (live_tcp[0], live_tcp[1], hover_tcp[2], *live_tcp[3:7])
+                    # Deliberately keep `check_obstacles=False` during the pure vertical
+                    # lift at current XY so residual depth points on the held object do not
+                    # deadlock lifting clear before horizontal transit obstacle avoidance runs.
                     return _drive_toward_goal(
                         state=state,
                         live_tcp=live_tcp,

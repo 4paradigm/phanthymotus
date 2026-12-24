@@ -775,7 +775,8 @@ class IKPlugin:
         ttl_cap = min(v for v in (max_cmd_ttl, watchdog_ms) if v > 0) if (max_cmd_ttl > 0 or watchdog_ms > 0) else 0
         # Apply the 150 ms cross-domain jitter floor consistently whether or not the
         # downstream driver declares `watchdog_ms` / `max_command_ttl_ms`, while still
-        # honouring any explicit downstream cap when declared.
+        # honouring any explicit downstream cap when declared (note: if a driver sets
+        # `watchdog_ms < 150`, `ttl_cap` takes precedence and the 150 ms floor does not hold).
         ttl_ms = max(ttl_ms, 150)
         if ttl_cap > 0:
             ttl_ms = min(ttl_cap, ttl_ms)
