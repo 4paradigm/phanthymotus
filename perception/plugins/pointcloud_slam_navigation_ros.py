@@ -71,12 +71,14 @@ def _smooth_planar_pose(pred_pose, meas_pose, *, alpha=0.35, max_xy_m=0.12,
 
 
 class SavedNavigationNode(Node):
-    def __init__(self, root, identity, places, project_stop, *, on_pose=None, on_status=None):
+    def __init__(self, root, identity, places, project_stop, *, on_pose=None, on_status=None,
+                 take_warm_localizer=None):
         super().__init__('pointcloud_slam_saved_navigation')
         self._root, self._identity, self._places = root, identity, places
         self._project_stop = project_stop
         self._on_pose = on_pose
         self._on_status = on_status
+        self._take_warm_localizer = take_warm_localizer
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._closed = False
@@ -734,13 +736,36 @@ class SavedNavigationNode(Node):
                                           origin=dict(x=grid['origin_x'], y=grid['origin_y'], yaw=0.),
                                           cells=packed)
                         self._publish_grid()
-                    native_loc = RtabmapNativeLocalizer(
-                        self, database, camera_info=getattr(self, '_camera', None),
-                        has_rgb=self._has_rgb_sub,
-                        on_localized=self._on_native_localized,
-                        on_info=self._on_native_info,
-                    )
-                    if native_loc.start(stop_event=self._stop_event):
+                    adopted = None
+                    if self._take_warm_localizer is not None:
+                        try:
+                            adopted = self._take_warm_localizer(
+                                database, has_rgb=self._has_rgb_sub, stop_event=self._stop_event,
+                            )
+                        except Exception as warm_err:
+                            log.warning('[saved_nav] failed to adopt pre-warmed localizer: %s', warm_err)
+                    if adopted is not None:
+                        native_loc = adopted
+                        native_loc.rebind(
+                            on_localized=self._on_native_localized,
+                            on_info=self._on_native_info,
+                            camera_info=getattr(self, '_camera', None),
+                        )
+                        started = native_loc.is_alive()
+                        if started:
+                            log.info('[saved_nav] adopted pre-warmed native RTAB-Map localizer for %s', database.name)
+                    else:
+                        native_loc = RtabmapNativeLocalizer(
+                            self, database, camera_info=getattr(self, '_camera', None),
+                            has_rgb=self._has_rgb_sub,
+                            on_localized=self._on_native_localized,
+                            on_info=self._on_native_info,
+                        )
+                        started = native_loc.start(stop_event=self._stop_event)
+                    if started:
+                        with self._condition:
+                            if not self._inactive() and self._anchor is None:
+                                self._pose_status('searching', 0, localizer_ready=True)
                         geo_box = [None]
 
                         def _load_geo_tracker(db=database, stop=self._stop_event, box=geo_box):

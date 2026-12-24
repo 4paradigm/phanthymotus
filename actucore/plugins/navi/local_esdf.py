@@ -174,7 +174,8 @@ class LocalEsdf:
         wall = self._sample_points([(x, sy) for x in (0.15, 0.45, 0.75)])
         return bool(float(wall.min()) < float(radius_m) + float(safety_margin_m) + 0.20)
 
-    def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08, *, prev_sign: int = 0) -> float | None:
+    def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08, *,
+                       prev_sign: int = 0, goal_yaw_rad: float | None = None) -> float | None:
         """Return +1.0 (left) or -1.0 (right) for the clearer side when front is blocked."""
         left_pts = [(x, y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
         right_pts = [(x, -y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
@@ -187,6 +188,13 @@ class LocalEsdf:
             return 1.0
         if prev_sign < 0 and right_clr >= min_req and left_clr - right_clr < 0.12:
             return -1.0
+        # When both sides are feasible, prefer turning toward the reference path
+        # (e.g. centering on a doorway instead of turning back into an open room).
+        if goal_yaw_rad is not None and abs(goal_yaw_rad) >= math.radians(8):
+            if goal_yaw_rad > 0.0 and left_clr >= min_req and right_clr - left_clr < 0.25:
+                return 1.0
+            if goal_yaw_rad < 0.0 and right_clr >= min_req and left_clr - right_clr < 0.25:
+                return -1.0
         return 1.0 if left_clr >= right_clr else -1.0
 
     def mppi_step(
@@ -226,7 +234,7 @@ class LocalEsdf:
             min_vx = vx_max
         min_req = float(radius_m + safety_margin_m)
         disc_offset = max(0.0, float(half_length_m) - float(radius_m)) if half_length_m is not None else 0.0
-        soft_margin = min_req + 0.25
+        soft_margin = min_req + 0.14
         # Scale rollout step so the horizon spans at least ~1.1 m at nominal speed
         # (prevents slow straight rollouts from stopping short of a 0.7-1.0 m obstacle).
         eff_dt = max(float(dt), min(0.22, 1.15 / (max(vx_max, 0.20) * H)))
@@ -293,14 +301,14 @@ class LocalEsdf:
         best_clear = float(np.max(min_clear[feasible]))
         eff_soft_margin = min(soft_margin, max(min_req + 0.06, best_clear))
         penetration = np.maximum(0.0, eff_soft_margin - esdf_vals)
-        obs_cost = 4.5 * np.mean(penetration * penetration, axis=1) + 1.8 * np.maximum(0.0, eff_soft_margin - min_clear)
+        obs_cost = 2.5 * np.mean(penetration * penetration, axis=1) + 1.0 * np.maximum(0.0, eff_soft_margin - min_clear)
         du_v = np.abs(vxs[:, 0] - prev_vx)
         du_w = np.abs(wzs[:, 0] - prev_wz)
         jitter = np.mean(np.abs(np.diff(wzs, axis=1)), axis=1)
         smooth_cost = 0.35 * du_v + 0.18 * du_w + 0.25 * jitter
         speed_cost = -0.55 * np.mean(vxs / max(vx_max, 1e-3), axis=1)
 
-        costs = -3.0 * progress + 0.45 * heading_err + obs_cost + smooth_cost + speed_cost
+        costs = -3.0 * progress + 0.85 * heading_err + obs_cost + smooth_cost + speed_cost
         costs = np.where(feasible, costs, np.inf)
 
         # 6. Softmax MPPI weighted average + bimodal collision guard.

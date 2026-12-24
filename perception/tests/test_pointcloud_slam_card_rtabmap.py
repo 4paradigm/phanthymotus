@@ -2416,3 +2416,56 @@ def test_stop_mapping_zero_copy_move_and_single_snapshot_rebuild(tmp_path, monke
     assert calls['artifacts_flags'] == [False]
     assert calls['reprocess'] == 0
     assert calls['rebuild'] == 1
+
+
+def test_load_map_prewarm_adoption_and_ready_timer_reset(tmp_path, monkeypatch):
+    from plugins import pointcloud_slam_plugin as plugin_mod
+
+    db_a = tmp_path / 'a.db'
+    db_b = tmp_path / 'b.db'
+    db_a.write_bytes(b'a')
+    db_b.write_bytes(b'b')
+
+    class _FakeLocalizer:
+        def __init__(self):
+            self.closed = False
+
+        def is_alive(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    plugin = plugin_mod.PointCloudSlamPlugin({}, executor=None)
+    warm_a = _FakeLocalizer()
+    with plugin._warm_lock:
+        plugin._warm_db = db_a.resolve()
+        plugin._warm_localizer = warm_a
+        plugin._warm_has_rgb = True
+        plugin._warm_done.set()
+
+    # Matching DB adopts warm localizer without closing it.
+    adopted = plugin._take_warm_localizer(db_a, has_rgb=True)
+    assert adopted is warm_a
+    assert not warm_a.closed
+
+    # Mismatched DB closes old standby localizer and returns None.
+    warm_a2 = _FakeLocalizer()
+    with plugin._warm_lock:
+        plugin._warm_db = db_a.resolve()
+        plugin._warm_localizer = warm_a2
+        plugin._warm_has_rgb = True
+        plugin._warm_done.set()
+    assert plugin._take_warm_localizer(db_b, has_rgb=True) is None
+    assert warm_a2.closed
+
+    # localizer_ready re-arms the load_map timeout cleanly.
+    completed = []
+    done = threading.Event()
+    monkeypatch.setattr(plugin_mod, '_complete_acp_action', lambda aid, st, res: (completed.append((aid, st, res)), done.set()))
+    monkeypatch.setattr(plugin_mod, '_LOAD_MAP_TIMEOUT_S', 0.08)
+    plugin._start_load_action('load_map-rearm', 'm1', '5f', 4)
+    plugin._on_navigation_status({'state': 'searching', 'localizer_ready': True})
+    assert plugin._load_action is not None and plugin._load_action['ready_armed'] is True
+    assert done.wait(timeout=1.0)
+    assert completed and completed[0][1] == 'failed' and completed[0][2]['state'] == 'timeout'

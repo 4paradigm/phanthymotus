@@ -1943,3 +1943,36 @@ def test_corridor_obstacle_near_ignores_open_side_walls_and_detects_lane_obstacl
     obs = np.vstack([walls, np.array([[0.80, 0.10], [0.80, 0.05], [0.85, 0.10]])])
     esdf.update(obs, now_s=1.1)
     assert esdf.corridor_obstacle_near(half_width_m=0.30, lookahead_m=1.05, margin_m=0.08) is True
+
+
+def test_mppi_threads_narrow_doorway_without_veering_into_room():
+    """A 1.1 m doorway centered ahead should keep MPPI driving straight through, not veering away."""
+    from plugins.navi.local_esdf import LocalEsdf
+
+    esdf = LocalEsdf()
+    # Wall at x=0.95 m with an open 1.1 m doorway in y in [-0.55, +0.55].
+    left_wall = np.column_stack([np.full(30, 0.95), np.linspace(0.56, 2.0, 30)])
+    right_wall = np.column_stack([np.full(30, 0.95), np.linspace(-2.0, -0.56, 30)])
+    esdf.update(np.vstack([left_wall, right_wall]), now_s=1.0)
+
+    cmd = esdf.mppi_step(
+        goal_dist_m=2.0, goal_yaw_rad=0.0,
+        vx_max=0.35, wz_max=0.65, floor_vx=0.10, floor_wz_moving=0.10,
+        radius_m=0.33, half_length_m=0.33, safety_margin_m=0.08,
+        prev_vx=0.25, prev_wz=0.0,
+    )
+    assert cmd is not None
+    vx, wz = cmd
+    assert vx >= 0.15
+    assert abs(wz) <= 0.20, f"expected straight doorway passage, got wz={wz:.3f}"
+
+
+def test_open_turn_sign_prefers_goal_side_when_both_sides_feasible():
+    from plugins.navi.local_esdf import LocalEsdf
+
+    esdf = LocalEsdf()
+    # Small obstacle right in front, both sides genuinely open (>= 0.38 m clearance), right slightly wider.
+    pts = np.array([[0.35, 0.0], [0.35, 1.15], [0.35, -1.25]])
+    esdf.update(pts, now_s=1.0)
+    assert esdf.open_turn_sign(0.30, 0.08, goal_yaw_rad=0.5) == 1.0
+    assert esdf.open_turn_sign(0.30, 0.08, goal_yaw_rad=-0.5) == -1.0

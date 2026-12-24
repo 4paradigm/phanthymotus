@@ -271,6 +271,10 @@ class NaviPlugin:
         self._depth_raw = None
         self._view_depth_map = None
         self._depth_bands = {}
+        self._depth_pending = None
+        self._depth_decode_event = threading.Event()
+        self._depth_decode_stop = threading.Event()
+        self._depth_decode_thread = None
         self._depth_ms = 0
         self._depth_source_ms = None
         self._depth_header_host_time = False
@@ -1733,7 +1737,7 @@ class NaviPlugin:
                       and self._config.wz_max > 0.):
                     turn_dir = route.local_esdf.open_turn_sign(
                         self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
-                        prev_sign=route.escape_turn_sign,
+                        prev_sign=route.escape_turn_sign, goal_yaw_rad=yaw_err,
                     )
                     if turn_dir is not None:
                         wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
@@ -1928,7 +1932,7 @@ class NaviPlugin:
             )
             if blocked_tick:
                 route.route_block_s += max(0.0, dt)
-                if route.route_block_s >= 4.5 and route.blocked_replans < 5 and not route.replanning:
+                if route.route_block_s >= 5.5 and route.blocked_replans < 5 and not route.replanning:
                     stamp_dist = 0.75
                     pts = decision.place_body_points
                     if pts is not None and len(pts) > 0:
@@ -1952,21 +1956,25 @@ class NaviPlugin:
                         ux, uy = math.cos(yaw), math.sin(yaw)
                     bx = x + stamp_dist * ux
                     by = y + stamp_dist * uy
+                    zone_radius = max(
+                        0.42,
+                        self._config.half_width_m + max(0.08, self._config.clearance_margin_m),
+                    )
                     duplicate = any(
-                        math.hypot(bx - zx, by - zy) < 0.60
+                        math.hypot(bx - zx, by - zy) < max(0.45, zone_radius)
                         for zx, zy, _ in route.blocked_zones
                     )
                     if not duplicate:
-                        route.blocked_zones.append((bx, by, 0.85))
+                        route.blocked_zones.append((bx, by, zone_radius))
                         if len(route.blocked_zones) > 12:
                             route.blocked_zones.pop(0)
                     route.blocked_replans += 1
                     route.route_block_s = 0.0
                     route.route_block_anchor = None
                     log.info(
-                        "navi: passage blocked for >=4.5s near (%.2f, %.2f); "
+                        "navi: passage blocked for >=5.5s near (%.2f, %.2f) (r=%.2fm); "
                         "stamping blocked zone #%d and replanning alternate route",
-                        bx, by, len(route.blocked_zones),
+                        bx, by, zone_radius, len(route.blocked_zones),
                     )
                     route.replanning = True
                     route.recovery = "planning"
@@ -2214,6 +2222,13 @@ class NaviPlugin:
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
         self._view_queue = None
+        self._depth_decode_stop.set()
+        self._depth_decode_event.set()
+        dthread, self._depth_decode_thread = self._depth_decode_thread, None
+        if dthread is not None and dthread.is_alive():
+            dthread.join(timeout=2.0)
+        with self._obs_lock:
+            self._depth_pending = None
 
     def _config_action(self, args: dict):
         changed = {}
@@ -3091,8 +3106,52 @@ class NaviPlugin:
                         _, rec_ms, fid = self._depth_frames[paired_ns]
                         self._depth_frames[paired_ns] = (decoded, rec_ms, fid)
 
+    def _depth_decode_worker(self):
+        """Decode compressed depth frames off the 10 Hz `_tick()` timer thread."""
+        while not self._depth_decode_stop.is_set():
+            self._depth_decode_event.wait(timeout=0.5)
+            self._depth_decode_event.clear()
+            if self._depth_decode_stop.is_set():
+                break
+            with self._obs_lock:
+                pending = self._depth_pending
+                self._depth_pending = None
+            if pending is None:
+                continue
+            data, received_ms, source_ms, source_ns, capture_ms, frame_id, node = pending
+            try:
+                decoded = depth_mod.decode(data)
+                bands = depth_mod.nearest_by_band(decoded)
+            except depth_mod.DepthError as error:
+                with self._lock:
+                    self._last_error = f"深度图解码失败：{error}"
+                continue
+            paired_received = None
+            with self._obs_lock:
+                if node is not None and node is not self._node:
+                    continue
+                if (source_ms is not None and self._depth_source_ms is not None
+                        and source_ms <= self._depth_source_ms):
+                    continue
+                self._depth_map = decoded
+                self._view_depth_map = decoded
+                self._depth_bands = bands
+                self._depth_raw = None
+                self._depth_ms = received_ms
+                self._depth_source_ms = source_ms
+                self._depth_source_ns = source_ns
+                self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+                self._depth_frame_id = frame_id
+                if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                    self._depth_frames[source_ns] = (decoded, received_ms, frame_id)
+                    if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                        self._depth_frames.pop(next(iter(self._depth_frames)))
+                    paired_received = self._pair_depth(source_ns)
+            if paired_received is not None:
+                self._resume_on_depth_pair(paired_received)
+
     def _on_depth_map(self, message, *, node=None):
-        """Store compressed depth bytes in the ROS callback; decode lazily on tick."""
+        """Store compressed depth bytes in the ROS callback; decode asynchronously when worker is live."""
         received_ms = int(time.time() * 1000)
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
@@ -3106,6 +3165,18 @@ class NaviPlugin:
             capture_ms = ns / 1e6
             if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
                 source_ms, source_ns = ns // 10**6, ns
+        frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+        worker = self._depth_decode_thread
+        if worker is not None and worker.is_alive():
+            with self._obs_lock:
+                if node is not None and node is not self._node:
+                    return
+                if (source_ms is not None and self._depth_source_ms is not None
+                        and source_ms <= self._depth_source_ms):
+                    return
+                self._depth_pending = (data, received_ms, source_ms, source_ns, capture_ms, frame_id, node)
+            self._depth_decode_event.set()
+            return
         with self._obs_lock:
             if node is not None and node is not self._node:
                 return
@@ -3119,7 +3190,7 @@ class NaviPlugin:
             self._depth_source_ms = source_ms
             self._depth_source_ns = source_ns
             self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
-            self._depth_frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+            self._depth_frame_id = frame_id
             if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
                 self._depth_frames[source_ns] = (data, received_ms, self._depth_frame_id)
                 if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
@@ -3139,6 +3210,12 @@ class NaviPlugin:
             self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
         self._head_publisher = node.create_publisher(String, self._head_topic, 10)
+        self._depth_decode_stop = threading.Event()
+        self._depth_decode_event.clear()
+        self._depth_decode_thread = threading.Thread(
+            target=self._depth_decode_worker, daemon=True, name="navi_depth_decode",
+        )
+        self._depth_decode_thread.start()
         if self._view_hz > 0:
             self._view_failed = False
             self._view_publisher = node.create_publisher(

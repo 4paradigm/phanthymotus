@@ -255,6 +255,39 @@ class RtabmapNativeLocalizer:
         self._on_localized = on_localized
         self._on_info = on_info
         self._executable = executable
+
+    def rebind(self, *, on_localized=None, on_info=None, camera_info: dict | None = None):
+        """Attach a pre-warmed localizer to a new navigation session."""
+        with self._lock:
+            self._on_localized = on_localized
+            self._on_info = on_info
+            self._submitted.clear()
+            self._confirmed_stamps.clear()
+            self._pending_poses.clear()
+            self._locked = False
+            self._last_send_mono = 0.0
+            self._last_hit_mono = 0.0
+            if isinstance(camera_info, dict):
+                K_raw = camera_info.get('K')
+                w_raw = camera_info.get('width')
+                h_raw = camera_info.get('height')
+                if K_raw is not None and w_raw and h_raw:
+                    try:
+                        K_arr = np.asarray(K_raw, dtype=float).reshape(3, 3)
+                        if np.isfinite(K_arr).all() and K_arr[0, 0] > 0 and K_arr[1, 1] > 0:
+                            self._K = K_arr
+                            self._width = int(w_raw)
+                            self._height = int(h_raw)
+                    except Exception:
+                        pass
+                cfd = camera_info.get('color_from_depth')
+                if cfd is not None:
+                    try:
+                        arr = np.asarray(cfd, dtype=float).reshape(4, 4)
+                        if np.isfinite(arr).all():
+                            self._color_from_depth = arr
+                    except Exception:
+                        pass
         self._namespace = '/pointcloud_slam_loc_' + uuid.uuid4().hex[:8]
         self._frame_base = self._namespace.lstrip('/') + '/base'
         self._frame_odom = self._namespace.lstrip('/') + '/odom'

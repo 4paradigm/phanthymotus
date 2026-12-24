@@ -156,6 +156,14 @@ class PointCloudSlamPlugin:
         self._operation_lock = threading.Lock()
         self._load_action_lock = threading.Lock()
         self._save_lock = threading.Lock()
+        self._warm_lock = threading.Lock()
+        self._warm_localizer = None
+        self._warm_db = None
+        self._warm_has_rgb = True
+        self._warm_stop = threading.Event()
+        self._warm_done = threading.Event()
+        self._warm_done.set()
+        self._warm_thread = None
         self._worker = None
         self._operation = {}
 
@@ -176,7 +184,7 @@ class PointCloudSlamPlugin:
             **{key: {'type': 'string'} for key in ('map_id', 'map_name', 'request_id', 'tag_name')},
             'background': {'type': 'boolean'}, 'revision': {'type': 'integer'}}, 'required': ['action'],
             'x-action-params': {k: {'params': params} for k, params in _ACTIONS.items()},
-            'x-completion': {'actions': ['load_map'], 'timeout': 30},
+            'x-completion': {'actions': ['load_map'], 'timeout': 60},
             'x-slam-input-contract': 'motus.slam_input/1',
             'x-action-lifecycle': {'schema': 'motus.action-lifecycle/1', 'actions': {
                 'delete_map': {'confirm': '删除地图及其全部版本？'}}}}
@@ -203,6 +211,7 @@ class PointCloudSlamPlugin:
                 dispose_node(self._executor, node, label=self.PREFIX)
                 raise
             self._status_node, self._status_publisher = node, publisher
+        self._schedule_prewarm()
 
     def _publish_status(self):
         from std_msgs.msg import String
@@ -325,6 +334,7 @@ class PointCloudSlamPlugin:
 
     def _start_load_action(self, action_id: str, map_id: str, map_name: str, revision: int):
         timeout_s = float(self._config.get('load_map_timeout_s', _LOAD_MAP_TIMEOUT_S))
+        startup_guard_s = timeout_s + min(30.0, timeout_s * 1.2)
 
         def _on_timeout():
             self._finish_load_action('failed', {
@@ -336,13 +346,15 @@ class PointCloudSlamPlugin:
                            'move or rotate the robot to disambiguate views'),
             }, expected_action_id=action_id)
 
-        timer = threading.Timer(timeout_s, _on_timeout)
+        timer = threading.Timer(startup_guard_s, _on_timeout)
         timer.daemon = True
         with self._load_action_lock:
             previous = self._load_action
             self._load_action = {
                 'action_id': action_id, 'map_id': map_id,
-                'map_name': map_name, 'revision': revision, 'timer': timer,
+                'map_name': map_name, 'revision': revision,
+                'timer': timer, 'timeout_s': timeout_s,
+                'on_timeout': _on_timeout, 'ready_armed': False,
             }
         if previous is not None and previous.get('timer') is not None:
             previous['timer'].cancel()
@@ -351,6 +363,16 @@ class PointCloudSlamPlugin:
     def _on_navigation_status(self, nav_status: dict):
         with self._load_action_lock:
             pending = self._load_action
+            if (pending is not None and nav_status.get('localizer_ready')
+                    and not pending.get('ready_armed')):
+                pending['ready_armed'] = True
+                old_timer = pending.get('timer')
+                new_timer = threading.Timer(pending['timeout_s'], pending['on_timeout'])
+                new_timer.daemon = True
+                pending['timer'] = new_timer
+                new_timer.start()
+                if old_timer is not None:
+                    old_timer.cancel()
         if pending is None:
             return
         state = nav_status.get('state')
@@ -371,6 +393,148 @@ class PointCloudSlamPlugin:
                 'reason': nav_status['reason'],
             })
 
+    def _resolve_latest_prewarm_database(self):
+        """Pick the most recently updated saved map's primary navigation database."""
+        try:
+            from . import pointcloud_slam_library as library
+            entries = library.map_entries(_ARCHIVE_DIR)
+            if not entries:
+                return None
+            # Prefer the most recently modified revision file across saved maps.
+            best = None
+            best_mtime = -1.0
+            for entry in entries:
+                map_id = entry['id']
+                rev = entry['revision']
+                rev_file = Path(_ARCHIVE_DIR) / 'maps' / map_id / f'{rev}.json'
+                if not rev_file.is_file():
+                    continue
+                mtime = rev_file.stat().st_mtime
+                if mtime >= best_mtime:
+                    best_mtime = mtime
+                    best = (map_id, rev, rev_file)
+            if best is None:
+                return None
+            map_id, rev, rev_file = best
+            data = json.loads(rev_file.read_text(encoding='utf-8'))
+            segments = data.get('segments') or []
+            if not segments:
+                return None
+            # Match SavedMapView's default: first segment with a valid snapshot/database,
+            # or the largest segment.
+            seg = max(segments, key=lambda s: int(s.get('point_count') or 0))
+            return library.navigation_database(_ARCHIVE_DIR, map_id, rev, seg['segment_id'])
+        except Exception:
+            return None
+
+    def _schedule_prewarm(self, database_path=None):
+        """Start a background warm-standby C++ RTAB-Map localizer for instant load_map."""
+        if not self._config.get('prewarm_localizer', True):
+            return
+        try:
+            from .pointcloud_slam_navigation import SavedMapNavigation
+            from .pointcloud_slam_rtabmap_loc import RtabmapNativeLocalizer, native_localization_available
+        except Exception:
+            return
+        if not (native_localization_available() and getattr(SavedMapNavigation, '_supports_subprocess', False)):
+            return
+        db = Path(database_path).resolve() if database_path is not None else self._resolve_latest_prewarm_database()
+        if db is None or not db.is_file():
+            return
+        db = db.resolve()
+        with self._warm_lock:
+            if self._warm_db == db and (
+                (self._warm_localizer is not None and self._warm_localizer.is_alive())
+                or not self._warm_done.is_set()
+            ):
+                return
+            old_loc = self._warm_localizer
+            self._warm_localizer = None
+            self._warm_stop.set()
+            stop_ev = threading.Event()
+            done_ev = threading.Event()
+            self._warm_stop = stop_ev
+            self._warm_done = done_ev
+            self._warm_db = db
+            self._warm_has_rgb = True
+
+        if old_loc is not None:
+            try:
+                old_loc.close()
+            except Exception:
+                pass
+
+        def _worker():
+            loc = None
+            try:
+                loc = RtabmapNativeLocalizer(None, db, has_rgb=True)
+                ok = loc.start(stop_event=stop_ev)
+                if not ok or stop_ev.is_set():
+                    loc.close()
+                    return
+                adopted_or_kept = False
+                with self._warm_lock:
+                    if not stop_ev.is_set() and self._warm_db == db:
+                        self._warm_localizer = loc
+                        adopted_or_kept = True
+                if not adopted_or_kept:
+                    loc.close()
+                else:
+                    log.info('[pointcloud_slam] pre-warmed native RTAB-Map localizer for %s', db.name)
+            except Exception as exc:
+                log.debug('[pointcloud_slam] pre-warm localizer skipped: %s', exc)
+                if loc is not None:
+                    try:
+                        loc.close()
+                    except Exception:
+                        pass
+            finally:
+                done_ev.set()
+
+        self._warm_thread = threading.Thread(target=_worker, name='rtabmap_loc_prewarm', daemon=True)
+        self._warm_thread.start()
+
+    def _take_warm_localizer(self, database, *, has_rgb: bool = True, stop_event=None):
+        """Adopt a matching pre-warmed localizer (waiting if still warming), or close mismatched."""
+        target = Path(database).resolve()
+        with self._warm_lock:
+            if self._warm_db != target or bool(self._warm_has_rgb) != bool(has_rgb):
+                # Mismatched map or mode: release standby so we don't keep two DBs in RAM.
+                self._warm_stop.set()
+                old_loc, self._warm_localizer = self._warm_localizer, None
+                self._warm_db = None
+                done_ev = None
+            else:
+                done_ev = self._warm_done
+                old_loc = None
+        if old_loc is not None:
+            try:
+                old_loc.close()
+            except Exception:
+                pass
+        if done_ev is None:
+            return None
+        while not done_ev.wait(timeout=0.15):
+            if stop_event is not None and stop_event.is_set():
+                return None
+        with self._warm_lock:
+            if self._warm_db == target and self._warm_localizer is not None:
+                loc, self._warm_localizer = self._warm_localizer, None
+                self._warm_db = None
+                return loc if loc.is_alive() else None
+        return None
+
+    def _close_warm_localizer(self):
+        with self._warm_lock:
+            self._warm_stop.set()
+            loc, self._warm_localizer = self._warm_localizer, None
+            self._warm_db = None
+        if loc is not None:
+            try:
+                loc.close()
+            except Exception:
+                pass
+
     def _close_navigation(self):
         self._finish_load_action('cancelled', {'state': 'cancelled'})
         node, self._navigation = self._navigation, None
@@ -384,7 +548,8 @@ class PointCloudSlamPlugin:
         stop = self._capture_stop if self._project_inputs else threading.Event()
         node = SavedNavigationNode(_ARCHIVE_DIR, identity, places, stop,
                                    on_pose=self._view.set_live_pose if self._view else None,
-                                   on_status=self._on_navigation_status)
+                                   on_status=self._on_navigation_status,
+                                   take_warm_localizer=self._take_warm_localizer)
         try:
             if self._project_inputs:
                 node.bind(self._topics, self._settings(), self._resolved_inputs,
@@ -746,6 +911,7 @@ class PointCloudSlamPlugin:
             return self._open_mapping(args, resume=resume, handoff=handoff)
 
     def _open_mapping(self, args, *, resume, handoff):
+        self._close_warm_localizer()
         from .pointcloud_slam_library import entry_by_name, map_entries, validate_map_name
         entries = map_entries(_ARCHIVE_DIR)
         entry = entry_by_name(entries, args['map_name']) if resume else None
@@ -1029,6 +1195,8 @@ class PointCloudSlamPlugin:
                 with self._lock:
                     self._pending = self._session_dir = self._map_name = self._save_request = None
                     self._last_stop = result
+                if result.get('state') == 'saved' and not self._project_stopping and not self._blocking_stops:
+                    self._schedule_prewarm()
             except NativeWriterExited as error:
                 # All segment writers have stopped. Preserve their files for
                 # recovery and release the ROS node for the next project.
@@ -1099,6 +1267,7 @@ class PointCloudSlamPlugin:
             return self._stop_ack()
 
     def stop(self):
+        self._close_warm_localizer()
         with self._operation_lock:
             self._blocking_stops += 1
             self._capture_stop.set()
@@ -1256,6 +1425,7 @@ class PointCloudSlamPlugin:
             return {'state': 'renamed', 'map_id': map_id, 'map_name': entry['name'],
                     'topic_out': self._outputs()}
         if action == 'delete_map':
+            self._close_warm_localizer()
             map_id = library.delete_map(_ARCHIVE_DIR, args['map_name'])
             if self._view_id and self._view_id[0] == map_id:
                 self._close_view()
