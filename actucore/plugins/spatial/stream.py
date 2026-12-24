@@ -474,7 +474,7 @@ class MotionEngine:
                                 else:
                                     self._loop_count += 1
                                     if self._traj.repeat == -1 or self._loop_count < self._traj.repeat:
-                                        self._seg_idx = 0
+                                        self._seg_idx = max(0, min(len(self._traj.segments) - 1, int(self._traj.loop_start_seg)))
                                     else:
                                         act_id = self._active_action_id
                                         self._active_action_id = None

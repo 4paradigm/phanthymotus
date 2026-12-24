@@ -607,12 +607,17 @@ class WholeBodyQPSolver:
             return best
 
         q_mid = q0.copy()
+        q_zero = q0.copy()
         for i in allowed:
             if self.tree.act_types[i] != "continuous":
                 q_mid[i] = 0.5 * (self.tree.act_lower[i] + self.tree.act_upper[i])
+                q_zero[i] = np.clip(0.0, self.tree.act_lower[i], self.tree.act_upper[i])
+            else:
+                q_zero[i] = 0.0
 
         rng = np.random.default_rng(7)
         escape_seeds: list[np.ndarray] = [
+            q_zero,
             q0 + 0.15 * (q_mid - q0),
             q0 + 0.35 * (q_mid - q0),
         ]

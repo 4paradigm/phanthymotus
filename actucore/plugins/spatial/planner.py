@@ -62,6 +62,7 @@ class PlannedTrajectory:
     recruited_shared_torso: bool = False
     repeat: int = 1
     ping_pong: bool = False
+    loop_start_seg: int = 0
     meta: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -224,26 +225,67 @@ class TrajectoryPlanner:
 
         v_max = np.maximum(self.tree.act_max_vel * speed, 1e-3)
         a_max = np.maximum(2.0 * v_max, 1e-2)
-        # 5th-order S-curve: peak velocity = 1.875 * |dq| / T, peak accel = 5.7735 * |dq| / T^2
-        seg_durations: list[float] = []
-        for i in range(len(knots) - 1):
+        # Parameterize interior knots by velocity-normalized arc time (never sum per-knot sqrt(dq),
+        # which inflates multi-knot duration by sqrt(N)); apply the 5th-order S-curve accel/decel once
+        # over the whole segment and interpolate with C1-continuous monotone cubic Hermite (PCHIP)
+        # tangents so interior knots have zero velocity/acceleration discontinuities and zero overshoot.
+        m = len(knots)
+        seg_dt: list[float] = []
+        dq_total = np.zeros(self.tree.dof, dtype=float)
+        for i in range(m - 1):
             dq = np.abs(knots[i + 1] - knots[i])
-            t_vel = float(np.max(1.875 * dq / v_max))
-            t_acc = float(np.max(np.sqrt(5.7735 * dq / a_max)))
-            seg_durations.append(max(t_vel, t_acc, 1.0 / self.control_hz))
+            dq_total += dq
+            seg_dt.append(max(float(np.max(dq / v_max)), 1e-4))
 
-        total_dur = sum(seg_durations)
+        raw_vel_dur = sum(seg_dt)
+        t_vel = 1.875 * raw_vel_dur
+        t_acc = float(np.max(np.sqrt(5.7735 * dq_total / a_max)))
+        total_dur = max(t_vel, t_acc, 1.0 / self.control_hz)
+
+        # Normalized knot parameter s_k in [0, 1]
+        s_knots = np.zeros(m, dtype=float)
+        acc = 0.0
+        for i, dt_i in enumerate(seg_dt):
+            acc += dt_i
+            s_knots[i + 1] = acc / raw_vel_dur if raw_vel_dur > 0.0 else float(i + 1) / max(1, m - 1)
+        s_knots[-1] = 1.0
+
+        # Monotone-preserving PCHIP tangents dq/ds at each knot (zero at endpoints, C1 interior)
+        h = np.maximum(np.diff(s_knots), 1e-9)
+        slopes = np.array([(knots[i + 1] - knots[i]) / h[i] for i in range(m - 1)], dtype=float)
+        tangents = np.zeros((m, self.tree.dof), dtype=float)
+        for i in range(1, m - 1):
+            s0 = slopes[i - 1]
+            s1 = slopes[i]
+            same_sign = (s0 * s1) > 0.0
+            w0 = 2.0 * h[i] + h[i - 1]
+            w1 = h[i] + 2.0 * h[i - 1]
+            denom = w0 * s1 + w1 * s0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                harm = np.where(np.abs(denom) > 1e-12, (w0 + w1) * s0 * s1 / denom, 0.0)
+            tangents[i] = np.where(same_sign, harm, 0.0)
+
         n_steps = max(2, int(math.ceil(total_dur * self.control_hz)))
-        cum_t = np.cumsum([0.0] + seg_durations)
         samples = np.zeros((n_steps, self.tree.dof), dtype=float)
-
         for k in range(n_steps):
             u = k / float(n_steps - 1)
-            t_curved = _min_jerk(u) * total_dur
-            seg_idx = int(np.searchsorted(cum_t, t_curved, side="right")) - 1
-            seg_idx = max(0, min(len(seg_durations) - 1, seg_idx))
-            local_u = (t_curved - cum_t[seg_idx]) / max(seg_durations[seg_idx], 1e-9)
-            samples[k] = (1.0 - local_u) * knots[seg_idx] + local_u * knots[seg_idx + 1]
+            s_curved = _min_jerk(u)
+            seg_idx = int(np.searchsorted(s_knots, s_curved, side="right")) - 1
+            seg_idx = max(0, min(m - 2, seg_idx))
+            hi = h[seg_idx]
+            tau = max(0.0, min(1.0, (s_curved - s_knots[seg_idx]) / hi))
+            t2 = tau * tau
+            t3 = t2 * tau
+            h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+            h10 = t3 - 2.0 * t2 + tau
+            h01 = -2.0 * t3 + 3.0 * t2
+            h11 = t3 - t2
+            samples[k] = (
+                h00 * knots[seg_idx]
+                + h10 * hi * tangents[seg_idx]
+                + h01 * knots[seg_idx + 1]
+                + h11 * hi * tangents[seg_idx + 1]
+            )
         return samples, total_dur
 
     def _suggest_base_pose(self, p_cur: np.ndarray, p_des: np.ndarray) -> list[float]:
@@ -811,6 +853,27 @@ class TrajectoryPlanner:
 
         if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
             raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
+
+        # Ensure C0-continuous loop wrap when repeat != 1 and not ping_pong:
+        # 1) If seg[0] is an approach from the initial pose and seg[-1] already closes back
+        #    onto seg[1][0] (the end of seg[0]), loop from segment 1 instead of jumping back to seg[0][0].
+        # 2) Otherwise, if seg[-1][-1] != seg[loop_start_seg][0], append a smooth closing segment.
+        loop_start_seg = 0
+        if int(repeat) != 1 and not ping_pong and segments:
+            q_end = segments[-1].waypoints[-1]
+            d_full = float(np.max(np.abs(q_end - segments[0].waypoints[0])))
+            if len(segments) >= 2:
+                d_after_entry = float(np.max(np.abs(q_end - segments[1].waypoints[0])))
+                if d_after_entry < 0.08 and d_full > 0.08:
+                    loop_start_seg = 1
+            q_loop_start = segments[loop_start_seg].waypoints[0]
+            if float(np.max(np.abs(q_end - q_loop_start))) > 0.03:
+                close_samples, close_dur = self._time_sync_joint_path([q_end.copy(), q_loop_start.copy()], speed=speed)
+                close_clear = self._check_path_collision(close_samples, q_obs)
+                segments.append(TrajectorySegment(waypoints=close_samples, label="loop_close"))
+                total_dur += close_dur
+                min_clear = min(min_clear, close_clear)
+
         return PlannedTrajectory(
             segments=segments,
             duration_s=total_dur,
@@ -818,6 +881,7 @@ class TrajectoryPlanner:
             recruited_shared_torso=any_torso,
             repeat=int(repeat),
             ping_pong=bool(ping_pong),
+            loop_start_seg=loop_start_seg,
         )
 
     def _plan_single_step(
@@ -954,6 +1018,7 @@ class TrajectoryPlanner:
         tasks: list[TaskTarget] = []
         starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         goals: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+        arc_specs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, np.ndarray]] = {}
         joint_interp: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         pose_parts: list[str] = []
 
@@ -971,6 +1036,32 @@ class TrajectoryPlanner:
                 goals[pname] = (p_des, p_mask, R_des)
                 pose_parts.append(pname)
                 tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+            elif stype == "arc":
+                p0, R0 = self.tree.part_pose(pname, fk0)
+                arc_obj = sub.get("arc") if isinstance(sub.get("arc"), dict) else sub
+                raw_c = arc_obj.get("center")
+                if raw_c is None:
+                    raise PlanError("missing_target", f"parallel arc for {pname!r} requires center")
+                c_b, _, _ = self.frames.transform_pose_to_base(str(sub.get("frame", "base")), raw_c, None, current_pos=p0, current_R=R0)
+                radius = float(arc_obj.get("radius", arc_obj.get("radius_m", 0.0)))
+                if radius <= 1e-4:
+                    raise PlanError("invalid_radius", f"parallel arc radius must be > 0 (got {radius})")
+                plane = str(arc_obj.get("plane", sub.get("plane", "xy"))).lower()
+                if plane == "xy":
+                    u_ax, v_ax, n_ax = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+                elif plane == "xz":
+                    u_ax, v_ax, n_ax = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])
+                else:
+                    u_ax, v_ax, n_ax = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0])
+                rel0 = p0 - c_b
+                theta0 = math.atan2(float(np.dot(rel0, v_ax)), float(np.dot(rel0, u_ax)))
+                ang_rad = math.radians(float(arc_obj.get("angle_deg", sub.get("angle_deg", 360.0))))
+                pitch_m = float(arc_obj.get("pitch_m", sub.get("pitch_m", 0.0)))
+                p_end = c_b + radius * (math.cos(theta0 + ang_rad) * u_ax + math.sin(theta0 + ang_rad) * v_ax) + pitch_m * n_ax
+                arc_specs[pname] = (c_b, u_ax, v_ax, radius, theta0, ang_rad, pitch_m * n_ax)
+                starts[pname] = (p0, R0)
+                pose_parts.append(pname)
+                tasks.append(TaskTarget(part=pname, mode="pose", position=p_end))
             elif stype == "movej":
                 # Validate & resolve joint target via plan_movej so limits/names match identically
                 jplan = self.plan_movej(
@@ -1008,16 +1099,23 @@ class TrajectoryPlanner:
             rel_R = R_b0.T @ R_a0
             lock_pair = (pa, pb, rel_p, rel_R)
 
-        # Interpolate synchronously so bimanual relative pose holds throughout the entire path
-        n_steps = 12
+        # Interpolate synchronously so bimanual relative pose / arcs hold throughout the path
+        n_steps = 16 if arc_specs else 12
         knots = [q_cur.copy()]
         q_iter = q_cur.copy()
         any_torso = False
+        cartesian_ok = True
+        fail_msg = ""
         for s in range(1, n_steps + 1):
             a = s / float(n_steps)
             step_tasks: list[TaskTarget] = []
             for t in tasks:
-                if t.mode == "pose" and t.part in starts:
+                if t.mode == "pose" and t.part in arc_specs:
+                    c_b, u_ax, v_ax, radius, theta0, ang_rad, pitch_vec = arc_specs[t.part]
+                    th = theta0 + a * ang_rad
+                    p_mid = c_b + radius * (math.cos(th) * u_ax + math.sin(th) * v_ax) + a * pitch_vec
+                    step_tasks.append(TaskTarget(part=t.part, mode="pose", position=p_mid))
+                elif t.mode == "pose" and t.part in starts:
                     p0, R0 = starts[t.part]
                     p_des, p_mask, R_des = goals[t.part]
                     p_mid = (1.0 - a) * p0 + a * p_des
@@ -1029,17 +1127,39 @@ class TrajectoryPlanner:
                 else:
                     step_tasks.append(t)
             sr = self.solver.solve_ik(
-                q_iter, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=60, lock_relative_pair=lock_pair, restarts=0
+                q_iter,
+                step_tasks,
+                q_obs=q_obs,
+                allow_shared_ancestors=False,
+                max_iters=60,
+                pos_tol_m=0.010,
+                lock_relative_pair=lock_pair,
+                restarts=0,
             )
-            tol_ok = sr.converged or (s < n_steps and sr.max_pos_err_m < 0.012 and sr.max_rot_err_rad < 0.06)
+            tol_ok = sr.converged or (s < n_steps and sr.max_pos_err_m < 0.015 and sr.max_rot_err_rad < 0.08)
             if not tol_ok:
-                raise PlanError(
-                    "parallel_ik_failed",
-                    f"coupled parallel step failed at {s}/{n_steps} (pos_err={sr.max_pos_err_m:.4f} m, rot_err={sr.max_rot_err_rad:.3f} rad)",
-                )
+                cartesian_ok = False
+                fail_msg = f"coupled parallel step failed at {s}/{n_steps} (pos_err={sr.max_pos_err_m:.4f} m, rot_err={sr.max_rot_err_rad:.3f} rad)"
+                break
             q_iter = sr.q_next
             any_torso = any_torso or sr.recruited_shared_torso
             knots.append(q_iter.copy())
+
+        if not cartesian_ok:
+            # When relative pose is not locked and no arc is requested, fall back to coupled joint-space
+            # interpolation (matching single-arm plan_move auto fallback, e.g. lifting from straight-arm zero).
+            if lock_relative_pose or arc_specs:
+                raise PlanError("parallel_ik_failed", fail_msg)
+            sr_goal = self.solver.solve_ik(
+                q_cur, tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=80, pos_tol_m=0.010, restarts=2
+            )
+            if not sr_goal.converged:
+                raise PlanError(
+                    "parallel_ik_failed",
+                    f"{fail_msg}; joint-space fallback also unreachable (pos_err={sr_goal.max_pos_err_m:.4f} m, rot_err={sr_goal.max_rot_err_rad:.3f} rad)",
+                )
+            knots = [q_cur.copy(), sr_goal.q_next]
+            any_torso = sr_goal.recruited_shared_torso
 
         samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
         min_clear = self._check_path_collision(samples, q_obs)

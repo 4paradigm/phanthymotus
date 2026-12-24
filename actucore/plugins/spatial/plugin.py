@@ -905,8 +905,13 @@ class SpatialActionSequencePlugin:
 
     def _control_loop(self) -> None:
         period = 1.0 / max(10.0, self._control_hz)
+        next_t = time.monotonic() + period
         try:
-            while not self._stop_ev.wait(period):
+            while not self._stop_ev.wait(max(0.0, next_t - time.monotonic())):
+                now_t = time.monotonic()
+                next_t += period
+                if next_t < now_t:
+                    next_t = now_t + period
                 try:
                     with self._lock:
                         engine = self._engine
