@@ -188,6 +188,21 @@ class TargetTracker3D:
         if prev.height_above_table_m is not None and geom.height_above_table_m is not None:
             hat = float((1.0 - a) * prev.height_above_table_m + a * geom.height_above_table_m)
 
+        b_min = geom.bounds_min_base
+        if prev.bounds_min_base is not None and geom.bounds_min_base is not None:
+            b_min = (
+                float((1.0 - a) * prev.bounds_min_base[0] + a * geom.bounds_min_base[0]),
+                float((1.0 - a) * prev.bounds_min_base[1] + a * geom.bounds_min_base[1]),
+                float((1.0 - a) * prev.bounds_min_base[2] + a * geom.bounds_min_base[2]),
+            )
+        b_max = geom.bounds_max_base
+        if prev.bounds_max_base is not None and geom.bounds_max_base is not None:
+            b_max = (
+                float((1.0 - a) * prev.bounds_max_base[0] + a * geom.bounds_max_base[0]),
+                float((1.0 - a) * prev.bounds_max_base[1] + a * geom.bounds_max_base[1]),
+                float((1.0 - a) * prev.bounds_max_base[2] + a * geom.bounds_max_base[2]),
+            )
+
         self.geometry_3d = ObjectGeometry3D(
             major_axis_base=(float(blended[0]), float(blended[1]), float(blended[2])),
             verticality=abs(float(blended[2])),
@@ -196,6 +211,8 @@ class TargetTracker3D:
             closing_axis_base=closing,
             height_above_table_m=hat,
             point_count=geom.point_count,
+            bounds_min_base=b_min,
+            bounds_max_base=b_max,
         )
 
     def seed_confirmed(self, position_base: np.ndarray, extent_m: tuple[float, float] | None = None) -> None:

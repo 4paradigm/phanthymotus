@@ -1527,6 +1527,166 @@ def test_pre_lift_fingertip_exit_guard_and_horizontal_insert_with_22mm_tolerance
     assert dec_arr is not None and dec_arr.status == policy_mod.ARRIVED
 
 
+def test_edge_aware_front_pullback_and_finger_side_clearance():
+    """Verify generic 3D foreground bounds keep fingertips clear of both front wall
+    (during `approach`) and outer side corner (for wide/square objects on both arms),
+    while leaving narrow objects and symmetric parallel grippers unshifted."""
+    from plugins.armnavi import depth as depth_mod, geometry as geom_mod, policy as policy_mod, profile as profile_mod
+
+    prof_l = profile_mod.parse_profile({
+        "name": "hand_l",
+        "tcp_offset": [0.058, 0.0, -0.125, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.17,
+        "standoff_m": 0.12,
+        "finger_length_m": 0.075,
+        "envelope_radius_m": 0.045,
+    })
+    prof_r = profile_mod.parse_profile({
+        "name": "hand_r",
+        "tcp_offset": [0.058, 0.0, -0.125, 1.0, 0.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.17,
+        "standoff_m": 0.12,
+        "finger_length_m": 0.075,
+        "envelope_radius_m": 0.045,
+    })
+    prof_sym = profile_mod.parse_profile({
+        "name": "sym_gripper",
+        "tcp_offset": [0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 1.0],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.0,
+        "standoff_m": 0.12,
+        "finger_length_m": 0.04,
+        "envelope_radius_m": 0.03,
+    })
+    cfg = policy_mod.Config(
+        min_table_z_m=-0.90,
+        workspace_lower=(-0.61, -0.85, -0.90),
+        workspace_upper=(0.75, 0.85, 0.65),
+        arm_workspaces={
+            "arm_l": {"shoulder_origin": (0.0, 0.145, -0.02), "max_reach_m": 0.72},
+            "arm_r": {"shoulder_origin": (0.0, -0.145, -0.02), "max_reach_m": 0.72},
+        },
+    )
+
+    # Real Tianyi 2.0 Oriental Leaf square bottle observation:
+    # target_pos_base sampled 4.4 cm deeper than real front wall (0.6067 m) and left wall at +0.2014 m.
+    geom_wide_l = depth_mod.ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=0.99,
+        elongation=2.5,
+        extents_3d=(0.063, 0.082, 0.208),
+        height_above_table_m=0.21,
+        point_count=320,
+        bounds_min_base=(0.6067, 0.1191, -0.460),
+        bounds_max_base=(0.6702, 0.2014, -0.267),
+    )
+    live_l = (0.10, 0.25, -0.35, 0.0, 0.0, 0.0, 1.0)
+    tcp_l, dir_l = policy_mod.compute_approach_tcp_pose(
+        np.array([0.6506, 0.1539, -0.3575]), live_l, prof_l, cfg, arm="arm_l", geometry_3d=geom_wide_l,
+    )
+    # 1. Fingertips (`tcp_x + 0.075 * dir_x`) must stop cleanly >= 4 cm in front of real front wall (0.6067 m)!
+    tip_x = tcp_l[0] + prof_l.finger_length_m * dir_l[0]
+    assert tip_x <= 0.6067 - 0.040, f"Approach fingertip {tip_x:.4f} poked front wall 0.6067!"
+    # 2. Inner finger pad (`flange_y - 0.020`) must sit >= 1.2 cm OUTSIDE real +Y wall (0.2014 m)!
+    flange_l = geom_mod.tcp_to_flange(tcp_l, prof_l.tcp_offset)
+    inner_pad_y_l = flange_l[1] - 0.020
+    assert inner_pad_y_l >= 0.2014 + 0.012, f"Left inner pad {inner_pad_y_l:.4f} clips wall 0.2014!"
+
+    # 3. Mirror check for right arm (fingers on -Y outer side, bottle wall at -0.2014 m)
+    geom_wide_r = depth_mod.ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=0.99,
+        elongation=2.5,
+        extents_3d=(0.063, 0.082, 0.208),
+        height_above_table_m=0.21,
+        point_count=320,
+        bounds_min_base=(0.6067, -0.2014, -0.460),
+        bounds_max_base=(0.6702, -0.1191, -0.267),
+    )
+    live_r = (0.10, -0.25, -0.35, 0.0, 0.0, 0.0, 1.0)
+    tcp_r, _ = policy_mod.compute_approach_tcp_pose(
+        np.array([0.6506, -0.1539, -0.3575]), live_r, prof_r, cfg, arm="arm_r", geometry_3d=geom_wide_r,
+    )
+    flange_r = geom_mod.tcp_to_flange(tcp_r, prof_r.tcp_offset)
+    inner_pad_y_r = flange_r[1] + 0.020
+    assert inner_pad_y_r <= -0.2014 - 0.012, f"Right inner pad {inner_pad_y_r:.4f} clips wall -0.2014!"
+
+    # 4. Skinny 3.6 cm bottle (half-width 1.8 cm + 1.5 cm = 3.3 cm <= 3.8 cm pad clear) needs zero lateral shift
+    geom_thin = depth_mod.ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=0.99,
+        elongation=3.0,
+        extents_3d=(0.036, 0.036, 0.18),
+        height_above_table_m=0.18,
+        point_count=120,
+        bounds_min_base=(0.59, 0.136, -0.46),
+        bounds_max_base=(0.626, 0.172, -0.28),
+    )
+    tcp_thin, _ = policy_mod.compute_approach_tcp_pose(
+        np.array([0.60, 0.154, -0.36]), live_l, prof_l, cfg, arm="arm_l", geometry_3d=geom_thin,
+    )
+    assert abs(tcp_thin[1] - 0.154) < 1e-4
+
+    # 5. Symmetric parallel gripper gets front pullback (never pokes) and ZERO asymmetric lateral shift
+    tcp_sym, _ = policy_mod.compute_approach_tcp_pose(
+        np.array([0.6506, 0.1539, -0.3575]), live_l, prof_sym, cfg, arm="arm_l", geometry_3d=geom_wide_l,
+    )
+    assert abs(tcp_sym[1] - 0.1539) < 1e-4
+    assert tcp_sym[0] <= 0.6067 - prof_sym.standoff_m + 0.005
+
+
+def test_coronal_pre_lift_has_zero_forward_protrusion_behind_occluded_table():
+    """Even when the head camera only sees `front_x_m = 0.48 m` (occluded belly-close table),
+    `pre_lift` must keep the arm strictly in the coronal X ≈ 0 plane (zero forward protrusion!)
+    so fingertips cannot hook under an unseen table edge at x ≈ 0.18 m."""
+    from plugins.armnavi import geometry as geom_mod, policy as policy_mod, profile as profile_mod, scene as scene_mod
+    from plugins.armnavi.track import Observation3D, TargetTracker3D
+
+    prof = profile_mod.parse_profile({
+        "name": "inspire_cad_l",
+        "tcp_offset": [0.058, 0.0, -0.125, 0.0, 1.0, 0.0, 0.0],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.17,
+        "standoff_m": 0.12,
+        "finger_length_m": 0.075,
+        "envelope_radius_m": 0.045,
+    })
+    cfg = policy_mod.Config(
+        min_table_z_m=-0.90,
+        table_z_floor_unconfigured=True,
+        auto_table_avoidance=True,
+        require_table_surface=False,
+        workspace_lower=(-0.61, -0.90, -0.90),
+        workspace_upper=(0.75, 0.90, 0.65),
+        arm_workspaces={"arm_l": {"shoulder_origin": (0.0, 0.1454, -0.02), "max_reach_m": 0.7204}},
+        confirm_hits=1,
+        confirm_window=1,
+    )
+    # Head camera only sees tabletop beyond x = 0.4765 m (actual wood edge is occluded at x ≈ 0.20 m)
+    tbl = scene_mod.TableSurface(z_m=-0.475, front_x_m=0.4765, back_x_m=1.03, min_y_m=-0.12, max_y_m=0.67, inliers=454, confidence=1.0)
+    scn = scene_mod.SceneSnapshot(frame="torso_link", table=tbl)
+    st = policy_mod.State(
+        mode=policy_mod.MODE_APPROACH, target="bottle", arm="arm_l", frame="torso_link",
+        profile=prof, tracker=TargetTracker3D(policy_mod.tracker_config_from(cfg)),
+    )
+    obs = Observation3D(position_base=np.array([0.61, 0.16, -0.35]), depth_m=0.72, extent_m=(0.08, 0.17), confidence=0.9)
+    rest_flange = (0.0, 0.2716, -0.6592, 0.0308, 0.0308, -0.7064, 0.7064)
+    dec = policy_mod.step(
+        candidates_3d=[obs], live_flange_pose=rest_flange,
+        has_extrinsics=True, config=cfg, state=st, dt=0.066, scene=scn,
+    )
+    assert dec.status == policy_mod.TRANSIT and st.pre_lift_flange is not None
+    # Coronal lift stays strictly behind any belly-close table edge (x <= 0.05 m!)
+    assert st.pre_lift_flange[0] <= 0.05
+    # And raises flange + lowest fingertip well above table_z
+    assert st.pre_lift_flange[2] >= tbl.z_m + 0.20
+    pre_tcp = geom_mod.flange_to_tcp(st.pre_lift_flange, prof.tcp_offset)
+    assert policy_mod._lowest_tool_z(pre_tcp, prof) >= tbl.z_m + cfg.table_margin_m + 0.05
+
+
+
 
 
 

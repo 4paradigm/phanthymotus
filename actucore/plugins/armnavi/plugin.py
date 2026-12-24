@@ -280,12 +280,15 @@ class ArmNaviPlugin:
             "type": "processor",
             "multiInstance": False,
             "description": (
-                "通用机械臂 3D 视觉抵近与抓取编排卡片：消费目标检测（vop）与对齐深度图，"
-                "自动识别桌面高度/桌沿与非目标障碍物，按末端执行器配置（eef_profile 的 TCP 偏移与接近模式）"
+                "通用机械臂 3D 视觉抵近与抓取/放置编排卡片：消费目标检测（vop）与对齐深度图，"
+                "自动识别桌面高度/桌沿、物体 3D 外边缘与非目标障碍物，按末端执行器配置（eef_profile 的 TCP 偏移与接近模式）"
                 "实时求解无碰撞抵近位姿并输出 control/eef 到 ik 或 servo_eef；"
-                "直连 eef_grasp 的 control/grasp 与 state/grasp 后可用 pick 一键完成抵近→预张手→推进→抓握→抬升，"
-                "并用 place 一键将手中物体放到目标物体上面/容器内/旁边或桌面指定偏移位置后松手撤离；"
-                "也可分步调用 approach / align_and_insert / retreat。"
+                "直连 eef_grasp 的 control/grasp 与 state/grasp 后：\n"
+                "- 抓取物体必须优先调用 pick 一键完成（抵近→预张手→推进→抓握→抬升）；\n"
+                "- 放置手中物体（放到桌面原位/左移/右移/放到另一物体上/容器内/物体旁）必须优先调用 place"
+                "（如 relation='table' + offset_xyz=[0, 0.15, 0] 或 relation='on'/'into'/'left_of' + target），"
+                "它会自动悬停平移、按桌面高度垂直缓降、松手并撤离，切勿用 ik.move_by + retreat + align_and_insert 手动拼凑放下动作；\n"
+                "- 仅在需要精细人工单步调试时再分步调用 approach / align_and_insert / retreat。"
             ),
             "inputSchema": {
                 "type": "object",

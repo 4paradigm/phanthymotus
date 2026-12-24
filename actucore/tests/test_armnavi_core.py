@@ -925,7 +925,7 @@ def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():
         tracker=TargetTracker3D(P.tracker_config_from(cfg)),
     )
     # Table at -0.476 m, 18 cm tall upright bottle -> waist target is
-    # max(table_z + 0.095, table_z + 0.50 * 0.18) = -0.381 m (clears 20 cm CAD fingers),
+    # max(table_z + 0.075, table_z + 0.48 * 0.18) = -0.3896 m (lower-mid center of mass),
     # whereas overhead 30th-percentile depth sampled the bottle shoulder at z = -0.355 m!
     tbl = TableSurface(z_m=-0.476, front_x_m=0.45, back_x_m=0.95, min_y_m=-0.5, max_y_m=0.5, inliers=400, confidence=1.0)
     geom_up = D.ObjectGeometry3D(
@@ -951,7 +951,7 @@ def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():
     )
     assert dec.flange_pose is not None
     assert dec.target_pos_base is not None
-    assert dec.target_pos_base[2] == pytest.approx(-0.476 + 0.095, abs=1e-4)
+    assert dec.target_pos_base[2] == pytest.approx(-0.476 + 0.48 * 0.18, abs=1e-4)
 
 
 def test_two_corner_arch_bypass_executes_both_validated_waypoints():

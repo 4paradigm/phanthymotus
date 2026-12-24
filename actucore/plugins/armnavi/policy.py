@@ -1179,6 +1179,7 @@ def select_best_approach(
             approach_dir_override=c_dir,
             approach_tilt_override=c_tilt,
             closing_axis_hint=closing_hint if c_mode == "top_down" else None,
+            geometry_3d=geometry_3d,
         )
         c_flange = tcp_to_flange(c_tcp, profile.tcp_offset)
         # Hard safety check on standoff (workspace, reach, table Z, obstacle sphere)
@@ -1282,6 +1283,81 @@ def select_best_approach(
     return b_mode, b_dir, b_tilt, (closing_hint if b_mode == "top_down" else None)
 
 
+def _object_edge_adjustments(
+    target_pos_base: np.ndarray,
+    approach_dir: np.ndarray,
+    tcp_quat: tuple[float, float, float, float],
+    profile: EEFProfile,
+    *,
+    approach_mode: str,
+    geometry_3d: ObjectGeometry3D | None,
+) -> tuple[float, np.ndarray]:
+    """Compute generic 3D edge-aware standoff pullback and finger-side lateral shift.
+
+    Uses the foreground 3D point-cloud bounds (`bounds_min_base`, `bounds_max_base`)
+    in the robot control frame so:
+    1. `front_pullback_m` anchors `standoff_m` on the object's true front surface
+       (even when transparent plastic or object thickness places `target_pos_base`
+       deeper inside the body), ensuring fingertips never poke the object during
+       `approach`.
+    2. For asymmetric side-palm hands (`|flange_x_in_tcp| >= 2.5 cm`) performing
+       axial forward/side insertion, `lateral_shift_base` shifts the TCP outward
+       along the finger-wall normal just enough so the straight fingers glide
+       >= 1.5 cm outside the object's real outer wall (adapting automatically to
+       narrow bottles, rotated square bottles, mugs, and wide boxes).
+    """
+    zero_shift = np.zeros(3, dtype=np.float64)
+    if (
+        geometry_3d is None
+        or geometry_3d.bounds_min_base is None
+        or geometry_3d.bounds_max_base is None
+    ):
+        return 0.0, zero_shift
+
+    lo = np.asarray(geometry_3d.bounds_min_base, dtype=np.float64)
+    hi = np.asarray(geometry_3d.bounds_max_base, dtype=np.float64)
+    if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+        return 0.0, zero_shift
+
+    # 1. Front-surface pullback along the approach axis (horizontal projection for
+    #    side/front/lateral approaches so an elevated bottle cap doesn't over-pull
+    #    axial insertion, full 3D projection for steep/top-down approaches).
+    d_raw = np.asarray(approach_dir, dtype=np.float64)
+    if abs(float(d_raw[2])) < 0.5 and math.hypot(float(d_raw[0]), float(d_raw[1])) > 1e-4:
+        d_proj = unit_vector([float(d_raw[0]), float(d_raw[1]), 0.0], fallback=(1.0, 0.0, 0.0))
+    else:
+        d_proj = unit_vector(d_raw, fallback=(0.0, 0.0, -1.0))
+    front_corner = np.where(d_proj >= 0.0, lo, hi)
+    front_pullback_m = max(
+        0.0,
+        min(0.10, float(np.dot(target_pos_base - front_corner, d_proj))),
+    )
+
+    # 2. Finger-side outer-edge clearance for asymmetric side-palm hands (e.g. dexterous
+    #    hands whose palm/4-fingers sit offset along +/-X_tcp from the grasp pocket).
+    #    Symmetric parallel grippers / suction cups have `flange_in_tcp[0] == 0` -> zero shift.
+    lateral_shift = zero_shift
+    if approach_mode in ("side", "front"):
+        T_flange_tcp = pose_to_matrix(profile.tcp_offset)
+        flange_in_tcp = -(T_flange_tcp[:3, :3].T @ T_flange_tcp[:3, 3])
+        palm_x = float(flange_in_tcp[0])
+        if abs(palm_x) >= 0.025:
+            finger_sign = 1.0 if palm_x > 0.0 else -1.0
+            R_tcp = quat_to_matrix(tcp_quat)
+            finger_dir = finger_sign * R_tcp[:, 0]
+            outer_corner = np.where(finger_dir >= 0.0, hi, lo)
+            outer_half_w = max(
+                0.0,
+                min(0.065, float(np.dot(outer_corner - target_pos_base, finger_dir))),
+            )
+            pad_clear = max(0.015, abs(palm_x) - 0.020)
+            needed = max(0.0, min(0.035, outer_half_w + 0.015 - pad_clear))
+            if needed > 1e-4:
+                lateral_shift = needed * finger_dir
+
+    return front_pullback_m, lateral_shift
+
+
 def compute_approach_tcp_pose(
     target_pos_base: np.ndarray,
     live_tcp_pose: tuple[float, ...],
@@ -1293,6 +1369,7 @@ def compute_approach_tcp_pose(
     approach_dir_override: Sequence[float] | None = None,
     approach_tilt_override: float | None = None,
     closing_axis_hint: tuple[float, float, float] | None = None,
+    geometry_3d: ObjectGeometry3D | None = None,
 ) -> tuple[tuple[float, ...], tuple[float, float, float]]:
     """Compute the pre-grasp TCP pose in `base_link` and the unit approach direction."""
     sh, _ = arm_reach_spec(config, arm)
@@ -1307,7 +1384,6 @@ def compute_approach_tcp_pose(
         approach_tilt_rad=eff_tilt,
         shoulder_origin_base=sh,
     )
-    tcp_pos = target_pos_base - profile.standoff_m * approach_dir
 
     if profile.orientation_mode == "position_only":
         tcp_quat = live_tcp_pose[3:7]
@@ -1321,6 +1397,20 @@ def compute_approach_tcp_pose(
             current_tcp_quat=live_tcp_pose[3:7],
             roll_rad=profile.roll_rad,
         )
+
+    front_pullback_m, lateral_shift = _object_edge_adjustments(
+        target_pos_base,
+        approach_dir,
+        tcp_quat,
+        profile,
+        approach_mode=eff_mode,
+        geometry_3d=geometry_3d,
+    )
+    tcp_pos = (
+        target_pos_base
+        - (profile.standoff_m + front_pullback_m) * approach_dir
+        + lateral_shift
+    )
     tcp_pose = (float(tcp_pos[0]), float(tcp_pos[1]), float(tcp_pos[2]), *tcp_quat)
     return tcp_pose, (float(approach_dir[0]), float(approach_dir[1]), float(approach_dir[2]))
 
@@ -1689,8 +1779,9 @@ def _adjust_upright_target_pos(
 ) -> np.ndarray:
     """Pull overhead-biased upper-shoulder depth down to true 3D mid-body on upright objects.
 
-    Floored at +9.5 cm above the detected tabletop so a ~10 deg pitched 20 cm dexterous
-    hand's little-finger tip clears the tabletop collision capsule cleanly (> +20 mm).
+    Floored at +7.5 cm above the detected tabletop so short upright bottles/cups are
+    grasped near their lower-mid centre of mass while `align_and_insert`'s horizontal
+    level-insert & fingertip clearance guard protects the tabletop.
     """
     if (
         scene is not None
@@ -1701,8 +1792,8 @@ def _adjust_upright_target_pos(
         and geom.height_above_table_m >= 0.08
     ):
         waist_z = max(
-            float(scene.table.z_m) + 0.095,
-            float(scene.table.z_m) + 0.50 * float(geom.height_above_table_m),
+            float(scene.table.z_m) + 0.075,
+            float(scene.table.z_m) + 0.48 * float(geom.height_above_table_m),
         )
         if float(target_pos[2]) > waist_z:
             return np.array(
@@ -2006,15 +2097,27 @@ def step(
             ):
                 state.tracker.update(candidates_3d, dt)
                 if state.tracker.is_live_confirmed and state.tracker.position is not None:
-                    # Apply the same upright tabletop waist-Z adjustment as `approach` so
-                    # overhead-camera depth does not yank the hand back up toward the bottle cap!
+                    # Apply the same upright tabletop waist-Z adjustment and finger-side
+                    # outer-edge clearance as `approach` so visual refinement neither yanks
+                    # the hand back up to the bottle cap nor pulls straight fingers back
+                    # into the object's outer corner!
                     ref_pos = _adjust_upright_target_pos(
                         state.tracker.position, state.tracker.geometry_3d, scene
                     )
-                    # Refine lateral offset perpendicular to +Z_tcp toward latest target position
                     R_tcp = quat_to_matrix(base_tcp[3:7])
                     z_axis = R_tcp[:, 2]
-                    diff = ref_pos - np.array(base_tcp[:3], dtype=np.float64)
+                    eff_ins_mode = state.resolved_approach_mode or state.profile.approach_mode
+                    _, edge_lat = _object_edge_adjustments(
+                        ref_pos,
+                        z_axis,
+                        (base_tcp[3], base_tcp[4], base_tcp[5], base_tcp[6]),
+                        state.profile,
+                        approach_mode=eff_ins_mode,
+                        geometry_3d=state.tracker.geometry_3d,
+                    )
+                    ref_pos_eff = ref_pos + edge_lat
+                    # Refine lateral offset perpendicular to +Z_tcp toward latest edge-cleared target
+                    diff = ref_pos_eff - np.array(base_tcp[:3], dtype=np.float64)
                     lateral = diff - float(np.dot(diff, z_axis)) * z_axis
                     # Clamp refinement to a safe 4 cm neighbourhood so a bad detection cannot yank the arm
                     lat_norm = float(np.linalg.norm(lateral))
@@ -2364,22 +2467,21 @@ def step(
 
     state.tracker.update(candidates_3d, dt)
 
-    # Refresh close-range terminal lock whenever the target is live-confirmed and
-    # the TCP is within the eye-to-hand arm-occlusion neighborhood. Clear the lock
-    # if the live-confirmed target moves outside the neighborhood so a moved object
-    # never coasts blindly to an old spot.
+    # Refresh close-range terminal lock ONLY when the TCP is genuinely inside the
+    # close eye-to-hand arm-occlusion zone (`standoff + 10 cm`, cleared beyond `+14 cm`),
+    # so moving a table or object at mid-range never coasts blindly to a stale spot.
     if state.tracker.is_live_confirmed and state.tracker.position is not None:
         tcp_to_target = float(
             np.linalg.norm(np.array(live_tcp[:3], dtype=np.float64) - state.tracker.position)
         )
-        if tcp_to_target <= float(state.profile.standoff_m) + 0.20:
+        if tcp_to_target <= float(state.profile.standoff_m) + 0.10:
             state.terminal_lock_pos = (
                 float(state.tracker.position[0]),
                 float(state.tracker.position[1]),
                 float(state.tracker.position[2]),
             )
             state.terminal_lock_extent = state.tracker.extent_m
-        elif tcp_to_target > float(state.profile.standoff_m) + 0.25:
+        elif tcp_to_target > float(state.profile.standoff_m) + 0.14:
             state.terminal_lock_pos = None
             state.terminal_lock_extent = None
 
@@ -2471,6 +2573,7 @@ def step(
         approach_dir_override=eff_dir,
         approach_tilt_override=eff_tilt,
         closing_axis_hint=closing_hint,
+        geometry_3d=state.tracker.geometry_3d,
     )
     # Deadband anti-jitter: suppress sub-centimetre depth noise on stationary targets
     # while tracking real object motion immediately without lag.
@@ -2520,77 +2623,69 @@ def step(
     if not state.pre_lift_done:
         if state.pre_lift_flange is None:
             sh, max_reach = arm_reach_spec(config, state.arm)
-            # Only pre-lift behind the table edge when a REAL tabletop actually blocks
-            # the upward path between the hanging arm and the approach standoff pose.
-            # In table-free scenes (e.g. mid-air handover) or when a background plane
-            # sits behind the target, glide directly toward `approach_tcp` instead of
-            # lifting horizontally in place (which forces elbow/wrist singularity).
+            # Only pre-lift when a REAL tabletop is detected ahead of the robot and
+            # the hanging arm starts below tabletop height. Do NOT rely on `tbl.front_x_m`
+            # being small: on standing humanoids, the head camera's bottom FOV / chest
+            # occlusion hides the near 20-45 cm strip of a belly-close table.
             table_blocks_rise = (
                 tbl is not None
                 and live_flange_pose[2] < (tbl.z_m + 0.04)
-                and approach_flange[0] > (tbl.front_x_m - 0.12)
             )
             if (
                 max_reach > 1e-6
                 and abs(sh[1]) > 0.08
                 and table_blocks_rise
-                and horiz_dist > 0.18
-                and approach_flange[0] > sh[0] + 0.16
+                and horiz_dist > 0.16
+                and approach_flange[0] > sh[0] + 0.14
             ):
                 side_sign = 1.0 if sh[1] >= 0.0 else -1.0
-                # Keep both the wrist AND extended fingertips strictly behind the
-                # physical table front edge while rising (extra +6 cm absorbs 5th-percentile
-                # depth edge inset and head-camera pitch bias so fingertips never hook the edge).
-                tcp_dist = math.sqrt(
+                # Pure coronal side-abduction lift (zero forward X protrusion!) around
+                # the shoulder-roll axis `(sh[0], 0.5*(sh[1]+live_flange[1]), sh[2])`.
+                # Rotating the resting arm purely sideways keeps the entire arm + 20 cm
+                # fingertips at `x <= 0.07 m` (strictly behind any belly-close occluded
+                # table edge!) until both wrist AND fingertips sit cleanly above the
+                # tabletop, and lets `StreamTracker` transition smoothly to `approach`
+                # with 0 collisions and 0 elbow singularity traps.
+                piv = np.array(
+                    [float(sh[0]), 0.5 * (float(sh[1]) + float(live_flange_pose[1])), float(sh[2])],
+                    dtype=np.float64,
+                )
+                v0 = np.array(
+                    [0.0, float(live_flange_pose[1]) - piv[1], float(live_flange_pose[2]) - piv[2]],
+                    dtype=np.float64,
+                )
+                hand_len = math.sqrt(
                     state.profile.tcp_offset[0] ** 2
                     + state.profile.tcp_offset[1] ** 2
                     + state.profile.tcp_offset[2] ** 2
-                )
-                tool_fwd_clear = min(0.28, max(0.12, tcp_dist + max(0.0, state.profile.finger_length_m) + 0.06))
-                max_safe_x = min(approach_flange[0], tbl.front_x_m - tool_fwd_clear)
-                # Lift naturally forward-and-up in front of the shoulder (bending the elbow
-                # forward rather than swinging 30 cm sideways near the straight-down singularity,
-                # which jammed left_elbow_pitch at +13.3 deg hyper-extension on Tianyi 2.0).
-                # When standing very close to a table (`max_safe_x < sh[0] + 0.16`), pull
-                # `lift_x` back down to `sh[0] + 0.06` so long fingertips clear `front_x`.
-                min_lift_x = min(sh[0] + 0.16, max(sh[0] + 0.04, max_safe_x))
-                lift_x = max(min_lift_x, min(max_safe_x, sh[0] + 0.32 * max_reach))
-                lift_y = sh[1] + side_sign * (0.12 * max_reach)
-                # Rise just high enough to clear the measured tabletop edge safely,
-                # never overshooting above `approach_flange[2]` into shoulder/elbow singularity.
-                table_clear_z = tbl.z_m + config.table_margin_m + max(0.08, config.transit_clearance_m)
-                if approach_flange[2] >= table_clear_z:
-                    min_clear_z = min(
-                        approach_flange[2],
-                        tbl.z_m + max(0.12, config.table_margin_m + 0.10),
-                    )
+                ) + max(0.0, float(state.profile.finger_length_m))
+                req_flange_z = tbl.z_m + max(0.22, hand_len + 0.05)
+                req_tip_z = tbl.z_m + config.table_margin_m + 0.105
+                best_th = math.radians(78.0)
+                if float(np.linalg.norm(v0)) > 0.15:
+                    for deg in range(48, 80):
+                        th = math.radians(deg)
+                        p_th = piv + axis_angle_to_matrix((1.0, 0.0, 0.0), side_sign * th) @ v0
+                        z_tip = float(p_th[2]) - hand_len * max(0.0, math.cos(th))
+                        if float(p_th[2]) >= req_flange_z and z_tip >= req_tip_z:
+                            best_th = th
+                            break
+                    R_roll = axis_angle_to_matrix((1.0, 0.0, 0.0), side_sign * best_th)
+                    p_lift = piv + R_roll @ v0
+                    R0 = quat_to_matrix(live_flange_pose[3:7])
+                    lift_quat = matrix_to_quat(R_roll @ R0)
+                    lift_x, lift_y, lift_z = float(p_lift[0]), float(p_lift[1]), float(p_lift[2])
                 else:
-                    min_clear_z = table_clear_z
-                lift_z = min(config.workspace_upper[2] - 0.05, min_clear_z)
-                # Gradually blend wrist orientation during the initial table-clearance rise
-                # instead of forcing 100% of the final side-grasp twist close to the chest.
-                lift_quat = slerp(live_flange_pose[3:7], approach_flange[3:7], 0.55)
-                # Ensure the LOWEST physical point of the hand (extended middle fingertip &
-                # lower palm/pinky edge) clears the tabletop by >= +6 cm before gliding forward!
-                probe_tcp = flange_to_tcp((lift_x, lift_y, lift_z, *lift_quat), state.profile.tcp_offset)
-                low_tool_z = _lowest_tool_z(probe_tcp, state.profile)
-                min_low_z = tbl.z_m + config.table_margin_m + 0.05
-                if low_tool_z < min_low_z:
-                    lift_z = min(config.workspace_upper[2] - 0.05, lift_z + (min_low_z - low_tool_z))
-                # Keep shoulder-to-wrist radius >= 0.45 * max_reach (~0.32 m on 0.72 m arm)
-                # by abducting outward in Y when `lift_x` is pulled close to the chest behind
-                # a near table edge; otherwise a 2-link arm folds past elbow limit (-140 deg)!
-                min_radius = 0.45 * max_reach
-                dx_l = lift_x - sh[0]
-                dz_l = lift_z - sh[2]
-                cur_r = math.sqrt(dx_l * dx_l + (lift_y - sh[1]) ** 2 + dz_l * dz_l)
-                if cur_r < min_radius:
-                    rem_sq = max(0.0, min_radius * min_radius - dx_l * dx_l - dz_l * dz_l)
-                    lift_y = sh[1] + side_sign * max(abs(lift_y - sh[1]), math.sqrt(rem_sq))
+                    lift_x = float(sh[0]) + 0.02
+                    lift_y = float(sh[1]) + side_sign * (0.45 * max_reach)
+                    lift_z = min(config.workspace_upper[2] - 0.05, req_flange_z)
+                    lift_quat = live_flange_pose[3:7]
+
+                # Keep inside workspace box & spherical reach envelope
                 dv = np.array([lift_x - sh[0], lift_y - sh[1], lift_z - sh[2]], dtype=np.float64)
                 dnorm = float(np.linalg.norm(dv))
-                if dnorm > 0.80 * max_reach:
-                    dv = dv * (0.80 * max_reach / dnorm)
+                if dnorm > 0.96 * max_reach:
+                    dv = dv * (0.96 * max_reach / dnorm)
                     lift_x = float(sh[0] + dv[0])
                     lift_y = float(sh[1] + dv[1])
                     lift_z = float(sh[2] + dv[2])
@@ -2616,13 +2711,13 @@ def step(
                 state.pre_lift_done = True
 
         if not state.pre_lift_done and state.pre_lift_flange is not None:
-            # Never exit pre_lift while ANY fingertip/pinky edge is still below or level
-            # with the tabletop — prevents fingertips from hooking under the table front edge!
+            # Never exit pre_lift while ANY fingertip/pinky edge is still below or near
+            # tabletop height — prevents fingertips from hooking under occluded table edges!
             tips_clear_table = (
                 tbl is None
-                or _lowest_tool_z(live_tcp, state.profile) >= (tbl.z_m + config.table_margin_m + 0.025)
+                or _lowest_tool_z(live_tcp, state.profile) >= (tbl.z_m + config.table_margin_m + 0.04)
             )
-            if live_flange_pose[2] >= state.pre_lift_flange[2] - 0.015 and tips_clear_table:
+            if live_flange_pose[2] >= state.pre_lift_flange[2] - 0.025 and tips_clear_table:
                 state.pre_lift_done = True
                 state.pre_lift_flange = None
                 state.transit_done = True
@@ -2634,7 +2729,7 @@ def step(
                     goal_tcp=pre_tcp,
                     status=TRANSIT,
                     reason=(
-                        f"在实测桌沿(x={tbl.front_x_m:.2f}m)后方先抬臂越过桌面高度(z={state.pre_lift_flange[2]:.2f}m)"
+                        f"在身侧零前探侧展抬臂越过桌面高度（z={state.pre_lift_flange[2]:.2f} m，桌高 {tbl.z_m:.2f} m）再前伸"
                         if tbl is not None
                         else f"先在身侧抬臂越过桌面高度（z={state.pre_lift_flange[2]:.2f} m）再前伸"
                     ),

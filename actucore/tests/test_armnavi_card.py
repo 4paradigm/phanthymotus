@@ -389,8 +389,14 @@ def test_closed_loop_armnavi_through_ik_card_approach_insert_retreat(hand_profil
     assert arrived_dec is not None and arrived_dec.handoff is not None
     handoff = arrived_dec.handoff
     tcp_arrived = handoff["tcp_pose_base"]
-    expected_tcp_pos = target_base - hand_profile["standoff_m"] * np.array(handoff["approach_dir_base"])
-    assert np.linalg.norm(np.array(tcp_arrived[:3]) - expected_tcp_pos) < 0.02
+    app_dir = np.array(handoff["approach_dir_base"], dtype=np.float64)
+    # Stand-off is anchored on the object's front 3D foreground edge (so a ~5 cm cup
+    # pulls back by ~2.5 cm along `-approach_dir` relative to its center).
+    delta_from_tgt = target_base - np.array(tcp_arrived[:3], dtype=np.float64)
+    axial_standoff = float(np.dot(delta_from_tgt, app_dir))
+    lateral_err = float(np.linalg.norm(delta_from_tgt - axial_standoff * app_dir))
+    assert hand_profile["standoff_m"] - 0.02 <= axial_standoff <= hand_profile["standoff_m"] + 0.045
+    assert lateral_err < 0.02
 
     # 4. Run `align_and_insert` with a 1cm lateral hand-driver offset + axial insert
     ins = armnavi.dispatch("armnavi", {

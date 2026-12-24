@@ -42,6 +42,8 @@ class ObjectGeometry3D:
     closing_axis_base: tuple[float, float, float] | None = None
     height_above_table_m: float | None = None
     point_count: int = 0
+    bounds_min_base: tuple[float, float, float] | None = None  # robust p05 [x, y, z] in base frame
+    bounds_max_base: tuple[float, float, float] | None = None  # robust p95 [x, y, z] in base frame
 
     @property
     def lying_flat(self) -> bool:
@@ -60,6 +62,10 @@ class ObjectGeometry3D:
             out["closing_axis_base"] = [round(float(v), 4) for v in self.closing_axis_base]
         if self.height_above_table_m is not None:
             out["height_above_table_m"] = round(float(self.height_above_table_m), 4)
+        if self.bounds_min_base is not None:
+            out["bounds_min_base"] = [round(float(v), 4) for v in self.bounds_min_base]
+        if self.bounds_max_base is not None:
+            out["bounds_max_base"] = [round(float(v), 4) for v in self.bounds_max_base]
         return out
 
 
@@ -311,6 +317,8 @@ def estimate_object_geometry_3d(
         closing_axis_base=closing_axis_base,
         height_above_table_m=height_above_table_m,
         point_count=int(pts.shape[0]),
+        bounds_min_base=(float(p05[0]), float(p05[1]), float(p05[2])),
+        bounds_max_base=(float(p95[0]), float(p95[1]), float(p95[2])),
     )
 
 
