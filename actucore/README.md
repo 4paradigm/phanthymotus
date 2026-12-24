@@ -111,7 +111,7 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 
 | 端口 | 格式 | 接什么 |
 |---|---|---|
-| 输入 `sensor/pointcloud` | `motus.scan/1` 点云 | 驱动的激光雷达卡（如天轶 `laser_scan` 的 port 2）。提供水平 360° 近障；只有声明了**已核实安装位姿**的扫描（规范见 `phanthymotus-driver/README_dev.md` § LiDAR Scans）才会放宽安全判断——解锁大角度转头盯目标、允许短距后退 |
+| 输入 `sensor/pointcloud` | `motus.scan/1` 点云 | 驱动的激光雷达卡（如天轶 `laser_scan` 的 port 0 `sensor/pointcloud`）。提供水平 360° 近障；只有声明了**已核实安装位姿**的扫描（规范见 `phanthymotus-driver/README_dev.md` § LiDAR Scans）才会放宽安全判断——解锁大角度转头盯目标、允许短距后退 |
 | 输出 port 2 `head_cmd` | `control/head_velocity` | 驱动的头部速度卡（如天轶 `head_servo`）。`motus.control/1` twist，只用 `wy`（俯仰，向下为正）和 `wz`（偏航，向左为正）。找目标时先转头、头扫一圈没找到再转底盘；避障/接近时在安全范围内转头盯住目标 |
 
 `head_cmd` 用单独的格式 `control/head_velocity`，画布按格式配对，所以底盘卡接不到 port 2。
