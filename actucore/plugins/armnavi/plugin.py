@@ -748,6 +748,9 @@ class ArmNaviPlugin:
             obj = self._match_object(objs, task["object_id"], task["label"])
             if obj is None or obj.stamp_ms <= 0:
                 continue
+            # 过滤即将超过下游 max_obs_age_ms (1000ms) 的陈旧检测帧，避免触发 arm_servo 连续丢帧与看门狗中断
+            if (now_ms - obj.stamp_ms) > 900:
+                continue
             goal_pose = compute_follow_target(
                 obj,
                 standoff_m=task["standoff_m"],

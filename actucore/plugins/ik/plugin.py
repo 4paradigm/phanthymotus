@@ -547,7 +547,7 @@ class IKPlugin(_IKPlanningMixin, _IKRuntimeMixin):
                         anchor_drift=float(self._cfg.get("anchor_drift_rad", DEFAULT_ANCHOR_DRIFT)),
                         filter_min_cutoff=self._cfg.get("stream_filter_min_cutoff", 2.5),
                         filter_beta=float(self._cfg.get("stream_filter_beta", 0.05)),
-                        max_extrapolate_s=float(self._cfg.get("stream_max_extrapolate_s", 0.08)),
+                        max_extrapolate_s=float(self._cfg.get("stream_max_extrapolate_s", 0.15)),
                     )
                 default_tracker = trackers[default_arm]
             except (KinematicsError, OSError) as exc:

@@ -794,6 +794,7 @@ class StreamTracker:
         self._diff_rot_thresh = max(0.0, float(differential_rot_threshold_rad))
         self._last_q: tuple[float, ...] | None = None
         self._last_dq: np.ndarray | None = None
+        self._last_emit_s: float | None = None
         self._nominal_q: tuple[float, ...] | None = None
         self._last_target: np.ndarray | None = None
         self._last_target_vel: np.ndarray | None = None
@@ -802,6 +803,7 @@ class StreamTracker:
     def reset(self):
         self._last_q = None
         self._last_dq = None
+        self._last_emit_s = None
         self._nominal_q = None
         self._last_target = None
         self._last_target_vel = None
@@ -853,6 +855,8 @@ class StreamTracker:
         extra_joints: dict[str, float] | None = None,
         timestamp_s: float | None = None,
         is_extrapolated: bool = False,
+        collision_checker=None,
+        collision_joint_map: dict[str, float] | None = None,
     ) -> tuple[tuple[float, ...] | None, str]:
         """解一拍实时末端位姿（支持 3D 位置与 7D 位姿）。成功返回 (joints, '')，失败返回 (None, reason)。"""
         try:
@@ -887,17 +891,25 @@ class StreamTracker:
                 self._last_target_s = float(timestamp_s)
 
         measured = tuple(float(v) for v in measured_joints)
+        slew_base = measured
         if self._last_q is None:
             seed = measured
             self._nominal_q = measured
             self._last_dq = np.zeros(len(measured), dtype=np.float64)
         else:
-            # 实测与上一拍指令偏差过大时重新锚定回实测，防止开环积分漂移
+            # 实测与上一拍指令偏差过大时重新锚定回实测，但在看门狗窗口内仍以上一拍指令做步长限幅防超速阶跃
+            within_watchdog = (
+                timestamp_s is not None
+                and self._last_emit_s is not None
+                and (float(timestamp_s) - self._last_emit_s) < 0.35
+            )
             if _max_abs_diff(measured, self._last_q) > self._anchor_drift:
                 seed = measured
                 self._last_dq = np.zeros(len(measured), dtype=np.float64)
+                slew_base = self._last_q if within_watchdog else measured
             else:
                 seed = self._last_q
+                slew_base = self._last_q
 
         cur_pose = self._solver.forward(seed, extra_joints=extra_joints)
         pos_dist = math.sqrt(sum((target[i] - cur_pose[i]) ** 2 for i in range(3)))
@@ -923,9 +935,14 @@ class StreamTracker:
                     )
                 q = res.joints
             else:
-                # 奇异或近限位时无缝回退完整 CLIK；3D 视觉跟随略超可达域时若能严格拉近距离则平滑尽力逼近
+                # 奇异或近限位时无缝回退完整 CLIK（带自碰撞排斥势垒）；3D 视觉跟随略超可达域时平滑尽力逼近
                 res_full = self._solver.solve(
-                    target, seed, extra_joints=extra_joints, q_nominal=self._nominal_q
+                    target,
+                    seed,
+                    extra_joints=extra_joints,
+                    q_nominal=self._nominal_q,
+                    collision_checker=collision_checker,
+                    collision_joint_map=collision_joint_map,
                 )
                 allow_partial = pos_only and pos_dist <= 1.5
                 if (
@@ -966,6 +983,8 @@ class StreamTracker:
                     sub_pose, q,
                     extra_joints=extra_joints,
                     q_nominal=self._nominal_q,
+                    collision_checker=collision_checker,
+                    collision_joint_map=collision_joint_map,
                 )
                 if not res.converged:
                     if allow_partial and progressed:
@@ -992,7 +1011,7 @@ class StreamTracker:
                 progressed = True
 
         # 按单拍最大允许步长与二阶加速度限幅做平滑控制，对齐下游 ControlSink 并内缩 1e-5 rad 限位边界
-        prev_arr = np.array(seed, dtype=np.float64)
+        prev_arr = np.array(slew_base, dtype=np.float64)
         target_arr = np.array(q, dtype=np.float64)
         delta = target_arr - prev_arr
         if self._max_accel is not None and self._last_dq is not None:
@@ -1000,8 +1019,37 @@ class StreamTracker:
         if self._max_delta is not None:
             delta = np.clip(delta, -self._max_delta, self._max_delta)
         q_arr = self._solver._clamp(prev_arr + delta)
-        self._last_dq = q_arr - prev_arr
-        q = tuple(float(v) for v in q_arr)
+        q_cand = tuple(float(v) for v in q_arr)
 
-        self._last_q = q
-        return q, ""
+        # 若启用自碰撞检测且求解结果仍撞线，先退回带排斥势垒的完整 CLIK 尝试绕开，仍碰撞则拒绝且不污染 _last_q
+        if collision_checker is not None:
+            jmap = dict(collision_joint_map or {})
+            for jn, jv in zip(self._solver.joint_names, q_cand):
+                jmap[jn] = jv
+            col = collision_checker.check(jmap, active_joints=self._solver.joint_names)
+            if col.colliding:
+                res_avoid = self._solver.solve(
+                    target,
+                    seed,
+                    extra_joints=extra_joints,
+                    q_nominal=self._nominal_q,
+                    collision_checker=collision_checker,
+                    collision_joint_map=collision_joint_map,
+                )
+                delta_av = np.array(res_avoid.joints, dtype=np.float64) - prev_arr
+                if self._max_delta is not None:
+                    delta_av = np.clip(delta_av, -self._max_delta, self._max_delta)
+                q_arr = self._solver._clamp(prev_arr + delta_av)
+                q_cand = tuple(float(v) for v in q_arr)
+                jmap2 = dict(collision_joint_map or {})
+                for jn, jv in zip(self._solver.joint_names, q_cand):
+                    jmap2[jn] = jv
+                col2 = collision_checker.check(jmap2, active_joints=self._solver.joint_names)
+                if col2.colliding:
+                    return None, col2.reason
+
+        self._last_dq = q_arr - prev_arr
+        self._last_q = q_cand
+        if timestamp_s is not None:
+            self._last_emit_s = float(timestamp_s)
+        return q_cand, ""

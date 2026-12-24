@@ -507,11 +507,18 @@ class _IKRuntimeMixin:
                     continue
 
                 measured_arm = live_state[offset:offset + count]
+                col_jmap = (
+                    self._build_joint_map(arm_name, measured_arm, solver=slv)
+                    if self._collision_checker is not None
+                    else None
+                )
                 solved, reason = tracker.step(
                     target_pose,
                     measured_arm,
                     timestamp_s=now_mono,
                     is_extrapolated=is_extrapolated,
+                    collision_checker=self._collision_checker,
+                    collision_joint_map=col_jmap,
                 )
                 if not is_extrapolated:
                     with self._obs_lock:
