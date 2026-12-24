@@ -143,7 +143,7 @@ class TrajectoryPlanner:
         check_indices = [0]
         last_q = path[0]
         for idx in range(1, n_pts - 1):
-            if float(np.max(np.abs(path[idx] - last_q))) >= 0.025:
+            if float(np.max(np.abs(path[idx] - last_q))) >= 0.015:
                 check_indices.append(idx)
                 last_q = path[idx]
         if n_pts > 1:
@@ -889,6 +889,13 @@ class TrajectoryPlanner:
             sr = self.solver.solve_ik(
                 q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
             )
+            if not sr.converged:
+                raise PlanError(
+                    "out_of_reach",
+                    f"look_at target unreachable for part {part!r} (rot_err={sr.max_rot_err_rad:.3f} rad)",
+                    part=part,
+                    hint="target lies outside the part's gaze limits; turn base/torso or choose a target in front",
+                )
             samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
             min_clear = self._check_path_collision(samples, q_obs)
             return PlannedTrajectory(

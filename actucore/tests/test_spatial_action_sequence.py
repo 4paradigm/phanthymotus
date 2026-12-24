@@ -884,3 +884,26 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})
     stop_res = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "left_arm"})
     assert stop_res["ok"] is True and stop_res["scope"] == "all" and stop_res["requested_part"] == "left_arm"
+
+    # 9. stop_motion(part='right_arm') during control/eef stream latches against subsequent right_arm frames
+    plugin._engine.clear_stop_latch()
+    ok_s1, _ = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "tasks": {"right_arm": {"mode": "velocity", "linear_mps": [0.05, 0.0, 0.0]}}},
+        plugin._q_meas,
+    )
+    assert ok_s1 is True
+    stop_part = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "right_arm"})
+    assert stop_part["ok"] is True and stop_part["scope"] == "right_arm"
+    ok_s2, reason_s2 = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "tasks": {"right_arm": {"mode": "velocity", "linear_mps": [0.05, 0.0, 0.0]}}},
+        plugin._q_meas,
+    )
+    assert ok_s2 is False and "latched stopped" in reason_s2
+
+    # 10. CollisionChecker rebuilds exclusions on first measured pose & schema emits dynamic part/frame enums
+    assert plugin._collision is not None
+    plugin._collision.rebuild_from_nominal()
+    tools = plugin.get_tools()
+    props = tools[0]["inputSchema"]["properties"]
+    assert "enum" in props["part"] and "right_arm" in props["part"]["enum"]
+    assert "enum" in props["frame"] and "base" in props["frame"]["enum"]

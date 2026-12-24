@@ -77,6 +77,7 @@ class MotionEngine:
         self._stream_obs_stamp_ms: int = 0
         self._stream_rx_mono: float = 0.0
         self._stopped_latch: bool = False
+        self._stopped_parts: set[str] = set()
 
         # Default part for legacy single-arm control/eef payloads
         pose_parts = [p.name for p in tree.parts.values() if p.task_kind == "pose" and p.cost_tier == 0]
@@ -85,6 +86,7 @@ class MotionEngine:
     def clear_stop_latch(self) -> None:
         with self._lock:
             self._stopped_latch = False
+            self._stopped_parts.clear()
 
     def configure(
         self,
@@ -105,6 +107,7 @@ class MotionEngine:
             self._q_cmd = np.asarray(q_meas, dtype=float).copy()
             self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
             self._stopped_latch = False
+            self._stopped_parts.clear()
             self._active_action_id = action_id
             self._traj = traj
             self._seg_idx = 0
@@ -122,6 +125,7 @@ class MotionEngine:
             if target_part != "all" and self._mode == "stream" and self._stream_tasks:
                 remaining = [t for t in self._stream_tasks if t.part != target_part]
                 self._stream_tasks = remaining
+                self._stopped_parts.add(target_part)
                 if target_part in self.tree.parts:
                     for idx in self.tree.parts[target_part].act_indices:
                         self._qd_cmd[idx] = 0.0
@@ -132,6 +136,7 @@ class MotionEngine:
                     "ok": True,
                     "stopped": True,
                     "part": target_part,
+                    "scope": target_part,
                     "remaining_stream_parts": [t.part for t in remaining],
                     "global_estop": False,
                 }
@@ -164,6 +169,7 @@ class MotionEngine:
         with self._lock:
             if self._stopped_latch:
                 return False, "motion is latched stopped; call start or a new discrete action to clear"
+            stopped_parts = set(self._stopped_parts)
         if not np.all(np.isfinite(q_meas)):
             return False, "non-finite measured joint state"
 
@@ -204,6 +210,8 @@ class MotionEngine:
 
         parsed: list[TaskTarget] = []
         for pname, spec in raw_tasks.items():
+            if pname in stopped_parts:
+                continue
             if pname not in self.tree.parts:
                 return False, f"unknown part {pname!r} in control/eef"
             if not isinstance(spec, dict):
@@ -305,6 +313,9 @@ class MotionEngine:
             except (TypeError, ValueError, KeyError) as exc:
                 return False, str(exc)
 
+        if not parsed:
+            return False, "all requested parts are latched stopped; call start or a new discrete action to clear"
+
         with self._lock:
             prev_id = self._active_action_id
             self._active_action_id = None
@@ -325,12 +336,12 @@ class MotionEngine:
     def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
         """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
 
-        Threshold basis (empirical conservative defaults, hot-configurable within bounded ceilings):
-        - ``following_error_rad = 0.35`` (~20 deg): Kuavo 5-W #026 measured <=0.005 rad
-          tracking lag at 0.5-1.0 rad/s; 0.35 rad gives headroom for compliant WBC lag
-          while catching hard collisions promptly.
-        - ``following_error_m = 0.02`` (20 mm) for prismatic lifts/grippers (checked via
-          URDF joint type ``act_types[i] == "prismatic"``, never trusting group unit strings).
+        Threshold basis:
+        - ``following_error_rad = 0.35`` (~20 deg): empirically calibrated on Kuavo 5-W #026
+          (0.25 rad false-tripped ``blocked_by_contact`` during free-space speed=0.9 arm motion
+          due to compliant WBC smoothing lag; 0.35 rad sits just above observed free-space lag).
+        - ``following_error_m = 0.02`` (20 mm, estimated conservative default) for prismatic
+          lifts/grippers (checked via URDF joint type ``act_types[i] == "prismatic"``).
         Enforced strictly without silent auto-widening.
         """
         for i in range(self.tree.dof):

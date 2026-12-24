@@ -300,9 +300,23 @@ class CollisionChecker:
                 excluded.add((a, b))
         return excluded
 
+    def rebuild_from_nominal(self) -> None:
+        """Re-derive floor exclusions and intersecting-housing pair exclusions from current tree.q_nom."""
+        self._floor_excluded_links = self._build_floor_exclusions()
+        self._rebuild_pairs()
+
     def _rebuild_pairs(self) -> None:
         self.check_pairs.clear()
         fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
+        # Also sample a small interior perturbation so pairs that merely touch in one pose
+        # are not permanently pruned; only permanent mechanical housing overlaps are excluded.
+        q_pert = self.tree.q_nom.copy()
+        for k in range(self.tree.dof):
+            if not self.tree.act_locked[k] and self.tree.act_types[k] != "continuous":
+                span = self.tree.act_upper[k] - self.tree.act_lower[k]
+                mid = 0.5 * (self.tree.act_lower[k] + self.tree.act_upper[k])
+                q_pert[k] = q_pert[k] + (0.08 * span if q_pert[k] <= mid else -0.08 * span)
+        fk_pert = self.tree.forward_kinematics(q_pert)
         n = len(self.capsules)
         for i in range(n):
             ca = self.capsules[i]
@@ -315,13 +329,17 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                # Skip only pairs whose capsules literally intersect at factory q_nom (< 0.0 m),
-                # i.e. adjacent mechanical housings; never prune non-intersecting arm-vs-torso pairs.
+                # Skip only pairs whose capsules intersect at BOTH q_nom and perturbed pose (< 0.0 m),
+                # i.e. permanent adjacent mechanical housings; never prune arm-vs-torso pairs.
                 pa1, pa2 = self._world_seg(ca, fk_nom)
                 pb1, pb2 = self._world_seg(cb, fk_nom)
                 _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
                 if dist - ca.radius - cb.radius < 0.0:
-                    continue
+                    qa1, qa2 = self._world_seg(ca, fk_pert)
+                    qb1, qb2 = self._world_seg(cb, fk_pert)
+                    _, _, dist2 = segment_segment_closest_points(qa1, qa2, qb1, qb2)
+                    if dist2 - ca.radius - cb.radius < 0.0:
+                        continue
                 self.check_pairs.append((i, j))
         # Precompute vectorized index & radius-sum arrays for fast AABB broad-phase
         if self.check_pairs:

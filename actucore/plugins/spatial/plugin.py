@@ -55,6 +55,7 @@ class SpatialActionSequencePlugin:
         self._skeleton_err_count: int = 0
         self._eef_err_count: int = 0
         self._missing_stamp_warned: bool = False
+        self._obs_stamp_degraded: bool = False
         self._string_msg_cls: Any = None
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
@@ -189,6 +190,8 @@ class SpatialActionSequencePlugin:
                     self._q_meas = q_arr
                     if was_none:
                         self._tree.set_nominal_pose(q_arr)
+                        if self._collision is not None:
+                            self._collision.rebuild_from_nominal()
                     self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
                     self._last_joint_stamp_ms = valid_stamp
             else:
@@ -259,6 +262,7 @@ class SpatialActionSequencePlugin:
                     if self._last_joint_mono > 0.0
                     else None
                 ),
+                "obs_stamp_degraded": self._obs_stamp_degraded,
             }
             if self._error:
                 out["error"] = self._error
@@ -280,9 +284,9 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Bounded ceiling: 0.50 rad (~29 deg, <=1.43x empirically validated 0.35 rad default)
-                if not math.isfinite(v) or v <= 0.0 or v > 0.50:
-                    return {"ok": False, "error": "following_error_rad must be in (0, 0.5]"}
+                # Bounded ceiling: 0.40 rad (~23 deg, tight margin above empirically validated 0.35 rad default)
+                if not math.isfinite(v) or v <= 0.0 or v > 0.40:
+                    return {"ok": False, "error": "following_error_rad must be in (0, 0.4]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
@@ -716,14 +720,16 @@ class SpatialActionSequencePlugin:
                 valid_stamp: int | None = None
                 if isinstance(stamp_ms, (int, float)) and not isinstance(stamp_ms, bool) and math.isfinite(float(stamp_ms)) and float(stamp_ms) > 0:
                     valid_stamp = int(stamp_ms)
+                    self._obs_stamp_degraded = False
                 else:
                     # Drivers following README_dev.md sensor/skeleton without stamp_ms:
-                    # stamp at ROS arrival time and log once so discrete trajectories do not silently stall.
+                    # stamp at ROS arrival time, mark degraded in info(), and enforce local freshness in _control_loop.
                     valid_stamp = int(time.time() * 1000)
+                    self._obs_stamp_degraded = True
                     if not self._missing_stamp_warned:
                         self._missing_stamp_warned = True
                         log.warning(
-                            "sensor/skeleton payload on %s has no stamp_ms; stamping with ROS arrival time",
+                            "sensor/skeleton payload on %s has no stamp_ms; stamping with ROS arrival time (degraded)",
                             self._bound_skeleton_topic,
                         )
                 self.update_joint_state(names, positions, stamp_ms=valid_stamp)
@@ -813,8 +819,12 @@ class SpatialActionSequencePlugin:
                         q_meas = self._q_meas.copy() if self._q_meas is not None else None
                         q_obs = dict(self._q_obs)
                         joint_stamp_ms = self._last_joint_stamp_ms
+                        joint_mono = self._last_joint_mono
                         cmd_pub = self._cmd_pub
                     if engine is None or tree is None or q_meas is None or cmd_pub is None:
+                        continue
+                    # Local freshness bound: never publish commands when joint feedback is stale (>500 ms)
+                    if joint_mono <= 0.0 or (time.monotonic() - joint_mono) > 0.5:
                         continue
                     q_cmd, obs_ms = engine.step_tick(period, q_meas, q_obs, joint_obs_stamp_ms=joint_stamp_ms)
                     if q_cmd is None or obs_ms is None:
