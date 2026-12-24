@@ -8,6 +8,7 @@ import os
 import re
 from collections import defaultdict
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -48,8 +49,21 @@ def _bindings(registry: dict | None) -> dict:
 
 async def _mcp_call(mid: str, tool: str, args: dict) -> dict:
     import mcp_client
+    # PR #1032 exposes this lifecycle read outside the gripper command schema.
+    # Never send motor parameters on the read-only path.
+    if tool == "gripper" and args == {"action": "info", "side": "left"}:
+        state = await mcp_client.call_tool_direct(mid, "gripper", {"action": "info", "side": "left"})
+        if not isinstance(state, dict) or state.get("read_only") is not True or state.get("motion_sent") is not False:
+            raise MCPError("unconfirmed gripper status")
+        return state
     # Direct heartbeat calls time out after 5s, shorter than solver validation.
-    reply = await mcp_client.call_tool(f"mcp__{mid}__{tool}", args)
+    name = f"mcp__{mid}__{tool}"
+    if tool == "arm_control" and args.get("action") == "move":
+        # Split cards register ACP completion and resource metadata on __move.
+        split = mcp_client.registry[mid].get("split_map", {})
+        if name + "__move" in split:
+            name += "__move"
+    reply = await mcp_client.call_tool(name, args)
     if isinstance(reply, mcp_client.ToolCallError) or not isinstance(reply, str):
         raise MCPError(f"{tool} call failed")
     return json.loads(reply)
@@ -68,6 +82,20 @@ class MCPHotLoader:
             raise MCPError(f"expected exactly one online {kind} device")
         return matches[0]
 
+    def _entry(self, mid: str) -> dict:
+        registry = self.registry
+        if registry is None:
+            import mcp_client
+            registry = mcp_client.registry
+        return registry.get(mid) or {}
+
+    def endpoint(self, mid: str):
+        entry = self._entry(mid)
+        return entry.get("transport"), entry.get("url")
+
+    def input_schema(self, mid: str, tool: str) -> dict:
+        return self._entry(mid).get("input_schemas", {}).get(f"mcp__{mid}__{tool}", {})
+
     async def request(self, mid: str, tool: str, **args) -> dict:
         token = None
         if tool == "solver_runner" and args["action"] in ("validate", "activate", "rollback"):
@@ -81,8 +109,10 @@ class MCPHotLoader:
         except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
             raise MCPError(f"{tool} unavailable or invalid reply") from exc
         if (not isinstance(reply, dict) or "error" in reply or reply.get("success") is False
-                or ("state" in reply and reply["state"] not in ("idle", "ok"))):
-            raise MCPError(f"{tool} {args['action']} failed")
+                or (tool in ("safety_guard", "solver_runner")
+                    and "state" in reply and reply["state"] not in ("idle", "ok"))):
+            # Actuator states (moving, reporting, ready) require ACP verification.
+            raise MCPError(f"{tool} {args.get('action', 'command')} failed")
         return reply
 
     async def _solver(self, mid: str, name: str, action: str, **args) -> dict:
@@ -136,6 +166,12 @@ class MCPHotLoader:
 
     async def revert(self, kind: str, name: str) -> dict:
         return await self._solver(self.binding(kind), name, "rollback")
+
+    async def run(self, mid: str, name: str, **args) -> dict:
+        return await self._solver(mid, name, "run", **args)
+
+    async def active_version(self, mid: str, name: str) -> str:
+        return component((await self._solver(mid, name, "info"))["active"])
 
 
 def _latched(status: dict) -> bool | None:
@@ -228,7 +264,15 @@ def _predecessor(src: Path) -> tuple[str | None, dict[str, str]]:
 class RSIRuntime:
     def __init__(self, ledger: EpisodeLedger | None = None, solvers_root: str | Path | None = None, *,
                  mcp_call: Caller = _mcp_call, registry: dict | None = None,
-                 orchestrator: RSILoopOrchestrator | None = None):
+                 orchestrator: RSILoopOrchestrator | None = None, frame_provider=None,
+                 frontdesk_env: str = "real", proposer=None, sim_gate=None):
+        if frontdesk_env not in ("real", "sim"):
+            raise ValueError("invalid deployment environment")
+        self.frame_provider, self.frontdesk_env = frame_provider, frontdesk_env
+        self.proposer, self.sim_gate = proposer, sim_gate
+        self.frontdesk_params = ("default", .65)  # version, minimum detection confidence
+        self._frontdesk = self._last_run = None
+        self._operator_pause = False
         self.ledger = ledger or (orchestrator.ledger if orchestrator else EpisodeLedger())
         self.orchestrator = None
         self.loader = MCPHotLoader(mcp_call, registry)
@@ -243,7 +287,8 @@ class RSIRuntime:
 
     def attach_loop(self, loop: RSILoopOrchestrator) -> None:
         """Task owners attach to get_runtime() with its ledger and their real sim gate."""
-        if loop.ledger is not self.ledger or self.orchestrator or self._mutating.locked() or loop.running:
+        if (loop.ledger is not self.ledger or self.orchestrator or self._mutating.locked()
+                or self._frontdesk or self._operator_pause or loop.running):
             raise RuntimeError("cannot attach RSI loop")
         self.orchestrator = loop
 
@@ -260,6 +305,19 @@ class RSIRuntime:
             groups[e.task_id, e.env, e.mode, json.dumps(e.candidate_version, sort_keys=True)].append(e)
         return [{"task_id": task, "env": env, "mode": mode, "candidate_version": json.loads(version),
                  **asdict(scorecard(batch))} for (task, env, mode, version), batch in groups.items()]
+
+    def bundle_hashes(self, versions, names):
+        # Same file ordering and identity as both SolverRuntime workers. Missing
+        # shared mounts do not prevent observation, but cannot prove a sim gate.
+        try:
+            hashes = {}
+            for kind, version in versions.items():
+                path = solver_dir(self.root / kind, names[kind], version)
+                files = _export_files(path)
+                hashes[kind] = sha256(b"".join(sha256(s.encode()).digest() for s in files.values())).hexdigest()
+            return hashes
+        except (OSError, ValueError):
+            return None
 
     def solvers(self) -> list[dict]:
         result = []
@@ -289,12 +347,15 @@ class RSIRuntime:
         devices = self._devices()
         loop = self.orchestrator
         latch = None
-        if len(devices["safety_guard"]) == 1:
+        if devices["safety_guard"] == [self._guard_id] and not devices["offline_guard"]:
             try:
                 latch = _latched(await self.loader.request(devices["safety_guard"][0], "safety_guard", action="status"))
             except MCPError:
                 pass  # Unknown is not safe.
-        return {"running": bool(loop and loop.running), "operator_paused": bool(loop and loop.paused),
+        return {"running": bool(self._frontdesk or (loop and loop.running)),
+                "active_run": self._frontdesk.summary() if self._frontdesk else None,
+                "last_run": self._last_run,
+                "operator_paused": self._operator_pause or bool(loop and loop.paused),
                 "hard_latch": latch, "budgets": loop.budgets if loop else DEFAULT_BUDGETS,
                 "safety_guard": len(devices["safety_guard"]) == 1,
                 "solver_runner": {kind: len(devices[kind]) == 1 for kind in KINDS},
@@ -303,9 +364,44 @@ class RSIRuntime:
     def _idle_lock(self) -> asyncio.Lock:
         loop = self.orchestrator
         lock = loop.operator_lock if loop else self._mutating
-        if lock.locked() or (loop and loop.running):
+        if self._frontdesk or lock.locked() or (loop and loop.running):
             raise RuntimeError("RSI loop or operator action in progress")
         return lock
+
+    async def start_loop(self, *, mode: str, confirm_operator_present: bool, dry_run: bool = True,
+                         max_episodes: int = 1, scene_config: dict | None = None) -> dict:
+        from .frontdesk_runner import FrontdeskRunner
+
+        async with self._idle_lock():
+            if self.orchestrator or self._operator_pause:
+                raise RuntimeError("RSI loop attached or operator assistance required")
+            run = FrontdeskRunner(self, mode=mode, dry_run=dry_run, max_episodes=max_episodes,
+                                  confirm_operator_present=confirm_operator_present, scene_config=scene_config)
+            self._frontdesk = run
+            try:
+                await run.prepare()
+                self.orchestrator = run.loop
+                run.task = asyncio.create_task(self._serve(run), name="rsi-frontdesk")
+            except BaseException:
+                self._frontdesk = self.orchestrator = None
+                raise
+            return {"running": True, "active_run": run.summary()}
+
+    async def _serve(self, run) -> None:
+        try:
+            await run.run()
+        except (Exception, asyncio.CancelledError) as exc:
+            run.last_error = run.last_error or type(exc).__name__
+            run.stage = "stopped" if run.stop_requested else "failed"
+        finally:
+            self._operator_pause = run.operator_required or bool(run.loop and run.loop.paused)
+            self._last_run = run.summary()
+            self._frontdesk = self.orchestrator = None
+
+    async def stop_loop(self) -> dict:
+        if self._frontdesk:
+            self._frontdesk.stop_requested = True  # never cancel an admitted MoveJ or a rollback
+        return await self.status()
 
     async def clear_operator_pause(self, confirm_scene_safe: bool) -> dict:
         if confirm_scene_safe is not True:
@@ -322,6 +418,7 @@ class RSIRuntime:
                     raise MCPError("driver did not confirm clearance")
             if self.orchestrator:
                 self.orchestrator.clear_operator_pause()
+            self._operator_pause = False
             return {"operator_paused": False, "driver_cleared": bool(guard)}
 
     async def switch(self, kind: str, solver_name: str, version: str | None = None) -> dict:
@@ -393,8 +490,20 @@ _runtime: RSIRuntime | None = None
 def get_runtime() -> RSIRuntime:
     global _runtime
     if _runtime is None:
-        _runtime = RSIRuntime()
+        _runtime = RSIRuntime(frontdesk_env=os.getenv("RSI_FRONTDESK_ENV", "real"))
     return _runtime
+
+
+async def shutdown_runtime() -> None:
+    if _runtime and _runtime._frontdesk:
+        run = _runtime._frontdesk
+        run.stop_requested = True
+        # A start RPC may still be checking MCP readiness before spawning its task.
+        async with _runtime._mutating:
+            pass
+        if run.task:
+            await asyncio.shield(run.task)
+    close_runtime()
 
 
 def close_runtime() -> None:

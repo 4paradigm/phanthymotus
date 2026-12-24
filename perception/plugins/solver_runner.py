@@ -68,6 +68,12 @@ class SolverRunnerPlugin(SolverCard):
             response = self.runtime.execute("run", solver, inputs=inputs)
         result = response["result"]
         pose, confidence = result.get("target_pose"), result.get("confidence")
+        # A v3 scene scan may legitimately find no safe pick or free slot. Never
+        # manufacture a pose to satisfy the normal positive detection contract.
+        if (solver == "tron2_bottle_locator" and pose is None and type(confidence) in (int, float)
+                and confidence == 0 and isinstance(result.get("candidates"), list)
+                and result.get("status") in ("no_target", "blocked", "no_slot", "not_verified")):
+            return response
         if (not isinstance(pose, list) or len(pose) not in (3, 6, 7)
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in pose)
                 or type(confidence) not in (int, float) or not 0 <= confidence <= 1):

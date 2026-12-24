@@ -1,0 +1,326 @@
+"""Guarded front-desk transfer via the pinned TRON2 driver MCP only."""
+
+import asyncio
+import math
+import time
+from copy import deepcopy
+from typing import NamedTuple
+
+
+OPEN_MM = 76.0
+_FORWARD = ("lift_under_overhang", "pull_out_clear", "lift_above_counter", "cross_to_place")
+_REVERSE = ("lift_above_counter", "pull_out_clear", "lower_clear", "push_under_overhang")
+_JOINTS = [f"{part}_{side}_Joint" for side in "LR" for part in (
+    "proximal_pitch", "proximal_roll", "proximal_yaw", "elbow", "wrist_yaw", "wrist_pitch",
+    "wrist_roll")] + ["head_pitch_Joint", "head_yaw_Joint"]
+
+
+def _require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _vector(q, size=16):
+    _require(isinstance(q, list) and len(q) == size and all(map(_number, q)), "invalid vector")
+    return q
+
+
+def _delta(a, b):
+    return max(abs(x - y) for x, y in zip(a, b, strict=True))
+
+
+class _Grip(NamedTuple):
+    held_gap_mm: float
+    low: float
+    high: float
+
+    def check(self, gap):
+        _require(self.low <= gap <= self.high and abs(gap - self.held_gap_mm) <= 4.,
+                 "bottle slipped or jaw left hold band")
+
+
+class FrontdeskMotion:
+    def __init__(self, call, checkpoint, capture):
+        self.call, self.checkpoint, self.capture = call, checkpoint, capture
+        self._lock = asyncio.Lock()
+        self._serial = self._stamp = self._jaw_stamp = None
+
+    async def joints(self) -> list[float]:
+        sample = (await self.call("joints", action="info"))["sample"]
+        age, serial = sample["reception_age_seconds"], sample["accid"]
+        _require(sample["connected"] is True and sample["available"] is True
+                 and sample["sample_status"] == "recently_received" and _number(age)
+                 and 0 <= age <= .75 and isinstance(serial, str) and serial
+                 and self._serial in (None, serial), "stale or changed joint source")
+        data = sample["data"]
+        stamp = data["robot_timestamp"]
+        _require(_number(stamp) and stamp >= 0 and data["position_unit"] == "rad",
+                 "invalid joint feedback")
+        now = time.monotonic()
+        if self._stamp is None or stamp > self._stamp:
+            self._stamp, self._stamp_at = stamp, now - age
+        _require(stamp == self._stamp and now - self._stamp_at <= .75, "frozen joint feedback")
+        self._serial = serial
+        q, names = _vector(data["q"]), data["names"]
+        if names == []:
+            return q.copy()
+        _require(isinstance(names, list) and sorted(names) == sorted(_JOINTS), "unknown joint order")
+        return [q[names.index(name)] for name in _JOINTS]
+
+    def _abort(self, kind, result):
+        self._telemetry["safety_aborts"].append({
+            "kind": kind, "closest_pair": result.get("closest_pair"),
+            "min_clearance_m": result.get("min_clearance_m"),
+        })
+        if kind == "hard_latch":
+            self._telemetry["hard_latch"] = True
+        raise RuntimeError(f"safety guard: {kind}")
+
+    async def _status(self, action="status", **args):
+        status = await self.call("safety_guard", action=action, **args)
+        if status["recovery"] == "hard_latch":
+            self._abort("hard_latch", status.get("last_abort") or {})
+        _require(status["recovery"] == "idle" and status["busy"] is False
+                 and status["motion_uncertain"] is False and status["manual_unload_required"] is False
+                 and status["intrusion"]["intruded"] is False and status["static_obstacles"]
+                 and (self._dry or status["calibration_verified"] is True), "guard not ready")
+        if self._objects is None:
+            _require(isinstance(status["contactable"], list), "unknown scene")
+            self._objects = deepcopy(status["contactable"])
+            self._obstacles = status["static_obstacles"]
+        _require(status["contactable"] == self._objects and status["holding"] == self._holding
+                 and status["static_obstacles"] == self._obstacles, "unexpected safety scene")
+
+    async def _scene(self, stage, **change):
+        await self.checkpoint(stage)
+        await self._status()
+        if "objects" in change:
+            self._objects = change["objects"]
+            await self._status("set_contactable", **change)
+        else:
+            self._holding = change["holding"]
+            await self._status("set_holding", **change)
+
+    async def _check(self, path, **overlay):
+        result = await self.call("safety_guard", action="check_safety", q_waypoints=path, **overlay)
+        if result["safe"] is not True or result["kind"] != "safe":
+            self._abort(result["kind"], result)
+        scale = result["recommended_speed_scale"]
+        _require(_number(scale) and 0 < scale <= 1, "invalid guard speed")
+        force = result.get("max_gripper_force")
+        _require(force is None or type(force) is int and force > 0, "invalid guard force")
+        return scale, min(30, force or 30)
+
+    async def _jaw(self):
+        state = await self.call("gripper", action="info", side="left")
+        age, data = state["reception_age_seconds"], state["data"]
+        _require(state["available"] is True and state["side"] == "left" and _number(age)
+                 and 0 <= age <= .75, "stale gripper")
+        stamp, jaw = data["vendor_timestamp_ms"], data["left"]
+        _require(_number(stamp) and stamp >= 0 and (self._jaw_stamp is None or stamp > self._jaw_stamp),
+                 "frozen gripper feedback")
+        self._jaw_stamp = stamp
+        gap = jaw["opening_mm_estimate"]
+        _require(_number(gap) and 0 <= gap <= 91 and _number(jaw["speed"]), "bad gripper gap")
+        return state, gap, jaw["speed"]
+
+    async def _idle(self, expected=None):
+        arm = await self.call("arm_control", action="info")
+        jaw, gap, speed = await self._jaw()
+        _require(arm["state"] == jaw["state"] == "ready" and arm["motion_readiness"]["ready"] is True
+                 and jaw["can_accept_motion"] is True and speed == 0, "motion owner not ready")
+        if expected is None:
+            _require(gap <= 1 or 72. <= gap <= 86., "possibly loaded jaw")
+        elif isinstance(expected, _Grip):
+            expected.check(gap)
+        else:
+            _require(abs(gap - expected) <= (3. if expected == OPEN_MM else 1.), "unexpected jaw gap")
+        return gap
+
+    async def _dispatch(self, stage, target, gap, *, jaw_mm=None, hold_band_mm=None):
+        # Never resend an uncertain request. The driver retains its owner through ACP delivery.
+        await self._idle(gap)
+        measured = await self.joints()
+        is_arm = jaw_mm is None
+        tolerance = math.radians(2.2 if self._holding is not None else 1.)
+        _require(_delta(measured, self._expected) <= tolerance, "joint drift")
+        scale, force = await self._check([measured, target] if is_arm else [measured])
+        if is_arm:
+            duration = max(.5, _delta(measured, target) / (.25 * scale))
+            _require(duration <= 60, "unsafe duration")
+            tool, args = "arm_control", dict(action="move", joint=target[:14], time=duration)
+        else:
+            speed = min(25, int(100 * scale))
+            _require(speed > 0, "invalid jaw speed")
+            tool, args = "gripper", dict(side="left", opening_mm=jaw_mm, speed=speed, force=force)
+            if hold_band_mm is not None:
+                args["hold_band_mm"] = hold_band_mm
+        await self.checkpoint(stage)
+        await self._status()
+        reply = await self.call(tool, **args)
+        action_id = reply["action_id"]
+        _require(isinstance(action_id, str) and action_id and action_id not in self._ids
+                 and reply["completion_protocol"] == "acp"
+                 and reply["motion_sent"] is True and reply["state"] == "moving", "unconfirmed admission")
+        self._ids.add(action_id)
+        if is_arm:
+            _require(reply["status"] == "accepted" and reply["action"] == "move", "MoveJ not accepted")
+        else:
+            _require(reply["target_opening_mm"] == jaw_mm and reply["side"] == "left", "wrong jaw command")
+        deadline = time.monotonic() + (duration + 25 if is_arm else 40)
+        while time.monotonic() < deadline:
+            await self._status()
+            if is_arm:
+                info = await self.call(tool, action="info")
+            else:
+                info, actual, speed = await self._jaw()
+            motion = info["motion"]
+            _require(motion and motion["action_id"] == action_id, "motion identity changed")
+            if info["state"] == "ready":
+                verified = "arrival_verified" if is_arm else "target_opening_verified"
+                _require(motion["status"] == "completed" and motion[verified] is True
+                         and motion["callback_delivered"] is True and motion["vendor_acknowledged"] is True
+                         and motion["motion_sent"] is True and motion["motion_may_continue"] is False,
+                         "unverified completion")
+                if is_arm:
+                    before = self._stamp
+                    _require(_delta(await self.joints(), target) <= tolerance
+                             and self._stamp > before, "unconfirmed arrival")
+                    self._expected = target
+                else:
+                    _require(motion["target_opening_mm"] == jaw_mm and motion["side"] == "left"
+                             and speed == 0, "unconfirmed jaw stop")
+                    if hold_band_mm is not None:
+                        _require(hold_band_mm[0] <= actual <= hold_band_mm[1], "jaw outside hold band")
+                        return _Grip(actual, *hold_band_mm)
+                    _require(abs(actual - OPEN_MM) <= 3., "jaw not open")
+                return
+            _require(info["state"] in ("moving", "reporting"), "motion blocked")
+            await asyncio.sleep(.15)
+            if is_arm and isinstance(gap, _Grip):
+                _, actual, speed = await self._jaw()
+                _require(speed == 0, "jaw moving during carry")
+                gap.check(actual)
+        raise TimeoutError("motion completion not confirmed")
+
+    async def execute(self, solution: dict, *, dry_run: bool, telemetry: dict,
+                      reverse: bool = False) -> None:
+        _require(not self._lock.locked(), "transfer already active")
+        _require(type(dry_run) is bool and type(reverse) is bool, "invalid execution flags")
+        _require(not telemetry.get("operator_required") and not telemetry.get("hard_latch")
+                 and telemetry.setdefault("safety_aborts", []) == [], "previous transfer unresolved")
+        async with self._lock:
+            self._telemetry, self._dry = telemetry, dry_run
+            self._objects = self._holding = None
+            self._ids = set()
+            try:
+                await self._transfer(deepcopy(solution), reverse)
+            except Exception:
+                if not telemetry["safety_aborts"]:
+                    telemetry["safety_aborts"].append({"kind": "motion_interlock",
+                                                       "closest_pair": None, "min_clearance_m": None})
+                raise
+
+    async def _transfer(self, solution, reverse):
+        steps = solution["reverse" if reverse else "plan"]
+        corridor = _REVERSE if reverse else _FORWARD
+        stages = ("pre_grasp", "grasp", "verify_grasp", *corridor, "lower_place",
+                  "release", "retreat", "home")
+        _require(tuple(s["action"] for s in steps) == stages, "invalid transfer sequence")
+        held = solution["held_object"]
+        contact = {"approach_speed_scale": .35, "max_gripper_force": 40, **solution["contactable_object"]}
+        pick, place = _vector(solution["target_pose"], 3), _vector(solution["place_pose"], 3)
+        radius, height = _vector(contact["half_extents_or_radius_height"], 2)
+        _require(held["arm"] == "left" and held["shape"] == "cylinder" and contact["center"] == pick
+                 and .026 <= radius <= .036 and held["radius"] == radius
+                 and .155 <= height <= .245 and held["half_length"] == height / 2
+                 and held["axis_in_tcp"] == [1, 0, 0] and held["offset_in_tcp"] == [0, 0, -.041],
+                 "inconsistent payload")
+        diameter_mm = radius * 2000
+        close_mm = max(20., round(diameter_mm - 26., 1))
+        hold_band_mm = [round(diameter_mm - 24., 1), round(diameter_mm + 4., 1)]
+        source, dest = ({**contact, "center": p} for p in ((place, pick) if reverse else (pick, place)))
+        await self._status()
+        base = self._objects
+        _require(all(o["name"] != contact["name"] for o in base), "conflicting payload")
+        self._expected = previous = await self.joints()
+        # Overlay-only checks keep the live scene unchanged until every segment passes.
+        for step in steps:
+            stage, path = step["action"], step.get("q_waypoints", [])
+            if stage in ("verify_grasp", "release"):
+                _require(not path and "via_waypoints" not in step, "unexpected motion")
+                continue
+            _require(2 <= len(path) <= 64, "invalid waypoint count")
+            if stage == "pre_grasp":
+                home = _vector(path[0])
+            for i, q in enumerate(path):
+                _require(_vector(q)[7:] == home[7:], "unexpected right arm or head change")
+                _require(not i or _delta(path[i - 1], q) <= .080001, "oversized waypoint step")
+            if stage == "pre_grasp":
+                _require(_delta(previous, path[0]) <= math.radians(1), "wrong start pose")
+                path[0] = previous
+            else:
+                _require(previous == path[0], "discontinuous trajectory")
+            if stage in ("pre_grasp", "grasp"):
+                overlay = {"objects": [source]}
+            elif stage in ("retreat", "home"):
+                overlay = {"objects": [dest]}
+            else:
+                overlay = {"holding": held}
+            await self._check(path, **overlay)
+            # MoveJ interpolates in joint space, not along the dense Cartesian IK path.
+            # Keep exactly the checked targets on our private copy for dispatch.
+            targets = step.setdefault("via_waypoints", [path[-1]])
+            _require(isinstance(targets, list) and 1 <= len(targets) <= 3 and targets[-1] == path[-1],
+                     "invalid MoveJ targets")
+            remaining = iter(path[1:])
+            for target in targets:
+                _require(_vector(target) in remaining, "MoveJ targets must follow dense path order")
+                await self._check([previous, target], **overlay)
+                previous = target
+        _require(previous == home, "missing home return")
+        await self._status()
+        initial = await self._idle()
+        if self._dry:
+            return
+
+        self._telemetry["operator_required"] = True
+        trajectory = self._telemetry["gripper_trajectory"] = {
+            "hold_band_mm": hold_band_mm, "lift_samples": [], "released_at_end": False}
+        await self._scene("pre_grasp", objects=base + [source])
+        gap = initial
+        if initial <= 1:
+            await self._dispatch("pre_grasp", None, 0, jaw_mm=OPEN_MM)
+            gap = OPEN_MM
+        for step in steps:
+            stage = step["action"]
+            if stage == "verify_grasp":
+                await self.checkpoint(stage)
+                await self._idle(gap)
+                await self._scene(stage, holding=held)
+                await self._scene(stage, objects=base)
+                await self.capture("grasp")
+                continue
+            if stage == "release":
+                await self._dispatch(stage, None, gap, jaw_mm=OPEN_MM)
+                await self._scene(stage, objects=base + [dest])
+                await self._scene(stage, holding=None)
+                gap = OPEN_MM
+                continue
+            for q in step["via_waypoints"]:
+                await self._dispatch(stage, q, gap)
+                if self._holding:
+                    trajectory["lift_samples"].append(await self._idle(gap) / 1000)
+            if stage == "grasp":
+                gap = await self._dispatch(stage, None, gap, jaw_mm=close_mm, hold_band_mm=hold_band_mm)
+                trajectory["held_gap_mm"] = gap.held_gap_mm
+            if stage == ("lift_above_counter" if reverse else "cross_to_place"):
+                await self.capture("hover_marble")
+        await self._idle(OPEN_MM)
+        await self._scene("home", objects=base)
+        trajectory["released_at_end"] = True
+        self._telemetry["operator_required"] = False

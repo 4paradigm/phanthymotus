@@ -5,7 +5,7 @@ import pytest
 
 
 @pytest.mark.parametrize("kind, name", [("control", "tron2_bottle_grasp"), ("perception", "tron2_bottle_locator")])
-@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("version", ["v1", "v2", "v3"])
 def test_reference_solver(kind, name, version, monkeypatch):
     refs = Path(__file__).resolve().parent
     monkeypatch.syspath_prepend(str(refs.parents[3]))

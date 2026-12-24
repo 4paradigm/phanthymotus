@@ -591,8 +591,8 @@ async def lifespan(app):
         finally:
             for t in tasks:
                 t.cancel()
-            from rsi.runtime import close_runtime
-            close_runtime()
+            from rsi.runtime import shutdown_runtime
+            await shutdown_runtime()
             await channel_manager.stop()
             from peer.registry import registry as peer_registry
             await peer_registry.stop()

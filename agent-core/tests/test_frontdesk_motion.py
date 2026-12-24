@@ -1,0 +1,379 @@
+"""Offline tests: the fake implements only PR #1032 decoded MCP replies."""
+
+import asyncio
+import math
+from copy import deepcopy
+
+import pytest
+
+from rsi.frontdesk_motion import OPEN_MM, FrontdeskMotion, _JOINTS
+
+
+HOME = [0.] * 14 + [.1, -.2]
+OTHER = {"name": "other", "center": [.4, -.3, -.31], "half_extents_or_radius_height": [.03, .22],
+         "max_gripper_force": 40, "approach_speed_scale": .35}
+
+
+def solution(reverse=False):
+    corridor = ("lift_above_counter pull_out_clear lower_clear push_under_overhang" if reverse else
+                "lift_under_overhang pull_out_clear lift_above_counter cross_to_place")
+    stages = f"pre_grasp grasp verify_grasp {corridor} lower_place release retreat home"
+    path, q = [], HOME
+    for i, stage in enumerate(stages.split()):
+        step = {"action": stage}
+        if stage not in ("verify_grasp", "release"):
+            target = HOME if stage == "home" else [.008 * (i + 1), *HOME[1:]]
+            step["q_waypoints"] = [q, target]
+            q = target
+        path.append(step)
+    pick = [.42, .10, -.33]
+    return {"reverse" if reverse else "plan": path, "target_pose": pick, "place_pose": [.66, .10, -.065],
+            "contactable_object": {**OTHER, "name": "transfer_bottle", "center": pick},
+            "held_object": {"arm": "left", "shape": "cylinder", "half_length": .11, "radius": .03,
+                            "axis_in_tcp": [1, 0, 0], "offset_in_tcp": [0, 0, -.041]}}
+
+
+class Driver:
+    def __init__(self, fault=None):
+        self.fault = fault
+        self.q, self.gap, self.clock = HOME, 0, 0
+        self.open_gap, self.held_gap = 76., 48.
+        self.status = dict(recovery="idle", busy=False, intrusion={"intruded": False},
+                           calibration_verified=True, manual_unload_required=False,
+                           motion_uncertain=False, static_obstacles=["desk"], holding=None,
+                           contactable=[OTHER])
+        self.calls, self.captures, self.motors, self.checks = [], [], [], []
+        self.stage = self.active = None
+        self.telemetry = {"safety_aborts": []}
+        self.motion = FrontdeskMotion(self.call, self.checkpoint, self.capture)
+
+    async def capture(self, label):
+        self.captures.append(label)
+
+    async def checkpoint(self, stage):
+        self.stage = stage
+        if self.fault == "stop" and stage == "release":
+            raise RuntimeError("stop")
+
+    async def call(self, tool, **args):
+        self.clock += 1
+        action = args.get("action")
+        self.calls.append((tool, action))
+        if tool == "safety_guard":
+            if action == "check_safety":
+                self.checks.append(args)
+                if self.fault == "collision" and len(self.checks) == 9:
+                    return dict(safe=False, kind="external_collision", min_clearance_m=-.01,
+                                closest_pair=["wrist", "desk"])
+                return dict(safe=True, kind="safe", recommended_speed_scale=.25, max_gripper_force=20)
+            if action in ("set_contactable", "set_holding"):
+                assert self.stage and not self.active and self.telemetry["operator_required"]
+                if action == "set_contactable":
+                    assert args["objects"][0] == OTHER
+                    self.status["contactable"] = args["objects"]
+                elif self.fault != "ignore_holding":
+                    self.status["holding"] = args["holding"]
+                self.stage = None
+            else:
+                assert action == "status"
+            return deepcopy(self.status)
+        if tool == "joints":
+            assert action == "info"
+            data = dict(names=_JOINTS[::-1], q=self.q[::-1], position_unit="rad", robot_timestamp=self.clock)
+            return {"sample": dict(data=data, accid="DACH_01", connected=True, available=True,
+                                   sample_status="recently_received",
+                                   reception_age_seconds=1 if self.fault == "stale" else .01)}
+        assert tool in ("arm_control", "gripper")
+        arm = tool == "arm_control"
+        if action == "info":
+            state = dict(state="ready", motion=None)
+            if arm:
+                state.update(motion_readiness={"ready": True})
+            else:
+                assert args == {"action": "info", "side": "left"}
+                state.update(available=True, can_accept_motion=True, reception_age_seconds=0, side="left",
+                             data=dict(vendor_timestamp_ms=1 if self.fault == "frozen" else self.clock,
+                                       left=dict(speed=0, opening_mm_estimate=self.gap)))
+            if self.active:
+                owner, motion = self.active
+                assert owner == tool
+                if self.fault == "pending":
+                    self.fault = None
+                    return dict(state="moving", motion={"action_id": motion["action_id"]})
+                self.active = None
+                state["motion"] = motion
+            return state
+        assert not self.active and self.stage and self.telemetry["operator_required"]
+        assert len(self.checks) >= 19 and len(self.checks[-1]["q_waypoints"]) in (1, 2)
+        self.motors.append((self.stage, tool, args))
+        self.stage = None
+        reply = dict(action_id="same" if self.fault == "replay" else str(self.clock), state="moving",
+                     motion_sent=True, completion_protocol="acp")
+        if arm:
+            assert action == "move" and len(args["joint"]) == 14
+            assert abs(self.q[0] - args["joint"][0]) <= .25 * .25 * args["time"]
+            self.q = args["joint"] + self.q[-2:]
+            reply.update(status="accepted", action="move")
+        else:
+            closing = "hold_band_mm" in args
+            assert set(args) - {"hold_band_mm"} == {"side", "speed", "force", "opening_mm"}
+            assert args["side"] == "left" and (args["opening_mm"] < 76 if closing else args["opening_mm"] == 76)
+            assert 0 < args["speed"] <= 25 and 0 < args["force"] <= 20
+            self.gap = self.held_gap if closing else self.open_gap
+            reply.update(side="left", target_opening_mm=args["opening_mm"])
+            if self.fault == "slip" and closing:
+                self.gap = 0
+        result = dict(reply, status="completed", callback_delivered=self.fault != "callback",
+                      motion_may_continue=False, vendor_acknowledged=True, arrival_verified=True,
+                      target_opening_verified=True)
+        if self.fault == "wrong_id":
+            result["action_id"] = "previous"
+        self.active = tool, result
+        return reply
+
+    def run(self, reverse=False, dry=False, plan=None):
+        asyncio.run(self.motion.execute(plan or solution(reverse), reverse=reverse, dry_run=dry,
+                                        telemetry=self.telemetry))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_read_only_preflight_includes_both_ends_and_entire_carry(reverse):
+    d = Driver()
+    d.status["calibration_verified"] = False
+    d.run(reverse, dry=True)
+    plan = solution(reverse)
+    start, end = ("place_pose", "target_pose") if reverse else ("target_pose", "place_pose")
+    assert len(d.checks) == 18 and d.checks[::2] == d.checks[1::2]  # two-point fixture
+    assert all(c["objects"][0]["center"] == plan[start] for c in d.checks[:4])
+    assert all(c["holding"] == plan["held_object"] for c in d.checks[4:14])
+    assert all(c["objects"][0]["center"] == plan[end] for c in d.checks[14:])
+    assert all(action in {"info", "status", "check_safety"} for _, action in d.calls)
+    assert not d.captures and not d.motors
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_verified_transfer(reverse):
+    d = Driver()
+    if reverse:
+        d.gap = 85
+    assert asyncio.run(d.motion.joints()) == HOME
+    d.run(reverse)
+    assert d.captures == ["grasp", "hover_marble"]
+    assert d.status["holding"] is None and d.status["contactable"] == [OTHER]
+    assert d.q == HOME and d.gap == OPEN_MM == 76
+    assert [a["opening_mm"] for _, tool, a in d.motors if tool == "gripper"] == (
+        [34, 76] if reverse else [76, 34, 76])
+    assert [tool for stage, tool, _ in d.motors if stage == "grasp"] == ["arm_control", "gripper"]
+    assert d.telemetry == {"operator_required": False, "safety_aborts": [],
+                           "gripper_trajectory": {"held_gap_mm": 48., "hold_band_mm": [36., 64.],
+                                                  "lift_samples": [.048] * 5, "released_at_end": True}}
+
+
+def test_pending_is_not_completion():
+    d = Driver("pending")
+    d.gap = 85
+    d.run()
+    assert d.fault is None and not d.active
+
+
+@pytest.mark.parametrize("fault", ["collision", "stale", "hard_latch", "uncalibrated", "loaded",
+                                   "conflict", "unsafe_stage", "bad_joint", "intrusion"])
+def test_no_mutation_when_preflight_fails(fault):
+    d, plan = Driver(fault), solution()
+    if fault == "hard_latch":
+        d.status["recovery"] = "hard_latch"
+    if fault == "uncalibrated":
+        d.status["calibration_verified"] = False
+    if fault == "loaded":
+        d.gap = 56
+    if fault == "conflict":
+        d.status["contactable"] = [plan["contactable_object"]]
+    if fault == "unsafe_stage":
+        plan["plan"].pop(2)
+    if fault == "bad_joint":
+        plan["plan"][-1]["q_waypoints"][-1] = [float("nan")] * 16
+    if fault == "intrusion":
+        d.status["intrusion"]["intruded"] = True
+    with pytest.raises(RuntimeError):
+        d.run(plan=plan)
+    assert all(action in {"info", "status", "check_safety"} for _, action in d.calls)
+    assert d.telemetry["safety_aborts"]
+    if fault == "hard_latch":
+        assert d.telemetry["hard_latch"] is True
+    if fault == "collision":
+        assert d.telemetry["safety_aborts"][0]["closest_pair"] == ["wrist", "desk"]
+
+
+@pytest.mark.parametrize("fault,count", [("wrong_id", 1), ("callback", 1), ("frozen", 0),
+                                         ("slip", 4), ("ignore_holding", 4), ("stop", 9), ("replay", 2)])
+def test_uncertainty_never_retries_or_releases(fault, count):
+    d = Driver(fault)
+    with pytest.raises(RuntimeError):
+        d.run()
+    assert len(d.motors) == count
+    assert d.telemetry["operator_required"] and d.telemetry["safety_aborts"]
+    assert d.telemetry["gripper_trajectory"]["released_at_end"] is False
+    if fault == "stop":
+        assert d.gap == 48 and d.status["holding"] is not None
+
+
+@pytest.mark.parametrize("initial", [72., 76., 78.7, 80.5, 85., 86.])
+def test_already_open_jaw_needs_no_initial_command(initial):
+    d = Driver()
+    d.gap = initial
+    d.open_gap = 79.  # upper edge after a 76 mm command
+    d.run()
+    assert d.motors[0][1] == "arm_control" and d.gap == 79.
+
+
+@pytest.mark.parametrize("initial,opened", [(71.9, 76), (86.1, 76), (0, 72.9), (0, 79.1)])
+def test_jaw_too_narrow_or_open_miss_blocks_approach(initial, opened):
+    d = Driver()
+    d.gap, d.open_gap = initial, opened
+    with pytest.raises(RuntimeError, match="jaw"):
+        d.run()
+    assert all(tool == "gripper" for _, tool, _ in d.motors)
+
+
+@pytest.mark.parametrize("r,command,band,actual", [(.03, 34, [36, 64], 42), (.032, 38, [40, 68], 56)])
+def test_compliant_grip_uses_measured_gap(r, command, band, actual):
+    d, plan = Driver(), solution()
+    plan["contactable_object"]["half_extents_or_radius_height"] = [r, .22]
+    plan["held_object"]["radius"] = r
+    d.held_gap = actual
+    d.run(plan=plan)
+    close, = [a for _, tool, a in d.motors if tool == "gripper" and "hold_band_mm" in a]
+    assert close["opening_mm"] == command and close["hold_band_mm"] == band
+    assert d.telemetry["gripper_trajectory"]["held_gap_mm"] == actual
+    assert d.telemetry["gripper_trajectory"]["lift_samples"] == [actual/1000]*5
+
+
+@pytest.mark.parametrize("actual,fault", [(35.9, None), (64.1, None), (48, "speed"), (48, "unverified")])
+def test_grip_requires_stopped_verified_in_band_feedback(actual, fault):
+    d = Driver()
+    d.held_gap = actual
+
+    async def feedback(tool, **args):
+        reply = await d.call(tool, **args)
+        if tool == "gripper" and reply.get("motion") and reply["motion"]["target_opening_mm"] == 34:
+            if fault == "speed":
+                reply["data"]["left"]["speed"] = 1
+            if fault == "unverified":
+                reply["motion"]["target_opening_verified"] = False
+        return reply
+
+    d.motion.call = feedback
+    with pytest.raises(RuntimeError):
+        d.run()
+    assert d.motors[-1][:2] == ("grasp", "gripper")
+
+
+@pytest.mark.parametrize("held,next_gap", [(48., 52.1), (38., 35.9), (62., 64.1)])
+def test_loaded_gap_cannot_drift_or_leave_band(held, next_gap):
+    d = Driver()
+    d.held_gap = held
+
+    async def slip(tool, **args):
+        result = await d.call(tool, **args)
+        if tool == "arm_control" and args["action"] == "move" and d.status["holding"]:
+            d.gap = next_gap
+        return result
+
+    d.motion.call = slip
+    with pytest.raises(RuntimeError, match="slipped"):
+        d.run()
+    assert d.motors[-1][0] == "lift_under_overhang" and d.status["holding"]
+
+
+@pytest.mark.parametrize("next_gap,ok", [(52., True), (52.1, False)])
+def test_gap_monitored_while_movej_is_pending(next_gap, ok):
+    d = Driver()
+    seen = False
+
+    async def pending(tool, **args):
+        nonlocal seen
+        if d.active and d.active[0] == "arm_control" and d.status["holding"] and not seen:
+            if tool == "arm_control":
+                return dict(state="moving", motion={"action_id": d.active[1]["action_id"]})
+            if tool == "gripper":
+                seen = True
+                return dict(available=True, side="left", reception_age_seconds=0,
+                            data=dict(vendor_timestamp_ms=d.clock+1, left=dict(speed=0, opening_mm_estimate=next_gap)))
+        return await d.call(tool, **args)
+
+    d.motion.call = pending
+    if ok:
+        d.run()
+        assert d.q == HOME
+    else:
+        with pytest.raises(RuntimeError, match="slipped"):
+            d.run()
+        assert d.motors[-1][0] == "lift_under_overhang" and d.status["holding"]
+    assert seen
+
+
+@pytest.mark.parametrize("sample", [1, 2], ids=["arrival", "before_next_command"])
+@pytest.mark.parametrize("stage,degrees,ok", [("pre_grasp", 1.02, False), ("lift_under_overhang", 1.02, True),
+                                             ("lift_under_overhang", 2.2, True), ("lift_under_overhang", 2.21, False)])
+def test_sag_tolerance_only_while_loaded(sample, stage, degrees, ok):
+    d = Driver()
+    reads = 0
+
+    async def sag(tool, **args):
+        nonlocal reads
+        result = await d.call(tool, **args)
+        if tool == "joints" and d.motors and d.motors[-1][:2] == (stage, "arm_control"):
+            reads += 1
+            if reads == sample:
+                result["sample"]["data"]["q"][-2] += math.radians(degrees)
+        return result
+
+    d.motion.call = sag
+    if ok:
+        d.run()
+        assert reads >= sample and d.q == HOME
+    else:
+        with pytest.raises(RuntimeError, match="arrival" if sample == 1 else "drift"):
+            d.run()
+        assert d.motors[-1][0] == stage
+
+
+def test_safe_dense_path_does_not_authorize_an_unsafe_movej_chord():
+    d, plan = Driver(), solution()
+    path = plan["plan"][3]["q_waypoints"]
+    path.insert(1, [.015, .03, *HOME[2:]])
+
+    async def guard(tool, **args):
+        result = await d.call(tool, **args)
+        if args.get("q_waypoints") == path[::2]:
+            assert args["holding"] == plan["held_object"]
+            return dict(safe=False, kind="held_object_collision")
+        return result
+
+    d.motion.call = guard
+    with pytest.raises(RuntimeError, match="held_object_collision"):
+        d.run(plan=plan)
+    assert d.checks[-2]["q_waypoints"] == path and not d.motors
+    assert d.status["contactable"] == [OTHER] and not d.status["holding"]
+
+
+@pytest.mark.parametrize("via", [[], [[0.]*15, HOME], [[.01]*16, HOME], [HOME, HOME]])
+def test_invalid_via_never_reaches_motors(via):
+    d, plan = Driver(), solution()
+    plan["plan"][-1]["via_waypoints"] = via
+    with pytest.raises(RuntimeError):
+        d.run(plan=plan)
+    assert not d.motors
+
+
+def test_overlap_rejected_before_driver_call():
+    d = Driver()
+
+    async def overlap(stage):
+        with pytest.raises(RuntimeError, match="active"):
+            await d.motion.execute(solution(), dry_run=False, telemetry={})
+        await d.checkpoint(stage)
+
+    d.motion.checkpoint = overlap
+    d.run()
+    assert len(d.motors) == 12

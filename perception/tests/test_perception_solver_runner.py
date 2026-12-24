@@ -99,6 +99,19 @@ def test_version_gate_and_snapshot_roundtrip(tmp_path, call):
     assert call("run", inputs={"confidence": 2})["state"] == "error"
 
 
+@pytest.mark.parametrize("status", ["no_target", "blocked", "no_slot", "not_verified"])
+def test_empty_frontdesk_scenes_are_explicit_not_fake_poses(bundle, call, monkeypatch, status):
+    from utils.solver_runtime import SolverRuntime
+
+    result = dict(target_pose=None, candidates=[], confidence=0, status=status)
+    monkeypatch.setattr(SolverRuntime, "execute", lambda *args, **kw: {"version": "v3", "result": result})
+    response = call("run", solver_name="tron2_bottle_locator")
+    assert response["state"] == "ok" and response["result"] == result
+    assert call("run")["state"] == "error"
+    result["confidence"] = .8
+    assert call("run", solver_name="tron2_bottle_locator")["state"] == "error"
+
+
 def test_depth_snapshot_obeys_the_same_image_roots(tmp_path, call):
     stage(tmp_path)
     assert call("activate", version="v1")["state"] == "ok"

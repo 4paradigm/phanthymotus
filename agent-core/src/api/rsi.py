@@ -1,4 +1,4 @@
-"""Operator-facing RSI evidence and staged version management. Never starts motion."""
+"""Authenticated RSI evidence, staged versions and explicit operator-run controls."""
 from __future__ import annotations
 
 import asyncio
@@ -7,7 +7,7 @@ from dataclasses import asdict
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from rsi.runtime import MCPError, get_runtime
 
@@ -23,6 +23,15 @@ class Activate(BaseModel):
 class ClearPause(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm_scene_safe: StrictBool
+
+
+class LoopStart(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["single", "deliver_all", "rsi_evolve"]
+    dry_run: StrictBool = True
+    confirm_operator_present: StrictBool
+    max_episodes: int = Field(default=1, ge=1, le=20)
+    scene_config: dict | None = None
 
 
 @contextmanager
@@ -49,6 +58,23 @@ def _episode(episode_id: str):
 @router.get("/status")
 async def status():
     return await get_runtime().status()
+
+
+@router.post("/loop/start")
+async def loop_start(body: LoopStart):
+    import auth
+
+    if not body.dry_run and not body.confirm_operator_present:
+        raise HTTPException(422, "explicit operator presence required for motion")
+    if not body.dry_run and not auth.is_enabled():
+        raise HTTPException(409, "enable Core authentication before allowing motion")
+    with _errors():
+        return await get_runtime().start_loop(**body.model_dump())
+
+
+@router.post("/loop/stop")
+async def loop_stop():
+    return await get_runtime().stop_loop()
 
 
 @router.get("/episodes")
