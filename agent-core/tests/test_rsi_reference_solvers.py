@@ -11,6 +11,7 @@ GRASP = Path(__file__).resolve().parents[1] / "src/rsi/reference_solvers/tron2_b
 V6 = runpy.run_path(str(GRASP / "v6/solver.py"))["solve"]
 V7 = runpy.run_path(str(GRASP / "v7/solver.py"))["solve"]
 V8 = runpy.run_path(str(GRASP / "v8/solver.py"))
+V9 = runpy.run_path(str(GRASP / "v9/solver.py"))
 
 
 def fallen(x, y, yaw):
@@ -50,7 +51,7 @@ def test_hook_shift_is_only_for_deep_sideways_bottles(x, y, yaw, hook_y):
 @pytest.mark.parametrize("degrees", range(0, 180, 30))
 def test_open_zone_stand_up_is_identical_to_v6(degrees):
     data = fallen(.40, .10, math.radians(degrees))
-    assert V8["solve"](data) == V7(data) == V6(data)
+    assert V9["solve"](data) == V8["solve"](data) == V7(data) == V6(data)
 
 
 def test_upright_transfer_and_return_are_identical_to_v6():
@@ -58,6 +59,7 @@ def test_upright_transfer_and_return_are_identical_to_v6():
     data.update(pose_type="upright", target_pose=[.40, .10, -.440+.089])
     del data["bottle_yaw_rad"]
     assert V7(data) == V6(data)
+    assert V9["solve"](data) == V8["solve"](data)
 
 
 @pytest.mark.parametrize("x, y, yaw", [
@@ -87,7 +89,66 @@ def test_v8_s0_return_splits_only_the_reverse_lower_clear_chord():
                 table_z_m=-.450, upper_z_m=-.163, overhang_bottom_z_m=-.185,
                 q_start=[.12, .25, 0., -2.35, 0., -.45, 0.] + [.10]*9)
     result = V8["solve"](data)
+    assert V9["solve"](data) == result
     lower = next(step for step in result["reverse"] if step["action"] == "lower_clear")
     mid, end = lower.pop("via_waypoints")
     assert mid in lower["q_waypoints"][1:-1] and end == lower["q_waypoints"][-1]
     assert result == V7(data)
+
+
+def test_v9_blade_clears_the_roof_in_episode_993b69d6():
+    data = fallen(.523, .115, 1.53)
+    roof = data["table_z_m"] + 2*data["bottle_radius_m"]
+
+    def projected_clearance(solver):
+        engage = solver["solve"](data)["extract_plan"][2]
+        tcp, rot, *_ = solver["_fk"](np.array(engage["via_waypoints"][-1]))
+        tip = tcp - .050*rot[:, 2]
+        pitch = math.asin(rot[2, 2])
+        # Project the underside 12 mm below the blade axis at the measured bottle center.
+        underside = tip[2] + (tip[0] - .525)*math.tan(pitch) - .012
+        return tip, underside - roof
+
+    _, before = projected_clearance(V8)
+    tip, after = projected_clearance(V9)
+    assert tip == pytest.approx([.643, .115, -.407], abs=.0002)
+    assert before < -.018 and after == pytest.approx(.00195, abs=.00025)
+
+
+def test_v9_d405_stays_below_lip_between_engagement_targets():
+    path = V9["solve"](fallen(.523, .115, 1.53))["extract_plan"]
+    mid, end = path[2]["via_waypoints"]
+    # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
+    offset = [.101184167, .012620250, .111697481]
+    heights = []
+    for q in np.linspace(mid, end, 201):
+        tcp, rot, *_ = V9["_fk"](q)
+        x, _, z = tcp + rot @ offset
+        if x >= .510:
+            heights.append(z)
+    assert heights and max(heights) <= -.255
+
+
+@pytest.mark.parametrize("table, lip, hi, low, clear", [
+    (-.440, -.185, -.365, -.407, -.355), (-.450, -.185, -.365, -.410, -.355),
+    (-.440, -.191, -.371, -.413, -.361), (-.450, -.180, -.365, -.410, -.355),
+])
+def test_v9_limits_extraction_heights_by_both_table_and_lip(table, lip, hi, low, clear):
+    data = fallen(.523, .115, 1.53)
+    data.update(table_z_m=table, overhang_bottom_z_m=lip, target_pose=[.523, .115, table+.031])
+    entry, reach, engage, pull, lift, _ = V9["solve"](data)["extract_plan"]
+    assert entry["center"][2] == reach["center"][2] == pytest.approx(hi)
+    assert engage["center"][2] == pull["center"][2] == pytest.approx(low)
+    tcp, rot, *_ = V9["_fk"](np.array(pull["via_waypoints"][0]))
+    assert tcp[2] - .050*rot[2, 2] == pytest.approx(low+.002, abs=.0002)
+    assert lift["center"][2] == pytest.approx(clear)
+
+
+@pytest.mark.parametrize("x, reach, beta", [(.530, .650, 20.), (.531, .651, 18.), (.680, .690, 18.)])
+def test_v9_pitch_changes_at_650_mm_nominal_reach(x, reach, beta):
+    path = V9["solve"](fallen(x, .100, 1.57))["extract_plan"]
+    assert path[1]["center"][0] == pytest.approx(reach)
+    assert path[1]["via_waypoints"][-1][3] <= -.175
+    for q, pitch in zip(path[2]["via_waypoints"], ((3. + beta)/2, beta), strict=True):
+        _, rot, *_ = V9["_fk"](np.array(q))
+        assert rot[2, 2] == pytest.approx(math.sin(math.radians(pitch)), abs=.002)
