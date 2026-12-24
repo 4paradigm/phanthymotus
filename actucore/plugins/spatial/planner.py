@@ -107,7 +107,7 @@ class TrajectoryPlanner:
         path: np.ndarray,
         q_obs: dict[str, float] | None,
         *,
-        max_torso_tilt_rad: float = math.radians(30.0),
+        max_torso_tilt_rad: float = math.radians(15.0),
     ) -> float:
         """Full-path conservative collision, torso-tilt, and radial CoM stability check.
 
@@ -437,7 +437,7 @@ class TrajectoryPlanner:
                         probe_safe, _, _ = self.collision.evaluate(fk_probe)
                     if probe_safe and (
                         not self.tree.has_rotational_torso_pitch
-                        or self.tree.torso_tilt_rad(fk_probe) <= math.radians(30.0)
+                        or self.tree.torso_tilt_rad(fk_probe) <= math.radians(15.0)
                     ):
                         t_part = torso_parts[0] if torso_parts else "torso"
                         t_joints = {
@@ -1033,7 +1033,10 @@ class TrajectoryPlanner:
             )
             tol_ok = sr.converged or (s < n_steps and sr.max_pos_err_m < 0.012 and sr.max_rot_err_rad < 0.06)
             if not tol_ok:
-                raise PlanError("parallel_ik_failed", f"coupled parallel step failed at {s}/{n_steps} (err={sr.max_pos_err_m:.4f} m)")
+                raise PlanError(
+                    "parallel_ik_failed",
+                    f"coupled parallel step failed at {s}/{n_steps} (pos_err={sr.max_pos_err_m:.4f} m, rot_err={sr.max_rot_err_rad:.3f} rad)",
+                )
             q_iter = sr.q_next
             any_torso = any_torso or sr.recruited_shared_torso
             knots.append(q_iter.copy())

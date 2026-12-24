@@ -495,9 +495,20 @@ class SpatialActionSequencePlugin:
         except PlanError as exc:
             return exc.to_dict()
         fk = tree.forward_kinematics(q_meas, q_obs)
+        # Compute URDF neutral zero-pose FK (0 clamped into joint limits) so the Agent
+        # knows each part's natural resting position (e.g. arms hanging down) without guessing.
+        q_zero = np.array(
+            [
+                0.0 if tree.act_types[i] == "continuous" else max(float(tree.act_lower[i]), min(float(tree.act_upper[i]), 0.0))
+                for i in range(tree.dof)
+            ],
+            dtype=float,
+        )
+        fk_zero = tree.forward_kinematics(q_zero, q_obs)
         parts_out: dict[str, Any] = {}
         for pname, spec in tree.parts.items():
             p, R = tree.part_pose(pname, fk) if spec.tip_link in fk else (np.zeros(3), np.eye(3))
+            p_zero = tree.part_pose(pname, fk_zero)[0] if spec.tip_link in fk_zero else p
             q_xyzw = matrix_to_quat_xyzw(R)
             joints_info = []
             for i in spec.act_indices:
@@ -524,6 +535,7 @@ class SpatialActionSequencePlugin:
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
                 "position_m": [round(float(v), 4) for v in p],
+                "zero_pose_position_m": [round(float(v), 4) for v in p_zero],
                 "quat_xyzw": [round(float(v), 4) for v in q_xyzw],
                 "pointing_dir_in_base": pointing_dir,
                 "joint_types": list(spec.joint_types),

@@ -25,8 +25,8 @@ def build_tool_schema(
         "description": (
             "通用全身空间动作控制卡片（Space → Control，自动适配单/双臂、垂直滑轨/旋转腰腿/头部/夹爪等 URDF 构型，"
             "内置 S 曲线平滑、Task-Space QP、严格分体隔离与 URDF 全链 CBF 自碰撞避让）。"
-            "【调用原则】1) 先调 get_state 读当前位姿（position_m、pointing_dir_in_base、z_range_m、body_landmarks_m）；"
-            "2) 空间移动优先用 move 且**不要随意编造 quat_xyzw**（留空即 3-DoF 位置控制，最可靠）；"
+            "【调用原则】1) 先调 get_state 读当前位姿（position_m、zero_pose_position_m、pointing_dir_in_base、z_range_m、body_landmarks_m）；"
+            "2) 空间移动/放手复位优先用 move（参考 zero_pose_position_m），且**不要随意编造 quat_xyzw**（留空即 3-DoF 位置控制，最可靠）；"
             "3) 调躯干/升降高度优先用 move 传 position:[null, null, z]（z 须在 z_range_m 内，勿锁死 X/Y）；"
             "4) 抬头/低头/转头看方向优先用 execute 的 look_at（看高处 z 大=抬头，看低处 z 小=低头）；"
             "5) 仅在明确关节方向（参考 axis_in_base 右手定则）或按 suggested_torso 调整时用 movej。"
@@ -172,7 +172,7 @@ def build_tool_schema(
             "x-action-params": {
                 "get_state": {
                     "params": [],
-                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、base_frame.axes（前后左右上下）、floor_z_m、body_landmarks_m，以及各 part 的 position_m、pointing_dir_in_base（朝向单位向量）、z_range_m（躯干/升降高度范围）、controllable_axes、关节当前值/axis_in_base/limits。",
+                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、base_frame.axes（前后左右上下）、floor_z_m、body_landmarks_m，以及各 part 的 position_m、zero_pose_position_m（URDF 零位自然参考坐标）、pointing_dir_in_base（朝向单位向量）、z_range_m、controllable_axes、关节当前值/axis_in_base/limits。",
                 },
                 "move": {
                     "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed"],
