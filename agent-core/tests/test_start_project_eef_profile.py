@@ -1023,3 +1023,152 @@ def test_start_project_merges_two_wired_hand_cards_for_armnavi(monkeypatch):
     assert merged['arms']['arm_l']['tcp_offset'] == LEFT_PROFILE['tcp_offset']
     assert merged['arms']['arm_r']['approach_mode'] == 'top_down'
 
+
+def test_start_project_does_not_cache_transient_eef_probe_failure_and_fails_closed(monkeypatch):
+    """A transient probe error on a hand card must NOT be cached as `{}` and silently
+    downgraded to a preset — subsequent probes retry, and persistent failure fails closed."""
+    attempts = {'hand': 0}
+    starts = {}
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            if cid == HAND:
+                attempts['hand'] += 1
+                if attempts['hand'] == 1:
+                    raise TimeoutError('hand mcp busy')
+                return {'code': 200, 'data': {'state': 'running', 'eef_profile': EEF_PROFILE, 'topic_out': []}}
+            data = {'state': 'running', 'topic_out': []}
+            if cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(IK, 'ik'),
+            _card(ARMNAVI, 'armnavi'),
+            _card(SERVO, 'arm_servo'),
+            _card(HAND, 'eef_grasp'),
+        ],
+        'connections': [
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            {'fromCardId': IK, 'toCardId': ARMNAVI, 'fromPortIdx': '1',
+             'toPortIdx': '3', 'format': 'state/eef', 'fromTopic': '/actucore/ik/eef_pose'},
+            _conn(ARMNAVI, HAND, 'control/grasp', '/actucore/armnavi/grasp'),
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+        ],
+    }
+
+    # First card (`ik`) hits the transient timeout on HAND and fails closed; second card
+    # (`armnavi`) retries HAND (proving the failure was NOT cached as `{}`) and succeeds!
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is False
+    assert attempts['hand'] >= 2
+    assert starts[ARMNAVI]['eef_profile'] == EEF_PROFILE
+
+
+def test_start_project_fails_closed_on_stray_hand_with_two_control_eef_chains(monkeypatch):
+    """When two independent `control/eef` chains share a canvas and one chain has no
+    explicit `control/grasp`/`state/grasp` wire, it must NOT silently steal a stray
+    unwired hand card's `eef_profile`."""
+    ARMNAVI2 = 'card-armnavi-2'
+    IK2 = 'card-ik-2'
+    SERVO2 = 'card-servo-2'
+    starts = {}
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            data = {'state': 'running', 'topic_out': []}
+            if cid == HAND:
+                data['eef_profile'] = EEF_PROFILE
+            elif cid in (IK, IK2):
+                data['topic_out'] = [
+                    {'topic': f'/{cid}/cmd', 'format': 'control/joint'},
+                    {'topic': f'/{cid}/eef', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid in (ARMNAVI, ARMNAVI2):
+                data['topic_out'] = [{'topic': f'/{cid}/cmd', 'format': 'control/eef'}]
+            elif cid in (SERVO, SERVO2):
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 7}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'), _card(IK, 'ik'), _card(SERVO, 'arm_servo'),
+            _card(ARMNAVI2, 'armnavi'), _card(IK2, 'ik'), _card(SERVO2, 'arm_servo'),
+            _card(HAND, 'eef_grasp'),  # unwired stray hand card!
+        ],
+        'connections': [
+            _conn(ARMNAVI, IK, 'control/eef', '/c1/eef'),
+            _conn(IK, SERVO, 'control/joint', '/c1/joint'),
+            _conn(ARMNAVI2, IK2, 'control/eef', '/c2/eef'),
+            _conn(IK2, SERVO2, 'control/joint', '/c2/joint'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is False
+    # Neither unwired chain silently received the stray hand's profile
+    assert ARMNAVI not in starts and ARMNAVI2 not in starts
+
+

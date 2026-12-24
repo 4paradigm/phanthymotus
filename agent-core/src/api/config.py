@@ -1154,6 +1154,7 @@ async def _do_start_project_impl():
         return out
 
     standalone_info_cache: dict[str, dict] = {}
+    probe_errors: dict[str, str] = {}
 
     async def _probe_card_info(target_cid: str) -> dict:
         if target_cid in resolved_info:
@@ -1177,10 +1178,17 @@ async def _do_start_project_impl():
             )
             data = payload_of(info_res) or {}
         except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): {err_msg}'
             print(f'[start_project] eef_profile pre-start info probe failed for {target_cid} ({tool_name}): {exc}')
-            data = {}
-        standalone_info_cache[target_cid] = data if isinstance(data, dict) else {}
-        return standalone_info_cache[target_cid]
+            # Never cache a transient probe failure as `{}` so a subsequent card in the
+            # same project start can retry and so callers see why `eef_profile` was missed.
+            return {}
+        if isinstance(data, dict):
+            probe_errors.pop(target_cid, None)
+            standalone_info_cache[target_cid] = data
+            return data
+        return {}
 
     def _might_declare_eef_profile(target_card: dict) -> bool:
         """Return True only when a card explicitly declares end-effector capability
@@ -1279,30 +1287,43 @@ async def _do_start_project_impl():
             c.get('toCardId') for c in connections
             if str(c.get('format') or '') == 'control/grasp'
             and c.get('fromCardId') not in peer_eef_cards and c.get('toCardId')
-        } - chain_grasp_cards
-        to_probe = [
+        } | {
+            c.get('fromCardId') for c in connections
+            if str(c.get('format') or '') == 'state/grasp'
+            and c.get('toCardId') not in peer_eef_cards and c.get('fromCardId')
+        }
+        other_grasp_cards -= chain_grasp_cards
+        has_other_eef_chain = any(
+            str(c.get('format') or '') == 'control/eef'
+            and c.get('fromCardId') not in peer_eef_cards
+            and c.get('toCardId') not in peer_eef_cards
+            for c in connections
+        )
+        standalone_eef_cids = {
             c.get('id', '') for c in cards
             if c.get('id') and c.get('id') != card_id
+            and c.get('id') not in peer_eef_cards
             and c.get('id') not in other_grasp_cards
-            and (
-                (uses_eef and _might_declare_eef_profile(c))
-                or c.get('id') in chain_grasp_cards
+            and _might_declare_eef_profile(c)
+        }
+        to_probe = [
+            cid for cid in (
+                (chain_grasp_cards | standalone_eef_cids) if uses_eef else chain_grasp_cards
             )
-            and c.get('id') not in resolved_info
-            and c.get('id') not in standalone_info_cache
+            if cid and cid != card_id
+            and cid not in resolved_info
+            and cid not in standalone_info_cache
         ]
         if to_probe:
             import asyncio
             await asyncio.gather(*(_probe_card_info(cid) for cid in to_probe))
 
-        def _collect_profiles(candidate_cids: set[str] | None) -> list[tuple[str, dict]]:
+        def _collect_profiles(candidate_cids: set[str]) -> list[tuple[str, dict]]:
             seen_cids: set[str] = set()
             collected: list[tuple[str, dict]] = []
             for source_map in (resolved_info, standalone_info_cache):
                 for cid, info in source_map.items():
-                    if cid == card_id or cid in seen_cids or cid in other_grasp_cards:
-                        continue
-                    if candidate_cids is not None and cid not in candidate_cids:
+                    if cid == card_id or cid in seen_cids or cid not in candidate_cids:
                         continue
                     prof = (info or {}).get('eef_profile')
                     if isinstance(prof, dict) and prof:
@@ -1310,11 +1331,48 @@ async def _do_start_project_impl():
                         collected.append((cid, prof))
             return collected
 
-        # Prefer hand cards explicitly wired to our own control/eef chain when present
+        # Collect from cards declaring EEF capability OR already-started cards that
+        # returned an explicit `eef_profile` (excluding cards bound to other chains).
+        other_eef_cards = {
+            cid for c in connections
+            if str(c.get('format') or '') == 'control/eef'
+            for cid in (c.get('fromCardId'), c.get('toCardId'))
+            if cid and cid not in peer_eef_cards
+        }
+        collectable_standalone_cids = standalone_eef_cids | {
+            cid for cid, info in resolved_info.items()
+            if cid != card_id
+            and cid not in peer_eef_cards
+            and cid not in other_grasp_cards
+            and cid not in other_eef_cards
+            and isinstance((info or {}).get('eef_profile'), dict)
+            and bool(info.get('eef_profile'))
+        }
+
+        # Prefer hand cards explicitly wired to our own control/eef chain when present.
         found = _collect_profiles(chain_grasp_cards) if chain_grasp_cards else []
+        if not found and uses_eef and collectable_standalone_cids:
+            stray_found = _collect_profiles(collectable_standalone_cids)
+            if stray_found and has_other_eef_chain:
+                return (
+                    {},
+                    f'画布中存在多条独立的 control/eef 链路且卡片 {card_id} 未连线 control/grasp / state/grasp，'
+                    f'拒绝猜测未连线的末端抓取卡 {[cid for cid, _ in stray_found]}；请显式连线对应手/夹爪卡',
+                )
+            found = stray_found
         if not found:
-            found = _collect_profiles(None)
-        if not found:
+            relevant_failed = [
+                probe_errors[cid] for cid in (
+                    (chain_grasp_cards | (standalone_eef_cids if uses_eef else set()))
+                )
+                if cid in probe_errors
+            ]
+            if relevant_failed:
+                return (
+                    {},
+                    f'未能获取末端执行器 eef_profile（探测失败：{"; ".join(relevant_failed)}）；'
+                    f'为避免按错误预设 TCP 偏移运动，拒绝静默降级',
+                )
             return {}, ''
         if len(found) == 1:
             return found[0][1], ''

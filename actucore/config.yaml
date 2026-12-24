@@ -398,8 +398,9 @@ plugins:
   ik:
     # 通用逆运动学（IK）卡片：把末端单点或连续位姿序列求解为 motus.control/1
     # 关节位置指令流，直接复用现有驱动的 servo 卡片与 ControlSink 安全检查链。
-    # 注：与 vla/navi 一致，卡片 start() 默认惰性待命（不主动发运动指令），
-    # 仅在画布显式连线并收到目标动作（move_to/approach/pick）后才输出流控。
+    # 注：actucore/main.py 仅加载 enabled: true 的插件（设为 false 会导致画布侧边栏无法发现该卡片），
+    # 故与同仓库 vla/navi 保持 enabled: true；安全门禁由惰性 start()（启动后不主动输出控制帧）、
+    # 下游驱动默认 dry_run: true 及 ControlSink 限位/新鲜度门禁共同保障。
     enabled: true
     topic: /actucore/ik/cmd
     pose_topic: /actucore/ik/eef_pose
@@ -435,7 +436,9 @@ plugins:
     # 通用机械臂 3D 视觉抵近与对准卡片：
     # 消费 vop + 对齐深度图 + 相机外参 + 末端位姿反馈，按当前手/夹爪的 eef_profile
     # （TCP 偏移与接近模式）实时求解安全抵近位姿，输出 control/eef 给 ik 或 servo_eef。
-    # 注：与 vla/navi 一致，start() 默认惰性待命，不自动触发机械臂运动。
+    # 注：actucore/main.py 仅加载 enabled: true 的插件（设为 false 会导致画布侧边栏无法发现该卡片），
+    # 故与同仓库 vla/navi 保持 enabled: true；安全门禁由惰性 start()、缺失外参/桌面 fail-closed
+    # 门禁与下游 arm_servo 默认 dry_run: true 共同保障。
     enabled: true
     topic: /actucore/armnavi/cmd
     view_topic: /actucore/armnavi/view

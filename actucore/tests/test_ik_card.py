@@ -1899,3 +1899,80 @@ def test_ik_config_validation_and_stream_scene_clear():
         "scene": {"frame": "base_link", "table": None, "obstacles": []},
     })))
     assert card._stream_scene is None
+
+
+def test_ik_ttl_floor_applies_consistently_when_driver_omits_watchdog_and_ttl_cap():
+    """When downstream descriptor declares neither `watchdog_ms` nor `max_command_ttl_ms`
+    (`ttl_cap == 0`), IK must still apply the 150 ms cross-domain jitter floor and surface
+    the effective `ttl_ms` in `info()`."""
+    desc = _single_arm_descriptor(expected_hz=30.0)
+    desc["rate"].pop("watchdog_ms", None)
+    desc["rate"].pop("max_command_ttl_ms", None)
+    card = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "rate_hz": 30.0}, executor=None)
+    res = card.dispatch("ik", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/robot/joints"],
+    })
+    assert res["state"] == "running", res
+    info = card.dispatch("ik", {"action": "info"})
+    assert info["ttl_ms"] >= 150
+
+
+def test_scene_table_wire_contract_round_trips_between_armnavi_and_ik_collision():
+    """`armnavi.scene.TableSurface.to_wire_dict()` keys (`front_x_m`, `min_y_m`, `max_y_m`)
+    must round-trip cleanly into `ik.collision.SelfCollisionChecker`, and legacy alias
+    `x_min_m` must also be honoured."""
+    from plugins.armnavi.scene import TableSurface
+    from plugins.ik.collision import SelfCollisionChecker
+    from plugins.ik.solver import IKSolver
+
+    solver = IKSolver(urdf_xml=SEVEN_DOF_URDF, joint_names=ARM_JOINTS, tip_link="ee_link")
+    checker = SelfCollisionChecker(urdf_xml=SEVEN_DOF_URDF)
+    q = [0.0] * len(ARM_JOINTS)
+    flange = solver.forward(q)
+    fx, fy, fz = float(flange[0]), float(flange[1]), float(flange[2])
+
+    # Place table right below flange but with front edge strictly AHEAD of the arm (x > fx + 0.5)
+    # -> arm is behind the table front edge, so it MUST clear cleanly.
+    tbl_ahead = TableSurface(
+        z_m=fz + 0.20,
+        front_x_m=fx + 0.50,
+        back_x_m=fx + 1.20,
+        min_y_m=fy - 0.50,
+        max_y_m=fy + 0.50,
+        inliers=200,
+        confidence=1.0,
+    )
+    res_ahead = checker.check_environment(
+        dict(zip(ARM_JOINTS, q)),
+        table=tbl_ahead.to_wire_dict(),
+        base_link=solver.base_link,
+    )
+    assert res_ahead.colliding is False
+
+    # Now pull table front edge behind the flange -> MUST detect tabletop collision
+    tbl_under = TableSurface(
+        z_m=fz + 0.20,
+        front_x_m=fx - 0.30,
+        back_x_m=fx + 0.50,
+        min_y_m=fy - 0.50,
+        max_y_m=fy + 0.50,
+        inliers=200,
+        confidence=1.0,
+    )
+    res_under = checker.check_environment(
+        dict(zip(ARM_JOINTS, q)),
+        table=tbl_under.to_wire_dict(),
+        base_link=solver.base_link,
+    )
+    assert res_under.colliding is True and "桌" in res_under.reason
+
+    # Alias `x_min_m` must behave identically to `front_x_m`
+    res_alias_ahead = checker.check_environment(
+        dict(zip(ARM_JOINTS, q)),
+        table={"z_m": fz + 0.20, "x_min_m": fx + 0.50, "y_min_m": fy - 0.50, "y_max_m": fy + 0.50},
+        base_link=solver.base_link,
+    )
+    assert res_alias_ahead.colliding is False
+

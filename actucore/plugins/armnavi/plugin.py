@@ -990,7 +990,7 @@ class ArmNaviPlugin:
             self._state.pre_lift_flange = None
             self._state.transit_z_m = None
             self._approach_profile_base = new_profile
-            if new_profile.source == "driver":
+            if new_profile.source in ("driver", "cad", "measured"):
                 self._profile_notes = []
             else:
                 self._profile_notes = [

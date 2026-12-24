@@ -780,9 +780,24 @@ class SelfCollisionChecker:
             if isinstance(table, dict) and table.get("z_m") is not None:
                 try:
                     tbl_z = float(table["z_m"])
-                    tbl_front_x = float(table.get("front_x_m", -10.0))
-                    tbl_min_y = float(table["min_y_m"]) if table.get("min_y_m") is not None else None
-                    tbl_max_y = float(table["max_y_m"]) if table.get("max_y_m") is not None else None
+                    raw_front_x = table.get("front_x_m")
+                    if raw_front_x is None:
+                        raw_front_x = table.get("x_min_m")
+                    if raw_front_x is None:
+                        if not getattr(self, "_warned_table_front_x", False):
+                            log.warning(
+                                "scene.table missing 'front_x_m' (and alias 'x_min_m'); "
+                                "treating entire XY plane below z_m=%.3f as tabletop",
+                                tbl_z,
+                            )
+                            self._warned_table_front_x = True
+                        tbl_front_x = -10.0
+                    else:
+                        tbl_front_x = float(raw_front_x)
+                    raw_min_y = table.get("min_y_m") if table.get("min_y_m") is not None else table.get("y_min_m")
+                    raw_max_y = table.get("max_y_m") if table.get("max_y_m") is not None else table.get("y_max_m")
+                    tbl_min_y = float(raw_min_y) if raw_min_y is not None else None
+                    tbl_max_y = float(raw_max_y) if raw_max_y is not None else None
                 except (TypeError, ValueError):
                     tbl_z = None
 
