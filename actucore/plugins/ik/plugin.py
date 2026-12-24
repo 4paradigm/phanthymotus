@@ -597,7 +597,7 @@ class IKPlugin:
 
     def dispatch(self, name: str, args: dict):
         if name != self.PREFIX:
-            return None
+            return self._error(f"未知工具：{name!r}")
         args = args or {}
         action = args.get("action")
         try:
@@ -1124,14 +1124,12 @@ class IKPlugin:
                 if self._tracker is not None and self._tracker not in all_trackers:
                     all_trackers.append(self._tracker)
                 for tr in all_trackers:
-                    if "max_pos_step_m" in updated:
-                        tr._max_pos_step = float(self._cfg["max_pos_step_m"])
-                    if "max_rot_step_rad" in updated:
-                        tr._max_rot_step = float(self._cfg["max_rot_step_rad"])
-                    if "max_joint_jump_rad" in updated:
-                        tr._max_joint_jump = float(self._cfg["max_joint_jump_rad"])
-                    if "anchor_drift_rad" in updated:
-                        tr._anchor_drift = float(self._cfg["anchor_drift_rad"])
+                    tr.configure(
+                        max_pos_step=self._cfg["max_pos_step_m"] if "max_pos_step_m" in updated else None,
+                        max_rot_step=self._cfg["max_rot_step_rad"] if "max_rot_step_rad" in updated else None,
+                        max_joint_jump=self._cfg["max_joint_jump_rad"] if "max_joint_jump_rad" in updated else None,
+                        anchor_drift=self._cfg["anchor_drift_rad"] if "anchor_drift_rad" in updated else None,
+                    )
         return {"status": "ok", "updated": updated}
 
     @staticmethod

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import numbers
 import os
 import ssl
 import time
@@ -26,12 +27,18 @@ DEFAULT_ACP_CALLBACK_TIMEOUT_S = 5.0
 
 
 def _sanitize_json(value, *, path: str = "", dropped: list[str] | None = None):
-    """Replace non-finite floats (NaN/Inf) with None so `allow_nan=False` never drops an ACP completion."""
-    if isinstance(value, float):
-        if math.isfinite(value):
-            return value
+    """Replace non-finite real numbers (Python float / numpy.floating NaN/Inf) with None
+    and coerce numpy scalars to built-in Python types so `allow_nan=False` never drops an ACP completion."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        fval = float(value)
+        if math.isfinite(fval):
+            return fval
         if dropped is not None:
-            dropped.append(path or "<root>")
+            dropped.append(f"{path or '<root>'}={value!r}")
         return None
     if isinstance(value, dict):
         return {

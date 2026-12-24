@@ -233,3 +233,28 @@ def test_pass1_does_not_swallow_control_eef_plus_data_json_cycle():
     ordered, cyclic = order_cards_by_dependency(cards, conns)
     assert ordered == []
     assert {c['id'] for c in cyclic} == {'a', 'b'}
+
+
+def test_feedback_cycle_consumer_listed_after_producer_still_starts_first():
+    """Even when `armnavi` is listed BEFORE `ik` and `eef_grasp` in canvas card order,
+    consumers (`ik`, `eef_grasp`) must start before `armnavi` so their `state/*`
+    feedback topics are resolved when `armnavi` starts."""
+    cards = [
+        card('armnavi', 'armnavi'),
+        card('ik', 'ik'),
+        card('eef_grasp', 'eef_grasp'),
+        card('arm_servo', 'arm_servo'),
+    ]
+    conns = [
+        {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'state/eef'},
+        {**conn('armnavi', 'eef_grasp', '/actucore/armnavi/grasp', port='2'), 'format': 'control/grasp'},
+        {**conn('eef_grasp', 'armnavi', '/tianyi/eef_grasp/state'), 'format': 'state/grasp'},
+        {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert cyclic == []
+    names = [c['toolName'] for c in ordered]
+    assert names.index('ik') < names.index('armnavi')
+    assert names.index('eef_grasp') < names.index('armnavi')
+    assert names.index('ik') < names.index('arm_servo')

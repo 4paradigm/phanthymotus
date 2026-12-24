@@ -116,12 +116,13 @@ class Config:
     # Observation freshness & timeouts
     # On Tianyi 2.0 Jetson (`10.100.129.72`), measured live rates are:
     # VOP ~4.3 Hz (~230 ms period, occasional bursts up to ~800 ms), depth ~8 Hz,
-    # head torso_mount ~11.5 Hz, joint feedback ~27 Hz -> 1500 ms accommodates
-    # 2x-3x missed VOP frames without false blind dropouts (at default 0.08 m/s,
-    # worst-case travel over 1.5 s is <= 12 cm, bounded by standoff_m and tight
-    # `max_eef_age_ms = 500` clamped toward the driver watchdog).
-    max_obs_age_ms: int = 1500             # measured basis: Tianyi 2.0 VOP/depth/mount cadence
-    max_eef_age_ms: int = 500              # estimated (clamped toward driver watchdog)
+    # head torso_mount ~11.5 Hz, joint feedback ~27 Hz. `max_obs_age_ms = 1500` is
+    # an estimate derived from that cadence (2x-3x missed VOP frames + 800 ms burst);
+    # at default `max_linear_speed_m_s = 0.08`, 1.5 s corresponds to 0.12 m of blind
+    # motion if a target moves suddenly, so EEF pose feedback is gated separately
+    # by `max_eef_age_ms` (default 500 ms, tightened to driver `rate.max_obs_age_ms`).
+    max_obs_age_ms: int = 1500             # estimated from measured Tianyi 2.0 VOP/depth/mount cadence
+    max_eef_age_ms: int = 500              # estimated (tightened to downstream rate.max_obs_age_ms)
     acquire_timeout_s: float = 8.0         # estimated
     stuck_timeout_s: float = 5.0           # estimated
     stuck_min_progress_m: float = 0.005    # estimated
@@ -382,10 +383,11 @@ def adopt_descriptor(
     rate = descriptor.get("rate") or {}
     obs_budget = rate.get("max_obs_age_ms")
     if not isinstance(obs_budget, bool) and isinstance(obs_budget, (int, float)) and float(obs_budget) > 0:
-        # Downstream joint servos often declare 200-300 ms for 30 Hz joint telemetry;
-        # never crush 5-15 Hz RGB-D + VOP visual perception down to 300 ms. Only cap
-        # fast EEF pose feedback with a safe floor (>= 400 ms).
-        eef_budget = max(400, int(float(obs_budget)))
+        # Downstream joint servos declare ~200-300 ms for 30 Hz joint telemetry;
+        # honour that tighter budget for fast 15 Hz EEF pose feedback (with a 200 ms
+        # floor so sub-frame transport jitter does not drop live 15 Hz poses), while
+        # keeping visual VOP `max_obs_age_ms` separate for 4-8 Hz perception.
+        eef_budget = max(200, int(float(obs_budget)))
         if eef_budget < config.max_eef_age_ms:
             config.max_eef_age_ms = eef_budget
             notes.append(f"末端位姿反馈新鲜度上限按驱动要求收紧到 {eef_budget} ms")

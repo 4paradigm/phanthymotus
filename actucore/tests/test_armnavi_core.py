@@ -456,9 +456,10 @@ def test_adopt_descriptor_keeps_vision_age_budget_and_selects_nearest_arm():
             "arm_r": {"workspace": {"shoulder_origin_m": [0.0, -0.21, 0.02], "max_reach_m": 0.54}},
         },
     })
-    # Downstream 300 ms joint-servo age limit must NOT crush 10 Hz VOP+depth vision budget
+    # Downstream 300 ms joint-servo age limit must NOT crush 10 Hz VOP+depth vision budget,
+    # while fast 15 Hz EEF feedback honours the 300 ms budget directly.
     assert cfg.max_obs_age_ms >= 1000
-    assert cfg.max_eef_age_ms >= 400
+    assert cfg.max_eef_age_ms == 300
     assert P.select_best_arm((0.40, -0.18, -0.10), cfg) == "arm_r"
     assert P.select_best_arm((0.40, +0.18, -0.10), cfg) == "arm_l"
     assert P.arm_reach_spec(cfg, "arm_l") == ((0.0, 0.21, 0.02), 0.54)
@@ -1033,6 +1034,19 @@ def test_pre_lift_pulls_back_behind_close_table_edge_for_long_cad_fingers():
     assert st.pre_lift_flange is not None
     # Wrist stays <= 0.12 m so 20 cm extended fingers remain behind front_x=0.34 m while rising!
     assert st.pre_lift_flange[0] <= 0.125
+
+
+def test_adopt_descriptor_tightens_max_eef_age_honoring_driver_budget():
+    """`adopt_descriptor` tightens `max_eef_age_ms` to the driver's declared 300 ms budget
+    (rather than raising it to 400 ms) while enforcing a 200 ms floor for 15 Hz EEF poses."""
+    cfg = P.Config()
+    notes = P.adopt_descriptor(cfg, {"frame": "base_link", "rate": {"max_obs_age_ms": 300}})
+    assert cfg.max_eef_age_ms == 300
+    assert any("300 ms" in n for n in notes)
+
+    cfg_tiny = P.Config()
+    P.adopt_descriptor(cfg_tiny, {"frame": "base_link", "rate": {"max_obs_age_ms": 80}})
+    assert cfg_tiny.max_eef_age_ms == 200
 
 
 

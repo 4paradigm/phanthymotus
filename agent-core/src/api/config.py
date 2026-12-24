@@ -217,16 +217,24 @@ def _order_feedback_cycle(remaining, connections):
                     stack.append(nxt)
         return False
 
-    def _kahn(conns_list, cards_list):
+    def _kahn(conns_list, cards_list, *, priority_first: set[str] | None = None, priority_last: set[str] | None = None):
         deps: dict[str, set[str]] = {}
         for conn in conns_list:
             deps.setdefault(conn['toCardId'], set()).add(conn['fromCardId'])
+        p_first = priority_first or set()
+        p_last = priority_last or set()
         out, done = [], set()
         left = list(cards_list)
         while left:
             ready = [c for c in left if deps.get(c.get('id'), set()) <= done]
             if not ready:
                 break
+            if p_first or p_last:
+                # Explicitly pin consumers of relaxed control/* edges ahead of their
+                # producers so card order in the canvas layout can never invert them.
+                ready.sort(key=lambda c: (
+                    0 if c.get('id') in p_first else (2 if c.get('id') in p_last else 1)
+                ))
             out.extend(ready)
             done.update(c.get('id') for c in ready)
             left = [c for c in left if c.get('id') not in done]
@@ -235,14 +243,24 @@ def _order_feedback_cycle(remaining, connections):
     # Pass 1: relax cyclic `control/eef` and `control/grasp` edges ONLY when a
     # `state/*` feedback path returns from destination to source, so `ik` and
     # `eef_grasp` start before `armnavi` while mis-wired `data/json` cycles stay cyclic.
-    pass1_conns = [
-        conn for conn in rem_conns
-        if not (
+    pass1_conns = []
+    relaxed_consumers: set[str] = set()
+    relaxed_producers: set[str] = set()
+    for conn in rem_conns:
+        if (
             str(conn.get('format') or '') in ('control/eef', 'control/grasp')
             and _can_reach(conn['toCardId'], conn['fromCardId'], state_adj)
-        )
-    ]
-    ordered, leftover = _kahn(pass1_conns, remaining)
+        ):
+            relaxed_consumers.add(conn['toCardId'])
+            relaxed_producers.add(conn['fromCardId'])
+        else:
+            pass1_conns.append(conn)
+    ordered, leftover = _kahn(
+        pass1_conns,
+        remaining,
+        priority_first=relaxed_consumers - relaxed_producers,
+        priority_last=relaxed_producers - relaxed_consumers,
+    )
     if not leftover:
         return ordered, []
 

@@ -1357,11 +1357,19 @@ def test_post_acp_sanitizes_nan_and_inf_instead_of_dropping_completion(monkeypat
         "act-123",
         "armnavi",
         "completed",
-        {"reason": "done", "position_error_m": float("nan"), "nested": [float("inf"), 1.25]},
+        {
+            "reason": "done",
+            "position_error_m": float("nan"),
+            "np_nan": np.float32("nan"),
+            "np_int": np.int64(7),
+            "nested": [float("inf"), np.float64(1.25)],
+        },
     )
     assert ok is True
     parsed = json.loads(captured["body"])
     assert parsed["result"]["position_error_m"] is None
+    assert parsed["result"]["np_nan"] is None
+    assert parsed["result"]["np_int"] == 7
     assert parsed["result"]["nested"] == [None, 1.25]
 
 
