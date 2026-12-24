@@ -13,6 +13,7 @@ import pytest
 from vision_stubs import _FakeExecutor, _wait_until  # noqa: F401  (sets up the ROS stubs)
 
 import plugins.tts as tts  # noqa: E402
+from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
 
 
 def _capture_hooks(monkeypatch):
@@ -43,11 +44,13 @@ def test_fire_hook_without_params_keeps_the_old_body(monkeypatch):
 def test_fire_hook_delivers_in_call_order(monkeypatch):
     """on_speaking must reach the card before the on_idle that ends the same
     utterance, however short the utterance."""
-    sent, done = _capture_hooks(monkeypatch)
+    sent, _done = _capture_hooks(monkeypatch)
     tts.fire_hook("on_speaking", {"error": True})
     tts.fire_hook("on_idle")
-    assert done.wait(2)
-    assert [payload["hook"] for _, payload in sent] == ["on_speaking", "on_idle"]
+    # Wait for the delivery itself, not for the first call: the sender thread
+    # appends the second entry only after the first request has returned.
+    assert _wait_until(lambda: [payload["hook"] for _, payload in sent]
+                       == ["on_speaking", "on_idle"])
 
 
 def test_speak_lists_the_error_flag():
@@ -95,8 +98,6 @@ def test_speak_rejects_a_non_boolean_error(bad):
 
 
 # ── vits2-zh-en（默认引擎）走的是另一份实现，钩子和 error 在这里钉住 ─────────────
-
-from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
 
 
 def test_vits2_queue_items_carry_the_error_flag():
@@ -185,3 +186,38 @@ def test_sherpa_mid_utterance_failure_still_closes_with_on_idle(monkeypatch):
 
     assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
     assert completed and completed[0][1] is True
+
+
+class _SilentAfterDryRunAdapter(_FakeSherpaAdapter):
+    """Audio for node.start()'s dry-run probe, nothing for a real utterance, so
+    the worker runs the utterance to completion without ever emitting a frame."""
+
+    def synthesize_stream(self, text):
+        if text == ".":
+            yield b"\x00" * 3200
+            return
+        return
+        yield  # pragma: no cover  (keeps this a generator that yields nothing)
+
+
+def test_sherpa_silent_utterance_fires_neither_hook(monkeypatch):
+    """on_idle is paired with on_speaking on the normal path too. An utterance
+    that never produced a frame never told a card it was speaking, so it must
+    not send an on_idle on its own."""
+    fired, completed = [], []
+    monkeypatch.setattr(tts, "fire_hook",
+                        lambda name, params=None: fired.append((name, params)))
+    monkeypatch.setattr(tts, "_complete_action",
+                        lambda action_id, text, frames, interrupted:
+                        completed.append(action_id))
+    monkeypatch.setattr(tts, "_build_tts_adapter",
+                        lambda cfg, on_status=None: _SilentAfterDryRunAdapter())
+    plugin = tts.SherpaOnnxTTSPlugin(
+        {"engine": "kokoro-multi", "device": "gpu", "speed": 1.0}, _FakeExecutor())
+
+    plugin.dispatch("tts", {"action": "speak", "text": " "})
+
+    # on_idle would be fired before the action completes, so completion is the
+    # point past which the utterance can no longer send a hook.
+    assert _wait_until(lambda: len(completed) == 1)
+    assert fired == []

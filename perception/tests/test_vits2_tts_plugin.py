@@ -759,6 +759,29 @@ def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared
     assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
 
 
+def test_an_utterance_with_no_audio_fires_neither_hook(monkeypatch, prepared, completions):
+    """on_idle is paired with on_speaking on the normal path too: an utterance
+    that ends without ever producing a frame never told a card it was speaking,
+    so it must not send an on_idle on its own."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    def silent_stream(text, reading_language=None):
+        return
+        yield  # pragma: no cover  (keeps this a generator that yields nothing)
+
+    monkeypatch.setattr(_installed(plugin), "synthesize_stream", silent_stream)
+    plugin.dispatch("tts", {"action": "speak", "text": "没有声音的一句话"})
+
+    # on_idle precedes the action completion, which is the point past which the
+    # utterance can no longer send a hook.
+    assert _wait_until(lambda: len(completions) == 1)
+    assert completions[0][2] == 0, "no frame was sent"
+    assert fired == []
+
+
 # ── the shared tts tool keeps its shape for every engine ─────────────────────
 
 def test_each_card_action_shows_only_its_own_fields():

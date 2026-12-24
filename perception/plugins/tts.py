@@ -178,7 +178,9 @@ def fire_hook(name: str, params: dict | None = None) -> None:
     One sender thread delivers calls in the order they were fired: on_speaking
     must reach the card before the on_idle ending the same utterance, even for
     a one-frame utterance. Each call still has its own 2 s timeout; the next
-    hook waits behind it at most that long.
+    hook waits behind it at most that long. The queue put sits inside the
+    sender lock so the enqueue order is the call order even when two threads
+    fire concurrently.
     """
     global _HOOK_SENDER
     with _HOOK_SENDER_LOCK:
@@ -186,7 +188,7 @@ def fire_hook(name: str, params: dict | None = None) -> None:
             _HOOK_SENDER = threading.Thread(
                 target=_hook_sender, name="tts-hooks", daemon=True)
             _HOOK_SENDER.start()
-    _HOOK_QUEUE.put((name, params))
+        _HOOK_QUEUE.put((name, params))
 
 
 def utterance_error(item) -> bool:
@@ -1898,8 +1900,11 @@ class _TTSNode(Node):
                 # Every utterance end fires it, not just action-bearing ones:
                 # README_dev documents "speakers also fire it when speech ends",
                 # and a face card bound to on_idle must not stick on the talking
-                # face after a topic-driven utterance.
-                fire_hook("on_idle")
+                # face after a topic-driven utterance. Paired with on_speaking,
+                # as on the exception path: an utterance interrupted before its
+                # first frame never told a card it was speaking.
+                if speaking_notified:
+                    fire_hook("on_idle")
                 speaking_notified = False
                 if _action_id:
                     _complete_action(_action_id, text, frames_sent, was_interrupted)

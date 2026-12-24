@@ -672,8 +672,11 @@ class _Vits2TTSNode(Node):
                 eof_published = True
                 # on_idle for every utterance end, not just action-bearing ones
                 # (see plugins/tts.py): a topic-driven utterance has no action_id
-                # but must still tell the bound card that speech ended.
-                fire_hook("on_idle")
+                # but must still tell the bound card that speech ended. Paired
+                # with on_speaking, as on the exception path.
+                if speaking_notified:
+                    fire_hook("on_idle")
+                speaking_notified = False
                 speaking_notified = False
                 _complete_action(action_id, text, frames_sent, interrupted)
                 if interrupted:
