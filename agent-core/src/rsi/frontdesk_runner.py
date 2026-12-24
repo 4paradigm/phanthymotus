@@ -24,6 +24,7 @@ from .runtime import MCPError, _latched
 SOLVERS = {"perception": "tron2_bottle_locator", "control": "tron2_bottle_grasp"}
 TASK = "shanghai_frontdesk"
 DIMENSIONS = ("bottle_height_m", "bottle_radius_m")
+TARGET_FIELDS = (*DIMENSIONS, "target_pose", "place_pose")
 
 
 class Scene(BaseModel):
@@ -158,7 +159,10 @@ class FrontdeskRunner:
         result = self.frames(label)
         frame = await result if inspect.isawaitable(result) else result
         frame.validate()
-        self.images[self.prefix + label] = frame.jpeg
+        key = self.prefix + label
+        if label in ("extract", "post_extract") and key in self.images:
+            key += "_2"
+        self.images[key] = frame.jpeg
         return frame
 
     async def _solve(self, kind, inputs, **extra):
@@ -205,15 +209,23 @@ class FrontdeskRunner:
                 raise RuntimeError("operator must start at verified Home")
             q[:14] = pose["target_q"]
         plan = await self._solve("control", dict(self.geometry, **self.target, q_start=q))
-        held = plan["held_object"]
-        if (any(plan.get(k) != v for k, v in self.target.items())
-                or held["half_length"] != self.target["bottle_height_m"]/2
-                or held["radius"] != self.target["bottle_radius_m"]):
+        if any(plan.get(k) != self.target[k] for k in TARGET_FIELDS):
             raise ValueError("solver changed target or payload")
+        pose = self.target.get("pose_type", "upright")
+        if (plan.get("pose_type", "upright") != pose
+                or pose == "fallen" and plan.get("bottle_yaw_rad") != self.target["bottle_yaw_rad"]):
+            raise ValueError("solver changed bottle orientation")
+        if plan.get("mode") != "extract":
+            held = plan["held_object"]
+            if (held["half_length"] != self.target["bottle_height_m"]/2
+                    or held["radius"] != self.target["bottle_radius_m"]):
+                raise ValueError("solver changed payload")
         return plan
 
     async def _transfer(self, reverse=False):
         plan = await self._plan(reverse=reverse)
+        if plan.get("mode") == "extract":
+            raise ValueError("unexpected extraction plan")
         await self._checkpoint("preflight")
         await self.motion.execute(plan, dry_run=self.dry_run, telemetry=self.telemetry, reverse=reverse)
         await self._check_idle()
@@ -242,28 +254,61 @@ class FrontdeskRunner:
     def _failed(self, tag):
         return Verdict(False, self.stage, tag, time.monotonic()-self.clock)
 
-    async def _attempt(self):
-        await self._check_idle()
-        head = await self._capture("pre_grasp")
-        await self._checkpoint("locate")
-        detection = await self._scan(head)
-        await self._check_idle()
-        self.telemetry["detection"] = detection
+    def _select_target(self, detection):
         if detection.get("status") in ("no_target", "no_slot", "blocked"):
             return self._failed(detection["status"])
-        if (not all(detection.get(key) is True for key in ("reachable", "isolated", "clearance_ok"))
+        pose = detection.get("pose_type", "upright")
+        if (pose not in ("upright", "fallen") or detection.get("status") not in (None, "ok")
+                or not all(detection.get(key) is True for key in ("reachable", "isolated", "clearance_ok"))
                 or detection.get("table_z_m") != self.geometry["table_z_m"]):
             return self._failed("localization_error")
         if not self.runtime.frontdesk_params[1] <= detection["confidence"] <= 1:
             return self._failed("low_confidence")
-        self.target = {k: detection[k] for k in (*DIMENSIONS, "target_pose", "place_pose")}
+        self.target = {k: detection[k] for k in TARGET_FIELDS}
+        for key in ("pose_type", "bottle_yaw_rad"):
+            if key in detection:
+                self.target[key] = detection[key]
+        if pose == "fallen":
+            yaw = detection.get("bottle_yaw_rad")
+            if (type(yaw) not in (float, int) or not math.isfinite(yaw)
+                    or detection.get("needs_extract") is not (self.target["target_pose"][0] > .430)):
+                return self._failed("localization_error")
         xy = self.target["place_pose"][:2]
         excluded = self.reserved + detection["occupied_slots"] + detection["unknown_slots"]
         if xy not in self.config.slots_xy_m or any(math.dist(xy, slot) < .09 for slot in excluded):
             return self._failed("no_slot")
+
+    async def _attempt(self):
+        await self._check_idle()
+        # Every extraction ends at Home. Never reuse its target or a previous free-slot decision.
+        for attempt in range(3):
+            head = await self._capture("post_extract" if attempt else "pre_grasp")
+            await self._checkpoint("locate")
+            detection = await self._scan(head)
+            await self._check_idle()
+            if attempt:
+                self.telemetry.setdefault("post_extract_detections", []).append(detection)
+            else:
+                self.telemetry["detection"] = detection
+            failure = self._select_target(detection)
+            if failure is not None:
+                return failure
+            if not (detection.get("pose_type") == "fallen" and detection.get("needs_extract") is True):
+                break
+            if attempt == 2:
+                return self._failed("extract_incomplete")
+            plan = await self._plan()
+            if plan.get("mode") != "extract":
+                raise ValueError("expected extraction plan")
+            await self._checkpoint("preflight")
+            await self.motion.execute_extract(plan, dry_run=self.dry_run, telemetry=self.telemetry)
+            await self._check_idle()
+            if self.dry_run:
+                self.telemetry["preflight_passed"] = True
+                return self._failed("dry_run")
         verdict = await self._transfer()
         if verdict.success and self.mode == "deliver_all":
-            self.reserved.append(xy)
+            self.reserved.append(self.target["place_pose"][:2])
         return verdict
 
     def _fault(self, exc):
@@ -314,6 +359,8 @@ class FrontdeskRunner:
 
     async def return_bottle(self, xy):
         """Reobserve both the destination and the source before a guarded return."""
+        if self.target.get("pose_type") == "fallen":
+            return False  # No automatic reverse of a mid-air stand-up.
         e = self.episode
         self.clock, self.prefix = time.monotonic(), "return_"
         self.telemetry = e.telemetry_summary["return"] = dict(safety_aborts=[], stages=[], mutated=False)

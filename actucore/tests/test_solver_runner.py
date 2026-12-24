@@ -62,6 +62,20 @@ def test_disabled_discovery_and_dispatch(tmp_path, monkeypatch):
     assert "shut down" in bundle.dispatch("solver_runner", {"action": "run"})["message"]
 
 
+def test_fallen_extraction_requires_a_nonempty_tron2_plan(tmp_path, monkeypatch):
+    plugin = SolverRunnerPlugin({"solvers_root": tmp_path}, None)
+    result = dict(mode="extract", pose_type="fallen", extract_plan=[{"action": "extract_entry"}])
+    monkeypatch.setattr(plugin.runtime, "execute", lambda *a, **kw: {"result": result})
+    name = "tron2_bottle_grasp"
+    assert plugin.run(name, {})["result"] == result
+    with pytest.raises(ValueError, match="plan or target"):
+        plugin.run("pick", {})
+    for bad in ([], {}, "move", None):
+        result["extract_plan"] = bad
+        with pytest.raises(ValueError, match="extraction plan"):
+            plugin.run(name, {})
+
+
 def test_admin_token_is_required_only_for_operator_actions(tmp_path, call, monkeypatch):
     stage(tmp_path)
     monkeypatch.setenv("RSI_SOLVER_ADMIN_TOKEN", "operator-test")

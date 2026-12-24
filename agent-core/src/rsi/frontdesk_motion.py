@@ -3,6 +3,7 @@
 import asyncio
 import math
 import time
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import NamedTuple
 
@@ -11,6 +12,7 @@ OPEN_MM = 76.0
 OPEN_BAND_MM = [OPEN_MM - 3., OPEN_MM + 3.]
 _FORWARD = ("lift_under_overhang", "pull_out_clear", "lift_above_counter", "cross_to_place")
 _REVERSE = ("lift_above_counter", "pull_out_clear", "lower_clear", "push_under_overhang")
+_EXTRACT = ("extract_entry", "extract_reach", "extract_engage", "extract_pull", "extract_clear", "home")
 _JOINTS = [f"{part}_{side}_Joint" for side in "LR" for part in (
     "proximal_pitch", "proximal_roll", "proximal_yaw", "elbow", "wrist_yaw", "wrist_pitch",
     "wrist_roll")] + ["head_pitch_Joint", "head_yaw_Joint"]
@@ -142,7 +144,7 @@ class FrontdeskMotion:
             _require(abs(gap - expected) <= (3. if expected == OPEN_MM else 1.), "unexpected jaw gap")
         return gap
 
-    async def _dispatch(self, stage, target, gap, *, jaw_mm=None, hold_band_mm=None):
+    async def _dispatch(self, stage, target, gap, *, jaw_mm=None, hold_band_mm=None, max_rad_s=.25):
         # Never resend an uncertain request. The driver retains its owner through ACP delivery.
         await self._idle(gap)
         measured = await self.joints()
@@ -151,7 +153,7 @@ class FrontdeskMotion:
         _require(_delta(measured, self._expected) <= tolerance, "joint drift")
         scale, force = await self._check([measured, target] if is_arm else [measured])
         if is_arm:
-            duration = max(.5, _delta(measured, target) / (.25 * scale))
+            duration = max(.5, _delta(measured, target) / (max_rad_s * scale))
             _require(duration <= 60, "unsafe duration")
             tool, args = "arm_control", dict(action="move", joint=target[:14], time=duration)
         else:
@@ -211,10 +213,10 @@ class FrontdeskMotion:
                 gap.check(actual)
         raise TimeoutError("motion completion not confirmed")
 
-    async def execute(self, solution: dict, *, dry_run: bool, telemetry: dict,
-                      reverse: bool = False) -> None:
+    @asynccontextmanager
+    async def _session(self, dry_run, telemetry):
         _require(not self._lock.locked(), "transfer already active")
-        _require(type(dry_run) is bool and type(reverse) is bool, "invalid execution flags")
+        _require(type(dry_run) is bool, "invalid execution flags")
         _require(not telemetry.get("operator_required") and not telemetry.get("hard_latch")
                  and telemetry.setdefault("safety_aborts", []) == [], "previous transfer unresolved")
         async with self._lock:
@@ -222,55 +224,38 @@ class FrontdeskMotion:
             self._objects = self._holding = None
             self._ids = set()
             try:
-                await self._transfer(deepcopy(solution), reverse)
+                yield
             except Exception:
                 if not telemetry["safety_aborts"]:
                     telemetry["safety_aborts"].append({"kind": "motion_interlock",
                                                        "closest_pair": None, "min_clearance_m": None})
                 raise
 
-    async def _transfer(self, solution, reverse):
-        steps = solution["reverse" if reverse else "plan"]
-        corridor = _REVERSE if reverse else _FORWARD
-        stages = ("pre_grasp", "grasp", "verify_grasp", *corridor, "lower_place",
-                  "release", "retreat", "home")
-        _require(tuple(s["action"] for s in steps) == stages, "invalid transfer sequence")
-        held = solution["held_object"]
-        contact = {"approach_speed_scale": .35, "max_gripper_force": 40, **solution["contactable_object"]}
-        pick, place = _vector(solution["target_pose"], 3), _vector(solution["place_pose"], 3)
-        radius, height = _vector(contact["half_extents_or_radius_height"], 2)
-        _require(held["arm"] == "left" and held["shape"] == "cylinder" and contact["center"] == pick
-                 and .026 <= radius <= .036 and held["radius"] == radius
-                 and .155 <= height <= .245 and held["half_length"] == height / 2
-                 and held["axis_in_tcp"] == [1, 0, 0] and held["offset_in_tcp"] == [0, 0, -.041],
-                 "inconsistent payload")
-        diameter_mm = radius * 2000
-        # Allow soft PET to compress, but keep a free-air close 4 mm below the hold band.
-        close_mm = max(18., round(diameter_mm - 32., 1))
-        hold_band_mm = [round(diameter_mm - 28., 1), round(diameter_mm + 4., 1)]
-        source, dest = ({**contact, "center": p} for p in ((place, pick) if reverse else (pick, place)))
+    async def _preflight(self, steps, *, source=None, dest=None, held=None):
         await self._status()
-        base = self._objects
-        _require(all(o["name"] != contact["name"] for o in base), "conflicting payload")
+        if source is not None:
+            _require(all(o["name"] != source["name"] for o in self._objects), "conflicting payload")
         self._expected = previous = await self.joints()
         # Overlay-only checks keep the live scene unchanged until every segment passes.
-        for step in steps:
+        for index, step in enumerate(steps):
             stage, path = step["action"], step.get("q_waypoints", [])
             if stage in ("verify_grasp", "release"):
                 _require(not path and "via_waypoints" not in step, "unexpected motion")
                 continue
-            _require(2 <= len(path) <= 64, "invalid waypoint count")
-            if stage == "pre_grasp":
+            _require(isinstance(path, list) and 2 <= len(path) <= 64, "invalid waypoint count")
+            if index == 0:
                 home = _vector(path[0])
             for i, q in enumerate(path):
                 _require(_vector(q)[7:] == home[7:], "unexpected right arm or head change")
                 _require(not i or _delta(path[i - 1], q) <= .080001, "oversized waypoint step")
-            if stage == "pre_grasp":
-                _require(_delta(previous, path[0]) <= math.radians(1), "wrong start pose")
+            if index == 0:
+                _require(_delta(previous, home) <= math.radians(1), "wrong start pose")
                 path[0] = previous
             else:
                 _require(previous == path[0], "discontinuous trajectory")
-            if stage in ("pre_grasp", "grasp"):
+            if source is None:
+                overlay = {}  # Extraction has no payload or contact exemptions.
+            elif stage in ("pre_grasp", "grasp"):
                 overlay = {"objects": [source]}
             elif stage in ("retreat", "home"):
                 overlay = {"objects": [dest]}
@@ -289,7 +274,68 @@ class FrontdeskMotion:
                 previous = target
         _require(previous == home, "missing home return")
         await self._status()
-        initial = await self._idle()
+        return await self._idle()
+
+    async def execute_extract(self, solution: dict, *, dry_run: bool, telemetry: dict) -> None:
+        async with self._session(dry_run, telemetry):
+            steps = deepcopy(solution.get("extract_plan"))
+            _require(solution.get("mode") == "extract" and isinstance(steps, list)
+                     and tuple(s["action"] for s in steps) == _EXTRACT, "invalid extraction sequence")
+            gap = await self._preflight(steps)
+            if dry_run:
+                return
+            telemetry["operator_required"] = True
+            if not OPEN_BAND_MM[0] <= gap <= OPEN_BAND_MM[1]:
+                await self._dispatch("extract_entry", None, gap, jaw_mm=OPEN_MM)
+            for step in steps:
+                stage = step["action"]
+                speed = .16 if stage in ("extract_engage", "extract_pull") else .25
+                for target in step["via_waypoints"]:
+                    await self._dispatch(stage, target, OPEN_MM, max_rad_s=speed)
+            await self._idle(OPEN_MM)
+            await self.capture("extract")
+            telemetry["operator_required"] = False
+
+    async def execute(self, solution: dict, *, dry_run: bool, telemetry: dict,
+                      reverse: bool = False) -> None:
+        _require(type(reverse) is bool, "invalid execution flags")
+        async with self._session(dry_run, telemetry):
+            await self._transfer(deepcopy(solution), reverse)
+
+    async def _transfer(self, solution, reverse):
+        pose_type = solution.get("pose_type", "upright")
+        _require(pose_type == "upright" or pose_type == "fallen" and not reverse, "invalid transfer pose")
+        steps = solution["reverse" if reverse else "plan"]
+        corridor = _REVERSE if reverse else _FORWARD
+        stages = ("pre_grasp", "grasp", "verify_grasp", *corridor, "lower_place",
+                  "release", "retreat", "home")
+        _require(tuple(s["action"] for s in steps) == stages, "invalid transfer sequence")
+        held = solution["held_object"]
+        contact = {"approach_speed_scale": .35, "max_gripper_force": 40, **solution["contactable_object"]}
+        pick, place = _vector(solution["target_pose"], 3), _vector(solution["place_pose"], 3)
+        bounds = contact["half_extents_or_radius_height"]
+        if pose_type == "fallen":
+            hx, hy, hz = _vector(bounds, 3)
+            radius, half = _vector([held["radius"], held["half_length"]], 2)
+            height = 2 * half
+            _require(abs(hz - radius) <= 1e-6 and all(radius - 1e-6 <= d <= half + radius + 1e-4
+                                                     for d in (hx, hy)), "invalid fallen bottle box")
+        else:
+            radius, height = _vector(bounds, 2)
+        _require(held["arm"] == "left" and held["shape"] == "cylinder" and contact["center"] == pick
+                 and .026 <= radius <= .036 and held["radius"] == radius
+                 and .155 <= height <= .245 and held["half_length"] == height / 2
+                 and held["axis_in_tcp"] == [1, 0, 0] and held["offset_in_tcp"] == [0, 0, -.041],
+                 "inconsistent payload")
+        diameter_mm = radius * 2000
+        # Allow soft PET to compress, but keep a free-air close 4 mm below the hold band.
+        close_mm = max(18., round(diameter_mm - 32., 1))
+        hold_band_mm = [round(diameter_mm - 28., 1), round(diameter_mm + 4., 1)]
+        source, dest = ({**contact, "center": p} for p in ((place, pick) if reverse else (pick, place)))
+        if pose_type == "fallen":
+            dest["half_extents_or_radius_height"] = [radius, height]
+        initial = await self._preflight(steps, source=source, dest=dest, held=held)
+        base = self._objects
         if self._dry:
             return
 

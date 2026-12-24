@@ -219,6 +219,169 @@ async def test_deliver_all_rescans_reserves_and_stops_at_empty(desk):
     assert sum(tool == "arm_control" for _, tool, _ in desk.driver.motors) == 24
 
 
+def fallen(x=.684, **changes):
+    detection = dict(pose_type="fallen", needs_extract=x > .430, bottle_yaw_rad=1.80,
+                     bottle_radius_m=.031, bottle_height_m=.178, target_pose=[x, .081, -.440+.031],
+                     table_z_m=-.440, place_pose=[.63, .20, -.175+.089], confidence=.96,
+                     occupied_slots=[], unknown_slots=[], reachable=True, isolated=True, clearance_ok=True)
+    return {**detection, **changes}
+
+
+def recovery(desk, *detections):
+    # Match the bent-arm Home in the top-down IK tests; zero Home can exceed 64 rows.
+    desk.driver.q = [.12, .25, 0., -2.35, 0., -.45, 0.] + desk.driver.q[7:]
+    desk.home.write_text(json.dumps(dict(accid=desk.serial, target_q=desk.driver.q[:14])))
+    desk.home_digest = sha256(desk.home.read_bytes()).hexdigest()
+    desk.versions = {SOLVERS["perception"]: ["v5", "v4"], SOLVERS["control"]: ["v4", "v3"]}
+    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / "v4/solver.py"))["solve"]
+    observe, verify = iter(detections), desk.locate
+    desk.locate = lambda data: verify(data) if data.get("mode") == "verify" else next(observe)
+
+
+async def test_recover_after_two_pulls_replans_from_last_scan_and_reserves_final_slot(desk):
+    first, second = fallen(), fallen(.50)
+    clear = fallen(.405, bottle_yaw_rad=.53, occupied_slots=[[.63, .20]], place_pose=[.64, .105, -.175+.089])
+    recovery(desk, first, second, clear)
+    run = await desk.run(**dict(REAL, mode="deliver_all", max_episodes=1))
+    assert run.episode.verdict.success and not run.operator_required
+    assert run.reserved == [[.64, .105]]
+    assert [p["target_pose"] for p in desk.plans] == [d["target_pose"] for d in (first, second, clear)]
+    assert desk.plans[-1]["bottle_yaw_rad"] == .53 and desk.plans[-1]["pose_type"] == "fallen"
+    assert desk.scans[-1]["mode"] == "verify" and desk.scans[-1]["verify_pose"] == clear["place_pose"]
+    saved = desk.ledger.get(run.episode.episode_id)
+    assert saved.telemetry_summary["detection"] == first
+    assert saved.telemetry_summary["post_extract_detections"] == [second, clear]
+    assert {"extract", "post_extract", "extract_2", "post_extract_2", "post_place"} <= saved.keyframes.keys()
+    assert [a["opening_mm"] for _, tool, a in desk.driver.motors if tool == "gripper"] == [76, 30, 76]
+    assert not await run.return_bottle(tuple(clear["target_pose"][:2]))
+    assert len(desk.plans) == 3  # no horizontal reverse primitive
+
+
+async def test_extract_dry_run_never_mutates_or_assumes_a_post_pull_pose(desk):
+    recovery(desk, fallen())
+    run = await desk.run(**dict(REAL, dry_run=True, confirm_operator_present=False))
+    assert run.stage == "dry_run" and run.telemetry["preflight_passed"]
+    assert not run.telemetry["mutated"] and not desk.driver.motors
+    assert desk.captures == ["pre_grasp"] and len(desk.plans) == 1
+    assert len(desk.driver.checks) == 15
+    assert all(set(c) == {"action", "q_waypoints"} for c in desk.driver.checks)
+
+
+async def test_two_extract_limit_blocks_a_third_pull(desk):
+    recovery(desk, fallen(), fallen(.6), fallen(.45))
+    run = await desk.run(**REAL)
+    assert run.stage == "extract_incomplete" and run.operator_required
+    assert len(desk.plans) == 2 and len(desk.scans) == 3
+    assert sum(stage == "extract_engage" for stage, _, _ in desk.driver.motors) == 2
+    assert desk.driver.motors[-1][0] == "home" and not desk.driver.status["holding"]
+    assert (await desk.runtime.status())["operator_paused"]
+
+
+@pytest.mark.parametrize("bad,tag", [
+    ({"status": "no_target"}, "no_target"), ({"status": "blocked"}, "blocked"),
+    ({"confidence": .4}, "low_confidence"), ({"reachable": False}, "localization_error"),
+    ({"isolated": False}, "localization_error"), ({"clearance_ok": False}, "localization_error"),
+    ({"table_z_m": -.4}, "localization_error"), ({"unknown_slots": [[.63, .20]]}, "no_slot"),
+    ({"occupied_slots": [[.63, .20]]}, "no_slot"), ({"needs_extract": True}, "localization_error"),
+    ({"bottle_yaw_rad": None}, "localization_error"),
+])
+async def test_post_extract_scan_is_not_permission_to_grasp(desk, bad, tag):
+    recovery(desk, fallen(), fallen(.405, **bad))
+    run = await desk.run(**REAL)
+    assert run.stage == tag and run.operator_required
+    assert len(desk.plans) == 1 and desk.captures == ["pre_grasp", "extract", "post_extract"]
+    assert desk.driver.motors[-1][0] == "home"
+
+
+@pytest.mark.parametrize("fault", ["changed", "wrong_mode", "wrong_pose", "wrong_yaw", "latch"])
+async def test_invalid_extract_plan_or_latch_does_not_roll(desk, fault):
+    recovery(desk, fallen())
+    if fault == "latch":
+        desk.latch_at = "extract_engage"
+    else:
+        solve = desk.control
+
+        def tamper(data):
+            plan = solve(data)
+            if fault == "changed":
+                plan["target_pose"][1] += .01
+            elif fault == "wrong_pose":
+                plan["pose_type"] = "upright"
+            elif fault == "wrong_yaw":
+                plan["bottle_yaw_rad"] += .5
+            else:
+                plan["mode"] = "transfer"
+            return plan
+
+        desk.control = tamper
+    run = await desk.run(**REAL)
+    if fault == "latch":
+        assert run.episode.latched and run.operator_required
+        assert desk.driver.motors[-1][0] == "extract_reach"
+    else:
+        assert not desk.driver.motors and run.stage == "execution_error"
+    assert len(desk.scans) == 1
+
+
+@pytest.mark.parametrize("chord", [False, True], ids=["dense", "movej"])
+async def test_guard_veto_before_standup_never_opens_or_moves_jaw(desk, chord):
+    recovery(desk, fallen(.410))
+
+    async def veto(mid, tool, args):
+        if tool == "safety_guard" and args.get("action") == "check_safety":
+            path = args["q_waypoints"]
+            if (len(path) == 2) == chord and path[0] == desk.driver.q:
+                return dict(safe=False, kind="external_collision", min_clearance_m=-.00126,
+                            closest_pair=["finger_L_a_tip", "table_skirt"])
+        return await desk.call(mid, tool, args)
+
+    desk.runtime.loader.call = veto
+    run = await desk.run(**REAL)
+    assert run.stage == "safety_abort" and not desk.driver.motors
+    assert run.telemetry["safety_aborts"][0]["closest_pair"] == ["finger_L_a_tip", "table_skirt"]
+    assert not run.telemetry["mutated"]
+
+
+async def test_extract_rescan_can_handoff_to_upright_solver(desk):
+    upright = desk.locate(dict(CONFIG, reserved_slots_xy_m=[], slots_xy_m=[[.63, .20]]))
+    recovery(desk, fallen(), dict(upright, pose_type="upright"))
+    run = await desk.run(**REAL)
+    assert run.episode.verdict.success and desk.plans[1]["pose_type"] == "upright"
+    assert "bottle_yaw_rad" not in desk.plans[1]
+
+
+async def test_isolated_recovery_from_head_depth_to_post_place_judgment(desk, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REFS.parents[3]))
+    from perception.utils.solver_runtime import SolverRuntime
+
+    recovery(desk)
+    locator = REFS / SOLVERS["perception"] / "v5"
+    monkeypatch.setitem(sys.modules, "solver", ModuleType("solver"))
+    fixtures = runpy.run_path(str(locator / "test_solver.py"))
+
+    def frame(data):
+        return Frame(jpeg(Image.open(data["frame"]["path"])), Path(data["frame"]["depth_path"]).read_bytes(),
+                     data["calibration"])
+
+    under = frame(fixtures["lying_scene"](tmp_path, .50))
+    clear = frame(fixtures["lying_scene"](tmp_path, .41))
+    placed = frame(fixtures["render"](tmp_path, (.64, .105, -.175, .178, .031, fixtures["RED"])))
+    desk.runtime.frame_provider = lambda label: {"post_place": placed, "post_extract": clear}.get(label, under)
+    desk.worker = {}
+    for kind, name in SOLVERS.items():
+        root, version = tmp_path / "solvers" / kind, desk.versions[name][0]
+        shutil.copytree(REFS / name / version, root / name / version)
+        worker = SolverRuntime(root, kind)
+        worker.execute("activate", name, version)
+        desk.worker["vis" if kind == "perception" else "act"] = worker
+    run = await desk.run(**dict(REAL, scene_config=dict(CONFIG, slots_xy_m=[[.64, .105]])))
+    assert run.episode.verdict.success, (run.last_error, run.stage)
+    assert run.telemetry["detection"]["needs_extract"]
+    assert run.telemetry["post_extract_detections"][0]["needs_extract"] is False
+    assert run.telemetry["post_place"]["upright"] and not run.operator_required
+    assert len(desk.plans) == 2 and len(desk.scans) == 3
+
+
 async def test_soft_pet_raw_42_passes_motion_and_judge(desk):
     desk.radius = .031
     desk.driver.held_gap = 37.979  # raw 42 on sh-tron2

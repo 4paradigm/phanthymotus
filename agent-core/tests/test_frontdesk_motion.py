@@ -105,7 +105,8 @@ class Driver:
                 state["motion"] = motion
             return state
         assert not self.active and self.stage and self.telemetry["operator_required"]
-        assert len(self.checks) >= 19 and len(self.checks[-1]["q_waypoints"]) in (1, 2)
+        minimum = 16 if self.stage.startswith("extract_") else 19
+        assert len(self.checks) >= minimum and len(self.checks[-1]["q_waypoints"]) in (1, 2)
         self.motors.append((self.stage, tool, args))
         self.stage = None
         reply = dict(action_id="same" if self.fault == "replay" else str(self.clock), state="moving",
@@ -407,3 +408,129 @@ def test_overlap_rejected_before_driver_call():
     d.motion.checkpoint = overlap
     d.run()
     assert len(d.motors) == 12
+
+
+def extraction():
+    stages = [("extract_entry", [.04, .08]), ("extract_reach", [.12]), ("extract_engage", [.16]),
+              ("extract_pull", [.12, .08]), ("extract_clear", [.04]), ("home", [.02, 0.])]
+    steps, q = [], HOME
+    for stage, stops in stages:
+        via = [[x, *HOME[1:]] for x in stops]
+        steps.append(dict(action=stage, q_waypoints=[q.copy(), *deepcopy(via)], via_waypoints=via))
+        q = via[-1]
+    return dict(mode="extract", pose_type="fallen", extract_plan=steps)
+
+
+def extract(d, plan, *, dry=False):
+    asyncio.run(d.motion.execute_extract(plan, dry_run=dry, telemetry=d.telemetry))
+
+
+def test_extraction_preflights_every_dense_path_and_chord_without_scene_changes():
+    d, plan = Driver(), extraction()
+    d.status["calibration_verified"] = False
+    extract(d, plan, dry=True)
+    expected, q = [], HOME
+    for step in plan["extract_plan"]:
+        expected.append(step["q_waypoints"])
+        for via in step["via_waypoints"]:
+            expected.append([q, via])
+            q = via
+    assert d.checks == [dict(action="check_safety", q_waypoints=path) for path in expected]
+    assert not d.motors and not d.captures and not d.telemetry.get("operator_required")
+    assert all(action in {"info", "status", "check_safety"} for _, action in d.calls)
+
+
+@pytest.mark.parametrize("initial", [0., 76., 85.])
+def test_extract_checks_open_jaw_and_slows_contact_stages(initial):
+    d, plan = Driver(), extraction()
+    d.gap = initial
+    extract(d, plan)
+    moves = [(stage, a) for stage, tool, a in d.motors if tool == "arm_control"]
+    assert [(s, a["joint"]) for s, a in moves] == [
+        (step["action"], via[:14]) for step in plan["extract_plan"] for via in step["via_waypoints"]]
+    previous = HOME
+    for stage, move in moves:
+        speed = .16 if stage in ("extract_engage", "extract_pull") else .25
+        assert move["time"] == pytest.approx(max(.5, abs(previous[0] - move["joint"][0]) / (.25*speed)))
+        previous = move["joint"]
+    jaw = [a["opening_mm"] for _, tool, a in d.motors if tool == "gripper"]
+    assert jaw == ([] if initial == OPEN_MM else [OPEN_MM])
+    assert d.q == HOME and d.gap == OPEN_MM and d.captures == ["extract"]
+    assert not d.telemetry["operator_required"] and not any(a.startswith("set_") for _, a in d.calls if a)
+    assert all("objects" not in c and "holding" not in c for c in d.checks)
+
+
+@pytest.mark.parametrize("fault", ["mode", "sequence", "step", "short", "long", "head", "right", "start",
+                                   "end", "discontinuity", "empty_via", "many_via", "via_order", "collision"])
+def test_extraction_preflight_rejects_unsafe_plan(fault):
+    d, plan = Driver(fault), extraction()
+    steps = plan["extract_plan"]
+    pull = steps[3]
+    if fault == "mode":
+        plan["mode"] = "transfer"
+    elif fault == "sequence":
+        steps[1]["action"] = "grasp"
+    elif fault == "step":
+        pull["q_waypoints"].insert(1, [.25, *HOME[1:]])
+    elif fault in ("short", "long"):
+        pull["q_waypoints"] = [HOME] * (1 if fault == "short" else 65)
+    elif fault in ("head", "right"):
+        pull["q_waypoints"][1][14 if fault == "head" else 7] += .01
+    elif fault == "start":
+        steps[0]["q_waypoints"][0][0] += .02
+    elif fault == "end":
+        steps[-1]["q_waypoints"][-1][0] = steps[-1]["via_waypoints"][-1][0] = .01
+    elif fault == "discontinuity":
+        steps[2]["q_waypoints"][0][0] += .01
+    elif fault == "empty_via":
+        pull["via_waypoints"] = []
+    elif fault == "many_via":
+        pull["via_waypoints"] *= 2
+    elif fault == "via_order":
+        pull["via_waypoints"].insert(0, pull["via_waypoints"][-1])
+    with pytest.raises(RuntimeError):
+        extract(d, plan)
+    assert not d.motors and not d.captures and d.telemetry["safety_aborts"]
+
+
+def test_extract_does_not_retry_an_uncertain_command():
+    d = Driver("callback")
+    d.gap = OPEN_MM
+    with pytest.raises(RuntimeError, match="unverified completion"):
+        extract(d, extraction())
+    assert len(d.motors) == 1 and not d.captures and d.telemetry["operator_required"]
+    with pytest.raises(RuntimeError, match="unresolved"):
+        d.run()
+
+
+def fallen_transfer():
+    plan = solution()
+    plan.update(pose_type="fallen", mode="transfer", bottle_yaw_rad=0.)
+    plan["target_pose"][2] = -.410
+    plan["contactable_object"]["half_extents_or_radius_height"] = [.11, .03, .03]
+    return plan
+
+
+def test_fallen_transfer_checks_source_box_carries_cylinder_and_places_upright():
+    d, plan = Driver(), fallen_transfer()
+    d.run(plan=plan)
+    assert all(c["objects"][0] == plan["contactable_object"] for c in d.checks[:4])
+    assert all(c["holding"] == plan["held_object"] for c in d.checks[4:14])
+    assert all(c["objects"][0] == {**plan["contactable_object"], "center": plan["place_pose"],
+                                  "half_extents_or_radius_height": [.03, .22]} for c in d.checks[14:18])
+    assert d.status["holding"] is None and d.status["contactable"] == [OTHER]
+
+
+@pytest.mark.parametrize("bad", ["reverse", "axis", "vertical", "narrow", "wide", "nan", "short"])
+def test_fallen_payload_fails_closed_before_motion(bad):
+    d, plan = Driver(), fallen_transfer()
+    if bad == "axis":
+        plan["held_object"]["axis_in_tcp"] = [0, 0, 1]
+    elif bad != "reverse":
+        plan["contactable_object"]["half_extents_or_radius_height"] = {
+            "vertical": [.11, .03, .032], "narrow": [.029, .11, .03], "wide": [.03, .141, .03],
+            "nan": [.11, float("nan"), .03], "short": [.03, .22],
+        }[bad]
+    with pytest.raises(RuntimeError):
+        d.run(reverse=bad == "reverse", plan=plan)
+    assert not d.motors and not d.checks
