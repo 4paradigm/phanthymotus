@@ -947,6 +947,21 @@ class ArmNaviPlugin:
                             )
                             entry["position_base"] = [round(float(v), 4) for v in p_base]
                             entry["frame"] = self._expected_frame
+                            pts_base = None
+                            if sample.points_cam is not None and sample.points_cam.shape[0] >= 12:
+                                try:
+                                    T_body_cam = camera_mod.resolve_body_from_camera(
+                                        extr, flange_matrix_base=flange_mat
+                                    )
+                                    pts_base = sample.points_cam @ T_body_cam[:3, :3].T + T_body_cam[:3, 3]
+                                except camera_mod.CameraGeometryError:
+                                    pts_base = None
+                            faces_info = depth_mod.compute_object_contact_faces(
+                                pts_base, p_base, extent_2d=sample.extent_m
+                            )
+                            entry["size_m"] = faces_info["size_m"]
+                            entry["yaw_deg"] = faces_info["yaw_deg"]
+                            entry["faces_m"] = faces_info["faces_m"]
                             best_arm = policy_mod.select_best_arm(p_base, self._config)
                             sh, reach = policy_mod.arm_reach_spec(self._config, best_arm)
                             if reach > 1e-6:
@@ -1564,7 +1579,10 @@ class ArmNaviPlugin:
             "min_depth_m", "max_depth_m", "max_obs_age_ms", "max_eef_age_ms",
             "confirm_hits", "confirm_window", "max_coast_s",
         }
-        nonneg_cfg_keys = {"transit_clearance_m", "transit_trigger_xy_m", "min_confidence", "sustain_confidence", "table_margin_m", "obstacle_margin_m"}
+        nonneg_cfg_keys = {
+            "transit_clearance_m", "transit_trigger_xy_m", "min_confidence", "sustain_confidence",
+            "table_margin_m", "obstacle_margin_m", "goal_deadband_m", "goal_deadband_rad",
+        }
         bool_cfg_keys = {"auto_table_avoidance", "require_table_surface", "obstacle_avoidance"}
         allowed_policy_scalars = positive_cfg_keys | nonneg_cfg_keys | bool_cfg_keys | {"min_table_z_m"}
         try:

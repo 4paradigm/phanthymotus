@@ -470,6 +470,7 @@ plugins:
     pos_tolerance_m: 0.015
     rot_tolerance_rad: 0.08
     settle_s: 0.20
+    goal_deadband_m: 0.012
     # 目标确认与遮挡容忍
     confirm_hits: 3
     confirm_window: 5

@@ -311,3 +311,67 @@ def estimate_object_geometry_3d(
         height_above_table_m=height_above_table_m,
         point_count=int(pts.shape[0]),
     )
+
+
+def compute_object_contact_faces(
+    points_base: np.ndarray | None,
+    center_base: np.ndarray | tuple[float, float, float],
+    *,
+    extent_2d: tuple[float, float] | None = None,
+) -> dict[str, object]:
+    """Compute 3D bounding size, 2D yaw, and 5 standard contact faces (`left/right/front/back/top`)
+    in the robot control frame.
+
+    Uses robust 5th–95th percentile bounds of foreground 3D points when available,
+    falling back smoothly to `extent_2d` centered at `center_base` when points are sparse.
+    """
+    c_in = np.asarray(center_base, dtype=np.float64).reshape(3)
+    pts = (
+        np.asarray(points_base, dtype=np.float64)
+        if points_base is not None
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    if pts.ndim == 2 and pts.shape[1] == 3 and pts.shape[0] >= 12:
+        valid = np.all(np.isfinite(pts), axis=1)
+        pts = pts[valid]
+    else:
+        pts = np.empty((0, 3), dtype=np.float64)
+
+    yaw_deg = 0.0
+    if pts.shape[0] >= 12:
+        lo = np.percentile(pts, 5.0, axis=0)
+        hi = np.percentile(pts, 95.0, axis=0)
+        center = 0.5 * (lo + hi)
+        size = np.maximum(hi - lo, 0.01)
+        xy = pts[:, :2] - center[None, :2]
+        cov = (xy.T @ xy) / max(1, pts.shape[0] - 1)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        if float(eigvals[1]) > 1e-7:
+            principal = eigvecs[:, 1]
+            yaw_deg = float(math.degrees(math.atan2(float(principal[1]), float(principal[0]))))
+    else:
+        w = max(0.02, float(extent_2d[0])) if extent_2d is not None else 0.06
+        h = max(0.02, float(extent_2d[1])) if extent_2d is not None else 0.06
+        center = c_in
+        size = np.array([w, w, h], dtype=np.float64)
+        lo = center - 0.5 * size
+        hi = center + 0.5 * size
+
+    def _face(pt: np.ndarray, normal: list[float]) -> dict[str, list[float]]:
+        return {
+            "point": [round(float(v), 4) for v in pt],
+            "normal": normal,
+        }
+
+    faces = {
+        "left": _face(np.array([center[0], hi[1], center[2]]), [0.0, 1.0, 0.0]),
+        "right": _face(np.array([center[0], lo[1], center[2]]), [0.0, -1.0, 0.0]),
+        "front": _face(np.array([lo[0], center[1], center[2]]), [-1.0, 0.0, 0.0]),
+        "back": _face(np.array([hi[0], center[1], center[2]]), [1.0, 0.0, 0.0]),
+        "top": _face(np.array([center[0], center[1], hi[2]]), [0.0, 0.0, 1.0]),
+    }
+    return {
+        "size_m": [round(float(v), 4) for v in size],
+        "yaw_deg": round(yaw_deg, 1),
+        "faces_m": faces,
+    }

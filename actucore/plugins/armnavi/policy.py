@@ -97,6 +97,10 @@ class Config:
     pos_tolerance_m: float = 0.015
     rot_tolerance_rad: float = 0.08
     settle_s: float = 0.20
+    # Goal deadband anti-jitter (suppresses sub-centimetre depth noise on stationary targets
+    # while tracking real object motion immediately without lag)
+    goal_deadband_m: float = 0.012
+    goal_deadband_rad: float = 0.04
 
     # Command anchor re-sync threshold against live measured TCP pose (estimated)
     reanchor_pos_m: float = 0.06
@@ -403,6 +407,27 @@ def tracker_config_from(config: Config) -> TrackerConfig:
 
 
 _GROUND_FRAMES = frozenset({"base_link", "base_footprint", "world", "odom", "map"})
+_ELEVATED_FRAME_TOKENS = ("torso", "chest", "waist", "pelvis", "upper_body", "trunk", "spine")
+
+
+def _is_ground_or_table_base_frame(frame: str) -> bool:
+    """True when `frame`'s Z=0 sits on the ground or the arm's mounting table
+    (e.g. `base_link`, `arm_base_link`, `panda_link0`, `fr3_link0`, `world`).
+    Elevated humanoid upper-body frames (`torso_link`, `waist_yaw_link`, `pelvis_link`, ...)
+    return False so they adopt depth tabletop detection / ground-workspace floor."""
+    low = str(frame or "").strip().lower()
+    if not low or low in _GROUND_FRAMES:
+        return True
+    if any(tok in low for tok in _ELEVATED_FRAME_TOKENS):
+        return False
+    return (
+        "base" in low
+        or low == "link0"
+        or low.endswith("_link0")
+        or low.endswith("_link_0")
+        or "ground" in low
+        or "footprint" in low
+    )
 
 
 def adopt_descriptor(
@@ -436,7 +461,7 @@ def adopt_descriptor(
     # descriptor `table_z_m` surface if provided; otherwise rely on depth auto-table
     # detection (fail-closed in BLIND when absent) and emit a clear degraded warning.
     config.table_z_floor_unconfigured = False
-    if not explicit_min_table_z and frame and frame not in _GROUND_FRAMES:
+    if not explicit_min_table_z and frame and not _is_ground_or_table_base_frame(frame):
         declared_table_z = descriptor.get("table_z_m")
         if (
             not isinstance(declared_table_z, bool)
@@ -2388,6 +2413,17 @@ def step(
         approach_tilt_override=eff_tilt,
         closing_axis_hint=closing_hint,
     )
+    # Deadband anti-jitter: suppress sub-centimetre depth noise on stationary targets
+    # while tracking real object motion immediately without lag.
+    if (
+        state.last_approach_tcp is not None
+        and state.last_approach_dir is not None
+        and config.goal_deadband_m > 0.0
+    ):
+        dp_goal, dr_goal = pose_distance(state.last_approach_tcp, approach_tcp)
+        if dp_goal < config.goal_deadband_m and dr_goal < config.goal_deadband_rad:
+            approach_tcp = state.last_approach_tcp
+            approach_dir = state.last_approach_dir
     state.last_target_base = target_tuple
     state.last_approach_tcp = approach_tcp
     state.last_approach_dir = approach_dir

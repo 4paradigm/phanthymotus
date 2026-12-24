@@ -628,10 +628,13 @@ def test_eye_in_hand_closed_loop_approach_with_moving_wrist_camera():
 
     assert arrived is not None and arrived.handoff is not None
 
-    # Verify list_visible_objects reports 3D base coordinates
+    # Verify list_visible_objects reports 3D base coordinates + 5 contact faces
     listed = armnavi.dispatch("armnavi", {"action": "list_visible_objects"})
     assert listed["count"] == 1
-    assert np.allclose(listed["objects"][0]["position_base"], target_base, atol=0.01)
+    obj0 = listed["objects"][0]
+    assert np.allclose(obj0["position_base"], target_base, atol=0.01)
+    assert set(obj0["faces_m"].keys()) == {"left", "right", "front", "back", "top"}
+    assert len(obj0["size_m"]) == 3 and isinstance(obj0["yaw_deg"], float)
 
 
 def test_dynamic_body_mount_and_debug_view_render():

@@ -1107,6 +1107,98 @@ def test_adopt_descriptor_tightens_max_eef_age_honoring_driver_budget():
     assert cfg_tiny.max_eef_age_ms == 200
 
 
+def test_tabletop_mounted_arm_frames_keep_mounting_table_floor():
+    """Tabletop-mounted arms (`base_link`, `arm_base_link`, `fr3_link0`, `panda_link0`)
+    have Z=0 on the mounting table and must NEVER lower `min_table_z_m` to negative
+    workspace_lower[2], unlike elevated humanoid frames (`torso_link`, `waist_yaw_link`)."""
+    for frame in ("base_link", "arm_base_link", "fr3_link0", "panda_link0", "rm_base"):
+        cfg = P.Config()
+        P.adopt_descriptor(cfg, {
+            "frame": frame,
+            "limits": {"lower": [-0.6, -0.6, -0.35], "upper": [0.8, 0.6, 0.9]},
+        })
+        assert cfg.table_z_floor_unconfigured is False, frame
+        assert cfg.min_table_z_m == pytest.approx(P.Config.min_table_z_m), frame
+
+    for frame in ("torso_link", "waist_yaw_link", "pelvis_link"):
+        cfg = P.Config()
+        P.adopt_descriptor(cfg, {
+            "frame": frame,
+            "limits": {"lower": [-0.5, -0.7, -0.85], "upper": [0.8, 0.7, 0.6]},
+        })
+        assert cfg.table_z_floor_unconfigured is True, frame
+        assert cfg.min_table_z_m == pytest.approx(-0.85), frame
+
+
+def test_goal_deadband_suppresses_depth_jitter_and_tracks_real_motion():
+    """During `MODE_APPROACH`, sub-deadband depth jitter (< 12 mm) holds `last_approach_tcp`
+    steady to avoid wrist twitching, while real target movement (> 12 mm) updates immediately."""
+    prof = Prof.PRESETS["parallel_gripper"]
+    cfg = P.Config(
+        min_table_z_m=0.02,
+        confirm_hits=1,
+        confirm_window=1,
+        goal_deadband_m=0.012,
+    )
+    st = P.State(
+        mode=P.MODE_APPROACH,
+        target="cup",
+        frame="base_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg)),
+        pre_lift_done=True,
+        transit_done=True,
+    )
+    live_flange = (0.35, 0.0, 0.50, 0.0, 1.0, 0.0, 0.0)
+    obs0 = Observation3D(position_base=np.array([0.40, 0.00, 0.15]), depth_m=0.6, extent_m=(0.06, 0.08), confidence=0.9)
+    dec0 = P.step(candidates_3d=[obs0], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+    assert dec0.flange_pose is not None and st.last_approach_tcp is not None
+    tcp0 = st.last_approach_tcp
+
+    # 6 mm depth jitter -> suppressed cleanly (goal stays locked to tcp0)
+    obs_jitter = Observation3D(position_base=np.array([0.404, 0.004, 0.152]), depth_m=0.6, extent_m=(0.06, 0.08), confidence=0.9)
+    P.step(candidates_3d=[obs_jitter], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+    assert st.last_approach_tcp == tcp0
+
+    # Real 6 cm motion -> goal updates immediately
+    obs_moved = Observation3D(position_base=np.array([0.40, 0.06, 0.15]), depth_m=0.6, extent_m=(0.06, 0.08), confidence=0.9)
+    for _ in range(3):
+        P.step(candidates_3d=[obs_moved], live_flange_pose=live_flange, has_extrinsics=True, config=cfg, state=st, dt=0.05)
+    assert st.last_approach_tcp is not None
+    assert st.last_approach_tcp[1] > tcp0[1] + 0.02
+
+
+def test_compute_object_contact_faces_outputs_five_standard_faces():
+    """`compute_object_contact_faces` returns `size_m`, `yaw_deg`, and 5 contact faces
+    (`left/right/front/back/top`) from foreground 3D points and gracefully falls back on sparse data."""
+    rng = np.random.default_rng(42)
+    # 10 cm x 16 cm x 20 cm box centered at (0.50, 0.10, 0.12)
+    pts = np.column_stack([
+        rng.uniform(0.45, 0.55, 120),
+        rng.uniform(0.02, 0.18, 120),
+        rng.uniform(0.02, 0.22, 120),
+    ])
+    info = D.compute_object_contact_faces(pts, (0.50, 0.10, 0.12))
+    assert set(info["faces_m"].keys()) == {"left", "right", "front", "back", "top"}
+    assert info["size_m"][0] == pytest.approx(0.09, abs=0.02)
+    assert info["size_m"][1] == pytest.approx(0.145, abs=0.02)
+    assert info["size_m"][2] == pytest.approx(0.18, abs=0.02)
+    assert info["faces_m"]["left"]["normal"] == [0.0, 1.0, 0.0]
+    assert info["faces_m"]["right"]["normal"] == [0.0, -1.0, 0.0]
+    assert info["faces_m"]["front"]["normal"] == [-1.0, 0.0, 0.0]
+    assert info["faces_m"]["back"]["normal"] == [1.0, 0.0, 0.0]
+    assert info["faces_m"]["top"]["normal"] == [0.0, 0.0, 1.0]
+    assert info["faces_m"]["left"]["point"][1] > info["faces_m"]["right"]["point"][1]
+    assert info["faces_m"]["back"]["point"][0] > info["faces_m"]["front"]["point"][0]
+    assert info["faces_m"]["top"]["point"][2] > 0.19
+
+    # Sparse fallback uses extent_2d cleanly without raising
+    sparse = D.compute_object_contact_faces(None, (0.50, 0.10, 0.12), extent_2d=(0.08, 0.14))
+    assert set(sparse["faces_m"].keys()) == {"left", "right", "front", "back", "top"}
+    assert sparse["faces_m"]["top"]["point"][2] == pytest.approx(0.12 + 0.07, abs=1e-3)
+
+
+
 
 
 
