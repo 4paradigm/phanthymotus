@@ -972,3 +972,48 @@ def test_start_without_downstream_descriptor_fails_closed_and_loop_block_isolate
     assert plan.repeat == -1
     assert plan.loop_start_seg == 1
     assert len(plan.segments) == 2
+
+
+def test_home_joints_three_tier_and_dynamic_torso_frame():
+    # 1. Startup-measured home_joints (non-zero!) & dynamic 'torso' frame tracking live lift height
+    plugin = SpatialActionSequencePlugin({"self_collision_check": False})
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    q_boot = [0.2, 0.1, -0.3, 0.2, 0.1, -0.3, 0.2, 0.0, 0.0, 0.0]
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_boot, stamp_ms=int(time.time() * 1000))
+    st1 = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert "torso" in st1["frames"]
+    assert st1["parts"]["right_arm"]["home_source"] == "startup_measured"
+    assert st1["parts"]["right_arm"]["home_joints"] == pytest.approx([0.1, -0.3, 0.2], abs=1e-4)
+
+    # Raise torso lift by +0.25 m -> right_arm home_position_m must shift up by +0.25 m (preserving current torso!)
+    z_home_before = st1["parts"]["right_arm"]["home_position_m"][2]
+    q_lifted = list(q_boot)
+    q_lifted[0] = 0.45
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_lifted, stamp_ms=int(time.time() * 1000))
+    st2 = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert abs(st2["parts"]["right_arm"]["home_position_m"][2] - (z_home_before + 0.25)) < 1e-3
+
+    # Commanding right_arm in frame='torso' resolves against the lifted torso and leaves torso joint untouched
+    T_torso = plugin._frames.frame_to_base_matrix("torso")
+    p_cur = np.asarray(st2["parts"]["right_arm"]["position_m"], dtype=float)
+    p_in_torso = (np.linalg.inv(T_torso) @ np.append(p_cur, 1.0))[:3]
+    mv = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "torso",
+        "position": [float(p_in_torso[0]), float(p_in_torso[1]), float(p_in_torso[2] + 0.03)],
+        "dry_run": True,
+    })
+    assert mv["ok"] is True, mv
+
+    # 2. Driver-declared home_position takes highest priority over startup pose
+    desc_home = dict(PRISMATIC_DESC)
+    desc_home["home_position"] = [0.3, 0.05, -0.4, 0.1, 0.05, -0.4, 0.1, 0.0, 0.0, 0.0]
+    plugin2 = SpatialActionSequencePlugin({"self_collision_check": False})
+    plugin2.load_model(PRISMATIC_DUAL_ARM_URDF, desc_home)
+    plugin2.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin2.update_joint_state(PRISMATIC_DESC["joint_names"], q_boot, stamp_ms=int(time.time() * 1000))
+    st3 = plugin2.dispatch("action_sequence", {"action": "get_state"})
+    assert st3["parts"]["right_arm"]["home_source"] == "driver_declared"
+    assert st3["parts"]["right_arm"]["home_joints"] == pytest.approx([0.05, -0.4, 0.1], abs=1e-4)

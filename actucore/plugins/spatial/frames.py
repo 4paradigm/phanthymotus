@@ -43,14 +43,33 @@ class FrameRegistry:
     def __init__(self):
         self._lock = threading.Lock()
         self._frames: dict[str, FrameEntry] = {}
+        self._dynamic_frames: dict[str, np.ndarray] = {}
 
     def clear(self) -> None:
         with self._lock:
             self._frames.clear()
 
+    def set_dynamic_frames(self, frames: dict[str, np.ndarray]) -> None:
+        """Register/replace built-in live body frames (e.g. 'torso' on humanoids/lift robots)."""
+        with self._lock:
+            self._dynamic_frames = {
+                str(k): np.asarray(T, dtype=float).copy()
+                for k, T in frames.items()
+                if str(k) not in BUILTIN_FRAMES
+            }
+
+    def update_dynamic_frame(self, name: str, T_base: np.ndarray) -> None:
+        with self._lock:
+            if name in self._dynamic_frames:
+                self._dynamic_frames[name] = np.asarray(T_base, dtype=float).copy()
+
+    def dynamic_names(self) -> list[str]:
+        with self._lock:
+            return sorted(self._dynamic_frames.keys())
+
     def list_names(self) -> list[str]:
         with self._lock:
-            return ["base", "relative", *sorted(self._frames.keys())]
+            return ["base", "relative", *sorted(self._dynamic_frames.keys()), *sorted(self._frames.keys())]
 
     def custom_names(self) -> list[str]:
         with self._lock:
@@ -89,12 +108,14 @@ class FrameRegistry:
             q = -q
 
         with self._lock:
-            if parent_name != "base" and parent_name not in self._frames:
+            if fname in self._dynamic_frames:
+                raise ValueError(f"cannot overwrite built-in dynamic frame {fname!r}")
+            if parent_name != "base" and parent_name not in self._frames and parent_name not in self._dynamic_frames:
                 raise ValueError(f"unknown parent frame {parent_name!r}")
             # Prevent cycles
             cur = parent_name
             seen = {fname}
-            while cur != "base":
+            while cur != "base" and cur not in self._dynamic_frames:
                 if cur in seen:
                     raise ValueError(f"cyclic frame parent chain involving {fname!r}")
                 seen.add(cur)
@@ -108,13 +129,15 @@ class FrameRegistry:
         if fname in BUILTIN_FRAMES:
             raise ValueError(f"cannot remove built-in frame {fname!r}")
         with self._lock:
+            if fname in self._dynamic_frames:
+                raise ValueError(f"cannot remove built-in dynamic frame {fname!r}")
             if fname not in self._frames:
                 raise KeyError(f"unknown custom frame {fname!r}")
             dependents = [k for k, v in self._frames.items() if v.parent == fname]
             if dependents:
                 raise ValueError(f"cannot remove frame {fname!r}: referenced as parent by {dependents}")
             del self._frames[fname]
-            return {"removed_frame": fname, "frames": ["base", "relative", *sorted(self._frames.keys())]}
+            return {"removed_frame": fname, "frames": ["base", "relative", *sorted(self._dynamic_frames.keys()), *sorted(self._frames.keys())]}
 
     def frame_to_base_matrix(self, frame: str) -> np.ndarray:
         fname = str(frame or "base").strip()
@@ -123,15 +146,21 @@ class FrameRegistry:
         if fname == "relative":
             raise ValueError("'relative' frame must be resolved against current part pose")
         with self._lock:
+            if fname in self._dynamic_frames:
+                return self._dynamic_frames[fname].copy()
             if fname not in self._frames:
                 raise KeyError(f"unknown frame {fname!r}")
             chain: list[FrameEntry] = []
             cur = fname
+            base_T = np.eye(4, dtype=float)
             while cur != "base":
+                if cur in self._dynamic_frames:
+                    base_T = self._dynamic_frames[cur].copy()
+                    break
                 entry = self._frames[cur]
                 chain.append(entry)
                 cur = entry.parent
-        T = np.eye(4, dtype=float)
+        T = base_T
         for entry in reversed(chain):
             T = T @ entry.to_matrix()
         return T

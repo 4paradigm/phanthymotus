@@ -99,6 +99,8 @@ class SpatialActionSequencePlugin:
         self._engine: MotionEngine | None = None
 
         self._q_meas: np.ndarray | None = None
+        self._q_startup: np.ndarray | None = None
+        self._driver_home_q: np.ndarray | None = None
         self._q_obs: dict[str, float] = {}
         self._last_joint_mono: float = 0.0
         self._last_joint_stamp_ms: int | None = None
@@ -206,6 +208,28 @@ class SpatialActionSequencePlugin:
                     if not tree.has_rotational_torso_pitch or tree.torso_tilt_rad(fk_s) <= tilt_rad + 1e-3:
                         zs.append(float(tree.part_pose(pname, fk_s)[0][2]))
                 z_ranges[pname] = [round(min(zs), 3), round(max(zs), 3)]
+        # Optional driver-declared home/nominal joint vector (highest priority over startup pose & URDF neutral)
+        raw_home = desc.get("home_position") if desc.get("home_position") is not None else desc.get("nominal_position")
+        driver_home_q: np.ndarray | None = None
+        if isinstance(raw_home, (list, tuple)) and len(raw_home) == tree.dof:
+            try:
+                arr_h = np.asarray([float(v) for v in raw_home], dtype=float)
+                if np.all(np.isfinite(arr_h)):
+                    for i in range(tree.dof):
+                        if tree.act_types[i] != "continuous":
+                            arr_h[i] = max(float(tree.act_lower[i]), min(float(tree.act_upper[i]), float(arr_h[i])))
+                    driver_home_q = arr_h
+            except (TypeError, ValueError):
+                driver_home_q = None
+
+        # Register dynamic body frames for shared ancestor parts (cost_tier==1, e.g. 'torso')
+        # so limbs can be commanded relative to the moving torso without coupling waist/legs.
+        dyn_frames: dict[str, np.ndarray] = {}
+        for pname, spec in tree.parts.items():
+            if spec.cost_tier == 1 and spec.tip_link in fk_z0:
+                dyn_frames[pname] = fk_z0[spec.tip_link]
+        self._frames.set_dynamic_frames(dyn_frames)
+
         with self._lock:
             self._urdf_xml = urdf_xml
             self._downstream_descriptor = dict(descriptor or {})
@@ -216,6 +240,8 @@ class SpatialActionSequencePlugin:
             self._engine = engine
             self._max_joint_age_s = max_joint_age_s
             self._part_z_ranges = z_ranges
+            self._driver_home_q = driver_home_q
+            self._q_startup = None
             self._eff_workspace_z_min_m = self._workspace_z_min_m
             self._eff_self_collision_check = self._self_collision_check
             self._eff_collision_margin_m = self._collision_margin_m
@@ -260,10 +286,20 @@ class SpatialActionSequencePlugin:
                 if all_present and np.all(np.isfinite(q_arr)):
                     was_none = self._q_meas is None
                     self._q_meas = q_arr
+                    if self._q_startup is None:
+                        self._q_startup = q_arr.copy()
                     if was_none:
                         self._tree.set_nominal_pose(q_arr)
                         if self._collision is not None:
                             self._collision.rebuild_from_nominal()
+                    # Keep dynamic body frames (e.g. 'torso') synced to live robot pose
+                    dyn_names = self._frames.dynamic_names()
+                    if dyn_names:
+                        fk_live = self._tree.forward_kinematics(q_arr, q_map)
+                        for dname in dyn_names:
+                            spec_d = self._tree.parts.get(dname)
+                            if spec_d is not None and spec_d.tip_link in fk_live:
+                                self._frames.update_dynamic_frame(dname, fk_live[spec_d.tip_link])
                     self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
                     self._last_joint_stamp_ms = valid_stamp
             else:
@@ -566,20 +602,43 @@ class SpatialActionSequencePlugin:
             z_ranges = dict(self._part_z_ranges)
             floor_z = self._collision.floor_z_m if self._collision is not None else None
             running = self._running
+            driver_home = self._driver_home_q.copy() if self._driver_home_q is not None else None
+            startup_q = self._q_startup.copy() if self._q_startup is not None else None
+
+        # 3-tier embodiment-agnostic home pose: driver_declared > startup_measured > urdf_neutral (never hard-coded 0)
+        if driver_home is not None:
+            q_home_full = driver_home
+            home_source = "driver_declared"
+        elif startup_q is not None:
+            q_home_full = startup_q
+            home_source = "startup_measured"
+        else:
+            q_home_full = np.array(
+                [
+                    0.0
+                    if tree.act_types[i] == "continuous"
+                    else (
+                        0.0
+                        if float(tree.act_lower[i]) <= 0.0 <= float(tree.act_upper[i])
+                        else 0.5 * (float(tree.act_lower[i]) + float(tree.act_upper[i]))
+                    )
+                    for i in range(tree.dof)
+                ],
+                dtype=float,
+            )
+            home_source = "urdf_neutral"
+
         parts_out: dict[str, Any] = {}
         for pname, spec in tree.parts.items():
             p, R = tree.part_pose(pname, fk) if spec.tip_link in fk else (np.zeros(3), np.eye(3))
-            # Zero ONLY this part's own joints while preserving all other joints (e.g. current torso pose!)
-            # so zero_pose_position_m is always reachable without moving the torso.
-            q_part_zero = q_meas.copy()
+            # Apply ONLY this part's local home_joints while keeping all other joints (e.g. current torso)
+            # at q_meas, so resetting any part never pulls the torso or other limbs.
+            q_part_home = q_meas.copy()
             for idx_z in spec.act_indices:
-                q_part_zero[idx_z] = (
-                    0.0
-                    if tree.act_types[idx_z] == "continuous"
-                    else max(float(tree.act_lower[idx_z]), min(float(tree.act_upper[idx_z]), 0.0))
-                )
-            fk_part_zero = tree.forward_kinematics(q_part_zero, q_obs)
-            p_zero = tree.part_pose(pname, fk_part_zero)[0] if spec.tip_link in fk_part_zero else p
+                q_part_home[idx_z] = float(q_home_full[idx_z])
+            fk_part_home = tree.forward_kinematics(q_part_home, q_obs)
+            p_home = tree.part_pose(pname, fk_part_home)[0] if spec.tip_link in fk_part_home else p
+            part_home_joints = [round(float(q_home_full[idx_z]), 5) for idx_z in spec.act_indices]
             q_xyzw = matrix_to_quat_xyzw(R)
             joints_info = []
             for i in spec.act_indices:
@@ -606,7 +665,9 @@ class SpatialActionSequencePlugin:
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
                 "position_m": [round(float(v), 4) for v in p],
-                "zero_pose_position_m": [round(float(v), 4) for v in p_zero],
+                "home_position_m": [round(float(v), 4) for v in p_home],
+                "home_joints": part_home_joints,
+                "home_source": home_source,
                 "quat_xyzw": [round(float(v), 4) for v in q_xyzw],
                 "pointing_dir_in_base": pointing_dir,
                 "joint_types": list(spec.joint_types),
