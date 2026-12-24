@@ -99,7 +99,6 @@ def build_tool_schema(
                         "stop",
                         "info",
                         "config",
-                        "interrupt",
                         "get_state",
                         "move",
                         "movej",
@@ -107,6 +106,7 @@ def build_tool_schema(
                         "stop_motion",
                         "set_frame",
                         "remove_frame",
+                        "interrupt",
                     ],
                 },
                 "part": {
