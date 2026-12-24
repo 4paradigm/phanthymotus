@@ -105,6 +105,39 @@ export function readAuthToken(ls, ss) {
   }
 }
 
+const FRONTDESK_MODE_LABELS = {
+  single: '单次取放',
+  deliver_all: '清桌值守',
+  rsi_evolve: 'RSI 演化',
+};
+
+export function canStartFrontdesk({ status, dryRun, confirmOperator }) {
+  if (!status) return { ok: false, reason: '等待状态同步' };
+  if (status.running) return { ok: false, reason: '值守运行进行中' };
+  if (status.hard_latch === true) return { ok: false, reason: '护栏处于硬锁止，请先现场解除' };
+  if (status.operator_paused) return { ok: false, reason: '操作员暂停中，请先确认恢复' };
+  if (!status.safety_guard) return { ok: false, reason: '安全护栏离线' };
+  const sr = status.solver_runner || {};
+  if (!sr.control || !sr.perception) return { ok: false, reason: '求解器沙箱未全部在线' };
+  if (!dryRun && !confirmOperator) return { ok: false, reason: '实机运行须勾选现场值守确认' };
+  return { ok: true, reason: '' };
+}
+
+export function formatRunBadge(activeRun, lastRun) {
+  if (activeRun) {
+    const m = FRONTDESK_MODE_LABELS[activeRun.mode] || activeRun.mode;
+    if (activeRun.stop_requested) return { cls: 'rsi-pill--yellow', text: `正在安全收停 · ${m}` };
+    return activeRun.dry_run
+      ? { cls: 'rsi-pill--blue', text: `演练预检中 · ${m}` }
+      : { cls: 'rsi-pill--green', text: `实机值守中 · ${m}` };
+  }
+  if (lastRun) {
+    if (lastRun.last_error) return { cls: 'rsi-pill--red', text: `上次结束: ${lastRun.current_stage || 'failed'}` };
+    return { cls: 'rsi-pill--muted', text: `上次完成: ${lastRun.current_stage || 'idle'}` };
+  }
+  return { cls: 'rsi-pill--muted', text: '空闲待命' };
+}
+
 // ── Browser Runtime (skipped under Node unit tests) ──────────────────────────
 if (typeof document !== 'undefined') {
   const state = {
@@ -115,6 +148,8 @@ if (typeof document !== 'undefined') {
     selectedEpisodeId: null,
     lastDiffText: '',
     kfObjectUrls: [],
+    pollTimer: null,
+    fdBusy: false,
     filters: { taskId: '', env: '', mode: '', outcome: '' },
   };
 
@@ -204,6 +239,122 @@ if (typeof document !== 'undefined') {
 
     const now = new Date();
     document.getElementById('rsi-last-updated').textContent = `同步于 ${now.toLocaleTimeString('zh-CN', { hour12: false })}`;
+    renderFrontdesk();
+    syncPolling();
+  }
+
+  function syncPolling() {
+    const active = Boolean(state.status && state.status.running);
+    if (active && !state.pollTimer) {
+      state.pollTimer = setInterval(() => { refreshAll(); }, 2500);
+    } else if (!active && state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function renderFrontdesk() {
+    const st = state.status;
+    const active = st?.active_run || null;
+    const last = st?.last_run || null;
+    const modeEl = document.getElementById('fd-mode');
+    const maxEl = document.getElementById('fd-max-episodes');
+    const dryEl = document.getElementById('fd-dry-run');
+    const confirmEl = document.getElementById('fd-confirm-operator');
+    const confirmWrap = document.getElementById('fd-confirm-wrap');
+    const startBtn = document.getElementById('btn-fd-start');
+    const stopBtn = document.getElementById('btn-fd-stop');
+    const pill = document.getElementById('fd-run-pill');
+    const tel = document.getElementById('fd-telemetry');
+    if (!modeEl || !startBtn || !stopBtn) return;
+
+    const badge = formatRunBadge(active, last);
+    pill.className = `rsi-pill ${badge.cls}`;
+    pill.textContent = badge.text;
+
+    const dryRun = dryEl.checked;
+    const isSingle = modeEl.value === 'single';
+    maxEl.disabled = Boolean(active) || dryRun || isSingle;
+    if (dryRun || isSingle) maxEl.value = '1';
+    modeEl.disabled = Boolean(active);
+    dryEl.disabled = Boolean(active);
+    confirmEl.disabled = Boolean(active);
+
+    confirmWrap.classList.remove('fd-confirm--live', 'fd-confirm--armed');
+    if (!dryRun) {
+      confirmWrap.classList.add(confirmEl.checked ? 'fd-confirm--armed' : 'fd-confirm--live');
+    }
+
+    const gate = canStartFrontdesk({ status: st, dryRun, confirmOperator: confirmEl.checked });
+    startBtn.disabled = state.fdBusy || !gate.ok;
+    startBtn.title = gate.reason || '';
+    startBtn.className = dryRun ? 'rsi-btn rsi-btn--primary' : 'rsi-btn rsi-btn--danger-solid';
+    startBtn.textContent = dryRun ? '启动预检 (Dry-Run)' : '启动真机值守';
+
+    stopBtn.disabled = state.fdBusy || !active || Boolean(active.stop_requested);
+
+    const run = active || last;
+    if (!run) {
+      tel.innerHTML = `<span class="fd-meta">${esc(gate.ok ? '护栏与双沙箱就绪，可先执行演练预检或实机值守。' : `当前不可启动：${gate.reason}`)}</span>`;
+      return;
+    }
+    const modeName = FRONTDESK_MODE_LABELS[run.mode] || run.mode;
+    const epBtn = run.last_episode_id
+      ? `<button class="fd-ep-link" type="button" data-open-ep="${esc(run.last_episode_id)}">${esc(run.last_episode_id)}</button>`
+      : '<b>—</b>';
+    tel.innerHTML = [
+      `<span class="rsi-chip">${active ? '进行中' : '上次'} <b>${esc(modeName)}</b> (${run.dry_run ? 'DRY-RUN' : 'LIVE'})</span>`,
+      `<span class="rsi-chip">当前阶段 <b>${esc(run.current_stage || '—')}</b></span>`,
+      `<span class="rsi-chip">完成回合 <b>${esc(run.episodes_completed ?? 0)}</b></span>`,
+      `<span>最近回合: ${epBtn}</span>`,
+      run.last_error ? `<span class="fd-err">异常: ${esc(run.last_error)}</span>` : '',
+    ].filter(Boolean).join('');
+
+    const link = tel.querySelector('button[data-open-ep]');
+    if (link) link.addEventListener('click', () => openEpisodeDetail(link.dataset.openEp));
+  }
+
+  async function startFrontdeskLoop() {
+    const mode = document.getElementById('fd-mode').value;
+    const dryRun = document.getElementById('fd-dry-run').checked;
+    const confirmOp = document.getElementById('fd-confirm-operator').checked;
+    const rawMax = Number.parseInt(document.getElementById('fd-max-episodes').value, 10);
+    const maxEpisodes = (dryRun || mode === 'single') ? 1 : Math.max(1, Math.min(20, Number.isFinite(rawMax) ? rawMax : 1));
+    state.fdBusy = true;
+    renderFrontdesk();
+    try {
+      await api('/api/rsi/loop/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode,
+          dry_run: dryRun,
+          confirm_operator_present: confirmOp,
+          max_episodes: maxEpisodes,
+        }),
+      });
+      toast(dryRun ? '已启动前台演练预检（零运动）' : '已启动上海前台真机值守');
+      await refreshAll();
+    } catch (err) {
+      toast(`启动失败: ${err.message}`);
+    } finally {
+      state.fdBusy = false;
+      renderFrontdesk();
+    }
+  }
+
+  async function stopFrontdeskLoop() {
+    state.fdBusy = true;
+    renderFrontdesk();
+    try {
+      await api('/api/rsi/loop/stop', { method: 'POST' });
+      toast('已发送安全收停请求（将在当前受控步完成后停止）');
+      await refreshAll();
+    } catch (err) {
+      toast(`停止请求失败: ${err.message}`);
+    } finally {
+      state.fdBusy = false;
+      renderFrontdesk();
+    }
   }
 
   function syncTaskDropdown() {
@@ -567,6 +718,11 @@ if (typeof document !== 'undefined') {
     document.getElementById('btn-refresh').addEventListener('click', refreshAll);
     document.getElementById('btn-open-clear').addEventListener('click', openClearModal);
     document.getElementById('btn-banner-clear').addEventListener('click', openClearModal);
+    document.getElementById('fd-mode').addEventListener('change', renderFrontdesk);
+    document.getElementById('fd-dry-run').addEventListener('change', renderFrontdesk);
+    document.getElementById('fd-confirm-operator').addEventListener('change', renderFrontdesk);
+    document.getElementById('btn-fd-start').addEventListener('click', startFrontdeskLoop);
+    document.getElementById('btn-fd-stop').addEventListener('click', stopFrontdeskLoop);
 
     document.getElementById('filter-task').addEventListener('change', (e) => {
       state.filters.taskId = e.target.value;

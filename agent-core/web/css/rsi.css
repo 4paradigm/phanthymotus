@@ -273,6 +273,100 @@ code {
   font-family: var(--font-ui);
   font-size: 12.5px;
 }
+.rsi-input {
+  height: 32px;
+  width: 76px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-med);
+  background: var(--bg-card);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.rsi-input:disabled { opacity: 0.55; background: var(--bg-input); }
+
+/* ── Frontdesk On-Duty Control Strip ─────────────────────────────────────── */
+.fd-head-badges { display: flex; align-items: center; gap: 8px; }
+.fd-body {
+  padding: 14px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.fd-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.fd-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fd-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.fd-toggle, .fd-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+.fd-confirm--live {
+  background: var(--yellow-bg);
+  border-color: rgba(154,106,0,.32);
+  color: var(--yellow);
+}
+.fd-confirm--armed {
+  background: var(--red-bg);
+  border-color: rgba(192,57,43,.30);
+  color: var(--red);
+}
+.fd-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.fd-telemetry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.fd-telemetry b { font-family: var(--font-mono); color: var(--text); }
+.fd-err { color: var(--red); font-family: var(--font-mono); font-weight: 600; }
+.fd-ep-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.fd-ep-link:hover { color: #9F4D26; }
 
 .rsi-seg {
   display: inline-flex;

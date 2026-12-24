@@ -9,6 +9,8 @@ import {
   scorecardDelta,
   classifyDiffLine,
   readAuthToken,
+  canStartFrontdesk,
+  formatRunBadge,
 } from './rsi.js';
 
 test('esc prevents HTML injection', () => {
@@ -69,4 +71,28 @@ test('readAuthToken prefers Canvas phanthy_access_token with legacy fallback', (
     'LEGACY',
   );
   assert.equal(readAuthToken(store({}), store({})), '');
+});
+
+test('canStartFrontdesk enforces operator confirmation, guard health, and dual sandboxes', () => {
+  const ready = {
+    running: false,
+    hard_latch: false,
+    operator_paused: false,
+    safety_guard: true,
+    solver_runner: { control: true, perception: true },
+  };
+  assert.equal(canStartFrontdesk({ status: ready, dryRun: true, confirmOperator: false }).ok, true);
+  assert.equal(canStartFrontdesk({ status: ready, dryRun: false, confirmOperator: false }).ok, false);
+  assert.equal(canStartFrontdesk({ status: ready, dryRun: false, confirmOperator: true }).ok, true);
+  assert.equal(canStartFrontdesk({ status: { ...ready, running: true }, dryRun: true, confirmOperator: true }).ok, false);
+  assert.equal(canStartFrontdesk({ status: { ...ready, hard_latch: true }, dryRun: true, confirmOperator: true }).ok, false);
+  assert.equal(canStartFrontdesk({ status: { ...ready, solver_runner: { control: true, perception: false } }, dryRun: true, confirmOperator: true }).ok, false);
+});
+
+test('formatRunBadge distinguishes dry-run, live, stopping, last error, and idle', () => {
+  assert.equal(formatRunBadge({ mode: 'deliver_all', dry_run: true, stop_requested: false }, null).cls, 'rsi-pill--blue');
+  assert.equal(formatRunBadge({ mode: 'deliver_all', dry_run: false, stop_requested: false }, null).cls, 'rsi-pill--green');
+  assert.equal(formatRunBadge({ mode: 'rsi_evolve', dry_run: false, stop_requested: true }, null).cls, 'rsi-pill--yellow');
+  assert.equal(formatRunBadge(null, { current_stage: 'failed', last_error: 'no_target' }).cls, 'rsi-pill--red');
+  assert.equal(formatRunBadge(null, null).cls, 'rsi-pill--muted');
 });

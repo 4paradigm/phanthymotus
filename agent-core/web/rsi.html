@@ -71,6 +71,50 @@
   <!-- ── Main Scrollable Content ─────────────────────────────────────────── -->
   <main class="rsi-main">
 
+    <!-- Section 0: Shanghai Frontdesk On-Duty Operator Control Strip -->
+    <section class="rsi-panel rsi-frontdesk-panel" aria-label="上海前台值守控制">
+      <div class="rsi-panel-head">
+        <div>
+          <h2 class="rsi-panel-title">上海前台值守控制 (Frontdesk On-Duty)</h2>
+          <p class="rsi-panel-desc">默认安全演练（<code>dry_run = true</code>，零电机下发）；开启实机执行前须由现场操作员显式确认值守且急停在手。</p>
+        </div>
+        <div class="fd-head-badges">
+          <span class="rsi-pill rsi-pill--muted" id="fd-run-pill">空闲待命</span>
+        </div>
+      </div>
+      <div class="fd-body">
+        <div class="fd-controls">
+          <label class="fd-field">
+            <span class="fd-label">运行模式</span>
+            <select class="rsi-select" id="fd-mode" aria-label="前台值守模式">
+              <option value="single">单次取放 (single · 1 瓶)</option>
+              <option value="deliver_all" selected>前台清桌值守 (deliver_all · 多瓶上架)</option>
+              <option value="rsi_evolve">RSI 演化闭环 (rsi_evolve · 反思热切)</option>
+            </select>
+          </label>
+          <label class="fd-field fd-field--narrow">
+            <span class="fd-label">最大回合数</span>
+            <input class="rsi-input" id="fd-max-episodes" type="number" min="1" max="20" value="4" aria-label="最大回合数">
+          </label>
+          <label class="fd-toggle" title="勾选后仅跑完整视觉定位、路径规划、真实碰撞护栏预检与账本落盘，绝不下发任何电机指令">
+            <input type="checkbox" id="fd-dry-run" checked>
+            <span>演练预检 <code>dry_run</code> (零运动)</span>
+          </label>
+          <label class="fd-confirm" id="fd-confirm-wrap">
+            <input type="checkbox" id="fd-confirm-operator">
+            <span>确认现场有人值守且急停在手</span>
+          </label>
+          <div class="fd-actions">
+            <button class="rsi-btn rsi-btn--primary" id="btn-fd-start" type="button">启动预检</button>
+            <button class="rsi-btn rsi-btn--danger" id="btn-fd-stop" type="button" disabled>安全停止</button>
+          </div>
+        </div>
+        <div class="fd-telemetry" id="fd-telemetry">
+          <span class="fd-meta">尚未启动值守运行。</span>
+        </div>
+      </div>
+    </section>
+
     <!-- Section 1: Multi-Mode Scorecard Matrix -->
     <section class="rsi-panel">
       <div class="rsi-panel-head">
