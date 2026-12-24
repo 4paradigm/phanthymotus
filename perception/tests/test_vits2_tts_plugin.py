@@ -69,6 +69,16 @@ def _fast_audio_gate(monkeypatch):
     monkeypatch.setattr(vits2, "FRAME_INTERVAL_MS", 0)
 
 
+@pytest.fixture(autouse=True)
+def _no_hook_posts(monkeypatch):
+    """Speaking fires on_speaking and on_idle. The real fire_hook POSTs them to
+    agent-core (https://localhost:15678 unless AGENT_CORE_URL says otherwise)
+    from a sender thread that stays up for the rest of the pytest process, so
+    in this file it does nothing. Tests that check the hooks record them with
+    _fire_log."""
+    monkeypatch.setattr(vits2, "fire_hook", lambda name, params=None: None)
+
+
 @pytest.fixture
 def completions(monkeypatch):
     """Capture ACP completion callbacks instead of POSTing to Agent Core."""
@@ -689,7 +699,8 @@ def _fire_log(monkeypatch):
     return fired
 
 
-def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(monkeypatch, prepared):
+def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(
+        monkeypatch, prepared, completions):
     """An utterance spoken with `error: true` tells the bound card on the hook:
     on_speaking carries {"error": true} while it talks (the A3 face_play card
     shows the error face first), on_idle closes the utterance out."""
@@ -704,9 +715,13 @@ def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(monkeypatch
     assert _wait_until(
         lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
     )
+    # The ACP completion comes right after on_idle. Waiting for it keeps it in
+    # this test: once the test is over it would go to the real _complete_action
+    # and POST to agent-core.
+    assert _wait_until(lambda: len(completions) == 1)
 
 
-def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared):
+def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared, completions):
     """No error flag, no params: the hook body stays {"hook": "on_speaking"}."""
     fired = _fire_log(monkeypatch)
     plugin, executor, _ = _plugin(monkeypatch)
@@ -719,6 +734,7 @@ def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared):
     assert _wait_until(
         lambda: fired == [("on_speaking", None), ("on_idle", None)]
     )
+    assert _wait_until(lambda: len(completions) == 1)
 
 
 def test_a_topic_utterance_also_closes_with_on_idle(monkeypatch, prepared):
@@ -740,7 +756,7 @@ def test_a_topic_utterance_also_closes_with_on_idle(monkeypatch, prepared):
     )
 
 
-def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared):
+def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared, completions):
     """on_speaking has been fired for the first frame; if synthesis fails
     after that, the exception path must still fire on_idle or a card bound
     to it stays on the talking face."""
@@ -757,6 +773,7 @@ def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared
     plugin.dispatch("tts", {"action": "speak", "text": "说话到一半失败"})
 
     assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
+    assert _wait_until(lambda: len(completions) == 1)
 
 
 def test_an_utterance_with_no_audio_fires_neither_hook(monkeypatch, prepared, completions):

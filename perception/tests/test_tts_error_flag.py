@@ -6,6 +6,7 @@ on_speaking 的绑定卡片。
 """
 from __future__ import annotations
 
+import queue
 import threading
 
 import pytest
@@ -14,6 +15,28 @@ from vision_stubs import _FakeExecutor, _wait_until  # noqa: F401  (sets up the 
 
 import plugins.tts as tts  # noqa: E402
 from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def hook_queue(monkeypatch):
+    """Each test gets its own hook queue and starts with no sender. A sender the
+    test starts is stopped before the next test, so none is left running for
+    the rest of the pytest process. _post_json does nothing unless the test
+    replaces it, so no request made here reaches an agent-core running on this
+    machine."""
+    own_queue = queue.Queue(maxsize=tts._HOOK_QUEUE_MAX)
+    monkeypatch.setattr(tts, "_HOOK_QUEUE", own_queue)
+    monkeypatch.setattr(tts, "_HOOK_SENDER", None)
+    monkeypatch.setattr(tts, "_post_json", lambda path, payload, timeout: None)
+    yield own_queue
+    with tts._HOOK_SENDER_LOCK:
+        sender = tts._HOOK_SENDER
+    if sender is not None:
+        # Queued behind the hooks still waiting, so the sender delivers those
+        # first and then exits instead of blocking on an empty queue.
+        own_queue.put(tts._HOOK_STOP, timeout=5)
+        sender.join(5)
+        assert not sender.is_alive()
 
 
 def _capture_hooks(monkeypatch):
@@ -53,18 +76,11 @@ def test_fire_hook_delivers_in_call_order(monkeypatch):
                        == ["on_speaking", "on_idle"])
 
 
-def test_fire_hook_keeps_only_the_newest_hooks_when_backed_up(monkeypatch):
+def test_fire_hook_keeps_only_the_newest_hooks_when_backed_up(monkeypatch, hook_queue):
     """With agent-core unreachable each hook waits out its 2 s timeout, so an
     unbounded queue would grow for as long as speech continues and then replay
     minutes of stale state once agent-core is back. The queue is bounded: the
     oldest pending hook is dropped to make room for the newest."""
-    import queue
-
-    # A queue and a sender that belong to this test alone. The module-level
-    # sender is left alone, so nothing started here outlives the test.
-    test_queue = queue.Queue(maxsize=8)
-    monkeypatch.setattr(tts, "_HOOK_QUEUE", test_queue)
-    monkeypatch.setattr(tts, "_HOOK_SENDER", None)
     in_post, release = threading.Event(), threading.Event()
 
     def slow_post(path, payload, timeout):
@@ -82,18 +98,11 @@ def test_fire_hook_keeps_only_the_newest_hooks_when_backed_up(monkeypatch):
         names = [f"h{i}" for i in range(1, 41)]
         for name in names:
             tts.fire_hook(name)
-        assert test_queue.qsize() == 8
-        assert [item[0] for item in list(test_queue.queue)] == names[-8:]
+        bound = tts._HOOK_QUEUE_MAX
+        assert hook_queue.qsize() == bound
+        assert [item[0] for item in list(hook_queue.queue)] == names[-bound:]
     finally:
-        release.set()
-        with tts._HOOK_SENDER_LOCK:
-            sender = tts._HOOK_SENDER
-        if sender is not None:
-            # Queued behind the hooks still waiting, so the sender delivers
-            # those first and then exits instead of blocking on an empty queue.
-            test_queue.put(tts._HOOK_STOP)
-            sender.join(5)
-            assert not sender.is_alive()
+        release.set()             # let the sender drain so the fixture can stop it
 
 
 def test_speak_lists_the_error_flag():
