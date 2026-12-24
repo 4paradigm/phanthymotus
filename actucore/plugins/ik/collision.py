@@ -692,6 +692,12 @@ class SelfCollisionChecker:
 
         dists = _segment_distances_batch(seg_a[vi], seg_b[vi], seg_a[vj], seg_b[vj])
         clearances = dists - vt
+        if not np.all(np.isfinite(clearances)):
+            return CollisionCheckResult(
+                colliding=True,
+                min_clearance_m=-math.inf,
+                reason="自碰撞检测遇到非有限关节角/坐标（NaN/Inf），fail-closed 拦截",
+            )
         best_pos = int(np.argmin(clearances))
         min_clearance = float(clearances[best_pos])
         ci_idx, cj_idx = vpairs[best_pos]
@@ -849,7 +855,19 @@ class SelfCollisionChecker:
 
             return min_c, worst_pair, worst_reason
 
+        if any(not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))) for v in joint_map.values()):
+            return CollisionCheckResult(
+                colliding=True,
+                min_clearance_m=-math.inf,
+                reason="环境碰撞检测遇到非有限关节角（NaN/Inf），fail-closed 拦截",
+            )
         min_clearance, worst_pair, worst_reason = _eval_clearance(joint_map)
+        if math.isnan(min_clearance):
+            return CollisionCheckResult(
+                colliding=True,
+                min_clearance_m=-math.inf,
+                reason="环境碰撞检测返回 NaN，fail-closed 拦截",
+            )
         if min_clearance < 0.0 and worst_pair is not None:
             if recovery_from_joint_map is not None:
                 prev_c, _, _ = _eval_clearance(recovery_from_joint_map)

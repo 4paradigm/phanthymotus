@@ -441,7 +441,7 @@ plugins:
     view_topic: /actucore/armnavi/view
     view_hz: 5.0
     view_blend: 0.35
-    # 下面 5 项与 plugin.py 的 configSchema 默认值保持一致
+    # 下面 7 项与 plugin.py 的 configSchema 默认值保持一致
     rate_hz: 15
     profile_preset: parallel_gripper
     standoff_m: 0.10

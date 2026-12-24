@@ -1364,3 +1364,127 @@ def test_post_acp_sanitizes_nan_and_inf_instead_of_dropping_completion(monkeypat
     assert parsed["result"]["position_error_m"] is None
     assert parsed["result"]["nested"] == [None, 1.25]
 
+
+def test_align_and_insert_and_retreat_normalize_auto_arm_and_preserve_target():
+    """Passing schema default `arm='auto'` into `align_and_insert` / `retreat` must resolve
+    to `last_handoff.arm` (never store literal `'auto'`), and `retreat` must preserve
+    `last_target_base` so unrelated background obstacles stay active in IK."""
+    from plugins.armnavi import policy as policy_mod
+    from plugins.armnavi.scene import ObstacleSphere, SceneSnapshot
+
+    card = ArmNaviPlugin({"rate_hz": 15.0}, executor=None)
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "base_link",
+        "limits": {
+            "lower": [-0.5, -0.5, 0.0, -1, -1, -1, -1],
+            "upper": [0.8, 0.5, 0.9, 1, 1, 1, 1],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+    }
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": _camera_info_eye_to_hand(),
+    })
+    assert res["state"] == "running", res
+
+    card._state.last_handoff = policy_mod.HandoffSnapshot(
+        target="bottle",
+        arm="arm_l",
+        frame="base_link",
+        profile_name="dexterous_hand",
+        approach_mode="side",
+        standoff_m=0.12,
+        target_position_base=(0.40, 0.15, 0.30),
+        target_extent_m=(0.06, 0.18),
+        tcp_pose_base=(0.28, 0.15, 0.30, 0.0, 0.0, 0.0, 1.0),
+        flange_pose_base=(0.28, 0.15, 0.30, 0.0, 0.0, 0.0, 1.0),
+        approach_dir_base=(1.0, 0.0, 0.0),
+        recommended_insert_m=0.14,
+    )
+    card._state.last_target_base = (0.40, 0.15, 0.30)
+
+    ins = card.dispatch("armnavi", {"action": "align_and_insert", "arm": "auto"})
+    assert ins["state"] == "running" and ins["arm"] == "arm_l"
+    assert card._state.arm == "arm_l"
+
+    ret = card.dispatch("armnavi", {"action": "retreat", "arm": "auto"})
+    assert ret["state"] == "running" and ret["arm"] == "arm_l"
+    assert card._state.arm == "arm_l"
+    assert card._state.last_target_base == (0.40, 0.15, 0.30)
+
+    # During retreat, only target-neighbourhood obstacles are exempted; far obstacle stays!
+    now_ms = 1_700_000_000_000
+    card.ingest_json(
+        {
+            "frame": "base_link",
+            "arm": "arm_l",
+            "pose": [0.35, 0.15, 0.30, 0.0, 0.0, 0.0, 1.0],
+            "arms": {"arm_l": {"pose": [0.35, 0.15, 0.30, 0.0, 0.0, 0.0, 1.0], "stamp_ms": now_ms}},
+            "stamp_ms": now_ms,
+        },
+        now_ms=now_ms,
+    )
+    far_obs = ObstacleSphere(center=(0.40, -0.35, 0.30), radius_m=0.06)
+    near_obs = ObstacleSphere(center=(0.41, 0.15, 0.30), radius_m=0.05)
+    card._last_scene = SceneSnapshot(
+        frame="base_link", table=None, obstacles=(near_obs, far_obs), stamp_ms=now_ms
+    )
+    card._last_scene_depth_ms = now_ms
+    cmd, _ = card.next_command(now_ms=now_ms, dt=0.066)
+    assert cmd is not None and "scene" in cmd
+    obs_centers = [o["center"] for o in cmd["scene"]["obstacles"]]
+    assert len(obs_centers) == 1 and obs_centers[0][1] < -0.30
+
+
+def test_config_action_resets_min_table_z_and_updates_scene_depth_bounds():
+    """Runtime `config` updates `_scene_estimator._min_depth_m/_max_depth_m` and allows
+    clearing an explicit `min_table_z_m` back to `None`."""
+    card = ArmNaviPlugin({"rate_hz": 15.0, "min_table_z_m": 0.15}, executor=None)
+    torso_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.2, -0.6, -0.6, -1, -1, -1, -1],
+            "upper": [0.7, 0.6, 0.6, 1, 1, 1, 1],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+    }
+    cam_info = _camera_info_eye_to_hand()
+    for decl in cam_info.values():
+        decl["extrinsics"] = {**decl["extrinsics"], "parent_frame": "torso_link"}
+    assert card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": torso_desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+    })["state"] == "running"
+    assert card._explicit_min_table_z is True
+    assert card._config.min_table_z_m == pytest.approx(0.15)
+
+    res = card.dispatch("armnavi", {
+        "action": "config",
+        "min_depth_m": 0.25,
+        "max_depth_m": 2.2,
+        "min_table_z_m": None,
+    })
+    assert res["status"] == "configured"
+    assert card._scene_estimator._min_depth_m == pytest.approx(0.25)
+    assert card._scene_estimator._max_depth_m == pytest.approx(2.2)
+    assert card._explicit_min_table_z is False
+    assert card._config.min_table_z_m == pytest.approx(-0.6)
+
+
+def test_role_of_respects_data_json_format_even_when_topic_ends_with_image():
+    """Explicit `format='data/json'` must never be overridden by a `/image` or `/depth` suffix."""
+    card = ArmNaviPlugin({}, executor=None)
+    assert card._role_of("/custom/vop/image", "data/json") == "json"
+    assert card._role_of("/custom/vop/depth", "data/json") == "json"
+    assert card._role_of("/cam/depth", "image/depth-z16") == "depth_map"
+

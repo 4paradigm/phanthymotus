@@ -184,6 +184,7 @@ class ArmNaviPlugin:
         self._recent: deque[dict] = deque(maxlen=int(self._cfg.get("stable_frames", 8)))
         self._depth_map = None
         self._depth_ms: int = 0
+        self._depth_format: str = "image/depth-zlib"
         self._image_jpeg: bytes | None = None
         self._image_ms: int = 0
         self._eef_poses: dict[str, tuple[float, ...]] = {}
@@ -1062,7 +1063,10 @@ class ArmNaviPlugin:
             last_handoff = self._state.last_handoff
             last_target = self._state.target
             last_target_base = self._state.last_target_base
-            arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
+            raw_arm = str(args.get("arm") or "").strip()
+            if raw_arm.lower() == "auto":
+                raw_arm = ""
+            arm = raw_arm or (last_handoff.arm if last_handoff else "")
             eff_profile = (self._approach_profile_base or self._profile).for_arm(arm)
 
         raw_depth = args.get("insert_depth_m")
@@ -1151,7 +1155,12 @@ class ArmNaviPlugin:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
             last_handoff = self._state.last_handoff
-            arm = str(args.get("arm") or (last_handoff.arm if last_handoff else "") or "").strip()
+            last_target = self._state.target
+            last_target_base = self._state.last_target_base
+            raw_arm = str(args.get("arm") or "").strip()
+            if raw_arm.lower() == "auto":
+                raw_arm = ""
+            arm = raw_arm or (last_handoff.arm if last_handoff else "")
             eff_profile = (self._approach_profile_base or self._profile).for_arm(arm)
 
         raw_dist = args.get("distance_m")
@@ -1177,11 +1186,13 @@ class ArmNaviPlugin:
             self._state_gen += 1
             self._state = policy_mod.State(
                 mode=policy_mod.MODE_RETREAT,
+                target=last_target,
                 arm=arm,
                 frame=self._expected_frame,
                 profile=eff_profile,
                 retreat_distance_m=dist,
                 retreat_direction=direction,
+                last_target_base=last_target_base,
                 last_handoff=last_handoff,
             )
             self._paused = False
@@ -1310,6 +1321,23 @@ class ArmNaviPlugin:
             self._scene_estimator.reset()
             self._last_scene = None
             self._last_scene_depth_ms = 0
+            self._view_failed = False
+        with self._obs_lock:
+            self._objects = None
+            self._objects_ms = 0
+            self._objects_recv_ms = 0
+            self._recent.clear()
+            self._depth_map = None
+            self._depth_ms = 0
+            self._image_jpeg = None
+            self._image_ms = 0
+            self._eef_poses.clear()
+            self._default_eef_pose = None
+            self._eef_frame = ""
+            self._eef_ms = 0
+            self._eef_recv_ms = 0
+            self._grasp_state = None
+            self._grasp_state_ms = 0
         if not was_running and node is None:
             return {"state": "idle"}
         self._stop_view_thread()
@@ -1349,9 +1377,12 @@ class ArmNaviPlugin:
         try:
             # Validate before mutating any live config (atomic update)
             pending_cfg: dict = {}
+            reset_min_table_z = False
             eff_mount = str((args or {}).get("camera_mount") or self._cfg.get("camera_mount", "auto")).strip().lower()
             for key, value in (args or {}).items():
                 if value is None:
+                    if key == "min_table_z_m":
+                        reset_min_table_z = True
                     continue
                 if key in ("rate_hz", "profile_preset", "standoff_m", "camera_mount", "camera_extrinsics", "eef_profile"):
                     if key == "rate_hz":
@@ -1403,7 +1434,15 @@ class ArmNaviPlugin:
                         return self._error(f"配置项 {key} 必须为布尔值")
                     pending_cfg[key] = value
                     continue
-                val = float(value) if field.type in ("float", float) else int(value) if field.type in ("int", int) else value
+                if field.type in ("int", int):
+                    fval = float(value)
+                    if not math.isfinite(fval):
+                        return self._error(f"配置项 {key} 必须是有限数值")
+                    val = int(fval)
+                elif field.type in ("float", float):
+                    val = float(value)
+                else:
+                    val = value
                 if isinstance(val, float) and not math.isfinite(val):
                     return self._error(f"配置项 {key} 必须是有限数值")
                 if key in positive_cfg_keys and val <= 0:
@@ -1413,7 +1452,7 @@ class ArmNaviPlugin:
                 if key == "min_table_z_m" and not (-1.5 <= float(val) <= 2.0):
                     return self._error(f"配置项 min_table_z_m 超出合理范围 [-1.5, 2.0]，收到 {value!r}")
                 pending_cfg[key] = val
-        except (ValueError, TypeError, profile_mod.ProfileError, camera_mod.CameraGeometryError) as exc:
+        except (ValueError, TypeError, OverflowError, profile_mod.ProfileError, camera_mod.CameraGeometryError) as exc:
             return self._error(str(exc))
 
         with self._lock:
@@ -1422,12 +1461,19 @@ class ArmNaviPlugin:
                 changed[k] = v
                 if k in policy_mod.Config.__dataclass_fields__:
                     setattr(self._config, k, v)
-            if "min_table_z_m" in pending_cfg:
+            if reset_min_table_z:
+                self._cfg["min_table_z_m"] = None
+                self._config.min_table_z_m = policy_mod.Config.min_table_z_m
+                self._explicit_min_table_z = False
+                changed["min_table_z_m"] = None
+            elif "min_table_z_m" in pending_cfg:
                 self._explicit_min_table_z = True
             if "min_depth_m" in pending_cfg:
-                self._scene_estimator.min_depth_m = float(pending_cfg["min_depth_m"])
+                self._scene_estimator._min_depth_m = float(pending_cfg["min_depth_m"])
             if "max_depth_m" in pending_cfg:
-                self._scene_estimator.max_depth_m = float(pending_cfg["max_depth_m"])
+                self._scene_estimator._max_depth_m = float(pending_cfg["max_depth_m"])
+            if any(k in pending_cfg for k in ("confirm_hits", "confirm_window", "gate_radius_m", "max_coast_s", "min_confidence", "sustain_confidence")):
+                self._state.tracker.cfg = policy_mod.tracker_config_from(self._config)
             if any(k in pending_cfg for k in ("profile_preset", "standoff_m", "eef_profile")):
                 if "profile_preset" in pending_cfg or "eef_profile" in pending_cfg:
                     self._active_profile_base = None
@@ -1560,13 +1606,31 @@ class ArmNaviPlugin:
 
     def _role_of(self, topic: str, fmt: str = "") -> str:
         low = topic.lower()
-        if fmt in ("image/depth-zlib", "image/depth-z16") or low.endswith(("/visual_depth", "/depth", "/camera_depth")):
+        fmt_norm = str(fmt or "").strip().lower()
+        if fmt_norm:
+            if fmt_norm in ("image/depth-zlib", "image/depth-z16"):
+                return "depth_map"
+            if fmt_norm == "image/jpeg":
+                return "image"
+            if fmt_norm in ("state/eef", "state/joint"):
+                return "eef_state"
+            if fmt_norm == GRASP_STATE_FORMAT:
+                return "grasp_state"
+            if fmt_norm == "data/json":
+                if low.endswith(("/objects", "/vop")):
+                    return "objects"
+                if low.endswith(("/body_mount", "/torso_mount", "/camera_mount")):
+                    return "camera_mount"
+                if low.endswith(("/eef_grasp/state", "/grasp/state", "/grasp_state")):
+                    return "grasp_state"
+                return "json"
+        if low.endswith(("/visual_depth", "/depth", "/camera_depth")):
             return "depth_map"
-        if fmt == "image/jpeg" or low.endswith(("/rgb", "/image", "/color", "/camera/main")):
+        if low.endswith(("/rgb", "/image", "/color", "/camera/main")):
             return "image"
-        if fmt in ("state/eef", "state/joint") or low.endswith(("/eef_pose", "/servo_eef/state", "/joint_state", "/joints")):
+        if low.endswith(("/eef_pose", "/servo_eef/state", "/joint_state", "/joints")):
             return "eef_state"
-        if fmt == GRASP_STATE_FORMAT or low.endswith(("/eef_grasp/state", "/grasp/state", "/grasp_state")):
+        if low.endswith(("/eef_grasp/state", "/grasp/state", "/grasp_state")):
             return "grasp_state"
         if low.endswith(("/objects", "/vop")):
             return "objects"
@@ -1588,9 +1652,11 @@ class ArmNaviPlugin:
 
         unknown_json_topics: list[str] = []
         for topic in topics:
-            role = self._role_of(topic, fmt_by_topic.get(topic, ""))
+            topic_fmt = fmt_by_topic.get(topic, "")
+            role = self._role_of(topic, topic_fmt)
             if role == "depth_map":
                 binding["depth_map"] = topic
+                self._depth_format = str(topic_fmt or "image/depth-zlib").strip().lower()
                 if self._node is not None:
                     from sensor_msgs.msg import CompressedImage
 
@@ -1638,7 +1704,10 @@ class ArmNaviPlugin:
                 intr = self._intrinsics
             w = intr.width if intr is not None else None
             h = intr.height if intr is not None else None
-            arr = depth_mod.decode_zlib(raw, width=w, height=h)
+            if self._depth_format == "image/depth-z16":
+                arr = depth_mod.decode_z16(raw, width=w, height=h)
+            else:
+                arr = depth_mod.decode_zlib(raw, width=w, height=h)
         except Exception:  # noqa: BLE001
             return
         with self._obs_lock:
@@ -2303,6 +2372,7 @@ class ArmNaviPlugin:
                     prev_handoff = self._state.last_handoff
                     prev_arm = self._state.arm
                     prev_target = self._state.target
+                    prev_target_base = self._state.last_target_base
                     self._state = policy_mod.State(
                         mode=policy_mod.MODE_RETREAT,
                         target=prev_target,
@@ -2311,6 +2381,7 @@ class ArmNaviPlugin:
                         profile=eff_prof,
                         retreat_distance_m=float(ret_dist),
                         retreat_direction="up",
+                        last_target_base=prev_target_base,
                         last_handoff=prev_handoff,
                     )
                     self._pick_stage = "retreat"
@@ -2418,13 +2489,17 @@ class ArmNaviPlugin:
             )
             if arm:
                 msg["arm"] = arm
-            if active_scene is not None and (active_scene.table is not None or active_scene.obstacles):
+            if active_scene is not None:
                 wire_scene = active_scene.to_wire_dict(max_obstacles=12)
                 # During precision insert/retreat, keep tabletop protection AND unrelated
                 # background obstacles active in IK; only exempt spheres within the target
-                # grasp neighbourhood so fingers can close cleanly around the target.
+                # grasp neighbourhood (or live TCP neighbourhood if target position is absent)
+                # so fingers can close/lift cleanly without blindly wiping all scene obstacles.
                 if self._state.mode in (policy_mod.MODE_ALIGN_INSERT, policy_mod.MODE_RETREAT):
                     tgt_pt = self._state.last_target_base
+                    if tgt_pt is None and live_flange is not None:
+                        live_tcp_now = geom_mod.flange_to_tcp(live_flange, self._state.profile.tcp_offset)
+                        tgt_pt = (float(live_tcp_now[0]), float(live_tcp_now[1]), float(live_tcp_now[2]))
                     if tgt_pt is not None:
                         exempt_r = max(0.12, float(self._state.profile.envelope_radius_m) + 0.10)
                         kept_obs = []
@@ -2440,10 +2515,9 @@ class ArmNaviPlugin:
                                     continue
                             kept_obs.append(obs)
                         wire_scene["obstacles"] = kept_obs
-                    else:
-                        wire_scene["obstacles"] = []
-                if wire_scene.get("table") or wire_scene.get("obstacles"):
-                    msg["scene"] = wire_scene
+                # Always emit `scene` when an active depth snapshot exists (even when cleared)
+                # so downstream IK immediately clears any stale obstacle cache.
+                msg["scene"] = wire_scene
             return msg, decision, completed_acp
 
     def _tick(self):

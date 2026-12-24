@@ -299,40 +299,40 @@ def adopt_descriptor(
     ):
         config.workspace_lower = (float(lower[0]), float(lower[1]), float(lower[2]))
         config.workspace_upper = (float(upper[0]), float(upper[1]), float(upper[2]))
-        frame = str(descriptor.get("frame") or "").strip().lower()
-        # Upper-body frames (e.g. torso_link, waist_yaw_link) place Z=0 at chest/waist
-        # level, so tabletop targets naturally sit at negative Z. Prefer an explicit
-        # descriptor `table_z_m` surface if provided; otherwise fall back to the
-        # workspace floor and emit a clear degraded warning so the guard is never
-        # silently neutralised.
-        config.table_z_floor_unconfigured = False
-        if not explicit_min_table_z and frame and frame not in _GROUND_FRAMES:
-            declared_table_z = descriptor.get("table_z_m")
-            if (
-                not isinstance(declared_table_z, bool)
-                and isinstance(declared_table_z, (int, float))
-                and math.isfinite(float(declared_table_z))
-            ):
-                config.min_table_z_m = float(declared_table_z)
-                notes.append(
-                    f"下游上身坐标系 {descriptor.get('frame')!r} 声明了桌面高度 "
-                    f"table_z_m={config.min_table_z_m:.2f} m，已采纳为 min_table_z_m"
-                )
-            elif config.auto_table_avoidance:
-                config.table_z_floor_unconfigured = True
-                if config.workspace_lower[2] < -0.15 and config.min_table_z_m > config.workspace_lower[2]:
-                    config.min_table_z_m = config.workspace_lower[2]
-                notes.append(
-                    f"提示：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
-                    f"min_table_z_m / table_z_m，将依赖深度自动桌面检测（auto_table_avoidance=true）"
-                    f"作为防撞桌保护，工作空间 Z 下沿为 {config.min_table_z_m:.2f} m"
-                )
-            else:
-                config.table_z_floor_unconfigured = True
-                notes.append(
-                    f"警告：下游为上身坐标系 {descriptor.get('frame')!r}、未显式配置桌面高度 "
-                    f"min_table_z_m / table_z_m，且已关闭 auto_table_avoidance —— 将 fail-closed 拒绝抵近"
-                )
+
+    frame = str(descriptor.get("frame") or "").strip().lower()
+    # Upper-body frames (e.g. torso_link, waist_yaw_link) place Z=0 at chest/waist
+    # level, so tabletop targets naturally sit at negative Z. Prefer an explicit
+    # descriptor `table_z_m` surface if provided; otherwise rely on depth auto-table
+    # detection (fail-closed in BLIND when absent) and emit a clear degraded warning.
+    config.table_z_floor_unconfigured = False
+    if not explicit_min_table_z and frame and frame not in _GROUND_FRAMES:
+        declared_table_z = descriptor.get("table_z_m")
+        if (
+            not isinstance(declared_table_z, bool)
+            and isinstance(declared_table_z, (int, float))
+            and math.isfinite(float(declared_table_z))
+        ):
+            config.min_table_z_m = float(declared_table_z)
+            notes.append(
+                f"下游上身坐标系 {descriptor.get('frame')!r} 声明了桌面高度 "
+                f"table_z_m={config.min_table_z_m:.2f} m，已采纳为 min_table_z_m"
+            )
+        elif config.auto_table_avoidance:
+            config.table_z_floor_unconfigured = True
+            if config.workspace_lower[2] < -0.15 and config.min_table_z_m > config.workspace_lower[2]:
+                config.min_table_z_m = config.workspace_lower[2]
+            notes.append(
+                f"提示：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
+                f"min_table_z_m / table_z_m，将依赖深度自动桌面检测（auto_table_avoidance=true）"
+                f"作为防撞桌保护，工作空间 Z 下沿为 {config.min_table_z_m:.2f} m"
+            )
+        else:
+            config.table_z_floor_unconfigured = True
+            notes.append(
+                f"警告：下游为上身坐标系 {descriptor.get('frame')!r}、未显式配置桌面高度 "
+                f"min_table_z_m / table_z_m，且已关闭 auto_table_avoidance —— 将 fail-closed 拒绝抵近"
+            )
 
     max_vel = limits.get("max_velocity")
     if isinstance(max_vel, (list, tuple)) and len(max_vel) >= 4 and is_finite_seq(max_vel[:4]):
@@ -781,14 +781,16 @@ def _check_pose_safety(
     finger_scale = 0.65 if contact_zone else 1.0
     min_z = _min_clearance_z(tcp_pose, profile, finger_scale=finger_scale)
     if min_z < config.min_table_z_m:
+        recovering_static = False
         if allow_table_z_recovery_from is not None:
             live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile, finger_scale=finger_scale)
             if live_min_z < config.min_table_z_m and min_z > live_min_z + 1e-4:
-                return ""
-        return (
-            f"目标末端最低高度 {min_z:.3f} m 低于桌面安全高度限制 "
-            f"min_table_z_m={config.min_table_z_m:.3f} m"
-        )
+                recovering_static = True
+        if not recovering_static:
+            return (
+                f"目标末端最低高度 {min_z:.3f} m 低于桌面安全高度限制 "
+                f"min_table_z_m={config.min_table_z_m:.3f} m"
+            )
 
     # 4. Depth-detected tabletop & under-table exclusion prism (only forward of front edge)
     if config.auto_table_avoidance and scene is not None and scene.table is not None:
@@ -798,19 +800,25 @@ def _check_pose_safety(
         front_x = tbl.front_x_m - 0.04
         in_table_x = max(float(tcp_pose[0]), float(flange_pose[0])) >= front_x
         if in_table_x and min_z < eff_table_z:
+            recovering_prism = False
             if allow_table_z_recovery_from is not None:
+                live_flange_rec = tcp_to_flange(allow_table_z_recovery_from, profile.tcp_offset)
+                live_in_table_x = max(float(allow_table_z_recovery_from[0]), float(live_flange_rec[0])) >= front_x
                 live_min_z = _min_clearance_z(allow_table_z_recovery_from, profile, finger_scale=finger_scale)
-                # Allow strictly rising or retreating back behind the table edge
-                if live_min_z < eff_table_z and (
-                    min_z > live_min_z + 1e-4 or float(tcp_pose[0]) < float(allow_table_z_recovery_from[0]) - 1e-4
-                ):
-                    pass
-                else:
-                    return (
-                        f"目标末端 (x={tcp_pose[0]:.2f}, z={min_z:.3f} m) 侵入深度检测桌面禁区 "
-                        f"(table_z={tbl.z_m:.3f} m, front_x={tbl.front_x_m:.2f} m)"
+                # Only allow monotonic recovery when ALREADY inside the prism (never when
+                # entering from behind `front_x`), and never allow either axis to worsen.
+                if (
+                    live_in_table_x
+                    and live_min_z < eff_table_z
+                    and min_z >= live_min_z - 1e-4
+                    and float(tcp_pose[0]) <= float(allow_table_z_recovery_from[0]) + 1e-4
+                    and (
+                        min_z > live_min_z + 1e-4
+                        or float(tcp_pose[0]) < float(allow_table_z_recovery_from[0]) - 1e-4
                     )
-            else:
+                ):
+                    recovering_prism = True
+            if not recovering_prism:
                 return (
                     f"目标末端 (x={tcp_pose[0]:.2f}, z={min_z:.3f} m) 侵入深度检测桌面禁区 "
                     f"(table_z={tbl.z_m:.3f} m, front_x={tbl.front_x_m:.2f} m)"
@@ -1931,10 +1939,22 @@ def step(
             candidate_over = (approach_tcp[0], approach_tcp[1], desired_transit_z, *approach_tcp[3:7])
             if (
                 _check_pose_safety(
-                    candidate_lift, tcp_to_flange(candidate_lift, state.profile.tcp_offset), state.profile, config, arm=state.arm
+                    candidate_lift,
+                    tcp_to_flange(candidate_lift, state.profile.tcp_offset),
+                    state.profile,
+                    config,
+                    arm=state.arm,
+                    scene=scene,
+                    check_obstacles=True,
                 )
                 or _check_pose_safety(
-                    candidate_over, tcp_to_flange(candidate_over, state.profile.tcp_offset), state.profile, config, arm=state.arm
+                    candidate_over,
+                    tcp_to_flange(candidate_over, state.profile.tcp_offset),
+                    state.profile,
+                    config,
+                    arm=state.arm,
+                    scene=scene,
+                    check_obstacles=True,
                 )
             ):
                 desired_transit_z = max(live_tcp[2], approach_tcp[2])
@@ -1950,10 +1970,11 @@ def step(
             # For side/front/direct approaches (e.g. humanoid dexterous hand rising from
             # a relaxed side posture), locking a downward rest wrist while lifting in place
             # jams wrist pitch; smoothly raise & orient directly toward the transit waypoint.
-            if (
+            pure_vertical_lift = (
                 state.profile.approach_mode == "top_down"
                 and live_tcp[2] < state.transit_z_m - config.transit_z_tol_m
-            ):
+            )
+            if pure_vertical_lift:
                 transit_goal = (
                     live_tcp[0],
                     live_tcp[1],
@@ -1969,21 +1990,40 @@ def step(
                     *approach_tcp[3:7],
                 )
                 transit_reason = f"沿安全过渡高度 z={state.transit_z_m:.2f} m 平移并调整抓取姿态"
-            return _drive_toward_goal(
-                state=state,
-                live_tcp=live_tcp,
-                goal_tcp=transit_goal,
-                status=TRANSIT,
-                reason=transit_reason,
-                max_linear_speed=config.max_linear_speed_m_s,
-                config=config,
-                dt=dt,
-                allow_arrival=False,
-                target_pos_base=target_tuple,
-                approach_dir=approach_dir,
-                scene=scene,
-                check_obstacles=False,
+            # If an environment obstacle blocks horizontal transit, hand off to the
+            # active 1/2-corner bypass planner right below instead of translating blindly.
+            transit_blocked = (
+                not pure_vertical_lift
+                and config.obstacle_avoidance
+                and scene is not None
+                and bool(scene.obstacles)
+                and _segment_blocking_obstacle(
+                    np.array(live_tcp[:3], dtype=np.float64),
+                    np.array(transit_goal[:3], dtype=np.float64),
+                    scene,
+                    _hand_clearance_radius(state.profile, config),
+                )
+                is not None
             )
+            if transit_blocked:
+                state.transit_done = True
+                state.transit_z_m = None
+            else:
+                return _drive_toward_goal(
+                    state=state,
+                    live_tcp=live_tcp,
+                    goal_tcp=transit_goal,
+                    status=TRANSIT,
+                    reason=transit_reason,
+                    max_linear_speed=config.max_linear_speed_m_s,
+                    config=config,
+                    dt=dt,
+                    allow_arrival=False,
+                    target_pos_base=target_tuple,
+                    approach_dir=approach_dir,
+                    scene=scene,
+                    check_obstacles=True,
+                )
 
     # Active obstacle bypass: when a non-target obstacle blocks `live -> approach_tcp`,
     # lock a safe over-top or lateral detour polyline (1 or 2 corners) until cleared.

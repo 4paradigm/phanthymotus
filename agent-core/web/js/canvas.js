@@ -1396,7 +1396,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
         }
         if (!enumVals.length) return '';  // hide field entirely if no options left
         const titles = Object.fromEntries((def.oneOf || []).map(o => [o.const, o.title || o.const]));
-        const opts = enumVals.map(v => `<option value="${_esc(v)}">${_esc(titles[v] || v)}</option>`).join('');
+        const opts = enumVals.map(v => `<option value="${_esc(v)}"${v === def.default ? ' selected' : ''}>${_esc(titles[v] || v)}</option>`).join('');
         const desc = key === 'action' ? '' : (def.description || '');
         inputHtml = `<select class="canvas-field-input" data-key="${_esc(key)}">${opts}</select>`
           + (desc ? `<div class="canvas-field-help">${_esc(desc)}</div>` : '');
@@ -2949,7 +2949,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
   const args = {};
   el.querySelectorAll('.canvas-field-input').forEach(input => {
     const fieldEl = input.closest('.canvas-field');
-    if (fieldEl && fieldEl.style.display === 'none') return;
+    if (fieldEl && (fieldEl.hidden || fieldEl.style.display === 'none')) return;
     const key = input.dataset.key;
     const val = input.value.trim();
     if (val !== '') {

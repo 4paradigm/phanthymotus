@@ -1699,6 +1699,7 @@ def test_stream_ttl_headroom_bounded_by_watchdog_and_idle_resets_tracker():
     # Simulate stream idle (> max(250, ttl*2))
     with card._obs_lock:
         card._stream_eef_recv_ms = now_ms - 5000
+        card._stream_eef_recv_mono = time.monotonic() - 5.0
     assert card.next_command() is None
     assert card._tracker.last_q is None
 
@@ -1799,3 +1800,102 @@ def test_execute_sequence_repeat_and_clean_kinematics_error():
     stop_res = card.dispatch("ik", {"action": "stop_motion"})
     assert stop_res["ok"] is True and stop_res.get("stopped") is True
     assert card.next_command() is None
+
+
+def test_ik_next_command_and_interrupt_no_abba_deadlock():
+    """Concurrent streaming `next_command()` (with collision checking) and `interrupt()`
+    must preserve lock order `_lock -> _tracker_lock` and never AB-BA deadlock."""
+    import threading
+
+    card = IKPlugin({"urdf_xml": SEVEN_DOF_URDF, "self_collision_check": True}, executor=None)
+    desc = _single_arm_descriptor()
+    start_res = card.dispatch("ik", {"action": "start", "control_interface": desc})
+    assert start_res["state"] == "running", start_res
+
+    q0 = [0.0, 0.25, 0.0, -0.7, 0.0, 0.2, 0.0]
+    p0 = list(card._solver.forward(q0))
+    now_ms = _now_ms()
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "names": ARM_JOINTS, "positions": q0, "stamp_ms": now_ms,
+    })))
+    target = [p0[0] + 0.03, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]]
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": target,
+        "stamp_ms": now_ms,
+        "ttl_ms": 500,
+    })))
+
+    errors: list[Exception] = []
+    stop_flag = threading.Event()
+
+    def _stream_worker():
+        try:
+            for i in range(60):
+                t_ms = _now_ms()
+                card._on_json_input(types.SimpleNamespace(data=json.dumps({
+                    "names": ARM_JOINTS, "positions": q0, "stamp_ms": t_ms,
+                })))
+                card._on_json_input(types.SimpleNamespace(data=json.dumps({
+                    "schema": "motus.control/1",
+                    "mode": "eef_pose",
+                    "values": [p0[0] + 0.01 * ((i % 3) + 1), p0[1], p0[2], p0[3], p0[4], p0[5], p0[6]],
+                    "stamp_ms": t_ms,
+                    "ttl_ms": 500,
+                })))
+                card.next_command()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop_flag.set()
+
+    def _interrupt_worker():
+        try:
+            while not stop_flag.is_set():
+                card.dispatch("ik", {"action": "interrupt"})
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_stream_worker, daemon=True)
+    t2 = threading.Thread(target=_interrupt_worker, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive(), "AB-BA deadlock between next_command and interrupt!"
+    assert not errors, errors
+
+
+def test_ik_config_validation_and_stream_scene_clear():
+    """`_config` rejects non-finite/negative values atomically, and an explicit empty
+    `scene` payload in `control/eef` immediately clears stale obstacles."""
+    card = IKPlugin({"urdf_xml": SEVEN_DOF_URDF}, executor=None)
+    desc = _single_arm_descriptor()
+    assert card.dispatch("ik", {"action": "start", "control_interface": desc})["state"] == "running"
+
+    bad = card.dispatch("ik", {"action": "config", "max_pos_step_m": float("nan")})
+    assert bad["ok"] is False
+    bad2 = card.dispatch("ik", {"action": "config", "pose_rate_hz": -1.0})
+    assert bad2["ok"] is False
+
+    now_ms = _now_ms()
+    p0 = list(card._solver.forward([0.0] * 7))
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p0,
+        "stamp_ms": now_ms,
+        "scene": {"frame": "base_link", "table": None, "obstacles": [{"center": [0.3, 0.0, 0.2], "radius_m": 0.05}]},
+    })))
+    assert card._stream_scene is not None and len(card._stream_scene["obstacles"]) == 1
+
+    # Explicit empty scene immediately clears stale cache instead of waiting 2.5 s
+    card._on_json_input(types.SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1",
+        "mode": "eef_pose",
+        "values": p0,
+        "stamp_ms": now_ms + 33,
+        "scene": {"frame": "base_link", "table": None, "obstacles": []},
+    })))
+    assert card._stream_scene is None

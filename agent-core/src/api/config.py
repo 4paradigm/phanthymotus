@@ -1216,24 +1216,17 @@ async def _do_start_project_impl():
         if not uses_eef and not uses_grasp_out:
             return {}, ''
 
-        for conn in [c for c in connections if c.get('toCardId') == card_id]:
-            prof = (resolved_info.get(conn.get('fromCardId')) or {}).get('eef_profile')
-            if isinstance(prof, dict) and prof:
-                return prof, ''
-        # Direct outbound `control/grasp` wire (e.g. `armnavi --control/grasp--> eef_grasp`):
+        # Probe directly wired outbound `control/grasp` cards so their `eef_profile` is
+        # cached before collecting/merging across single-arm or bimanual hand cards.
         for conn in [
             c for c in connections
             if c.get('fromCardId') == card_id and str(c.get('format') or '') == 'control/grasp'
         ]:
             target_cid = conn.get('toCardId', '')
-            info_data = await _probe_card_info(target_cid) if target_cid else {}
-            prof = info_data.get('eef_profile') if isinstance(info_data, dict) else None
-            if isinstance(prof, dict) and prof:
-                return prof, ''
-        if not uses_eef:
-            return {}, ''
+            if target_cid and target_cid not in resolved_info and target_cid not in standalone_info_cache:
+                await _probe_card_info(target_cid)
 
-        # Probe not-yet-started actuator/hand cards lazily so `eef_profile` discovery
+        # Probe not-yet-started hand/actuator cards lazily so `eef_profile` discovery
         # is independent of canvas layout order without reordering or probing unrelated
         # sensor/processor cards. Exclude hand cards already dedicated via `control/grasp`
         # to an unrelated `control/eef` producer on the same canvas.
@@ -1244,15 +1237,18 @@ async def _do_start_project_impl():
                     peer_eef_cards.add(conn['toCardId'])
                 elif conn.get('toCardId') == card_id and conn.get('fromCardId'):
                     peer_eef_cards.add(conn['fromCardId'])
-        # Cards wired to a grasp link owned by our control/eef chain take priority
+        # Cards wired directly to our card or our control/eef chain take priority
         chain_grasp_cards = {
             c.get('toCardId') for c in connections
             if str(c.get('format') or '') == 'control/grasp'
             and c.get('fromCardId') in peer_eef_cards and c.get('toCardId')
         } | {
             c.get('fromCardId') for c in connections
-            if str(c.get('format') or '') == 'state/grasp'
-            and c.get('toCardId') in peer_eef_cards and c.get('fromCardId')
+            if (
+                str(c.get('format') or '') == 'state/grasp'
+                and c.get('toCardId') in peer_eef_cards
+            ) or c.get('toCardId') == card_id
+            if c.get('fromCardId')
         }
         other_grasp_cards = {
             c.get('toCardId') for c in connections
@@ -1263,7 +1259,10 @@ async def _do_start_project_impl():
             c.get('id', '') for c in cards
             if c.get('id') and c.get('id') != card_id
             and c.get('id') not in other_grasp_cards
-            and (_might_declare_eef_profile(c) or c.get('id') in chain_grasp_cards)
+            and (
+                (uses_eef and _might_declare_eef_profile(c))
+                or c.get('id') in chain_grasp_cards
+            )
             and c.get('id') not in resolved_info
             and c.get('id') not in standalone_info_cache
         ]
