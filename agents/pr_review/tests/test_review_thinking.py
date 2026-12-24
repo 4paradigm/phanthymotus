@@ -41,15 +41,18 @@ def make_agent(model: str, effort: str = "medium") -> ra.ReviewAgent:
     return agent
 
 
-def run(agent, replies: list[tuple[int, str]]) -> tuple[list[dict], object]:
+def run(agent, replies: list[tuple[int, str]],
+        rid: str = "") -> tuple[list[dict], object]:
     """Drive one _call_with_retry against canned (status, body) replies."""
     bodies = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         status, text = replies.pop(0)
-        return httpx.Response(status, text=text,
-                              headers={"content-type": "application/json"})
+        headers = {"content-type": "application/json"}
+        if rid:
+            headers["x-oneapi-request-id"] = rid
+        return httpx.Response(status, text=text, headers=headers)
 
     async def go():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
@@ -103,3 +106,22 @@ def test_other_400s_still_fail_on_the_first_attempt():
                       [(400, '{"error":{"message":"invalid model"}}')])
     assert isinstance(out, RuntimeError) and "invalid model" in str(out)
     assert len(bodies) == 1
+
+
+def test_router_request_id_is_kept_on_success_and_failure():
+    """The router operator traces a call to its upstream channel by this id."""
+    agent = make_agent("claude-code-api/claude-opus-5-5")
+    bodies, out = run(agent, [(200, json.dumps(OK))], rid="2026122407553090443")
+    assert out[0]["_request_id"] == "2026122407553090443"
+    # bookkeeping only: never sent back to the gateway
+    assert all("_request_id" not in m for m in ra._sanitize([out[0]]))
+
+    bodies, out = run(make_agent("claude-code-api/claude-opus-5-5"),
+                      [(400, REJECTION), (400, REJECTION)], rid="rid-400")
+    assert "[x-oneapi-request-id: rid-400]" in str(out)
+
+
+def test_no_request_id_header_changes_nothing():
+    bodies, out = run(make_agent("claude-code-api/claude-opus-5-5"),
+                      [(400, '{"error":{"message":"invalid model"}}')])
+    assert "x-oneapi-request-id" not in str(out)

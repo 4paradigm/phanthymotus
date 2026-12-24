@@ -298,6 +298,19 @@ def is_retryable_status(status: int) -> bool:
     return status >= 500 or status in RETRYABLE_STATUSES
 
 
+# new-api / one-api tags every response with the id of the request as the
+# router saw it. That is the key the router operator uses to find which upstream
+# channel served a call, which matters because that router fails over between
+# channels with different parameter rules (see THINKING_REJECTED_MARKERS in
+# review_agent.py).
+REQUEST_ID_HEADER = "x-oneapi-request-id"
+
+
+def request_id(resp: "httpx.Response") -> str:
+    """The router's id for this call, or "" on a gateway that sends none."""
+    return (resp.headers.get(REQUEST_ID_HEADER) or "").strip()
+
+
 def describe_http_failure(resp: "httpx.Response", endpoint: str) -> dict:
     """Parse a completion response, raising errors that say what happened.
 
@@ -317,6 +330,12 @@ def describe_http_failure(resp: "httpx.Response", endpoint: str) -> dict:
 
     if resp.status_code >= 400:
         message = f"HTTP {resp.status_code} ({ctype}) from {endpoint}: {snippet}"
+        # The router operator can only trace a failed call to the upstream
+        # channel that served it from this id. Without it a report about a 400
+        # gives them nothing to look up.
+        rid = request_id(resp)
+        if rid:
+            message += f" [{REQUEST_ID_HEADER}: {rid}]"
         if is_retryable_status(resp.status_code):
             raise TransientLLMError(message)
         raise RuntimeError(message)

@@ -33,7 +33,7 @@ from .config import Config
 from .pr_context import PRContext
 from .review_trace import ReviewTrace
 from .reviewer import (
-    TransientLLMError, chat_completions_url, describe_http_failure,
+    TransientLLMError, chat_completions_url, describe_http_failure, request_id,
     explain_empty_completion,
 )
 
@@ -828,6 +828,7 @@ class ReviewAgent:
             content=(assistant.get("content") or "").strip() or None,
             finish_reason=assistant.get("_finish_reason") or None,
             tools=[c["function"]["name"] for c in calls] or None,
+            request_id=assistant.get("_request_id") or None,
         )
 
     async def _call_with_retry(
@@ -924,6 +925,12 @@ class ReviewAgent:
         # The SDK-less path needs the same defensive fixups agent-core applies:
         # some models emit tool_calls: null, or entries missing `function`.
         out = {"role": "assistant", "content": msg.get("content") or ""}
+        # Bookkeeping like `_finish_reason`, so it is stripped before sending. It
+        # is traced on every round, not only on failures: a slow round that
+        # still succeeded (the ~128 s failover) is worth a report too.
+        rid = request_id(resp)
+        if rid:
+            out["_request_id"] = rid
         try:
             out["_finish_reason"] = data["choices"][0].get("finish_reason") or ""
         except (KeyError, IndexError, TypeError):
