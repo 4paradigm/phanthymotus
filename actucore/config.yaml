@@ -394,3 +394,14 @@ plugins:
     # 目标看不见时，允许按预测继续驱动多久。有人从面前走过大约半秒；超过这个时
     # 间外推就是猜了（OC-SORT 量过这个猜测烂得多快），到点转入搜索。
     max_coast_s: 1.2
+
+  spatial:
+    enabled: true
+    control_hz: 50.0
+    assist_scope: upper_body
+    following_error_rad: 0.15
+    following_error_m: 0.02
+    self_collision_check: true
+    collision_margin_m: 0.02
+    workspace_z_min_m: null
+    urdf_topic: ""
