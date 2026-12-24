@@ -666,9 +666,10 @@ function _readConfigValue(input, def) {
       throw new Error(`${def?.title || input.dataset.key}: JSON 格式错误 — ${err.message}`);
     }
   }
-  if (def?.type === 'integer') return parseInt(raw, 10);
-  if (def?.type === 'number')  return parseFloat(raw);
-  if (def?.type === 'boolean') return raw === 'true';
+  const types = Array.isArray(def?.type) ? def.type : (def?.type ? [def.type] : []);
+  if (types.includes('integer')) return parseInt(raw, 10);
+  if (types.includes('number'))  return parseFloat(raw);
+  if (types.includes('boolean')) return raw === 'true';
   return raw;
 }
 
@@ -1151,8 +1152,10 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
       input = document.createElement('input');
       input.className = 'tool-config-input';
       input.dataset.key = key;
-      input.type = def.format === 'password' ? 'password' : (def.type === 'number' || def.type === 'integer' ? 'number' : 'text');
-      if (def.type === 'number' || def.type === 'integer') input.step = 'any';
+      const defTypes = Array.isArray(def.type) ? def.type : (def.type ? [def.type] : []);
+      const isNumeric = defTypes.includes('number') || defTypes.includes('integer');
+      input.type = def.format === 'password' ? 'password' : (isNumeric ? 'number' : 'text');
+      if (isNumeric) input.step = 'any';
       input.placeholder = def.default != null ? String(def.default) : '';
       input.value = savedValues[key] != null ? savedValues[key] : (def.default != null ? def.default : '');
     }
@@ -1544,8 +1547,10 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       input = document.createElement('input');
       input.className = 'tool-config-input';
       input.dataset.key = key;
-      input.type = def.format === 'password' ? 'password' : (def.type === 'number' || def.type === 'integer' ? 'number' : 'text');
-      if (def.type === 'number' || def.type === 'integer') input.step = 'any';
+      const defTypes = Array.isArray(def.type) ? def.type : (def.type ? [def.type] : []);
+      const isNumeric = defTypes.includes('number') || defTypes.includes('integer');
+      input.type = def.format === 'password' ? 'password' : (isNumeric ? 'number' : 'text');
+      if (isNumeric) input.step = 'any';
       input.placeholder = def.default != null ? String(def.default) : '';
       input.value = vals[key] != null ? vals[key] : (def.default != null ? def.default : '');
     }

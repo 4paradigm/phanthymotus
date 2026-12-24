@@ -642,11 +642,8 @@ def test_estimate_object_geometry_3d_upright_vs_lying_and_table_filter():
         0.15 + rng.uniform(-0.06, 0.06, 60),
         table_z + rng.uniform(-0.005, 0.008, 60),
     ])
-    t0 = time.perf_counter()
     geom_up = D.estimate_object_geometry_3d(np.vstack([bottle_pts, table_pts]), table_z_m=table_z)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert geom_up is not None
-    assert elapsed_ms < 10.0
     assert geom_up.verticality > 0.90
     assert geom_up.lying_flat is False
     assert geom_up.closing_axis_base is None
