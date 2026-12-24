@@ -94,6 +94,7 @@ class SavedNavigationNode(Node):
         self._last_localized_pose = None
         self._last_localized_anchor = None
         self._candidate_anchor = None
+        self._cold_candidate = None
         self._last_diag = {}
         self._last_diag_log = 0.
         self._origin = self._origin_stamp = None
@@ -247,6 +248,7 @@ class SavedNavigationNode(Node):
         self._pending = self._anchor = self._latest = None
         self._last_localized_anchor = None
         self._candidate_anchor = None
+        self._cold_candidate = None
         self._rgb_miss_streak = 0
         self._depth_frames.clear()
         self._origin = self._origin_stamp = None
@@ -684,6 +686,39 @@ class SavedNavigationNode(Node):
                                 snap_xy_m=float('inf'), snap_yaw_rad=float('inf'),
                             )
             else:
+                # Cold-start consensus guard: prevent single-frame low-inlier false
+                # relocalizations (e.g. loop=2 inliers=26 off by 3 m / 180 deg) from
+                # locking a wrong initial pose. High-confidence matches (inliers >= 45)
+                # lock immediately; weaker matches require a 2nd consistent match within 6 s.
+                inliers = int(diag.get('visual_inliers') or 0)
+                if self._has_rgb_sub and inliers < 45:
+                    cand = getattr(self, '_cold_candidate', None)
+                    confirmed = False
+                    if cand is not None and (received_mono - cand[3]) <= 6.0:
+                        try:
+                            cand_pred = cand[1] @ np.linalg.solve(cand[2], odom_at_match)
+                            c_xy = math.hypot(
+                                float(map_from_body[0, 3]) - float(cand_pred[0, 3]),
+                                float(map_from_body[1, 3]) - float(cand_pred[1, 3]),
+                            )
+                            cyaw_p = math.atan2(float(cand_pred[1, 0]), float(cand_pred[0, 0]))
+                            myaw = math.atan2(float(map_from_body[1, 0]), float(map_from_body[0, 0]))
+                            c_yaw = abs(math.atan2(math.sin(myaw - cyaw_p), math.cos(myaw - cyaw_p)))
+                            confirmed = (c_xy <= 0.50 and c_yaw <= math.radians(20.0))
+                        except np.linalg.LinAlgError:
+                            confirmed = False
+                    if not confirmed:
+                        self._cold_candidate = (
+                            stamp_ns, map_from_body.copy(), odom_at_match.copy(), received_mono,
+                        )
+                        log.info(
+                            '[saved_nav] buffering low-inlier cold match for consensus '
+                            '(loop=%s prox=%s inliers=%s xy=(%.2f,%.2f))',
+                            diag.get('loop_closure_id'), diag.get('proximity_detection_id'),
+                            inliers, float(map_from_body[0, 3]), float(map_from_body[1, 3]),
+                        )
+                        return
+                self._cold_candidate = None
                 applied = map_from_body
             self._anchor = (stamp_ns, applied, odom_at_match, received_mono)
             self._last_localized_pose = (time.monotonic(), applied.copy())

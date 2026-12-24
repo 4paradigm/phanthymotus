@@ -1867,8 +1867,10 @@ class NaviPlugin:
             rev_speed = max(self._config.reverse_escape_speed, self._config.floor_vx)
             rev_vx = max(self._config.vx_min, -rev_speed)
             max_static_rev_m = min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)
-            if (abs(rev_vx) >= self._config.floor_vx - 1e-6
-                    and clear((rev_vx, 0., 0.), onward)):
+            has_live_lidar = bool(depth and depth.get("lidar_verified_mount"))
+            rev_clear = (clear_live((rev_vx, 0., 0.)) if has_live_lidar
+                         else clear((rev_vx, 0., 0.), onward))
+            if (abs(rev_vx) >= self._config.floor_vx - 1e-6 and rev_clear):
                 self._state.reverse_stuck_s += max(0.0, dt)
                 if ((self._state.reverse_stuck_s >= self._config.reverse_escape_wait_s
                      or self._state.reverse_escaping)
@@ -3116,39 +3118,55 @@ class NaviPlugin:
             with self._obs_lock:
                 pending = self._depth_pending
                 self._depth_pending = None
-            if pending is None:
-                continue
-            data, received_ms, source_ms, source_ns, capture_ms, frame_id, node = pending
-            try:
-                decoded = depth_mod.decode(data)
-                bands = depth_mod.nearest_by_band(decoded)
-            except depth_mod.DepthError as error:
-                with self._lock:
-                    self._last_error = f"深度图解码失败：{error}"
-                continue
-            paired_received = None
-            with self._obs_lock:
-                if node is not None and node is not self._node:
-                    continue
-                if (source_ms is not None and self._depth_source_ms is not None
-                        and source_ms <= self._depth_source_ms):
-                    continue
-                self._depth_map = decoded
-                self._view_depth_map = decoded
-                self._depth_bands = bands
-                self._depth_raw = None
-                self._depth_ms = received_ms
-                self._depth_source_ms = source_ms
-                self._depth_source_ns = source_ns
-                self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
-                self._depth_frame_id = frame_id
-                if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
-                    self._depth_frames[source_ns] = (decoded, received_ms, frame_id)
-                    if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
-                        self._depth_frames.pop(next(iter(self._depth_frames)))
-                    paired_received = self._pair_depth(source_ns)
-            if paired_received is not None:
-                self._resume_on_depth_pair(paired_received)
+                paired = self._paired_depth
+                paired_raw = (paired[1] if paired is not None
+                              and isinstance(paired[1], (bytes, bytearray)) else None)
+                paired_ns = paired[0] if paired_raw is not None else None
+            if pending is not None:
+                data, received_ms, source_ms, source_ns, capture_ms, frame_id, node = pending
+                try:
+                    decoded = depth_mod.decode(data)
+                    bands = depth_mod.nearest_by_band(decoded)
+                except depth_mod.DepthError as error:
+                    with self._lock:
+                        self._last_error = f"深度图解码失败：{error}"
+                else:
+                    with self._obs_lock:
+                        if node is None or node is self._node:
+                            if not (source_ms is not None and self._depth_source_ms is not None
+                                    and source_ms < self._depth_source_ms):
+                                self._depth_map = decoded
+                                self._view_depth_map = decoded
+                                self._depth_bands = bands
+                                self._depth_raw = None
+                                self._depth_ms = received_ms
+                                self._depth_source_ms = source_ms
+                                self._depth_source_ns = source_ns
+                                self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+                                self._depth_frame_id = frame_id
+                            if source_ns is not None and source_ns in self._depth_frames and self._depth_frames[source_ns][0] is data:
+                                _, rec_ms, fid = self._depth_frames[source_ns]
+                                self._depth_frames[source_ns] = (decoded, rec_ms, fid)
+                            if self._paired_depth is not None and self._paired_depth[1] is data:
+                                p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                                self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                                if paired_raw is data:
+                                    paired_raw = None
+            if paired_raw is not None:
+                try:
+                    decoded_p = depth_mod.decode(paired_raw)
+                except depth_mod.DepthError:
+                    with self._obs_lock:
+                        if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                            self._paired_depth = None
+                else:
+                    with self._obs_lock:
+                        if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                            p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                            self._paired_depth = (p_ns, decoded_p, p_rec, p_fid, p_mount)
+                        if paired_ns is not None and paired_ns in self._depth_frames and self._depth_frames[paired_ns][0] is paired_raw:
+                            _, rec_ms, fid = self._depth_frames[paired_ns]
+                            self._depth_frames[paired_ns] = (decoded_p, rec_ms, fid)
 
     def _on_depth_map(self, message, *, node=None):
         """Store compressed depth bytes in the ROS callback; decode asynchronously when worker is live."""
@@ -3168,6 +3186,7 @@ class NaviPlugin:
         frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
         worker = self._depth_decode_thread
         if worker is not None and worker.is_alive():
+            paired_received = None
             with self._obs_lock:
                 if node is not None and node is not self._node:
                     return
@@ -3175,7 +3194,16 @@ class NaviPlugin:
                         and source_ms <= self._depth_source_ms):
                     return
                 self._depth_pending = (data, received_ms, source_ms, source_ns, capture_ms, frame_id, node)
+                # Always register every depth frame for body_mount timestamp pairing
+                # so skipped intermediate frames never starve _paired_depth freshness.
+                if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                    self._depth_frames[source_ns] = (data, received_ms, frame_id)
+                    if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                        self._depth_frames.pop(next(iter(self._depth_frames)))
+                    paired_received = self._pair_depth(source_ns)
             self._depth_decode_event.set()
+            if paired_received is not None:
+                self._resume_on_depth_pair(paired_received)
             return
         with self._obs_lock:
             if node is not None and node is not self._node:

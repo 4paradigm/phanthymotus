@@ -166,7 +166,7 @@ class Config:
     turn_radius_m: float | None = None
     allow_reverse_escape: bool = True
     reverse_escape_speed: float = 0.12
-    reverse_escape_max_m: float = 0.25
+    reverse_escape_max_m: float = 0.35
     reverse_escape_wait_s: float = 1.5
     reverse_escape_clear_m: float = 0.55
     rotate_yaw_tol: float = 0.12
