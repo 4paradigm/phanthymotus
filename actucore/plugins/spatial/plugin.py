@@ -589,6 +589,14 @@ class SpatialActionSequencePlugin:
             }
             if pname in self._part_z_ranges:
                 part_entry["z_range_m"] = list(self._part_z_ranges[pname])
+            if spec.task_kind == "pose" and len(spec.act_indices) >= 3:
+                chain_len = sum(
+                    float(np.linalg.norm(tree.joints[tree.act_joint_names[idx]].origin_xyz))
+                    for idx in spec.act_indices[1:]
+                    if tree.act_joint_names[idx] in tree.joints
+                ) + float(np.linalg.norm(spec.tcp_offset))
+                if chain_len > 0.05:
+                    part_entry["reach_m"] = round(chain_len, 3)
             parts_out[pname] = part_entry
         floor_z = self._collision.floor_z_m if self._collision is not None else None
         out: dict[str, Any] = {

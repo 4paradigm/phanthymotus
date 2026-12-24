@@ -899,20 +899,36 @@ class KinematicTree:
         return w_err[:2], J_full[3:5, :]
 
     def body_landmarks_m(self, fk: dict[str, np.ndarray]) -> dict[str, list[float]]:
-        """Extract human/Agent-readable 3D landmarks from the URDF tree."""
+        """Extract human/Agent-readable 3D landmarks from the URDF tree (100% generic across embodiments)."""
         out: dict[str, list[float]] = {
             "base": [0.0, 0.0, 0.0],
         }
+        # Lowest structural link (when base_link is elevated, e.g. at waist/pelvis, shows where ground/base sits)
+        if fk:
+            low_lk = min(fk.keys(), key=lambda lk: float(fk[lk][2, 3]))
+            if float(fk[low_lk][2, 3]) < -0.15:
+                out["base_bottom"] = [round(float(v), 4) for v in fk[low_lk][:3, 3]]
+
         for pname, spec in self.parts.items():
             if spec.tip_link in fk:
                 p, _ = self.part_pose(pname, fk)
                 out[pname] = [round(float(v), 4) for v in p]
-        # Add shoulder/elbow/head landmarks if present in URDF link names
+            # For multi-joint limb chains (>=3 DoF, e.g. arms), expose chain root (shoulder/mount)
+            # and midpoint (elbow) 3D positions so the Agent clearly understands full-body spatial layout.
+            if spec.task_kind == "pose" and len(spec.act_indices) >= 3:
+                root_j = self.joints.get(self.act_joint_names[spec.act_indices[0]])
+                mid_j = self.joints.get(self.act_joint_names[spec.act_indices[len(spec.act_indices) // 2]])
+                if root_j is not None and root_j.child in fk:
+                    out[f"{pname}_shoulder"] = [round(float(v), 4) for v in fk[root_j.child][:3, 3]]
+                if mid_j is not None and mid_j.child in fk:
+                    out[f"{pname}_elbow"] = [round(float(v), 4) for v in fk[mid_j.child][:3, 3]]
+
+        # Add head/torso landmarks if not already represented as parts
         for lname, T in fk.items():
             low = lname.lower()
-            if "head" in low and "head" not in out:
+            if "head" in low and "head" not in out and not any(k in low for k in ("optical", "depth", "color", "rgb", "ir")):
                 out["head"] = [round(float(v), 4) for v in T[:3, 3]]
-            elif ("torso" in low or "waist" in low or "prismatic" in low) and "torso" not in out:
+            elif ("torso" in low or "chest" in low or "waist" in low or "prismatic" in low) and "torso" not in out:
                 out["torso"] = [round(float(v), 4) for v in T[:3, 3]]
         return out
 
