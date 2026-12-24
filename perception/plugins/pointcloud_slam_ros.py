@@ -1895,7 +1895,7 @@ class RtabmapNode(Node):
                 raise RuntimeError(self._runtime_error)
             self._closed = True
 
-    def artifacts(self):
+    def artifacts(self, *, rebuild_snapshots=True):
         if not self._closed:
             raise RuntimeError('Close RTAB-Map before reading finalized map artifacts')
         with self._result_lock:
@@ -1905,7 +1905,7 @@ class RtabmapNode(Node):
                        getattr(segment['process'], 'mapped_nodes', None) != 0]
         segments = []
         for segment_id, frame_id, database, snapshot, places in pending:
-            if snapshot is not None:
+            if rebuild_snapshots and snapshot is not None:
                 snapshot = rebuild_snapshot(database, max_points=self._settings['preview_max_points'],
                                             fallback=snapshot, places=places)
             segments.append({'segment_id': segment_id, 'frame_id': frame_id,

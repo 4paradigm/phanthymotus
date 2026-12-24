@@ -2346,3 +2346,73 @@ def test_stationary_gating_defaults_and_validation_preserve_canvas_schema():
     ):
         with pytest.raises(ValueError):
             plugin._validate({**plugin._settings(), **bad})
+
+
+def test_stop_mapping_zero_copy_move_and_single_snapshot_rebuild(tmp_path, monkeypatch):
+    import sqlite3
+    import struct
+    from plugins import pointcloud_slam_library as lib_mod
+    from plugins import pointcloud_slam_plugin as plugin_mod
+    from plugins import pointcloud_slam_snapshot as snap_mod
+    from plugins import pointcloud_slam_rtabmap as rtab_mod
+
+    def _mk_db(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as conn:
+            conn.execute('CREATE TABLE Node (id INTEGER PRIMARY KEY)')
+            conn.execute('CREATE TABLE Data (id INTEGER PRIMARY KEY)')
+            conn.execute('INSERT INTO Node VALUES (1)')
+            conn.execute('INSERT INTO Data VALUES (1)')
+
+    db = tmp_path / 'session' / '0.db'
+    _mk_db(db)
+    snap = struct.pack('<fffBI', 0.0, 0.0, 0.0, 19, 1) + struct.pack('<fff', 1.0, 0.0, 0.2)
+
+    # 1) Same-filesystem move_databases=True commits atomically without leaving source behind.
+    artifacts = {
+        'segments': [{'segment_id': 'seg1', 'frame_id': 'map', 'database': str(db), 'snapshot': snap, 'places': []}],
+        'statistics': {'backend_progress': {'connected_nodes': 560, 'new_connected_nodes': 60}},
+    }
+    map_id, rev, _ = lib_mod.save_rtabmap_revision(
+        tmp_path, artifacts, {'max_disk_bytes': 10_000_000, 'reserve_bytes': 0},
+        'm_move', None, 'req1', move_databases=True,
+    )
+    assert not db.exists()
+    committed = tmp_path / 'maps' / map_id / 'revisions' / str(rev) / '0.db'
+    assert committed.is_file()
+
+    # 2) Incremental resume (< 80 new nodes, relocalizations >= 1) skips reprocess
+    #    and runs rebuild_snapshot exactly once via artifacts(rebuild_snapshots=False).
+    db2 = tmp_path / 'session2' / '0.db'
+    _mk_db(db2)
+    calls = {'artifacts_flags': [], 'reprocess': 0, 'rebuild': 0}
+
+    class _Pending:
+        def freeze_capture(self): pass
+        def close(self): pass
+        def artifacts(self, *, rebuild_snapshots=True):
+            calls['artifacts_flags'].append(rebuild_snapshots)
+            return {
+                'segments': [{'segment_id': 'seg1', 'frame_id': 'map', 'database': str(db2), 'snapshot': snap, 'places': []}],
+                'statistics': {
+                    'native_recovery': {'state': 'external', 'relocalizations': 1},
+                    'backend_progress': {'connected_nodes': 560, 'new_connected_nodes': 60},
+                },
+            }
+
+    monkeypatch.setattr(plugin_mod, '_ARCHIVE_DIR', str(tmp_path))
+    monkeypatch.setattr(rtab_mod, 'reprocess_database', lambda *a, **k: calls.__setitem__('reprocess', calls['reprocess'] + 1) or True)
+    monkeypatch.setattr(snap_mod, 'rebuild', lambda *a, **k: calls.__setitem__('rebuild', calls['rebuild'] + 1) or snap)
+    plugin = plugin_mod.PointCloudSlamPlugin({}, executor=None)
+    plugin._dispose = lambda node: None
+    plugin._node = _Pending()
+    plugin._map_name = 'm_move'
+    plugin._bound_map_id = map_id
+    plugin._session_dir = db2.parent
+    plugin._session_settings = {**plugin._settings(), 'max_disk_bytes': 10_000_000, 'reserve_bytes': 0}
+
+    res = plugin._stop_mapping()
+    assert res['state'] == 'saved' and res['revision'] == 2
+    assert calls['artifacts_flags'] == [False]
+    assert calls['reprocess'] == 0
+    assert calls['rebuild'] == 1

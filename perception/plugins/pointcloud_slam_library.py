@@ -195,7 +195,8 @@ def _copy_file(source, target):
     return digest.hexdigest()
 
 
-def save_rtabmap_revision(root, artifacts, settings, name, bound_id, request_id, *, append_to_bound=False):
+def save_rtabmap_revision(root, artifacts, settings, name, bound_id, request_id, *,
+                          append_to_bound=False, move_databases=False):
     """Commit native databases plus bounded display caches; no legacy solver data."""
     name = validate_map_name(name)
     if not isinstance(request_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', request_id):
@@ -255,11 +256,16 @@ def save_rtabmap_revision(root, artifacts, settings, name, bound_id, request_id,
             assets.mkdir()
             saved_segments = []
             for index, segment in enumerate(segments):
+                source = Path(segment['database'])
                 database = assets / f'{index}.db'
-                digest = _copy_file(Path(segment['database']), database)
-                _check_database(database)
-                if digest != file_digest(Path(segment['database'])):
-                    raise ValueError('native RTABMap database changed while saving')
+                if move_databases and source.stat().st_dev == assets.stat().st_dev:
+                    digest = file_digest(source)
+                    os.replace(source, database)
+                else:
+                    digest = _copy_file(source, database)
+                    _check_database(database)
+                    if digest != file_digest(source):
+                        raise ValueError('native RTABMap database changed while saving')
                 rel = Path('revisions') / str(revision)
                 metadata = deepcopy((settings.get('segment_metadata') or {}).get(segment['segment_id'], {}))
                 plane = (metadata.get('map_plane', settings.get('map_plane'))

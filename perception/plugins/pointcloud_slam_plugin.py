@@ -920,7 +920,10 @@ class PointCloudSlamPlugin:
                 self._save_status = {'state': 'saving', 'request_id': save_request}
             try:
                 pending.close()
-                artifacts = pending.artifacts()
+                try:
+                    artifacts = pending.artifacts(rebuild_snapshots=False)
+                except TypeError:
+                    artifacts = pending.artifacts()
                 stats = artifacts.get('statistics') or {}
                 recovery = stats.get('native_recovery') or {}
                 progress = stats.get('backend_progress') or {}
@@ -940,14 +943,28 @@ class PointCloudSlamPlugin:
                 elif artifacts['segments']:
                     new_nodes = int(progress.get('new_connected_nodes') or 0)
                     total_nodes = int(progress.get('connected_nodes') or 0)
+                    relocalized = int(recovery.get('relocalizations') or 0) >= 1
                     small_resume = (
                         self._bound_map_id is not None
-                        and 0 < new_nodes < 20
+                        and relocalized
+                        and 0 < new_nodes < 80
                         and total_nodes >= 100
+                    )
+                    child_frame = str(self._session_settings.get('child_frame') or '').lower()
+                    pose_ref = str(self._session_settings.get('pose_reference') or '').lower()
+                    is_optical = (
+                        pose_ref == 'camera_optical'
+                        or 'optical' in child_frame
+                        or (pose_ref != 'body' and any(tok in child_frame for tok in ('camera', 'depth', 'color', 'rgb', 'cam')))
+                    )
+                    reprocess_kw = dict(
+                        force_3dof=bool(self._session_settings.get('force_3dof')) and not is_optical,
+                        voxel_size_m=self._session_settings.get('voxel_size_m', 0.08),
+                        max_obstacle_height_m=None if is_optical else self._session_settings.get('max_obstacle_height_m', 2.0),
                     )
                     if small_resume:
                         log.info(
-                            '[pointcloud_slam] skipping full reprocess on small incremental resume (%d new nodes, %d total)',
+                            '[pointcloud_slam] skipping full reprocess on incremental resume (%d new nodes, %d total)',
                             new_nodes, total_nodes,
                         )
                     elif self._session_settings.get('reprocess_on_save', True):
@@ -956,19 +973,6 @@ class PointCloudSlamPlugin:
                             remap_places_by_stamp,
                             reprocess_database,
                         )
-                        child_frame = str(self._session_settings.get('child_frame') or '').lower()
-                        pose_ref = str(self._session_settings.get('pose_reference') or '').lower()
-                        is_optical = (
-                            pose_ref == 'camera_optical'
-                            or 'optical' in child_frame
-                            or (pose_ref != 'body' and any(tok in child_frame for tok in ('camera', 'depth', 'color', 'rgb', 'cam')))
-                        )
-                        reprocess_kw = dict(
-                            force_3dof=bool(self._session_settings.get('force_3dof')) and not is_optical,
-                            voxel_size_m=self._session_settings.get('voxel_size_m', 0.08),
-                            max_obstacle_height_m=None if is_optical else self._session_settings.get('max_obstacle_height_m', 2.0),
-                        )
-                        from .pointcloud_slam_snapshot import rebuild as rebuild_snapshot
                         for seg in artifacts['segments']:
                             db_path = seg.get('database')
                             old_stamps = read_node_stamps(db_path) if (db_path and seg.get('places')) else {}
@@ -976,18 +980,23 @@ class PointCloudSlamPlugin:
                                 if seg.get('places') and old_stamps:
                                     remap_places_by_stamp(
                                         seg['places'], old_stamps, read_node_stamps(db_path))
-                                if seg.get('snapshot') is not None:
-                                    seg['snapshot'] = rebuild_snapshot(
-                                        db_path,
-                                        max_points=self._session_settings.get(
-                                            'preview_max_points', DEFAULT_PREVIEW_POINTS),
-                                        fallback=seg['snapshot'],
-                                        places=seg.get('places', ()),
-                                        max_height_m=reprocess_kw['max_obstacle_height_m'],
-                                    )
+                    # Rebuild saved preview snapshot exactly once per segment using final DB poses.
+                    from .pointcloud_slam_snapshot import rebuild as rebuild_snapshot
+                    for seg in artifacts['segments']:
+                        db_path = seg.get('database')
+                        if db_path and seg.get('snapshot') is not None:
+                            seg['snapshot'] = rebuild_snapshot(
+                                db_path,
+                                max_points=self._session_settings.get(
+                                    'preview_max_points', DEFAULT_PREVIEW_POINTS),
+                                fallback=seg['snapshot'],
+                                places=seg.get('places', ()),
+                                max_height_m=reprocess_kw['max_obstacle_height_m'],
+                            )
                     map_id, revision, _ = save_rtabmap_revision(_ARCHIVE_DIR, artifacts,
                         self._session_settings, self._map_name, self._bound_map_id, save_request,
-                        append_to_bound=self._bound_map_id is not None)
+                        append_to_bound=self._bound_map_id is not None,
+                        move_databases=True)
                     try:
                         from .odometry_offline_calib import default_prior_dir, update_prior_from_saved_map
                         prior_dir = (
@@ -995,8 +1004,10 @@ class PointCloudSlamPlugin:
                             if os.environ.get('MOTUS_ODOM_PRIOR_DIR')
                             else Path(_ARCHIVE_DIR) / 'odometry_priors'
                         )
-                        for seg in artifacts['segments']:
-                            db_path = seg.get('database')
+                        rev_dir = Path(_ARCHIVE_DIR) / 'maps' / map_id / 'revisions' / str(revision)
+                        for idx, seg in enumerate(artifacts['segments']):
+                            committed_db = rev_dir / f'{idx}.db'
+                            db_path = committed_db if committed_db.is_file() else seg.get('database')
                             if db_path:
                                 update_prior_from_saved_map(
                                     db_path,
