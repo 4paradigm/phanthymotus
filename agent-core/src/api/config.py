@@ -1161,6 +1161,23 @@ async def _do_start_project_impl():
     standalone_info_cache: dict[str, dict] = {}
     probe_errors: dict[str, str] = {}
 
+    def _declares_eef_profile_explicitly(target_card: dict) -> bool:
+        mcps = (config.main.get('services', {}) or {}).get('mcp', []) or []
+        mcp_id = target_card.get('mcpId') or ''
+        tool_name = str(target_card.get('toolName') or '')
+        for mcp in mcps:
+            if mcp.get('id') != mcp_id:
+                continue
+            for tool in mcp.get('tools') or []:
+                if not isinstance(tool, dict) or tool.get('name') != tool_name:
+                    continue
+                if tool.get('x-declares-eef-profile'):
+                    return True
+                schema = tool.get('inputSchema')
+                if isinstance(schema, dict) and schema.get('x-declares-eef-profile'):
+                    return True
+        return False
+
     async def _probe_card_info(target_cid: str) -> dict:
         if target_cid in resolved_info:
             return resolved_info[target_cid]
@@ -1189,11 +1206,31 @@ async def _do_start_project_impl():
             # Never cache a transient probe failure as `{}` so a subsequent card in the
             # same project start can retry and so callers see why `eef_profile` was missed.
             return {}
-        if isinstance(data, dict):
-            probe_errors.pop(target_cid, None)
-            standalone_info_cache[target_cid] = data
-            return data
-        return {}
+        if not isinstance(data, dict):
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): info() 返回非字典响应'
+            return {}
+        # `mcp_call_tool` returns ordinary tool-level errors with HTTP code 200; treat
+        # explicit error payloads (or a missing `eef_profile` on a card that explicitly
+        # declares `x-declares-eef-profile: true`) as probe failures so `armnavi`/`ik`
+        # fail closed instead of silently running on an assumed preset TCP.
+        http_code = info_res.get('code') if isinstance(info_res, dict) else 200
+        err_text = str(data.get('error') or (info_res.get('message') if isinstance(info_res, dict) and http_code != 200 else '') or '').strip()
+        is_tool_err = (
+            (isinstance(info_res, dict) and (info_res.get('isError') or (http_code is not None and http_code != 200)))
+            or bool(err_text)
+            or str(data.get('state') or '').strip().lower() == 'error'
+        )
+        if is_tool_err:
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): {err_text or "info() 返回错误状态"}'
+            print(f'[start-project] eef_profile pre-start info probe returned error for {target_cid} ({tool_name}): {probe_errors[target_cid]}')
+            return {}
+        if _declares_eef_profile_explicitly(target_card) and not isinstance(data.get('eef_profile'), dict):
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): 声明了 x-declares-eef-profile 但 info() 未返回有效 eef_profile'
+            print(f'[start-project] eef_profile pre-start info probe missing eef_profile for {target_cid} ({tool_name})')
+            return {}
+        probe_errors.pop(target_cid, None)
+        standalone_info_cache[target_cid] = data
+        return data
 
     def _might_declare_eef_profile(target_card: dict) -> bool:
         """Return True only when a card explicitly declares end-effector capability

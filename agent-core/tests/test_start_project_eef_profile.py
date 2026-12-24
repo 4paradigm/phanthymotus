@@ -1172,3 +1172,72 @@ def test_start_project_fails_closed_on_stray_hand_with_two_control_eef_chains(mo
     assert ARMNAVI not in starts and ARMNAVI2 not in starts
 
 
+def test_start_project_fails_closed_when_eef_probe_returns_code_200_error_payload(monkeypatch):
+    """`mcp_call_tool` returns ordinary tool-level errors with `code: 200` and `{"error": ...}`.
+    `_probe_card_info` must treat those as probe failures (fail-closed) rather than caching
+    them as empty profiles and letting `armnavi` silently run on an assumed preset TCP."""
+    starts = {}
+
+    async def _call(mcp_id, req, timeout_s=None):
+        args = dict(req.arguments)
+        action, cid = args.get('action'), args.get('instance_id')
+        if action == 'start':
+            starts[cid] = args
+            return {'code': 200, 'data': {'state': 'running'}}
+        if action == 'info':
+            if cid == HAND:
+                return {'code': 200, 'data': {'state': 'error', 'error': 'hand driver busy'}}
+            data = {'state': 'running', 'topic_out': []}
+            if cid == IK:
+                data['topic_out'] = [
+                    {'topic': '/actucore/ik/cmd', 'format': 'control/joint'},
+                    {'topic': '/actucore/ik/eef_pose', 'format': 'state/eef'},
+                ]
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'eef_pose', 'dof': 7}
+            elif cid == ARMNAVI:
+                data['topic_out'] = [{'topic': '/actucore/armnavi/cmd', 'format': 'control/eef'}]
+            elif cid == SERVO:
+                data['control_interface'] = {'control_interface': 'motus.control/1', 'mode': 'joint_position', 'dof': 14}
+            return {'code': 200, 'data': data}
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    class _Req:
+        def __init__(self, tool, arguments):
+            self.tool = tool
+            self.arguments = arguments
+
+    mcp = types.ModuleType('api.mcp_manage')
+    mcp.mcp_call_tool = _call
+    mcp.MCPCallRequest = _Req
+    stream = types.ModuleType('api.motus_stream')
+    stream.push_event = lambda ev: asyncio.sleep(0)
+    inspection = types.ModuleType('api.inspection')
+    inspection.register_topic_internal = lambda *a, **k: asyncio.sleep(0)
+    chan = types.ModuleType('channel.manager')
+    chan.manager = types.SimpleNamespace(sync_from_canvas=lambda: None, _adapters={})
+    chan._get_channel_configs = lambda: []
+
+    for name, mod in (('api.mcp_manage', mcp), ('api.motus_stream', stream),
+                      ('api.inspection', inspection), ('channel.manager', chan)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    config.main['canvas_layout'] = {
+        'cards': [
+            _card(ARMNAVI, 'armnavi'),
+            _card(IK, 'ik'),
+            _card(SERVO, 'arm_servo'),
+            _card(HAND, 'eef_grasp'),
+        ],
+        'connections': [
+            _conn(ARMNAVI, IK, 'control/eef', '/actucore/armnavi/cmd'),
+            _conn(IK, SERVO, 'control/joint', '/actucore/ik/cmd'),
+            _conn(ARMNAVI, HAND, 'control/grasp', '/actucore/armnavi/grasp_cmd'),
+        ],
+    }
+
+    ok = asyncio.run(config_api._do_start_project())
+    assert ok is False
+    assert ARMNAVI not in starts
+
+
+

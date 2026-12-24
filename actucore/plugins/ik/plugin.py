@@ -78,13 +78,14 @@ _HOT_CONFIG_KEYS = frozenset({
 })
 _ALL_CONFIG_KEYS = frozenset({
     "urdf_path", "urdf_xml", "tip_link", "base_link", "arm_group",
-    "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority",
+    "topic", "pose_topic", "pose_rate_hz", "rate_hz", "priority", "min_ttl_ms",
     "max_pos_step_m", "max_rot_step_rad", "max_joint_jump_rad",
     "position_tolerance_m", "rotation_tolerance_rad",
     "damping", "damping_singular", "nullspace_gain", "max_iterations",
     "anchor_drift_rad", "resource",
     "self_collision_check", "arm_link_radius_m", "body_link_radius_m", "collision_margin_m",
     "tool_tcp_offset", "tool_envelope_radius_m", "tool_envelopes",
+    "stream_filter_min_cutoff", "stream_filter_beta", "stream_max_extrapolate_s",
 })
 _RESTART_ONLY_CONFIG_KEYS = _ALL_CONFIG_KEYS - _HOT_CONFIG_KEYS
 
@@ -1071,7 +1072,7 @@ class IKPlugin:
             "nullspace_gain", "collision_margin_m", "stream_filter_beta",
             "stream_max_extrapolate_s",
         }
-        int_keys = {"priority", "max_iterations"}
+        int_keys = {"priority", "max_iterations", "min_ttl_ms"}
         bool_keys = {"self_collision_check"}
         pending: dict = {}
         for k, v in (args or {}).items():
@@ -1093,6 +1094,8 @@ class IKPlugin:
                     return self._error(f"配置项 {k} 必须为有限整数，收到 {v!r}")
                 if k == "max_iterations" and iv <= 0:
                     return self._error(f"配置项 {k} 必须为正整数，收到 {v!r}")
+                if k == "min_ttl_ms" and iv < 0:
+                    return self._error(f"配置项 {k} 不能为负数，收到 {v!r}")
                 pending[k] = iv
             elif k in positive_floats or k in nonneg_floats:
                 if isinstance(v, bool):

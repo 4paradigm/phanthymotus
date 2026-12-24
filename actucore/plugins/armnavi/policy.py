@@ -461,7 +461,10 @@ def adopt_descriptor(
     # Upper-body frames (e.g. torso_link, waist_yaw_link) place Z=0 at chest/waist
     # level, so tabletop targets naturally sit at negative Z. Prefer an explicit
     # descriptor `table_z_m` surface if provided; otherwise rely on depth auto-table
-    # detection (fail-closed in BLIND when absent) and emit a clear degraded warning.
+    # detection when a tabletop is visible (failing closed in BLIND when
+    # `require_table_surface=True`, or falling back to workspace floor + 3D corridor
+    # obstacles for table-free mid-air/shelf scenes when `require_table_surface=False`)
+    # and emit a clear degraded notice.
     config.explicit_min_table_z = bool(explicit_min_table_z)
     config.table_z_floor_unconfigured = False
     if not explicit_min_table_z and frame and not _is_ground_or_table_base_frame(frame):
