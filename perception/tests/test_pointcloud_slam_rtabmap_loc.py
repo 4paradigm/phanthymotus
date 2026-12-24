@@ -313,10 +313,26 @@ def test_on_native_localized_rejects_large_prox_and_weak_loop_jumps_while_applyi
     assert len(published) == 2
     assert math.isclose(node._anchor[1][0, 3], 1.75, abs_tol=1e-6)
 
-    # 5) Moderate proximity match (0.50 m error, loop=0, inliers=24) blends gently (clamped 0.12 m).
+    # 5) Tianyi 14:12:37-style 0.85 m proximity outlier (loop=0, prox=265, inliers=17) must be rejected.
     SavedNavigationNode._on_native_localized(
-        node, 6_000_000_000, _planar_matrix(2.25, 0.0, 0.0), odom, 105.0,
-        {'loop_closure_id': 0, 'proximity_detection_id': 55, 'visual_inliers': 24},
+        node, 6_000_000_000, _planar_matrix(2.60, 0.0, 0.0), odom, 105.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 265, 'visual_inliers': 17},
+    )
+    assert len(published) == 2
+    assert math.isclose(node._anchor[1][0, 3], 1.75, abs_tol=1e-6)
+
+    # 6) Weak 0.38 m proximity jump (loop=0, prox=224, inliers=17) must be rejected.
+    SavedNavigationNode._on_native_localized(
+        node, 7_000_000_000, _planar_matrix(2.13, 0.0, 0.0), odom, 106.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 224, 'visual_inliers': 17},
+    )
+    assert len(published) == 2
+    assert math.isclose(node._anchor[1][0, 3], 1.75, abs_tol=1e-6)
+
+    # 7) Valid 0.25 m proximity match (loop=0, prox=55, inliers=28) blends gently (0.25 * 0.35 = 0.0875 m).
+    SavedNavigationNode._on_native_localized(
+        node, 8_000_000_000, _planar_matrix(2.00, 0.0, 0.0), odom, 107.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 55, 'visual_inliers': 28},
     )
     assert len(published) == 3
-    assert math.isclose(node._anchor[1][0, 3], 1.87, abs_tol=1e-6)
+    assert math.isclose(node._anchor[1][0, 3], 1.8375, abs_tol=1e-6)

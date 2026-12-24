@@ -135,8 +135,11 @@ def _resolve_target_yaw(decision, detections, config, state, cam_yaw, max_avoid_
     if place_mode:
         # In saved-map place navigation, never match a place tag name against VOP
         # detections (which would chase a roadside object sharing the place name).
-        # Instead, look into the upcoming turn along the planned route.
-        if route_yaw_error_rad is not None and math.isfinite(route_yaw_error_rad):
+        # Without 2D LiDAR guarding the chassis shoulders, keep the head centered
+        # straight forward so narrow-FOV RGB-D cameras never blind one doorframe.
+        if (lidar_covers_front
+                and route_yaw_error_rad is not None
+                and math.isfinite(route_yaw_error_rad)):
             return route_yaw_error_rad, None, None
         return 0.0, None, None
     objects = (detections or {}).get("objects") or []
@@ -361,13 +364,19 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
 
     max_avoid_yaw = (min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
                      if lidar_covers_front else config.head_avoid_yaw_rad)
+    fov_safe_yaw = None
+    if place_mode and not lidar_covers_front:
+        shoulder_angle = math.atan2(P._keepout_m(config), max(0.35, config.obstacle_stop_m))
+        fov_safe_yaw = max(0.0, config.half_fov_rad - shoulder_angle)
+        max_avoid_yaw = min(max_avoid_yaw, fov_safe_yaw)
 
     # Hard safety override: off-envelope or BLIND -> recenter to restore forward coverage.
     pitch_out = (cam_pitch is not None
                  and (cam_pitch > config.head_forward_max_pitch_down_rad - 0.04
                       or cam_pitch < -0.10))
     recenter_yaw_limit = (min(config.head_lidar_max_yaw_rad - 0.05, max_avoid_yaw + 0.14)
-                          if lidar_covers_front else max_avoid_yaw + 0.08)
+                          if lidar_covers_front
+                          else (max_avoid_yaw + 0.06 if place_mode else max_avoid_yaw + 0.08))
     if abs(cam_yaw) > recenter_yaw_limit or pitch_out or decision.status == P.BLIND:
         wz = (_clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
               if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad else 0.0)
@@ -400,7 +409,9 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         )
     bypassing = (decision.status == P.AVOIDING and state.reactive.side != 0)
     approach_envelope = (min(max_avoid_yaw, 0.55)
-                         if lidar_covers_front else config.head_approach_yaw_rad)
+                         if lidar_covers_front
+                         else (min(config.head_approach_yaw_rad, fov_safe_yaw)
+                               if fov_safe_yaw is not None else config.head_approach_yaw_rad))
     if in_arrival_zone:
         envelope = (min(approach_envelope, max(0.0, abs(target_yaw_body) - 0.65 * config.half_fov_rad))
                     if (live_obj is not None or state.tracker.track is not None) else 0.0)

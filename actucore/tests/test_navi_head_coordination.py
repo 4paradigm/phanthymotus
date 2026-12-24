@@ -927,3 +927,80 @@ def test_no_lidar_startup_ground_check_and_bystander_anti_interference():
     pts = np.array([[1.48, 0.0], [2.60, 0.0]])  # 0.48 m masked, 0.64 m kept
     masked = lidar_mod.mask_target_legs(pts, 1.96, 0.0)
     assert len(masked) == 1 and masked[0, 0] == pytest.approx(2.60)
+
+
+def test_place_mode_without_lidar_keeps_head_centered_and_pauses_forward_drive_when_crooked():
+    """On a narrow-FOV RGB-D robot (0.576 rad / 33 deg) without 2D LiDAR:
+    1) place_mode keeps head yaw at 0.0 even when the route turns (-0.50 rad).
+    2) A crooked head (-0.34 rad / -19.6 deg) forces head recenter AND pauses
+       forward driving in policy.decide_command so a blind doorframe cannot be hit.
+    3) With verified 360-deg LiDAR guarding the chassis, peeking into the turn
+       and driving normally remain enabled.
+    """
+    cfg = P.Config(
+        half_fov_rad=0.576,
+        half_width_m=0.275,
+        obstacle_stop_m=0.60,
+        head_wz_max=1.0,
+        head_wy_max=0.6,
+        vx_max=0.30,
+        reactive_intrinsics=(80, 70.0, 39.5),
+        reactive_vertical_intrinsics=(60, 70.0, 29.5),
+    )
+    dmap = np.full((60, 80), 2.5, dtype=np.float32)
+
+    # 1) Head centered, route turns right (-0.50 rad), NO LiDAR -> desired yaw stays 0.0.
+    st1 = P.State(target="P0", mode="navigate")
+    depth_center = {"map": dmap, "bands": {}, "body_from_optical": _mount_for(0.0)}
+    nav_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, -0.2], P.APPROACHING, "follow", distance_m=2.0)
+    h_center = P.head_command(
+        decision=nav_dec, detections=None, depth=depth_center,
+        config=cfg, state=st1, dt=0.1, place_mode=True,
+        goal_distance_m=2.0, route_yaw_error_rad=-0.50,
+    )
+    assert h_center.desired_yaw_rad == pytest.approx(0.0)
+    assert h_center.values[5] == pytest.approx(0.0)
+
+    # 2) Head crooked right (-0.34 rad / -19.6 deg), NO LiDAR -> recenter left & pause drive.
+    st2 = P.State(target="P0", mode="navigate")
+    depth_crooked = {"map": dmap, "bands": {}, "body_from_optical": _mount_for(-0.34)}
+    h_crooked = P.head_command(
+        decision=nav_dec, detections=None, depth=depth_crooked,
+        config=cfg, state=st2, dt=0.1, place_mode=True,
+        goal_distance_m=2.0, route_yaw_error_rad=-0.30,
+    )
+    assert h_crooked.mode == "recenter"
+    assert h_crooked.desired_yaw_rad == pytest.approx(0.0)
+    assert h_crooked.values[5] > 0.0
+
+    drive_paused = P.decide_command(
+        detections=None, depth=depth_crooked, odom=None,
+        config=cfg, state=st2, dt=0.1,
+        waypoint=P.MapWaypoint(2.0, -0.30, False),
+    )
+    assert drive_paused.status == P.BLIND
+    assert drive_paused.values == [0.0] * 6
+
+    # 3) With verified 360-deg LiDAR guarding the chassis, peeking & driving are allowed.
+    st3 = P.State(target="P0", mode="navigate")
+    angles = np.linspace(-np.pi, np.pi, 72, endpoint=False)
+    lidar_pts = np.column_stack((3.5 * np.cos(angles), -3.5 * np.sin(angles))).astype(np.float32)
+    depth_lidar = {
+        "map": dmap, "bands": {}, "body_from_optical": _mount_for(-0.34),
+        "lidar_points": lidar_pts, "lidar_verified_mount": True,
+        "lidar_far_returns": lidar_pts,
+    }
+    h_lidar = P.head_command(
+        decision=nav_dec, detections=None, depth=depth_lidar,
+        config=cfg, state=st3, dt=0.1, place_mode=True,
+        goal_distance_m=2.0, route_yaw_error_rad=-0.50,
+    )
+    assert h_lidar.desired_yaw_rad < -0.10
+
+    drive_ok = P.decide_command(
+        detections=None, depth=depth_lidar, odom=None,
+        config=cfg, state=st3, dt=0.1,
+        waypoint=P.MapWaypoint(2.0, -0.30, False),
+    )
+    assert drive_ok.status != P.BLIND
+    assert drive_ok.values[0] > 0.0

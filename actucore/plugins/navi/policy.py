@@ -2381,6 +2381,17 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         cam_yaw_now, _ = _live_camera_yaw_pitch(depth)
         if cam_yaw_now is not None and abs(cam_yaw_now) > config.head_forward_max_yaw_rad:
             target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
+    elif waypoint is not None and config.head_wz_max > 0.0:
+        cam_yaw_now, _ = _live_camera_yaw_pitch(depth)
+        if cam_yaw_now is not None:
+            shoulder_angle = math.atan2(_keepout_m(config), max(0.35, config.obstacle_stop_m))
+            fov_drive_yaw = max(0.12, config.half_fov_rad - shoulder_angle + 0.06)
+            if abs(cam_yaw_now) > fov_drive_yaw:
+                return Decision(
+                    stop, BLIND,
+                    "头部偏角超出窄视场车身视野，等待头部回正再前进",
+                    distance_m=distance, bearing=bearing,
+                )
 
     pivot_floor = _pivot_floor(forward_stop)
     side_cov = (1., 1.) if bands_only else depth_mod.side_coverage(depth_map)

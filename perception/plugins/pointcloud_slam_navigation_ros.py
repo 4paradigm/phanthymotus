@@ -486,10 +486,20 @@ class SavedNavigationNode(Node):
                     inliers = int(diag.get('visual_inliers') or 0)
                     match_age_s = max(0.0, received_mono - float(prev_anchor[3]))
                     if (loop_id <= 0
-                            and (err_xy > 1.0 or err_yaw > math.radians(40.0))
+                            and (err_xy > 0.45 or err_yaw > math.radians(25.0))
                             and not (match_age_s >= 15.0 and inliers >= 30)):
                         log.warning(
                             '[saved_nav] rejected large proximity-only jump '
+                            '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
+                            err_xy, math.degrees(err_yaw),
+                            diag.get('proximity_detection_id'), inliers, match_age_s,
+                        )
+                        return
+                    if (loop_id <= 0 and self._has_rgb_sub and inliers < 25
+                            and (err_xy > 0.30 or err_yaw > math.radians(15.0))
+                            and match_age_s < 10.0):
+                        log.warning(
+                            '[saved_nav] rejected weak proximity jump '
                             '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
                             err_xy, math.degrees(err_yaw),
                             diag.get('proximity_detection_id'), inliers, match_age_s,
