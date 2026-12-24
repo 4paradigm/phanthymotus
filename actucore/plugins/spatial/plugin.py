@@ -26,7 +26,9 @@ from .stream import ActiveActionEvent, MotionEngine
 log = logging.getLogger(__name__)
 
 _HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
-_RESTART_CONFIG_KEYS = frozenset(("workspace_z_min_m", "self_collision_check", "collision_margin_m", "urdf_topic"))
+# Safety guards (self_collision_check, workspace_z_min_m) are deploy-YAML-only and
+# cannot be disabled via the LLM-callable config action.
+_RESTART_CONFIG_KEYS = frozenset(("collision_margin_m", "urdf_topic"))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 
 
@@ -94,11 +96,17 @@ class SpatialActionSequencePlugin:
     def get_tools(self) -> list[dict]:
         with self._lock:
             part_names = tuple(self._tree.parts.keys()) if self._tree is not None else ()
+            resources = (
+                tuple(dict.fromkeys(p.resource for p in self._tree.parts.values() if p.resource))
+                if self._tree is not None
+                else ()
+            )
         return [
             build_tool_schema(
                 part_enum=part_names,
                 frame_enum=self._frames.list_names(),
                 custom_frame_enum=self._frames.custom_names(),
+                resources=resources,
                 cmd_topic=self._cmd_topic,
             )
         ]
@@ -284,7 +292,7 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Bounded ceiling: 0.40 rad (~23 deg, tight margin above empirically validated 0.35 rad default)
+                # Configured upper bound: 0.40 rad (~23 deg, slightly above estimated 0.35 rad default)
                 if not math.isfinite(v) or v <= 0.0 or v > 0.40:
                     return {"ok": False, "error": "following_error_rad must be in (0, 0.4]"}
                 parsed_hot["following_error_rad"] = v
@@ -491,18 +499,26 @@ class SpatialActionSequencePlugin:
         for pname, spec in tree.parts.items():
             p, R = tree.part_pose(pname, fk) if spec.tip_link in fk else (np.zeros(3), np.eye(3))
             q_xyzw = matrix_to_quat_xyzw(R)
-            joints_info = [
-                {
-                    "name": tree.act_joint_names[i],
-                    "value": round(float(q_meas[i]), 5),
-                    "unit": tree.act_units[i],
-                    "limits": [
-                        math.ceil(float(tree.act_lower[i]) * 1e4) / 1e4,
-                        math.floor(float(tree.act_upper[i]) * 1e4) / 1e4,
-                    ],
-                }
-                for i in spec.act_indices
-            ]
+            joints_info = []
+            for i in spec.act_indices:
+                jname = tree.act_joint_names[i]
+                uj = tree.joints.get(jname)
+                axis_base = [0.0, 0.0, 1.0]
+                if uj is not None and uj.child in fk:
+                    aw = fk[uj.child][:3, :3] @ uj.axis
+                    axis_base = [round(float(aw[0]), 3), round(float(aw[1]), 3), round(float(aw[2]), 3)]
+                joints_info.append(
+                    {
+                        "name": jname,
+                        "value": round(float(q_meas[i]), 5),
+                        "unit": tree.act_units[i],
+                        "axis_in_base": axis_base,
+                        "limits": [
+                            math.ceil(float(tree.act_lower[i]) * 1e4) / 1e4,
+                            math.floor(float(tree.act_upper[i]) * 1e4) / 1e4,
+                        ],
+                    }
+                )
             parts_out[pname] = {
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
@@ -631,6 +647,23 @@ class SpatialActionSequencePlugin:
                 "recruited_shared_torso": plan.recruited_shared_torso,
             }
 
+        total_expected_s = (
+            float("inf")
+            if plan.repeat == -1
+            else plan.duration_s * plan.repeat * (2.0 if plan.ping_pong else 1.0)
+        )
+        if plan.repeat == -1 or total_expected_s > 110.0:
+            # Infinite loop or duration exceeding x-completion 120 s timeout: omit action_id
+            # so Agent Core does not hold a 120 s ACP barrier and falsely time out an active loop.
+            engine.start_trajectory(None, plan, q_meas)
+            return {
+                "ok": True,
+                "status": "looping" if plan.repeat == -1 else "running_background",
+                "segments": len(plan.segments),
+                "duration_s": round(plan.duration_s, 3),
+                "repeat": plan.repeat,
+                "ping_pong": plan.ping_pong,
+            }
         action_id = f"sas_exec_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {

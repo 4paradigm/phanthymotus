@@ -416,7 +416,7 @@ def test_multipart_control_eef_stream_and_unit_contact_guard():
         now_mono=10.0,
     )
     assert ok is True, msg
-    q_cmd, obs_ms = engine.step_tick(0.02, q_zero, now_mono=10.02)
+    q_cmd, obs_ms = engine.step_tick(0.02, q_zero, now_mono=10.02, joint_obs_stamp_ms=1735050000123)
     assert q_cmd is not None and obs_ms == 1735050000123
     # Gripper and prismatic torso both moved
     assert q_cmd[9] > 0.0
@@ -510,7 +510,7 @@ def test_schema_declares_completion_hooks_and_interrupt():
     assert "interrupt" in schema["properties"]["action"]["enum"]
     assert "move" in schema["x-completion"]["actions"]
     assert schema["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
-    assert schema["x-resource"] == ["whole_body"]
+    assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head", "gripper"]
 
 
 def test_singularity_escape_straight_arm_and_inertia_prefers_arm():
@@ -811,17 +811,21 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_rad": 1.5})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.2})["ok"] is False
 
-    # 4. execute(repeat=-1) is refused fail-closed so x-completion never hangs until 120 s timeout
+    # 4. execute(repeat=-1) loops cleanly and omits action_id so x-completion never times out at 120 s
     res_loop = plugin.dispatch(
         "action_sequence",
         {
             "action": "execute",
-            "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}],
+            "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "stop_on_contact": True}],
             "repeat": -1,
             "ping_pong": True,
         },
     )
-    assert res_loop["ok"] is False and res_loop.get("error_code") == "invalid_repeat"
+    assert res_loop["ok"] is True and res_loop["status"] == "looping"
+    assert "action_id" not in res_loop
+    # LLM-callable config must reject disabling self_collision_check / workspace_z_min_m
+    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "workspace_z_min_m": None})["ok"] is False
 
     # 5. Rotational torso movej rejects >30 deg backward tilt while allowing recovery toward upright
     p_rot = SpatialActionSequencePlugin({"control_hz": 50.0})
@@ -900,10 +904,13 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     )
     assert ok_s2 is False and "latched stopped" in reason_s2
 
-    # 10. CollisionChecker rebuilds exclusions on first measured pose & schema emits dynamic part/frame enums
+    # 10. CollisionChecker rebuilds exclusions on first measured pose & schema emits dynamic part/frame enums & x-resource
     assert plugin._collision is not None
     plugin._collision.rebuild_from_nominal()
     tools = plugin.get_tools()
     props = tools[0]["inputSchema"]["properties"]
     assert "enum" in props["part"] and "right_arm" in props["part"]["enum"]
     assert "enum" in props["frame"] and "base" in props["frame"]["enum"]
+    assert "arm_r" in tools[0]["inputSchema"]["x-resource"]
+    st_ax = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert "axis_in_base" in st_ax["parts"]["right_arm"]["joints"][0]

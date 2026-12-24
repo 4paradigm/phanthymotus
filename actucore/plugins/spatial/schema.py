@@ -10,12 +10,14 @@ def build_tool_schema(
     part_enum: Iterable[str] = ("all",),
     frame_enum: Iterable[str] = ("base", "relative"),
     custom_frame_enum: Iterable[str] = (),
+    resources: Iterable[str] = (),
     cmd_topic: str = "/actucore/spatial_action_sequence/cmd",
 ) -> dict:
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
     parents = list(dict.fromkeys(["base", *[str(f) for f in custom_frame_enum if f]]))
     removable = list(dict.fromkeys([str(f) for f in custom_frame_enum if f]))
+    x_resources = list(dict.fromkeys([str(r) for r in resources if r])) or ["arm"]
 
     return {
         "name": "action_sequence",
@@ -54,18 +56,6 @@ def build_tool_schema(
                     "default": 0.02,
                     "scope": "instance",
                     "description": "平移滑轨跟踪误差阻挡阈值（m，超限原地重锚报 blocked_by_contact，热更新）",
-                },
-                "workspace_z_min_m": {
-                    "type": ["number", "null"],
-                    "default": None,
-                    "scope": "instance",
-                    "description": "可选桌面防撞高度（米，仅重启生效）",
-                },
-                "self_collision_check": {
-                    "type": "boolean",
-                    "default": True,
-                    "scope": "instance",
-                    "description": "URDF 全链自碰撞预检与 CBF 避让（仅重启生效）",
                 },
                 "collision_margin_m": {
                     "type": "number",
@@ -141,8 +131,7 @@ def build_tool_schema(
                 "repeat": {
                     "type": "integer",
                     "default": 1,
-                    "minimum": 1,
-                    "description": "重复次数（默认 1，正整数）",
+                    "description": "重复次数（默认 1，正整数；-1 表示持续循环直至 stop_motion）",
                 },
                 "ping_pong": {
                     "type": "boolean",
@@ -188,11 +177,11 @@ def build_tool_schema(
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检，API 可传 dry_run）：target 只收 {\"关节名\":值} 或 [q1,q2,...]（单位 m/rad，支持 null 保持）；mode 选 absolute / relative。调整多连杆躯干高度请优先用 move 配合 [null,null,z] 以自动保持直立。",
+                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检，API 可传 dry_run）：target 只收 {\"关节名\":值} 或 [q1,q2,...]（单位 m/rad，支持 null 保持）；正负方向请按右手定则对照 get_state() 的 axis_in_base。调整多连杆躯干高度请优先用 move 配合 [null,null,z]；控制视角/抬头低头请优先用 execute 的 look_at。",
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检，API 可传 dry_run）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；多部件协同时显式并行 [stepA, stepB] 或 {\"parallel\":[...],\"lock_relative_pose\":true}；每步支持 frame/speed/stop_on_contact。",
+                    "description": "执行动作序列（全量预检，API 可传 dry_run）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；多部件协同时显式并行 [stepA, stepB] 或 {\"parallel\":[...],\"lock_relative_pose\":true}；每步支持 frame/speed/stop_on_contact；repeat=-1 持续循环直至 stop_motion。",
                 },
                 "stop_motion": {
                     "params": ["part"],
@@ -213,6 +202,6 @@ def build_tool_schema(
                 "on_interrupt_all": {"action": "stop_motion"},
             },
             "x-is-dangerous": True,
-            "x-resource": ["whole_body"],
+            "x-resource": x_resources,
         },
     }

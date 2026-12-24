@@ -809,8 +809,8 @@ class TrajectoryPlanner:
             min_clear = min(min_clear, seg_plan.min_clearance_m)
             any_torso = any_torso or seg_plan.recruited_shared_torso
 
-        if isinstance(repeat, bool) or int(repeat) < 1:
-            raise PlanError("invalid_repeat", f"repeat must be an integer >= 1 (got {repeat!r})")
+        if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
+            raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
         return PlannedTrajectory(
             segments=segments,
             duration_s=total_dur,
@@ -830,6 +830,7 @@ class TrajectoryPlanner:
     ) -> PlannedTrajectory:
         stype = str(step.get("type") or "").strip().lower()
         step_speed = float(step.get("speed", default_speed))
+        step_soc = bool(step.get("stop_on_contact", False))
         if stype == "wait":
             dur = max(0.0, float(step.get("duration_s", 0.0)))
             n = max(1, int(math.ceil(dur * self.control_hz)))
@@ -844,11 +845,11 @@ class TrajectoryPlanner:
                 quat_xyzw=step.get("quat_xyzw"),
                 motion=str(step.get("motion", "auto")),
                 speed=step_speed,
-                stop_on_contact=bool(step.get("stop_on_contact", False)),
+                stop_on_contact=step_soc,
                 q_obs=q_obs,
             )
         if stype == "movej":
-            return self.plan_movej(
+            plan = self.plan_movej(
                 q_cur,
                 part=str(step["part"]),
                 target=step["target"],
@@ -856,8 +857,12 @@ class TrajectoryPlanner:
                 speed=step_speed,
                 q_obs=q_obs,
             )
+            if step_soc:
+                for seg in plan.segments:
+                    seg.stop_on_contact = True
+            return plan
         if stype == "arc":
-            return self.plan_arc(
+            plan = self.plan_arc(
                 q_cur,
                 part=str(step["part"]),
                 center=step["center"],
@@ -869,8 +874,12 @@ class TrajectoryPlanner:
                 speed=step_speed,
                 q_obs=q_obs,
             )
+            if step_soc:
+                for seg in plan.segments:
+                    seg.stop_on_contact = True
+            return plan
         if stype == "spline":
-            return self.plan_spline(
+            plan = self.plan_spline(
                 q_cur,
                 part=str(step["part"]),
                 waypoints=list(step["waypoints"]),
@@ -878,6 +887,10 @@ class TrajectoryPlanner:
                 speed=step_speed,
                 q_obs=q_obs,
             )
+            if step_soc:
+                for seg in plan.segments:
+                    seg.stop_on_contact = True
+            return plan
         if stype == "look_at":
             part = str(step["part"])
             if part not in self.tree.parts:
@@ -899,7 +912,7 @@ class TrajectoryPlanner:
             samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
             min_clear = self._check_path_collision(samples, q_obs)
             return PlannedTrajectory(
-                segments=[TrajectorySegment(waypoints=samples, label=f"look_at:{part}")],
+                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"look_at:{part}")],
                 duration_s=dur,
                 min_clearance_m=min_clear,
             )
@@ -914,7 +927,7 @@ class TrajectoryPlanner:
             samples, dur = self._time_sync_joint_path([q_cur.copy(), q_goal], speed=step_speed)
             min_clear = self._check_path_collision(samples, q_obs)
             return PlannedTrajectory(
-                segments=[TrajectorySegment(waypoints=samples, label=f"aperture:{part}")],
+                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"aperture:{part}")],
                 duration_s=dur,
                 min_clearance_m=min_clear,
             )
@@ -996,9 +1009,10 @@ class TrajectoryPlanner:
                 else:
                     step_tasks.append(t)
             sr = self.solver.solve_ik(
-                q_iter, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=45, lock_relative_pair=lock_pair, restarts=0
+                q_iter, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=60, lock_relative_pair=lock_pair, restarts=0
             )
-            if not sr.converged:
+            tol_ok = sr.converged or (s < n_steps and sr.max_pos_err_m < 0.012 and sr.max_rot_err_rad < 0.06)
+            if not tol_ok:
                 raise PlanError("parallel_ik_failed", f"coupled parallel step failed at {s}/{n_steps} (err={sr.max_pos_err_m:.4f} m)")
             q_iter = sr.q_next
             any_torso = any_torso or sr.recruited_shared_torso
@@ -1006,8 +1020,9 @@ class TrajectoryPlanner:
 
         samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
         min_clear = self._check_path_collision(samples, q_obs)
+        any_soc = any(bool(sub.get("stop_on_contact", False)) for sub in sub_steps)
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, label="parallel")],
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=any_soc, label="parallel")],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_torso=any_torso,

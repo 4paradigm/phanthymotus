@@ -336,12 +336,11 @@ class MotionEngine:
     def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
         """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
 
-        Threshold basis:
-        - ``following_error_rad = 0.35`` (~20 deg): empirically calibrated on Kuavo 5-W #026
-          (0.25 rad false-tripped ``blocked_by_contact`` during free-space speed=0.9 arm motion
-          due to compliant WBC smoothing lag; 0.35 rad sits just above observed free-space lag).
-        - ``following_error_m = 0.02`` (20 mm, estimated conservative default) for prismatic
-          lifts/grippers (checked via URDF joint type ``act_types[i] == "prismatic"``).
+        Threshold basis (estimated conservative defaults; hard-contact stop latency not yet measured):
+        - ``following_error_rad = 0.35`` (~20 deg): estimated above Kuavo 5-W #026 free-space
+          WBC smoothing lag (where 0.25 rad false-tripped at speed=0.9).
+        - ``following_error_m = 0.02`` (20 mm) for prismatic lifts/grippers (checked via URDF
+          joint type ``act_types[i] == "prismatic"``).
         Enforced strictly without silent auto-widening.
         """
         for i in range(self.tree.dof):
@@ -462,7 +461,7 @@ class MotionEngine:
                                     self._seg_idx = len(self._traj.segments) - 1
                                 else:
                                     self._loop_count += 1
-                                    if self._loop_count < self._traj.repeat:
+                                    if self._traj.repeat == -1 or self._loop_count < self._traj.repeat:
                                         self._seg_idx = 0
                                     else:
                                         act_id = self._active_action_id
@@ -476,7 +475,7 @@ class MotionEngine:
                             if self._seg_idx < 0:
                                 self._reverse = False
                                 self._loop_count += 1
-                                if self._loop_count < self._traj.repeat:
+                                if self._traj.repeat == -1 or self._loop_count < self._traj.repeat:
                                     self._seg_idx = 0
                                 else:
                                     act_id = self._active_action_id
@@ -487,6 +486,8 @@ class MotionEngine:
                                         event_to_emit = ActiveActionEvent(act_id, "completed", {"ok": True})
 
             elif self._mode == "stream":
+                if joint_obs_stamp_ms is None:
+                    return None, None
                 if (now - self._stream_rx_mono) * 1000.0 > self.stream_watchdog_ms:
                     self._stream_tasks = []
                     self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
@@ -502,15 +503,17 @@ class MotionEngine:
                 # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe)
                 fk_next = self.tree.forward_kinematics(res.q_next, q_obs)
                 is_safe, _, _ = self.solver.collision.evaluate(fk_next)
+                # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
+                eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
                 if not res.feasible or not is_safe or not np.all(np.isfinite(res.q_next)):
                     self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
                     out_q = self._q_cmd.copy()
-                    out_obs_ms = self._stream_obs_stamp_ms
+                    out_obs_ms = eff_obs_ms
                 else:
                     self._qd_cmd = res.qd
                     self._q_cmd = res.q_next
                     out_q = self._q_cmd.copy()
-                    out_obs_ms = self._stream_obs_stamp_ms
+                    out_obs_ms = eff_obs_ms
 
         if event_to_emit is not None:
             self._emit(event_to_emit)
