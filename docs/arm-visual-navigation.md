@@ -77,7 +77,9 @@ driver: eef_grasp (独立末端抓取卡，屏蔽灵巧手 / 二指夹爪 / 吸�
 
 ## 四、标准抓取编排（一键 `pick` 与五步原语）
 
-- **一键抓取（推荐）**：将 `armnavi` 的 `control/grasp` 与 `eef_grasp` 的 `state/grasp` 互连（`motus.grasp/1`），直接调用 `armnavi.pick(target="bottle")` 即可自动完成 `approach → prepare_grasp → align_and_insert → grasp → retreat` 全流程，无需大模型逐拍微操。
+- **一键抓取与视觉放置（推荐）**：将 `armnavi` 的 `control/grasp` 与 `eef_grasp` 的 `state/grasp` 互连（`motus.grasp/1`）：
+  - `armnavi.pick(target="bottle")`：自动完成 `approach → prepare_grasp → align_and_insert → grasp → retreat(up)` 全流程，并在抓牢瞬间自动记录通用持物载荷 `HeldPayload`（物体中心相对 TCP 局部向量 `obj_in_tcp`、物体底面相对 TCP 悬垂高度 `bottom_offset_z = grasp_tcp_z - table_z`、水平包络尺寸与主轴）；
+  - `armnavi.place(target="plate", relation="on")`（支持 `on` / `into` / `left_of` / `right_of` / `front_of` / `table` + `offset_xyz`）：先多帧锁定目标 3D 位置与顶面高度 → 按持物载荷包络高空避障平移至落点正上方 → 保持持物竖直姿态垂直缓降 → 经 `control/grasp` 自动 `release` → 沿 `-Z_tcp` 轴向安全撤离（侧抓灵巧手水平后退、俯抓夹爪/吸盘竖直上抬），无需大模型手算坐标或混调 `ik.move_by`。
 - **分步原语（手动调试或无 `control/grasp` 连线时）**：
   1. `armnavi.approach(target="cup#white")`：3D 多帧确认目标 → 结合深度自动桌面检测与障碍物绕行先抬升至安全过渡高度 → 视觉伺服抵近到 `standoff_m` 预抓取位 → ACP 回调返回 `handoff`。
   2. `eef_grasp.prepare_grasp(handoff=...)`：末端执行器驱动张开或摆好预抓手型，并按具体手/夹爪几何返回 `align_and_insert` 推进与偏移参数。

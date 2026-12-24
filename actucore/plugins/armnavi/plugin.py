@@ -213,6 +213,13 @@ class ArmNaviPlugin:
         self._pick_handoff: dict | None = None
         self._pick_grasp_result: dict | None = None
         self._last_pick_acp_meta: dict | None = None
+        self._place_active: bool = False
+        self._place_stage: str = ""
+        self._place_opts: dict = {}
+        self._place_summary: dict | None = None
+        self._place_release_result: dict | None = None
+        self._last_place_acp_meta: dict | None = None
+        self._held_payload: policy_mod.HeldPayload | None = None
         self._pending_grasp_cmds: deque[dict] = deque(maxlen=8)
         self._grasp_events: dict[str, dict] = {}
         self._last_grasp_state: dict | None = None
@@ -273,6 +280,7 @@ class ArmNaviPlugin:
                 "自动识别桌面高度/桌沿与非目标障碍物，按末端执行器配置（eef_profile 的 TCP 偏移与接近模式）"
                 "实时求解无碰撞抵近位姿并输出 control/eef 到 ik 或 servo_eef；"
                 "直连 eef_grasp 的 control/grasp 与 state/grasp 后可用 pick 一键完成抵近→预张手→推进→抓握→抬升，"
+                "并用 place 一键将手中物体放到目标物体上面/容器内/旁边或桌面指定偏移位置后松手撤离；"
                 "也可分步调用 approach / align_and_insert / retreat。"
             ),
             "inputSchema": {
@@ -288,6 +296,7 @@ class ArmNaviPlugin:
                             "align_and_insert",
                             "retreat",
                             "pick",
+                            "place",
                             "stop_motion",
                             "set_profile",
                             "pause",
@@ -299,7 +308,7 @@ class ArmNaviPlugin:
                     "target": {
                         "type": "string",
                         "description": (
-                            "目标物体名称或 list_visible_objects 返回的 key（如 bottle#bright muted cyan，用于 approach / pick）"
+                            "目标物体名称或 list_visible_objects 返回的 key（如 bottle#bright muted cyan，用于 approach / pick / place）"
                         ),
                     },
                     "arm": {
@@ -381,6 +390,30 @@ class ArmNaviPlugin:
                         "default": "medium",
                         "description": "pick 透传给末端抓取卡的力度档位：gentle（轻柔）/ medium（适中）/ firm（紧握）",
                     },
+                    "relation": {
+                        "type": "string",
+                        "enum": list(policy_mod.PLACE_RELATIONS),
+                        "default": "on",
+                        "description": (
+                            "place 相对目标的放置关系：on（目标顶面，如盘子/书/盒子上面）| into（放进容器/篮子里）| "
+                            "left_of / right_of / front_of（目标旁边的桌面上）| table（直接放回桌面，可配合 offset_xyz 平移）"
+                        ),
+                    },
+                    "offset_xyz": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "可选：place 在基坐标系下的落点微调/平移 [dx, dy, dz]（米），如 relation='table', offset_xyz=[0, 0.2, 0] 表示左移 20 cm 放下",
+                    },
+                    "release_clearance_m": {
+                        "type": "number",
+                        "default": 0.015,
+                        "description": "place 释放前被抓物底面距支承面的缓冲高度（米，默认 0.015，防硬砸）",
+                    },
+                    "auto_release": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "place 到位后是否经 control/grasp 自动调用 eef_grasp.release 并沿 -Z_tcp 轴向撤离（默认 true；未连 state/grasp 时可设为 false 仅移动到放置位）",
+                    },
                     "control_interface": {"type": "object"},
                     "camera_info": {"type": "object"},
                     "eef_profile": {"type": "object"},
@@ -418,6 +451,15 @@ class ArmNaviPlugin:
                             "一次 ACP 回调返回完整结果，无需 decision_core 分步微操。"
                         ),
                     },
+                    "place": {
+                        "params": ["target", "relation", "offset_xyz", "arm", "retreat_m", "release_clearance_m", "auto_release"],
+                        "description": (
+                            "一键闭环视觉放置（通用支持灵巧手/夹爪/吸盘与不同尺寸/形状持物）："
+                            "先锁定目标物体 3D 位置与顶面高度 → 按抓取瞬间记录的持物中心/底面偏置高空避障平移到正上方 → "
+                            "垂直缓降到支承面 → 自动调用 release 松手 → 沿 -Z_tcp 轴向安全撤离。"
+                            "支持放到某物体上面（on）、容器内（into）、旁边（left_of/right_of/front_of）或相对桌面平移放下（table + offset_xyz）。"
+                        ),
+                    },
                     "set_profile": {
                         "params": ["profile"],
                         "description": "切换或更新当前末端执行器几何配置（preset 名或 motus.eef_profile/1 对象）",
@@ -428,7 +470,7 @@ class ArmNaviPlugin:
                     "info": {"params": [], "description": "查询当前运行状态、跟踪目标、深度桌面/障碍物、eef_profile 与降级告警"},
                 },
                 "x-completion": {
-                    "actions": ["approach", "align_and_insert", "retreat", "pick"],
+                    "actions": ["approach", "align_and_insert", "retreat", "pick", "place"],
                     "timeout": 180,
                 },
                 "x-hooks": {
@@ -533,6 +575,8 @@ class ArmNaviPlugin:
             return self._retreat(args or {})
         if action == "pick":
             return self._pick(args or {})
+        if action == "place":
+            return self._place(args or {})
         if action == "stop_motion":
             return self._stop_motion()
         if action == "set_profile":
@@ -1218,6 +1262,20 @@ class ArmNaviPlugin:
         self._pick_opts = {}
         self._pick_handoff = None
         self._pick_grasp_result = None
+        self._place_active = False
+        self._place_stage = ""
+        self._place_opts = {}
+        self._place_summary = None
+        self._place_release_result = None
+
+    @staticmethod
+    def _side_from_arm(arm: str) -> str:
+        low = str(arm or "").strip().lower()
+        if low.endswith("_l") or "left" in low:
+            return "left"
+        if low.endswith("_r") or "right" in low:
+            return "right"
+        return "auto"
 
     def pop_pending_grasp_command(self) -> dict | None:
         """Pop one queued `motus.grasp/1` command (used by ROS `_tick` and ROS-free tests)."""
@@ -1279,6 +1337,134 @@ class ArmNaviPlugin:
             "degraded": ap.get("degraded", []),
         }
 
+    def _place(self, args: dict) -> dict:
+        target = str(args.get("target") or "").strip()
+        relation = str(args.get("relation") or ("on" if target else "table")).strip().lower()
+        if relation not in policy_mod.PLACE_RELATIONS:
+            return self._error(
+                f"place relation 无效：{relation!r}（可选：{', '.join(policy_mod.PLACE_RELATIONS)}）"
+            )
+        if relation != "table" and not target:
+            return self._error(
+                f"place(relation={relation!r}) 需要指定目标物体 target（若只想相对当前桌面平移放下，请设 relation='table'）"
+            )
+
+        raw_off = args.get("offset_xyz")
+        if isinstance(raw_off, str) and raw_off.strip().startswith("["):
+            try:
+                raw_off = json.loads(raw_off)
+            except json.JSONDecodeError:
+                pass
+        if raw_off is None:
+            offset_xyz = (0.0, 0.0, 0.0)
+        elif isinstance(raw_off, (list, tuple)) and len(raw_off) == 3 and geom_mod.is_finite_seq(raw_off):
+            offset_xyz = (float(raw_off[0]), float(raw_off[1]), float(raw_off[2]))
+        else:
+            return self._error(f"offset_xyz 必须是 3 维有限数组 [dx, dy, dz]，收到 {raw_off!r}")
+
+        raw_clear = args.get("release_clearance_m")
+        if raw_clear is None:
+            release_clearance = 0.015
+        elif type(raw_clear) is bool:
+            return self._error(f"release_clearance_m 不接受布尔值，收到 {raw_clear!r}")
+        else:
+            try:
+                release_clearance = float(raw_clear)
+            except (TypeError, ValueError):
+                return self._error(f"release_clearance_m 必须为非负有限数值，收到 {raw_clear!r}")
+            if not math.isfinite(release_clearance) or not (0.0 <= release_clearance <= 0.10):
+                return self._error(f"release_clearance_m 必须在 [0.0, 0.10] 之间，收到 {raw_clear!r}")
+
+        raw_retreat = args.get("retreat_m")
+        retreat_m = None
+        if raw_retreat is not None:
+            if type(raw_retreat) is bool:
+                return self._error(f"retreat_m 不接受布尔值，收到 {raw_retreat!r}")
+            try:
+                retreat_m = float(raw_retreat)
+            except (TypeError, ValueError):
+                return self._error(f"retreat_m 必须为正数，收到 {raw_retreat!r}")
+            if not math.isfinite(retreat_m) or retreat_m <= 0.0:
+                return self._error(f"retreat_m 必须为正数，收到 {raw_retreat!r}")
+
+        raw_auto_rel = args.get("auto_release", True)
+        if not isinstance(raw_auto_rel, bool):
+            return self._error(f"auto_release 必须为布尔值，收到 {raw_auto_rel!r}")
+        auto_release = raw_auto_rel
+
+        with self._lock:
+            if not self._running:
+                return {"state": "idle", "message": "卡片未在运行，请先在画布上启动"}
+            if auto_release and not self._binding.get("grasp_state"):
+                return self._error(
+                    "一键 place(auto_release=true) 需要将 armnavi 的 control/grasp 与 eef_grasp 的 state/grasp 互联"
+                    "（若未连线，可传 auto_release=false 移动到放置位后再手动 release）"
+                )
+            held = self._held_payload
+            last_handoff = self._state.last_handoff
+            raw_arm = str(args.get("arm") or "").strip()
+            if raw_arm.lower() == "auto":
+                raw_arm = ""
+            arm = raw_arm or (held.arm if held and held.arm else "") or (last_handoff.arm if last_handoff else "")
+            eff_profile = (self._approach_profile_base or self._profile).for_arm(arm)
+            if held is None:
+                # Fallback when object was grasped manually or handed to the robot without `pick`
+                held = policy_mod.build_held_payload(
+                    grasp_tcp_pose=None,
+                    target_pos_base=None,
+                    handoff=last_handoff,
+                    table_z_m=self._last_scene.table.z_m if (self._last_scene and self._last_scene.table) else None,
+                    arm=arm,
+                )
+
+        self._cancel_active_acp("被新的 place 任务替代")
+        action_id = f"armnavi_{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._clear_pick_locked()
+            self._state_gen += 1
+            self._state = policy_mod.State(
+                mode=policy_mod.MODE_PLACE,
+                target=target,
+                arm=arm,
+                frame=self._expected_frame,
+                profile=eff_profile,
+                tracker=TargetTracker3D(policy_mod.tracker_config_from(self._config)),
+                place_relation=relation,
+                place_offset_xyz=offset_xyz,
+                place_release_clearance_m=release_clearance,
+                place_held_payload=held,
+                last_handoff=last_handoff,
+            )
+            self._place_active = True
+            self._place_stage = "place_move"
+            self._place_opts = {
+                "target": target,
+                "relation": relation,
+                "arm": arm,
+                "retreat_m": retreat_m,
+                "auto_release": auto_release,
+            }
+            self._paused = False
+            self._acp_action_id = action_id
+            self._acp_action_name = "place"
+
+        log.info(
+            "armnavi place: target=%r relation=%s arm=%r auto_release=%s held=%s",
+            target, relation, arm or "auto", auto_release, held.to_dict(),
+        )
+        return {
+            "state": "running",
+            "action": "place",
+            "stage": "place_move",
+            "action_id": action_id,
+            "target": target,
+            "relation": relation,
+            "arm": arm or "auto",
+            "auto_release": auto_release,
+            "held_payload": held.to_dict(),
+            "degraded": self._degradations(),
+        }
+
     def _stop_motion(self) -> dict:
         self._cancel_active_acp("收到 stop_motion 指令")
         with self._lock:
@@ -1321,6 +1507,7 @@ class ArmNaviPlugin:
             self._scene_estimator.reset()
             self._last_scene = None
             self._last_scene_depth_ms = 0
+            self._held_payload = None
             self._view_failed = False
         with self._obs_lock:
             self._objects = None
@@ -1538,6 +1725,8 @@ class ArmNaviPlugin:
                 "mode": self._state.mode,
                 "phase": self._state.phase,
                 "pick_stage": self._pick_stage if self._pick_active else "",
+                "place_stage": self._place_stage if self._place_active else "",
+                "held_payload": self._held_payload.to_dict() if self._held_payload is not None else None,
                 "target": self._state.target,
                 "arm": self._state.arm,
                 "frame": self._expected_frame,
@@ -2028,6 +2217,8 @@ class ArmNaviPlugin:
             arm_entries.extend(eef_poses.items())
         elif live_flange is not None:
             arm_entries.append((arm, live_flange))
+        with self._lock:
+            held_for_mask = self._held_payload
         for a_name, fpose in arm_entries:
             sh, _ = policy_mod.arm_reach_spec(self._config, a_name)
             p_sh = np.array(sh, dtype=np.float64)
@@ -2039,6 +2230,15 @@ class ArmNaviPlugin:
             R_tcp = geom_mod.quat_to_matrix(tcp_p[3:7])
             p_tip = p_tcp + R_tcp[:, 2] * max(0.12, a_prof.finger_length_m + 0.04)
             self_segs.append((p_fl, p_tip, hand_r))
+            # Mask out depth points belonging to any carried object in this arm's hand
+            # so `SceneEstimator` never mistakes the held box/bottle for an obstacle.
+            eff_held_arm = held_for_mask.arm or arm if held_for_mask is not None else ""
+            if held_for_mask is not None and (not eff_held_arm or eff_held_arm == a_name):
+                p_obj = p_tcp + R_tcp @ np.array(held_for_mask.obj_in_tcp, dtype=np.float64)
+                p_bot = p_obj - np.array([0.0, 0.0, max(0.02, held_for_mask.bottom_offset_z)], dtype=np.float64)
+                p_top = p_obj + np.array([0.0, 0.0, max(0.04, held_for_mask.height_m - held_for_mask.bottom_offset_z)], dtype=np.float64)
+                held_mask_r = max(0.06, 0.55 * max(held_for_mask.extents_xy)) + 0.03
+                self_segs.append((p_bot, p_top, held_mask_r))
 
         with self._lock:
             raw_tgt = (
@@ -2173,6 +2373,7 @@ class ArmNaviPlugin:
             arm = self._state.arm
             target = self._state.target
             mode = self._state.mode
+            place_stage = self._state.place_stage
 
         with self._obs_lock:
             live_flange = self._live_flange_pose_locked(arm, now_ms=ts_ms)
@@ -2184,7 +2385,9 @@ class ArmNaviPlugin:
         # retreat / blind-zone insert never report obs_stamp_ms == stamp_ms when
         # computed from aged EEF feedback.
         obs_ms = eef_ms if eef_ms > 0 else ts_ms
-        if mode in (policy_mod.MODE_APPROACH, policy_mod.MODE_ALIGN_INSERT):
+        if mode in (policy_mod.MODE_APPROACH, policy_mod.MODE_ALIGN_INSERT) or (
+            mode == policy_mod.MODE_PLACE and bool(target) and not place_stage
+        ):
             candidates_3d, vis_obs_ms, has_extr = self._build_candidates_3d(
                 target=target, live_flange=live_flange, now_ms=ts_ms
             )
@@ -2374,6 +2577,25 @@ class ArmNaviPlugin:
                     prev_arm = self._state.arm
                     prev_target = self._state.target
                     prev_target_base = self._state.last_target_base
+                    # Capture universal held-object geometry right at grasp completion
+                    # (TCP-to-object vector + bottom offset above pick tabletop) for `place`.
+                    grasp_tcp = (
+                        geom_mod.flange_to_tcp(live_flange, eff_prof.tcp_offset)
+                        if live_flange is not None
+                        else (prev_handoff.tcp_pose_base if prev_handoff is not None else None)
+                    )
+                    pick_tbl_z = (
+                        active_scene.table.z_m
+                        if (active_scene is not None and active_scene.table is not None)
+                        else None
+                    )
+                    self._held_payload = policy_mod.build_held_payload(
+                        grasp_tcp_pose=grasp_tcp,
+                        target_pos_base=prev_target_base or (prev_handoff.target_position_base if prev_handoff else None),
+                        handoff=prev_handoff,
+                        table_z_m=pick_tbl_z,
+                        arm=prev_arm,
+                    )
                     self._state = policy_mod.State(
                         mode=policy_mod.MODE_RETREAT,
                         target=prev_target,
@@ -2388,6 +2610,85 @@ class ArmNaviPlugin:
                     self._pick_stage = "retreat"
                     self._pick_req_id = ""
                     self._pick_req_payload = None
+            elif self._place_active and self._place_stage == "release":
+                req_id = self._pick_req_id
+                with self._obs_lock:
+                    ack = self._grasp_events.get(req_id)
+                elapsed = time.monotonic() - self._pick_req_sent_mono
+                if ack is None:
+                    if elapsed > _GRASP_OP_TIMEOUT_S:
+                        reason = f"place 在 release 阶段等待末端执行器反馈超时（>{_GRASP_OP_TIMEOUT_S:.0f}s）"
+                        self._state.failed_reason = reason
+                        self._state.phase = policy_mod.FAILED
+                        dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
+                        self._last_decision = dec
+                        completed_acp = (
+                            self._acp_action_id,
+                            self._acp_action_name,
+                            self._state.target,
+                            self._state.profile.name,
+                            self._state.arm,
+                        )
+                        self._acp_action_id = ""
+                        self._acp_action_name = ""
+                        self._clear_pick_locked()
+                        return None, dec, completed_acp
+                    now_m = time.monotonic()
+                    if self._pick_req_payload is not None and (now_m - self._pick_req_retry_mono) >= 1.0:
+                        self._pick_req_retry_mono = now_m
+                        self._pending_grasp_cmds.append(dict(self._pick_req_payload))
+                    dec = policy_mod.Decision(
+                        flange_pose=None,
+                        status=policy_mod.PLACING,
+                        reason=f"place 等待末端执行器完成 release（req={req_id}）",
+                    )
+                    self._last_decision = dec
+                    return None, dec, None
+
+                if ack.get("status") == "error":
+                    reason = f"末端执行器 release 失败：{ack.get('error') or 'unknown error'}"
+                    self._state.failed_reason = reason
+                    self._state.phase = policy_mod.FAILED
+                    dec = policy_mod.Decision(flange_pose=None, status=policy_mod.FAILED, reason=reason)
+                    self._last_decision = dec
+                    completed_acp = (
+                        self._acp_action_id,
+                        self._acp_action_name,
+                        self._state.target,
+                        self._state.profile.name,
+                        self._state.arm,
+                    )
+                    self._acp_action_id = ""
+                    self._acp_action_name = ""
+                    self._clear_pick_locked()
+                    return None, dec, completed_acp
+
+                # Release succeeded -> clear held payload and retract axially along `-Z_tcp`
+                # (slides side-grasp dexterous hand cleanly back off the object, and lifts
+                # top-down parallel gripper / suction cup straight up off the object).
+                self._place_release_result = dict(ack)
+                self._held_payload = None
+                retreat_base = self._approach_profile_base or self._profile
+                eff_prof = retreat_base.for_arm(self._state.arm)
+                ret_dist = self._place_opts.get("retreat_m") or min(eff_prof.retreat_m, 0.12)
+                prev_handoff = self._state.last_handoff
+                prev_arm = self._state.arm
+                prev_target = self._state.target
+                prev_target_base = self._state.last_target_base
+                self._state = policy_mod.State(
+                    mode=policy_mod.MODE_RETREAT,
+                    target=prev_target,
+                    arm=prev_arm,
+                    frame=self._expected_frame,
+                    profile=eff_prof,
+                    retreat_distance_m=float(ret_dist),
+                    retreat_direction="axial",
+                    last_target_base=prev_target_base,
+                    last_handoff=prev_handoff,
+                )
+                self._place_stage = "retreat"
+                self._pick_req_id = ""
+                self._pick_req_payload = None
 
             decision = policy_mod.step(
                 candidates_3d=candidates_3d,
@@ -2446,6 +2747,58 @@ class ArmNaviPlugin:
                     self._last_pick_acp_meta = {
                         "handoff": self._pick_handoff,
                         "grasp": dict(self._pick_grasp_result) if isinstance(self._pick_grasp_result, dict) else None,
+                        "held_payload": self._held_payload.to_dict() if self._held_payload is not None else None,
+                    }
+                    if self._acp_action_id:
+                        completed_acp = (
+                            self._acp_action_id,
+                            self._acp_action_name,
+                            self._state.target,
+                            self._state.profile.name,
+                            self._state.arm,
+                        )
+                        self._acp_action_id = ""
+                        self._acp_action_name = ""
+                    self._clear_pick_locked()
+            elif self._place_active and decision.status == policy_mod.ARRIVED:
+                if self._place_stage == "place_move":
+                    self._place_summary = decision.handoff
+                    if self._place_opts.get("auto_release", True):
+                        req_id = f"r_{uuid.uuid4().hex[:10]}"
+                        now_m = time.monotonic()
+                        self._place_stage = "release"
+                        self._pick_req_id = req_id
+                        self._pick_req_sent_mono = now_m
+                        self._pick_req_retry_mono = now_m
+                        req_payload = {
+                            "schema": GRASP_SCHEMA,
+                            "req_id": req_id,
+                            "op": "release",
+                            "side": self._side_from_arm(self._state.arm),
+                            "stamp_ms": ts_ms,
+                        }
+                        self._pick_req_payload = req_payload
+                        self._pending_grasp_cmds.append(dict(req_payload))
+                    else:
+                        self._last_place_acp_meta = {
+                            "place": self._place_summary,
+                            "release": None,
+                        }
+                        if self._acp_action_id:
+                            completed_acp = (
+                                self._acp_action_id,
+                                self._acp_action_name,
+                                self._state.target,
+                                self._state.profile.name,
+                                self._state.arm,
+                            )
+                            self._acp_action_id = ""
+                            self._acp_action_name = ""
+                        self._clear_pick_locked()
+                elif self._place_stage == "retreat":
+                    self._last_place_acp_meta = {
+                        "place": self._place_summary,
+                        "release": dict(self._place_release_result) if isinstance(self._place_release_result, dict) else None,
                     }
                     if self._acp_action_id:
                         completed_acp = (
@@ -2459,7 +2812,7 @@ class ArmNaviPlugin:
                         self._acp_action_name = ""
                     self._clear_pick_locked()
             elif decision.status in (policy_mod.ARRIVED, policy_mod.FAILED):
-                if self._pick_active and decision.status == policy_mod.FAILED:
+                if (self._pick_active or self._place_active) and decision.status == policy_mod.FAILED:
                     self._clear_pick_locked()
                 if self._acp_action_id:
                     completed_acp = (
@@ -2496,13 +2849,20 @@ class ArmNaviPlugin:
                 # background obstacles active in IK; only exempt spheres within the target
                 # grasp neighbourhood (or live TCP neighbourhood if target position is absent)
                 # so fingers can close/lift cleanly without blindly wiping all scene obstacles.
-                if self._state.mode in (policy_mod.MODE_ALIGN_INSERT, policy_mod.MODE_RETREAT):
+                if self._state.mode in (policy_mod.MODE_ALIGN_INSERT, policy_mod.MODE_RETREAT) or (
+                    self._state.mode == policy_mod.MODE_PLACE and self._state.place_stage == "descend"
+                ):
                     tgt_pt = self._state.last_target_base
                     if tgt_pt is None and live_flange is not None:
                         live_tcp_now = geom_mod.flange_to_tcp(live_flange, self._state.profile.tcp_offset)
                         tgt_pt = (float(live_tcp_now[0]), float(live_tcp_now[1]), float(live_tcp_now[2]))
                     if tgt_pt is not None:
-                        exempt_r = max(0.12, float(self._state.profile.envelope_radius_m) + 0.10)
+                        held_pad = (
+                            0.5 * max(self._state.place_held_payload.extents_xy)
+                            if (self._state.mode == policy_mod.MODE_PLACE and self._state.place_held_payload is not None)
+                            else 0.0
+                        )
+                        exempt_r = max(0.12, float(self._state.profile.envelope_radius_m) + 0.10, held_pad + 0.10)
                         kept_obs = []
                         for obs in wire_scene.get("obstacles") or ():
                             c = obs.get("center") or ()
@@ -2593,6 +2953,18 @@ class ArmNaviPlugin:
                     result["held"] = grasp_info.get("held")
                     result["grasp_status"] = grasp_info.get("grasp_status")
                     result["side"] = grasp_info.get("side")
+                if pick_meta.get("held_payload") is not None:
+                    result["held_payload"] = pick_meta["held_payload"]
+        elif action_name == "place":
+            with self._lock:
+                place_meta, self._last_place_acp_meta = self._last_place_acp_meta, None
+            if isinstance(place_meta, dict):
+                if place_meta.get("place") is not None:
+                    result["place"] = place_meta["place"]
+                rel_info = place_meta.get("release")
+                if isinstance(rel_info, dict):
+                    result["released"] = rel_info.get("status") == "done"
+                    result["side"] = rel_info.get("side")
         threading.Thread(
             target=self._post_acp, args=(action_id, status, result), daemon=True, name="armnavi_acp"
         ).start()

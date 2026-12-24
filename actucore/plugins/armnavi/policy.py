@@ -54,6 +54,7 @@ ACQUIRING = "acquiring"
 TRANSIT = "transit"
 APPROACHING = "approaching"
 INSERTING = "inserting"
+PLACING = "placing"
 RETREATING = "retreating"
 ARRIVED = "arrived"
 BLIND = "blind"
@@ -64,6 +65,9 @@ MODE_IDLE = ""
 MODE_APPROACH = "approach"
 MODE_ALIGN_INSERT = "align_and_insert"
 MODE_RETREAT = "retreat"
+MODE_PLACE = "place"
+
+PLACE_RELATIONS = ("on", "into", "left_of", "right_of", "front_of", "table")
 
 
 @dataclass
@@ -184,6 +188,121 @@ class HandoffSnapshot:
         return out
 
 
+@dataclass(frozen=True)
+class HeldPayload:
+    """Universal geometry of a held object captured at grasp time.
+
+    Works uniformly across dexterous hands, 2-finger grippers, and suction cups,
+    and across small pinched items, tall bottles, and wide boxes:
+    - `obj_in_tcp`: 3D vector from TCP origin to grasped object center in TCP frame.
+    - `bottom_offset_z`: vertical distance from TCP origin down to the object's
+      bottom support plane (`max(0.0, grasp_tcp_z - pick_table_z)`).
+    - `extents_xy`: horizontal (width, depth) footprint in metres.
+    """
+
+    target: str = ""
+    arm: str = ""
+    obj_in_tcp: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    bottom_offset_z: float = 0.05
+    extents_xy: tuple[float, float] = (0.06, 0.06)
+    height_m: float = 0.10
+    major_axis_xy: tuple[float, float] | None = None
+    elongation: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "target": self.target,
+            "arm": self.arm,
+            "obj_in_tcp": [round(float(v), 4) for v in self.obj_in_tcp],
+            "bottom_offset_z": round(float(self.bottom_offset_z), 4),
+            "extents_xy": [round(float(v), 4) for v in self.extents_xy],
+            "height_m": round(float(self.height_m), 4),
+            "elongation": round(float(self.elongation), 3),
+        }
+        if self.major_axis_xy is not None:
+            out["major_axis_xy"] = [round(float(v), 4) for v in self.major_axis_xy]
+        return out
+
+
+def build_held_payload(
+    *,
+    grasp_tcp_pose: tuple[float, ...] | None,
+    target_pos_base: tuple[float, float, float] | None,
+    handoff: HandoffSnapshot | None = None,
+    table_z_m: float | None = None,
+    arm: str = "",
+) -> HeldPayload:
+    """Capture universal `HeldPayload` geometry from live grasp state & handoff."""
+    target_name = handoff.target if handoff is not None else ""
+    resolved_arm = arm or (handoff.arm if handoff is not None else "")
+
+    obj_in_tcp = (0.0, 0.0, 0.0)
+    if grasp_tcp_pose is not None and target_pos_base is not None:
+        R_tcp = quat_to_matrix(grasp_tcp_pose[3:7])
+        diff = np.array(target_pos_base[:3], dtype=np.float64) - np.array(grasp_tcp_pose[:3], dtype=np.float64)
+        local = R_tcp.T @ diff
+        obj_in_tcp = tuple(float(max(-0.12, min(0.12, v))) for v in local)
+
+    geom = handoff.object_geometry if (handoff is not None and isinstance(handoff.object_geometry, dict)) else None
+    ext_xy = (0.06, 0.06)
+    height_m = 0.10
+    major_xy: tuple[float, float] | None = None
+    elongation = 1.0
+    if geom is not None:
+        ext3 = geom.get("extents_3d")
+        if isinstance(ext3, (list, tuple)) and len(ext3) >= 3 and is_finite_seq(ext3[:3]):
+            ext_xy = (
+                max(0.015, min(0.25, float(ext3[0]))),
+                max(0.015, min(0.25, float(ext3[1]))),
+            )
+            height_m = max(0.01, min(0.40, float(ext3[2])))
+        h_tbl = geom.get("height_above_table_m")
+        if not isinstance(h_tbl, bool) and isinstance(h_tbl, (int, float)) and math.isfinite(float(h_tbl)) and float(h_tbl) > 0.005:
+            height_m = max(0.01, min(0.40, float(h_tbl)))
+        raw_el = geom.get("elongation")
+        if not isinstance(raw_el, bool) and isinstance(raw_el, (int, float)) and math.isfinite(float(raw_el)):
+            elongation = max(1.0, float(raw_el))
+        maj = geom.get("major_axis_base")
+        if (
+            elongation >= 1.45
+            and isinstance(maj, (list, tuple))
+            and len(maj) >= 3
+            and is_finite_seq(maj[:3])
+        ):
+            maj_arr = np.array(maj[:3], dtype=np.float64)
+            if grasp_tcp_pose is not None:
+                R_tcp = quat_to_matrix(grasp_tcp_pose[3:7])
+                maj_local = R_tcp.T @ maj_arr
+                mn = float(np.linalg.norm(maj_local))
+                if mn > 1e-4:
+                    major_xy = (float(maj_local[0] / mn), float(maj_local[1] / mn))
+            else:
+                hx, hy = float(maj_arr[0]), float(maj_arr[1])
+                hn = math.hypot(hx, hy)
+                if hn > 1e-4:
+                    major_xy = (hx / hn, hy / hn)
+    elif handoff is not None and handoff.target_extent_m is not None:
+        w = max(0.015, min(0.25, float(handoff.target_extent_m[0])))
+        ext_xy = (w, w)
+        height_m = max(0.01, min(0.40, float(handoff.target_extent_m[1])))
+
+    if grasp_tcp_pose is not None and table_z_m is not None and math.isfinite(float(table_z_m)):
+        bottom_off = max(0.0, min(0.25, float(grasp_tcp_pose[2]) - float(table_z_m)))
+    else:
+        bottom_off = max(0.01, min(0.25, 0.5 * height_m))
+
+    return HeldPayload(
+        target=target_name,
+        arm=resolved_arm,
+        obj_in_tcp=obj_in_tcp,
+        bottom_offset_z=bottom_off,
+        extents_xy=ext_xy,
+        height_m=height_m,
+        major_axis_xy=major_xy,
+        elongation=elongation,
+    )
+
+
 @dataclass
 class State:
     """Mutable per-action state owned by the card and passed into `step()`."""
@@ -215,6 +334,15 @@ class State:
     refine_visual: bool = True
     retreat_distance_m: float = 0.0
     retreat_direction: str = "up"
+
+    # Placement goal & state (`MODE_PLACE`)
+    place_relation: str = "on"
+    place_offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    place_release_clearance_m: float = 0.015
+    place_held_payload: HeldPayload | None = None
+    place_stage: str = ""  # "" (acquiring) -> "hover" -> "descend"
+    place_hover_tcp: tuple[float, ...] | None = None
+    place_summary: dict[str, Any] | None = None
 
     # Timers & progress monitors
     acquiring_for_s: float = 0.0
@@ -617,12 +745,17 @@ def _plan_obstacle_bypass(
     profile: EEFProfile,
     config: Config,
     arm: str,
+    clearance_r_override: float | None = None,
 ) -> tuple[tuple[tuple[float, ...], ...], str]:
     """Synthesize a safe 1- or 2-corner detour polyline (over-top or lateral) around `blocking`."""
     p0 = np.array(live_tcp[:3], dtype=np.float64)
     p1 = np.array(goal_tcp[:3], dtype=np.float64)
     oc = np.array(blocking.center, dtype=np.float64)
-    clearance_r = _hand_clearance_radius(profile, config)
+    clearance_r = (
+        float(clearance_r_override)
+        if clearance_r_override is not None
+        else _hand_clearance_radius(profile, config)
+    )
     min_clear = blocking.radius_m + clearance_r
     # Apex of a single-waypoint triangle must sit > sqrt(2) * min_clear from the sphere center
     # so the diagonal chords `p0 -> wp` and `wp -> p1` do not clip the sphere's shoulders.
@@ -1299,7 +1432,9 @@ def _drive_toward_goal(
 ) -> Decision:
     # Convert goal TCP -> flange and verify safety BEFORE moving a millimetre.
     goal_flange = tcp_to_flange(goal_tcp, state.profile.tcp_offset)
-    is_contact = state.mode == MODE_ALIGN_INSERT
+    is_contact = state.mode == MODE_ALIGN_INSERT or (
+        state.mode == MODE_PLACE and state.place_stage == "descend"
+    )
     violation = _check_pose_safety(
         goal_tcp,
         goal_flange,
@@ -1509,6 +1644,210 @@ def _adjust_upright_target_pos(
     return target_pos
 
 
+def compute_place_poses(
+    live_tcp: tuple[float, ...],
+    *,
+    held: HeldPayload,
+    relation: str,
+    offset_xyz: tuple[float, float, float],
+    release_clearance_m: float,
+    profile: EEFProfile,
+    config: Config,
+    arm: str = "",
+    scene: SceneSnapshot | None = None,
+    dest_pos: tuple[float, float, float] | np.ndarray | None = None,
+    dest_extent_2d: tuple[float, float] | None = None,
+    dest_geom_3d: ObjectGeometry3D | None = None,
+) -> tuple[tuple[float, ...] | None, tuple[float, ...] | None, dict[str, Any] | None, str]:
+    """Compute safe `(hover_tcp, release_tcp, summary, error)` for `MODE_PLACE`.
+
+    Generalizes across dexterous hands, parallel grippers, and suction cups by
+    solving for the held object's center (`obj_in_tcp`) and bottom support plane
+    (`bottom_offset_z`) rather than assuming the object sits at TCP origin.
+    """
+    rel = str(relation or "on").strip().lower()
+    if rel not in PLACE_RELATIONS:
+        return None, None, None, f"不支持的 place relation={relation!r}（可选：{', '.join(PLACE_RELATIONS)}）"
+
+    table_z: float | None = None
+    if scene is not None and scene.table is not None:
+        table_z = float(scene.table.z_m)
+    elif not config.table_z_floor_unconfigured:
+        table_z = float(config.min_table_z_m)
+
+    if dest_pos is None and rel != "table":
+        return None, None, None, f"relation={rel!r} 需要目标物体坐标"
+    if table_z is None and rel in ("table", "left_of", "right_of", "front_of"):
+        return None, None, None, "缺少桌面高度信息（深度桌面未就绪且未配置 min_table_z_m），拒绝放置"
+
+    R_live = quat_to_matrix(live_tcp[3:7])
+    live_obj = np.array(live_tcp[:3], dtype=np.float64) + R_live @ np.array(held.obj_in_tcp, dtype=np.float64)
+    held_w, held_d = float(held.extents_xy[0]), float(held.extents_xy[1])
+    held_rad = max(0.5 * max(held_w, held_d), float(profile.envelope_radius_m))
+
+    dest_dx, dest_dy, dest_h, dest_top_z = 0.08, 0.08, 0.04, (table_z or float(live_tcp[2]))
+    if dest_pos is not None:
+        dp = np.asarray(dest_pos, dtype=np.float64)
+        if dest_geom_3d is not None:
+            dest_dx = max(0.02, float(dest_geom_3d.extents_3d[0]))
+            dest_dy = max(0.02, float(dest_geom_3d.extents_3d[1]))
+            dest_h = max(
+                0.005,
+                float(
+                    dest_geom_3d.height_above_table_m
+                    if dest_geom_3d.height_above_table_m is not None
+                    else dest_geom_3d.extents_3d[2]
+                ),
+            )
+            if table_z is not None and dest_geom_3d.height_above_table_m is not None:
+                dest_top_z = table_z + float(dest_geom_3d.height_above_table_m)
+            else:
+                dest_top_z = max(float(dp[2]) + 0.45 * dest_h, (table_z + 0.005) if table_z is not None else float(dp[2]))
+        elif dest_extent_2d is not None:
+            w2 = max(0.02, float(dest_extent_2d[0]))
+            dest_dx = dest_dy = w2
+            dest_h = max(0.005, float(dest_extent_2d[1]))
+            dest_top_z = max(float(dp[2]) + 0.45 * dest_h, (table_z + 0.005) if table_z is not None else float(dp[2]))
+        else:
+            dest_top_z = max(float(dp[2]) + 0.02, (table_z + 0.005) if table_z is not None else float(dp[2]))
+
+        if rel in ("on", "into") and min(held_w, held_d) > max(dest_dx, dest_dy) + 0.04:
+            return (
+                None,
+                None,
+                None,
+                f"目标放置面过小（目标宽 {max(dest_dx, dest_dy) * 100:.1f} cm < "
+                f"持物底宽 {min(held_w, held_d) * 100:.1f} cm），拒绝放置",
+            )
+
+    if rel == "table" and dest_pos is None:
+        land_x = float(live_obj[0])
+        land_y = float(live_obj[1])
+        support_z = float(table_z)  # type: ignore[arg-type]
+    elif rel == "table" and dest_pos is not None:
+        dp = np.asarray(dest_pos, dtype=np.float64)
+        land_x = float(dp[0])
+        land_y = float(dp[1])
+        support_z = float(table_z)  # type: ignore[arg-type]
+    elif rel == "on":
+        dp = np.asarray(dest_pos, dtype=np.float64)
+        land_x = float(dp[0])
+        land_y = float(dp[1])
+        support_z = float(dest_top_z)
+    elif rel == "into":
+        dp = np.asarray(dest_pos, dtype=np.float64)
+        land_x = float(dp[0])
+        land_y = float(dp[1])
+        # Lower gently inside wide containers; release right at rim for narrow ones
+        # so fingers/jaws never smash into container walls.
+        inner_span = min(dest_dx, dest_dy)
+        if inner_span >= 2.0 * held_rad + 0.03 and dest_h >= 0.05:
+            support_z = float(dest_top_z) - min(0.035, 0.35 * dest_h)
+        else:
+            support_z = float(dest_top_z)
+    else:
+        dp = np.asarray(dest_pos, dtype=np.float64)
+        shift_x = 0.5 * dest_dx + held_rad + 0.04
+        shift_y = 0.5 * dest_dy + held_rad + 0.04
+        if rel == "left_of":
+            land_x, land_y = float(dp[0]), float(dp[1]) + shift_y
+        elif rel == "right_of":
+            land_x, land_y = float(dp[0]), float(dp[1]) - shift_y
+        else:  # front_of (-X towards robot)
+            land_x, land_y = float(dp[0]) - shift_x, float(dp[1])
+        support_z = float(table_z)  # type: ignore[arg-type]
+
+    land_x += float(offset_xyz[0])
+    land_y += float(offset_xyz[1])
+    support_z += float(offset_xyz[2])
+
+    # Preserve upright held orientation; for elongated boxes placed on/into elongated
+    # trays, apply a bounded horizontal yaw alignment (<= 40 deg) to match major axes.
+    R_place = R_live
+    if (
+        rel in ("on", "into")
+        and held.elongation >= 1.45
+        and held.major_axis_xy is not None
+        and dest_geom_3d is not None
+        and dest_geom_3d.elongation >= 1.45
+        and dest_geom_3d.verticality < 0.45
+    ):
+        dhx, dhy = float(dest_geom_3d.major_axis_base[0]), float(dest_geom_3d.major_axis_base[1])
+        # Project held major axis from TCP frame (or base XY fallback) into world XY
+        held_world = R_live @ np.array([held.major_axis_xy[0], held.major_axis_xy[1], 0.0], dtype=np.float64)
+        hhx, hhy = float(held_world[0]), float(held_world[1])
+        if math.hypot(hhx, hhy) < 1e-4:
+            hhx, hhy = float(held.major_axis_xy[0]), float(held.major_axis_xy[1])
+        if math.hypot(dhx, dhy) > 1e-4 and math.hypot(hhx, hhy) > 1e-4:
+            ang_held = math.atan2(hhy, hhx)
+            ang_dest = math.atan2(dhy, dhx)
+            dyaw = (ang_dest - ang_held + math.pi / 2.0) % math.pi - math.pi / 2.0
+            dyaw = max(-math.radians(40.0), min(math.radians(40.0), dyaw))
+            if abs(dyaw) > math.radians(5.0):
+                R_place = axis_angle_to_matrix(np.array([0.0, 0.0, 1.0], dtype=np.float64), dyaw) @ R_live
+
+    place_quat = matrix_to_quat(R_place)
+    obj_world_off = R_place @ np.array(held.obj_in_tcp, dtype=np.float64)
+    tcp_x = land_x - float(obj_world_off[0])
+    tcp_y = land_y - float(obj_world_off[1])
+    clear_m = max(0.0, min(0.10, float(release_clearance_m)))
+    tcp_z = support_z + float(held.bottom_offset_z) + clear_m
+
+    # Ensure hand TCP and protruding fingertips respect the tabletop safety margin
+    # (contact-zone 5 mm floor + 0.65x closed-finger overhang, matching `align_and_insert`).
+    probe_tcp = (tcp_x, tcp_y, tcp_z, *place_quat)
+    overhang_z = max(0.0, tcp_z - _min_clearance_z(probe_tcp, profile, finger_scale=0.65))
+    eff_margin = min(config.table_margin_m, 0.005)
+    floor_z = (
+        (float(table_z) + eff_margin + overhang_z)
+        if table_z is not None
+        else (float(config.min_table_z_m) + overhang_z)
+    )
+    tcp_z = max(tcp_z, floor_z)
+
+    release_tcp = (tcp_x, tcp_y, tcp_z, *place_quat)
+    release_flange = tcp_to_flange(release_tcp, profile.tcp_offset)
+    rel_err = _check_pose_safety(
+        release_tcp,
+        release_flange,
+        profile,
+        config,
+        arm=arm,
+        scene=scene,
+        check_obstacles=False,
+        contact_zone=True,
+    )
+    if rel_err:
+        return None, None, None, f"放置落点不可达或不安全：{rel_err}"
+
+    # Hover point directly above release point (clears tabletop / container rim before descending).
+    flange_above_tcp = max(0.0, release_flange[2] - release_tcp[2])
+    max_safe_tcp_z = config.workspace_upper[2] - flange_above_tcp - 0.03
+    hover_clear = 0.10 if rel == "into" else 0.08
+    hover_tcp: tuple[float, ...] | None = None
+    for cand_clear in (hover_clear, 0.06, 0.04, 0.02, 0.0):
+        cand_z = min(max_safe_tcp_z, max(float(live_tcp[2]) if cand_clear == hover_clear else tcp_z + cand_clear, tcp_z + cand_clear))
+        cand_z = max(cand_z, tcp_z)
+        cand_tcp = (tcp_x, tcp_y, cand_z, *place_quat)
+        cand_fl = tcp_to_flange(cand_tcp, profile.tcp_offset)
+        if not _check_pose_safety(
+            cand_tcp, cand_fl, profile, config, arm=arm, scene=scene, check_obstacles=False
+        ):
+            hover_tcp = cand_tcp
+            break
+    if hover_tcp is None:
+        hover_tcp = release_tcp
+
+    summary = {
+        "relation": rel,
+        "landing_object_base": [round(land_x, 4), round(land_y, 4), round(support_z, 4)],
+        "hover_tcp_base": [round(float(v), 4) for v in hover_tcp[:3]],
+        "release_tcp_base": [round(float(v), 4) for v in release_tcp[:3]],
+        "held_payload": held.to_dict(),
+    }
+    return hover_tcp, release_tcp, summary, ""
+
+
 def step(
     *,
     candidates_3d: list[Observation3D] | None,
@@ -1639,6 +1978,243 @@ def step(
             scene=scene,
             check_obstacles=False,
         )
+
+    # ── Mode 2b: PLACE (lock destination -> hover transit -> vertical descend) ──
+    if state.mode == MODE_PLACE:
+        if config.table_z_floor_unconfigured:
+            if not config.auto_table_avoidance:
+                state.failed_reason = (
+                    "上身/非地面坐标系未配置桌面高度 min_table_z_m，且已关闭深度自动桌面检测，"
+                    "无防撞桌保护，拒绝执行放置"
+                )
+                state.phase = FAILED
+                return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+            if scene is None or scene.table is None:
+                state.acquiring_for_s += dt
+                if state.acquiring_for_s >= config.acquire_timeout_s:
+                    state.failed_reason = (
+                        f"上身/非地面坐标系未配置 min_table_z_m，且在 {config.acquire_timeout_s:g} s 内"
+                        "未能通过深度图检测到有效桌面平面，拒绝放置"
+                    )
+                    state.phase = FAILED
+                    return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+                return Decision(
+                    flange_pose=None,
+                    status=BLIND,
+                    reason="未配置固定桌面高度且深度图尚未检测到有效桌面平面，静默等待桌面估计",
+                )
+
+        held = state.place_held_payload or HeldPayload(arm=state.arm)
+
+        # Stage 0: Lock destination 3D coordinates BEFORE moving the arm over it
+        # (so arm/held-object self-occlusion during transit never blinds placement).
+        if not state.place_stage:
+            dest_pos: tuple[float, float, float] | None = None
+            dest_ext: tuple[float, float] | None = None
+            dest_geom: ObjectGeometry3D | None = None
+            needs_visual = bool(state.target) or state.place_relation != "table"
+            if needs_visual:
+                if not has_extrinsics:
+                    state.failed_reason = "缺少有效的相机手眼外参，拒绝按视觉目标放置"
+                    state.phase = FAILED
+                    return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+                if candidates_3d is None:
+                    return Decision(
+                        flange_pose=None,
+                        status=BLIND,
+                        reason="视觉检测或深度观测过期/缺失，静默等待确认放置目标",
+                    )
+                state.tracker.update(candidates_3d, dt)
+                if not state.tracker.is_live_confirmed or state.tracker.position is None:
+                    state.acquiring_for_s += dt
+                    if state.acquiring_for_s >= config.acquire_timeout_s:
+                        state.failed_reason = (
+                            f"在 {config.acquire_timeout_s:g} s 内未能稳定确认放置目标 {state.target!r} 的 3D 位置"
+                        )
+                        state.phase = FAILED
+                        return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+                    state.phase = ACQUIRING
+                    return Decision(
+                        flange_pose=None,
+                        status=ACQUIRING,
+                        reason=f"正在多帧确认放置目标 {state.target!r}（{state.tracker.state}）",
+                    )
+                pos_arr = state.tracker.position
+                dest_pos = (float(pos_arr[0]), float(pos_arr[1]), float(pos_arr[2]))
+                dest_ext = state.tracker.extent_m
+                dest_geom = state.tracker.geometry_3d
+
+            hover_tcp, release_tcp, summary, err = compute_place_poses(
+                live_tcp,
+                held=held,
+                relation=state.place_relation,
+                offset_xyz=state.place_offset_xyz,
+                release_clearance_m=state.place_release_clearance_m,
+                profile=state.profile,
+                config=config,
+                arm=state.arm,
+                scene=scene,
+                dest_pos=dest_pos,
+                dest_extent_2d=dest_ext,
+                dest_geom_3d=dest_geom,
+            )
+            if err or hover_tcp is None or release_tcp is None:
+                state.failed_reason = err or "无法计算安全放置位姿"
+                state.phase = FAILED
+                return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
+
+            state.place_hover_tcp = hover_tcp
+            state.goal_tcp_pose = release_tcp
+            state.place_summary = summary
+            land = (summary or {}).get("landing_object_base")
+            if isinstance(land, list) and len(land) == 3:
+                # Represent the landed object's 3D center (strictly >= 5 cm above support_z)
+                # so SceneEstimator._detect_table's `pts_z <= target_z - 2.5 cm` filter never
+                # discards the supporting tabletop itself when placing on/beside a table!
+                center_z = float(land[2]) + max(0.05, 0.5 * float(held.height_m))
+                state.last_target_base = (float(land[0]), float(land[1]), center_z)
+            state.last_approach_tcp = release_tcp
+            state.place_stage = "hover"
+            state.settled_for_s = 0.0
+            state.stuck_for_s = 0.0
+            state.stuck_anchor_pose = None
+
+        assert state.place_hover_tcp is not None and state.goal_tcp_pose is not None
+
+        # Stage 1: Hover transit — first lift vertically if below hover Z so the dangling
+        # held object clears tabletop clutter, then translate horizontally (with obstacle bypass).
+        if state.place_stage == "hover":
+            hover_tcp = state.place_hover_tcp
+            horiz_dist = math.hypot(hover_tcp[0] - live_tcp[0], hover_tcp[1] - live_tcp[1])
+            hover_dist, hover_rot = pose_distance(live_tcp, hover_tcp)
+            rot_ready = (state.profile.orientation_mode == "position_only") or (
+                hover_rot <= max(0.15, config.rot_tolerance_rad * 2.0)
+            )
+            if hover_dist <= max(0.025, config.pos_tolerance_m * 1.5) and rot_ready:
+                state.place_stage = "descend"
+                state.bypass_waypoints = ()
+                state.bypass_tcp = None
+                state.bypass_reason = ""
+                state.settled_for_s = 0.0
+                state.stuck_for_s = 0.0
+                state.stuck_anchor_pose = None
+            else:
+                if live_tcp[2] < hover_tcp[2] - 0.03 and horiz_dist > 0.05:
+                    lift_goal = (live_tcp[0], live_tcp[1], hover_tcp[2], *live_tcp[3:7])
+                    return _drive_toward_goal(
+                        state=state,
+                        live_tcp=live_tcp,
+                        goal_tcp=lift_goal,
+                        status=TRANSIT,
+                        reason=f"持物先垂直抬升至安全平移高度 z={hover_tcp[2]:.2f} m",
+                        max_linear_speed=config.max_linear_speed_m_s,
+                        config=config,
+                        dt=dt,
+                        allow_arrival=False,
+                        target_pos_base=state.last_target_base,
+                        scene=scene,
+                        check_obstacles=False,
+                    )
+                # Active 1/2-corner obstacle bypass expanded by carried payload footprint
+                if config.obstacle_avoidance and scene is not None and scene.obstacles:
+                    p_live = np.array(live_tcp[:3], dtype=np.float64)
+                    p_goal = np.array(hover_tcp[:3], dtype=np.float64)
+                    carried_r = max(
+                        _hand_clearance_radius(state.profile, config),
+                        0.5 * max(held.extents_xy) + config.obstacle_margin_m,
+                    )
+                    blocking = _segment_blocking_obstacle(p_live, p_goal, scene, carried_r)
+                    if state.bypass_waypoints:
+                        if blocking is None:
+                            state.bypass_waypoints = ()
+                            state.bypass_tcp = None
+                            state.bypass_reason = ""
+                        else:
+                            while state.bypass_waypoints:
+                                p_bp = np.array(state.bypass_waypoints[0][:3], dtype=np.float64)
+                                if float(np.linalg.norm(p_live - p_bp)) <= 0.055:
+                                    state.bypass_waypoints = state.bypass_waypoints[1:]
+                                else:
+                                    break
+                            state.bypass_tcp = state.bypass_waypoints[0] if state.bypass_waypoints else None
+                            if state.bypass_tcp is not None:
+                                return _drive_toward_goal(
+                                    state=state,
+                                    live_tcp=live_tcp,
+                                    goal_tcp=state.bypass_tcp,
+                                    status=TRANSIT,
+                                    reason=state.bypass_reason or "持物绕行环境障碍物中",
+                                    max_linear_speed=config.max_linear_speed_m_s,
+                                    config=config,
+                                    dt=dt,
+                                    allow_arrival=False,
+                                    target_pos_base=state.last_target_base,
+                                    scene=scene,
+                                    check_obstacles=True,
+                                )
+                            state.bypass_reason = ""
+                    if blocking is not None and float(np.linalg.norm(p_live - p_goal)) > 0.06:
+                        wp_chain, wp_reason = _plan_obstacle_bypass(
+                            live_tcp=live_tcp,
+                            goal_tcp=hover_tcp,
+                            blocking=blocking,
+                            scene=scene,
+                            profile=state.profile,
+                            config=config,
+                            arm=state.arm,
+                            clearance_r_override=carried_r,
+                        )
+                        if wp_chain:
+                            state.bypass_waypoints = wp_chain
+                            state.bypass_tcp = wp_chain[0]
+                            state.bypass_reason = wp_reason
+                            return _drive_toward_goal(
+                                state=state,
+                                live_tcp=live_tcp,
+                                goal_tcp=wp_chain[0],
+                                status=TRANSIT,
+                                reason=wp_reason,
+                                max_linear_speed=config.max_linear_speed_m_s,
+                                config=config,
+                                dt=dt,
+                                allow_arrival=False,
+                                target_pos_base=state.last_target_base,
+                                scene=scene,
+                                check_obstacles=True,
+                            )
+                return _drive_toward_goal(
+                    state=state,
+                    live_tcp=live_tcp,
+                    goal_tcp=hover_tcp,
+                    status=TRANSIT,
+                    reason=f"持物平移至落点正上方悬停位 ({hover_tcp[0]:.2f}, {hover_tcp[1]:.2f}, {hover_tcp[2]:.2f})",
+                    max_linear_speed=config.max_linear_speed_m_s,
+                    config=config,
+                    dt=dt,
+                    allow_arrival=False,
+                    target_pos_base=state.last_target_base,
+                    scene=scene,
+                    check_obstacles=True,
+                )
+
+        # Stage 2: Smooth vertical descent onto target support surface
+        dec = _drive_toward_goal(
+            state=state,
+            live_tcp=live_tcp,
+            goal_tcp=state.goal_tcp_pose,
+            status=PLACING,
+            reason=f"垂直缓降至放置位（relation={state.place_relation}）",
+            max_linear_speed=config.insert_speed_m_s,
+            config=config,
+            dt=dt,
+            allow_arrival=True,
+            target_pos_base=state.last_target_base,
+            scene=scene,
+            check_obstacles=False,
+        )
+        if dec.status == ARRIVED and state.place_summary is not None:
+            dec.handoff = dict(state.place_summary)
+        return dec
 
     # ── Mode 3: APPROACH (visual 3D tracking -> safe transit -> TCP standoff pre-grasp) ──
     if not has_extrinsics:

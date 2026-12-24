@@ -97,9 +97,9 @@ def test_armnavi_schema_and_config_yaml_defaults_match():
     assert tool["name"] == "armnavi"
     assert tool["type"] == "processor"
     actions = tool["inputSchema"]["properties"]["action"]["enum"]
-    for req in ("start", "stop", "info", "config", "approach", "align_and_insert", "retreat", "set_profile"):
+    for req in ("start", "stop", "info", "config", "approach", "align_and_insert", "retreat", "pick", "place", "set_profile"):
         assert req in actions
-    assert tool["inputSchema"]["x-completion"]["actions"] == ["approach", "align_and_insert", "retreat", "pick"]
+    assert tool["inputSchema"]["x-completion"]["actions"] == ["approach", "align_and_insert", "retreat", "pick", "place"]
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
     assert tool["topic_out"][0]["format"] == "control/eef"
     assert tool["topic_out"][1]["format"] == "image/jpeg"

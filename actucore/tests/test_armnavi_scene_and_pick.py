@@ -706,3 +706,487 @@ def test_lateral_mode_and_multi_candidate_approach_selection():
     msg = policy_mod._check_stuck(st, live_tcp, cfg, cfg.stuck_timeout_s + 0.1, pos_err=0.043, rot_err=0.10, goal_flange=goal_flange)
     assert "43.0 mm" in msg
     assert "目标法兰" in msg
+
+
+def test_compute_place_poses_generalizes_across_end_effectors_and_shapes():
+    """`compute_place_poses` generalizes across dexterous hand pinch, parallel gripper,
+    suction cup, boxy/elongated objects, `on`/`into`/`left_of`/`table`, and footprint rejection."""
+    from plugins.armnavi import geometry as geom_mod
+    from plugins.armnavi.depth import ObjectGeometry3D
+
+    cfg = policy_mod.Config(
+        min_table_z_m=-0.70,
+        workspace_lower=(-0.5, -0.8, -0.75),
+        workspace_upper=(0.9, 0.8, 0.75),
+        shoulder_origin=(0.0, 0.145, -0.02),
+        max_reach_m=0.80,
+        auto_table_avoidance=True,
+    )
+    table = scene_mod.TableSurface(
+        z_m=-0.45, front_x_m=0.25, back_x_m=0.95, min_y_m=-0.5, max_y_m=0.5, inliers=500, confidence=1.0
+    )
+    scene = scene_mod.SceneSnapshot(frame="torso_link", table=table, obstacles=())
+
+    # 1. Dexterous hand (`side`, +Z_tcp = +X_base) holding a pinched pen 4.5 cm ahead of TCP
+    dex_prof = prof_mod.PRESETS["dexterous_hand"]
+    q_side = geom_mod.build_approach_rotation(np.array([1.0, 0.0, 0.0]))
+    live_tcp_side = (0.35, 0.20, -0.25, *q_side)
+    pen_held = policy_mod.HeldPayload(
+        target="pen",
+        arm="arm_l",
+        obj_in_tcp=(0.0, 0.0, 0.045),
+        bottom_offset_z=0.02,
+        extents_xy=(0.02, 0.14),
+        height_m=0.02,
+    )
+    plate_geom = ObjectGeometry3D(
+        major_axis_base=(1.0, 0.0, 0.0),
+        verticality=0.05,
+        elongation=1.1,
+        extents_3d=(0.18, 0.18, 0.03),
+        height_above_table_m=0.03,
+        point_count=120,
+    )
+    hover, rel, summary, err = policy_mod.compute_place_poses(
+        live_tcp_side,
+        held=pen_held,
+        relation="on",
+        offset_xyz=(0.0, 0.0, 0.0),
+        release_clearance_m=0.015,
+        profile=dex_prof,
+        config=cfg,
+        arm="arm_l",
+        scene=scene,
+        dest_pos=(0.50, 0.10, -0.435),
+        dest_geom_3d=plate_geom,
+    )
+    assert err == "" and hover is not None and rel is not None and summary is not None
+    # TCP X must stop 4.5 cm BEHIND plate center so the pinched fingertips land at x=0.50!
+    assert rel[0] == pytest.approx(0.50 - 0.045, abs=1e-3)
+    assert rel[1] == pytest.approx(0.10, abs=1e-3)
+    # Release TCP Z = plate_top_z (-0.42) + pen bottom_offset (0.02) + clearance (0.015) = -0.385
+    assert rel[2] == pytest.approx(-0.42 + 0.02 + 0.015, abs=1e-3)
+    assert hover[2] >= rel[2] + 0.06
+
+    # 2. Parallel gripper (`top_down`, +Z_tcp = -Z_base) placing wide box `left_of` mug
+    grip_prof = prof_mod.PRESETS["parallel_gripper"]
+    q_top = geom_mod.build_approach_rotation(np.array([0.0, 0.0, -1.0]))
+    live_tcp_top = (0.40, 0.10, -0.20, *q_top)
+    box_held = policy_mod.HeldPayload(
+        target="box",
+        obj_in_tcp=(0.0, 0.0, 0.04),
+        bottom_offset_z=0.08,
+        extents_xy=(0.10, 0.10),
+        height_m=0.08,
+    )
+    mug_geom = ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=0.95,
+        elongation=1.5,
+        extents_3d=(0.08, 0.08, 0.10),
+        height_above_table_m=0.10,
+        point_count=80,
+    )
+    _, rel_left, _, err_left = policy_mod.compute_place_poses(
+        live_tcp_top,
+        held=box_held,
+        relation="left_of",
+        offset_xyz=(0.0, 0.0, 0.0),
+        release_clearance_m=0.015,
+        profile=grip_prof,
+        config=cfg,
+        scene=scene,
+        dest_pos=(0.45, 0.05, -0.40),
+        dest_geom_3d=mug_geom,
+    )
+    assert err_left == "" and rel_left is not None
+    # Shifted in +Y by 0.5*mug(0.04) + max(0.5*box(0.05), envelope_r(0.08)) + 0.04 = 0.16 m
+    assert rel_left[1] == pytest.approx(0.05 + 0.04 + max(0.05, grip_prof.envelope_radius_m) + 0.04, abs=1e-3)
+    assert rel_left[2] == pytest.approx(-0.45 + 0.08 + 0.015, abs=1e-3)
+
+    # 3. Suction cup placing cube `into` wide basket (lowers inside) vs narrow cup (releases at rim)
+    suc_prof = prof_mod.PRESETS["suction"]
+    cube_held = policy_mod.HeldPayload(
+        target="cube",
+        obj_in_tcp=(0.0, 0.0, 0.03),
+        bottom_offset_z=0.06,
+        extents_xy=(0.06, 0.06),
+        height_m=0.06,
+    )
+    wide_basket = ObjectGeometry3D(
+        major_axis_base=(1.0, 0.0, 0.0),
+        verticality=0.1,
+        elongation=1.1,
+        extents_3d=(0.24, 0.24, 0.10),
+        height_above_table_m=0.10,
+        point_count=200,
+    )
+    narrow_cup = ObjectGeometry3D(
+        major_axis_base=(0.0, 0.0, 1.0),
+        verticality=0.9,
+        elongation=1.6,
+        extents_3d=(0.075, 0.075, 0.10),
+        height_above_table_m=0.10,
+        point_count=100,
+    )
+    _, rel_wide, _, err_w = policy_mod.compute_place_poses(
+        live_tcp_top, held=cube_held, relation="into", offset_xyz=(0, 0, 0),
+        release_clearance_m=0.015, profile=suc_prof, config=cfg, scene=scene,
+        dest_pos=(0.45, 0.10, -0.40), dest_geom_3d=wide_basket,
+    )
+    _, rel_narrow, _, err_n = policy_mod.compute_place_poses(
+        live_tcp_top, held=cube_held, relation="into", offset_xyz=(0, 0, 0),
+        release_clearance_m=0.015, profile=suc_prof, config=cfg, scene=scene,
+        dest_pos=(0.45, 0.10, -0.40), dest_geom_3d=narrow_cup,
+    )
+    assert err_w == "" and err_n == "" and rel_wide is not None and rel_narrow is not None
+    # Wide basket lowers 3.5 cm deeper than narrow cup (which releases safely at rim)
+    assert rel_wide[2] < rel_narrow[2] - 0.025
+
+    # 4. Oversized box onto tiny 4 cm coaster -> rejected before motion
+    big_box = policy_mod.HeldPayload(target="big_box", bottom_offset_z=0.08, extents_xy=(0.16, 0.16), height_m=0.08)
+    tiny_target = ObjectGeometry3D(
+        major_axis_base=(1.0, 0.0, 0.0), verticality=0.1, elongation=1.0,
+        extents_3d=(0.04, 0.04, 0.02), height_above_table_m=0.02, point_count=40,
+    )
+    h_bad, r_bad, _, err_bad = policy_mod.compute_place_poses(
+        live_tcp_top, held=big_box, relation="on", offset_xyz=(0, 0, 0),
+        release_clearance_m=0.015, profile=grip_prof, config=cfg, scene=scene,
+        dest_pos=(0.45, 0.10, -0.44), dest_geom_3d=tiny_target,
+    )
+    assert h_bad is None and r_bad is None and "过小" in err_bad
+
+    # 5. Elongated box placed `on` elongated tray -> bounded yaw aligns major axes
+    long_box = policy_mod.HeldPayload(
+        target="remote", bottom_offset_z=0.02, extents_xy=(0.05, 0.16),
+        height_m=0.03, major_axis_xy=(1.0, 0.0), elongation=2.5,
+    )
+    angled_tray = ObjectGeometry3D(
+        major_axis_base=(math.cos(math.radians(30.0)), math.sin(math.radians(30.0)), 0.0),
+        verticality=0.05, elongation=2.0, extents_3d=(0.22, 0.10, 0.03),
+        height_above_table_m=0.03, point_count=150,
+    )
+    _, rel_rot, _, err_rot = policy_mod.compute_place_poses(
+        live_tcp_top, held=long_box, relation="on", offset_xyz=(0, 0, 0),
+        release_clearance_m=0.015, profile=grip_prof, config=cfg, scene=scene,
+        dest_pos=(0.45, 0.10, -0.43), dest_geom_3d=angled_tray,
+    )
+    assert err_rot == "" and rel_rot is not None
+    _, rot_diff = geom_mod.pose_distance(live_tcp_top, rel_rot)
+    assert rot_diff > math.radians(15.0) and rot_diff <= math.radians(41.0)
+
+
+def test_place_end_to_end_on_object_and_table_offset_with_release_and_axial_retract():
+    """End-to-end `ArmNaviPlugin.place` test:
+    1. Side-grasp dexterous hand placing held bottle `on` a visually detected plate
+       -> hover -> descend -> `motus.grasp/1` release -> clears held_payload -> axial (-X) retract.
+    2. Top-down parallel gripper `relation='table', offset_xyz=[0, 0.18, 0]`
+       -> hover -> descend -> release -> axial (+Z up!) retract."""
+    from plugins.armnavi import geometry as geom_mod
+    from plugins.armnavi.plugin import ArmNaviPlugin
+
+    intr, extr = _overhead_camera(cam_pos=(0.45, 0.0, 0.55), frame="torso_link")
+    table_z = -0.20
+    plate_pos = np.array([0.52, 0.10, -0.18], dtype=np.float64)
+
+    cam_info = {
+        "/cam/objects": {
+            "width": intr.width, "height": intr.height,
+            "K": [intr.fx, 0.0, intr.cx, 0.0, intr.fy, intr.cy, 0.0, 0.0, 1.0],
+            "extrinsics": {
+                "schema": "motus.camera_extrinsics/1",
+                "mount": "eye_to_hand",
+                "parent_frame": "torso_link",
+                "matrix": extr.matrix.tolist(),
+                "source": "measured",
+            },
+        },
+    }
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.3, -0.7, -0.5, -1, -1, -1, -1],
+            "upper": [0.85, 0.7, 0.6, 1, 1, 1, 1],
+            "max_velocity": [0.25, 0.25, 0.25, 1.0, 1.0, 1.0, 1.0],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+        "workspace": {"shoulder_origin_m": [0.0, 0.15, 0.0], "max_reach_m": 0.85},
+    }
+
+    # --- Case 1: Dexterous hand placing held bottle ON plate ---
+    dex_prof = prof_mod.PRESETS["dexterous_hand"]
+    card = ArmNaviPlugin(
+        {"rate_hz": 15.0, "max_linear_speed_m_s": 0.20, "insert_speed_m_s": 0.15, "retreat_speed_m_s": 0.20,
+         "confirm_hits": 2, "confirm_window": 3, "settle_s": 0.05},
+        executor=None,
+    )
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose", "/tianyi/eef_grasp/state"],
+        "camera_info": cam_info,
+        "eef_profile": dex_prof.to_dict(),
+    })
+    assert res["state"] == "running", res
+
+    # Simulate held bottle captured from an earlier `pick`
+    card._held_payload = policy_mod.HeldPayload(
+        target="bottle", arm="arm_l", obj_in_tcp=(0.0, 0.0, 0.0),
+        bottom_offset_z=0.09, extents_xy=(0.065, 0.065), height_m=0.18,
+    )
+    q_side = geom_mod.build_approach_rotation(np.array([1.0, 0.0, 0.0]))
+    live_flange = geom_mod.tcp_to_flange((0.38, 0.22, -0.02, *q_side), dex_prof.tcp_offset)
+
+    # Synthesize depth image with tabletop + plate
+    depth_m = _synthesize_table_depth(
+        intr, extr, table_z=table_z, table_front_x=0.28, table_back_x=0.80,
+        obstacles=[(tuple(plate_pos), 0.08)],
+    )
+    # Project plate into image bbox
+    p_cam = (np.linalg.inv(extr.matrix) @ np.array([*plate_pos, 1.0]))[:3]
+    u_n = (p_cam[0] * intr.fx / p_cam[2] + intr.cx) / intr.width
+    v_n = (p_cam[1] * intr.fy / p_cam[2] + intr.cy) / intr.height
+    plate_box = [max(0.0, u_n - 0.08), max(0.0, v_n - 0.06), min(1.0, u_n + 0.08), min(1.0, v_n + 0.06)]
+
+    place_res = card.dispatch("armnavi", {
+        "action": "place", "target": "plate", "relation": "on", "arm": "arm_l", "retreat_m": 0.10,
+    })
+    assert place_res["state"] == "running" and place_res["action"] == "place", place_res
+
+    t_ms = 1_700_000_000_000
+    release_cmd = None
+    release_flange = None
+    final_dec = None
+    for step_idx in range(180):
+        t_ms += 66
+        with card._obs_lock:
+            card._depth_map = depth_m
+            card._depth_ms = t_ms
+        card.ingest_json({"frame": "torso_link", "pose": list(live_flange), "stamp_ms": t_ms}, now_ms=t_ms)
+        card.ingest_json({
+            "objects": [{"name": "plate", "confidence": 0.92, "bbox_norm": plate_box}],
+            "timestamp": t_ms / 1000.0,
+        }, now_ms=t_ms)
+        cmd, dec = card.next_command(now_ms=t_ms, dt=0.066)
+        final_dec = dec
+        if cmd is not None:
+            live_flange = tuple(cmd["values"])
+        gcmd = card.pop_pending_grasp_command()
+        if gcmd is not None:
+            assert gcmd["op"] == "release" and gcmd["side"] == "left"
+            release_cmd = gcmd
+            release_flange = live_flange
+            card.ingest_json({
+                "schema": "motus.grasp/1",
+                "req_id": gcmd["req_id"],
+                "op": "release",
+                "status": "done",
+                "side": "left",
+                "released": True,
+                "stamp_ms": t_ms,
+            }, now_ms=t_ms)
+        if dec.status == policy_mod.ARRIVED and not card._place_active:
+            break
+
+    assert release_cmd is not None, f"expected release command, final_dec={final_dec}"
+    assert final_dec is not None and final_dec.status == policy_mod.ARRIVED
+    assert card._held_payload is None
+    # After release, side-grasp dexterous hand retracted axially backward (-X_base)!
+    rel_tcp = geom_mod.flange_to_tcp(release_flange, dex_prof.tcp_offset)
+    end_tcp = geom_mod.flange_to_tcp(live_flange, dex_prof.tcp_offset)
+    assert end_tcp[0] < rel_tcp[0] - 0.08
+
+    # --- Case 2: Top-down parallel gripper `relation='table', offset_xyz=[0, 0.18, 0]` ---
+    grip_prof = prof_mod.PRESETS["parallel_gripper"]
+    card.dispatch("armnavi", {"action": "set_profile", "profile": grip_prof.to_dict()})
+    card._held_payload = policy_mod.HeldPayload(
+        target="cube", obj_in_tcp=(0.0, 0.0, 0.03), bottom_offset_z=0.06, extents_xy=(0.05, 0.05), height_m=0.06,
+    )
+    q_top = geom_mod.build_approach_rotation(np.array([0.0, 0.0, -1.0]))
+    live_flange2 = geom_mod.tcp_to_flange((0.45, 0.00, 0.00, *q_top), grip_prof.tcp_offset)
+
+    p2 = card.dispatch("armnavi", {
+        "action": "place", "relation": "table", "offset_xyz": [0.0, 0.18, 0.0], "retreat_m": 0.10,
+    })
+    assert p2["state"] == "running", p2
+
+    rel2_flange = None
+    for _ in range(180):
+        t_ms += 66
+        with card._obs_lock:
+            card._depth_map = depth_m
+            card._depth_ms = t_ms
+        card.ingest_json({"frame": "torso_link", "pose": list(live_flange2), "stamp_ms": t_ms}, now_ms=t_ms)
+        cmd, dec = card.next_command(now_ms=t_ms, dt=0.066)
+        if cmd is not None:
+            live_flange2 = tuple(cmd["values"])
+        gcmd = card.pop_pending_grasp_command()
+        if gcmd is not None:
+            assert gcmd["op"] == "release"
+            rel2_flange = live_flange2
+            card.ingest_json({
+                "schema": "motus.grasp/1", "req_id": gcmd["req_id"], "op": "release",
+                "status": "done", "side": "right", "released": True, "stamp_ms": t_ms,
+            }, now_ms=t_ms)
+        if dec.status == policy_mod.ARRIVED and not card._place_active:
+            break
+
+    assert rel2_flange is not None
+    rel2_tcp = geom_mod.flange_to_tcp(rel2_flange, grip_prof.tcp_offset)
+    end2_tcp = geom_mod.flange_to_tcp(live_flange2, grip_prof.tcp_offset)
+    assert rel2_tcp[1] == pytest.approx(0.18, abs=0.025)
+    assert rel2_tcp[2] == pytest.approx(table_z + 0.06 + 0.015, abs=0.025)
+    # Top-down parallel gripper's `-Z_tcp` is `+Z_base`, so axial retract lifts straight UP!
+    assert end2_tcp[2] > rel2_tcp[2] + 0.08
+
+
+def test_place_self_masks_carried_box_validates_args_and_handles_no_grasp_wire():
+    """Verify:
+    1. Carried-object self-masking keeps a held box from appearing as a scene obstacle.
+    2. `place(auto_release=True)` fails closed when `state/grasp` is unwired, while
+       `place(auto_release=False)` moves to the release pose without publishing `control/grasp`.
+    3. Invalid args (NaN offset_xyz, bool release_clearance_m, non-bool auto_release) are rejected.
+    4. `release` ack with `status='error'` fails cleanly and preserves `_held_payload`."""
+    intr, extr = _overhead_camera(cam_pos=(0.45, 0.0, 0.55), frame="torso_link")
+    table_z = -0.20
+    cam_info = {
+        "/cam/objects": {
+            "width": intr.width, "height": intr.height,
+            "K": [intr.fx, 0.0, intr.cx, 0.0, intr.fy, intr.cy, 0.0, 0.0, 1.0],
+            "extrinsics": {
+                "schema": "motus.camera_extrinsics/1",
+                "mount": "eye_to_hand",
+                "parent_frame": "torso_link",
+                "matrix": extr.matrix.tolist(),
+                "source": "measured",
+            },
+        },
+    }
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "eef_pose",
+        "dof": 7,
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.3, -0.7, -0.5, -1, -1, -1, -1],
+            "upper": [0.85, 0.7, 0.6, 1, 1, 1, 1],
+            "max_velocity": [0.25, 0.25, 0.25, 1.0, 1.0, 1.0, 1.0],
+        },
+        "rate": {"expected_hz": 15.0, "max_hz": 30.0},
+        "workspace": {"shoulder_origin_m": [0.0, 0.15, 0.0], "max_reach_m": 0.85},
+    }
+
+    grip_prof = prof_mod.PRESETS["parallel_gripper"]
+    card = ArmNaviPlugin(
+        {"rate_hz": 15.0, "max_linear_speed_m_s": 0.20, "insert_speed_m_s": 0.15, "settle_s": 0.05},
+        executor=None,
+    )
+    # Start WITHOUT state/grasp wired
+    res = card.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose"],
+        "camera_info": cam_info,
+        "eef_profile": grip_prof.to_dict(),
+    })
+    assert res["state"] == "running", res
+
+    # Argument validation guards
+    assert card.dispatch("armnavi", {"action": "place", "relation": "table", "offset_xyz": [0.0, float("nan"), 0.0]})["state"] == "error"
+    assert card.dispatch("armnavi", {"action": "place", "relation": "table", "release_clearance_m": True})["state"] == "error"
+    assert card.dispatch("armnavi", {"action": "place", "relation": "table", "auto_release": "yes"})["state"] == "error"
+    assert card.dispatch("armnavi", {"action": "place", "relation": "on"})["state"] == "error"
+    # Default auto_release=True must fail closed without state/grasp
+    no_wire = card.dispatch("armnavi", {"action": "place", "relation": "table"})
+    assert no_wire["state"] == "error" and "state/grasp" in no_wire["message"]
+
+    # Carried box self-masking: put a 10 cm box blob directly at the held object's world position
+    q_top = geom_mod.build_approach_rotation(np.array([0.0, 0.0, -1.0]))
+    live_tcp = (0.45, 0.05, 0.02, *q_top)
+    live_flange = geom_mod.tcp_to_flange(live_tcp, grip_prof.tcp_offset)
+    card._held_payload = policy_mod.HeldPayload(
+        target="box", obj_in_tcp=(0.0, 0.0, 0.05), bottom_offset_z=0.09, extents_xy=(0.12, 0.12), height_m=0.10,
+    )
+    held_world = (0.45, 0.05, 0.02 - 0.05)  # R_top @ [0, 0, 0.05] = [0, 0, -0.05]
+    depth_with_held = _synthesize_table_depth(
+        intr, extr, table_z=table_z, table_front_x=0.28, table_back_x=0.80,
+        obstacles=[(held_world, 0.06)],
+    )
+    t_ms = 1_700_000_000_000
+    with card._obs_lock:
+        card._depth_map = depth_with_held
+        card._depth_ms = t_ms
+    card.ingest_json({"frame": "torso_link", "pose": list(live_flange), "stamp_ms": t_ms}, now_ms=t_ms)
+    snap = card._maybe_update_scene(target="", arm="", live_flange=live_flange, now_ms=t_ms)
+    assert snap is not None and snap.table is not None
+    assert len(snap.obstacles) == 0, f"held box should be self-masked, got {snap.obstacles}"
+
+    # auto_release=False works without state/grasp wired and emits NO control/grasp command
+    p_no_rel = card.dispatch("armnavi", {
+        "action": "place", "relation": "table", "offset_xyz": [0.0, 0.10, 0.0], "auto_release": False,
+    })
+    assert p_no_rel["state"] == "running", p_no_rel
+    depth_clean = _synthesize_table_depth(intr, extr, table_z=table_z, table_front_x=0.28, table_back_x=0.80)
+    final_dec = None
+    for _ in range(120):
+        t_ms += 66
+        with card._obs_lock:
+            card._depth_map = depth_clean
+            card._depth_ms = t_ms
+        card.ingest_json({"frame": "torso_link", "pose": list(live_flange), "stamp_ms": t_ms}, now_ms=t_ms)
+        cmd, dec = card.next_command(now_ms=t_ms, dt=0.066)
+        final_dec = dec
+        assert card.pop_pending_grasp_command() is None
+        if cmd is not None:
+            live_flange = tuple(cmd["values"])
+        if dec.status == policy_mod.ARRIVED and not card._place_active:
+            break
+    assert final_dec is not None and final_dec.status == policy_mod.ARRIVED
+    # Since auto_release=False did not open the gripper, _held_payload stays preserved
+    assert card._held_payload is not None
+
+    # Release error ack -> transitions cleanly to FAILED and preserves `_held_payload`
+    card_err = ArmNaviPlugin(
+        {"rate_hz": 15.0, "max_linear_speed_m_s": 0.20, "insert_speed_m_s": 0.15, "settle_s": 0.05},
+        executor=None,
+    )
+    assert card_err.dispatch("armnavi", {
+        "action": "start",
+        "control_interface": desc,
+        "input_topics": ["/cam/objects", "/cam/depth", "/actucore/ik/eef_pose", "/tianyi/eef_grasp/state"],
+        "camera_info": cam_info,
+        "eef_profile": grip_prof.to_dict(),
+    })["state"] == "running"
+    card_err._held_payload = policy_mod.HeldPayload(
+        target="box", arm="arm_l", obj_in_tcp=(0.0, 0.0, 0.05), bottom_offset_z=0.09, extents_xy=(0.10, 0.10), height_m=0.09,
+    )
+    fl_err = geom_mod.tcp_to_flange((0.45, 0.05, 0.02, *q_top), grip_prof.tcp_offset)
+    assert card_err.dispatch("armnavi", {"action": "place", "relation": "table", "offset_xyz": [0.0, 0.05, 0.0]})["state"] == "running"
+    err_dec = None
+    for _ in range(120):
+        t_ms += 66
+        with card_err._obs_lock:
+            card_err._depth_map = depth_clean
+            card_err._depth_ms = t_ms
+        card_err.ingest_json({"frame": "torso_link", "pose": list(fl_err), "stamp_ms": t_ms}, now_ms=t_ms)
+        cmd, dec = card_err.next_command(now_ms=t_ms, dt=0.066)
+        err_dec = dec
+        if cmd is not None:
+            fl_err = tuple(cmd["values"])
+        gcmd = card_err.pop_pending_grasp_command()
+        if gcmd is not None:
+            card_err.ingest_json({
+                "schema": "motus.grasp/1", "req_id": gcmd["req_id"], "op": "release",
+                "status": "error", "error": "hand bus timeout", "stamp_ms": t_ms,
+            }, now_ms=t_ms)
+        if dec.status == policy_mod.FAILED:
+            break
+    assert err_dec is not None and err_dec.status == policy_mod.FAILED
+    assert "release 失败" in err_dec.reason
+    assert card_err._held_payload is not None
+
+
+
