@@ -1107,9 +1107,12 @@ class RgbdSession:
         self.processing_ages = deque(maxlen=32)
         self.processing_observations = deque(maxlen=32)
         self.stage_times={k:deque(maxlen=128) for k in ('decode','imu_wait')}
+        from .odometry_offline_calib import load_offline_prior
+        self._offline_prior = load_offline_prior(calibration)
         self.fusion = (ShortTermFusion(self.segment, calibration['frame_id'], calibration['clock_id'],
                        calibration['K'], calibration.get('depth_geometry', False),
-                       inertial_association=association_enabled(calibration))
+                       inertial_association=association_enabled(calibration),
+                       offline_prior=self._offline_prior)
                        if calibration.get('short_term_compensation') else None)
         if self.fusion is not None:
             self.fusion.recovery_policy = self.gate.recovery_policy

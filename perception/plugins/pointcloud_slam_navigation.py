@@ -1683,6 +1683,34 @@ class SubprocessSavedMapNavigation:
                 proc.wait()
 
 
+def _constrain_degenerate_translation(
+    normals: np.ndarray,
+    weights: np.ndarray,
+    dp: np.ndarray,
+    *,
+    min_ratio: float = 0.08,
+) -> tuple[np.ndarray, bool]:
+    """Suppress translation drift along degenerate 1D corridor directions via PCA.
+
+    Builds the 2x2 normal information matrix `H = sum w_i (n_i n_i^T)`. When
+    `eig_min / eig_max < min_ratio` (e.g. a straight hallway with walls on only
+    one axis), projects `dp` solely onto the well-constrained eigenvector.
+    """
+    disp = np.asarray(dp, dtype=np.float64).reshape(2)
+    n = np.asarray(normals, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    if n.ndim != 2 or n.shape[1] != 2 or len(n) < 8 or len(w) != len(n):
+        return disp, False
+    info = (n * w[:, None]).T @ n
+    eigvals, eigvecs = np.linalg.eigh(info)
+    if eigvals[1] <= 1e-6:
+        return np.zeros(2, dtype=np.float64), True
+    if eigvals[0] / eigvals[1] < float(min_ratio):
+        v1 = eigvecs[:, 1]
+        return float(np.dot(disp, v1)) * v1, True
+    return disp, False
+
+
 class LocalGeometryTracker:
     """Bounded local 3-DoF point-to-point ICP tracker against the saved map.
 
@@ -1702,6 +1730,29 @@ class LocalGeometryTracker:
         if len(self._reference) < 50:
             raise ValueError('saved map reference has too few geometric points')
         self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
+
+    def _estimate_normals(self, ref_pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if len(ref_pts) < 12:
+            return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.float64)
+        sample = ref_pts[::max(1, len(ref_pts) // 80)]
+        idx, _ = self._tree.knnSearch(sample.astype(np.float32), 6, params=dict(checks=16))
+        normals = []
+        weights = []
+        for row_idx in idx:
+            nbrs = self._reference[row_idx, :2].astype(np.float64)
+            cov = np.cov(nbrs.T)
+            if not np.isfinite(cov).all():
+                continue
+            evals, evecs = np.linalg.eigh(cov)
+            if evals[1] <= 1e-6:
+                continue
+            planarity = 1.0 - max(0.0, float(evals[0])) / float(evals[1])
+            if planarity > 0.25:
+                normals.append(evecs[:, 0])
+                weights.append(planarity)
+        if not normals:
+            return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.float64)
+        return np.asarray(normals, dtype=np.float64), np.asarray(weights, dtype=np.float64)
 
     def track(
         self,
@@ -1743,7 +1794,7 @@ class LocalGeometryTracker:
             delta[:2, 3] = mu_dst - r @ mu_src
             pose = delta @ pose
         world = (pose[:3, :3] @ scan.T).T + pose[:3, 3]
-        _, dist_sq = self._tree.knnSearch(world.astype(np.float32), 1, params=params)
+        idx, dist_sq = self._tree.knnSearch(world.astype(np.float32), 1, params=params)
         dists = np.sqrt(np.maximum(0.0, dist_sq[:, 0]))
         inliers = dists <= 0.15
         inlier_frac = float(inliers.mean())
@@ -1752,6 +1803,12 @@ class LocalGeometryTracker:
         med_err = float(np.median(dists[inliers]))
         if med_err > max_median_m:
             return None
+        normals, weights = self._estimate_normals(self._reference[idx[inliers, 0]])
+        raw_dp = pose[:2, 3] - guess[:2, 3]
+        proj_dp, degenerate = _constrain_degenerate_translation(normals, weights, raw_dp)
+        if degenerate:
+            pose[0, 3] = guess[0, 3] + proj_dp[0]
+            pose[1, 3] = guess[1, 3] + proj_dp[1]
         shift_m = float(np.hypot(pose[0, 3] - guess[0, 3], pose[1, 3] - guess[1, 3]))
         yaw_p = math.atan2(pose[1, 0], pose[0, 0])
         yaw_g = math.atan2(guess[1, 0], guess[0, 0])
@@ -1763,6 +1820,7 @@ class LocalGeometryTracker:
             'inlier_fraction': inlier_frac,
             'median_error': med_err,
             'scan_points': len(scan),
+            'degenerate_axis': degenerate,
         }
 
 

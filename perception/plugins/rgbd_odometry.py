@@ -341,10 +341,12 @@ class RgbdOdometryPlugin:
                         current = (RgbdSession(calibration, self.executor, self._outputs(instance)[0]['topic'],
                             **({'input_registry': self._input_registry} if self._input_registry else {})), signature, bindings)
                         if calibration.get('external_candidates'):
+                            from .odometry_offline_calib import load_offline_prior
                             from .rgbd_external_input import ExternalOdometryInput
                             try:
                                 stream = ExternalOdometryInput(self._outputs(instance)[0]['topic'],
-                                    calibration, learning=args.get('external_motion_learning', True))
+                                    calibration, learning=args.get('external_motion_learning', True),
+                                    offline_prior=load_offline_prior(calibration))
                             except Exception:
                                 current[0].close(report_idle=False)
                                 raise

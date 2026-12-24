@@ -136,7 +136,19 @@ def geometry_projection(reference, result):
 
 class InertialFilter:
     """Right attitude-error ESKF; position/velocity refer to accel sensor origin."""
-    def __init__(self, stamp, pose, velocity, force, gyro, lever):
+    @staticmethod
+    def _parse_noise_profile(noise_profile):
+        base_a, base_w = 0.15, 0.01
+        if isinstance(noise_profile, dict):
+            sa = noise_profile.get('sigma_a')
+            sw = noise_profile.get('sigma_w')
+            if isinstance(sa, (int, float)) and not isinstance(sa, bool) and math.isfinite(sa):
+                base_a = max(0.03, min(1.0, float(sa)))
+            if isinstance(sw, (int, float)) and not isinstance(sw, bool) and math.isfinite(sw):
+                base_w = max(0.002, min(0.10, float(sw)))
+        return base_a, base_w
+
+    def __init__(self, stamp, pose, velocity, force, gyro, lever, *, noise_profile=None):
         camera, self.R = pose_values(pose)
         self.lever = _vector(lever)
         self.p, self.v = camera+self.R@self.lever, _vector(velocity)
@@ -147,10 +159,11 @@ class InertialFilter:
         self.stamp = stamp
         self.rejection = None
         self.last_gyro_norm = 0.0
+        self._base_sigma_a, self._base_sigma_w = self._parse_noise_profile(noise_profile)
         self.P = np.diag([.005**2]*3 + [.03**2]*3 + [.02**2]*3 + [.01**2]*3 + [.1**2]*3)
 
     @classmethod
-    def from_prior(cls, stamp, pose, velocity, gravity, bg, ba, lever):
+    def from_prior(cls, stamp, pose, velocity, gravity, bg, ba, lever, *, noise_profile=None):
         """Warm-start ESKF in motion from a previously converged gravity/bias prior."""
         obj = cls.__new__(cls)
         camera, obj.R = pose_values(pose)
@@ -163,6 +176,7 @@ class InertialFilter:
         obj.stamp = stamp
         obj.rejection = None
         obj.last_gyro_norm = 0.0
+        obj._base_sigma_a, obj._base_sigma_w = cls._parse_noise_profile(noise_profile)
         obj.P = np.diag([.01**2]*3 + [.15**2]*3 + [.04**2]*3 + [.02**2]*3 + [.2**2]*3)
         return obj
 
@@ -201,8 +215,10 @@ class InertialFilter:
         dyn_accel = math.sqrt(ax*ax + ay*ay + az*az)
         w_norm = math.sqrt(wx*wx + wy*wy + wz*wz)
         self.last_gyro_norm = w_norm
-        sigma_a = .15 if dyn_accel <= 2.5 else min(3.5, .15 + .35 * (dyn_accel - 2.5))
-        sigma_w = .01 if w_norm <= 2.0 else min(.15, .01 + .02 * (w_norm - 2.0))
+        base_a = getattr(self, '_base_sigma_a', .15)
+        base_w = getattr(self, '_base_sigma_w', .01)
+        sigma_a = base_a if dyn_accel <= 2.5 else min(3.5, base_a + .35 * (dyn_accel - 2.5))
+        sigma_w = base_w if w_norm <= 2.0 else min(.15, base_w + .02 * (w_norm - 2.0))
         # Because mid is orthogonal (mid @ mid.T == I), Q = noise @ diag(...) @ noise.T
         # is purely diagonal; compute half @ Q @ half.T directly without 15x12 mats.
         half = _EYE15.copy()
@@ -353,7 +369,8 @@ class ShortTermFusion:
     prediction is followed by an attempted legal visual correction, and only
     then are predicted (no correction) or corrected uncertainties judged.
     """
-    def __init__(self, segment, frame, clock, K, depth_geometry=False, *, inertial_association=False, warm_prior=None):
+    def __init__(self, segment, frame, clock, K, depth_geometry=False, *, inertial_association=False,
+                 warm_prior=None, offline_prior=None):
         from .rgbd_geometry import DepthRegistration
         self.segment, self.frame, self.clock = segment, frame, clock
         self.imu = ImuAttitude(frame, clock)
@@ -363,6 +380,17 @@ class ShortTermFusion:
         self.visual_fallback_stamp = None
         self.filter = None
         self.warm_prior = warm_prior
+        self.offline_prior = offline_prior if isinstance(offline_prior, dict) else None
+        self._noise_profile = None
+        self._imu_time_offset_ns = 0
+        if self.offline_prior is not None:
+            sa = self.offline_prior.get('imu_sigma_a')
+            sw = self.offline_prior.get('imu_sigma_w')
+            if sa is not None or sw is not None:
+                self._noise_profile = {'sigma_a': sa, 'sigma_w': sw}
+            offset_s = self.offline_prior.get('cam_imu_time_offset_s')
+            if isinstance(offset_s, (int, float)) and not isinstance(offset_s, bool) and math.isfinite(offset_s):
+                self._imu_time_offset_ns = int(round(max(-0.10, min(0.10, float(offset_s))) * 1e9))
         self.lever = self.translations = None
         self.geometry = DepthRegistration(K) if depth_geometry else None
         # Native association may use the same IMU even when a particular frame
@@ -426,7 +454,7 @@ class ShortTermFusion:
             if self.filter is not None:
                 self.filter.lever = self.lever.copy()
             if sample is not None:
-                stamp = sample['stamp_ns']
+                stamp = int(sample['stamp_ns']) + self._imu_time_offset_ns
                 source = None
                 if self.imu.capture_source is not None:
                     source = (self.imu.capture_source, tuple(translations))
@@ -543,7 +571,8 @@ class ShortTermFusion:
         stationary_imu = (np.max(np.linalg.norm(gyro, axis=1)) <= .1 and np.max(np.std(accel, axis=0)) <= .15 and
                           abs(np.linalg.norm(accel.mean(axis=0))-9.80665) <= .3)
         if stationary_visual and stationary_imu:
-            self.filter = InertialFilter(stamp, pose, velocity, accel.mean(axis=0), gyro.mean(axis=0), self.lever)
+            self.filter = InertialFilter(stamp, pose, velocity, accel.mean(axis=0), gyro.mean(axis=0),
+                                         self.lever, noise_profile=self._noise_profile)
             self.good = 1
             return True
         if self.warm_prior is not None and dt_s > 0.:
@@ -570,14 +599,17 @@ class ShortTermFusion:
                            np.asarray(prev_pose['position'], dtype=float)) / dt_last
                 if np.linalg.norm(vel_est) <= 1.5:
                     velocity = vel_est
-            bg = prior.get('bg', np.zeros(3))
+            bg = prior.get('bg', (self.offline_prior or {}).get('imu_bg', np.zeros(3)))
             if 'ba' in prior:
                 ba = prior['ba']
+            elif self.offline_prior is not None and 'imu_ba' in self.offline_prior:
+                ba = self.offline_prior['imu_ba']
             else:
                 _, r_vis = pose_values(pose)
                 g_norm = gravity / np.linalg.norm(gravity) * 9.80665
                 ba = np.clip(accel.mean(axis=0) + r_vis.T @ g_norm, -0.5, 0.5)
-            self.filter = InertialFilter.from_prior(stamp, pose, velocity, gravity, bg, ba, self.lever)
+            self.filter = InertialFilter.from_prior(stamp, pose, velocity, gravity, bg, ba, self.lever,
+                                                    noise_profile=self._noise_profile)
             self.good = 1
             return True
         return False
@@ -832,7 +864,8 @@ class ShortTermFusion:
         # Two consecutive high-quality visual poses agree smoothly with each
         # other and with self.reference -> IMU shock diverged; soft re-anchor.
         self.filter = InertialFilter.from_prior(
-            stamp, visual_pose, vel, self.filter.g, self.filter.bg, self.filter.ba, self.lever)
+            stamp, visual_pose, vel, self.filter.g, self.filter.bg, self.filter.ba, self.lever,
+            noise_profile=self._noise_profile)
         self._gate_reject_prev = None
         self.soft_reanchors += 1
         self.aid = 'visual'

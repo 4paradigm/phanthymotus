@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from array import array
 from collections import OrderedDict
+import hashlib
 import json
 import logging
 import math
@@ -34,8 +35,35 @@ from .rgbd_odometry_runtime import receive_environment
 
 log = logging.getLogger(__name__)
 
-_MIN_SEND_INTERVAL_S = 0.30  # ~3.3 Hz feed to match Rtabmap/DetectionRate=2.5
+_MIN_SEND_INTERVAL_S = 0.30  # ~3.3 Hz feed while locked
+_SEARCH_SEND_INTERVAL_S = 0.20  # 5.0 Hz feed while searching for initial lock
 _MAX_SUBMITTED_CACHE = 64
+
+
+def _prepare_readonly_db(source_db: Path, tmpdir: Path) -> Path:
+    """Reuse a content-keyed cached copy of `source_db` to avoid re-copying ~250 MB on load_map."""
+    try:
+        st = source_db.stat()
+        key = hashlib.sha256(f'{source_db}:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()[:16]
+        for cache_root in (source_db.parent / '.loc_cache', Path(tempfile.gettempdir()) / 'motus_rtabmap_loc_cache'):
+            try:
+                cache_root.mkdir(parents=True, exist_ok=True)
+                cached = cache_root / f'{key}.db'
+                if cached.is_file() and cached.stat().st_size == st.st_size:
+                    for suffix in ('-wal', '-shm', '-journal'):
+                        Path(str(cached) + suffix).unlink(missing_ok=True)
+                    return cached
+                tmp_copy = cache_root / f'{key}.tmp.{os.getpid()}'
+                shutil.copy2(source_db, tmp_copy)
+                os.replace(tmp_copy, cached)
+                return cached
+            except OSError:
+                continue
+    except OSError:
+        pass
+    fallback = tmpdir / '0.db'
+    shutil.copy2(source_db, fallback)
+    return fallback
 
 
 def _planar_matrix(x: float, y: float, yaw: float) -> np.ndarray:
@@ -152,7 +180,7 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'RGBD/SavedLocalizationIgnored': 'true',
         'RGBD/LinearUpdate': '0',
         'RGBD/AngularUpdate': '0',
-        'Rtabmap/DetectionRate': '1.0',
+        'Rtabmap/DetectionRate': '2.0',
         'Rtabmap/LoopThr': '0.08',
         'Reg/Strategy': '0' if has_rgb else '1',
         'Reg/Force3DoF': 'true',
@@ -184,7 +212,7 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
             'Vis/MinDepth': '0.2',
             'Vis/MaxDepth': '4.5',
             'GFTT/MinDistance': '10',
-            'Kp/MaxFeatures': '500',
+            'Kp/MaxFeatures': '800',
             'Kp/NNStrategy': '1',
             'GFTT/Gpu': 'false',
             'ORB/Gpu': 'false',
@@ -302,8 +330,7 @@ class RtabmapNativeLocalizer:
 
         exe = self._executable or resolve_executable()
         self._tmpdir = Path(tempfile.mkdtemp(prefix='rtabmap_loc_'))
-        self._db_copy = self._tmpdir / '0.db'
-        shutil.copy2(self._source_db, self._db_copy)
+        self._db_copy = _prepare_readonly_db(self._source_db, self._tmpdir)
 
         params = localization_parameters(self._db_copy, self._namespace, has_rgb=self._has_rgb)
         params_path = self._tmpdir / 'params.json'
@@ -393,13 +420,14 @@ class RtabmapNativeLocalizer:
 
     def submit(self, stamp_ns: int, cloud_points: np.ndarray, body_from_cloud: np.ndarray,
                odom_from_body: np.ndarray, *, received_mono: float, rgb_bytes: bytes | None = None,
-               measured_depth=None):
+               measured_depth=None, odom_cov_scale: float = 1.0, searching: bool = False):
         """Feed one paired scan (+ optional RGB JPEG) and odometry sample to RTAB-Map."""
         if not self.is_alive():
             return False
         now = time.monotonic()
+        min_interval = _SEARCH_SEND_INTERVAL_S if searching else _MIN_SEND_INTERVAL_S
         with self._lock:
-            if now - self._last_send_mono < _MIN_SEND_INTERVAL_S:
+            if now - self._last_send_mono < min_interval:
                 return False
             self._last_send_mono = now
             self._submitted[int(stamp_ns)] = (np.asarray(odom_from_body, dtype=float).copy(), float(received_mono))
@@ -428,9 +456,11 @@ class RtabmapNativeLocalizer:
         odom_msg.pose.pose.orientation.y = qy
         odom_msg.pose.pose.orientation.z = qz
         odom_msg.pose.pose.orientation.w = qw
+        cov_scale = max(1.0, min(100.0, float(odom_cov_scale)))
+        cov_val = 0.0025 * cov_scale
         cov = [0.0] * 36
-        cov[0] = cov[7] = cov[14] = 0.0025
-        cov[21] = cov[28] = cov[35] = 0.0025
+        cov[0] = cov[7] = cov[14] = cov_val
+        cov[21] = cov[28] = cov[35] = cov_val
         odom_msg.pose.covariance = cov
 
         tf_item = TransformStamped()

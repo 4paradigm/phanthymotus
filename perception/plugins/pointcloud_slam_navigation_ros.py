@@ -1,5 +1,6 @@
 """Read-only saved-map localization using the mapping card's live sensor alignment."""
 import base64
+from collections import deque
 import json
 import logging
 import math
@@ -83,10 +84,12 @@ class SavedNavigationNode(Node):
         self._generation = 0
         self._miss_streak = 0
         self._latest_rgb = None
+        self._rgb_frames = deque(maxlen=12)
         self._latest_depth = None
         self._has_rgb_sub = False
         self._last_localized_pose = None
         self._last_localized_anchor = None
+        self._candidate_anchor = None
         self._last_diag = {}
         self._last_diag_log = 0.
         self._origin = self._origin_stamp = None
@@ -239,6 +242,7 @@ class SavedNavigationNode(Node):
         self._miss_streak = 0
         self._pending = self._anchor = self._latest = None
         self._last_localized_anchor = None
+        self._candidate_anchor = None
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         if had_origin and self._status['state'] in ('localized', 'lost'):
@@ -402,9 +406,33 @@ class SavedNavigationNode(Node):
         data = getattr(msg, 'data', None)
         if data is None or not 0 < len(data) <= 4 * 1024 * 1024:
             return
+        hdr_stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
+        sec = getattr(hdr_stamp, 'sec', None)
+        nsec = getattr(hdr_stamp, 'nanosec', None)
+        stamp_ns = (int(sec) * 1_000_000_000 + int(nsec)
+                    if type(sec) is int and type(nsec) is int and 0 <= nsec < 1_000_000_000
+                    else 0)
+        now = time.monotonic()
+        raw = bytes(data)
         with self._condition:
             if not self._inactive():
-                self._latest_rgb = (time.monotonic(), bytes(data))
+                self._latest_rgb = (now, raw)
+                self._rgb_frames.append((stamp_ns, now, raw))
+
+    def _match_rgb_for_stamp(self, stamp_ns: int, now_mono: float, *,
+                             max_skew_ns: int = 80_000_000, max_age_s: float = 1.5):
+        """Return RGB bytes timestamp-matched to `stamp_ns`, or None if out of skew."""
+        frames = [f for f in self._rgb_frames if now_mono - f[1] <= max_age_s]
+        if not frames:
+            return None
+        if stamp_ns > 0:
+            stamped = [f for f in frames if f[0] > 0]
+            if stamped:
+                best = min(stamped, key=lambda f: abs(f[0] - stamp_ns))
+                return best[2] if abs(best[0] - stamp_ns) <= max_skew_ns else None
+        # Fallback for legacy unstamped RGB messages (e.g. unit test mocks).
+        unstamped = [f for f in frames if f[0] == 0 and now_mono - f[1] <= 0.5]
+        return unstamped[-1][2] if unstamped else None
 
     def _frame(self, stamp, points, pose, matrix, context, *, received):
         if pose.prediction_anchor_ns is not None or not self._body_pose(pose):
@@ -485,46 +513,116 @@ class SavedNavigationNode(Node):
                     loop_id = int(diag.get('loop_closure_id') or 0)
                     inliers = int(diag.get('visual_inliers') or 0)
                     match_age_s = max(0.0, received_mono - float(prev_anchor[3]))
-                    if (loop_id <= 0
-                            and (err_xy > 0.45 or err_yaw > math.radians(25.0))
-                            and not (match_age_s >= 15.0 and inliers >= 30)):
-                        log.warning(
-                            '[saved_nav] rejected large proximity-only jump '
-                            '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
-                            err_xy, math.degrees(err_yaw),
-                            diag.get('proximity_detection_id'), inliers, match_age_s,
-                        )
-                        return
-                    if (loop_id <= 0 and self._has_rgb_sub and inliers < 25
-                            and (err_xy > 0.30 or err_yaw > math.radians(15.0))
-                            and match_age_s < 10.0):
-                        log.warning(
-                            '[saved_nav] rejected weak proximity jump '
-                            '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
-                            err_xy, math.degrees(err_yaw),
-                            diag.get('proximity_detection_id'), inliers, match_age_s,
-                        )
-                        return
-                    if (loop_id > 0 and self._has_rgb_sub and inliers < 30
-                            and (err_xy > 1.2 or err_yaw > math.radians(45.0))
-                            and match_age_s < 10.0):
-                        log.warning(
-                            '[saved_nav] rejected weak large loop jump '
-                            '(err=%.2fm yaw=%.1fdeg loop=%s inliers=%s age=%.1fs)',
-                            err_xy, math.degrees(err_yaw), loop_id, inliers, match_age_s,
-                        )
-                        return
-                    if loop_id > 0 and (inliers >= 30 or not self._has_rgb_sub):
-                        applied = _smooth_planar_pose(
-                            pred, map_from_body, alpha=0.45,
-                            max_xy_m=0.25, max_yaw_rad=math.radians(12.0),
-                        )
+                    if err_xy > 0.45 or err_yaw > math.radians(25.0):
+                        # 2-of-3 multi-frame consensus check: if a prior candidate
+                        # jump exists within 4 s and agrees under odom propagation,
+                        # confirm the genuine relocalization shift immediately.
+                        cand = getattr(self, '_candidate_anchor', None)
+                        if cand is not None and (received_mono - cand[3]) <= 4.0:
+                            try:
+                                cand_pred = cand[1] @ np.linalg.solve(cand[2], odom_at_match)
+                                c_xy = math.hypot(
+                                    float(map_from_body[0, 3]) - float(cand_pred[0, 3]),
+                                    float(map_from_body[1, 3]) - float(cand_pred[1, 3]),
+                                )
+                                cyaw_p = math.atan2(float(cand_pred[1, 0]), float(cand_pred[0, 0]))
+                                c_yaw = abs(math.atan2(math.sin(myaw - cyaw_p), math.cos(myaw - cyaw_p)))
+                            except np.linalg.LinAlgError:
+                                c_xy, c_yaw = float('inf'), float('inf')
+                            if c_xy <= 0.30 and c_yaw <= math.radians(12.0):
+                                self._candidate_anchor = None
+                                applied = map_from_body.copy()
+                                log.info(
+                                    '[saved_nav] confirmed multi-frame relocalization shift '
+                                    '(err=%.2fm yaw=%.1fdeg loop=%s prox=%s inliers=%s)',
+                                    err_xy, math.degrees(err_yaw), loop_id,
+                                    diag.get('proximity_detection_id'), inliers,
+                                )
+                            else:
+                                applied = None
+                        else:
+                            applied = None
+                        if applied is None:
+                            if (loop_id <= 0
+                                    and (err_xy > 0.45 or err_yaw > math.radians(25.0))
+                                    and not (match_age_s >= 15.0 and inliers >= 30)):
+                                if inliers >= 25:
+                                    self._candidate_anchor = (
+                                        stamp_ns, map_from_body.copy(), odom_at_match.copy(), received_mono)
+                                log.warning(
+                                    '[saved_nav] rejected large proximity-only jump '
+                                    '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
+                                    err_xy, math.degrees(err_yaw),
+                                    diag.get('proximity_detection_id'), inliers, match_age_s,
+                                )
+                                return
+                            if (loop_id <= 0 and self._has_rgb_sub and inliers < 25
+                                    and (err_xy > 0.30 or err_yaw > math.radians(15.0))
+                                    and match_age_s < 10.0):
+                                log.warning(
+                                    '[saved_nav] rejected weak proximity jump '
+                                    '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
+                                    err_xy, math.degrees(err_yaw),
+                                    diag.get('proximity_detection_id'), inliers, match_age_s,
+                                )
+                                return
+                            if (loop_id > 0 and self._has_rgb_sub and inliers < 30
+                                    and (err_xy > 1.2 or err_yaw > math.radians(45.0))
+                                    and match_age_s < 10.0):
+                                if inliers >= 18:
+                                    self._candidate_anchor = (
+                                        stamp_ns, map_from_body.copy(), odom_at_match.copy(), received_mono)
+                                log.warning(
+                                    '[saved_nav] rejected weak large loop jump '
+                                    '(err=%.2fm yaw=%.1fdeg loop=%s inliers=%s age=%.1fs)',
+                                    err_xy, math.degrees(err_yaw), loop_id, inliers, match_age_s,
+                                )
+                                return
+                            if loop_id > 0 and (inliers >= 30 or not self._has_rgb_sub):
+                                if err_xy <= 1.2 or inliers >= 35 or not self._has_rgb_sub:
+                                    self._candidate_anchor = None
+                                    applied = _smooth_planar_pose(
+                                        pred, map_from_body, alpha=0.45,
+                                        max_xy_m=0.25, max_yaw_rad=math.radians(12.0),
+                                    )
+                                else:
+                                    self._candidate_anchor = (
+                                        stamp_ns, map_from_body.copy(), odom_at_match.copy(), received_mono)
+                                    log.info(
+                                        '[saved_nav] buffering large loop jump for consensus '
+                                        '(err=%.2fm yaw=%.1fdeg loop=%s inliers=%s)',
+                                        err_xy, math.degrees(err_yaw), loop_id, inliers,
+                                    )
+                                    return
+                            else:
+                                applied = _smooth_planar_pose(
+                                    pred, map_from_body, alpha=0.35,
+                                    max_xy_m=0.12, max_yaw_rad=math.radians(8.0),
+                                    snap_xy_m=float('inf'), snap_yaw_rad=float('inf'),
+                                )
                     else:
-                        applied = _smooth_planar_pose(
-                            pred, map_from_body, alpha=0.35,
-                            max_xy_m=0.12, max_yaw_rad=math.radians(8.0),
-                            snap_xy_m=float('inf'), snap_yaw_rad=float('inf'),
-                        )
+                        if (loop_id <= 0 and self._has_rgb_sub and inliers < 25
+                                and (err_xy > 0.30 or err_yaw > math.radians(15.0))
+                                and match_age_s < 10.0):
+                            log.warning(
+                                '[saved_nav] rejected weak proximity jump '
+                                '(err=%.2fm yaw=%.1fdeg prox=%s inliers=%s age=%.1fs)',
+                                err_xy, math.degrees(err_yaw),
+                                diag.get('proximity_detection_id'), inliers, match_age_s,
+                            )
+                            return
+                        self._candidate_anchor = None
+                        if loop_id > 0 and (inliers >= 30 or not self._has_rgb_sub):
+                            applied = _smooth_planar_pose(
+                                pred, map_from_body, alpha=0.45,
+                                max_xy_m=0.25, max_yaw_rad=math.radians(12.0),
+                            )
+                        else:
+                            applied = _smooth_planar_pose(
+                                pred, map_from_body, alpha=0.35,
+                                max_xy_m=0.12, max_yaw_rad=math.radians(8.0),
+                                snap_xy_m=float('inf'), snap_yaw_rad=float('inf'),
+                            )
             else:
                 applied = map_from_body
             self._anchor = (stamp_ns, applied, odom_at_match, received_mono)
@@ -606,11 +704,11 @@ class SavedNavigationNode(Node):
                                     return
                                 item, self._pending = self._pending, None
                                 now_mono = time.monotonic()
-                                rgb_bytes = (self._latest_rgb[1] if (self._latest_rgb is not None
-                                             and now_mono - self._latest_rgb[0] <= 1.5) else None)
                                 latest_depth = self._latest_depth
                                 anchor_snap = self._anchor
                             epoch, stamp, points, matrix, odom, received, _, _ = item
+                            with self._condition:
+                                rgb_bytes = self._match_rgb_for_stamp(stamp, now_mono)
                             matched_depth = (
                                 latest_depth[1]
                                 if latest_depth is not None and latest_depth[0] == stamp
@@ -621,9 +719,15 @@ class SavedNavigationNode(Node):
                                 generation = epoch
                             if not native_loc.is_alive():
                                 raise RuntimeError('native RTAB-Map localizer exited unexpectedly')
+                            odom_cov_scale = (
+                                1.0 + max(0.0, (now_mono - anchor_snap[3]) - 2.0) * 1.5
+                                if anchor_snap is not None else 4.0
+                            )
                             native_loc.submit(stamp, points, matrix, odom,
                                               received_mono=received, rgb_bytes=rgb_bytes,
-                                              measured_depth=matched_depth)
+                                              measured_depth=matched_depth,
+                                              odom_cov_scale=odom_cov_scale,
+                                              searching=(anchor_snap is None))
                             geo_tracker = geo_box[0]
                             if (geo_tracker is not None and anchor_snap is not None
                                     and now_mono - anchor_snap[3] >= 4.0

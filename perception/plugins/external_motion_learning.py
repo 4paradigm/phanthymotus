@@ -332,6 +332,24 @@ class ExternalMotionLearner:
         self.last_solve_ms = 0.
         self._info_cache = None
         self._exp_cache = None
+        self.prior_loaded = False
+
+    def load_prior(self, scale, bias, *, prior_std_scale=0.05, prior_std_bias=0.02):
+        """Warm-start external motion scale/bias from an offline-calibrated prior."""
+        s = np.asarray(scale, dtype=float)
+        b = np.asarray(bias, dtype=float)
+        if s.shape != (6,) or b.shape != (6,) or not (np.isfinite(s).all() and np.isfinite(b).all()):
+            return False
+        s_clamped = np.clip(s, 0.75, 1.30)
+        b_clamped = np.clip(b, -0.15, 0.15)
+        self.parameters = np.concatenate((np.log(s_clamped), b_clamped))
+        std_s = max(1e-3, float(prior_std_scale))
+        std_b = max(1e-3, float(prior_std_bias))
+        self.covariance = np.diag([std_s ** 2] * 6 + [std_b ** 2] * 6)
+        self._info_cache = None
+        self._exp_cache = None
+        self.prior_loaded = True
+        return True
 
     def _exp_scale(self):
         p = self.parameters

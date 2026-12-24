@@ -582,7 +582,8 @@ class _State:
 class ExternalOdometry:
     """Replay raw samples in timestamp order and publish in one local body frame."""
 
-    def __init__(self, *, learning=True, body_frame='body', solve_learning=None, publish_replay=None):
+    def __init__(self, *, learning=True, body_frame='body', solve_learning=None, publish_replay=None,
+                 offline_prior=None):
         self.segment = 'rgbd_body_' + uuid.uuid4().hex[:12]
         self.body_frame = body_frame
         self.solve_learning = solve_learning
@@ -594,7 +595,10 @@ class ExternalOdometry:
         self._pose_endpoints = {}
         self._learned_steps = {}
         self.checkpoints = {}
-        self.base = _State(0, np.eye(4), np.eye(6), np.zeros((6, 12)), ExternalMotionLearner(enabled=learning))
+        learner = ExternalMotionLearner(enabled=learning)
+        if isinstance(offline_prior, dict) and 'external_scale' in offline_prior and 'external_bias' in offline_prior:
+            learner.load_prior(offline_prior['external_scale'], offline_prior['external_bias'])
+        self.base = _State(0, np.eye(4), np.eye(6), np.zeros((6, 12)), learner)
         self.current = self.base
         self._motion_times = []
         self._vision_times = []

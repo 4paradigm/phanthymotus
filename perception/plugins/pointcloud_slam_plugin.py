@@ -938,7 +938,19 @@ class PointCloudSlamPlugin:
                         'request_id': save_request,
                     }
                 elif artifacts['segments']:
-                    if self._session_settings.get('reprocess_on_save', True):
+                    new_nodes = int(progress.get('new_connected_nodes') or 0)
+                    total_nodes = int(progress.get('connected_nodes') or 0)
+                    small_resume = (
+                        self._bound_map_id is not None
+                        and 0 < new_nodes < 20
+                        and total_nodes >= 100
+                    )
+                    if small_resume:
+                        log.info(
+                            '[pointcloud_slam] skipping full reprocess on small incremental resume (%d new nodes, %d total)',
+                            new_nodes, total_nodes,
+                        )
+                    elif self._session_settings.get('reprocess_on_save', True):
                         from .pointcloud_slam_rtabmap import (
                             read_node_stamps,
                             remap_places_by_stamp,
@@ -976,6 +988,18 @@ class PointCloudSlamPlugin:
                     map_id, revision, _ = save_rtabmap_revision(_ARCHIVE_DIR, artifacts,
                         self._session_settings, self._map_name, self._bound_map_id, save_request,
                         append_to_bound=self._bound_map_id is not None)
+                    try:
+                        from .odometry_offline_calib import update_prior_from_saved_map
+                        for seg in artifacts['segments']:
+                            db_path = seg.get('database')
+                            if db_path:
+                                update_prior_from_saved_map(
+                                    db_path,
+                                    prior_dir=Path(_ARCHIVE_DIR) / 'odometry_priors',
+                                    map_id=map_id,
+                                )
+                    except Exception:
+                        pass
                     if self._bound_map_id is not None:
                         self._map_name = next(entry['name'] for entry in map_entries(_ARCHIVE_DIR)
                                               if entry['id'] == self._bound_map_id)

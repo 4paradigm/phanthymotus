@@ -336,3 +336,65 @@ def test_on_native_localized_rejects_large_prox_and_weak_loop_jumps_while_applyi
     )
     assert len(published) == 3
     assert math.isclose(node._anchor[1][0, 3], 1.8375, abs_tol=1e-6)
+
+
+def test_rgb_timestamp_matching_consensus_and_db_cache(tmp_path):
+    from collections import deque
+    import threading
+    from plugins.pointcloud_slam_navigation_ros import SavedNavigationNode
+    from plugins.pointcloud_slam_rtabmap_loc import _prepare_readonly_db
+
+    # 1) Strict RGB-Depth timestamp matching.
+    node_match = SimpleNamespace(
+        _rgb_frames=deque([
+            (1_000_000_000, 10.0, b'old'),
+            (1_040_000_000, 10.04, b'good'),
+            (1_250_000_000, 10.25, b'far'),
+        ]),
+    )
+    assert SavedNavigationNode._match_rgb_for_stamp(node_match, 1_050_000_000, 10.3) == b'good'
+    assert SavedNavigationNode._match_rgb_for_stamp(node_match, 2_000_000_000, 10.3) is None
+
+    # 2) 2-of-3 candidate consensus confirms a genuine large proximity shift on 2nd consistent frame.
+    published = []
+    node = SimpleNamespace(
+        _condition=threading.Condition(),
+        _inactive=lambda: False,
+        _latest=(1_000_000_000, np.eye(4), 'base_link', 100.0),
+        _status={'state': 'localized'},
+        _anchor=(1_000_000_000, _planar_matrix(0.0, 0.0, 0.0), _planar_matrix(0.0, 0.0, 0.0), 100.0),
+        _candidate_anchor=None,
+        _miss_streak=0,
+        _last_diag={},
+        _has_rgb_sub=True,
+        _last_localized_pose=None,
+        _last_localized_anchor=None,
+        _publish_current=lambda: published.append(node._anchor[1].copy()),
+    )
+    odom = _planar_matrix(0.0, 0.0, 0.0)
+    # First 0.90 m proximity jump with 28 inliers buffers as candidate without jumping.
+    SavedNavigationNode._on_native_localized(
+        node, 2_000_000_000, _planar_matrix(0.90, 0.0, 0.0), odom, 101.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 70, 'visual_inliers': 28},
+    )
+    assert published == []
+    assert node._candidate_anchor is not None
+    # Second consistent jump confirms and updates pose immediately.
+    SavedNavigationNode._on_native_localized(
+        node, 3_000_000_000, _planar_matrix(0.96, 0.02, 0.0), odom, 102.0,
+        {'loop_closure_id': 0, 'proximity_detection_id': 71, 'visual_inliers': 27},
+    )
+    assert len(published) == 1
+    assert math.isclose(node._anchor[1][0, 3], 0.96, abs_tol=1e-6)
+    assert node._candidate_anchor is None
+
+    # 3) _prepare_readonly_db caches and reuses unchanged source DB.
+    src = tmp_path / '0.db'
+    src.write_bytes(b'fake-sqlite-bytes')
+    d1 = tmp_path / 't1'
+    d2 = tmp_path / 't2'
+    d1.mkdir()
+    d2.mkdir()
+    p1 = _prepare_readonly_db(src, d1)
+    p2 = _prepare_readonly_db(src, d2)
+    assert p1 == p2 and p1.read_bytes() == b'fake-sqlite-bytes'

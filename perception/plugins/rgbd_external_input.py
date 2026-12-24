@@ -37,7 +37,7 @@ class _NativeVisual:
 
 
 class ExternalOdometryInput:
-    def __init__(self, topic, calibration, *, learning=True):
+    def __init__(self, topic, calibration, *, learning=True, offline_prior=None):
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
@@ -50,7 +50,8 @@ class ExternalOdometryInput:
         self.fixed_mount = calibration.get('body_from_camera')
         self.mounts = CaptureMounts(mount, self.camera, calibration.get('clock_id')) if mount else None
         self.fuser = ExternalOdometry(learning=learning, body_frame=self.body, solve_learning=self._solve_learning,
-                                      publish_replay=self._publish_replay_checkpoint)
+                                      publish_replay=self._publish_replay_checkpoint,
+                                      offline_prior=offline_prior)
         self.active = calibration.get('external_topic') is not None and (
             self.fixed_mount is not None or self.camera == self.body)
         self.motion_received = False
