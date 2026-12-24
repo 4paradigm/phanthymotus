@@ -775,7 +775,7 @@ class SpatialActionSequencePlugin:
                         raise ValueError("non-finite joint command produced by motion engine")
                     self._seq += 1
                     now_ms = int(time.time() * 1000)
-                    ttl = ctrl_negotiate.ttl_ms(self._downstream_descriptor, self._control_hz) if self._downstream_descriptor else max(120, int(period * 1000 * 6))
+                    ttl = ctrl_negotiate.ttl_ms(self._control_hz, self._downstream_descriptor) if self._downstream_descriptor else max(120, int(period * 1000 * 6))
                     wire = ctrl_msg.build(
                         seq=self._seq,
                         values=q_cmd.tolist(),
