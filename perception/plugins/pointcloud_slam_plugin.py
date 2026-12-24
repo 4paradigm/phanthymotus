@@ -921,7 +921,23 @@ class PointCloudSlamPlugin:
             try:
                 pending.close()
                 artifacts = pending.artifacts()
-                if artifacts['segments']:
+                stats = artifacts.get('statistics') or {}
+                recovery = stats.get('native_recovery') or {}
+                progress = stats.get('backend_progress') or {}
+                unlocalized_resume = (
+                    self._bound_map_id is not None
+                    and recovery.get('state') == 'searching'
+                    and int(recovery.get('relocalizations') or 0) == 0
+                    and int(progress.get('new_connected_nodes') or 0) == 0
+                )
+                if unlocalized_resume:
+                    result = {
+                        'state': 'ready',
+                        'saved': False,
+                        'message': 'Resume did not relocalize into the saved map; no new nodes persisted',
+                        'request_id': save_request,
+                    }
+                elif artifacts['segments']:
                     if self._session_settings.get('reprocess_on_save', True):
                         from .pointcloud_slam_rtabmap import (
                             read_node_stamps,

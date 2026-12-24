@@ -144,7 +144,7 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
                     ).fetchone() is not None
         cmd = [
             exe,
-            '--Reg/Strategy', '2' if has_rgb else '1',
+            '--Reg/Strategy', '0' if has_rgb else '1',
             '--Icp/VoxelSize', voxel,
             '--Icp/MaxCorrespondenceDistance', '0.3',
             '--Icp/CorrespondenceRatio', '0.2',
@@ -159,7 +159,7 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
             '--Grid/3D', 'false',
             '--Grid/NoiseFilteringRadius', '0.20',
             '--Grid/NoiseFilteringMinNeighbors', '4',
-            '--Grid/RayTracing', 'true',
+            '--Grid/RayTracing', 'false' if has_rgb else 'true',
             '--Grid/RangeMax', '4.0',
             '--RGBD/CreateOccupancyGrid', 'true',
             '--RGBD/ProximityBySpace', 'true',
@@ -178,11 +178,11 @@ def reprocess_database(database_path, *, timeout_s=None, use_g2o=None, force_3do
             cmd.extend(['--' + key, value])
         if has_rgb:
             cmd.extend([
-                '--Vis/MinInliers', '20',
+                '--Vis/MinInliers', '15',
                 '--Vis/MinDepth', '0.2',
                 '--Vis/MaxDepth', '4.5',
                 '--GFTT/MinDistance', '10',
-                '--Kp/MaxFeatures', '500',
+                '--Kp/MaxFeatures', '800',
                 '--RGBD/LoopCovLimited', 'true',
                 '--RGBD/NeighborLinkRefining', 'false',
             ])
@@ -268,7 +268,7 @@ def paired_sensor_odom(settings):
     return has_sensor_data and mount.get('paired_sensor_odom', mount.get('interpolate', False))
 
 
-def mapping_parameters(database_path, namespace, settings):
+def mapping_parameters(database_path, namespace, settings, *, restored=False):
     """Production scan mapping parameters, shared with the real-image smoke gate.
 
     settings supplies max_pending, voxel_size_m, max_working_nodes and
@@ -343,6 +343,16 @@ def mapping_parameters(database_path, namespace, settings):
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
                                'Kp/NNStrategy': '4', 'Vis/CorNNType': '4'})
+        if restored:
+            # Align resume relocalization with saved-map load_map so narrow-FOV
+            # RGB-D matches are not rejected by ICP verification or short WM.
+            parameters.update({
+                'Reg/Strategy': '0',
+                'Vis/MinInliers': '15',
+                'Kp/MaxFeatures': '800',
+                'Rtabmap/LoopThr': '0.08',
+                'Mem/InitWMWithAllNodes': 'true',
+            })
     if settings.get('rgbd_image_recovery'):
         parameters['motus_rgbd_image_recovery'] = True
     if paired_sensor_odom(settings):
@@ -446,7 +456,8 @@ class RtabmapProcess:
             raise RuntimeError('Refusing to overwrite native RTAB-Map database')
         if self._restored and not self.database_path.is_file():
             raise RuntimeError('Restored native RTAB-Map database is missing')
-        params = mapping_parameters(self.database_path, self.namespace, self._settings)
+        params = mapping_parameters(self.database_path, self.namespace, self._settings,
+                                    restored=self._restored)
         self.parameter_path.write_text(json.dumps({'/**': {'ros__parameters': params}}))
         self._log = self.database_path.with_suffix('.log').open('ab', buffering=0)
         command = [str(executable), '--ros-args', '--params-file', str(self.parameter_path),

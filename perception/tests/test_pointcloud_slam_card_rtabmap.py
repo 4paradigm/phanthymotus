@@ -1437,6 +1437,38 @@ def test_saved_declared_capture_mount_survives_resume_and_legacy_fallback(card, 
     assert card._session_settings['capture_mount']['declaration'] == mount
     assert card._session_settings['capture_mount']['source_clock'] == 'host_realtime'
 
+
+def test_resume_stop_skips_reprocess_and_save_when_never_relocalized(card, monkeypatch):
+    from test_pointcloud_slam_rgb_gateway import rgb_camera
+    from plugins import pointcloud_slam_rtabmap
+
+    capture(card)
+    first = call(card, 'stop_mapping')
+    card._rgb_input = {'topic': '/rgb', 'camera_info': rgb_camera()}
+    original = module.RtabmapNode
+    monkeypatch.setattr(module, 'RtabmapNode',
+                        lambda *args, restored_map=None, **kwargs: original(*args, **kwargs))
+    assert call(card, 'resume_mapping', map_name=first['map_name'])['state'] == 'running'
+
+    reprocess_calls = []
+    monkeypatch.setattr(pointcloud_slam_rtabmap, 'reprocess_database',
+                        lambda *a, **kw: reprocess_calls.append((a, kw)) or True)
+    orig_artifacts = card._node.artifacts
+
+    def unlocalized_artifacts():
+        art = orig_artifacts()
+        art['statistics']['native_recovery'] = {'state': 'searching', 'relocalizations': 0}
+        art['statistics']['backend_progress'] = {'state': 'processing', 'new_connected_nodes': 0}
+        return art
+
+    monkeypatch.setattr(card._node, 'artifacts', unlocalized_artifacts)
+    stopped = call(card, 'stop_mapping')
+    assert stopped['state'] == 'ready'
+    assert stopped['saved'] is False
+    assert reprocess_calls == []
+    maps = call(card, 'list_maps')['maps']
+    assert next(m for m in maps if m['id'] == first['map_id'])['revision'] == first['revision']
+
 @pytest.mark.parametrize('action', ['select_map', 'load_map', 'delete_map', 'resume_mapping'])
 def test_select_and_delete_require_name_and_reject_ids(card, action):
     capture(card)

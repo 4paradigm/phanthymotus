@@ -117,6 +117,18 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['sync_queue_size'] == 4
 
 
+def test_resumed_rgb_mapping_uses_visual_pnp_and_full_wm_for_fast_relocalization(tmp_path):
+    params = backend().mapping_parameters(tmp_path / 'restored.db', '/private/rgb', {
+        'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300,
+        'max_update_ms': 100, 'rgb_input': {'topic': '/rgb', 'camera_info': {}}},
+        restored=True)
+    assert params['Reg/Strategy'] == '0'
+    assert params['Vis/MinInliers'] == '15'
+    assert params['Kp/MaxFeatures'] == '800'
+    assert params['Rtabmap/LoopThr'] == '0.08'
+    assert params['Mem/InitWMWithAllNodes'] == 'true'
+
+
 def test_pointcloud_only_fused_mount_pairs_scan_and_odometry_at_gateway_rate(tmp_path):
     params = backend().mapping_parameters(tmp_path / 'map.db', '/private/fused', {
         'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300,
@@ -418,8 +430,9 @@ def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_
         conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
         conn.execute('INSERT INTO Data(id, image) VALUES (1, ?)', (b'\xff\xd8\xff\xe0fakejpeg',))
     rgb_cmd = _run_with_capture(rgb_db)
-    assert _flag(rgb_cmd, '--Reg/Strategy') == '2'
-    assert _flag(rgb_cmd, '--Vis/MinInliers') == '20'
+    assert _flag(rgb_cmd, '--Reg/Strategy') == '0'
+    assert _flag(rgb_cmd, '--Vis/MinInliers') == '15'
+    assert _flag(rgb_cmd, '--Kp/MaxFeatures') == '800'
     assert _flag(rgb_cmd, '--Vis/MinDepth') == '0.2'
     assert _flag(rgb_cmd, '--Vis/MaxDepth') == '4.5'
     assert _flag(rgb_cmd, '--GFTT/MinDistance') == '10'
@@ -438,7 +451,7 @@ def test_reprocess_database_auto_detects_rgb_images_for_hybrid_loop_closure(tmp_
     assert _flag(rgb_cmd, '--Grid/3D') == 'false'
     assert _flag(rgb_cmd, '--Grid/NoiseFilteringRadius') == '0.20'
     assert _flag(rgb_cmd, '--Grid/NoiseFilteringMinNeighbors') == '4'
-    assert _flag(rgb_cmd, '--Grid/RayTracing') == 'true'
+    assert _flag(rgb_cmd, '--Grid/RayTracing') == 'false'
     assert _flag(rgb_cmd, '--Grid/RangeMax') == '4.0'
 
     # DB with empty/NULL Data.image -> stays ICP-only (Reg/Strategy=1)
