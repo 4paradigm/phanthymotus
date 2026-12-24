@@ -786,7 +786,7 @@ def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
     from plugins.armnavi.scene import SceneSnapshot, TableSurface
 
     prof = Prof.PRESETS["dexterous_hand"]
-    cfg = P.Config(acquire_timeout_s=0.15, confirm_hits=1, confirm_window=1)
+    cfg = P.Config(acquire_timeout_s=0.15, confirm_hits=1, confirm_window=1, require_table_surface=True)
     P.adopt_descriptor(cfg, {
         "frame": "torso_link",
         "limits": {
@@ -796,6 +796,7 @@ def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
     })
     assert cfg.table_z_floor_unconfigured is True
     assert cfg.auto_table_avoidance is True
+    assert cfg.require_table_surface is True
 
     st = P.State(
         mode=P.MODE_APPROACH,
@@ -807,7 +808,7 @@ def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
     obs = Observation3D(position_base=np.array([0.48, 0.15, -0.25]), depth_m=0.7, extent_m=(0.065, 0.20), confidence=0.9)
     live_flange = (0.20, 0.15, -0.20, 0.0, 0.0, 0.0, 1.0)
 
-    # 1. No scene / no tabletop detected -> MUST NOT emit motion (holds BLIND, then FAILED on timeout)
+    # 1. Strict mode (`require_table_surface=True`): no tabletop -> BLIND, then FAILED on timeout
     dec1 = P.step(
         candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
         config=cfg, state=st, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=None),
@@ -837,7 +838,7 @@ def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
     assert dec_ok.flange_pose is not None
     assert dec_ok.status in (P.APPROACHING, P.TRANSIT)
 
-    # 3. MODE_ALIGN_INSERT without a tabletop also fails closed in BLIND
+    # 3. MODE_ALIGN_INSERT without a tabletop also fails closed in strict mode
     st_ins = P.State(
         mode=P.MODE_ALIGN_INSERT,
         target="bottle",
@@ -850,6 +851,63 @@ def test_torso_frame_without_table_fails_closed_when_depth_misses_tabletop():
         config=cfg, state=st_ins, dt=0.05, scene=None,
     )
     assert dec_ins.flange_pose is None and dec_ins.status == P.BLIND
+
+    # 4. Default mode (`require_table_surface=False`): table-free scenes (mid-air handover /
+    #    shelf) proceed bounded by ground/workspace floor `min_table_z_m`, while
+    #    `place(relation='table')` STILL fails closed when no tabletop is detected!
+    cfg_open = P.Config(acquire_timeout_s=0.15, confirm_hits=1, confirm_window=1)
+    assert cfg_open.require_table_surface is False
+    P.adopt_descriptor(cfg_open, {
+        "frame": "torso_link",
+        "limits": {
+            "lower": [-0.5, -0.7, -0.6, -1, -1, -1, -1],
+            "upper": [0.9, 0.7, 0.6, 1, 1, 1, 1],
+        },
+    })
+    st_air = P.State(
+        mode=P.MODE_APPROACH,
+        target="bottle",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg_open)),
+    )
+    dec_air = P.step(
+        candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg_open, state=st_air, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=None),
+    )
+    assert dec_air.flange_pose is not None
+    assert dec_air.status in (P.APPROACHING, P.TRANSIT)
+
+    # Even with require_table_surface=False, placing onto a table (`relation='table'`)
+    # without any detected tabletop MUST stay fail-closed!
+    st_place_tbl = P.State(
+        mode=P.MODE_PLACE,
+        target="",
+        frame="torso_link",
+        profile=prof,
+        place_relation="table",
+    )
+    dec_place_tbl = P.step(
+        candidates_3d=[], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg_open, state=st_place_tbl, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=None),
+    )
+    assert dec_place_tbl.flange_pose is None and dec_place_tbl.status == P.BLIND
+
+    # Placing `on` a visually detected shelf/box object works without a tabletop plane
+    st_place_on = P.State(
+        mode=P.MODE_PLACE,
+        target="box",
+        frame="torso_link",
+        profile=prof,
+        tracker=TargetTracker3D(P.tracker_config_from(cfg_open)),
+        place_relation="on",
+    )
+    dec_place_on = P.step(
+        candidates_3d=[obs], live_flange_pose=live_flange, has_extrinsics=True,
+        config=cfg_open, state=st_place_on, dt=0.05, scene=SceneSnapshot(frame="torso_link", table=None),
+    )
+    assert dec_place_on.flange_pose is not None
+    assert dec_place_on.status in (P.TRANSIT, P.PLACING)
 
 
 def test_upright_tabletop_object_pulls_overhead_biased_z_down_to_waist():

@@ -1189,4 +1189,54 @@ def test_place_self_masks_carried_box_validates_args_and_handles_no_grasp_wire()
     assert card_err._held_payload is not None
 
 
+def test_scene_estimator_clusters_corridor_obstacles_without_table():
+    """In table-free scenes (e.g. mid-air handover or shelf), `SceneEstimator` must still
+    detect 3D depth obstacles along the live-to-goal corridor while ignoring far-off points."""
+    intr, extr = _overhead_camera(cam_pos=(0.45, 0.0, 0.55), frame="torso_link")
+    # Build a depth map with NO horizontal tabletop — only a corridor obstacle at (0.36, 0.10, -0.10)
+    # and a target object at (0.55, 0.10, -0.10) plus a far-off wall behind the target at x=0.75.
+    h, w = intr.height, intr.width
+    depth = np.full((h, w), np.nan, dtype=np.float32)
+
+    def _stamp(pt, rad):
+        proj = cam_mod.base_to_pixel(pt, extr, intr)
+        assert proj is not None
+        pu, pv, pz = proj
+        rad_px = max(10, int(round(rad * intr.fx / max(0.2, pz))))
+        u0, u1 = max(0, int(pu) - rad_px), min(w, int(pu) + rad_px + 1)
+        v0, v1 = max(0, int(pv) - rad_px), min(h, int(pv) + rad_px + 1)
+        yy, xx = np.mgrid[v0:v1, u0:u1]
+        inside = (xx - pu) ** 2 + (yy - pv) ** 2 <= rad_px ** 2
+        sub = depth[v0:v1, u0:u1]
+        sub[inside] = float(max(0.2, pz - rad * 0.3))
+        depth[v0:v1, u0:u1] = sub
+
+    _stamp((0.36, 0.10, -0.10), 0.06)   # corridor obstacle between arm and target
+    _stamp((0.55, 0.10, -0.10), 0.05)   # target object (excluded by target_clear_radius_m)
+    _stamp((0.75, 0.10, -0.10), 0.08)   # behind target (excluded by c_x_max)
+
+    est = scene_mod.SceneEstimator()
+    snap = est.update(
+        depth_m=depth,
+        intrinsics=intr,
+        extrinsics=extr,
+        frame="torso_link",
+        workspace_lower=(-0.3, -0.6, -0.6),
+        workspace_upper=(0.85, 0.6, 0.6),
+        stamp_ms=1_700_000_000_000,
+        now_s=1_700_000_000.0,
+        target_pos_base=np.array([0.55, 0.10, -0.10]),
+        target_clear_radius_m=0.09,
+        corridor_p0=np.array([0.20, 0.10, -0.10]),
+        corridor_p1=np.array([0.55, 0.10, -0.10]),
+    )
+    assert snap.table is None
+    assert len(snap.obstacles) >= 1
+    # Obstacle near x=0.36 detected; neither target (0.55) nor behind-target point (0.75) included
+    xs = [o.center[0] for o in snap.obstacles]
+    assert any(abs(x - 0.36) < 0.08 for x in xs), snap.obstacles
+    assert all(x < 0.52 for x in xs), snap.obstacles
+
+
+
 

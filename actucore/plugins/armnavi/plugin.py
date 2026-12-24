@@ -522,6 +522,12 @@ class ArmNaviPlugin:
                         "description": "是否启用深度图自动桌面高度与桌沿前沿检测（防撞桌、免手填）",
                         "scope": "instance",
                     },
+                    "require_table_surface": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "非地面坐标系未配置 min_table_z_m 时，看不到桌面是否强制拒动（false=默认允许无桌面场景按地面/工作空间下界与 3D 障碍物保护运行；true=纯桌面作业严格防漏检）",
+                        "scope": "instance",
+                    },
                     "obstacle_avoidance": {
                         "type": "boolean",
                         "default": True,
@@ -1559,7 +1565,7 @@ class ArmNaviPlugin:
             "confirm_hits", "confirm_window", "max_coast_s",
         }
         nonneg_cfg_keys = {"transit_clearance_m", "transit_trigger_xy_m", "min_confidence", "sustain_confidence", "table_margin_m", "obstacle_margin_m"}
-        bool_cfg_keys = {"auto_table_avoidance", "obstacle_avoidance"}
+        bool_cfg_keys = {"auto_table_avoidance", "require_table_surface", "obstacle_avoidance"}
         allowed_policy_scalars = positive_cfg_keys | nonneg_cfg_keys | bool_cfg_keys | {"min_table_z_m"}
         try:
             # Validate before mutating any live config (atomic update)
@@ -1767,6 +1773,16 @@ class ArmNaviPlugin:
         out.extend(self._limit_notes)
         out.extend(self._camera_notes)
         out.extend(self._profile_notes)
+        if (
+            self._config.table_z_floor_unconfigured
+            and self._config.auto_table_avoidance
+            and not self._config.require_table_surface
+            and (self._last_scene is None or self._last_scene.table is None)
+        ):
+            out.append(
+                f"当前视野未检测到桌面平面，按地面/工作空间下界 ({self._config.min_table_z_m:.2f} m) "
+                "与 3D 障碍物保护运行（若面前存在深色/反光桌请配置 min_table_z_m 或开启 require_table_surface=true）"
+            )
         # Deduplicate while preserving order
         seen: set[str] = set()
         return [n for n in out if not (n in seen or seen.add(n))]

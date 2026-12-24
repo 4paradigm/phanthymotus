@@ -106,6 +106,7 @@ class Config:
     min_table_z_m: float = 0.02            # estimated floor fallback when auto_table_avoidance has no depth plane
     table_z_floor_unconfigured: bool = False  # set by adopt_descriptor on non-ground frames without table_z_m
     auto_table_avoidance: bool = True
+    require_table_surface: bool = False    # True = fail-closed on non-ground frames when no tabletop is seen; False = allow table-free scenes (mid-air handover/shelf) bounded by ground/workspace floor + 3D corridor obstacles
     obstacle_avoidance: bool = True
     table_margin_m: float = 0.02           # estimated 2 cm vertical/front clearance above/before detected table
     obstacle_margin_m: float = 0.03        # estimated 3 cm radial clearance around clustered obstacles
@@ -451,11 +452,18 @@ def adopt_descriptor(
             config.table_z_floor_unconfigured = True
             if config.workspace_lower[2] < -0.15 and config.min_table_z_m > config.workspace_lower[2]:
                 config.min_table_z_m = config.workspace_lower[2]
-            notes.append(
-                f"提示：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
-                f"min_table_z_m / table_z_m，将依赖深度自动桌面检测（auto_table_avoidance=true）"
-                f"作为防撞桌保护，工作空间 Z 下沿为 {config.min_table_z_m:.2f} m"
-            )
+            if config.require_table_surface:
+                notes.append(
+                    f"提示：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
+                    f"min_table_z_m / table_z_m，已启用 require_table_surface=true，"
+                    f"依赖深度自动桌面检测（auto_table_avoidance=true），无有效桌面平面时将 fail-closed 拒绝运动"
+                )
+            else:
+                notes.append(
+                    f"提示：下游为上身坐标系 {descriptor.get('frame')!r} 且未显式配置桌面高度 "
+                    f"min_table_z_m / table_z_m：检测到桌面时自动启用防撞桌保护（auto_table_avoidance=true），"
+                    f"无桌面场景（如空中递物/货架）回退至地面/工作空间下界 {config.min_table_z_m:.2f} m 与 3D 障碍物保护"
+                )
         else:
             config.table_z_floor_unconfigured = True
             notes.append(
@@ -1920,7 +1928,7 @@ def step(
                 )
                 state.phase = FAILED
                 return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
-            if scene is None or scene.table is None:
+            if config.require_table_surface and (scene is None or scene.table is None):
                 return Decision(
                     flange_pose=None,
                     status=BLIND,
@@ -1981,6 +1989,14 @@ def step(
 
     # ── Mode 2b: PLACE (lock destination -> hover transit -> vertical descend) ──
     if state.mode == MODE_PLACE:
+        # Relations that land directly on the tabletop (`table`, `left_of`, `right_of`,
+        # `front_of`) ALWAYS require a valid tabletop plane (or explicit `min_table_z_m`);
+        # `on` / `into` use the destination object's own 3D top height and only require a
+        # tabletop plane when `require_table_surface=True`.
+        needs_table_plane = (
+            state.place_relation in ("table", "left_of", "right_of", "front_of")
+            or config.require_table_surface
+        )
         if config.table_z_floor_unconfigured:
             if not config.auto_table_avoidance:
                 state.failed_reason = (
@@ -1989,7 +2005,7 @@ def step(
                 )
                 state.phase = FAILED
                 return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
-            if scene is None or scene.table is None:
+            if needs_table_plane and (scene is None or scene.table is None):
                 state.acquiring_for_s += dt
                 if state.acquiring_for_s >= config.acquire_timeout_s:
                     state.failed_reason = (
@@ -2230,10 +2246,16 @@ def step(
         state.phase = FAILED
         return Decision(flange_pose=None, status=FAILED, reason=state.failed_reason)
 
-    # Fail closed on non-ground frames (e.g. torso_link) without explicit min_table_z_m
-    # whenever auto_table_avoidance has not yet detected a valid tabletop plane in this session.
-    if config.table_z_floor_unconfigured and config.auto_table_avoidance and (
-        scene is None or scene.table is None
+    # When strict tabletop mode (`require_table_surface=True`) is enabled on non-ground
+    # frames without explicit `min_table_z_m`, fail closed until a tabletop plane is detected.
+    # When `require_table_surface=False` (default, supporting mid-air handover / shelf /
+    # table-free scenes), proceed under the ground/workspace hard floor `min_table_z_m` +
+    # corridor 3D depth obstacles + `pre_lift` safety clearance.
+    if (
+        config.table_z_floor_unconfigured
+        and config.auto_table_avoidance
+        and config.require_table_surface
+        and (scene is None or scene.table is None)
     ):
         state.acquiring_for_s += dt
         if state.acquiring_for_s >= config.acquire_timeout_s:

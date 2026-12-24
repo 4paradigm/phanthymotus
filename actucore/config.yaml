@@ -448,10 +448,14 @@ plugins:
     rate_hz: 15
     profile_preset: parallel_gripper
     standoff_m: 0.10
-    # null = 按坐标系自动（base_link 默认 0.02 m；torso_link 等非地面系优先使用深度桌面自动检测）；
+    # null = 按坐标系自动（base_link 默认 0.02 m；torso_link 等非地面系优先使用深度桌面自动检测，
+    # 无桌面场景如空中递物/货架默认回退至地面/工作空间下界与 3D 障碍物保护）；
     # 填写具体数值（含 0.02）时视为显式强制下限。
     min_table_z_m: null
     auto_table_avoidance: true
+    # false = 默认允许无桌面场景（如空中递物/货架）按地面/工作空间下界与 3D 障碍物保护运行；
+    # true = 纯桌面作业严格模式，未检测到桌面平面时 fail-closed 拒动（防深色/反光桌漏检）。
+    require_table_surface: false
     obstacle_avoidance: true
     camera_mount: auto
     # 速度与安全过渡参数（会被下游 descriptor.limits.max_velocity 夹住）

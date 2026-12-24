@@ -359,27 +359,52 @@ class SceneEstimator:
         z_hi = workspace_upper[2]
 
         fresh_obs: list[ObstacleSphere] = []
-        # Depth voxel obstacle clustering only runs on points sitting ON a detected tabletop
-        # (prevents distant walls or synthetic uniform depth planes from becoming false walls).
-        if pts.shape[0] > 0 and table is not None:
-            z_floor = table.z_m + 0.035
-            z_ceil = min(workspace_upper[2], table.z_m + 0.48)
-            tx_lo = max(x_lo, table.front_x_m - 0.06)
-            tx_hi = min(x_hi, table.back_x_m + 0.06)
-            ty_lo = max(y_lo, table.min_y_m - 0.06)
-            ty_hi = min(y_hi, table.max_y_m + 0.06)
-            mask = (
-                (pts[:, 0] >= tx_lo)
-                & (pts[:, 0] <= tx_hi)
-                & (pts[:, 1] >= ty_lo)
-                & (pts[:, 1] <= ty_hi)
-                & (pts[:, 2] >= z_floor)
-                & (pts[:, 2] <= z_ceil)
-            )
+        # Depth voxel obstacle clustering:
+        # - When a tabletop plane is detected, cluster all foreground objects sitting ON the table.
+        # - When NO table is detected (e.g. mid-air handover, shelf, open room), still cluster
+        #   workspace-local 3D depth points along the arm's live-to-goal corridor (strictly in
+        #   front of the target, never distant room walls behind it) so shelves, stands, or
+        #   people near the path remain avoided.
+        if pts.shape[0] > 0:
+            if table is not None:
+                z_floor = table.z_m + 0.035
+                z_ceil = min(workspace_upper[2], table.z_m + 0.48)
+                tx_lo = max(x_lo, table.front_x_m - 0.06)
+                tx_hi = min(x_hi, table.back_x_m + 0.06)
+                ty_lo = max(y_lo, table.min_y_m - 0.06)
+                ty_hi = min(y_hi, table.max_y_m + 0.06)
+                mask = (
+                    (pts[:, 0] >= tx_lo)
+                    & (pts[:, 0] <= tx_hi)
+                    & (pts[:, 1] >= ty_lo)
+                    & (pts[:, 1] <= ty_hi)
+                    & (pts[:, 2] >= z_floor)
+                    & (pts[:, 2] <= z_ceil)
+                )
+            elif corridor_p0 is not None and corridor_p1 is not None:
+                c_x_max = min(workspace_upper[0], max(float(corridor_p0[0]), float(corridor_p1[0])) - 0.03)
+                c_x_min = max(0.14, workspace_lower[0])
+                if c_x_max > c_x_min:
+                    mask = (
+                        (pts[:, 0] >= c_x_min)
+                        & (pts[:, 0] <= c_x_max)
+                        & (pts[:, 1] >= workspace_lower[1])
+                        & (pts[:, 1] <= workspace_upper[1])
+                        & (pts[:, 2] >= workspace_lower[2] + 0.03)
+                        & (pts[:, 2] <= workspace_upper[2] - 0.03)
+                    )
+                else:
+                    mask = np.zeros(pts.shape[0], dtype=bool)
+            else:
+                mask = np.zeros(pts.shape[0], dtype=bool)
             if target_pos_base is not None:
                 d_tgt = np.linalg.norm(pts - target_pos_base[None, :], axis=1)
                 mask &= d_tgt > max(0.075, float(target_clear_radius_m))
             obs_pts = pts[mask]
+            # When no tabletop plane was detected, ignore a degenerate single-depth flat
+            # sheet spanning the whole frame (e.g. uniform synthetic depth or blank wall).
+            if table is None and pts.shape[0] > 400 and float(np.ptp(pts[:, 2])) < 0.015:
+                obs_pts = obs_pts[:0]
             if obs_pts.shape[0] >= self._min_voxel_points:
                 v = self._obstacle_voxel_m
                 grid = np.floor(obs_pts / v).astype(np.int64)
@@ -418,6 +443,9 @@ class SceneEstimator:
                             if len(clusters) >= self._max_obstacles * 3:
                                 break
                     for cc, cr, _ in clusters:
+                        if table is None and corridor_p0 is not None and corridor_p1 is not None:
+                            if segment_to_point_distance(corridor_p0, corridor_p1, cc) > 0.28 + cr:
+                                continue
                         fresh_obs.append(
                             ObstacleSphere(
                                 center=(float(cc[0]), float(cc[1]), float(cc[2])),
