@@ -954,6 +954,7 @@ class TrajectoryPlanner:
         tasks: list[TaskTarget] = []
         starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         goals: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+        joint_interp: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         pose_parts: list[str] = []
 
         for sub in sub_steps:
@@ -970,6 +971,23 @@ class TrajectoryPlanner:
                 goals[pname] = (p_des, p_mask, R_des)
                 pose_parts.append(pname)
                 tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+            elif stype == "movej":
+                # Validate & resolve joint target via plan_movej so limits/names match identically
+                jplan = self.plan_movej(
+                    q_cur,
+                    part=pname,
+                    target=sub["target"],
+                    mode=str(sub.get("mode", "absolute")),
+                    speed=float(sub.get("speed", default_speed)),
+                    q_obs=q_obs,
+                )
+                q_jgoal = jplan.segments[-1].waypoints[-1]
+                p_idx = list(self.tree.parts[pname].act_indices)
+                q_s_part = np.array([q_cur[i] for i in p_idx], dtype=float)
+                q_g_part = np.array([q_jgoal[i] for i in p_idx], dtype=float)
+                j_mask = np.ones(len(p_idx), dtype=bool)
+                joint_interp[pname] = (q_s_part, q_g_part, j_mask)
+                tasks.append(TaskTarget(part=pname, mode="joint", joint_values=q_g_part, joint_mask=j_mask))
             elif stype == "look_at":
                 raw_t = sub.get("target_m") if sub.get("target_m") is not None else sub.get("position")
                 if raw_t is None:
@@ -979,8 +997,7 @@ class TrajectoryPlanner:
             elif stype == "aperture":
                 tasks.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(sub["value"])))
             else:
-                # For mixed arc/movej parallel, plan independently and merge non-overlapping joints
-                raise PlanError("unsupported_parallel_step", f"parallel step type {stype!r} not yet supported in coupled group")
+                raise PlanError("unsupported_parallel_step", f"parallel step type {stype!r} not supported in coupled group")
 
         lock_pair = None
         if lock_relative_pose and len(pose_parts) >= 2:
@@ -1006,6 +1023,9 @@ class TrajectoryPlanner:
                     p_mid = (1.0 - a) * p0 + a * p_des
                     R_mid = _slerp(R0, R_des, a) if R_des is not None else None
                     step_tasks.append(TaskTarget(part=t.part, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
+                elif t.mode == "joint" and t.part in joint_interp:
+                    qs_p, qg_p, jm_p = joint_interp[t.part]
+                    step_tasks.append(TaskTarget(part=t.part, mode="joint", joint_values=(1.0 - a) * qs_p + a * qg_p, joint_mask=jm_p))
                 else:
                     step_tasks.append(t)
             sr = self.solver.solve_ik(

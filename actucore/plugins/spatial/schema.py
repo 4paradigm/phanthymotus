@@ -24,9 +24,12 @@ def build_tool_schema(
         "type": "processor",
         "description": (
             "通用全身空间动作控制卡片（Space → Control，自动适配单/双臂、垂直滑轨/旋转腰腿/头部/夹爪等 URDF 构型，"
-            "内置 S 曲线平滑、量纲归一化 Task-Space QP、严格分体隔离与 URDF 全链 CBF 自碰撞避让）：将三维空间目标、动作序列或关节目标转换为底层控制。"
-            "提供 7 个动作：get_state、move、movej、execute、stop_motion、set_frame、remove_frame。"
-            "位置单位米，姿态为单位四元数 [qx, qy, qz, qw]，速度默认 1.0；base 轴向与可用部件以 get_state() 为准。"
+            "内置 S 曲线平滑、Task-Space QP、严格分体隔离与 URDF 全链 CBF 自碰撞避让）。"
+            "【调用原则】1) 先调 get_state 读当前位姿（position_m、pointing_dir_in_base、z_range_m、body_landmarks_m）；"
+            "2) 空间移动优先用 move 且**不要随意编造 quat_xyzw**（留空即 3-DoF 位置控制，最可靠）；"
+            "3) 调躯干/升降高度优先用 move 传 position:[null, null, z]（z 须在 z_range_m 内，勿锁死 X/Y）；"
+            "4) 抬头/低头/转头看方向优先用 execute 的 look_at（看高处 z 大=抬头，看低处 z 小=低头）；"
+            "5) 仅在明确关节方向（参考 axis_in_base 右手定则）或按 suggested_torso 调整时用 movej。"
         ),
         "topic_in": [
             {"format": "sensor/skeleton", "desc": "接 joints 全身实时关节状态（必需，通过连线传入绝对话题）"},
@@ -169,19 +172,19 @@ def build_tool_schema(
             "x-action-params": {
                 "get_state": {
                     "params": [],
-                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、base_frame.axes、floor_z_m、所有 parts 位姿/controllable_axes/关节列表/限位、body_landmarks_m 与当前会话 frames。",
+                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、base_frame.axes（前后左右上下）、floor_z_m、body_landmarks_m，以及各 part 的 position_m、pointing_dir_in_base（朝向单位向量）、z_range_m（躯干/升降高度范围）、controllable_axes、关节当前值/axis_in_base/limits。",
                 },
                 "move": {
                     "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（严格只动所选 part，永不擅自动其他部件；若末端不可达但调整共享躯干/升降轴可达会返回 torso_adjustment_required 与 suggested_torso，仍不可达返回 out_of_reach 与 suggested_base_pose；API 可传 dry_run、stop_on_contact）：part='all' 仅限 frame='relative'；position 支持 null 轴通配；quat_xyzw 留空为 3-DoF。",
+                    "description": "单步空间移动（严格只动所选 part，永不擅自动其他部件；不可达时返回 torso_adjustment_required+suggested_torso 或 out_of_reach+suggested_base_pose）：**一般动作留空 quat_xyzw 走 3-DoF**（勿编造四元数）；调躯干/升降高度传 [null,null,z]；part='all' 仅限 frame='relative'。",
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检，API 可传 dry_run）：target 只收 {\"关节名\":值} 或 [q1,q2,...]（单位 m/rad，支持 null 保持）；正负方向请按右手定则对照 get_state() 的 axis_in_base。调整多连杆躯干高度请优先用 move 配合 [null,null,z]；控制视角/抬头低头请优先用 execute 的 look_at。",
+                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检）：仅在明确关节方向（对照 get_state() 的 axis_in_base 右手定则）或按 suggested_torso 调整时使用；调躯干高度优先用 move([null,null,z])，抬头/低头优先用 execute 的 look_at。",
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检，API 可传 dry_run）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；多部件协同时显式并行 [stepA, stepB] 或 {\"parallel\":[...],\"lock_relative_pose\":true}；每步支持 frame/speed/stop_on_contact；repeat=-1 持续循环直至 stop_motion。",
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture；多部件同时动作直接用 parallel 块（支持混用 move/movej/look_at/aperture，如 {\"parallel\":[...],\"lock_relative_pose\":false}）；每步支持 frame/speed/stop_on_contact；repeat=-1 持续循环直至 stop_motion。",
                 },
                 "stop_motion": {
                     "params": ["part"],

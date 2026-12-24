@@ -914,3 +914,24 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     assert "arm_r" in tools[0]["inputSchema"]["x-resource"]
     st_ax = plugin.dispatch("action_sequence", {"action": "get_state"})
     assert "axis_in_base" in st_ax["parts"]["right_arm"]["joints"][0]
+    assert "pointing_dir_in_base" in st_ax["parts"]["right_arm"]
+    assert "z_range_m" in st_ax["parts"]["torso"]
+    # 11. parallel supports mixing move + movej in one coupled group
+    head_j0 = plugin._tree.act_joint_names[plugin._tree.parts["head"].act_indices[0]]
+    par_mix = plugin.dispatch(
+        "action_sequence",
+        {
+            "action": "execute",
+            "dry_run": True,
+            "steps": [
+                {
+                    "parallel": [
+                        {"type": "move", "part": "right_arm", "frame": "relative", "position": [0.0, 0.0, 0.02]},
+                        {"type": "movej", "part": "head", "mode": "absolute", "target": {head_j0: 0.1}},
+                    ],
+                    "lock_relative_pose": False,
+                }
+            ],
+        },
+    )
+    assert par_mix["ok"] is True, par_mix

@@ -519,15 +519,30 @@ class SpatialActionSequencePlugin:
                         ],
                     }
                 )
-            parts_out[pname] = {
+            pointing_dir = [round(float(R[0, 0]), 3), round(float(R[1, 0]), 3), round(float(R[2, 0]), 3)]
+            part_entry: dict[str, Any] = {
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
                 "position_m": [round(float(v), 4) for v in p],
                 "quat_xyzw": [round(float(v), 4) for v in q_xyzw],
+                "pointing_dir_in_base": pointing_dir,
                 "joint_types": list(spec.joint_types),
                 "controllable_axes": list(spec.controllable_axes),
                 "joints": joints_info,
             }
+            # For shared torso/lift parts (cost_tier==1), estimate reachable upright Z range from URDF limits
+            if spec.cost_tier == 1 and spec.tip_link in fk:
+                z_samples = [float(p[2])]
+                for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    q_s = q_meas.copy()
+                    for idx in spec.act_indices:
+                        if tree.act_types[idx] != "continuous":
+                            q_s[idx] = tree.act_lower[idx] + frac * (tree.act_upper[idx] - tree.act_lower[idx])
+                    fk_s = tree.forward_kinematics(q_s, q_obs)
+                    if not tree.has_rotational_torso_pitch or tree.torso_tilt_rad(fk_s) <= math.radians(30.0):
+                        z_samples.append(float(tree.part_pose(pname, fk_s)[0][2]))
+                part_entry["z_range_m"] = [round(min(z_samples), 3), round(max(z_samples), 3)]
+            parts_out[pname] = part_entry
         floor_z = self._collision.floor_z_m if self._collision is not None else None
         out: dict[str, Any] = {
             "ok": True,
