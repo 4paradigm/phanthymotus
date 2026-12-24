@@ -2490,3 +2490,53 @@ def test_load_map_prewarm_adoption_and_ready_timer_reset(tmp_path, monkeypatch):
     loc.rebind(on_localized=cb, on_info=cb)
     assert loc._on_localized is cb and loc._on_info is cb
     loc.close()
+
+
+def test_cold_start_relocalization_rejects_single_low_inlier_and_confirms_consensus():
+    import numpy as np
+    from plugins.pointcloud_slam_navigation_ros import SavedNavigationNode
+
+    node = SavedNavigationNode.__new__(SavedNavigationNode)
+    node._condition = threading.Condition()
+    node._closed = False
+    node._project_stop = threading.Event()
+    node._latest = (1, np.eye(4), np.eye(4), 1.0)
+    node._status = {'state': 'searching'}
+    node._anchor = None
+    node._miss_streak = 0
+    node._last_diag = {}
+    node._has_rgb_sub = True
+    node._candidate_anchor = None
+    node._cold_candidate = None
+    node._last_localized_pose = None
+    node._last_localized_anchor = None
+    published = []
+    node._publish_current = lambda: (
+        node._status.update({'state': 'localized'}),
+        published.append(node._anchor[1].copy()),
+    )
+
+    pose_wrong = np.eye(4)
+    pose_wrong[0, 3], pose_wrong[1, 3] = -0.16, -0.11
+    # Single low-inlier match (inliers=26) must be buffered, not locked.
+    node._on_native_localized(100, pose_wrong, np.eye(4), 10.0, {'loop_closure_id': 2, 'visual_inliers': 26})
+    assert node._anchor is None and not published
+
+    # Inconsistent 2nd low-inlier match (3 m away) replaces buffer without locking.
+    pose_real = np.eye(4)
+    pose_real[0, 3], pose_real[1, 3] = 2.89, -1.15
+    node._on_native_localized(200, pose_real, np.eye(4), 11.0, {'loop_closure_id': 568, 'visual_inliers': 28})
+    assert node._anchor is None and not published
+
+    # Consistent 2nd low-inlier match within 0.5 m & 20 deg confirms and locks.
+    pose_real2 = pose_real.copy()
+    pose_real2[0, 3] += 0.12
+    node._on_native_localized(300, pose_real2, np.eye(4), 12.0, {'loop_closure_id': 569, 'visual_inliers': 25})
+    assert node._anchor is not None and len(published) == 1
+
+    # High-confidence match (inliers=54) locks immediately on first frame.
+    node._status = {'state': 'searching'}
+    node._anchor = None
+    node._cold_candidate = None
+    node._on_native_localized(400, pose_real, np.eye(4), 20.0, {'loop_closure_id': 570, 'visual_inliers': 54})
+    assert node._anchor is not None and len(published) == 2

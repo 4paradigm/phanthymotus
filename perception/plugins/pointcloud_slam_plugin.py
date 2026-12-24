@@ -1281,6 +1281,7 @@ class PointCloudSlamPlugin:
             self._save_status = {'state': 'saving', 'request_id': request}
             def finish():
                 try:
+                    self._close_warm_localizer()
                     if previous:
                         previous.join()
                     self._views_idle.wait()

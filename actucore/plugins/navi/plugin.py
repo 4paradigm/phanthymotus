@@ -1866,8 +1866,12 @@ class NaviPlugin:
                 and (self._state.reverse_cooldown_s <= 0.0 or self._state.reverse_escaping)):
             rev_speed = max(self._config.reverse_escape_speed, self._config.floor_vx)
             rev_vx = max(self._config.vx_min, -rev_speed)
-            max_static_rev_m = min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)
             has_live_lidar = bool(depth and depth.get("lidar_verified_mount"))
+            max_static_rev_m = (
+                self._config.reverse_escape_max_m
+                if has_live_lidar
+                else min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)
+            )
             rev_clear = (clear_live((rev_vx, 0., 0.)) if has_live_lidar
                          else clear((rev_vx, 0., 0.), onward))
             if (abs(rev_vx) >= self._config.floor_vx - 1e-6 and rev_clear):
@@ -3002,6 +3006,8 @@ class NaviPlugin:
         if frame is not None and mount is not None and (
                 self._paired_depth is None or self._paired_depth[0] < source_ns):
             self._paired_depth = source_ns, *frame, mount
+            if isinstance(frame[0], (bytes, bytearray)):
+                self._depth_decode_event.set()
             return frame[1]  # First local receipt of this depth frame.
         return None
 
