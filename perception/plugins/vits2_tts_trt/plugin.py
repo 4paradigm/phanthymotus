@@ -677,7 +677,6 @@ class _Vits2TTSNode(Node):
                 if speaking_notified:
                     fire_hook("on_idle")
                 speaking_notified = False
-                speaking_notified = False
                 _complete_action(action_id, text, frames_sent, interrupted)
                 if interrupted:
                     log.info(

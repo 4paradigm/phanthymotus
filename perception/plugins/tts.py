@@ -142,7 +142,13 @@ def _post_json(path: str, payload: dict, timeout: float) -> None:
     urllib.request.urlopen(request, timeout=timeout, context=_unverified_ssl_context())
 
 
-_HOOK_QUEUE: queue.Queue = queue.Queue()
+# Pending hooks kept at most. While agent-core is unreachable each call waits
+# out its 2 s timeout, so speech queues hooks faster than the sender drains them
+# (two per ~3 s utterance). The bound keeps the backlog small and, once
+# agent-core is back, what it replays is the recent state rather than minutes of
+# stale on_speaking / on_idle pairs.
+_HOOK_QUEUE_MAX = 32
+_HOOK_QUEUE: queue.Queue = queue.Queue(maxsize=_HOOK_QUEUE_MAX)
 _HOOK_SENDER: threading.Thread | None = None
 _HOOK_SENDER_LOCK = threading.Lock()
 
@@ -181,6 +187,10 @@ def fire_hook(name: str, params: dict | None = None) -> None:
     hook waits behind it at most that long. The queue put sits inside the
     sender lock so the enqueue order is the call order even when two threads
     fire concurrently.
+
+    The queue is bounded. When it is full the oldest pending hook is dropped to
+    make room, so a backlog never grows without limit and never delays the
+    newest state for long. The sender never blocks on it.
     """
     global _HOOK_SENDER
     with _HOOK_SENDER_LOCK:
@@ -188,7 +198,15 @@ def fire_hook(name: str, params: dict | None = None) -> None:
             _HOOK_SENDER = threading.Thread(
                 target=_hook_sender, name="tts-hooks", daemon=True)
             _HOOK_SENDER.start()
-        _HOOK_QUEUE.put((name, params))
+        while True:
+            try:
+                _HOOK_QUEUE.put_nowait((name, params))
+                break
+            except queue.Full:
+                try:
+                    _HOOK_QUEUE.get_nowait()
+                except queue.Empty:
+                    pass   # the sender drained it between the two calls
 
 
 def utterance_error(item) -> bool:

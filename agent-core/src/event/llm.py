@@ -1189,10 +1189,9 @@ _NARRATION_MAX_CHARS = 200
 _SENTENCE_ENDS = '。！？!?；;…'
 
 
-_NARRATION_ERROR_MARK = '[ERROR]'
-# The model may echo the marker with full-width brackets; accept both so the
-# marker is never read aloud and the error state is not lost.
-_NARRATION_ERROR_MARKS = (_NARRATION_ERROR_MARK, '【ERROR】')
+# The model may echo the [ERROR] marker with full-width brackets; accept both so
+# the marker is never read aloud and the error state is not lost.
+_NARRATION_ERROR_MARKS = ('[ERROR]', '【ERROR】')
 
 
 def _split_narration_error(text: str) -> tuple[str, bool]:

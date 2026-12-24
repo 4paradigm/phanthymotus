@@ -53,6 +53,39 @@ def test_fire_hook_delivers_in_call_order(monkeypatch):
                        == ["on_speaking", "on_idle"])
 
 
+def test_fire_hook_keeps_only_the_newest_hooks_when_backed_up(monkeypatch):
+    """With agent-core unreachable each hook waits out its 2 s timeout, so an
+    unbounded queue would grow for as long as speech continues and then replay
+    minutes of stale state once agent-core is back. The queue is bounded: the
+    oldest pending hook is dropped to make room for the newest."""
+    import queue
+
+    monkeypatch.setattr(tts, "_HOOK_QUEUE_MAX", 8)
+    monkeypatch.setattr(tts, "_HOOK_QUEUE", queue.Queue(maxsize=8))
+    monkeypatch.setattr(tts, "_HOOK_SENDER", None)
+    sent, release = [], threading.Event()
+
+    def slow_post(path, payload, timeout):
+        sent.append(payload["hook"])
+        assert release.wait(5)   # hold the sender: the backlog builds up behind it
+
+    monkeypatch.setattr(tts, "_post_json", slow_post)
+    names = [f"h{i}" for i in range(40)]
+    try:
+        for name in names:
+            tts.fire_hook(name)
+        assert _wait_until(lambda: len(sent) >= 1), "the sender took the first hook"
+
+        held = [sent[-1]] + [item[0] for item in list(tts._HOOK_QUEUE.queue)]
+        assert len(held) <= 8, "at most _HOOK_QUEUE_MAX hooks are held at once"
+        # What survives is the tail of the call sequence: one in flight, the
+        # rest waiting, the oldest dropped.
+        assert held == names[len(names) - len(held):]
+    finally:
+        release.set()
+        _wait_until(lambda: tts._HOOK_QUEUE.qsize() == 0)
+
+
 def test_speak_lists_the_error_flag():
     schema = tts.TOOLS[0]["inputSchema"]
     assert schema["properties"]["error"]["type"] == "boolean"
