@@ -33,8 +33,8 @@ from .config import Config
 from .pr_context import PRContext
 from .review_trace import ReviewTrace
 from .reviewer import (
-    TransientLLMError, chat_completions_url, describe_http_failure, request_id,
-    explain_empty_completion,
+    TransientLLMError, assemble_stream, chat_completions_url, describe_http_failure,
+    explain_empty_completion, request_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -902,24 +902,43 @@ class ReviewAgent:
         `tool_choice` is "auto" for every exploration round and pinned to
         `finish_review` for the one forced call at the end.
         """
-        resp = await client.post(
-            self._endpoint,
+        body = self._request_body(messages, tool_choice, relaxed)
+        # Streamed, so the router sees a first byte within seconds. A
+        # non-streaming call that runs past ~120 s made the router give up on
+        # its main upstream and retry on a stricter one, which answered 400 to
+        # requests the first had accepted (the router operator's diagnosis,
+        # 12-24). The stream is folded back into the usual response shape.
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+        async with client.stream(
+            "POST", self._endpoint,
             headers={
                 "Authorization": f"Bearer {self._cfg.llm_api_key}",
                 "Content-Type": "application/json",
             },
-            json=self._request_body(messages, tool_choice, relaxed),
-        )
-        # Shares the diagnosable failure messages with the single-call path: a
-        # gateway answering 200 with its web UI otherwise surfaces as
-        # "Expecting value: line 1 column 1", hiding the cause.
-        data = describe_http_failure(resp, self._endpoint)
+            json=body,
+        ) as resp:
+            rid = request_id(resp)
+            ctype = resp.headers.get("content-type", "")
+            if resp.status_code >= 400 or "event-stream" not in ctype:
+                # An error, or a gateway that ignored `stream` and answered
+                # with one JSON body. Either way the old path handles it, with
+                # its diagnosable failure messages: a gateway answering 200
+                # with its web UI otherwise surfaces as "Expecting value: line
+                # 1 column 1", hiding the cause.
+                await resp.aread()
+                data = describe_http_failure(resp, self._endpoint)
+            else:
+                data = assemble_stream(
+                    [line async for line in resp.aiter_lines()],
+                    self._endpoint, rid,
+                )
         try:
             msg = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as e:
             raise RuntimeError(
                 f"unexpected response shape from {self._endpoint} ({e}): "
-                f"{resp.text[:200]}"
+                f"{json.dumps(data)[:200]}"
             ) from e
 
         # The SDK-less path needs the same defensive fixups agent-core applies:
@@ -928,7 +947,6 @@ class ReviewAgent:
         # Bookkeeping like `_finish_reason`, so it is stripped before sending. It
         # is traced on every round, not only on failures: a slow round that
         # still succeeded (the ~128 s failover) is worth a report too.
-        rid = request_id(resp)
         if rid:
             out["_request_id"] = rid
         try:
