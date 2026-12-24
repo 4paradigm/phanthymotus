@@ -540,8 +540,26 @@ class KinematicTree:
                     self.act_cost_tier[i] = 1
         self.shared_ancestor_indices = tuple(sorted(shared))
 
-        # Compute controllable_axes numerically at nominal pose for each part
-        fk_nom = self.forward_kinematics(self.q_nom)
+        # Compute controllable_axes as the union across nominal + deterministic
+        # interior poses so arms whose q_nom is a straight-up singularity (e.g.
+        # 6/7-DoF tabletop arms like CR3/RM75) still report all 6 controllable axes.
+        sample_qs: list[np.ndarray] = [self.q_nom]
+        if self.dof > 0:
+            span = np.where(
+                np.isfinite(self.act_upper - self.act_lower),
+                self.act_upper - self.act_lower,
+                2.0,
+            )
+            q_lo = np.where(np.isfinite(self.act_lower), self.act_lower, -1.0)
+            q_s1 = np.where(self.act_locked, self.q_nom, q_lo + 0.35 * span)
+            q_s2 = np.where(
+                self.act_locked,
+                self.q_nom,
+                q_lo + np.array([0.65 if (i % 2 == 0) else 0.30 for i in range(self.dof)], dtype=float) * span,
+            )
+            sample_qs.extend([q_s1, q_s2])
+        sample_fks = [self.forward_kinematics(qs) for qs in sample_qs]
+        axis_labels = ("x", "y", "z", "rx", "ry", "rz")
         for p in self.parts.values():
             if p.task_kind == "aperture":
                 p.controllable_axes = ("aperture",)
@@ -550,19 +568,14 @@ class KinematicTree:
             elif p.task_kind == "planar":
                 p.controllable_axes = ("x", "y", "yaw")
             else:
-                J = self.link_jacobian(p.tip_link, fk_nom, p.tcp_offset)
-                # Inspect columns belonging to this part's own actuated indices
-                if p.act_indices:
-                    J_local = J[:, list(p.act_indices)]
-                else:
-                    J_local = J
-                axis_labels = ("x", "y", "z", "rx", "ry", "rz")
-                ctrl = [
-                    axis_labels[r]
-                    for r in range(6)
-                    if float(np.linalg.norm(J_local[r, :])) > 1e-4
-                ]
-                p.controllable_axes = tuple(ctrl)
+                active = [False] * 6
+                for fk_s in sample_fks:
+                    J = self.link_jacobian(p.tip_link, fk_s, p.tcp_offset)
+                    J_local = J[:, list(p.act_indices)] if p.act_indices else J
+                    for r in range(6):
+                        if float(np.linalg.norm(J_local[r, :])) > 1e-4:
+                            active[r] = True
+                p.controllable_axes = tuple(axis_labels[r] for r in range(6) if active[r])
 
     def _detect_rotational_torso_pitch(self) -> bool:
         """True only if shared torso chain contains non-locked revolute pitch/roll axes."""

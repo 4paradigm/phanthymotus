@@ -682,3 +682,58 @@ def test_three_tier_floor_inference_and_all_link_floor_guard():
     # Explicit descriptor.floor_z_m overrides when provided
     chk_c_override = CollisionChecker(tree_c, margin_m=0.02, descriptor_floor_z_m=-0.9)
     assert chk_c_override.infer_floor_z(fk_c) == -0.9
+
+
+def test_tabletop_arm_singular_zero_pose_axes_and_compact_home_clearance():
+    """A 6-DoF tabletop arm standing straight up at q_nom=0 must still report all
+    6 controllable axes (x,y,z,rx,ry,rz) and never deadlock on tight home clearance."""
+    arm_urdf = """<?xml version="1.0"?>
+<robot name="vertical_6dof">
+  <link name="base_link"/>
+  <link name="l1"/><link name="l2"/><link name="l3"/>
+  <link name="l4"/><link name="l5"/><link name="l6"/>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="l1"/>
+    <origin xyz="0 0 0.15"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="1.5"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="l1"/><child link="l2"/>
+    <origin xyz="0 0 0.10"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.5"/>
+  </joint>
+  <joint name="j3" type="revolute">
+    <parent link="l2"/><child link="l3"/>
+    <origin xyz="0 0 0.30"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.5"/>
+  </joint>
+  <joint name="j4" type="revolute">
+    <parent link="l3"/><child link="l4"/>
+    <origin xyz="0 0 0.25"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="2.0"/>
+  </joint>
+  <joint name="j5" type="revolute">
+    <parent link="l4"/><child link="l5"/>
+    <origin xyz="0 0 0.08"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="2.0"/>
+  </joint>
+  <joint name="j6" type="revolute">
+    <parent link="l5"/><child link="l6"/>
+    <origin xyz="0 0 0.08"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="2.0"/>
+  </joint>
+</robot>
+"""
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["j1", "j2", "j3", "j4", "j5", "j6"],
+        "limits": {"lower": [-3.14, -2.5, -2.5, -3.14, -2.5, -3.14], "upper": [3.14, 2.5, 2.5, 3.14, 2.5, 3.14], "max_velocity": [1.5] * 6},
+        "groups": [{"name": "arm", "offset": 0, "count": 6, "unit": "rad", "resource": "arm", "cost_tier": 0}],
+    }
+    tree = KinematicTree(arm_urdf, desc)
+    assert tree.parts["arm"].controllable_axes == ("x", "y", "z", "rx", "ry", "rz")
+    chk = CollisionChecker(tree, margin_m=0.02)
+    fk0 = tree.forward_kinematics(tree.q_nom)
+    assert chk.evaluate(fk0)[0] is True

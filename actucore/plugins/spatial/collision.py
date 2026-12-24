@@ -306,11 +306,12 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                # Skip pairs that already overlap in nominal URDF pose (e.g. tight housing)
+                # Skip pairs that are already within margin_m at nominal URDF pose
+                # (e.g. tight housings or compact 3-hop arm links at home).
                 pa1, pa2 = self._world_seg(ca, fk_nom)
                 pb1, pb2 = self._world_seg(cb, fk_nom)
                 _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                if dist - ca.radius - cb.radius < -0.005:
+                if dist - ca.radius - cb.radius < self.margin_m:
                     continue
                 self.check_pairs.append((i, j))
 
