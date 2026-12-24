@@ -1924,3 +1924,22 @@ def test_place_cross_track_replan_is_non_blocking(place_card):
         real_time.sleep(0.01)
     assert route.replanning is False
     assert route.recovery == ""
+
+
+def test_corridor_obstacle_near_ignores_open_side_walls_and_detects_lane_obstacle():
+    from plugins.navi.local_esdf import LocalEsdf
+
+    esdf = LocalEsdf()
+    # Open 1.5 m wide corridor: walls at y = +0.75 m and y = -0.75 m.
+    xs = np.linspace(0.0, 1.4, 29)
+    walls = np.vstack([
+        np.column_stack([xs, np.full_like(xs, 0.75)]),
+        np.column_stack([xs, np.full_like(xs, -0.75)]),
+    ])
+    esdf.update(walls, now_s=1.0)
+    assert esdf.corridor_obstacle_near(half_width_m=0.30, lookahead_m=1.05, margin_m=0.08) is False
+
+    # Add an obstacle encroaching on the forward centerline at x = 0.80 m, y = 0.10 m.
+    obs = np.vstack([walls, np.array([[0.80, 0.10], [0.80, 0.05], [0.85, 0.10]])])
+    esdf.update(obs, now_s=1.1)
+    assert esdf.corridor_obstacle_near(half_width_m=0.30, lookahead_m=1.05, margin_m=0.08) is True

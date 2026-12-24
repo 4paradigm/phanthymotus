@@ -139,19 +139,18 @@ class LocalEsdf:
     def corridor_obstacle_near(
         self,
         half_width_m: float,
-        lookahead_m: float = 1.25,
-        margin_m: float = 0.28,
+        lookahead_m: float = 1.05,
+        margin_m: float = 0.08,
     ) -> bool:
-        """Return True only if an obstacle encroaches on the forward driving lane."""
-        xs = np.linspace(0.35, lookahead_m, 10)
-        half_lane = float(half_width_m) + float(margin_m)
-        ys = np.linspace(-half_lane, half_lane, 11)
+        """Return True only if an obstacle encroaches on the robot's forward centerline lane."""
+        xs = np.linspace(0.30, lookahead_m, 9)
+        ys = np.array([-0.08, 0.0, 0.08], dtype=np.float64)
         xx, yy = np.meshgrid(xs, ys)
         gx = np.floor(xx / _RES_M + _HALF).astype(np.int32)
         gy = np.floor(yy / _RES_M + _HALF).astype(np.int32)
         in_g = (gx >= 0) & (gx < _GRID_N) & (gy >= 0) & (gy < _GRID_N)
         vals = np.where(in_g, self._esdf[np.clip(gy, 0, _GRID_N - 1), np.clip(gx, 0, _GRID_N - 1)], _MAX_DIST_M)
-        return bool(float(vals.min()) < float(half_width_m) + 0.12)
+        return bool(float(vals.min()) < float(half_width_m) + float(margin_m))
 
     def turn_side_blocked_ahead_clear(
         self,

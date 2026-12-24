@@ -1445,8 +1445,9 @@ class NaviPlugin:
         route = self._place_route
         if route.recovery == "planning":
             return wait_for_route("正在从恢复的定位重新规划路径")
-        lookahead_m = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
-                          2. * self._config.half_width_m)
+        base_lookahead = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
+                             2. * self._config.half_width_m)
+        lookahead_m = max(base_lookahead, 1.05) if self._published_twist[0] > 0.10 else base_lookahead
         if route.escape_target is not None:
             # Check if the robot has reached clear free space and can hand over
             # to normal static-map-guided tracking. Require a small 5 cm margin
@@ -1591,22 +1592,30 @@ class NaviPlugin:
                                    for axis, base in zip(("vx", "vy", "wz"), prior or (0., 0., 0.)))
                              for prior in origins)
 
-        def clear(twist, onward=None, *, static_map=True):
+        def clear(twist, onward=None, *, static_map=True, body_points=None):
             # The requested curvature and the driver's per-axis limited
             # curvature can differ, even in sign during a reversal.
+            pts = decision.place_body_points if body_points is None else body_points
             candidates = dict.fromkeys([twist] + [self._limited_step(twist, prior) for prior in origins])
             return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
-                                               body_points=decision.place_body_points,
+                                               body_points=pts,
                                                static_map=static_map)
                        for candidate in candidates)
 
+        live_near_pts = decision.place_body_points
+        if live_near_pts is not None and len(live_near_pts):
+            import numpy as _np
+            _arr = _np.asarray(live_near_pts, dtype=float)
+            if _arr.ndim == 2 and _arr.shape[1] >= 2:
+                _near = (_arr[:, 0] >= -0.8) & (_arr[:, 0] <= 2.2) & (_np.abs(_arr[:, 1]) <= 1.5)
+                live_near_pts = _arr[_near] if _near.any() else _arr[:0]
+
         def clear_live(twist):
             # Fast live-sensor-only rear-corner/body-sweep guard (no static-map
-            # veto). Protects narrow-FOV RGB-D robots from swinging a rear corner
-            # into an unmapped or remembered doorjamb even without 2D LiDAR.
-            if decision.place_body_points is None or not len(decision.place_body_points):
+            # veto). Crops to near-field points once per tick to keep 10 Hz fast.
+            if live_near_pts is None or not len(live_near_pts):
                 return True
-            return clear(twist, onward=None, static_map=False)
+            return clear(twist, onward=None, static_map=False, body_points=live_near_pts)
 
         if need_goal_align:
             if decision.status == policy_mod.BLIND:
@@ -1660,9 +1669,12 @@ class NaviPlugin:
                 and abs(yaw_err) <= math.radians(85)
                 and decision.place_body_points is not None and len(decision.place_body_points) > 0
             )
-            if (decision.place_body_points is not None and len(decision.place_body_points) > 0
-                    and route.local_esdf.corridor_obstacle_near(self._config.half_width_m, lookahead_m=1.25)):
-                route.mppi_hold_s = 1.0
+            if (live_near_pts is not None and len(live_near_pts) > 0
+                    and route.local_esdf.corridor_obstacle_near(
+                        self._config.half_width_m, lookahead_m=1.05,
+                        margin_m=max(0.08, self._config.clearance_margin_m),
+                    )):
+                route.mppi_hold_s = 0.4
             else:
                 route.mppi_hold_s = max(0.0, route.mppi_hold_s - max(0.0, dt))
             forward_near_obs = (
@@ -1735,6 +1747,15 @@ class NaviPlugin:
                 route.escape_turn_sign = 0
         if decision.publishes and any(decision.values):
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
+            # Rate-limit yaw transitions during MPPI engagement/handoff so
+            # local obstacle avoidance never causes 100 ms sign-flip jerks.
+            if (route.mppi_hold_s > 0.0 and vx > 0.05 and self._published_twist[0] > 0.05
+                    and not self._state.reactive.front_blocked):
+                prev_wz = float(self._published_twist[2])
+                max_dwz = max(0.22, 1.8 * max(0.0, dt))
+                if abs(wz - prev_wz) > max_dwz:
+                    wz = prev_wz + math.copysign(max_dwz, wz - prev_wz)
+                    decision.values[5] = wz
             # Heading hysteresis for high-deadband robots: prevent small yaw errors
             # from being silently zeroed out, and prevent chattering around 0 deg.
             # Live RGB-D (+ optional LiDAR) inside policy_mod.decide_command governs

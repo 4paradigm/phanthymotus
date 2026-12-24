@@ -196,7 +196,7 @@ class Config:
     # (~6 scans at 10 Hz) when verified LiDAR guards the chassis.
     head_lidar_max_yaw_rad: float = 1.15
     head_lidar_offaxis_vx_max: float = 0.20
-    max_lidar_age_ms: int = 600
+    max_lidar_age_ms: int = 1000
     head_k_yaw: float = 0.85
     head_k_pitch: float = 0.45
     head_k_pitch_rad: float = 0.80
