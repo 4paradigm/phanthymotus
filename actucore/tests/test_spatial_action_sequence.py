@@ -512,3 +512,173 @@ def test_singularity_escape_straight_arm_and_inertia_prefers_arm():
     M_diag = ptree.joint_effective_inertia(fk0)
     # Heavy torso carrying 8kg prismatic_link has higher effective inertia than distal arm joints
     assert M_diag[0] > M_diag[6]
+
+
+def test_pure_mesh_urdf_synthesizes_kinematic_bone_capsules():
+    """URDFs with only <mesh> geometry (e.g. Cruzr Y1) still get bone capsules for collision."""
+    mesh_urdf = """<?xml version="1.0"?>
+<robot name="mesh_only_bot">
+  <link name="base_link">
+    <visual><geometry><mesh filename="package://bot/base.stl"/></geometry></visual>
+  </link>
+  <link name="l_upper">
+    <visual><geometry><mesh filename="package://bot/upper.stl"/></geometry></visual>
+  </link>
+  <link name="l_forearm">
+    <visual><geometry><mesh filename="package://bot/fore.stl"/></geometry></visual>
+  </link>
+  <link name="l_tip"/>
+  <link name="r_upper">
+    <visual><geometry><mesh filename="package://bot/upper.stl"/></geometry></visual>
+  </link>
+  <link name="r_forearm">
+    <visual><geometry><mesh filename="package://bot/fore.stl"/></geometry></visual>
+  </link>
+  <link name="r_tip"/>
+  <joint name="l_j1" type="revolute">
+    <parent link="base_link"/><child link="l_upper"/>
+    <origin xyz="0 0.25 0.9"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="l_j2" type="revolute">
+    <parent link="l_upper"/><child link="l_forearm"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="l_tip_fixed" type="fixed">
+    <parent link="l_forearm"/><child link="l_tip"/><origin xyz="0.25 0 0"/>
+  </joint>
+  <joint name="r_j1" type="revolute">
+    <parent link="base_link"/><child link="r_upper"/>
+    <origin xyz="0 -0.25 0.9"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="r_j2" type="revolute">
+    <parent link="r_upper"/><child link="r_forearm"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="r_tip_fixed" type="fixed">
+    <parent link="r_forearm"/><child link="r_tip"/><origin xyz="0.25 0 0"/>
+  </joint>
+</robot>
+"""
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 4,
+        "joint_names": ["l_j1", "l_j2", "r_j1", "r_j2"],
+        "limits": {"lower": [-2.5] * 4, "upper": [2.5] * 4, "max_velocity": [1.0] * 4},
+        "groups": [
+            {"name": "left_arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
+            {"name": "right_arm", "offset": 2, "count": 2, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+        ],
+    }
+    tree = KinematicTree(mesh_urdf, desc)
+    checker = CollisionChecker(tree, margin_m=0.02)
+    assert len(checker.capsules) >= 6
+    # Safe when arms point straight forward (y=+0.25 vs y=-0.25)
+    fk_safe = tree.forward_kinematics(np.zeros(4))
+    safe, _, _ = checker.evaluate(fk_safe)
+    assert safe is True
+    # Crossing arms inward must trigger self-collision
+    fk_hit = tree.forward_kinematics(np.array([-1.2, -0.6, 1.2, 0.6]))
+    hit_safe, min_clear, _ = checker.evaluate(fk_hit)
+    assert hit_safe is False and min_clear < 0.02
+
+
+def test_three_tier_floor_inference_and_all_link_floor_guard():
+    """Floor Z adapts across ground-root, pelvis-root biped, and upper-body-only URDFs,
+    and checks elbows/forearms (not only tip_link) against the floor."""
+    # Case A: Ground-root URDF (base_link at z=0) with elbow dipping to floor while tip points up
+    ground_urdf = """<?xml version="1.0"?>
+<robot name="ground_arm">
+  <link name="base_link"/>
+  <link name="upper_arm"/>
+  <link name="forearm"/>
+  <link name="tip_link"/>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="upper_arm"/>
+    <origin xyz="0 0 0.35"/><axis xyz="0 1 0"/>
+    <limit lower="-3.0" upper="3.0" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="upper_arm"/><child link="forearm"/>
+    <origin xyz="0 0 0.40"/><axis xyz="0 1 0"/>
+    <limit lower="-3.0" upper="3.0" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="tip_fix" type="fixed">
+    <parent link="forearm"/><child link="tip_link"/><origin xyz="0 0 0.35"/>
+  </joint>
+</robot>
+"""
+    desc_a = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 2,
+        "joint_names": ["j1", "j2"],
+        "limits": {"lower": [-3.0, -3.0], "upper": [3.0, 3.0], "max_velocity": [1.0, 1.0]},
+        "groups": [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm", "cost_tier": 0}],
+    }
+    tree_a = KinematicTree(ground_urdf, desc_a)
+    chk_a = CollisionChecker(tree_a, margin_m=0.02)
+    fk_up = tree_a.forward_kinematics(np.array([0.0, 0.0]))
+    assert chk_a.infer_floor_z(fk_up) == 0.0
+    assert chk_a.evaluate(fk_up)[0] is True
+    # Swing upper_arm straight down (j1=pi -> elbow at z=-0.05) while forearm bends back up (j2=-pi -> tip at z=+0.30)
+    fk_elbow_hit = tree_a.forward_kinematics(np.array([math.pi, -math.pi]))
+    assert float(fk_elbow_hit["tip_link"][2, 3]) > 0.25  # tip is safely above floor
+    assert chk_a.evaluate(fk_elbow_hit)[0] is False     # elbow/upper_arm hits floor and is blocked!
+
+    # Case B: Floating pelvis-root biped with unactuated leg joint tracking floor via q_obs
+    biped_urdf = """<?xml version="1.0"?>
+<robot name="biped_bot">
+  <link name="pelvis"/>
+  <link name="foot_link"/>
+  <link name="arm_tip"/>
+  <joint name="leg_prismatic" type="prismatic">
+    <parent link="pelvis"/><child link="foot_link"/>
+    <origin xyz="0 0 -0.75"/><axis xyz="0 0 1"/>
+    <limit lower="-0.3" upper="0.3" effort="100" velocity="0.5"/>
+  </joint>
+  <joint name="arm_j1" type="revolute">
+    <parent link="pelvis"/><child link="arm_tip"/>
+    <origin xyz="0 0.2 0.2"/><axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="50" velocity="1.0"/>
+  </joint>
+</robot>
+"""
+    desc_b = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 1,
+        "joint_names": ["arm_j1"],
+        "limits": {"lower": [-2.0], "upper": [2.0], "max_velocity": [1.0]},
+        "groups": [{"name": "left_arm", "offset": 0, "count": 1, "unit": "rad", "resource": "arm_l", "cost_tier": 0}],
+    }
+    tree_b = KinematicTree(biped_urdf, desc_b)
+    chk_b = CollisionChecker(tree_b, margin_m=0.02)
+    fk_stand = tree_b.forward_kinematics(np.array([0.0]), {"leg_prismatic": 0.0})
+    fk_squat = tree_b.forward_kinematics(np.array([0.0]), {"leg_prismatic": 0.15})
+    assert abs((chk_b.infer_floor_z(fk_stand) or 0.0) - (-0.75)) < 0.06
+    assert abs((chk_b.infer_floor_z(fk_squat) or 0.0) - (-0.60)) < 0.06
+
+    # Case C: Upper-body-only URDF with pelvis_link root and no legs must NOT clamp arms at z=0
+    upper_urdf = """<?xml version="1.0"?>
+<robot name="upper_only">
+  <link name="pelvis_link"/>
+  <link name="arm_tip"/>
+  <joint name="arm_j1" type="revolute">
+    <parent link="pelvis_link"/><child link="arm_tip"/>
+    <origin xyz="0 0.2 -0.15"/><axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="50" velocity="1.0"/>
+  </joint>
+</robot>
+"""
+    tree_c = KinematicTree(upper_urdf, desc_b)
+    chk_c = CollisionChecker(tree_c, margin_m=0.02)
+    fk_c = tree_c.forward_kinematics(np.array([0.0]))
+    assert chk_c.infer_floor_z(fk_c) is None
+    # Explicit descriptor.floor_z_m overrides when provided
+    chk_c_override = CollisionChecker(tree_c, margin_m=0.02, descriptor_floor_z_m=-0.9)
+    assert chk_c_override.infer_floor_z(fk_c) == -0.9

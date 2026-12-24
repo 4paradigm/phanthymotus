@@ -105,10 +105,12 @@ class SpatialActionSequencePlugin:
 
     def load_model(self, urdf_xml: str, descriptor: dict[str, Any]) -> None:
         tree = KinematicTree(urdf_xml, descriptor, tcp_offsets=self._cfg.get("tcp_offsets"))
+        desc_floor = descriptor.get("floor_z_m") if isinstance(descriptor, dict) else None
         collision = CollisionChecker(
             tree,
             margin_m=self._collision_margin_m,
             workspace_z_min_m=self._workspace_z_min_m,
+            descriptor_floor_z_m=float(desc_floor) if desc_floor is not None else None,
             enabled=self._self_collision_check,
         )
         solver = WholeBodyQPSolver(tree, collision)
@@ -439,9 +441,11 @@ class SpatialActionSequencePlugin:
                 "controllable_axes": list(spec.controllable_axes),
                 "joints": joints_info,
             }
+        floor_z = self._collision.infer_floor_z(fk) if self._collision is not None else None
         return {
             "ok": True,
             "base_frame": tree.base_frame_info,
+            "floor_z_m": round(float(floor_z), 4) if floor_z is not None else None,
             "frames": self._frames.list_names(),
             "assist_scope": self._assist_scope,
             "body_landmarks_m": tree.body_landmarks_m(fk),
