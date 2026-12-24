@@ -315,12 +315,12 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                # Only skip pairs that are deeply interpenetrating rigid housings at q_nom (<-15 mm),
-                # never prune non-adjacent arm-vs-torso pairs that are merely close to margin_m.
+                # Skip only pairs whose capsules literally intersect at factory q_nom (< 0.0 m),
+                # i.e. adjacent mechanical housings; never prune non-intersecting arm-vs-torso pairs.
                 pa1, pa2 = self._world_seg(ca, fk_nom)
                 pb1, pb2 = self._world_seg(cb, fk_nom)
                 _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                if dist - ca.radius - cb.radius < -0.015:
+                if dist - ca.radius - cb.radius < 0.0:
                     continue
                 self.check_pairs.append((i, j))
 
