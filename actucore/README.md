@@ -9,7 +9,7 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 
 执行模型（VLA 策略、导航、抓取策略、locomotion、whole-body control）以**卡片**的形式挂在这里，聚合成一个 MCP HTTP server，由 Agent Core 通过 MCP JSON-RPC 调用。
 
-**当前提供 `vla` 与 `navi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
+**当前提供 `vla`、`navi`、`ik` 与 `armnavi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
 
 ## `vla` 卡片
 
@@ -524,6 +524,36 @@ range 读出来是 `d0/cos θ`。形状本身就是答案，而且如果是 rang
 
 `policy.py` 和 `depth.py` 不碰 ROS 是有意的：这样「目标被人挡住的同时左边还有
 个障碍会怎样」是一条测试，而不是一下午的真机调试。
+
+## `ik` 卡片
+
+`ik` 是通用机械臂逆运动学与关节轨迹控制卡片，负责把单点位姿、相对微调、圆弧、折线序列或在线 `control/eef` 流转为 `motus.control/1` `joint_position` 关节位置指令流，直接复用下游驱动 `servo` 卡片与 `ControlSink` 安全门禁。
+
+- **输入与 URDF 发现**：
+  - 订阅驱动 `joints` 卡片的 `sensor/skeleton`（必须携带有效 `stamp_ms`，缺时间戳或无实时关节状态时严格 fail-closed 拒绝下发）；可选接入 `control/eef`（`schema="motus.control/1", mode="eef_pose"`）在线跟踪，流式模式下 `obs_stamp_ms = min(eef_ms, joint_ms)`。
+  - 从下游 `control_interface.urdf_topic`（驱动通过 `TRANSIENT_LOCAL` QoS 发布的完整 URDF）自动拉取模型并按 `descriptor.groups` 零配置初始化一条或多条活跃机械臂（也可通过配置 `urdf_path` 指定本地 URDF）。
+- **动作与非阻塞 ACP**：
+  - 提供 `get_pose`、`move_to`、`move_by`、`move_arc`、`move_joints`、`execute_sequence`、`interrupt`。
+  - 声明 `x-completion`，所有运动动作均为非阻塞：入队即返回 `action_id`，播完、被 `interrupt` / 抢占或 `stop` 时通过共享 `plugins/acp.py` 后台线程回调 Agent Core `/api/acp/complete`。
+- **自碰撞预检**：
+  - `collision.py` 解析整棵 URDF 运动学树生成连杆胶囊体（优先使用 URDF `<collision>` 几何体；无 `<collision>` 时使用 `config.yaml` 中的保守估计兜底半径），所有轨迹入队前全程预检，碰撞即 fail-closed 拒绝。
+
+## `armnavi` 卡片
+
+底盘 `navi` 在机械臂侧的对称卡片：消费 `vop` 检测、对齐深度图（`image/depth-zlib`）、相机手眼外参以及当前末端位姿反馈，按当前手/夹爪的 `motus.eef_profile/1`（TCP 偏移、接近模式、`standoff_m`、`insert_depth_m`）实时求解安全抵近位姿，输出 `motus.control/1`（`mode: "eef_pose"`, `format: "control/eef"`）指令流到 `ik` 卡片（或 `servo_eef`）。
+
+```text
+camera (内参+外参) ─┬─→ vop ───────┐
+                    └─→ depth ─────┼─→ armnavi ─(control/eef)─→ ik ─(control/joint)─→ 驱动 servo
+ik / servo_eef ──(state/eef 反馈)──┘
+hand/gripper driver (独立声明 eef_profile + 负责抓/握/放)
+```
+
+- **不同手/夹爪共用同一张卡**：`armnavi` 统一在 TCP 语义坐标系下计算预抓取抵近位（`target - standoff_m * approach_dir`），再通过 `T_flange_tcp^-1` 换算为法兰位姿下发；二指夹爪俯抓与五指灵巧手侧抓仅通过 `eef_profile` 声明区分。
+- **不与 `servo` 抢控制锁**：`approach`、`align_and_insert`（支持传入由手驱动计算的 `offset_tcp` / `rot_tcp`）和 `retreat` 全程复用同一条 `control/eef` 数据面流，通过 ACP `x-completion` 异步回调与手驱动的 `prepare_grasp` / `grasp` 串联（亦可直接经 `control/grasp` ↔ `state/grasp` 一键 `pick`）。
+- **安全门禁**：缺少外参且连有下游控制卡时拒绝启动（fail-closed）；长距离水平移动先保持姿态抬升至安全过渡高度防扫桌；支持深度桌面自动避障与障碍物绕行；任意不确定状态下静默不发，由下游 watchdog 保持。
+
+完整架构与契约见 `docs/arm-visual-navigation.md`。
 
 ## 构建与运行
 

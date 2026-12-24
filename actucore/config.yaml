@@ -394,3 +394,97 @@ plugins:
     # 目标看不见时，允许按预测继续驱动多久。有人从面前走过大约半秒；超过这个时
     # 间外推就是猜了（OC-SORT 量过这个猜测烂得多快），到点转入搜索。
     max_coast_s: 1.2
+
+  ik:
+    # 通用逆运动学（IK）卡片：把末端单点或连续位姿序列求解为 motus.control/1
+    # 关节位置指令流，直接复用现有驱动的 servo 卡片与 ControlSink 安全检查链。
+    # 注：actucore/main.py 仅加载 enabled: true 的插件（设为 false 会导致画布侧边栏无法发现该卡片），
+    # 故与同仓库 vla/navi 保持 enabled: true；安全门禁由惰性 start()（启动后不主动输出控制帧）、
+    # 下游驱动默认 dry_run: true 及 ControlSink 限位/新鲜度门禁共同保障。
+    enabled: true
+    topic: /actucore/ik/cmd
+    pose_topic: /actucore/ik/eef_pose
+    pose_rate_hz: 5.0
+    urdf_path: ""
+    tip_link: ""
+    base_link: ""
+    # 多段混合驱动（如双臂+夹爪）指定需要解 IK 的关节段名（对应 descriptor.groups[].name）。
+    # 单臂驱动留空即可。
+    arm_group: ""
+    rate_hz: null
+    # 跨域 DDS/socket-bridge 抖动 TTL 下限（ms）：Tianyi 2.0 真机 30 Hz 实测 66 ms 丢帧 21.5%，
+    # 150 ms 零丢帧；仍严格受下游 descriptor.rate.watchdog_ms / max_command_ttl_ms 上限约束
+    # （未声明上限时硬夹至 250 ms；设为 0 可关闭该下限）。
+    min_ttl_ms: 150
+    priority: 50
+    resource: arm
+    # 连续性与收敛门禁（保守工程估计值，沿用 PR #544 默认参数）
+    max_pos_step_m: 0.02
+    max_rot_step_rad: 0.08
+    max_joint_jump_rad: 0.65
+    position_tolerance_m: 0.001
+    rotation_tolerance_rad: 0.001
+    damping: 0.01
+    damping_singular: 0.05
+    nullspace_gain: 0.05
+    max_iterations: 60
+    # 通用 URDF 连杆胶囊体自碰撞安全门禁（仅检测机器人自身碰撞，不检测外界）
+    # 以下三个半径/余量为保守工程估计值（estimated），仅在 URDF 连杆未声明 `<collision>` 基本几何体时作为兜底包络，
+    # 声明了 `<collision>` 的连杆优先采用 URDF 自身尺寸。
+    self_collision_check: true
+    arm_link_radius_m: 0.040
+    body_link_radius_m: 0.095
+    collision_margin_m: 0.010
+
+  armnavi:
+    # 通用机械臂 3D 视觉抵近与对准卡片：
+    # 消费 vop + 对齐深度图 + 相机外参 + 末端位姿反馈，按当前手/夹爪的 eef_profile
+    # （TCP 偏移与接近模式）实时求解安全抵近位姿，输出 control/eef 给 ik 或 servo_eef。
+    # 注：actucore/main.py 仅加载 enabled: true 的插件（设为 false 会导致画布侧边栏无法发现该卡片），
+    # 故与同仓库 vla/navi 保持 enabled: true；安全门禁由惰性 start()、缺失外参/桌面 fail-closed
+    # 门禁与下游 arm_servo 默认 dry_run: true 共同保障。
+    enabled: true
+    topic: /actucore/armnavi/cmd
+    view_topic: /actucore/armnavi/view
+    view_hz: 5.0
+    view_blend: 0.35
+    # 下面 7 项与 plugin.py 的 configSchema 默认值保持一致
+    rate_hz: 15
+    profile_preset: parallel_gripper
+    standoff_m: 0.10
+    # null = 按坐标系自动（base_link 默认 0.02 m；torso_link 等非地面系优先使用深度桌面自动检测，
+    # 无桌面场景如空中递物/货架默认回退至地面/工作空间下界与 3D 障碍物保护）；
+    # 填写具体数值（含 0.02）时视为显式强制下限。
+    min_table_z_m: null
+    auto_table_avoidance: true
+    # false = 默认允许无桌面场景（如空中递物/货架）按地面/工作空间下界与 3D 障碍物保护运行；
+    # true = 纯桌面作业严格模式，未检测到桌面平面时 fail-closed 拒动（防深色/反光桌漏检）。
+    require_table_surface: false
+    obstacle_avoidance: true
+    camera_mount: auto
+    # 速度与安全过渡参数（会被下游 descriptor.limits.max_velocity 夹住）
+    max_linear_speed_m_s: 0.08
+    max_angular_speed_rad_s: 0.65
+    insert_speed_m_s: 0.06
+    retreat_speed_m_s: 0.08
+    slow_distance_m: 0.12
+    transit_clearance_m: 0.06
+    transit_trigger_xy_m: 0.12
+    transit_exit_xy_m: 0.04
+    pos_tolerance_m: 0.015
+    rot_tolerance_rad: 0.08
+    settle_s: 0.20
+    goal_deadband_m: 0.012
+    # 目标确认与遮挡容忍
+    confirm_hits: 3
+    confirm_window: 5
+    min_confidence: 0.35
+    sustain_confidence: 0.15
+    gate_radius_m: 0.15
+    max_coast_s: 1.5
+    acquire_timeout_s: 8.0
+    stuck_timeout_s: 5.0
+    max_obs_age_ms: 1500
+    max_eef_age_ms: 500
+    min_depth_m: 0.12
+    max_depth_m: 3.0

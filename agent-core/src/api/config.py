@@ -164,7 +164,138 @@ def order_cards_by_dependency(cards, connections):
         ordered.extend(ready)
         started.update(c.get('id') for c in ready)
         remaining = [c for c in remaining if c.get('id') not in started]
+
+    if remaining:
+        resolved, remaining = _order_feedback_cycle(remaining, connections)
+        ordered.extend(resolved)
     return ordered, remaining
+
+
+def _order_feedback_cycle(remaining, connections):
+    """Order cyclic cards so closed-loop control consumers start before producers.
+
+    A visual-servoing feedback loop (`armnavi --control/eef--> ik` paired with
+    `ik --state/eef--> armnavi`, or `vla --control/eef--> servo_eef` paired with
+    `servo_eef --state/joint--> vla`) has no acyclic topological order, yet the
+    control consumer (`ik` / `servo_eef`) must start first: its live `info()`
+    publishes both the resolved reference `frame` / workspace `control_interface`
+    and the feedback `topic_out` that the upstream planner needs at `start`.
+
+    Returns `(resolved, leftover)` so resolved feedback loops are placed into
+    `ordered` without triggering a false "connection cycle" warning.
+
+    Relaxation is surgical:
+    - Pass 1 relaxes only cyclic `control/eef` and `control/grasp` edges whose
+      destination feeds back to the source over `state/*` edges (keeping
+      downstream `ik --control/joint--> arm_servo` intact even when `arm_servo`
+      also has a state feedback edge into `ik`, and never swallowing mis-wired
+      `control/eef` + `data/json` cycles).
+    - Pass 2 (only if a cycle still remains, e.g. `ik --control/joint--> arm_servo`
+      paired with `arm_servo --state/joint--> ik`) relaxes cyclic `state/*`
+      feedback edges whose destination reaches the source over `control/*` edges.
+    """
+    rem_ids = {c.get('id') for c in remaining if c.get('id')}
+    state_adj: dict[str, set[str]] = {}
+    rem_conns = []
+    for conn in connections or []:
+        src, dst = conn.get('fromCardId'), conn.get('toCardId')
+        if src in rem_ids and dst in rem_ids and src != dst:
+            if str(conn.get('format') or '').startswith('state/'):
+                state_adj.setdefault(src, set()).add(dst)
+            rem_conns.append(conn)
+
+    def _can_reach(start: str, goal: str, graph: dict[str, set[str]]) -> bool:
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in graph.get(cur, ()):
+                if nxt == goal:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return False
+
+    def _kahn(conns_list, cards_list, *, priority_first: set[str] | None = None, priority_last: set[str] | None = None):
+        deps: dict[str, set[str]] = {}
+        for conn in conns_list:
+            deps.setdefault(conn['toCardId'], set()).add(conn['fromCardId'])
+        p_first = priority_first or set()
+        p_last = priority_last or set()
+        out, done = [], set()
+        left = list(cards_list)
+        while left:
+            ready = [c for c in left if deps.get(c.get('id'), set()) <= done]
+            if not ready:
+                break
+            if p_first or p_last:
+                # Explicitly pin consumers of relaxed control/* edges ahead of their
+                # producers so card order in the canvas layout can never invert them.
+                ready.sort(key=lambda c: (
+                    0 if c.get('id') in p_first else (2 if c.get('id') in p_last else 1)
+                ))
+            out.extend(ready)
+            done.update(c.get('id') for c in ready)
+            left = [c for c in left if c.get('id') not in done]
+        return out, left
+
+    # Pass 1: relax cyclic `control/eef` and `control/grasp` edges ONLY when a
+    # `state/*` feedback path returns from destination to source, so `ik` and
+    # `eef_grasp` start before `armnavi` while mis-wired `data/json` cycles stay cyclic.
+    pass1_conns = []
+    relaxed_consumers: set[str] = set()
+    relaxed_producers: set[str] = set()
+    for conn in rem_conns:
+        if (
+            str(conn.get('format') or '') in ('control/eef', 'control/grasp')
+            and _can_reach(conn['toCardId'], conn['fromCardId'], state_adj)
+        ):
+            relaxed_consumers.add(conn['toCardId'])
+            relaxed_producers.add(conn['fromCardId'])
+        else:
+            pass1_conns.append(conn)
+    ordered, leftover = _kahn(
+        pass1_conns,
+        remaining,
+        priority_first=relaxed_consumers - relaxed_producers,
+        priority_last=relaxed_producers - relaxed_consumers,
+    )
+    if not leftover:
+        return ordered, []
+
+    # Pass 2: if a cycle still remains among `leftover` (e.g. `ik --control/joint-->
+    # arm_servo` paired with `arm_servo --state/joint--> ik`), relax ONLY cyclic
+    # `state/*` feedback edges whose destination reaches the source over `control/*`
+    # edges. Genuine mis-wired cycles (e.g. `a --data/json--> b + b --control/joint--> a`
+    # or `tts <-> asr`) stay in `leftover` so the caller still reports them.
+    left_ids = {c.get('id') for c in leftover if c.get('id')}
+    control_adj: dict[str, set[str]] = {}
+    left_conns = []
+    for conn in pass1_conns:
+        src, dst = conn['fromCardId'], conn['toCardId']
+        if src in left_ids and dst in left_ids:
+            if str(conn.get('format') or '').startswith('control/'):
+                control_adj.setdefault(src, set()).add(dst)
+            left_conns.append(conn)
+    pass2_conns = []
+    relaxed_feedback = []
+    for conn in left_conns:
+        fmt = str(conn.get('format') or '')
+        if fmt.startswith('state/') and _can_reach(conn['toCardId'], conn['fromCardId'], control_adj):
+            relaxed_feedback.append((conn['fromCardId'], conn['toCardId'], fmt))
+        else:
+            pass2_conns.append(conn)
+    if relaxed_feedback:
+        desc = ', '.join(f'{s} --{f}--> {d}' for s, d, f in relaxed_feedback)
+        print(f'[start-project] relaxed state/* feedback edge(s) to break control loop: {desc}')
+    ordered2, leftover2 = _kahn(
+        pass2_conns,
+        leftover,
+        priority_first=relaxed_consumers - relaxed_producers,
+        priority_last=relaxed_producers - relaxed_consumers,
+    )
+    return ordered + ordered2, leftover2
 
 
 # 正在进行中的那次启动。**是任务句柄，不是布尔标志** —— 见 `_do_start_project`。
@@ -661,10 +792,12 @@ async def _do_start_project_impl():
             return {}
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
+                                 input_bindings: list = None,
                                  control_interface: dict = None,
                                  control_interfaces: dict = None,
                                  camera_info: dict = None,
-                                 scan_info: dict = None):
+                                 scan_info: dict = None,
+                                 eef_profile: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -726,6 +859,15 @@ async def _do_start_project_impl():
             # cards, keyed by topic, so binary `sensor/pointcloud` consumers can
             # verify and transform points into `base_link`.
             args['scan_info'] = scan_info
+        if eef_profile:
+            # End-effector geometry & approach declaration (`motus.eef_profile/1`)
+            # emitted by an attached hand/gripper driver card on the canvas.
+            args['eef_profile'] = eef_profile
+        if input_bindings:
+            # Per-input-topic declared port formats (`[{"topic": ..., "format": ...}]`)
+            # so multi-input manipulation cards (e.g. `armnavi`) classify `state/eef`,
+            # `state/grasp`, depth, and JSON inputs by declared format rather than topic suffix.
+            args['input_bindings'] = input_bindings
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -939,6 +1081,27 @@ async def _do_start_project_impl():
             return topics[0], [], unresolved
         return '', [], unresolved
 
+    def _resolve_input_bindings(card_id: str) -> list[dict]:
+        """Per-topic declared port formats for cards participating in `control/eef` or
+        `control/grasp` / `state/grasp` / `state/eef` links so consumers classify topics
+        strictly by declared format rather than guessing from topic-name suffixes."""
+        has_manip_edge = any(
+            (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
+            and str(c.get('format') or '') in ('control/eef', 'state/eef', 'control/grasp', 'state/grasp')
+            for c in connections
+        )
+        if not has_manip_edge:
+            return []
+        bindings: list[dict] = []
+        seen: set[str] = set()
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            topic = _topic_of_connection(conn)
+            fmt = str(conn.get('format') or '').strip()
+            if topic and fmt and topic not in seen:
+                seen.add(topic)
+                bindings.append({'topic': topic, 'format': fmt})
+        return bindings
+
     def _upstream_camera_info(card_id: str) -> dict:
         """What this card's sources say about the optics behind each input.
 
@@ -994,6 +1157,321 @@ async def _do_start_project_impl():
             if conn_topic and conn_topic not in out:
                 out[conn_topic] = decl
         return out
+
+    standalone_info_cache: dict[str, dict] = {}
+    probe_errors: dict[str, str] = {}
+
+    def _declares_eef_profile_explicitly(target_card: dict) -> bool:
+        mcps = (config.main.get('services', {}) or {}).get('mcp', []) or []
+        mcp_id = target_card.get('mcpId') or ''
+        tool_name = str(target_card.get('toolName') or '')
+        for mcp in mcps:
+            if mcp.get('id') != mcp_id:
+                continue
+            for tool in mcp.get('tools') or []:
+                if not isinstance(tool, dict) or tool.get('name') != tool_name:
+                    continue
+                if tool.get('x-declares-eef-profile'):
+                    return True
+                schema = tool.get('inputSchema')
+                if isinstance(schema, dict) and schema.get('x-declares-eef-profile'):
+                    return True
+        return False
+
+    async def _probe_card_info(target_cid: str) -> dict:
+        if target_cid in resolved_info:
+            return resolved_info[target_cid]
+        if target_cid in standalone_info_cache:
+            return standalone_info_cache[target_cid]
+        target_card = next((c for c in cards if c.get('id') == target_cid), None)
+        if not target_card:
+            return {}
+        mcp_id = target_card.get('mcpId', '')
+        tool_name = target_card.get('toolName', '')
+        if not mcp_id or not tool_name:
+            return {}
+        try:
+            info_res = await mcp_call_tool(
+                mcp_id,
+                MCPCallRequest(tool=tool_name, arguments={
+                    'action': 'info', 'instance_id': target_cid,
+                }),
+                timeout_s=2.0,
+            )
+            data = payload_of(info_res) or {}
+        except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): {err_msg}'
+            print(f'[start-project] eef_profile pre-start info probe failed for {target_cid} ({tool_name}): {exc}')
+            # Never cache a transient probe failure as `{}` so a subsequent card in the
+            # same project start can retry and so callers see why `eef_profile` was missed.
+            return {}
+        if not isinstance(data, dict):
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): info() 返回非字典响应'
+            return {}
+        # `mcp_call_tool` returns ordinary tool-level errors with HTTP code 200; treat
+        # explicit error payloads (or a missing `eef_profile` on a card that explicitly
+        # declares `x-declares-eef-profile: true`) as probe failures so `armnavi`/`ik`
+        # fail closed instead of silently running on an assumed preset TCP.
+        http_code = info_res.get('code') if isinstance(info_res, dict) else 200
+        err_text = str(data.get('error') or (info_res.get('message') if isinstance(info_res, dict) and http_code != 200 else '') or '').strip()
+        is_tool_err = (
+            (isinstance(info_res, dict) and (info_res.get('isError') or (http_code is not None and http_code != 200)))
+            or bool(err_text)
+            or str(data.get('state') or '').strip().lower() == 'error'
+        )
+        if is_tool_err:
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): {err_text or "info() 返回错误状态"}'
+            print(f'[start-project] eef_profile pre-start info probe returned error for {target_cid} ({tool_name}): {probe_errors[target_cid]}')
+            return {}
+        if _declares_eef_profile_explicitly(target_card) and not isinstance(data.get('eef_profile'), dict):
+            probe_errors[target_cid] = f'{target_cid} ({tool_name}): 声明了 x-declares-eef-profile 但 info() 未返回有效 eef_profile'
+            print(f'[start-project] eef_profile pre-start info probe missing eef_profile for {target_cid} ({tool_name})')
+            return {}
+        probe_errors.pop(target_cid, None)
+        standalone_info_cache[target_cid] = data
+        return data
+
+    def _might_declare_eef_profile(target_card: dict) -> bool:
+        """Return True only when a card explicitly declares end-effector capability
+        in its registered MCP tool metadata (`control/grasp` or `state/grasp` ports,
+        or `x-declares-eef-profile: true`) — never by guessing tool names or falling
+        back to probing every card on the canvas.
+        """
+        mcps = (config.main.get('services', {}) or {}).get('mcp', []) or []
+        mcp_id = target_card.get('mcpId') or ''
+        tool_name = str(target_card.get('toolName') or '')
+        for mcp in mcps:
+            if mcp.get('id') != mcp_id:
+                continue
+            for tool in mcp.get('tools') or []:
+                if not isinstance(tool, dict) or tool.get('name') != tool_name:
+                    continue
+                if tool.get('x-declares-eef-profile'):
+                    return True
+                schema = tool.get('inputSchema')
+                if isinstance(schema, dict) and schema.get('x-declares-eef-profile'):
+                    return True
+                in_fmts = {
+                    str(p.get('format') or '') for p in (tool.get('topic_in') or []) if isinstance(p, dict)
+                }
+                out_fmts = {
+                    str(p.get('format') or '') for p in (tool.get('topic_out') or []) if isinstance(p, dict)
+                }
+                # Only hand/gripper drivers consume `control/grasp` or publish `state/grasp`
+                # (avoid matching planners like `armnavi` whose ports are reversed).
+                return ('control/grasp' in in_fmts) or ('state/grasp' in out_fmts)
+        return False
+
+    async def _canvas_eef_profile(card_id: str) -> tuple[dict, str]:
+        """End-effector profile (`motus.eef_profile/1`) declared by an upstream or peer hand card.
+
+        Returns `(profile, error)`. Scoped strictly to cards participating in a
+        `control/eef` or `control/grasp` link so unrelated cards never receive an
+        injected `eef_profile`.
+        1. Direct inbound connections (e.g. `eef_grasp --state/grasp--> armnavi`) take priority.
+        2. Direct outbound `control/grasp` connections take priority next.
+        3. For `control/eef` cards (`armnavi` / `ik`), inspect already-resolved cards
+           and standalone hand/actuator cards' `info()` without changing canvas start order.
+           If multiple cards declare different `eef_profile`s, merge ONLY when each profile
+           explicitly declares its own arm (`eef_profile.arms` or `eef_profile.arm`/`side`);
+           otherwise fail closed.
+        """
+        uses_eef = any(
+            (c.get('fromCardId') == card_id or c.get('toCardId') == card_id)
+            and str(c.get('format') or '') == 'control/eef'
+            for c in connections
+        )
+        uses_grasp_out = any(
+            c.get('fromCardId') == card_id and str(c.get('format') or '') == 'control/grasp'
+            for c in connections
+        )
+        if not uses_eef and not uses_grasp_out:
+            return {}, ''
+
+        # Probe directly wired outbound `control/grasp` cards so their `eef_profile` is
+        # cached before collecting/merging across single-arm or bimanual hand cards.
+        for conn in [
+            c for c in connections
+            if c.get('fromCardId') == card_id and str(c.get('format') or '') == 'control/grasp'
+        ]:
+            target_cid = conn.get('toCardId', '')
+            if target_cid and target_cid not in resolved_info and target_cid not in standalone_info_cache:
+                await _probe_card_info(target_cid)
+
+        # Probe not-yet-started hand/actuator cards lazily so `eef_profile` discovery
+        # is independent of canvas layout order without reordering or probing unrelated
+        # sensor/processor cards. Exclude hand cards already dedicated via `control/grasp`
+        # to an unrelated `control/eef` producer on the same canvas.
+        peer_eef_cards = {card_id}
+        for conn in connections:
+            if str(conn.get('format') or '') == 'control/eef':
+                if conn.get('fromCardId') == card_id and conn.get('toCardId'):
+                    peer_eef_cards.add(conn['toCardId'])
+                elif conn.get('toCardId') == card_id and conn.get('fromCardId'):
+                    peer_eef_cards.add(conn['fromCardId'])
+        # Cards wired directly to our card or our control/eef chain take priority.
+        # Restrict inbound links strictly to `state/grasp` or cards whose metadata
+        # explicitly declares EEF capability so wired sensors (`camera`/`vop`/`depth`)
+        # are never dragged into `chain_grasp_cards` or probed before start.
+        cards_by_id = {c.get('id'): c for c in cards if c.get('id')}
+        chain_grasp_cards = {
+            c.get('toCardId') for c in connections
+            if str(c.get('format') or '') == 'control/grasp'
+            and c.get('fromCardId') in peer_eef_cards and c.get('toCardId')
+        } | {
+            c.get('fromCardId') for c in connections
+            if c.get('fromCardId') and (
+                (str(c.get('format') or '') == 'state/grasp' and c.get('toCardId') in peer_eef_cards)
+                or (
+                    c.get('toCardId') == card_id
+                    and _might_declare_eef_profile(cards_by_id.get(c.get('fromCardId'), {}))
+                )
+            )
+        }
+        other_grasp_cards = {
+            c.get('toCardId') for c in connections
+            if str(c.get('format') or '') == 'control/grasp'
+            and c.get('fromCardId') not in peer_eef_cards and c.get('toCardId')
+        } | {
+            c.get('fromCardId') for c in connections
+            if str(c.get('format') or '') == 'state/grasp'
+            and c.get('toCardId') not in peer_eef_cards and c.get('fromCardId')
+        }
+        other_grasp_cards -= chain_grasp_cards
+        has_other_eef_chain = any(
+            str(c.get('format') or '') == 'control/eef'
+            and c.get('fromCardId') not in peer_eef_cards
+            and c.get('toCardId') not in peer_eef_cards
+            for c in connections
+        )
+        standalone_eef_cids = {
+            c.get('id', '') for c in cards
+            if c.get('id') and c.get('id') != card_id
+            and c.get('id') not in peer_eef_cards
+            and c.get('id') not in other_grasp_cards
+            and _might_declare_eef_profile(c)
+        }
+        to_probe = [
+            cid for cid in (
+                (chain_grasp_cards | standalone_eef_cids) if uses_eef else chain_grasp_cards
+            )
+            if cid and cid != card_id
+            and cid not in resolved_info
+            and cid not in standalone_info_cache
+        ]
+        if to_probe:
+            import asyncio
+            await asyncio.gather(*(_probe_card_info(cid) for cid in to_probe))
+
+        def _collect_profiles(candidate_cids: set[str]) -> list[tuple[str, dict]]:
+            seen_cids: set[str] = set()
+            collected: list[tuple[str, dict]] = []
+            for source_map in (resolved_info, standalone_info_cache):
+                for cid, info in source_map.items():
+                    if cid == card_id or cid in seen_cids or cid not in candidate_cids:
+                        continue
+                    prof = (info or {}).get('eef_profile')
+                    if isinstance(prof, dict) and prof:
+                        seen_cids.add(cid)
+                        collected.append((cid, prof))
+            return collected
+
+        # Collect from cards declaring EEF capability OR already-started cards that
+        # returned an explicit `eef_profile` (excluding cards bound to other chains).
+        other_eef_cards = {
+            cid for c in connections
+            if str(c.get('format') or '') == 'control/eef'
+            for cid in (c.get('fromCardId'), c.get('toCardId'))
+            if cid and cid not in peer_eef_cards
+        }
+        collectable_standalone_cids = standalone_eef_cids | {
+            cid for cid, info in resolved_info.items()
+            if cid != card_id
+            and cid not in peer_eef_cards
+            and cid not in other_grasp_cards
+            and cid not in other_eef_cards
+            and isinstance((info or {}).get('eef_profile'), dict)
+            and bool(info.get('eef_profile'))
+        }
+
+        # Prefer hand cards explicitly wired to our own control/eef chain when present.
+        found = _collect_profiles(chain_grasp_cards) if chain_grasp_cards else []
+        if not found and uses_eef and collectable_standalone_cids:
+            stray_found = _collect_profiles(collectable_standalone_cids)
+            if stray_found and has_other_eef_chain:
+                return (
+                    {},
+                    f'画布中存在多条独立的 control/eef 链路且卡片 {card_id} 未连线 control/grasp / state/grasp，'
+                    f'拒绝猜测未连线的末端抓取卡 {[cid for cid, _ in stray_found]}；请显式连线对应手/夹爪卡',
+                )
+            found = stray_found
+        if not found:
+            relevant_failed = [
+                probe_errors[cid] for cid in (
+                    (chain_grasp_cards | (standalone_eef_cids if uses_eef else set()))
+                )
+                if cid in probe_errors
+            ]
+            if relevant_failed:
+                return (
+                    {},
+                    f'未能获取末端执行器 eef_profile（探测失败：{"; ".join(relevant_failed)}）；'
+                    f'为避免按错误预设 TCP 偏移运动，拒绝静默降级',
+                )
+            return {}, ''
+        if len(found) == 1:
+            return found[0][1], ''
+        # If every declaring card advertises the exact same profile, it is unambiguous.
+        first_prof = found[0][1]
+        if all(prof == first_prof for _, prof in found[1:]):
+            return first_prof, ''
+
+        # Bimanual support: merge multiple profiles ONLY when each profile explicitly
+        # declares its arm via `motus.eef_profile/1` (`arms` map or `arm`/`side` field).
+        # Never guess arm assignment from tool names in Agent Core.
+        def _norm_arm_key(raw_val) -> str:
+            s = str(raw_val or '').strip().lower()
+            if s in ('left', 'l', 'arm_l', 'left_arm', 'hand_l', 'left_hand'):
+                return 'arm_l'
+            if s in ('right', 'r', 'arm_r', 'right_arm', 'hand_r', 'right_hand'):
+                return 'arm_r'
+            return str(raw_val).strip() if s else ''
+
+        merged_arms: dict[str, dict] = {}
+        bimanual_ok = True
+        for cid, prof in found:
+            raw_arms = prof.get('arms') if isinstance(prof.get('arms'), dict) else {}
+            if raw_arms:
+                for ak, a_prof in raw_arms.items():
+                    norm_ak = _norm_arm_key(ak)
+                    if not norm_ak or not isinstance(a_prof, dict) or norm_ak in merged_arms:
+                        bimanual_ok = False
+                        break
+                    base_fields = {k: v for k, v in prof.items() if k not in ('arms', 'arm', 'side')}
+                    merged_arms[norm_ak] = {**base_fields, **a_prof}
+                if not bimanual_ok:
+                    break
+                continue
+            arm_key = _norm_arm_key(prof.get('arm') or prof.get('side'))
+            if not arm_key or arm_key in merged_arms:
+                bimanual_ok = False
+                break
+            merged_arms[arm_key] = {k: v for k, v in prof.items() if k not in ('arms', 'arm', 'side')}
+
+        if bimanual_ok and merged_arms:
+            combined = {k: v for k, v in first_prof.items() if k not in ('arms', 'arm', 'side')}
+            combined['arms'] = merged_arms
+            return combined, ''
+
+        names = [
+            next((c.get('toolName', cid) for c in cards if c.get('id') == cid), cid)
+            for cid, _ in found
+        ]
+        return {}, (
+            f'画布上存在多个卡片（{", ".join(names)}）声明了不同的 eef_profile，'
+            '无法自动确定应分配给哪张控制卡（请仅保留一个、在 eef_profile 中显式声明各自的 arm/arms，或连线指定）'
+        )
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
@@ -1131,11 +1609,24 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
+        eef_profile, eef_profile_error = await _canvas_eef_profile(card.get('id', ''))
+        if eef_profile_error:
+            tool_name = card.get('toolName', '')
+            print(f'[start-project] {tool_name}: {eef_profile_error}')
+            await push_event({'type': 'project_start_item', 'payload': {
+                'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
+                'status': 'error', 'message': eef_profile_error,
+            }})
+            errors.append(f'{tool_name} ({card.get("id", "")})')
+            continue
+
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
+                                 input_bindings=_resolve_input_bindings(card.get('id', '')),
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')),
-                                 scan_info=_upstream_scan_info(card.get('id', '')))
+                                 scan_info=_upstream_scan_info(card.get('id', '')),
+                                 eef_profile=eef_profile)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:

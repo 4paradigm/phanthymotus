@@ -150,3 +150,111 @@ def test_a_connection_from_a_deleted_card_does_not_strand_the_survivor():
 
 def test_no_cards_and_no_connections():
     assert order_cards_by_dependency([], []) == ([], [])
+
+
+def test_feedback_control_cycle_starts_ik_before_armnavi_and_arm_servo():
+    """Closed-loop armnavi <-> ik -> arm_servo must start ik first regardless of layout order."""
+    cards = [
+        card('arm_servo', 'arm_servo'),
+        card('armnavi', 'armnavi'),
+        card('ik', 'ik'),
+        card('vop', 'vop'),
+        card('depth', 'camera_depth'),
+        card('cam', 'camera_head'),
+        card('joints', 'joints'),
+        card('eef_grasp', 'eef_grasp'),
+    ]
+    conns = [
+        {**conn('cam', 'vop', '/cam/rgb'), 'format': 'image/jpeg'},
+        {**conn('vop', 'armnavi', '/cam/rgb/vop'), 'format': 'data/json'},
+        {**conn('depth', 'armnavi', '/cam/depth'), 'format': 'image/depth-zlib'},
+        {**conn('joints', 'ik', '/joints'), 'format': 'sensor/skeleton'},
+        {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'state/eef'},
+        {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    # Resolved feedback cycle must NOT be reported as unresolvable `cyclic`!
+    assert cyclic == []
+    full = [c['toolName'] for c in ordered]
+    assert full.index('eef_grasp') < full.index('ik') < full.index('armnavi')
+    assert full.index('ik') < full.index('arm_servo')
+
+
+def test_feedback_cycle_with_servo_feedback_still_starts_ik_before_arm_servo():
+    """Even if `arm_servo` feeds `state/joint` back into `ik`, pass 1 relaxes ONLY
+    `control/eef`, keeping `ik --control/joint--> arm_servo` intact so `arm_servo`
+    never starts before `ik`."""
+    cards = [
+        card('arm_servo', 'arm_servo'),
+        card('armnavi', 'armnavi'),
+        card('ik', 'ik'),
+    ]
+    conns = [
+        {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'state/eef'},
+        {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
+        {**conn('arm_servo', 'ik', '/arm_servo/state'), 'format': 'state/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert cyclic == []
+    names = [c['toolName'] for c in ordered]
+    assert names.index('ik') < names.index('armnavi')
+    assert names.index('ik') < names.index('arm_servo')
+
+
+def test_pass2_does_not_swallow_non_state_cycle():
+    """A genuinely mis-wired non-`state/*` edge paired with `control/*` must still be
+    reported in `cyclic` rather than silently relaxed."""
+    cards = [
+        card('a', 'vop'),
+        card('b', 'ik'),
+    ]
+    conns = [
+        {**conn('a', 'b', '/cam/objects'), 'format': 'data/json'},
+        {**conn('b', 'a', '/actucore/ik/cmd'), 'format': 'control/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert ordered == []
+    assert {c['id'] for c in cyclic} == {'a', 'b'}
+
+
+def test_pass1_does_not_swallow_control_eef_plus_data_json_cycle():
+    """A mis-wired `a --control/eef--> b` + `b --data/json--> a` loop has no `state/*`
+    feedback return path and must stay in `cyclic` rather than being silently reordered."""
+    cards = [
+        card('a', 'armnavi'),
+        card('b', 'vop'),
+    ]
+    conns = [
+        {**conn('a', 'b', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('b', 'a', '/cam/objects'), 'format': 'data/json'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert ordered == []
+    assert {c['id'] for c in cyclic} == {'a', 'b'}
+
+
+def test_feedback_cycle_consumer_listed_after_producer_still_starts_first():
+    """Even when `armnavi` is listed BEFORE `ik` and `eef_grasp` in canvas card order,
+    consumers (`ik`, `eef_grasp`) must start before `armnavi` so their `state/*`
+    feedback topics are resolved when `armnavi` starts."""
+    cards = [
+        card('armnavi', 'armnavi'),
+        card('ik', 'ik'),
+        card('eef_grasp', 'eef_grasp'),
+        card('arm_servo', 'arm_servo'),
+    ]
+    conns = [
+        {**conn('armnavi', 'ik', '/actucore/armnavi/cmd'), 'format': 'control/eef'},
+        {**conn('ik', 'armnavi', '/actucore/ik/eef_pose', port='1'), 'format': 'state/eef'},
+        {**conn('armnavi', 'eef_grasp', '/actucore/armnavi/grasp', port='2'), 'format': 'control/grasp'},
+        {**conn('eef_grasp', 'armnavi', '/tianyi/eef_grasp/state'), 'format': 'state/grasp'},
+        {**conn('ik', 'arm_servo', '/actucore/ik/cmd'), 'format': 'control/joint'},
+    ]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert cyclic == []
+    names = [c['toolName'] for c in ordered]
+    assert names.index('ik') < names.index('armnavi')
+    assert names.index('eef_grasp') < names.index('armnavi')
+    assert names.index('ik') < names.index('arm_servo')

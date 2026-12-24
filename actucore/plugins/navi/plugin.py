@@ -2679,22 +2679,6 @@ class NaviPlugin:
         a robot whose watchdog stops it — a network hiccup must not become a
         motion fault.
         """
-        import json as _json
-        import os as _os
-        import ssl as _ssl
-        import urllib.request as _urllib
+        from ..acp import post_acp
 
-        url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = _ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = _ssl.CERT_NONE
-        payload = _json.dumps({"action_id": action_id, "status": status,
-                               "result": result, "tool": "navi",
-                               "ts": time.time()}).encode()
-        request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
-                                  headers={"Content-Type": "application/json"})
-        try:
-            _urllib.urlopen(request, timeout=_ACP_CALLBACK_TIMEOUT_S, context=context).read()
-            log.info("navi ACP %s: %s", status, result.get("reason"))
-        except Exception as error:                            # noqa: BLE001
-            log.warning("navi ACP callback failed: %s", error)
+        post_acp(action_id, "navi", status, result, timeout_s=_ACP_CALLBACK_TIMEOUT_S)

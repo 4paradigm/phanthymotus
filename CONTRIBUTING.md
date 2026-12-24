@@ -129,6 +129,8 @@ All devices implement [MCP (Model Context Protocol)](https://modelcontextprotoco
 | `tools/list` | List tools (with `inputSchema` + `configSchema`) |
 | `tools/call` | Invoke tool `{name, arguments}` |
 
+Tool schema extensions recognised by Agent Core include `x-is-dangerous`, `x-resource`, `x-hooks`, `x-completion`, `x-action-params`, and `x-declares-eef-profile` (set `true` on hand/gripper cards whose `info()` publishes `motus.eef_profile/1` so Agent Core injects it into `control/eef` consumers at project start without probing unrelated drivers).
+
 ### Data Bus Types
 
 Format: `category/format`
