@@ -1140,3 +1140,23 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
         "dry_run": True,
     })
     assert res_z["ok"] is True, res_z
+
+    # 5. Canvas UI sends array/object inputs as JSON strings and blank optional fields as ""
+    res_canvas = p4.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "relative",
+        "position": "[null, null, 0.05]",
+        "quat_xyzw": "",
+        "speed": "",
+        "dry_run": True,
+    })
+    assert res_canvas["ok"] is True, res_canvas
+    res_bad_json = p4.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "relative",
+        "position": "[null, bad",
+        "dry_run": True,
+    })
+    assert res_bad_json["ok"] is False and "invalid JSON" in res_bad_json["error"]

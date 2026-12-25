@@ -308,10 +308,40 @@ class SpatialActionSequencePlugin:
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
+    _JSON_STRUCT_FIELDS = frozenset(
+        {"position", "quat_xyzw", "target", "steps", "origin_xyz", "rpy", "points", "waypoints", "center", "via", "axis"}
+    )
+    _OPT_SCALAR_FIELDS = frozenset(
+        {"speed", "duration_s", "repeat", "max_torso_tilt_deg", "following_error_rad", "following_error_m", "collision_margin_m", "workspace_z_min_m"}
+    )
+
+    @classmethod
+    def _coerce_canvas_args(cls, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """Accept JSON-encoded arrays/objects and blank optional fields sent by canvas text inputs."""
+        out = dict(args)
+        for key in cls._JSON_STRUCT_FIELDS:
+            val = out.get(key)
+            if isinstance(val, str):
+                s = val.strip()
+                if not s:
+                    out[key] = None
+                elif s[0] in "[{":
+                    try:
+                        out[key] = json.loads(s)
+                    except Exception as exc:
+                        return out, f"invalid JSON for '{key}': {exc}"
+        for key in cls._OPT_SCALAR_FIELDS:
+            val = out.get(key)
+            if isinstance(val, str) and not val.strip():
+                out[key] = None
+        return out, None
+
     def dispatch(self, name: str, args: dict | None) -> dict | None:
         if name != "action_sequence":
             return None
-        args = dict(args or {})
+        args, coerce_err = self._coerce_canvas_args(dict(args or {}))
+        if coerce_err:
+            return {"ok": False, "error": coerce_err}
         action = str(args.get("action") or "").strip()
         if action == "info":
             return self._handle_info()
