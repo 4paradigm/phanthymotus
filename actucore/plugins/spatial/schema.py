@@ -24,7 +24,7 @@ def build_tool_schema(
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
     parents = list(dict.fromkeys(["base", *[str(f) for f in custom_frame_enum if f]]))
     removable = list(dict.fromkeys([str(f) for f in custom_frame_enum if f]))
-    x_resources = list(dict.fromkeys([str(r) for r in resources if r])) or ["arm"]
+    x_resources = list(dict.fromkeys([str(r) for r in resources if r]))
 
     return {
         "name": "action_sequence",

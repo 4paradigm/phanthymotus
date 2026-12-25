@@ -69,16 +69,18 @@ class SpatialActionSequencePlugin:
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
         self._control_hz = float(self._cfg.get("control_hz") if self._cfg.get("control_hz") is not None else 50.0)
-        self._following_error_rad = float(
-            self._cfg.get("following_error_rad") if self._cfg.get("following_error_rad") is not None else DEFAULT_FOLLOWING_ERROR_RAD
+        self._following_error_rad = min(
+            DEFAULT_FOLLOWING_ERROR_RAD,
+            max(0.01, float(self._cfg.get("following_error_rad") if self._cfg.get("following_error_rad") is not None else DEFAULT_FOLLOWING_ERROR_RAD)),
         )
-        self._following_error_m = float(
-            self._cfg.get("following_error_m") if self._cfg.get("following_error_m") is not None else DEFAULT_FOLLOWING_ERROR_M
+        self._following_error_m = min(
+            DEFAULT_FOLLOWING_ERROR_M,
+            max(0.002, float(self._cfg.get("following_error_m") if self._cfg.get("following_error_m") is not None else DEFAULT_FOLLOWING_ERROR_M)),
         )
-        # Deploy-tightened ceilings: LLM config may tighten further but never loosen above
-        # either the module default or the deploy-YAML configured value.
-        self._configured_following_error_rad = min(DEFAULT_FOLLOWING_ERROR_RAD, self._following_error_rad)
-        self._configured_following_error_m = min(DEFAULT_FOLLOWING_ERROR_M, self._following_error_m)
+        # Deploy-tightened ceilings: LLM config may tighten further (down to MotionEngine floor)
+        # but never loosen above the deploy-YAML configured value or module default.
+        self._configured_following_error_rad = self._following_error_rad
+        self._configured_following_error_m = self._following_error_m
         self._max_torso_tilt_deg = float(
             self._cfg.get("max_torso_tilt_deg") if self._cfg.get("max_torso_tilt_deg") is not None else 20.0
         )
@@ -478,8 +480,8 @@ class SpatialActionSequencePlugin:
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
                 cap_rad = self._configured_following_error_rad
-                if not math.isfinite(v) or v <= 0.0 or v > cap_rad:
-                    return {"ok": False, "error": f"following_error_rad must be in (0, {cap_rad}]"}
+                if not math.isfinite(v) or v < 0.01 or v > cap_rad:
+                    return {"ok": False, "error": f"following_error_rad must be in [0.01, {cap_rad}]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
@@ -487,8 +489,8 @@ class SpatialActionSequencePlugin:
                     return {"ok": False, "error": "following_error_m must be a number, not bool"}
                 v = float(raw_v)
                 cap_m = self._configured_following_error_m
-                if not math.isfinite(v) or v <= 0.0 or v > cap_m:
-                    return {"ok": False, "error": f"following_error_m must be in (0, {cap_m}]"}
+                if not math.isfinite(v) or v < 0.002 or v > cap_m:
+                    return {"ok": False, "error": f"following_error_m must be in [0.002, {cap_m}]"}
                 parsed_hot["following_error_m"] = v
             if "urdf_topic" in args:
                 t = str(args["urdf_topic"] or "").strip()
@@ -1183,7 +1185,7 @@ class SpatialActionSequencePlugin:
                         values=q_cmd.tolist(),
                         mode="joint_position",
                         dof=tree.dof,
-                        source="mcp__actucore__spatial_action_sequence",
+                        source=f"mcp__actucore__{self.PREFIX}",
                         stamp_ms=now_ms,
                         obs_stamp_ms=obs_ms,
                         ttl_ms=ttl,

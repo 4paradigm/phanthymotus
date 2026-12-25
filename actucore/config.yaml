@@ -412,7 +412,7 @@ plugins:
     #   滑轨机型上实测，待滑轨机型上机标定）。
     following_error_rad: 0.26
     following_error_m: 0.05
-    # 旋转躯干允许的最大前/后倾角（度，单滑轨或无躯干机型不启用；下游 descriptor 若声明则优先用下游值）
+    # 旋转躯干允许的最大前/后倾角（度，单滑轨或无躯干机型不启用）
     max_torso_tilt_deg: 20.0
     self_collision_check: true
     collision_margin_m: 0.02
