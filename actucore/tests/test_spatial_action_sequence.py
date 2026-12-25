@@ -599,11 +599,30 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
     assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
     # Deploy-YAML-tightened following_error_rad cannot be raised back to 0.26 via LLM config
+    # AND get_tools() configSchema advertises the tightened deploy default (not hard-coded 0.26).
     tight = SpatialActionSequencePlugin({"following_error_rad": 0.04, "following_error_m": 0.02})
+    tight_schema = tight.get_tools()[0]["configSchema"]["properties"]
+    assert tight_schema["following_error_rad"]["default"] == 0.04
+    assert tight_schema["following_error_m"]["default"] == 0.02
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.26})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
+    # dry_run & stop_on_contact are declared in inputSchema and x-action-params
+    tool_schema = plugin.get_tools()[0]["inputSchema"]
+    assert "dry_run" in tool_schema["properties"] and "stop_on_contact" in tool_schema["properties"]
+    assert "dry_run" in tool_schema["x-action-params"]["move"]["params"]
+    assert "stop_on_contact" in tool_schema["x-action-params"]["move"]["params"]
+    assert "dry_run" in tool_schema["x-action-params"]["movej"]["params"]
+    assert "dry_run" in tool_schema["x-action-params"]["execute"]["params"]
+    # Restart with incidental extra descriptor key (e.g. rate metadata) preserves loaded _tree
+    desc_with_extra = dict(PRISMATIC_DESC, rate={"expected_hz": 50.0, "watchdog_ms": 200})
+    r_same = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": desc_with_extra,
+    })
+    assert r_same["ok"] is True and plugin._tree is not None
     # start() ignores caller-supplied urdf_xml (URDF comes only from driver urdf_topic / load_model)
     inject_p = SpatialActionSequencePlugin({})
     inject_p.dispatch("action_sequence", {

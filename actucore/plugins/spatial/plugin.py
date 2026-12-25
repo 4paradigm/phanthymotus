@@ -131,6 +131,8 @@ class SpatialActionSequencePlugin:
                 custom_frame_enum=self._frames.custom_names(),
                 resources=resources,
                 cmd_topic=self._cmd_topic,
+                following_error_rad=self._configured_following_error_rad,
+                following_error_m=self._configured_following_error_m,
             )
         ]
 
@@ -589,10 +591,25 @@ class SpatialActionSequencePlugin:
                 "error_code": "control_interface_incompatible",
                 "error": "; ".join(problems),
             }
-        # If the incoming descriptor differs from the loaded model's descriptor (e.g. canvas
-        # rewired to a different driver), drop the stale kinematic model so we never drive
-        # the new driver with stale joint order/limits.
-        if self._tree is not None and descriptor != self._downstream_descriptor:
+        # Compare only the descriptor fields that actually determine the kinematic/collision
+        # model so incidental metadata (e.g. extra rate keys) on restart does not wipe _tree.
+        def _model_signature(d: dict) -> dict:
+            return {
+                k: d.get(k)
+                for k in (
+                    "dof",
+                    "joint_names",
+                    "limits",
+                    "groups",
+                    "urdf_topic",
+                    "base_axes",
+                    "floor_z_m",
+                    "support_radius_m",
+                    "disabled_collision_pairs",
+                )
+            }
+
+        if self._tree is not None and _model_signature(descriptor) != _model_signature(self._downstream_descriptor):
             with self._lock:
                 self._tree = None
                 self._collision = None

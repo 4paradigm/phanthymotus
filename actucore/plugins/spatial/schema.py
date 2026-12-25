@@ -17,6 +17,8 @@ def build_tool_schema(
     custom_frame_enum: Iterable[str] = (),
     resources: Iterable[str] = (),
     cmd_topic: str = "/actucore/spatial_action_sequence/cmd",
+    following_error_rad: float = DEFAULT_FOLLOWING_ERROR_RAD,
+    following_error_m: float = DEFAULT_FOLLOWING_ERROR_M,
 ) -> dict:
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
@@ -55,13 +57,13 @@ def build_tool_schema(
             "properties": {
                 "following_error_rad": {
                     "type": "number",
-                    "default": DEFAULT_FOLLOWING_ERROR_RAD,
+                    "default": following_error_rad,
                     "scope": "instance",
                     "description": "旋转关节跟踪误差阻挡阈值（rad，超限原地重锚报 blocked_by_contact，热更新）",
                 },
                 "following_error_m": {
                     "type": "number",
-                    "default": DEFAULT_FOLLOWING_ERROR_M,
+                    "default": following_error_m,
                     "scope": "instance",
                     "description": "平移滑轨跟踪误差阻挡阈值（m，超限原地重锚报 blocked_by_contact，热更新）",
                 },
@@ -146,6 +148,16 @@ def build_tool_schema(
                     "maximum": MAX_SPEED_SCALE,
                     "description": f"可选速度倍率（默认 0.5，范围 0.05~{MAX_SPEED_SCALE}，保证自由空间伺服滞后低于接触守护阈值）",
                 },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "仅规划预检不驱动真机（返回可达性/碰撞余量/预计耗时）",
+                },
+                "stop_on_contact": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "接触探测模式：true 时跟踪误差超限按探测到位正常完成，false 报 blocked_by_contact",
+                },
                 "name": {
                     "type": "string",
                     "description": "新外部参考系名（会话内存态，重启自动清空）",
@@ -176,16 +188,16 @@ def build_tool_schema(
                     "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、base_frame.axes、floor_z_m、frames（含动态躯干系如 torso）、body_landmarks_m（含各臂肩/肘/末端），以及各 part 的 position_m、home_joints/home_source/home_position_m（按驱动声明 > 上电实测 > URDF 兜底自动解析，绝非硬编码 0）、pointing_dir_in_base、z_range_m、reach_m、关节当前值/axis_in_base/limits。",
                 },
                 "move": {
-                    "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（严格只动所选 part，永不擅自动其他部件；不可达时返回 torso_adjustment_required+suggested_torso 或 out_of_reach+suggested_base_pose）：**一般动作留空 quat_xyzw 走 3-DoF**（勿编造四元数）；调躯干/升降高度传 [null,null,z]；part='all' 仅限 frame='relative'。",
+                    "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed", "dry_run", "stop_on_contact"],
+                    "description": "单步空间移动（严格只动所选 part，永不擅自动其他部件；不可达时返回 torso_adjustment_required+suggested_torso 或 out_of_reach+suggested_base_pose）：**一般动作留空 quat_xyzw 走 3-DoF**（勿编造四元数）；调躯干/升降高度传 [null,null,z]；part='all' 仅限 frame='relative'；传 dry_run=true 可只预检不运动。",
                 },
                 "movej": {
-                    "params": ["part", "target", "mode", "speed"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检）：仅在明确关节方向（对照 get_state() 的 axis_in_base 右手定则）或按 suggested_torso 调整时使用；调躯干高度优先用 move([null,null,z])，抬头/低头优先用 execute 的 look_at。",
+                    "params": ["part", "target", "mode", "speed", "dry_run"],
+                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检）：仅在明确关节方向（对照 get_state() 的 axis_in_base 右手定则）或按 suggested_torso 调整时使用；调躯干高度优先用 move([null,null,z])，抬头/低头优先用 execute 的 look_at；传 dry_run=true 可只预检。",
                 },
                 "execute": {
-                    "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact。",
+                    "params": ["steps", "repeat", "ping_pong", "speed", "dry_run"],
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact，顶层支持 dry_run=true 预检。",
                 },
                 "stop_motion": {
                     "params": ["part"],
