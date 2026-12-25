@@ -23,6 +23,7 @@ LOCATOR_V9 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v9/solver.p
 LOCATOR_V10 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v10/solver.py"))
 LOCATOR_V11 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v11/solver.py"))
 LOCATOR_V12 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v12/solver.py"))
+LOCATOR_V13 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v13/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -358,7 +359,7 @@ def test_v10_rolled_bottle_to_v15_mid_body_pick(body_color):
     assert path[7]["center"][2] == pytest.approx(data["place_pose"][2] + .030)
 
 
-@pytest.mark.parametrize("locator", [LOCATOR_V11, LOCATOR_V12], ids=["v11", "v12"])
+@pytest.mark.parametrize("locator", [LOCATOR_V11, LOCATOR_V12, LOCATOR_V13], ids=["v11", "v12", "v13"])
 @pytest.mark.parametrize("x, y, degrees, strategy", [
     (.585, -.018, 63., "rake"), (.617, .111, 22.5, "pinch"),
 ])
