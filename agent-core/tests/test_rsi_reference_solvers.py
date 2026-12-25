@@ -30,6 +30,7 @@ LOCATOR_V13 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v13/solver
 LOCATOR_V14 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v14/solver.py"))
 LOCATOR_V15 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v15/solver.py"))
 LOCATOR_V16 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v16/solver.py"))
+LOCATOR_V17 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v17/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -381,8 +382,8 @@ def fallen_cloud(x, y, degrees, clutter=None):
 
 @pytest.mark.parametrize("locator, grasp", [
     (LOCATOR_V11, V16), (LOCATOR_V12, V16), (LOCATOR_V13, V16), (LOCATOR_V14, V18),
-    (LOCATOR_V15, V19), (LOCATOR_V16, V20),
-], ids=["v11-v16", "v12-v16", "v13-v16", "v14-v18", "v15-v19", "v16-v20"])
+    (LOCATOR_V15, V19), (LOCATOR_V16, V20), (LOCATOR_V17, V20),
+], ids=["v11-v16", "v12-v16", "v13-v16", "v14-v18", "v15-v19", "v16-v20", "v17-v20"])
 @pytest.mark.parametrize("x, y, degrees, strategy", [
     (.585, -.018, 63., "rake"), (.617, .111, 22.5, "pinch"),
 ])
@@ -397,6 +398,7 @@ def test_fallen_bottle_to_extraction(locator, grasp, x, y, degrees, strategy):
 
 @pytest.mark.parametrize("locator, grasp, stop", [
     (LOCATOR_V14, V18, .390), (LOCATOR_V15, V19, .435), (LOCATOR_V16, V20, .435),
+    (LOCATOR_V17, V20, .435),
 ])
 def test_exposed_end_handoff(locator, grasp, stop):
     # Neighbor returns close the center lanes but leave +70 mm clear.
