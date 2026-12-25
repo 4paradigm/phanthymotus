@@ -137,17 +137,18 @@ def desk(tmp_path, monkeypatch):
     d.ledger.close()
 
 
-async def test_only_pure_left_gripper_info_uses_lifecycle_read(monkeypatch):
+@pytest.mark.parametrize("side", ["left", "right"])
+async def test_only_pure_gripper_info_uses_lifecycle_read(monkeypatch, side):
     client = ModuleType("mcp_client")
     client.ToolCallError = RuntimeError
     client.call_tool_direct = AsyncMock(return_value={"read_only": True, "motion_sent": False})
     client.call_tool = AsyncMock(return_value='{}')
     monkeypatch.setitem(sys.modules, "mcp_client", client)
-    info = dict(action="info", side="left")
+    info = dict(action="info", side=side)
     assert (await _mcp_call("robot", "gripper", info))["read_only"]
     client.call_tool_direct.assert_awaited_once_with("robot", "gripper", info)
-    for command in [dict(side="left", opening_mm=28., hold_band_mm=[32., 64.], speed=20, force=20),
-                    dict(info, opening_mm=76.)]:
+    for command in [dict(side=side, opening_mm=28., hold_band_mm=[32., 64.], speed=20, force=20),
+                    dict(info, opening_mm=76.), dict(info, side="both")]:
         await _mcp_call("robot", "gripper", command)
         client.call_tool.assert_awaited_with("mcp__robot__gripper", command)
     move = dict(action="move", joint=[0.]*14, time=2.)
@@ -238,6 +239,54 @@ def recovery(desk, *detections):
     desk.locate = lambda data: verify(data) if data.get("mode") == "verify" else next(observe)
 
 
+async def test_tidy_verifies_and_reserves_adjacent_right_slots(desk):
+    row = [[.58, y] for y in (.20, .12, .04, -.04, -.12, -.20)]
+
+    def upright(x, y, slot):
+        return dict(arm="right", place_surface="low", reachable=True, isolated=True, clearance_ok=True,
+                    target_pose=[x, y, -.352], place_pose=[*slot, -.352], table_z_m=-.44,
+                    bottle_height_m=.176, bottle_radius_m=.031, confidence=.96,
+                    occupied_slots=[], unknown_slots=[])
+
+    desk.driver.arm = "right"
+    desk.driver.q = [0.]*7 + [.12, -.25, 0., -2.35, 0., -.45, 0.] + desk.driver.q[-2:]
+    recovery(desk, upright(.6565, -.0879, row[3]), upright(.45, -.10, row[4]), {"status": "no_target"})
+    desk.versions = {SOLVERS["perception"]: ["v15", "v14"], SOLVERS["control"]: ["v19", "v18"]}
+    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / "v19/solver.py"))["solve"]
+    run = await desk.run(**dict(REAL, mode="tidy_under_desk", max_episodes=4))
+    assert run.stage == "no_target" and run.reserved == row[3:5]
+    assert all(s["slots_xy_m"] == row and s["place_surface"] == "low" for s in desk.scans)
+    assert [s["verify_pose"] for s in desk.scans if s.get("mode") == "verify"] == [
+        [*slot, -.352] for slot in row[3:5]]
+    assert all(p["arm"] == "right" and p["place_surface"] == "low" for p in desk.plans)
+    assert not await run.return_bottle((.45, -.10))
+
+
+@pytest.mark.parametrize("fault", ["arm", "held_arm", "place_surface", "mode"])
+async def test_plan_cannot_switch_arm_or_surface(desk, fault):
+    solve = desk.control
+
+    def tamper(data):
+        plan = solve(data)
+        if fault == "held_arm":
+            plan["held_object"]["arm"] = "right"
+        else:
+            plan[fault] = "right" if fault == "arm" else "low"
+        return plan
+
+    desk.control = tamper
+    run = await desk.run(**REAL)
+    assert run.stage == "execution_error" and not desk.driver.motors
+    assert "arm" not in desk.plans[0] and "place_surface" not in desk.plans[0]
+
+async def test_legacy_short_lift_cannot_cross_low_clutter(desk):
+    locate = desk.locate
+    desk.locate = lambda data: dict(locate(data), needs_raised_pull=True)
+    run = await desk.run(**REAL)
+    assert run.stage == "execution_error" and not desk.driver.motors
+
+
+
 async def test_recover_after_two_pulls_replans_from_last_scan_and_reserves_final_slot(desk):
     first, second = fallen(), fallen(.50)
     clear = fallen(.405, bottle_yaw_rad=.53, occupied_slots=[[.63, .20]], place_pose=[.64, .105, -.175+.089])
@@ -322,6 +371,7 @@ async def test_two_extract_limit_blocks_a_third_pull(desk):
     ({"occupied_slots": [[.63, .20]]}, "no_slot"), ({"needs_extract": 1}, "localization_error"),
     ({"needs_extract": 0}, "localization_error"), ({"needs_extract": None}, "localization_error"),
     ({"bottle_yaw_rad": None}, "localization_error"),
+    ({"arm": "auto"}, "localization_error"), ({"arm": "right", "hook_y_m": .064}, "localization_error"),
 ])
 async def test_post_extract_scan_is_not_permission_to_grasp(desk, bad, tag):
     recovery(desk, fallen(), fallen(.405, **bad))
@@ -648,7 +698,8 @@ def test_api_fail_closed_and_strict_input(api, desk):
     assert not desk.driver.motors and not desk.captures
 
 
-def test_api_status_stop_race_and_operator_exclusion(api, desk):
+@pytest.mark.parametrize("mode", ["deliver_all", "tidy_under_desk"])
+def test_api_status_stop_race_and_operator_exclusion(api, desk, mode):
     started, release = asyncio.Event(), asyncio.Event()
 
     async def wait(label):
@@ -657,7 +708,7 @@ def test_api_status_stop_race_and_operator_exclusion(api, desk):
         return desk.capture(label)
 
     desk.runtime.frame_provider = wait
-    response = api.post(URL+"start", json={"mode": "deliver_all", "confirm_operator_present": False})
+    response = api.post(URL+"start", json={"mode": mode, "confirm_operator_present": False})
     assert response.status_code == 200 and response.json()["active_run"]["dry_run"] is True
     api.portal.call(asyncio.wait_for, started.wait(), 3)
     run = desk.runtime._frontdesk

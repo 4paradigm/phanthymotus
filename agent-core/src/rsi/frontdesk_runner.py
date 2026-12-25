@@ -47,20 +47,26 @@ class EndRun(Exception):
 
 class FrontdeskRunner:
     def __init__(self, runtime, *, mode, dry_run, confirm_operator_present, max_episodes, scene_config):
-        if (mode not in ("single", "deliver_all", "rsi_evolve") or type(dry_run) is not bool
+        if (mode not in ("single", "deliver_all", "tidy_under_desk", "rsi_evolve") or type(dry_run) is not bool
                 or type(confirm_operator_present) is not bool or not (dry_run or confirm_operator_present)
                 or type(max_episodes) is not int or not 1 <= max_episodes <= 20):
             raise ValueError("invalid run or missing operator confirmation")
         config = Scene.model_validate({} if scene_config is None else scene_config)
+        tidy = mode == "tidy_under_desk"
+        if tidy and "slots_xy_m" not in config.model_fields_set:
+            config.slots_xy_m = [[.58, y] for y in (.20, .12, .04, -.04, -.12, -.20)]
+        x_min, x_max = (.45, .66) if tidy else (.3, .7)
         if (not -1 < config.table_z_m < config.overhang_bottom_z_m < config.upper_z_m < 1
                 or not .3 <= config.overhang_x_m <= .65
-                or any(len(p) != 2 or not (.3 <= p[0] <= .7 and -.1 <= p[1] <= .3) for p in config.slots_xy_m)):
+                or any(len(p) != 2 or not (x_min <= p[0] <= x_max and -.3 <= p[1] <= .3) for p in config.slots_xy_m)):
             raise ValueError("invalid scene")
         self.runtime, self.loader, self.ledger = runtime, runtime.loader, runtime.ledger
         self.mode, self.dry_run, self.env = mode, dry_run, runtime.frontdesk_env
         self.limit = 1 if mode == "single" or dry_run else max_episodes
         self.config = config
         self.geometry = config.model_dump(exclude={"slots_xy_m", "batch_size", "max_iterations", "calibration"})
+        if tidy:
+            self.geometry["place_surface"] = "low"
         self.calibration = config.calibration or json.loads(os.environ.get("RSI_FRONTDESK_CALIBRATION", "null"))
         self.frames: FrameProvider = runtime.frame_provider or camera_frame
         self.frame_root = Path(os.environ.get("RSI_FRAME_ROOT", runtime.root.parent))
@@ -209,23 +215,31 @@ class FrontdeskRunner:
                 raise RuntimeError("operator must start at verified Home")
             q[:14] = pose["target_q"]
         plan = await self._solve("control", dict(self.geometry, **self.target, q_start=q))
-        if any(plan.get(k) != self.target[k] for k in TARGET_FIELDS):
-            raise ValueError("solver changed target or payload")
+        arm = self.target.get("arm", "left")
+        if (any(plan.get(k) != self.target[k] for k in TARGET_FIELDS)
+                or plan.get("arm", "left") != arm
+                or plan.get("place_surface", "upper") != self.geometry.get("place_surface", "upper")):
+            raise ValueError("solver changed target, arm or surface")
         pose = self.target.get("pose_type", "upright")
         if (plan.get("pose_type", "upright") != pose
                 or pose == "fallen" and plan.get("bottle_yaw_rad") != self.target["bottle_yaw_rad"]):
             raise ValueError("solver changed bottle orientation")
-        if plan.get("mode") != "extract":
+        if plan.get("mode") != "extract" or "held_object" in plan:
             held = plan["held_object"]
-            if (held["half_length"] != self.target["bottle_height_m"]/2
+            if (held["arm"] != arm or held["half_length"] != self.target["bottle_height_m"]/2
                     or held["radius"] != self.target["bottle_radius_m"]):
                 raise ValueError("solver changed payload")
+        if self.raised_pull and not reverse:
+            # Older left-only planners may accept this target but pull through its neighbor.
+            min_z = self.target["target_pose"][2] + .06035 - 1e-6
+            if not all(plan["plan"][i]["center"][2] >= min_z for i in (3, 4)):
+                raise ValueError("insufficient lift over clutter")
         return plan
 
     async def _transfer(self, reverse=False):
         plan = await self._plan(reverse=reverse)
-        if plan.get("mode") == "extract":
-            raise ValueError("unexpected extraction plan")
+        if plan.get("mode", "transfer") != "transfer":
+            raise ValueError("unexpected transfer mode")
         await self._checkpoint("preflight")
         await self.motion.execute(plan, dry_run=self.dry_run, telemetry=self.telemetry, reverse=reverse)
         await self._check_idle()
@@ -258,13 +272,19 @@ class FrontdeskRunner:
         if detection.get("status") in ("no_target", "no_slot", "blocked"):
             return self._failed(detection["status"])
         pose = detection.get("pose_type", "upright")
-        if (pose not in ("upright", "fallen") or detection.get("status") not in (None, "ok")
+        arm = detection.get("arm", "left")
+        if (arm not in ("left", "right") or pose not in ("upright", "fallen")
+                or detection.get("status") not in (None, "ok")
+                or detection.get("place_surface", "upper") != self.geometry.get("place_surface", "upper")
                 or not all(detection.get(key) is True for key in ("reachable", "isolated", "clearance_ok"))
                 or detection.get("table_z_m") != self.geometry["table_z_m"]):
             return self._failed("localization_error")
         if not self.runtime.frontdesk_params[1] <= detection["confidence"] <= 1:
             return self._failed("low_confidence")
         self.target = {k: detection[k] for k in TARGET_FIELDS}
+        self.raised_pull = detection.get("needs_raised_pull", False)
+        if arm == "right":
+            self.target["arm"] = arm
         for key in ("pose_type", "bottle_yaw_rad"):
             if key in detection:
                 self.target[key] = detection[key]
@@ -274,12 +294,17 @@ class FrontdeskRunner:
                     or not isinstance(detection.get("needs_extract"), bool)):
                 return self._failed("localization_error")
             if (hook_y := detection.get("hook_y_m")) is not None:
-                if type(hook_y) not in (float, int) or not -.02 <= hook_y <= .24 or not math.isfinite(hook_y):
+                lo, hi = (-.02, .24) if arm == "left" else (-.24, .02)
+                if type(hook_y) not in (float, int) or not lo <= hook_y <= hi or not math.isfinite(hook_y):
                     return self._failed("localization_error")
                 self.target["hook_y_m"] = float(hook_y)
         xy = self.target["place_pose"][:2]
         excluded = self.reserved + detection["occupied_slots"] + detection["unknown_slots"]
-        if xy not in self.config.slots_xy_m or any(math.dist(xy, slot) < .09 for slot in excluded):
+        # A low row has 80 mm pitch. Keep adjacent reservations usable.
+        tidy = self.mode == "tidy_under_desk"
+        spacing = .075 if tidy else .09
+        if (xy not in self.config.slots_xy_m or any(math.dist(xy, slot) < spacing for slot in excluded)
+                or tidy and math.dist(xy, self.target["target_pose"][:2]) < .085):
             return self._failed("no_slot")
 
     async def _attempt(self):
@@ -311,7 +336,7 @@ class FrontdeskRunner:
                 self.telemetry["preflight_passed"] = True
                 return self._failed("dry_run")
         verdict = await self._transfer()
-        if verdict.success and self.mode == "deliver_all":
+        if verdict.success and self.mode in ("deliver_all", "tidy_under_desk"):
             self.reserved.append(self.target["place_pose"][:2])
         return verdict
 
@@ -363,8 +388,8 @@ class FrontdeskRunner:
 
     async def return_bottle(self, xy):
         """Reobserve both the destination and the source before a guarded return."""
-        if self.target.get("pose_type") == "fallen":
-            return False  # No automatic reverse of a mid-air stand-up.
+        if self.target.get("pose_type") == "fallen" or self.mode == "tidy_under_desk":
+            return False  # Only upright transfers to the upper counter support reversal.
         e = self.episode
         self.clock, self.prefix = time.monotonic(), "return_"
         self.telemetry = e.telemetry_summary["return"] = dict(safety_aborts=[], stages=[], mutated=False)

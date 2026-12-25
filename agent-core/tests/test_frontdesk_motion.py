@@ -40,6 +40,7 @@ def solution(reverse=False):
 
 class Driver:
     def __init__(self, fault=None):
+        self.arm = "left"
         self.fault = fault
         self.q, self.gap, self.clock = HOME, 0, 0
         self.open_gap, self.rake_gap, self.held_gap = 76., 15., 48.
@@ -96,10 +97,10 @@ class Driver:
             if arm:
                 state.update(motion_readiness={"ready": True})
             else:
-                assert args == {"action": "info", "side": "left"}
-                state.update(available=True, can_accept_motion=True, reception_age_seconds=0, side="left",
-                             data=dict(vendor_timestamp_ms=1 if self.fault == "frozen" else self.clock,
-                                       left=dict(speed=0, opening_mm_estimate=self.gap)))
+                assert args == {"action": "info", "side": self.arm}
+                state.update(available=True, can_accept_motion=True, reception_age_seconds=0, side=self.arm,
+                             data={"vendor_timestamp_ms": 1 if self.fault == "frozen" else self.clock,
+                                   self.arm: dict(speed=0, opening_mm_estimate=self.gap)})
             if self.active:
                 owner, motion = self.active
                 assert owner == tool
@@ -125,7 +126,7 @@ class Driver:
             stage = self.motors[-1][0]
             closing = stage == "grasp"
             assert set(args) - {"hold_band_mm"} == {"side", "speed", "force", "opening_mm"}
-            assert args["side"] == "left"
+            assert args["side"] == self.arm
             if stage == "extract_entry":
                 assert args["opening_mm"] == 15. and args["hold_band_mm"] == [12., 18.]
                 self.gap = self.rake_gap
@@ -134,7 +135,7 @@ class Driver:
                 self.gap = self.held_gap if closing else self.open_gap
             assert 0 < args["speed"] <= 25 and 0 < args["force"] <= 22
             assert self.force_limit is None or args["force"] <= self.force_limit
-            reply.update(side="left", target_opening_mm=args["opening_mm"])
+            reply.update(side=self.arm, target_opening_mm=args["opening_mm"])
             if self.fault == "slip" and closing:
                 self.gap = 0
         result = dict(reply, status="completed", callback_delivered=self.fault != "callback",
@@ -619,6 +620,7 @@ def pinch_plan():
 class PinchDriver(Driver):
     def __init__(self, plan, fault=None):
         super().__init__(fault)
+        self.arm = plan.get("arm", "left")
         self.q = plan["extract_plan"][0]["q_waypoints"][0].copy()
         self.gap = OPEN_MM
 
@@ -629,22 +631,36 @@ class PinchDriver(Driver):
         # Downward-looking head, 1 m above the table, 1 mm per table pixel.
         rows, cols = np.mgrid[-100:100, -100:100]
         depth = np.ones((200, 200), np.float32)
-        along = cols*math.cos(.3934) - rows*math.sin(.3934)
-        across = -cols*math.sin(.3934) - rows*math.cos(.3934)
+        yaw = .3934 if self.arm == "left" else -.3934
+        along = cols*math.cos(yaw) - rows*math.sin(yaw)
+        across = -cols*math.sin(yaw) - rows*math.cos(yaw)
         if self.fault != "missing_target":
             depth[(abs(along) < 80) & (abs(across) < 30)] = .94
         if self.fault in ("neighbor", "occluded"):
             depth[(abs(along) < 70) & (across < -45)] = .95 if self.fault == "neighbor" else np.nan
         cal = dict(K=[[1000., 0., 100.], [0., 1000., 100.], [0., 0., 1.]],
-                   T_base_from_cam=[[1, 0, 0, .6171], [0, -1, 0, .1109], [0, 0, -1, .56], [0, 0, 0, 1]])
+                   T_base_from_cam=[[1, 0, 0, .6171], [0, -1, 0, .1109 if self.arm == "left" else -.1109],
+                                    [0, 0, -1, .56], [0, 0, 0, 1]])
         encoded = io.BytesIO()
         np.save(encoded, depth, allow_pickle=False)
         return Frame(b"", None if self.fault == "no_depth" else encoded.getvalue(), cal)
 
 
+@pytest.mark.parametrize("arm", ["left", "right"])
 @pytest.mark.parametrize("dry", [True, False])
-def test_pinch_reuses_guarded_carry_with_horizontal_destination(dry):
+def test_pinch_reuses_guarded_carry_with_horizontal_destination(dry, arm):
     plan = pinch_plan()
+    sign = 1 if arm == "left" else -1
+    if arm == "right":
+        plan["arm"] = plan["held_object"]["arm"] = arm
+        plan["target_pose"][1] *= -1
+        plan["contactable_object"]["center"] = plan["target_pose"].copy()
+        plan["bottle_yaw_rad"] = math.pi - plan["bottle_yaw_rad"]
+        plan["held_object"]["axis_in_tcp"][1] *= -1
+        right_path(plan["extract_plan"])
+        for step in plan["extract_plan"]:
+            if "center" in step:
+                step["center"][1] *= -1
     d = PinchDriver(plan)
     original = deepcopy(plan)
     extract(d, plan, dry=dry)
@@ -662,11 +678,12 @@ def test_pinch_reuses_guarded_carry_with_horizontal_destination(dry):
                 assert checked["objects"] == [plan["contactable_object"]]
             elif step["action"] in ("retreat", "home"):
                 dest, = checked["objects"]
-                assert dest["center"] == pytest.approx([.415, .1109, -.409])
+                assert dest["center"] == pytest.approx([.415, sign*.1109, -.409])
                 extent = math.hypot(.089, .031)
                 assert dest["half_extents_or_radius_height"] == pytest.approx([extent, extent, .031])
             else:
                 held = checked["holding"]
+                assert held["arm"] == arm
                 assert math.hypot(*held["axis_in_tcp"]) == pytest.approx(1., abs=1e-8)
                 assert held["axis_in_tcp"] == pytest.approx(plan["held_object"]["axis_in_tcp"], abs=1e-6)
     assert d.status["contactable"] == [OTHER] and d.status["holding"] is None
@@ -729,3 +746,55 @@ def test_invalid_pinch_payload_never_reaches_driver(bad):
     with pytest.raises(RuntimeError):
         extract(d, plan)
     assert not d.calls and not d.captures
+
+
+def right_path(steps):
+    # Driver fixture: change which seven joints move, leaving the head alone.
+    for step in steps:
+        for key in ("q_waypoints", "via_waypoints"):
+            if key in step:
+                step[key] = [q[7:14] + q[:7] + q[14:] for q in step[key]]
+
+
+@pytest.mark.parametrize("fallen", [False, True])
+@pytest.mark.parametrize("arm", ["left", "right"])
+def test_tidy_row_uses_selected_jaw_and_upright_destination(arm, fallen):
+    d, plan = Driver(), fallen_transfer() if fallen else solution()
+    d.arm = arm
+    plan.update(arm=arm, place_surface="low", place_pose=[.58, .12 if arm == "left" else -.12, -.35])
+    plan["held_object"].update(arm=arm, half_length=.09)
+    plan["target_pose"][2] = -.41 if fallen else -.35
+    plan["contactable_object"]["half_extents_or_radius_height"] = [.09, .03, .03] if fallen else [.03, .18]
+    plan["plan"][5]["action"] = "align_slot"
+    plan["plan"][6]["action"] = "push_under_overhang"
+    if arm == "right":
+        right_path(plan["plan"])
+    d.run(plan=plan)
+    assert d.captures == ["grasp", "hover_marble"] and d.q == HOME
+    assert all(check["holding"]["arm"] == arm for check in d.checks[4:14])
+    for check in d.checks[14:18]:
+        dest, = check["objects"]
+        assert dest["center"] == plan["place_pose"] and dest["half_extents_or_radius_height"] == [.03, .18]
+
+
+def test_right_rake_rejects_parked_left_arm_movement():
+    d, plan = Driver(), extraction()
+    d.arm = plan["arm"] = "right"
+    with pytest.raises(RuntimeError, match="parked"):
+        extract(d, plan)
+    assert not d.motors
+    right_path(plan["extract_plan"])
+    d = Driver()
+    d.arm = "right"
+    extract(d, plan)
+    assert [a["opening_mm"] for _, tool, a in d.motors if tool == "gripper"] == [15., 76.]
+    assert d.q == HOME and d.captures == ["extract"]
+
+
+@pytest.mark.parametrize("bad", [{"arm": "both"}, {"arm": None}, {"arm": "right"},
+                                 {"place_surface": "low"}, {"place_surface": "floor"}])
+def test_wrong_arm_payload_or_surface_corridor_fails_before_mutation(bad):
+    d = Driver()
+    with pytest.raises(RuntimeError):
+        d.run(plan={**solution(), **bad})
+    assert not d.calls and not d.motors

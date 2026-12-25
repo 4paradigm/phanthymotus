@@ -27,7 +27,7 @@ class ClearPause(BaseModel):
 
 class LoopStart(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    mode: Literal["single", "deliver_all", "rsi_evolve"]
+    mode: Literal["single", "deliver_all", "tidy_under_desk", "rsi_evolve"]
     dry_run: StrictBool = True
     confirm_operator_present: StrictBool
     max_episodes: int = Field(default=1, ge=1, le=20)

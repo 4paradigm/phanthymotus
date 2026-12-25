@@ -51,8 +51,9 @@ async def _mcp_call(mid: str, tool: str, args: dict) -> dict:
     import mcp_client
     # PR #1032 exposes this lifecycle read outside the gripper command schema.
     # Never send motor parameters on the read-only path.
-    if tool == "gripper" and args == {"action": "info", "side": "left"}:
-        state = await mcp_client.call_tool_direct(mid, "gripper", {"action": "info", "side": "left"})
+    if (tool == "gripper" and set(args) == {"action", "side"} and args["action"] == "info"
+            and args["side"] in ("left", "right")):
+        state = await mcp_client.call_tool_direct(mid, "gripper", args)
         if not isinstance(state, dict) or state.get("read_only") is not True or state.get("motion_sent") is not False:
             raise MCPError("unconfirmed gripper status")
         return state
