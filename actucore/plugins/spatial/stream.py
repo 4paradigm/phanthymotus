@@ -74,6 +74,7 @@ class MotionEngine:
         # Discrete trajectory cursor
         self._active_action_id: str | None = None
         self._traj: PlannedTrajectory | None = None
+        self._traj_active_indices: frozenset[int] = frozenset()
         self._seg_idx: int = 0
         self._pt_idx: int = 0
         self._loop_count: int = 0
@@ -116,6 +117,25 @@ class MotionEngine:
             self._stopped_parts.clear()
             self._active_action_id = action_id
             self._traj = traj
+            # Scope contact guard strictly to joints actually driven by this trajectory
+            # (union of commanded parts' act_indices) so unrelated cards moving other joints
+            # (e.g. an independent head_servo) cannot falsely trip blocked_by_contact.
+            active_idx: set[int] = set()
+            q0 = self._q_cmd
+            for seg in traj.segments:
+                if seg.waypoints.size == 0:
+                    continue
+                diffs = np.max(np.abs(seg.waypoints - q0[None, :]), axis=0)
+                for i in range(self.tree.dof):
+                    if float(diffs[i]) > 1e-6:
+                        active_idx.add(i)
+            # Expand moved joints to their owning parts' act_indices so a part held near a waypoint
+            # within a multi-segment plan remains guarded across all its joints.
+            expanded_idx: set[int] = set(active_idx)
+            for pspec in self.tree.parts.values():
+                if any(i in active_idx for i in pspec.act_indices):
+                    expanded_idx.update(pspec.act_indices)
+            self._traj_active_indices = frozenset(expanded_idx)
             self._seg_idx = 0
             self._pt_idx = 0
             self._loop_count = 0
@@ -343,8 +363,29 @@ class MotionEngine:
 
     # ── 50 Hz Tick ───────────────────────────────────────────────────────────
 
-    def _check_following_error(self, q_cmd: np.ndarray, q_meas: np.ndarray) -> tuple[bool, int, float]:
+    def _active_guarded_indices_locked(self) -> frozenset[int]:
+        """Return the set of joint indices actively commanded by the current mode."""
+        if self._mode == "trajectory":
+            return self._traj_active_indices
+        if self._mode == "stream":
+            idx: set[int] = set()
+            for task in self._stream_tasks:
+                pspec = self.tree.parts.get(task.part)
+                if pspec is not None:
+                    idx.update(pspec.act_indices)
+            return frozenset(idx)
+        return frozenset()
+
+    def _check_following_error(
+        self,
+        q_cmd: np.ndarray,
+        q_meas: np.ndarray,
+        active_indices: frozenset[int] | None = None,
+    ) -> tuple[bool, int, float]:
         """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
+
+        Scoped to ``active_indices`` (the union of actively commanded parts' ``act_indices``)
+        so joints driven independently by another card never falsely abort this card's motion.
 
         Threshold basis (aligned with ``actucore/config.yaml``):
         - ``following_error_rad = 0.26`` (~15 deg): tightest safe margin (~21%) above Kuavo 5-W #026
@@ -355,7 +396,8 @@ class MotionEngine:
           ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
         Enforced strictly without silent auto-widening.
         """
-        for i in range(self.tree.dof):
+        indices = range(self.tree.dof) if active_indices is None else active_indices
+        for i in indices:
             if self.tree.act_locked[i]:
                 continue
             qc = float(q_cmd[i])
@@ -389,8 +431,9 @@ class MotionEngine:
             if self._q_cmd is None:
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
 
-            # 1. Unit-separated following error guard
-            exceeded, bad_idx, bad_err = self._check_following_error(self._q_cmd, q_meas)
+            # 1. Unit-separated following error guard (scoped strictly to actively commanded joints)
+            active_indices = self._active_guarded_indices_locked()
+            exceeded, bad_idx, bad_err = self._check_following_error(self._q_cmd, q_meas, active_indices=active_indices)
             if exceeded:
                 bad_jname = self.tree.act_joint_names[bad_idx]
                 bad_unit = self.tree.act_units[bad_idx]

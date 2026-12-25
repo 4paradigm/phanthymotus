@@ -1515,3 +1515,52 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     p7 = SpatialActionSequencePlugin({})
     with pytest.raises(ValueError):
         p7.load_model(PRISMATIC_DUAL_ARM_URDF, bad_dof_desc)
+
+
+def test_contact_guard_ignores_uncommanded_joints_in_trajectory_and_stream():
+    """Uncommanded joints driven by another card (e.g. head_servo) must not trip blocked_by_contact."""
+    plugin = _make_loaded_plugin()
+    events: list[tuple[str, str, dict]] = []
+    plugin._engine._on_event = lambda ev: events.append((ev.action_id, ev.status, ev.payload))
+    head_yaw_idx = plugin._tree.act_joint_names.index("head_yaw")
+    r_j1_idx = plugin._tree.act_joint_names.index("r_j1")
+
+    # 1. Trajectory mode: move right_arm while head_yaw drifts by 0.6 rad (> 0.26 rad threshold)
+    mv = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.35},
+        "speed": 0.5,
+    })
+    assert mv["ok"] is True, mv
+    q_meas = np.zeros(plugin._tree.dof, dtype=float)
+    q_meas[head_yaw_idx] = 0.60  # external card moved head far past following_error_rad=0.26
+    now_ms = int(time.time() * 1000)
+    out_q, _ = plugin._engine.step_tick(0.02, q_meas, joint_obs_stamp_ms=now_ms)
+    assert out_q is not None
+    assert plugin._engine._mode == "trajectory"
+    assert not any(st == "blocked_by_contact" for _, st, _ in events)
+
+    # 2. Stream mode: stream right_arm while head_yaw drifts by 0.6 rad -> stream must continue
+    events.clear()
+    ok_eef, err_eef = plugin._engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": now_ms,
+            "frame": "base",
+            "tasks": {"right_arm": {"position": [0.45, -0.25, 1.0]}},
+        },
+        q_meas,
+        now_mono=time.monotonic(),
+    )
+    assert ok_eef is True, err_eef
+    q_stream_meas = q_meas.copy()
+    q_stream_meas[head_yaw_idx] = 0.0  # 0.6 rad jump on uncommanded head_yaw relative to q_cmd
+    out_q2, _ = plugin._engine.step_tick(0.02, q_stream_meas, joint_obs_stamp_ms=now_ms)
+    assert out_q2 is not None
+    assert plugin._engine._mode == "stream"
+    assert not any(st == "blocked_by_contact" for _, st, _ in events)
+
+    # 3. Commanded right_arm joint lagging > 0.26 rad MUST still trip blocked_by_contact
+    plugin._engine._q_cmd[r_j1_idx] = q_stream_meas[r_j1_idx] + 0.50
+    plugin._engine.step_tick(0.02, q_stream_meas, joint_obs_stamp_ms=now_ms)
+    assert any(st == "blocked_by_contact" for _, st, _ in events)
