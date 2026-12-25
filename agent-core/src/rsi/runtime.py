@@ -31,11 +31,13 @@ def _bindings(registry: dict | None) -> dict:
         import mcp_client
         registry = mcp_client.registry
         categories = {m["id"]: m.get("category") for m in config.main.get("services", {}).get("mcp", [])}
-    devices = {"safety_guard": [], "offline_guard": [], "control": [], "perception": []}
+    devices = {"safety_guard": [], "offline_guard": [], "control": [], "perception": [], "vop": []}
     for mid, entry in registry.items():
         if entry.get("transport") in ("peer", "internal"):
             continue
         tools = entry.get("tools") or []
+        if entry.get("online") and "vop" in tools:
+            devices["vop"].append(mid)
         if "safety_guard" in tools:
             devices["safety_guard" if entry.get("online") else "offline_guard"].append(mid)
         if entry.get("online") and "solver_runner" in tools:
@@ -192,6 +194,24 @@ def _latched(status: dict) -> bool | None:
     if status.get("hard_latch") is False or status.get("latched") is False:
         return False
     return None
+
+
+def _verified_home(home: dict, q: list[float]) -> list[float]:
+    import math
+
+    path = os.environ.get("RSI_FRONTDESK_HOME_FILE", "/config/tron2/home.json")
+    with open(path, "rb") as f:
+        raw = f.read(16385)
+    if (len(raw) > 16384 or home.get("configured") is not True
+            or home.get("pose_sha256") != sha256(raw).hexdigest()):
+        raise RuntimeError("unconfirmed driver Home")
+    pose = json.loads(raw)
+    target = pose["target_q"]
+    if (pose["accid"] != "DACH_TRON2A_379" or not isinstance(target, list) or len(target) != 14
+            or not all(type(b) in (int, float) and abs(a - b) <= math.radians(1)
+                       for a, b in zip(q[:14], target, strict=True))):
+        raise RuntimeError("operator must start at verified Home")
+    return target + q[14:]
 
 
 def _file(path: Path) -> str:
@@ -368,6 +388,83 @@ class RSIRuntime:
         if self._frontdesk or lock.locked() or (loop and loop.running):
             raise RuntimeError("RSI loop or operator action in progress")
         return lock
+
+    async def perceive_3d(self, classes: list[str] | None = None, confidence: float = .35) -> dict:
+        from .perceive_3d import perceive_3d_objects
+
+        async with self._idle_lock():
+            return await perceive_3d_objects(self, classes=classes, confidence=confidence)
+
+    async def pick_and_place(self, pick: dict, place: dict, obstacles=(), arm: str = "auto",
+                             dry_run: bool = True, confirm_operator_present: bool = False) -> dict:
+        from .frontdesk_motion import FrontdeskMotion
+        from .motion_planner import plan_pick_and_place
+        from .tron2_kinematics import LocalCollisionModel, load_scene_obstacles
+
+        if (type(dry_run) is not bool or type(confirm_operator_present) is not bool
+                or not (dry_run or confirm_operator_present) or arm not in ("auto", "left", "right")):
+            raise ValueError("invalid arm or missing operator confirmation")
+
+        async with self._idle_lock():
+            if self.orchestrator or self._operator_pause:
+                raise RuntimeError("RSI loop attached or operator assistance required")
+            mid = self.loader.binding("safety_guard")
+            endpoint = self.loader.endpoint(mid)
+            live = self.frontdesk_env == "real" and not dry_run
+            telemetry = dict(safety_aborts=[], stages=[], dry_run=dry_run, mutated=False)
+
+            async def driver(tool, **args):
+                devices = self._devices()
+                if (devices["offline_guard"] or devices["safety_guard"] != [mid]
+                        or self._guard_id != mid or self.loader.endpoint(mid) != endpoint):
+                    raise MCPError("safety guard unavailable or changed")
+                action = args.get("action")
+                if action not in ("info", "status", "check_safety"):
+                    if dry_run:
+                        raise RuntimeError("dry run cannot mutate the driver")
+                    telemetry["mutated"] = True
+                reply = await self.loader.request(mid, tool, **args)
+                if tool == "joints" and live and reply["sample"]["accid"] != "DACH_TRON2A_379":
+                    raise RuntimeError("unexpected robot identity")
+                if tool == "safety_guard" and action != "check_safety" and _latched(reply) is not False:
+                    self._operator_pause = True
+                    raise RuntimeError("safety guard latched or unavailable")
+                return reply
+
+            async def checkpoint(stage):
+                telemetry["stages"].append(stage)
+
+            def plan_transfer(q):
+                model = LocalCollisionModel(load_scene_obstacles())
+                return plan_pick_and_place(model, q, pick=pick, place=place, obstacles=obstacles, arm=arm)
+
+            motion = FrontdeskMotion(driver, checkpoint, None)
+            completed = False
+            try:
+                status = await driver("safety_guard", action="status")
+                if (status["holding"] is not None or status["intrusion"]["intruded"] is not False
+                        or not dry_run and status.get("calibration_verified") is not True):
+                    raise RuntimeError("guard loaded, intruded or scene not verified")
+                q = await motion.joints()
+                if live:
+                    schema = self.loader.input_schema(mid, "gripper")
+                    if "hold_band_mm" not in schema.get("properties", {}):
+                        raise RuntimeError("driver lacks gripper hold verification")
+                    home = (await driver("arm_control", action="info"))["home"]
+                    q = await asyncio.to_thread(_verified_home, home, q)
+                plan = await asyncio.to_thread(plan_transfer, q)
+                if plan["ok"] is True:
+                    await motion.execute_general(plan, dry_run=dry_run, telemetry=telemetry)
+                    if telemetry.get("operator_required") or telemetry.get("hard_latch"):
+                        raise RuntimeError("operator assistance required")
+                completed = True
+                return {**plan, "dry_run": dry_run, "telemetry": telemetry}
+            except (KeyError, TypeError, IndexError, OSError, OverflowError) as exc:
+                raise RuntimeError("missing or invalid planning or driver data") from exc
+            finally:
+                if (not completed and telemetry["mutated"] or telemetry.get("hard_latch")
+                        or telemetry.get("operator_required")):
+                    self._operator_pause = True
 
     async def start_loop(self, *, mode: str, confirm_operator_present: bool, dry_run: bool = True,
                          max_episodes: int = 1, scene_config: dict | None = None) -> dict:

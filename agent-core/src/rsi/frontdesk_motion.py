@@ -492,3 +492,109 @@ class FrontdeskMotion:
             await self.capture("extract")
         trajectory["released_at_end"] = True
         self._telemetry["operator_required"] = False
+
+    def _general_payload(self, plan):
+        pick, place, source, dest, held = (plan.get(key) for key in (
+            "pick", "place", "contactable_pick", "contactable_place", "held_object"))
+        _require(all(isinstance(o, dict) for o in (pick, place, source, dest, held)),
+                 "missing general payload")
+        orientation = pick.get("orientation", "upright")
+        _require(orientation in ("upright", "horizontal") and place.get("orientation", "upright") == "upright",
+                 "invalid object orientation")
+        horizontal = orientation == "horizontal"
+        r = pick.get("radius_m")
+        length = pick.get("length_m" if horizontal else "height_m")
+        _require(_number(r) and 20 < 2000 * r <= OPEN_MM and _number(length) and length > 0,
+                 "unsupported jaw or object dimensions")
+        _require(held.get("arm") == plan["arm"] and held.get("shape") == "cylinder"
+                 and held.get("radius") == r and held.get("half_length") == length/2
+                 and _vector(held.get("axis_in_tcp"), 3) == [1., 0., 0.]
+                 and _vector(held.get("offset_in_tcp"), 3) == [0., 0., -.041],
+                 "inconsistent held object")
+        bounds = [r, length]
+        if horizontal:
+            yaw = pick.get("yaw_rad")
+            _require(_number(yaw), "invalid horizontal yaw")
+            c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+            bounds = [c*length/2 + s*r, s*length/2 + c*r, r]
+        name = source.get("name")
+        _require(isinstance(name, str) and name.strip() and name == dest.get("name"),
+                 "inconsistent contact name")
+        for obj, pose, shape in ((source, pick, bounds), (dest, place, [r, length])):
+            scale = obj.setdefault("approach_speed_scale", .35)
+            force = obj.setdefault("max_gripper_force", 40)
+            dims = _vector(obj.get("half_extents_or_radius_height"), len(shape))
+            _require(_vector(obj.get("center"), 3) == _vector(pose.get("center_m"), 3)
+                     and _delta(dims, shape) <= 1e-6 and _number(scale) and 0 < scale <= .35
+                     and type(force) is int and 0 < force <= 40, "inconsistent contactable object")
+        return source, dest, held
+
+    async def execute_general(self, plan: dict, *, dry_run: bool, telemetry: dict) -> None:
+        """Admit the entire plan before making any change to the scene or robot."""
+        async with self._session(dry_run, telemetry):
+            plan = deepcopy(plan)
+            _require(isinstance(plan, dict) and plan.get("ok") is True and "arm" in plan,
+                     "invalid general plan")
+            arm = _arm(plan)
+            source, dest, held = self._general_payload(plan)
+            steps = plan.get("steps")
+            _require(isinstance(steps, list) and all(isinstance(s, dict) for s in steps),
+                     "invalid general steps")
+            actions = [s.get("action") for s in steps]
+            phases = [a for i, a in enumerate(actions) if not i or actions[i-1] != a]
+            _require(phases == ["approach", "grasp", "carry", "retreat"] and actions.count("grasp") == 1,
+                     "invalid general sequence")
+            wrist = 5 if arm == "left" else 12
+            for step in steps:
+                path = step.get("q_waypoints")
+                _require(isinstance(path, list) and 2 <= len(path) <= 64 and "via_waypoints" in step,
+                         "invalid general waypoints")
+                for i, q in enumerate(path):
+                    _vector(q)
+                    _require(abs(q[wrist]) + abs(q[wrist+1]) <= 1.45 + 1e-9
+                             and (not i or _delta(path[i-1], q) <= .075000001), "unsafe general waypoint")
+            # Use the existing preflight overlays, continuity, parked joints and Home checks.
+            mapped = [dict(s, action="pre_grasp") if s["action"] == "approach" else s for s in steps]
+            gap = await self._preflight(mapped, source=source, dest=dest, held=held, arm=arm)
+            if dry_run:
+                return
+
+            diameter = 2000 * held["radius"]
+            close = max(16., round(diameter - 40., 1))
+            band = [max(20., round(diameter - 36., 1)), round(diameter + 6., 1)]
+            trajectory = telemetry["gripper_trajectory"] = {
+                "hold_band_mm": band, "lift_samples": [], "released_at_end": False}
+            base = self._objects
+            telemetry["operator_required"] = True
+            await self._scene("approach", objects=base + [source])
+            if gap < OPEN_BAND_MM[0]:
+                await self._dispatch("approach", None, gap, arm=arm, jaw_mm=OPEN_MM)
+                gap = await self._idle(OPEN_MM, arm)
+            last_carry = actions.index("retreat") - 1
+            for i, step in enumerate(steps):
+                stage = step["action"]
+                for q in step["via_waypoints"]:
+                    await self._dispatch(stage, q, gap, arm=arm)
+                    if stage == "carry":
+                        trajectory["lift_samples"].append(await self._idle(gap, arm) / 1000)
+                if stage == "grasp":
+                    grip = await self._dispatch(stage, None, gap, arm=arm, jaw_mm=close, hold_band_mm=band)
+                    # Large objects can have a hold band overlapping the open band.
+                    _require(grip.held_gap_mm < gap, "jaw did not close")
+                    gap = grip
+                    trajectory["held_gap_mm"] = grip.held_gap_mm
+                    await self._idle(gap, arm)
+                    await self._scene("verify_grasp", holding=held)
+                    await self._scene("verify_grasp", objects=base)
+                elif i == last_carry:
+                    await self._dispatch("release", None, gap, arm=arm, jaw_mm=OPEN_MM)
+                    # A width in the open band alone does not prove a large payload was released.
+                    before = max(gap.held_gap_mm, 1000 * trajectory["lift_samples"][-1])
+                    _require(await self._idle(OPEN_MM, arm) > before, "jaw did not open")
+                    await self._scene("release", objects=base + [dest])
+                    await self._scene("release", holding=None)
+                    gap = OPEN_MM
+            await self._idle(OPEN_MM, arm)
+            await self._scene("home", objects=base)
+            trajectory["released_at_end"] = True
+            telemetry["operator_required"] = False

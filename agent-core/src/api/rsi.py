@@ -34,6 +34,22 @@ class LoopStart(BaseModel):
     scene_config: dict | None = None
 
 
+class Perceive(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    classes: list[str] | None = Field(default=None, max_length=128)
+    confidence: float = Field(default=.35, ge=0, le=1)
+
+
+class PickAndPlace(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    pick: dict
+    place: dict
+    obstacles: list[dict] = Field(default_factory=list, max_length=128)
+    arm: Literal["auto", "left", "right"] = "auto"
+    dry_run: StrictBool = True
+    confirm_operator_present: StrictBool = False
+
+
 @contextmanager
 def _errors():
     try:
@@ -60,14 +76,31 @@ async def status():
     return await get_runtime().status()
 
 
-@router.post("/loop/start")
-async def loop_start(body: LoopStart):
+def _require_operator(body: LoopStart | PickAndPlace) -> None:
     import auth
 
     if not body.dry_run and not body.confirm_operator_present:
         raise HTTPException(422, "explicit operator presence required for motion")
     if not body.dry_run and not auth.is_enabled():
         raise HTTPException(409, "enable Core authentication before allowing motion")
+
+
+@router.post("/perceive")
+async def perceive(body: Perceive):
+    with _errors():
+        return await get_runtime().perceive_3d(**body.model_dump())
+
+
+@router.post("/pick-and-place")
+async def pick_and_place(body: PickAndPlace):
+    _require_operator(body)
+    with _errors():
+        return await get_runtime().pick_and_place(**body.model_dump())
+
+
+@router.post("/loop/start")
+async def loop_start(body: LoopStart):
+    _require_operator(body)
     with _errors():
         return await get_runtime().start_loop(**body.model_dump())
 
