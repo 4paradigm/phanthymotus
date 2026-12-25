@@ -80,6 +80,22 @@ class PlanError(RuntimeError):
         return {"ok": False, "error_code": self.error_code, "error": self.message, **self.details}
 
 
+def _opt_float(val: Any, default: float | None, name: str) -> float:
+    if val is None:
+        if default is None:
+            raise PlanError("invalid_argument", f"{name} is required and cannot be null")
+        return float(default)
+    if isinstance(val, bool):
+        raise PlanError("invalid_argument", f"{name} must be a number, not bool")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise PlanError("invalid_argument", f"{name} must be a finite number (got {val!r})") from exc
+    if not math.isfinite(out):
+        raise PlanError("invalid_argument", f"{name} must be finite (got {val!r})")
+    return out
+
+
 class TrajectoryPlanner:
     """Whole-body trajectory planner backed by WholeBodyQPSolver + CollisionChecker."""
 
@@ -908,7 +924,7 @@ class TrajectoryPlanner:
                 if isinstance(sub_rep, bool) or (int(sub_rep) != -1 and int(sub_rep) < 1):
                     raise PlanError("invalid_repeat", f"loop repeat must be -1 or >= 1 (got {sub_rep!r})")
                 sub_pp = bool(raw_step.get("ping_pong", False))
-                sub_speed = float(raw_step.get("speed", speed))
+                sub_speed = _opt_float(raw_step.get("speed"), speed, "loop.speed")
                 sub_plan = self.plan_execute(
                     q_cur,
                     steps=loop_substeps,
@@ -963,7 +979,7 @@ class TrajectoryPlanner:
                 else:
                     sub_steps = raw_step.get("parallel") or []
                     lock_rel = bool(raw_step.get("lock_relative_pose", False))
-                    step_speed = float(raw_step.get("speed", speed))
+                    step_speed = _opt_float(raw_step.get("speed"), speed, "parallel.speed")
                 seg_plan = self._plan_parallel_group(
                     q_cur,
                     sub_steps,
@@ -1094,14 +1110,14 @@ class TrajectoryPlanner:
         q_obs: dict[str, float] | None,
     ) -> PlannedTrajectory:
         stype = str(step.get("type") or "").strip().lower()
-        step_speed = float(step.get("speed", default_speed))
+        step_speed = _opt_float(step.get("speed"), default_speed, "step.speed")
         raw_soc = step.get("stop_on_contact", False)
         if isinstance(raw_soc, str):
             step_soc = raw_soc.strip().lower() in ("true", "1", "yes", "on")
         else:
             step_soc = bool(raw_soc)
         if stype == "wait":
-            dur = max(0.0, float(step.get("duration_s", 0.0)))
+            dur = max(0.0, _opt_float(step.get("duration_s"), 0.0, "wait.duration_s"))
             n = max(1, int(math.ceil(dur * self.control_hz)))
             pts = np.repeat(q_cur.reshape(1, -1), n, axis=0)
             return PlannedTrajectory(segments=[TrajectorySegment(waypoints=pts, label="wait")], duration_s=dur)
@@ -1135,10 +1151,10 @@ class TrajectoryPlanner:
                 q_cur,
                 part=str(step["part"]),
                 center=step["center"],
-                radius=float(step["radius"]),
+                radius=_opt_float(step.get("radius"), None, "arc.radius"),
                 plane=str(step.get("plane", "xy")),
-                angle_deg=float(step.get("angle_deg", 90.0)),
-                pitch_m=float(step.get("pitch_m", 0.0)),
+                angle_deg=_opt_float(step.get("angle_deg"), 90.0, "arc.angle_deg"),
+                pitch_m=_opt_float(step.get("pitch_m"), 0.0, "arc.pitch_m"),
                 frame=str(step.get("frame", "base")),
                 speed=step_speed,
                 q_obs=q_obs,

@@ -613,6 +613,19 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
         "urdf_xml": PRISMATIC_DUAL_ARM_URDF,
     })
     assert inject_p._tree is None
+    # execute steps with null numeric fields coerce to default or return clean PlanError (never uncaught TypeError)
+    null_speed = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": None}],
+    })
+    assert null_speed["ok"] is True
+    null_radius = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "arc", "part": "right_arm", "center": [0.4, 0.0, 1.0], "radius": None}],
+    })
+    assert null_radius["ok"] is False and null_radius["error_code"] == "invalid_argument"
 
 
 def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():

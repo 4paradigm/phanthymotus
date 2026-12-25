@@ -315,7 +315,7 @@ class KinematicTree:
         self._build_parts()
         self.has_rotational_torso_pitch: bool = self._detect_rotational_torso_pitch()
         self.max_reach_m: float = self._estimate_max_reach_m()
-        self.support_radius_m: float = self._estimate_support_radius_m()
+        self.support_radius_m: float | None = self._estimate_support_radius_m()
         self.base_frame_info: dict = self._build_base_frame_info()
         # Precompute downstream link subtree for each actuated joint (for diagonal kinetic-energy inertia)
         self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()

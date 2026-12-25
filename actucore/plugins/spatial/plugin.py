@@ -286,6 +286,7 @@ class SpatialActionSequencePlugin:
                     valid_stamp = int(sf)
             except (TypeError, ValueError):
                 valid_stamp = None
+        rebuild_col = None
         with self._lock:
             self._q_obs = q_map
             if self._tree is not None:
@@ -301,10 +302,11 @@ class SpatialActionSequencePlugin:
                     self._q_meas = q_arr
                     if self._q_startup is None:
                         self._q_startup = q_arr.copy()
+                    rebuild_col = None
                     if was_none:
                         self._tree.set_nominal_pose(q_arr)
                         if self._collision is not None:
-                            self._collision.rebuild_from_nominal()
+                            rebuild_col = self._collision
                     # Keep dynamic body frames (e.g. 'torso') synced to live robot pose
                     dyn_names = self._frames.dynamic_names()
                     if dyn_names:
@@ -316,8 +318,20 @@ class SpatialActionSequencePlugin:
                     self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
                     self._last_joint_stamp_ms = valid_stamp
             else:
+                rebuild_col = None
                 self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
                 self._last_joint_stamp_ms = valid_stamp
+        if rebuild_col is not None:
+            # Never run O(capsules^2 * 6 FK) rebuild on the ROS callback thread under self._lock
+            # (which the 50 Hz control loop acquires every tick).
+            if self._executor is not None:
+                threading.Thread(
+                    target=rebuild_col.rebuild_from_nominal,
+                    daemon=True,
+                    name="spatial-collision-rebuild",
+                ).start()
+            else:
+                rebuild_col.rebuild_from_nominal()
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
@@ -862,7 +876,7 @@ class SpatialActionSequencePlugin:
                 speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
                 q_obs=q_obs,
             )
-        except (PlanError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        except (PlanError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
 
         if bool(args.get("dry_run", False)):

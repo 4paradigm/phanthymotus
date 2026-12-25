@@ -399,6 +399,7 @@ plugins:
     # 与 vla / navi 一致默认列出工具供画布连线；卡片在显式 start（传入绝对
     # sensor/skeleton 话题 + 下游 motus.control/1 descriptor 且完成 URDF 加载）
     # 之前不创建 ROS 节点与控制线程，所有运动接口均 fail-closed。
+    # 注意：未配备支持 urdf_topic 的控制驱动的机型，其部署 manifest 应覆写 enabled: false。
     enabled: true
     control_hz: 50.0
     # 跟踪误差接触守护阈值（与 stream.py / schema.py 口径一致）：
