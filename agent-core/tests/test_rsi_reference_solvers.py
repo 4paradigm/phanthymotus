@@ -22,6 +22,7 @@ V16 = runpy.run_path(str(GRASP / "v16/solver.py"))
 V18 = runpy.run_path(str(GRASP / "v18/solver.py"))
 V19 = runpy.run_path(str(GRASP / "v19/solver.py"))
 V20 = runpy.run_path(str(GRASP / "v20/solver.py"))
+V21 = runpy.run_path(str(GRASP / "v21/solver.py"))
 LOCATOR_V9 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v9/solver.py"))
 LOCATOR_V10 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v10/solver.py"))
 LOCATOR_V11 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v11/solver.py"))
@@ -382,8 +383,8 @@ def fallen_cloud(x, y, degrees, clutter=None):
 
 @pytest.mark.parametrize("locator, grasp", [
     (LOCATOR_V11, V16), (LOCATOR_V12, V16), (LOCATOR_V13, V16), (LOCATOR_V14, V18),
-    (LOCATOR_V15, V19), (LOCATOR_V16, V20), (LOCATOR_V17, V20),
-], ids=["v11-v16", "v12-v16", "v13-v16", "v14-v18", "v15-v19", "v16-v20", "v17-v20"])
+    (LOCATOR_V15, V19), (LOCATOR_V16, V20), (LOCATOR_V17, V20), (LOCATOR_V17, V21),
+], ids=["v11-v16", "v12-v16", "v13-v16", "v14-v18", "v15-v19", "v16-v20", "v17-v20", "v17-v21"])
 @pytest.mark.parametrize("x, y, degrees, strategy", [
     (.585, -.018, 63., "rake"), (.617, .111, 22.5, "pinch"),
 ])
@@ -398,7 +399,7 @@ def test_fallen_bottle_to_extraction(locator, grasp, x, y, degrees, strategy):
 
 @pytest.mark.parametrize("locator, grasp, stop", [
     (LOCATOR_V14, V18, .390), (LOCATOR_V15, V19, .435), (LOCATOR_V16, V20, .435),
-    (LOCATOR_V17, V20, .435),
+    (LOCATOR_V17, V20, .435), (LOCATOR_V17, V21, .435),
 ])
 def test_exposed_end_handoff(locator, grasp, stop):
     # Neighbor returns close the center lanes but leave +70 mm clear.
