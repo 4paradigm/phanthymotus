@@ -100,13 +100,13 @@ class SpatialActionSequencePlugin:
 
         self._q_meas: np.ndarray | None = None
         self._q_startup: np.ndarray | None = None
-        self._driver_home_q: np.ndarray | None = None
         self._q_obs: dict[str, float] = {}
         self._last_joint_mono: float = 0.0
         self._last_joint_stamp_ms: int | None = None
         self._downstream_descriptor: dict[str, Any] = {}
         self._urdf_xml: str = ""
         self._urdf_event = threading.Event()
+        self._stream_event_log_count: int = 0
 
     # ── Schema & Discovery ───────────────────────────────────────────────────
 
@@ -142,6 +142,23 @@ class SpatialActionSequencePlugin:
         if problems:
             raise ValueError("; ".join(problems))
         tree = KinematicTree(urdf_xml, desc)
+        # Validate actual URDF/KinematicTree dimensions and joint order against the negotiated descriptor
+        declared_dof = desc.get("dof")
+        if declared_dof is not None and int(declared_dof) != tree.dof:
+            raise ValueError(
+                f"descriptor dof ({int(declared_dof)}) does not match KinematicTree dof ({tree.dof})"
+            )
+        declared_names = desc.get("joint_names")
+        if isinstance(declared_names, list) and [str(n) for n in declared_names] != list(tree.act_joint_names):
+            raise ValueError("descriptor joint_names do not match KinematicTree actuated joint order")
+        post_caps = {
+            "control_mode": "joint_position",
+            "action_dim": tree.dof,
+            "control_hz": self._control_hz,
+        }
+        post_problems = ctrl_negotiate.check(post_caps, desc, label="spatial_action_sequence")
+        if post_problems:
+            raise ValueError("; ".join(post_problems))
         desc_floor = desc.get("floor_z_m")
         collision = CollisionChecker(
             tree,
@@ -407,6 +424,7 @@ class SpatialActionSequencePlugin:
                 ),
                 "obs_stamp_degraded": self._obs_stamp_degraded,
                 "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
+                "pruned_collision_pairs": list(self._collision.pruned_pairs) if self._collision is not None else [],
             }
             if self._error:
                 out["error"] = self._error
@@ -1175,7 +1193,14 @@ class SpatialActionSequencePlugin:
 
     def _on_motion_event(self, event: ActiveActionEvent) -> None:
         if not event.action_id:
-            log.warning("spatial stream/background event (%s): %s", event.status, event.payload)
+            self._stream_event_log_count += 1
+            if self._stream_event_log_count == 1 or self._stream_event_log_count % 50 == 0:
+                log.warning(
+                    "spatial stream/background event (%d, %s): %s",
+                    self._stream_event_log_count,
+                    event.status,
+                    str(event.payload)[:200],
+                )
             return
         threading.Thread(
             target=self._post_acp_complete,

@@ -219,10 +219,14 @@ class FrameRegistry:
                 if pos_mask[idx]:
                     cur_in_f[idx] = pos_raw[idx]
             target_pos = p_fb + R_fb @ cur_in_f
-            # In base frame, only axes aligned with constrained frame axes are constrained
-            # For axis-aligned frames (including base), pos_mask transfers directly.
+            # Transfer partial pos_mask axis-for-axis when the frame is axis-aligned with base
+            # (e.g. base or upright dynamic 'torso'); only promote to full 3-DoF hold for rotated frames.
             if fname != "base":
-                pos_mask = np.ones(3, dtype=bool)
+                axis_aligned = bool(np.all(np.max(np.abs(R_fb), axis=1) >= 1.0 - 1e-2))
+                if axis_aligned:
+                    pos_mask = (np.abs(R_fb) @ pos_mask.astype(float)) > 0.5
+                else:
+                    pos_mask = np.ones(3, dtype=bool)
         else:
             target_pos = current_pos.copy()
 

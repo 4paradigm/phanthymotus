@@ -1277,3 +1277,18 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
         "downstream_descriptor": swapped_desc,
     })
     assert p5._tree is None  # stale model invalidated so old joint order can never be driven
+
+    # 9. Axis-aligned non-base frame ('torso') preserves partial pos_mask instead of forcing full 3-DoF hold,
+    #    and mismatched descriptor.dof vs joint_names is caught at load_model.
+    p6 = _make_loaded_plugin()
+    fk6 = p6._tree.forward_kinematics(np.zeros(p6._tree.dof))
+    p_cur = fk6["r_eef"][:3, 3]
+    _, mask_torso, _ = p6._frames.transform_pose_to_base("torso", [None, None, 0.25], None, current_pos=p_cur, current_R=np.eye(3))
+    assert mask_torso.tolist() == [False, False, True]
+    assert "pruned_collision_pairs" in p6.dispatch("action_sequence", {"action": "info"})
+
+    bad_dof_desc = copy.deepcopy(PRISMATIC_DESC)
+    bad_dof_desc["dof"] = 20  # joint_names has 10 entries -> must fail closed at load_model
+    p7 = SpatialActionSequencePlugin({})
+    with pytest.raises(ValueError):
+        p7.load_model(PRISMATIC_DUAL_ARM_URDF, bad_dof_desc)

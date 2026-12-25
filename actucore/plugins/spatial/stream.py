@@ -2,8 +2,8 @@
 
 Guarantees:
 - Discrete trajectories (``move``/``movej``/``execute``) and real-time
-  ``control/eef`` multi-part ``tasks`` share one ``(q_cmd, qd_cmd)`` state for
-  C1 velocity-continuous mode handoff and smooth ``stop_motion``.
+  ``control/eef`` multi-part ``tasks`` share one ``q_cmd`` state for
+  continuous position handoff and immediate ``stop_motion``.
 - ``control/eef`` supports arbitrary movable parts (arms, torso/lift, head
   ``look_at``, grippers ``aperture``, ``joint``) AND 100% backward-compatible
   legacy single-arm ``eef_pose`` / ``eef_velocity`` / ``eef_delta`` payloads.
@@ -32,7 +32,7 @@ from .planner import PlannedTrajectory
 from .qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import MAX_SPEED_SCALE
 
-DEFAULT_FOLLOWING_ERROR_RAD = 0.35
+DEFAULT_FOLLOWING_ERROR_RAD = 0.26
 DEFAULT_FOLLOWING_ERROR_M = 0.05
 DEFAULT_STREAM_WATCHDOG_MS = 350.0
 
@@ -70,7 +70,6 @@ class MotionEngine:
 
         self._lock = threading.Lock()
         self._q_cmd: np.ndarray | None = None
-        self._qd_cmd: np.ndarray = np.zeros(tree.dof, dtype=float)
         self._mode: str = "idle"  # idle | trajectory | stream | stopping
 
         # Discrete trajectory cursor
@@ -114,7 +113,6 @@ class MotionEngine:
             prev_id = self._active_action_id
             # Always re-anchor to live measured pose so preempted trajectories never jump
             self._q_cmd = np.asarray(q_meas, dtype=float).copy()
-            self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
             self._stopped_latch = False
             self._stopped_parts.clear()
             self._active_action_id = action_id
@@ -135,12 +133,8 @@ class MotionEngine:
                 remaining = [t for t in self._stream_tasks if t.part != target_part]
                 self._stream_tasks = remaining
                 self._stopped_parts.add(target_part)
-                if target_part in self.tree.parts:
-                    for idx in self.tree.parts[target_part].act_indices:
-                        self._qd_cmd[idx] = 0.0
                 if not remaining:
                     self._mode = "idle"
-                    self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
                 return {
                     "ok": True,
                     "stopped": True,
@@ -155,7 +149,6 @@ class MotionEngine:
             self._stream_tasks = []
             self._mode = "idle"
             self._stopped_latch = True
-            self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
         if prev_id:
             self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "scope": "all", "requested_part": target_part}))
         out: dict[str, Any] = {"ok": True, "stopped": True, "part": "all", "scope": "all", "global_estop": False}
@@ -346,12 +339,10 @@ class MotionEngine:
         """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
 
         Threshold basis (aligned with ``actucore/config.yaml``):
-        - ``following_error_rad = 0.35`` (~20 deg): Kuavo 5-W #026 measured WBC free-space lag
-          reaches 0.360–0.361 rad at speed=1.0; with speed capped at 0.8 across discrete and
-          streaming paths, measured #026 free-space max lag at speed=0.8 is:
-          ``torso=0.0747 rad``, ``arm=0.1160 rad``, ``head=0.2144 rad`` (all <= 0.2144 rad,
-          leaving 0.136 rad / 63% headroom below 0.35 rad). With threshold lowered to 0.04 rad
-          on #026, ``blocked_by_contact`` fired and re-anchored in <100 ms at 0.066 rad excursion.
+        - ``following_error_rad = 0.26`` (~15 deg): tightest safe margin (~21%) above Kuavo 5-W #026
+          measured free-space max lag at ``MAX_SPEED_SCALE = 0.8`` (``torso=0.0747 rad``,
+          ``arm=0.1160 rad``, ``head=0.2144 rad``). With threshold lowered to 0.04 rad on #026,
+          ``blocked_by_contact`` fired and re-anchored in <100 ms at 0.066 rad excursion.
         - ``following_error_m = 0.05`` (50 mm) for prismatic rails/grippers (checked via URDF
           ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
         Enforced strictly without silent auto-widening.
@@ -394,7 +385,6 @@ class MotionEngine:
             exceeded, bad_idx, bad_err = self._check_following_error(self._q_cmd, q_meas)
             if exceeded:
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
-                self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
                 seg_stop_on_contact = (
                     self._mode == "trajectory"
                     and self._traj is not None
@@ -456,7 +446,6 @@ class MotionEngine:
                     dq = q_target - self._q_cmd
                     v_cap = self.tree.act_max_vel
                     dq_clamped = np.clip(dq, -v_cap * dt, v_cap * dt)
-                    self._qd_cmd = dq_clamped / dt
                     self._q_cmd = self._q_cmd + dq_clamped
                     # Clamp to declared joint limits so a joint starting slightly outside
                     # soft bounds recovers inward instead of being rejected by downstream ControlSink.
@@ -506,7 +495,6 @@ class MotionEngine:
                     return None, None
                 if (now - self._stream_rx_mono) * 1000.0 > self.stream_watchdog_ms:
                     self._stream_tasks = []
-                    self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
                     self._mode = "idle"
                     return None, None
                 res = self.solver.step(
@@ -528,11 +516,9 @@ class MotionEngine:
                 # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
                 eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
                 if not res.feasible or not is_safe or not np.all(np.isfinite(res.q_next)):
-                    self._qd_cmd = np.zeros(self.tree.dof, dtype=float)
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms
                 else:
-                    self._qd_cmd = res.qd
                     self._q_cmd = res.q_next
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms

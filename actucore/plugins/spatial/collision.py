@@ -124,6 +124,7 @@ class CollisionChecker:
 
         self._excluded_pairs: set[tuple[str, str]] = self._build_excluded_pairs()
         self.check_pairs: list[tuple[int, int]] = []
+        self.pruned_pairs: list[list[str]] = []
         self._rebuild_pairs()
 
     def _find_actuated_descendants(self) -> set[str]:
@@ -365,6 +366,7 @@ class CollisionChecker:
                     pruned_pairs.append(key)
                     continue
                 self.check_pairs.append((i, j))
+        self.pruned_pairs = [[a, b] for a, b in sorted(set(pruned_pairs))]
         if pruned_pairs:
             log.warning(
                 "CollisionChecker pruned %d invariant mechanical-housing overlap pair(s): %s",
