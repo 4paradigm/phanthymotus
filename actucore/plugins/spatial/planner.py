@@ -216,7 +216,13 @@ class TrajectoryPlanner:
         """
         if isinstance(speed, bool) or not math.isfinite(float(speed)):
             raise PlanError("invalid_speed", f"speed must be a finite number in [0.05, {MAX_SPEED_SCALE}]")
-        speed = max(0.05, min(MAX_SPEED_SCALE, float(speed)))
+        speed_f = float(speed)
+        if speed_f < 0.05 or speed_f > MAX_SPEED_SCALE:
+            raise PlanError(
+                "invalid_speed",
+                f"speed must be in [0.05, {MAX_SPEED_SCALE}] (got {speed_f:g})",
+            )
+        speed = speed_f
         if len(q_knots) == 0:
             return np.zeros((0, self.tree.dof), dtype=float), 0.0
         if len(q_knots) == 1:
@@ -441,7 +447,7 @@ class TrajectoryPlanner:
         position: Iterable[float | None] | None = None,
         quat_xyzw: Iterable[float] | None = None,
         motion: str = "auto",
-        speed: float = 1.0,
+        speed: float = 0.5,
         stop_on_contact: bool = False,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
@@ -626,7 +632,7 @@ class TrajectoryPlanner:
         part: str,
         target: dict[str, float] | Iterable[float | None],
         mode: str = "absolute",
-        speed: float = 1.0,
+        speed: float = 0.5,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         jmode = str(mode or "absolute").strip().lower()
@@ -720,7 +726,7 @@ class TrajectoryPlanner:
         angle_deg: float = 90.0,
         pitch_m: float = 0.0,
         frame: str = "base",
-        speed: float = 1.0,
+        speed: float = 0.5,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         if part not in self.tree.parts:
@@ -782,7 +788,7 @@ class TrajectoryPlanner:
         part: str,
         waypoints: list[Iterable[float]],
         frame: str = "base",
-        speed: float = 1.0,
+        speed: float = 0.5,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         """C2 Catmull-Rom cubic spline through Cartesian waypoints (MoveP)."""
@@ -852,7 +858,7 @@ class TrajectoryPlanner:
         steps: list[Any],
         repeat: int = 1,
         ping_pong: bool = False,
-        speed: float = 1.0,
+        speed: float = 0.5,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         if not isinstance(steps, list) or not steps:

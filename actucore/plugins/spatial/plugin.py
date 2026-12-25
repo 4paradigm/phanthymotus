@@ -319,7 +319,7 @@ class SpatialActionSequencePlugin:
 
     _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "waypoints", "center"})
     _OPT_SCALAR_FIELDS = frozenset(
-        {"speed", "duration_s", "repeat", "following_error_rad", "following_error_m", "collision_margin_m"}
+        {"speed", "duration_s", "repeat", "following_error_rad", "following_error_m"}
     )
     _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong", "lock_relative_pose"})
 
@@ -494,25 +494,13 @@ class SpatialActionSequencePlugin:
                 )
         return {"ok": True, "restart_required": restart_needed}
 
-    @staticmethod
-    def _classify_plain_topic_role(topic: str) -> str | None:
-        """Best-effort role hint for plain topic strings (never relies on canvas click order)."""
-        low = topic.lower()
-        is_eef = any(tok in low for tok in ("/eef", "eef_", "_eef", "control/eef"))
-        is_skel = any(tok in low for tok in ("skeleton", "joint_state", "/joints", "state/joints"))
-        if is_eef and not is_skel:
-            return "control/eef"
-        if is_skel and not is_eef:
-            return "sensor/skeleton"
-        return None
-
     def _collect_input_topics(self, args: dict) -> tuple[str, str]:
-        """Require explicit absolute skeleton topic (no flying wires / hardcoded defaults).
+        """Require explicit absolute input topics (no flying wires / hardcoded defaults).
 
         Accepts ``input_topics`` as a dict, a list of ``{"format","topic"}`` dicts,
-        OR a list of plain topic strings (classified by topic role hints rather than
-        canvas click order; at ROS subscription time, both topics also dispatch by
-        payload shape so arbitrary topic names work in either connection order).
+        OR a list of plain topic strings (as emitted by ``agent-core/src/api/config.py:_resolve_input_topics``).
+        No substring guessing is used on plain strings: all bound input topics subscribe
+        through ``_on_auto_input_ros`` and dispatch strictly by JSON payload schema.
         """
         raw_topics = args.get("input_topics")
         skeleton_topic = ""
@@ -521,7 +509,7 @@ class SpatialActionSequencePlugin:
             skeleton_topic = str(raw_topics.get("sensor/skeleton") or raw_topics.get("skeleton") or "")
             eef_topic = str(raw_topics.get("control/eef") or raw_topics.get("eef") or "")
         elif isinstance(raw_topics, list):
-            unclassified: list[str] = []
+            plain_topics: list[str] = []
             for entry in raw_topics:
                 if isinstance(entry, dict):
                     fmt = str(entry.get("format") or "")
@@ -532,14 +520,9 @@ class SpatialActionSequencePlugin:
                         eef_topic = t
                 elif isinstance(entry, str) and entry.strip():
                     t = entry.strip()
-                    role = self._classify_plain_topic_role(t)
-                    if role == "sensor/skeleton" and not skeleton_topic:
-                        skeleton_topic = t
-                    elif role == "control/eef" and not eef_topic:
-                        eef_topic = t
-                    else:
-                        unclassified.append(t)
-            for t in unclassified:
+                    if t not in plain_topics:
+                        plain_topics.append(t)
+            for t in plain_topics:
                 if not skeleton_topic:
                     skeleton_topic = t
                 elif not eef_topic and t != skeleton_topic:
@@ -568,7 +551,7 @@ class SpatialActionSequencePlugin:
         self._frames.clear()
 
         descriptor = args.get("downstream_descriptor") or args.get("control_interface") or {}
-        if not (isinstance(descriptor, dict) and descriptor) and self._tree is None:
+        if not (isinstance(descriptor, dict) and descriptor) and (self._executor is not None or self._tree is None):
             return {
                 "ok": False,
                 "running": False,
@@ -960,14 +943,15 @@ class SpatialActionSequencePlugin:
 
     # ── ROS 2 Runtime Loop (optional in host unit tests) ─────────────────────
 
-    def _on_skeleton_ros(self, msg) -> None:
+    def _on_skeleton_ros(self, msg, *, payload: dict | None = None) -> None:
         try:
-            raw = getattr(msg, "data", "")
-            if not isinstance(raw, str) or len(raw) > 65536:
-                return
-            payload = json.loads(raw)
-            if not isinstance(payload, dict):
-                return
+            if payload is None:
+                raw = getattr(msg, "data", "")
+                if not isinstance(raw, str) or len(raw) > 65536:
+                    return
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    return
             names: list[str] = []
             positions: list[float] = []
             raw_joints = payload.get("joints")
@@ -1104,18 +1088,19 @@ class SpatialActionSequencePlugin:
             or ("names" in payload and "positions" in payload)
             or ("name" in payload and "position" in payload)
         ):
-            self._on_skeleton_ros(msg)
+            self._on_skeleton_ros(msg, payload=payload)
         elif any(k in payload for k in ("tasks", "targets", "eef_pose", "position", "values")):
-            self._on_eef_ros(msg)
+            self._on_eef_ros(msg, payload=payload)
 
-    def _on_eef_ros(self, msg) -> None:
+    def _on_eef_ros(self, msg, *, payload: dict | None = None) -> None:
         try:
-            raw = getattr(msg, "data", "")
-            if not isinstance(raw, str) or len(raw) > 65536:
-                return
-            payload = json.loads(raw)
-            if not isinstance(payload, dict):
-                return
+            if payload is None:
+                raw = getattr(msg, "data", "")
+                if not isinstance(raw, str) or len(raw) > 65536:
+                    return
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    return
             with self._lock:
                 engine = self._engine
                 q_meas = self._q_meas.copy() if self._q_meas is not None else None

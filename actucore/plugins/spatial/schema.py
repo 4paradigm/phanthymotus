@@ -65,12 +65,6 @@ def build_tool_schema(
                     "scope": "instance",
                     "description": "平移滑轨跟踪误差阻挡阈值（m，超限原地重锚报 blocked_by_contact，热更新）",
                 },
-                "collision_margin_m": {
-                    "type": "number",
-                    "default": 0.02,
-                    "scope": "instance",
-                    "description": "安全边距（米，仅重启生效）",
-                },
                 "urdf_topic": {
                     "type": "string",
                     "default": "",

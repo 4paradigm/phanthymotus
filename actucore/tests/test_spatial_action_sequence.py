@@ -453,7 +453,8 @@ def test_string_list_input_topics_and_info_topic_in():
     assert ("sensor/skeleton", "/robot/state/joints") in topics
     assert ("control/eef", "/upstream/control/eef") in topics
 
-    # 2. Reversed canvas click order (control/eef wired first!) must resolve identically
+    # 2. Reversed plain-string list binds both topics without substring heuristics;
+    #    _on_auto_input_ros routes strictly by JSON payload schema.
     plugin_rev = SpatialActionSequencePlugin({})
     res_rev = plugin_rev.dispatch("action_sequence", {
         "action": "start",
@@ -461,8 +462,7 @@ def test_string_list_input_topics_and_info_topic_in():
         "downstream_descriptor": PRISMATIC_DESC,
     })
     assert res_rev["ok"] is True
-    assert res_rev["skeleton_topic"] == "/robot/state/joints"
-    assert res_rev["eef_topic"] == "/upstream/control/eef"
+    assert {res_rev["skeleton_topic"], res_rev["eef_topic"]} == {"/upstream/control/eef", "/robot/state/joints"}
 
     # 3. Payload-shape auto-dispatch works even for opaque topic names regardless of order
     import json
@@ -585,6 +585,19 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert zero_margin["ok"] is False
     # MotionEngine default matches single source of truth
     assert MotionEngine.__init__.__kwdefaults__["following_error_rad"] == DEFAULT_FOLLOWING_ERROR_RAD
+    # Every key advertised in configSchema must be accepted by _handle_config (no dead/rejected fields)
+    from plugins.spatial.plugin import _ALL_CONFIG_KEYS
+    cfg_props = build_tool_schema()["configSchema"]["properties"]
+    assert set(cfg_props.keys()) == set(_ALL_CONFIG_KEYS)
+    sample_vals = {"following_error_rad": 0.2, "following_error_m": 0.04, "urdf_topic": "/robot/urdf_override"}
+    for key in cfg_props:
+        assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
+    # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
+    assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
+    bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
+    assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
 
 
 def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
@@ -633,6 +646,14 @@ def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
     # Late async load_model with the stale start generation must NOT install into the stopped card
     p2.load_model(PRISMATIC_DUAL_ARM_URDF, desc, expected_gen=captured_gen["gen"])
     assert p2._tree is None
+
+    # 3. In live ROS runtime (_executor is not None), a second start WITHOUT downstream_descriptor
+    #    must fail closed even when a previous model (_tree) is already loaded.
+    p2.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    assert p2._tree is not None
+    no_desc_res = p2.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    assert no_desc_res["ok"] is False
+    assert no_desc_res["error_code"] == "missing_control_interface"
 
 
 def test_singularity_escape_straight_arm_and_inertia_prefers_arm():
