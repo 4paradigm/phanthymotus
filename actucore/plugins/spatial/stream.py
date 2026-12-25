@@ -512,6 +512,7 @@ class MotionEngine:
                     dt=dt,
                     q_obs=q_obs,
                     allow_shared_ancestors=False,
+                    speed_scale=0.8,
                 )
                 # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe)
                 fk_next = self.tree.forward_kinematics(res.q_next, q_obs)

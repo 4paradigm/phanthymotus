@@ -308,11 +308,9 @@ class SpatialActionSequencePlugin:
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
-    _JSON_STRUCT_FIELDS = frozenset(
-        {"position", "quat_xyzw", "target", "steps", "origin_xyz", "rpy", "points", "waypoints", "center", "via", "axis"}
-    )
+    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "waypoints", "center"})
     _OPT_SCALAR_FIELDS = frozenset(
-        {"speed", "duration_s", "repeat", "max_torso_tilt_deg", "following_error_rad", "following_error_m", "collision_margin_m", "workspace_z_min_m"}
+        {"speed", "duration_s", "repeat", "following_error_rad", "following_error_m", "collision_margin_m"}
     )
 
     @classmethod
@@ -423,9 +421,10 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Configured upper bound: 0.40 rad (~23 deg, slightly above estimated 0.35 rad default)
-                if not math.isfinite(v) or v <= 0.0 or v > 0.40:
-                    return {"ok": False, "error": "following_error_rad must be in (0, 0.4]"}
+                # Upper bound matches the measured Kuavo 5-W #026 free-space envelope (0.35 rad at speed <= 0.8);
+                # LLM config calls may tighten the guard but never loosen it above 0.35 rad.
+                if not math.isfinite(v) or v <= 0.0 or v > 0.35:
+                    return {"ok": False, "error": "following_error_rad must be in (0, 0.35]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
@@ -471,12 +470,25 @@ class SpatialActionSequencePlugin:
                 )
         return {"ok": True, "restart_required": restart_needed}
 
+    @staticmethod
+    def _classify_plain_topic_role(topic: str) -> str | None:
+        """Best-effort role hint for plain topic strings (never relies on canvas click order)."""
+        low = topic.lower()
+        is_eef = any(tok in low for tok in ("/eef", "eef_", "_eef", "control/eef"))
+        is_skel = any(tok in low for tok in ("skeleton", "joint_state", "/joints", "state/joints"))
+        if is_eef and not is_skel:
+            return "control/eef"
+        if is_skel and not is_eef:
+            return "sensor/skeleton"
+        return None
+
     def _collect_input_topics(self, args: dict) -> tuple[str, str]:
         """Require explicit absolute skeleton topic (no flying wires / hardcoded defaults).
 
         Accepts ``input_topics`` as a dict, a list of ``{"format","topic"}`` dicts,
-        OR a list of plain topic strings (agent-core's standard positional wiring:
-        ``input_topics[0]`` = ``sensor/skeleton``, ``input_topics[1]`` = ``control/eef``).
+        OR a list of plain topic strings (classified by topic role hints rather than
+        canvas click order; at ROS subscription time, both topics also dispatch by
+        payload shape so arbitrary topic names work in either connection order).
         """
         raw_topics = args.get("input_topics")
         skeleton_topic = ""
@@ -485,7 +497,7 @@ class SpatialActionSequencePlugin:
             skeleton_topic = str(raw_topics.get("sensor/skeleton") or raw_topics.get("skeleton") or "")
             eef_topic = str(raw_topics.get("control/eef") or raw_topics.get("eef") or "")
         elif isinstance(raw_topics, list):
-            plain_strings: list[str] = []
+            unclassified: list[str] = []
             for entry in raw_topics:
                 if isinstance(entry, dict):
                     fmt = str(entry.get("format") or "")
@@ -495,12 +507,19 @@ class SpatialActionSequencePlugin:
                     elif fmt == "control/eef" and not eef_topic:
                         eef_topic = t
                 elif isinstance(entry, str) and entry.strip():
-                    plain_strings.append(entry.strip())
-            if plain_strings:
+                    t = entry.strip()
+                    role = self._classify_plain_topic_role(t)
+                    if role == "sensor/skeleton" and not skeleton_topic:
+                        skeleton_topic = t
+                    elif role == "control/eef" and not eef_topic:
+                        eef_topic = t
+                    else:
+                        unclassified.append(t)
+            for t in unclassified:
                 if not skeleton_topic:
-                    skeleton_topic = plain_strings[0]
-                if len(plain_strings) >= 2 and not eef_topic:
-                    eef_topic = plain_strings[1]
+                    skeleton_topic = t
+                elif not eef_topic and t != skeleton_topic:
+                    eef_topic = t
         if not skeleton_topic:
             skeleton_topic = str(args.get("input_topic") or args.get("skeleton_topic") or "")
         if not eef_topic:
@@ -979,10 +998,10 @@ class SpatialActionSequencePlugin:
         )
         cmd_pub = node.create_publisher(String, self._cmd_topic, best_effort)
         subs = [
-            node.create_subscription(String, skeleton_topic, self._on_skeleton_ros, best_effort)
+            node.create_subscription(String, skeleton_topic, self._on_auto_input_ros, best_effort)
         ]
-        if eef_topic:
-            subs.append(node.create_subscription(String, eef_topic, self._on_eef_ros, best_effort))
+        if eef_topic and eef_topic != skeleton_topic:
+            subs.append(node.create_subscription(String, eef_topic, self._on_auto_input_ros, best_effort))
 
         urdf_topic = self._urdf_topic_override or str(descriptor.get("urdf_topic") or "")
         if urdf_topic and self._tree is None:
@@ -1004,6 +1023,22 @@ class SpatialActionSequencePlugin:
             self._node = node
             self._cmd_pub = cmd_pub
             self._subs = subs
+
+    def _on_auto_input_ros(self, msg) -> None:
+        """Dispatch incoming ROS String messages by payload shape (order-independent wiring)."""
+        raw = getattr(msg, "data", "")
+        if not isinstance(raw, str) or len(raw) > 65536:
+            return
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        if "joints" in payload or ("names" in payload and "positions" in payload):
+            self._on_skeleton_ros(msg)
+        elif any(k in payload for k in ("tasks", "targets", "eef_pose", "position", "values")):
+            self._on_eef_ros(msg)
 
     def _on_eef_ros(self, msg) -> None:
         try:
@@ -1046,6 +1081,7 @@ class SpatialActionSequencePlugin:
                         joint_stamp_ms = self._last_joint_stamp_ms
                         joint_mono = self._last_joint_mono
                         cmd_pub = self._cmd_pub
+                        downstream_desc = self._downstream_descriptor
                     if engine is None or tree is None or q_meas is None or cmd_pub is None:
                         continue
                     # Local freshness bound derived from downstream rate.max_obs_age_ms
@@ -1058,7 +1094,7 @@ class SpatialActionSequencePlugin:
                         raise ValueError("non-finite joint command produced by motion engine")
                     self._seq += 1
                     now_ms = int(time.time() * 1000)
-                    ttl = ctrl_negotiate.ttl_ms(self._control_hz, self._downstream_descriptor) if self._downstream_descriptor else max(120, int(period * 1000 * 6))
+                    ttl = ctrl_negotiate.ttl_ms(self._control_hz, downstream_desc) if downstream_desc else max(120, int(period * 1000 * 6))
                     wire = ctrl_msg.build(
                         seq=self._seq,
                         values=q_cmd.tolist(),
@@ -1092,6 +1128,9 @@ class SpatialActionSequencePlugin:
                     self._worker = None
 
     def _on_motion_event(self, event: ActiveActionEvent) -> None:
+        if not event.action_id:
+            log.warning("spatial stream/background event (%s): %s", event.status, event.payload)
+            return
         threading.Thread(
             target=self._post_acp_complete,
             args=(event.action_id, event.status, event.payload),

@@ -438,6 +438,7 @@ def test_multipart_control_eef_stream_and_unit_contact_guard():
 
 
 def test_string_list_input_topics_and_info_topic_in():
+    # 1. Skeleton-first order
     plugin = SpatialActionSequencePlugin({})
     res = plugin.dispatch("action_sequence", {
         "action": "start",
@@ -451,6 +452,40 @@ def test_string_list_input_topics_and_info_topic_in():
     topics = {(t["format"], t["topic"]) for t in info["topic_in"]}
     assert ("sensor/skeleton", "/robot/state/joints") in topics
     assert ("control/eef", "/upstream/control/eef") in topics
+
+    # 2. Reversed canvas click order (control/eef wired first!) must resolve identically
+    plugin_rev = SpatialActionSequencePlugin({})
+    res_rev = plugin_rev.dispatch("action_sequence", {
+        "action": "start",
+        "input_topics": ["/upstream/control/eef", "/robot/state/joints"],
+        "downstream_descriptor": PRISMATIC_DESC,
+    })
+    assert res_rev["ok"] is True
+    assert res_rev["skeleton_topic"] == "/robot/state/joints"
+    assert res_rev["eef_topic"] == "/upstream/control/eef"
+
+    # 3. Payload-shape auto-dispatch works even for opaque topic names regardless of order
+    import json
+    plugin_opaque = SpatialActionSequencePlugin({})
+    plugin_opaque.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    plugin_opaque._running = True
+
+    class _RawMsg:
+        def __init__(self, d):
+            self.data = json.dumps(d)
+
+    now_ms = int(time.time() * 1000)
+    plugin_opaque._on_auto_input_ros(_RawMsg({
+        "stamp_ms": now_ms,
+        "joints": [{"name": n, "q": 0.0} for n in plugin_opaque._tree.act_joint_names],
+    }))
+    assert plugin_opaque._q_meas is not None
+    plugin_opaque._on_auto_input_ros(_RawMsg({
+        "obs_stamp_ms": now_ms,
+        "frame": "base",
+        "tasks": {"right_arm": {"position": [0.45, -0.25, 1.0]}},
+    }))
+    assert plugin_opaque._engine._mode == "stream"
 
 
 def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
