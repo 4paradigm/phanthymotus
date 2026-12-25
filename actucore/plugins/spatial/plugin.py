@@ -151,9 +151,7 @@ class SpatialActionSequencePlugin:
             enabled=self._self_collision_check,
         )
         solver = WholeBodyQPSolver(tree, collision)
-        desc_tilt = descriptor.get("max_torso_tilt_deg") if isinstance(descriptor, dict) else None
-        tilt_deg = float(desc_tilt) if (isinstance(desc_tilt, (int, float)) and not isinstance(desc_tilt, bool) and math.isfinite(float(desc_tilt)) and float(desc_tilt) > 0) else self._max_torso_tilt_deg
-        tilt_rad = math.radians(tilt_deg)
+        tilt_rad = math.radians(self._max_torso_tilt_deg)
         planner = TrajectoryPlanner(
             tree, solver, self._frames, collision, control_hz=self._control_hz, max_torso_tilt_rad=tilt_rad
         )
@@ -208,20 +206,6 @@ class SpatialActionSequencePlugin:
                     if not tree.has_rotational_torso_pitch or tree.torso_tilt_rad(fk_s) <= tilt_rad + 1e-3:
                         zs.append(float(tree.part_pose(pname, fk_s)[0][2]))
                 z_ranges[pname] = [round(min(zs), 3), round(max(zs), 3)]
-        # Optional driver-declared home/nominal joint vector (highest priority over startup pose & URDF neutral)
-        raw_home = desc.get("home_position") if desc.get("home_position") is not None else desc.get("nominal_position")
-        driver_home_q: np.ndarray | None = None
-        if isinstance(raw_home, (list, tuple)) and len(raw_home) == tree.dof:
-            try:
-                arr_h = np.asarray([float(v) for v in raw_home], dtype=float)
-                if np.all(np.isfinite(arr_h)):
-                    for i in range(tree.dof):
-                        if tree.act_types[i] != "continuous":
-                            arr_h[i] = max(float(tree.act_lower[i]), min(float(tree.act_upper[i]), float(arr_h[i])))
-                    driver_home_q = arr_h
-            except (TypeError, ValueError):
-                driver_home_q = None
-
         # Register dynamic body frames for shared ancestor parts (cost_tier==1, e.g. 'torso')
         # so limbs can be commanded relative to the moving torso without coupling waist/legs.
         dyn_frames: dict[str, np.ndarray] = {}
@@ -240,7 +224,6 @@ class SpatialActionSequencePlugin:
             self._engine = engine
             self._max_joint_age_s = max_joint_age_s
             self._part_z_ranges = z_ranges
-            self._driver_home_q = driver_home_q
             self._q_startup = None
             self._eff_workspace_z_min_m = self._workspace_z_min_m
             self._eff_self_collision_check = self._self_collision_check
@@ -312,10 +295,28 @@ class SpatialActionSequencePlugin:
     _OPT_SCALAR_FIELDS = frozenset(
         {"speed", "duration_s", "repeat", "following_error_rad", "following_error_m", "collision_margin_m"}
     )
+    _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong", "lock_relative_pose"})
+
+    @staticmethod
+    def _parse_bool(val: Any, default: bool = False) -> bool:
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if not low:
+                return default
+            if low in ("true", "1", "yes", "on"):
+                return True
+            if low in ("false", "0", "no", "off"):
+                return False
+            raise ValueError(f"invalid boolean string {val!r}")
+        return bool(val)
 
     @classmethod
     def _coerce_canvas_args(cls, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
-        """Accept JSON-encoded arrays/objects and blank optional fields sent by canvas text inputs."""
+        """Accept JSON-encoded arrays/objects, boolean strings, and blank optional fields from canvas inputs."""
         out = dict(args)
         for key in cls._JSON_STRUCT_FIELDS:
             val = out.get(key)
@@ -332,6 +333,12 @@ class SpatialActionSequencePlugin:
             val = out.get(key)
             if isinstance(val, str) and not val.strip():
                 out[key] = None
+        for key in cls._BOOL_FIELDS:
+            if key in out and out[key] is not None:
+                try:
+                    out[key] = cls._parse_bool(out[key])
+                except ValueError as exc:
+                    return out, f"invalid boolean for '{key}': {exc}"
         return out, None
 
     def dispatch(self, name: str, args: dict | None) -> dict | None:
@@ -652,14 +659,10 @@ class SpatialActionSequencePlugin:
             z_ranges = dict(self._part_z_ranges)
             floor_z = self._collision.floor_z_m if self._collision is not None else None
             running = self._running
-            driver_home = self._driver_home_q.copy() if self._driver_home_q is not None else None
             startup_q = self._q_startup.copy() if self._q_startup is not None else None
 
-        # 3-tier embodiment-agnostic home pose: driver_declared > startup_measured > urdf_neutral (never hard-coded 0)
-        if driver_home is not None:
-            q_home_full = driver_home
-            home_source = "driver_declared"
-        elif startup_q is not None:
+        # 2-tier embodiment-agnostic home pose: startup_measured > urdf_neutral (never hard-coded 0)
+        if startup_q is not None:
             q_home_full = startup_q
             home_source = "startup_measured"
         else:
@@ -943,10 +946,15 @@ class SpatialActionSequencePlugin:
                             return
                         names.append(str(k))
                         positions.append(vf)
-            elif isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list):
-                if len(payload["name"]) != len(payload["position"]):
+            elif (
+                (isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list))
+                or (isinstance(payload.get("names"), list) and isinstance(payload.get("positions"), list))
+            ):
+                n_list = payload["name"] if isinstance(payload.get("name"), list) else payload["names"]
+                p_list = payload["position"] if isinstance(payload.get("position"), list) else payload["positions"]
+                if len(n_list) != len(p_list):
                     return
-                for n, p in zip(payload["name"], payload["position"]):
+                for n, p in zip(n_list, p_list):
                     if isinstance(p, bool) or not isinstance(p, (int, float)):
                         return
                     pf = float(p)
@@ -1041,7 +1049,11 @@ class SpatialActionSequencePlugin:
             return
         if not isinstance(payload, dict):
             return
-        if "joints" in payload or ("names" in payload and "positions" in payload):
+        if (
+            "joints" in payload
+            or ("names" in payload and "positions" in payload)
+            or ("name" in payload and "position" in payload)
+        ):
             self._on_skeleton_ros(msg)
         elif any(k in payload for k in ("tasks", "targets", "eef_pose", "position", "values")):
             self._on_eef_ros(msg)

@@ -1065,7 +1065,11 @@ class TrajectoryPlanner:
     ) -> PlannedTrajectory:
         stype = str(step.get("type") or "").strip().lower()
         step_speed = float(step.get("speed", default_speed))
-        step_soc = bool(step.get("stop_on_contact", False))
+        raw_soc = step.get("stop_on_contact", False)
+        if isinstance(raw_soc, str):
+            step_soc = raw_soc.strip().lower() in ("true", "1", "yes", "on")
+        else:
+            step_soc = bool(raw_soc)
         if stype == "wait":
             dur = max(0.0, float(step.get("duration_s", 0.0)))
             n = max(1, int(math.ceil(dur * self.control_hz)))

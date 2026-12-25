@@ -1042,16 +1042,21 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
     })
     assert mv["ok"] is True, mv
 
-    # 2. Driver-declared home_position takes highest priority over startup pose
-    desc_home = dict(PRISMATIC_DESC)
-    desc_home["home_position"] = [0.3, 0.05, -0.4, 0.1, 0.05, -0.4, 0.1, 0.0, 0.0, 0.0]
-    plugin2 = SpatialActionSequencePlugin({"self_collision_check": False})
-    plugin2.load_model(PRISMATIC_DUAL_ARM_URDF, desc_home)
-    plugin2.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
-    plugin2.update_joint_state(PRISMATIC_DESC["joint_names"], q_boot, stamp_ms=int(time.time() * 1000))
-    st3 = plugin2.dispatch("action_sequence", {"action": "get_state"})
-    assert st3["parts"]["right_arm"]["home_source"] == "driver_declared"
-    assert st3["parts"]["right_arm"]["home_joints"] == pytest.approx([0.05, -0.4, 0.1], abs=1e-4)
+    # 2. String boolean coercion (stop_on_contact="false" must stay False, never flip to True!)
+    coerced, err = SpatialActionSequencePlugin._coerce_canvas_args({"stop_on_contact": "false", "dry_run": "true"})
+    assert err is None and coerced["stop_on_contact"] is False and coerced["dry_run"] is True
+    # All 3 skeleton payload shapes (joints list, name/position, names/positions) must work via _on_auto_input_ros
+    import json
+    class _Raw:
+        def __init__(self, d):
+            self.data = json.dumps(d)
+    for payload in (
+        {"stamp_ms": int(time.time() * 1000), "name": PRISMATIC_DESC["joint_names"], "position": q_boot},
+        {"stamp_ms": int(time.time() * 1000), "names": PRISMATIC_DESC["joint_names"], "positions": q_boot},
+    ):
+        plugin._q_meas = None
+        plugin._on_auto_input_ros(_Raw(payload))
+        assert plugin._q_meas is not None
 
 
 def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_torso_ik():

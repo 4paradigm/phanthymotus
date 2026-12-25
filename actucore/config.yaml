@@ -403,8 +403,9 @@ plugins:
     control_hz: 50.0
     # 跟踪误差接触守护阈值（与 stream.py / schema.py 口径一致）：
     # - 旋转关节 0.35 rad：Kuavo 5-W #026 上 WBC 柔顺伺服在 speed=1.0 时自由空间滞后达 0.360–0.361 rad，
-    #   默认 speed=0.5 时自由空间滞后 <=0.25 rad；schema/planner 已将 speed 上限约束至 0.8，确保允许速度
-    #   范围内自由空间滞后严格低于 0.35 rad；#026 上实测 0.04 rad 门限时 <100 ms 内触发 blocked_by_contact 截停重锚（偏移 0.066 rad）。
+    #   speed=0.5 时 <=0.25 rad；schema/planner/stream 均将 speed 上限约束至 0.8，并在 #026 上实测
+    #   speed=0.8 自由空间往返 movej（zarm_r1_joint 0 -> -0.35 -> 0）零误触；0.04 rad 门限时 <100 ms 内触发
+    #   blocked_by_contact 截停重锚（偏移 0.066 rad）。
     # - 棱柱关节 0.05 m（50 mm）：覆盖 0.15 m/s 升降速度下约 300 ms 伺服滞后。
     following_error_rad: 0.35
     following_error_m: 0.05
