@@ -268,6 +268,23 @@ async def test_extract_dry_run_never_mutates_or_assumes_a_post_pull_pose(desk):
     assert all(set(c) == {"action", "q_waypoints"} for c in desk.driver.checks)
 
 
+async def test_v9_v14_dry_run_accepts_direct_recovery_beyond_old_cutoff(desk):
+    recovery(desk, fallen(.4465, needs_extract=False, bottle_yaw_rad=2.6006))
+    desk.versions = {SOLVERS["perception"]: ["v9", "v8"], SOLVERS["control"]: ["v14", "v13"]}
+    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / "v14/solver.py"))["solve"]
+    run = await desk.run(**dict(REAL, dry_run=True, confirm_operator_present=False))
+    assert run.stage == "dry_run" and run.telemetry["preflight_passed"]
+    assert len(desk.plans) == 1 and desk.plans[0]["target_pose"][0] == .4465
+    assert not desk.driver.motors and not run.telemetry["mutated"]
+
+
+async def test_direct_recovery_rejects_an_extraction_plan(desk):
+    recovery(desk, fallen(.4465, needs_extract=False))  # v7 still plans extraction here.
+    run = await desk.run(**dict(REAL, dry_run=True, confirm_operator_present=False))
+    assert run.stage == "execution_error" and len(desk.plans) == 1
+    assert not desk.driver.checks and not desk.driver.motors
+
+
 async def test_two_extract_limit_blocks_a_third_pull(desk):
     recovery(desk, fallen(), fallen(.6), fallen(.45))
     run = await desk.run(**REAL)
@@ -283,7 +300,8 @@ async def test_two_extract_limit_blocks_a_third_pull(desk):
     ({"confidence": .4}, "low_confidence"), ({"reachable": False}, "localization_error"),
     ({"isolated": False}, "localization_error"), ({"clearance_ok": False}, "localization_error"),
     ({"table_z_m": -.4}, "localization_error"), ({"unknown_slots": [[.63, .20]]}, "no_slot"),
-    ({"occupied_slots": [[.63, .20]]}, "no_slot"), ({"needs_extract": True}, "localization_error"),
+    ({"occupied_slots": [[.63, .20]]}, "no_slot"), ({"needs_extract": 1}, "localization_error"),
+    ({"needs_extract": 0}, "localization_error"), ({"needs_extract": None}, "localization_error"),
     ({"bottle_yaw_rad": None}, "localization_error"),
 ])
 async def test_post_extract_scan_is_not_permission_to_grasp(desk, bad, tag):

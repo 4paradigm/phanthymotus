@@ -271,7 +271,7 @@ class FrontdeskRunner:
         if pose == "fallen":
             yaw = detection.get("bottle_yaw_rad")
             if (type(yaw) not in (float, int) or not math.isfinite(yaw)
-                    or detection.get("needs_extract") is not (self.target["target_pose"][0] > .430)):
+                    or not isinstance(detection.get("needs_extract"), bool)):
                 return self._failed("localization_error")
         xy = self.target["place_pose"][:2]
         excluded = self.reserved + detection["occupied_slots"] + detection["unknown_slots"]
