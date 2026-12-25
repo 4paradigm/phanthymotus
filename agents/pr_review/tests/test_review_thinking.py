@@ -125,3 +125,23 @@ def test_no_request_id_header_changes_nothing():
     bodies, out = run(make_agent("claude-code-api/claude-opus-5-5"),
                       [(400, '{"error":{"message":"invalid model"}}')])
     assert "x-oneapi-request-id" not in str(out)
+
+
+def test_relaxed_sticks_for_the_rest_of_the_review():
+    """One rejection is enough: later rounds must not pay the same 400 again."""
+    agent = make_agent("claude-code-api/claude-opus-5-5")
+    first, out = run(agent, [(400, REJECTION), (200, json.dumps(OK))])
+    assert out[0]["content"] == "done"
+    assert "reasoning_effort" in first[0] and "reasoning_effort" not in first[1]
+    later, out = run(agent, [(200, json.dumps(OK))])
+    assert out[0]["content"] == "done"
+    assert len(later) == 1
+    assert "reasoning_effort" not in later[0]
+    assert later[0]["thinking"] == {"type": "adaptive"}
+
+
+def test_a_fresh_review_starts_with_effort_again():
+    agent = make_agent("claude-code-api/claude-opus-5-5")
+    run(agent, [(400, REJECTION), (200, json.dumps(OK))])
+    bodies, _ = run(make_agent("claude-code-api/claude-opus-5-5"), [(200, json.dumps(OK))])
+    assert bodies[0]["reasoning_effort"] == "medium"
