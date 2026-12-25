@@ -20,6 +20,7 @@ Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import threading
 import time
 from typing import Any, Callable
@@ -545,21 +546,31 @@ class MotionEngine:
                     allow_shared_ancestors=False,
                     speed_scale=MAX_SPEED_SCALE,
                 )
-                # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe;
+                # Match planner.py's embodiment-agnostic 0.5x speed cap on gaze/head (task_kind == "look_at")
+                # joints so streaming head sweeps stay well below the uniform contact-guard threshold.
+                q_cand = res.q_next.copy()
+                for pspec in self.tree.parts.values():
+                    if pspec.task_kind == "look_at":
+                        for idx_h in pspec.act_indices:
+                            step_lim = max(1e-4, float(self.tree.act_max_vel[idx_h]) * 0.5 * dt)
+                            dq_h = float(q_cand[idx_h] - self._q_cmd[idx_h])
+                            if abs(dq_h) > step_lim:
+                                q_cand[idx_h] = self._q_cmd[idx_h] + math.copysign(step_lim, dq_h)
+                # Final safety check before emitting q_cand (fail-closed hold if QP infeasible or unsafe;
                 # allow strictly non-worsening recovery if already inside collision margin)
                 fk_cur = self.tree.forward_kinematics(self._q_cmd, q_obs)
                 _, clear_cur, _ = self.solver.collision.evaluate(fk_cur)
-                fk_next = self.tree.forward_kinematics(res.q_next, q_obs)
+                fk_next = self.tree.forward_kinematics(q_cand, q_obs)
                 is_safe, clear_next, _ = self.solver.collision.evaluate(fk_next)
                 if not is_safe and clear_cur < self.solver.collision.margin_m and clear_next >= clear_cur - 1e-4:
                     is_safe = True
                 # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
                 eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
-                if not res.feasible or not is_safe or not np.all(np.isfinite(res.q_next)):
+                if not res.feasible or not is_safe or not np.all(np.isfinite(q_cand)):
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms
                 else:
-                    self._q_cmd = res.q_next
+                    self._q_cmd = q_cand
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms
 
