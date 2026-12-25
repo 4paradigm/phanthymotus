@@ -3483,6 +3483,8 @@ downstream, so the level has to be visible from outside.
   摆动时也不会误判，而 ROI 的边界会随之漂移，要留余量。
   设了 `approach` 后按人触发：区域里还有人站着时，新走近的人会再触发一次；同一个人触发后，
   离开区域满 `release_s` 秒再走近才会重新触发。不设时分不出谁是新来的，区域清空前只触发一次。
+  框被更高的人挡住超过 20% 时量到的高度偏矮，不记作最小值，免得露出来时被当成走近；代价是
+  从别人身后穿过、露出来时已经站得很近的人可能不触发。
 - `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
   `image_size`，否则不计命中。
 - `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，

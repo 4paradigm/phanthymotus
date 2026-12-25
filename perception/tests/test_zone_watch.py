@@ -186,8 +186,9 @@ def test_camera_pan_does_not_look_like_approach():
 
 
 def _crowd(*people):
-    """One frame of people given as (centre x, height) in thousandths of the picture."""
-    boxes = [[x - 40, 1000 - h, x + 40, 1000] for x, h in people]
+    """One frame of people given as (centre x, height[, share of the height in view])."""
+    boxes = [[x - 40, 1000 - h, x + 40, 1000 - h + h * (shown[0] if shown else 1)]
+             for x, h, *shown in people]
     return {"objects": [{**PERSON, "bbox": box} for box in boxes], "image_size": [1000, 1000]}
 
 
@@ -233,6 +234,28 @@ def test_same_target_fires_again_only_after_leaving_the_zone():
     away = [[STAYS, (200, h)] for h in (500, 400, 300, 300, 300, 300, 300)]
     assert _walk(tracker, away, 5.5) == []
     assert len(_walk(tracker, [[STAYS, p] for p in COMING], 9)) == 1
+
+
+@pytest.mark.parametrize("frames", [
+    # Walks past behind the standing person: covered and cut short, then whole again.
+    [[STAYS, p] for p in [(780, 580), (740, 580, 0.8), (700, 580, 0.6), (660, 580, 0.8),
+                          (620, 580), (560, 580)]],
+    # Someone taller hides the standing person until they are lost, then moves aside.
+    [[(700, 700)]] * 6 + [[(660, 700), (*STAYS, 0.7)]] * 2 + [[(600, 700), STAYS]] * 4,
+])
+def test_coming_out_from_behind_someone_is_not_approaching(frames):
+    tracker = _approach_tracker()
+    assert len(_walk(tracker, [[(700, h)] for h in (300, 400, 500, 600)])) == 1
+    assert _walk(tracker, [[STAYS]] * 10 + frames, 2) == []
+
+
+def test_newcomer_passing_behind_someone_still_counts_from_far_away():
+    tracker = _approach_tracker()
+    _walk(tracker, [[(700, h)] for h in (300, 400, 500, 600)] + [[STAYS]] * 10)
+    coming = [(900, 300), (820, 360), (740, 420, 0.8), (660, 480, 0.8), (580, 540), (500, 560)]
+    fired = _walk(tracker, [[STAYS, p] for p in coming], 7)
+    assert [now for now, _ in fired] == [9.0]
+    assert tracker.last_event["growth"] == 0.8
 
 
 def test_newcomers_need_approach_to_be_told_apart():
