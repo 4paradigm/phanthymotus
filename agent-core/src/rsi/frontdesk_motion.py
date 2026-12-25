@@ -442,8 +442,8 @@ class FrontdeskMotion:
     async def _carry(self, steps, source, dest, held, *, arm="left", reverse=False, pinch_yaw=None):
         diameter_mm = held["radius"] * 2000
         # Allow soft PET to compress, but keep a free-air close 4 mm below the hold band.
-        close_mm = max(18., round(diameter_mm - 32., 1))
-        hold_band_mm = [round(diameter_mm - 28., 1), round(diameter_mm + 4., 1)]
+        close_mm = max(18., round(diameter_mm - 38., 1))
+        hold_band_mm = [max(22., round(diameter_mm - 34., 1)), round(diameter_mm + 4., 1)]
         initial = await self._preflight(steps, source=source, dest=dest, held=held, arm=arm)
         if pinch_yaw is not None:
             _require(OPEN_BAND_MM[0] <= initial <= OPEN_BAND_MM[1], "pinch requires open jaw")

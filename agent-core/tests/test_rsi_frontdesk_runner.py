@@ -214,7 +214,7 @@ async def test_deliver_all_rescans_reserves_and_stops_at_empty(desk):
         assert e.verdict.success and not e.aborted and e.trace
         assert set(e.keyframes) == {"pre_grasp", "grasp", "hover_marble", "post_place"}
         assert e.verdict.judge_evidence["visual"]["on_target"]
-        assert e.verdict.judge_evidence["held_band"] == pytest.approx([.032, .064])
+        assert e.verdict.judge_evidence["held_band"] == pytest.approx([.026, .064])
         assert e.telemetry_summary["gripper_trajectory"]["lift_samples"] == [.048]*5
     assert desk.driver.status["holding"] is None and desk.driver.gap == 76
     assert sum(tool == "arm_control" for _, tool, _ in desk.driver.motors) == 24
@@ -302,7 +302,7 @@ async def test_recover_after_two_pulls_replans_from_last_scan_and_reserves_final
     assert saved.telemetry_summary["post_extract_detections"] == [second, clear]
     assert {"extract", "post_extract", "extract_2", "post_extract_2", "post_place"} <= saved.keyframes.keys()
     jaw = [(s, a["opening_mm"]) for s, tool, a in desk.driver.motors if tool == "gripper"]
-    assert jaw == [("extract_entry", 15), ("home", 76)] * 2 + [("grasp", 30), ("release", 76)]
+    assert jaw == [("extract_entry", 15), ("home", 76)] * 2 + [("grasp", 24), ("release", 76)]
     assert not await run.return_bottle(tuple(clear["target_pose"][:2]))
     assert len(desk.plans) == 3  # no horizontal reverse primitive
 
@@ -470,16 +470,38 @@ async def test_isolated_recovery_from_head_depth_to_post_place_judgment(desk, tm
     assert len(desk.plans) == 2 and len(desk.scans) == 3
 
 
+@pytest.mark.parametrize("version,h,ok", [("v19", .176, True), ("v19", .180, False), ("v20", .180, True)])
+async def test_right_soft_pet_raised_pull_and_judge(desk, version, h, ok):
+    desk.driver.arm, desk.driver.held_gap = "right", 34.362  # raw 38 on sh-tron2
+    desk.driver.q = desk.driver.q[:7] + [.12, -.25, 0., -2.35, 0., -.45, 0.] + desk.driver.q[14:]
+    recovery(desk, dict(arm="right", needs_raised_pull=True, reachable=True, isolated=True,
+                        clearance_ok=True, confidence=.96, occupied_slots=[], unknown_slots=[],
+                        target_pose=[.6565, -.0879, -.44+h/2], place_pose=[.63, -.08, -.163+h/2],
+                        table_z_m=-.44, bottle_height_m=h, bottle_radius_m=.031321433258480746))
+    desk.versions = {SOLVERS["perception"]: ["v16", "v15"], SOLVERS["control"]: [version, "v18"]}
+    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / version / "solver.py"))["solve"]
+    scene = dict(CONFIG, upper_z_m=-.163, overhang_bottom_z_m=-.185)
+    run = await desk.run(**dict(REAL, scene_config=scene))
+    if not ok:
+        assert run.stage == "execution_error" and not desk.driver.motors
+        return
+    assert run.episode.verdict.success
+    assert run.episode.verdict.judge_evidence["held_band"] == pytest.approx([.0286, .0666])
+    close, = [a for stage, tool, a in desk.driver.motors if (stage, tool) == ("grasp", "gripper")]
+    assert (close["side"], close["opening_mm"], close["hold_band_mm"]) == ("right", 24.6, [28.6, 66.6])
+    assert run.telemetry["gripper_trajectory"]["held_gap_mm"] == 34.362
+
+
 async def test_soft_pet_raw_42_passes_motion_and_judge(desk):
     desk.radius = .031
     desk.driver.held_gap = 37.979  # raw 42 on sh-tron2
     episode = (await desk.run(**REAL)).episode
     assert episode.verdict.success
-    assert episode.verdict.judge_evidence["held_band"] == pytest.approx([.034, .066])
+    assert episode.verdict.judge_evidence["held_band"] == pytest.approx([.028, .066])
     assert episode.telemetry_summary["gripper_trajectory"]["held_gap_mm"] == 37.979
 
 
-@pytest.mark.parametrize("gap", [29., 30., 33.9])
+@pytest.mark.parametrize("gap", [24., 24.6, 27.9])
 async def test_pet_miss_stops_before_lifting(desk, gap):
     desk.radius = .031
     desk.driver.held_gap = gap
@@ -487,8 +509,9 @@ async def test_pet_miss_stops_before_lifting(desk, gap):
     assert not run.episode.verdict.success and run.operator_required
     stage, tool, close = desk.driver.motors[-1]
     assert (stage, tool) == ("grasp", "gripper")
-    assert close["opening_mm"] == 30 and close["hold_band_mm"] == [34, 66]
+    assert close["opening_mm"] == 24 and close["hold_band_mm"] == [28, 66]
     assert desk.driver.status["holding"] is None
+    assert not run.telemetry["gripper_trajectory"]["lift_samples"]
 
 
 async def test_refuses_occupied_or_unconfirmed_visual(desk):
@@ -571,7 +594,7 @@ async def test_native_evolution_stage_gate_reset_and_regression_rollback(desk, g
 async def test_stop_during_closure_syncs_payload_without_another_motor_call(desk):
     async def stop_after_close(mid, tool, args):
         result = await desk.call(mid, tool, args)
-        if tool == "gripper" and args.get("hold_band_mm") == [32, 64]:
+        if tool == "gripper" and args.get("hold_band_mm") == [26, 64]:
             desk.runtime._frontdesk.stop_requested = True
         return result
 

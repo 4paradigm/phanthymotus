@@ -177,10 +177,10 @@ def test_verified_transfer(reverse):
     assert d.status["holding"] is None and d.status["contactable"] == [OTHER]
     assert d.q == HOME and d.gap == OPEN_MM == 76
     assert [a["opening_mm"] for _, tool, a in d.motors if tool == "gripper"] == (
-        [28, 76] if reverse else [76, 28, 76])
+        [22, 76] if reverse else [76, 22, 76])
     assert [tool for stage, tool, _ in d.motors if stage == "grasp"] == ["arm_control", "gripper"]
     assert d.telemetry == {"operator_required": False, "safety_aborts": [],
-                           "gripper_trajectory": {"held_gap_mm": 48., "hold_band_mm": [32., 64.],
+                           "gripper_trajectory": {"held_gap_mm": 48., "hold_band_mm": [26., 64.],
                                                   "lift_samples": [.048] * 5, "released_at_end": True}}
 
 
@@ -246,7 +246,7 @@ def test_quantized_open_uses_driver_band_without_recording_a_grasp():
     d.motion._dispatch = check_open
     d.run()
     assert [(stage, a["opening_mm"], a["hold_band_mm"]) for stage, tool, a in d.motors if tool == "gripper"] == [
-        ("pre_grasp", 76., [73., 79.]), ("grasp", 28., [32., 64.]), ("release", 76., [73., 79.])]
+        ("pre_grasp", 76., [73., 79.]), ("grasp", 22., [26., 64.]), ("release", 76., [73., 79.])]
 
 
 @pytest.mark.parametrize("initial", [72., 76., 78.7, 80.5, 85., 86.])
@@ -268,8 +268,9 @@ def test_jaw_too_narrow_or_open_miss_blocks_approach(initial, opened):
 
 
 @pytest.mark.parametrize("r,command,band,actual", [
-    (.03, 28, [32, 64], 42), (.031, 30, [34, 66], 37.979), (.031, 30, [34, 66], 42.5),
-    (.031, 30, [34, 66], 52), (.032, 32, [36, 68], 56),
+    (.026, 18, [22, 56], 22), (.03, 22, [26, 64], 42), (.031, 24, [28, 66], 37.979),
+    (.031, 24, [28, 66], 42.5), (.031, 24, [28, 66], 52), (.032, 26, [30, 68], 56),
+    (.031321433258480746, 24.6, [28.6, 66.6], 34.362), (.036, 34, [38, 76], 55),
 ])
 def test_compliant_grip_uses_measured_gap(r, command, band, actual):
     d, plan = Driver(), solution()
@@ -279,6 +280,7 @@ def test_compliant_grip_uses_measured_gap(r, command, band, actual):
     d.run(plan=plan)
     close, = [a for stage, tool, a in d.motors if tool == "gripper" and stage == "grasp"]
     assert close["opening_mm"] == command and close["hold_band_mm"] == band
+    assert band[0] - command == pytest.approx(4.)
     assert d.telemetry["gripper_trajectory"]["held_gap_mm"] == actual
     assert d.telemetry["gripper_trajectory"]["lift_samples"] == [actual/1000]*5
 
@@ -291,14 +293,14 @@ def test_pet_force_respects_lower_guard_limit(guard, expected):
     assert [a["force"] for _, tool, a in d.motors if tool == "gripper"] == [expected]*3
 
 
-@pytest.mark.parametrize("actual,fault", [(31.9, None), (64.1, None), (48, "speed"), (48, "unverified")])
+@pytest.mark.parametrize("actual,fault", [(25.9, None), (64.1, None), (48, "speed"), (48, "unverified")])
 def test_grip_requires_stopped_verified_in_band_feedback(actual, fault):
     d = Driver()
     d.held_gap = actual
 
     async def feedback(tool, **args):
         reply = await d.call(tool, **args)
-        if tool == "gripper" and reply.get("motion") and reply["motion"]["target_opening_mm"] == 28:
+        if tool == "gripper" and reply.get("motion") and reply["motion"]["target_opening_mm"] == 22:
             if fault == "speed":
                 reply["data"]["left"]["speed"] = 1
             if fault == "unverified":
@@ -311,7 +313,7 @@ def test_grip_requires_stopped_verified_in_band_feedback(actual, fault):
     assert d.motors[-1][:2] == ("grasp", "gripper")
 
 
-@pytest.mark.parametrize("held,next_gap", [(48., 52.1), (34., 31.9), (62., 64.1)])
+@pytest.mark.parametrize("held,next_gap", [(48., 52.1), (28., 25.9), (62., 64.1)])
 def test_loaded_gap_cannot_drift_or_leave_band(held, next_gap):
     d = Driver()
     d.held_gap = held
@@ -694,7 +696,7 @@ def test_pinch_reuses_guarded_carry_with_horizontal_destination(dry, arm):
         return
     assert d.captures == ["pinch_clearance", "grasp", "extract"]
     assert [(s, args["opening_mm"]) for s, tool, args in d.motors if tool == "gripper"] == [
-        ("grasp", 30.), ("release", OPEN_MM)]
+        ("grasp", 24.), ("release", OPEN_MM)]
     assert [(s, a["joint"]) for s, tool, a in d.motors if tool == "arm_control"] == [
         (step["action"], q[:14]) for step in plan["extract_plan"] for q in step.get("via_waypoints", [])]
     assert [action for _, action in d.calls if action in ("set_contactable", "set_holding")] == [

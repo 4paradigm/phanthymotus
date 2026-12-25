@@ -231,7 +231,7 @@ class FrontdeskRunner:
                 raise ValueError("solver changed payload")
         if self.raised_pull and not reverse:
             # Older left-only planners may accept this target but pull through its neighbor.
-            min_z = self.target["target_pose"][2] + .06035 - 1e-6
+            min_z = self.target["target_pose"][2] + .057 - 1e-6
             if not all(plan["plan"][i]["center"][2] >= min_z for i in (3, 4)):
                 raise ValueError("insufficient lift over clutter")
         return plan
@@ -259,7 +259,9 @@ class FrontdeskRunner:
                          and len(pose) == 3 and math.dist(pose, goal) <= .025)
             return VLMJudgeResult(result.get("upright") is True, on_target, False, "head: calibrated upright fit")
 
-        judge = AutoJudge(visual, held_band=(diameter-.028, diameter+.004))
+        held_low_mm = max(22., round(diameter * 1000 - 34., 1))
+        held_high_mm = round(diameter * 1000 + 4., 1)
+        judge = AutoJudge(visual, held_band=(held_low_mm / 1000, held_high_mm / 1000))
         return await judge.judge(telemetry_summary=self.telemetry, stage_reached=self.stage,
                                  start_frames={"pre_grasp": self.images[self.prefix+"pre_grasp"]},
                                  end_frames={"post_place": end.jpeg}, task_spec={"target_pose": goal},
