@@ -17,9 +17,18 @@ import urllib.request
 
 log = logging.getLogger(__name__)
 
-_TLS = ssl.create_default_context()
-_TLS.check_hostname = False
-_TLS.verify_mode = ssl.CERT_NONE
+_TLS: ssl.SSLContext | None = None
+
+
+def _get_tls_context() -> ssl.SSLContext:
+    """Lazy loopback TLS context (Agent Core /api/acp/complete uses a self-signed loopback cert)."""
+    global _TLS
+    if _TLS is None:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        _TLS = ctx
+    return _TLS
 
 
 def post_acp_complete(
@@ -47,7 +56,7 @@ def post_acp_complete(
         headers={"Content-Type": "application/json"},
     )
     try:
-        urllib.request.urlopen(req, timeout=timeout_s, context=_TLS).read()
+        urllib.request.urlopen(req, timeout=timeout_s, context=_get_tls_context()).read()
         log.info("%s ACP %s: %s", tool, status, result.get("reason", ""))
     except Exception as error:  # noqa: BLE001
         log.warning("%s ACP callback failed (%s): %s", tool, status, error)

@@ -148,10 +148,15 @@ class TrajectoryPlanner:
         if n_pts > 1:
             check_indices.append(n_pts - 1)
 
-        # Recovery-only ceiling: if starting inside the safe set, enforce the limit strictly;
-        # if already outside, allow only non-worsening paths back toward the safe set (zero outward slack).
+        # Recovery-only ceilings: if starting inside the safe set, enforce limits strictly;
+        # if already outside (e.g. parked inside 2 cm collision margin or tilted), allow only
+        # non-worsening paths back toward the safe set so the robot is never trapped.
         tilt_cap = max(tilt_limit, start_tilt)
         com_cap = max(float(self.tree.support_radius_m), start_com_r) if check_com else float("inf")
+        start_clear = float("inf")
+        if check_col:
+            _, start_clear, _ = self.collision.evaluate(fk0)
+        clear_floor = min(self.collision.margin_m, start_clear) if check_col else -float("inf")
 
         for idx in check_indices:
             fk = fk0 if idx == 0 else self.tree.forward_kinematics(path[idx], q_obs)
@@ -183,7 +188,8 @@ class TrajectoryPlanner:
                 safe, clear, close = self.collision.evaluate(fk)
                 if clear < min_clear:
                     min_clear = clear
-                if not safe:
+                # Allow non-worsening recovery when starting inside margin_m
+                if not safe and (idx > 0 or start_clear >= self.collision.margin_m) and clear < clear_floor - 1e-4:
                     worst = min(close, key=lambda c: c.clearance_m) if close else None
                     pair = [worst.link_a, worst.link_b] if worst else ["unknown", "unknown"]
                     raise PlanError(

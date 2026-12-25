@@ -265,6 +265,10 @@ class KinematicTree:
             if uj is not None and uj.joint_type != "continuous":
                 lo = max(lo, uj.lower)
                 hi = min(hi, uj.upper)
+                if hi < lo - 1e-9:
+                    raise ValueError(
+                        f"disjoint joint limits for {jname!r}: descriptor/URDF intersection is empty (lo={lo:.4f} > hi={hi:.4f})"
+                    )
                 if hi < lo:
                     lo = hi = 0.5 * (lo + hi)
             self.act_lower[i] = lo

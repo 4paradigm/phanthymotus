@@ -514,9 +514,14 @@ class MotionEngine:
                     allow_shared_ancestors=False,
                     speed_scale=0.8,
                 )
-                # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe)
+                # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe;
+                # allow strictly non-worsening recovery if already inside collision margin)
+                fk_cur = self.tree.forward_kinematics(self._q_cmd, q_obs)
+                _, clear_cur, _ = self.solver.collision.evaluate(fk_cur)
                 fk_next = self.tree.forward_kinematics(res.q_next, q_obs)
-                is_safe, _, _ = self.solver.collision.evaluate(fk_next)
+                is_safe, clear_next, _ = self.solver.collision.evaluate(fk_next)
+                if not is_safe and clear_cur < self.solver.collision.margin_m and clear_next >= clear_cur - 1e-4:
+                    is_safe = True
                 # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
                 eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
                 if not res.feasible or not is_safe or not np.all(np.isfinite(res.q_next)):

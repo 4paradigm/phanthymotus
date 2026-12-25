@@ -1195,3 +1195,11 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
         "dry_run": True,
     })
     assert res_bad_json["ok"] is False and "invalid JSON" in res_bad_json["error"]
+
+    # 6. Disjoint descriptor/URDF joint limits fail closed at load_model instead of silently locking
+    import copy
+    bad_desc = copy.deepcopy(PRISMATIC_DESC)
+    bad_desc["limits"]["lower"][1] = 2.8  # URDF r_j1/l_j1 upper is 2.5 -> empty intersection
+    bad_desc["limits"]["upper"][1] = 3.0
+    with pytest.raises(ValueError, match="disjoint joint limits"):
+        KinematicTree(PRISMATIC_DUAL_ARM_URDF, bad_desc)

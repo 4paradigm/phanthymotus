@@ -1008,13 +1008,19 @@ class SpatialActionSequencePlugin:
             self._urdf_event.clear()
 
             def _on_urdf(msg):
-                try:
-                    data = getattr(msg, "data", "")
-                    if isinstance(data, str) and data and self._tree is None:
-                        self.load_model(data, descriptor)
-                        self._urdf_event.set()
-                except Exception as exc:
-                    log.warning("failed to load URDF from %s: %s", urdf_topic, exc)
+                data = getattr(msg, "data", "")
+                if not isinstance(data, str) or not data or self._tree is not None:
+                    return
+
+                def _load_async(xml_text: str) -> None:
+                    try:
+                        if self._tree is None:
+                            self.load_model(xml_text, descriptor)
+                            self._urdf_event.set()
+                    except Exception as exc:
+                        log.warning("failed to load URDF from %s: %s", urdf_topic, exc)
+
+                threading.Thread(target=_load_async, args=(data,), daemon=True, name="spatial-urdf-load").start()
 
             subs.append(node.create_subscription(String, urdf_topic, _on_urdf, latched))
 
