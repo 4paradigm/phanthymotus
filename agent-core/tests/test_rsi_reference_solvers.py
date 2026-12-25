@@ -15,6 +15,7 @@ V9 = runpy.run_path(str(GRASP / "v9/solver.py"))
 V10 = runpy.run_path(str(GRASP / "v10/solver.py"))
 V11 = runpy.run_path(str(GRASP / "v11/solver.py"))
 V12 = runpy.run_path(str(GRASP / "v12/solver.py"))
+V13 = runpy.run_path(str(GRASP / "v13/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -286,3 +287,24 @@ def test_v12_bottle_1_crosses_behind_the_back_before_pulling(table):
         for q in step["q_waypoints"]:
             tcp, rot, *_ = V12["_fk"](np.array(q))
             assert (tcp + rot @ D405_OFFSET)[2] <= data["overhang_bottom_z_m"] - .070
+
+
+@pytest.mark.parametrize("slot", [(.665, .200), (.675, .105), (.675, .010), (.665, -.080)])
+def test_v13_loaded_release_margin_after_episode_9f4d7ae3(slot):
+    data = fallen(.4206, .0477, 1.0022)
+    data.update(upper_z_m=-.163, place_pose=[*slot, -.163+.089])
+    for solver, release in ((V12, .026), (V13, .034)):
+        result = solver["solve"](data)
+        lower = next(step for step in result["plan"] if step["action"] == "lower_place")
+        assert lower["center"] == pytest.approx([*slot, data["place_pose"][2] + release])
+        held = result["held_object"]
+        # Vertical extent of the held cylinder, including tilt along the lowering chord.
+        for q in lower["q_waypoints"]:
+            tcp, rot, *_ = solver["_fk"](np.array(q))
+            center = tcp + rot @ held["offset_in_tcp"]
+            axis = rot @ held["axis_in_tcp"]
+            bottom = center[2] - abs(axis[2])*held["half_length"] - np.linalg.norm(axis[:2])*held["radius"]
+            margin = bottom - .011 - data["upper_z_m"] - .015
+            if solver is V13:
+                assert margin > .0079
+        assert margin == pytest.approx(release - .026, abs=.00003)
