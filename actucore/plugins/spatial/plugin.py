@@ -74,6 +74,10 @@ class SpatialActionSequencePlugin:
         self._following_error_m = float(
             self._cfg.get("following_error_m") if self._cfg.get("following_error_m") is not None else DEFAULT_FOLLOWING_ERROR_M
         )
+        # Deploy-tightened ceilings: LLM config may tighten further but never loosen above
+        # either the module default or the deploy-YAML configured value.
+        self._configured_following_error_rad = min(DEFAULT_FOLLOWING_ERROR_RAD, self._following_error_rad)
+        self._configured_following_error_m = min(DEFAULT_FOLLOWING_ERROR_M, self._following_error_m)
         self._max_torso_tilt_deg = float(
             self._cfg.get("max_torso_tilt_deg") if self._cfg.get("max_torso_tilt_deg") is not None else 20.0
         )
@@ -317,11 +321,11 @@ class SpatialActionSequencePlugin:
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
-    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "waypoints", "center"})
+    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps"})
     _OPT_SCALAR_FIELDS = frozenset(
-        {"speed", "duration_s", "repeat", "following_error_rad", "following_error_m"}
+        {"speed", "repeat", "following_error_rad", "following_error_m"}
     )
-    _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong", "lock_relative_pose"})
+    _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong"})
 
     @staticmethod
     def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -453,19 +457,18 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Ceiling equals DEFAULT_FOLLOWING_ERROR_RAD (0.26 rad, ~21% above measured #026
-                # worst-case speed=0.8 lag of 0.2144 rad); LLM config may tighten but never loosen.
-                if not math.isfinite(v) or v <= 0.0 or v > DEFAULT_FOLLOWING_ERROR_RAD:
-                    return {"ok": False, "error": f"following_error_rad must be in (0, {DEFAULT_FOLLOWING_ERROR_RAD}]"}
+                cap_rad = self._configured_following_error_rad
+                if not math.isfinite(v) or v <= 0.0 or v > cap_rad:
+                    return {"ok": False, "error": f"following_error_rad must be in (0, {cap_rad}]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_m must be a number, not bool"}
                 v = float(raw_v)
-                # Ceiling equals DEFAULT_FOLLOWING_ERROR_M (0.05 m); LLM config may tighten but never loosen.
-                if not math.isfinite(v) or v <= 0.0 or v > DEFAULT_FOLLOWING_ERROR_M:
-                    return {"ok": False, "error": f"following_error_m must be in (0, {DEFAULT_FOLLOWING_ERROR_M}]"}
+                cap_m = self._configured_following_error_m
+                if not math.isfinite(v) or v <= 0.0 or v > cap_m:
+                    return {"ok": False, "error": f"following_error_m must be in (0, {cap_m}]"}
                 parsed_hot["following_error_m"] = v
             if "urdf_topic" in args:
                 t = str(args["urdf_topic"] or "").strip()
@@ -551,56 +554,43 @@ class SpatialActionSequencePlugin:
         self._frames.clear()
 
         descriptor = args.get("downstream_descriptor") or args.get("control_interface") or {}
-        if not (isinstance(descriptor, dict) and descriptor) and (self._executor is not None or self._tree is None):
+        if not (isinstance(descriptor, dict) and descriptor):
             return {
                 "ok": False,
                 "running": False,
                 "error_code": "missing_control_interface",
                 "error": "start requires a valid downstream control_interface (motus.control/1); fail-closed",
             }
-        if isinstance(descriptor, dict) and descriptor:
-            dof = int(descriptor.get("dof") or len(descriptor.get("joint_names") or ()))
-            caps = {
-                "control_mode": "joint_position",
-                "action_dim": dof,
-                "control_hz": self._control_hz,
+        dof = int(descriptor.get("dof") or len(descriptor.get("joint_names") or ()))
+        caps = {
+            "control_mode": "joint_position",
+            "action_dim": dof,
+            "control_hz": self._control_hz,
+        }
+        problems = ctrl_negotiate.check(caps, descriptor, label="spatial_action_sequence")
+        if problems:
+            return {
+                "ok": False,
+                "running": False,
+                "error_code": "control_interface_incompatible",
+                "error": "; ".join(problems),
             }
-            problems = ctrl_negotiate.check(caps, descriptor, label="spatial_action_sequence")
-            if problems:
-                return {
-                    "ok": False,
-                    "running": False,
-                    "error_code": "control_interface_incompatible",
-                    "error": "; ".join(problems),
-                }
-            # If the incoming descriptor differs from the loaded model's descriptor (e.g. canvas
-            # rewired to a different driver), drop the stale kinematic model so we never drive
-            # the new driver with stale joint order/limits.
-            if self._tree is not None and descriptor != self._downstream_descriptor:
-                with self._lock:
-                    self._tree = None
-                    self._collision = None
-                    self._solver = None
-                    self._planner = None
-                    self._engine = None
-                    self._urdf_xml = None
-                    self._downstream_descriptor = {}
-                    self._q_meas = None
-                    self._q_startup = None
-                    self._part_z_ranges = {}
-                self._urdf_event.clear()
-        urdf_xml = str(args.get("urdf_xml") or "")
-        if urdf_xml and descriptor:
-            self.load_model(urdf_xml, descriptor)
-        elif self._tree is None and self._executor is None and isinstance(descriptor, dict) and descriptor:
-            # Offline/test start with a swapped descriptor and no URDF cannot rebuild a model.
-            if args.get("require_model", False):
-                return {
-                    "ok": False,
-                    "running": False,
-                    "error_code": "model_not_ready",
-                    "error": "downstream descriptor changed; reload URDF model before starting",
-                }
+        # If the incoming descriptor differs from the loaded model's descriptor (e.g. canvas
+        # rewired to a different driver), drop the stale kinematic model so we never drive
+        # the new driver with stale joint order/limits.
+        if self._tree is not None and descriptor != self._downstream_descriptor:
+            with self._lock:
+                self._tree = None
+                self._collision = None
+                self._solver = None
+                self._planner = None
+                self._engine = None
+                self._urdf_xml = None
+                self._downstream_descriptor = {}
+                self._q_meas = None
+                self._q_startup = None
+                self._part_z_ranges = {}
+            self._urdf_event.clear()
 
         # ROS 2 wiring when running inside live ActuCore runtime
         if self._executor is not None:

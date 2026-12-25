@@ -158,7 +158,7 @@ REVOLUTE_DESC = {
 def _make_loaded_plugin(urdf=PRISMATIC_DUAL_ARM_URDF, desc=PRISMATIC_DESC):
     plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.02})
     plugin.load_model(urdf, desc)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": desc})
     plugin.update_joint_state(desc["joint_names"], [0.0] * desc["dof"], stamp_ms=int(time.time() * 1000))
     return plugin
 
@@ -335,7 +335,7 @@ def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
     )
     plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01})
     plugin.load_model(urdf_3d, PRISMATIC_DESC)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     q_init = [0.0] * PRISMATIC_DESC["dof"]
     for jn, val in (("l_j2", -0.5), ("r_j1", -0.3), ("r_j2", 0.5), ("r_j3", 0.6)):
         q_init[PRISMATIC_DESC["joint_names"].index(jn)] = val
@@ -388,7 +388,7 @@ def test_frames_session_scoped_clear_on_restart():
     })
     assert r["ok"] is True and "ext_cam" in r["frames"]
     # Restart clears session memory frames (fail-closed)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     st = plugin.dispatch("action_sequence", {"action": "get_state"})
     assert "ext_cam" not in st["frames"]
 
@@ -521,7 +521,7 @@ def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
 
 def test_restart_config_validation_and_movej_torso_tilt_guard():
     plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": REVOLUTE_DESC})
     # Deploy-YAML-only safety guards rejected via LLM config
     assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})["ok"] is False
@@ -593,17 +593,32 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     for key in cfg_props:
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
     # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
     assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
+    # Deploy-YAML-tightened following_error_rad cannot be raised back to 0.26 via LLM config
+    tight = SpatialActionSequencePlugin({"following_error_rad": 0.04, "following_error_m": 0.02})
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.26})["ok"] is False
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
+    # start() ignores caller-supplied urdf_xml (URDF comes only from driver urdf_topic / load_model)
+    inject_p = SpatialActionSequencePlugin({})
+    inject_p.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": PRISMATIC_DESC,
+        "urdf_xml": PRISMATIC_DUAL_ARM_URDF,
+    })
+    assert inject_p._tree is None
 
 
 def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
     # 1. Targeted stop_motion(part='head') during an active trajectory fails closed
     plugin = _make_loaded_plugin()
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     res = plugin.dispatch("action_sequence", {
         "action": "movej",
         "part": "right_arm",
@@ -1095,7 +1110,7 @@ def test_start_without_downstream_descriptor_fails_closed_and_loop_block_isolate
     # 2. Explicit loop block keeps approach move outside the repeating cycle
     plugin = SpatialActionSequencePlugin({"self_collision_check": False})
     plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     plan = plugin._planner.plan_execute(
         plugin._q_meas,
@@ -1120,7 +1135,7 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
     # 1. Startup-measured home_joints (non-zero!) & dynamic 'torso' frame tracking live lift height
     plugin = SpatialActionSequencePlugin({"self_collision_check": False})
     plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     q_boot = [0.2, 0.1, -0.3, 0.2, 0.1, -0.3, 0.2, 0.0, 0.0, 0.0]
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_boot, stamp_ms=int(time.time() * 1000))
     st1 = plugin.dispatch("action_sequence", {"action": "get_state"})

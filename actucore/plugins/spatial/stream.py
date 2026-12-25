@@ -106,7 +106,7 @@ class MotionEngine:
             if following_error_m is not None:
                 self.following_error_m = max(0.002, float(following_error_m))
 
-    def start_trajectory(self, action_id: str, traj: PlannedTrajectory, q_meas: np.ndarray) -> None:
+    def start_trajectory(self, action_id: str | None, traj: PlannedTrajectory, q_meas: np.ndarray) -> None:
         with self._lock:
             prev_id = self._active_action_id
             # Always re-anchor to live measured pose so preempted trajectories never jump
@@ -391,47 +391,79 @@ class MotionEngine:
             # 1. Unit-separated following error guard
             exceeded, bad_idx, bad_err = self._check_following_error(self._q_cmd, q_meas)
             if exceeded:
-                self._q_cmd = np.asarray(q_meas, dtype=float).copy()
-                seg_stop_on_contact = (
-                    self._mode == "trajectory"
-                    and self._traj is not None
-                    and self._seg_idx < len(self._traj.segments)
-                    and self._traj.segments[self._seg_idx].stop_on_contact
-                )
-                act_id = self._active_action_id
-                self._active_action_id = None
-                self._traj = None
-                self._stream_tasks = []
-                self._mode = "idle"
-                if act_id and seg_stop_on_contact:
+                bad_jname = self.tree.act_joint_names[bad_idx]
+                bad_unit = self.tree.act_units[bad_idx]
+                bad_lim = self.following_error_m if self.tree.act_types[bad_idx] == "prismatic" else self.following_error_rad
+                # In multi-part control/eef streaming mode, isolate contact trip to the lagging
+                # part so non-lagging parts keep streaming unaffected.
+                bad_part: str | None = None
+                if self._mode == "stream" and self._stream_tasks:
+                    for pname, pspec in self.tree.parts.items():
+                        if bad_idx in pspec.act_indices:
+                            bad_part = pname
+                            break
+                if bad_part is not None and any(t.part == bad_part for t in self._stream_tasks):
+                    for idx_p in self.tree.parts[bad_part].act_indices:
+                        self._q_cmd[idx_p] = float(q_meas[idx_p])
+                    self._stream_tasks = [t for t in self._stream_tasks if t.part != bad_part]
+                    self._stopped_parts.add(bad_part)
+                    if not self._stream_tasks:
+                        self._mode = "idle"
                     event_to_emit = ActiveActionEvent(
-                        act_id,
-                        "completed",
-                        {
-                            "ok": True,
-                            "contact_detected": True,
-                            "joint": self.tree.act_joint_names[bad_idx],
-                            "following_error": round(bad_err, 4),
-                        },
-                    )
-                else:
-                    bad_jname = self.tree.act_joint_names[bad_idx]
-                    bad_unit = self.tree.act_units[bad_idx]
-                    bad_lim = self.following_error_m if self.tree.act_types[bad_idx] == "prismatic" else self.following_error_rad
-                    event_to_emit = ActiveActionEvent(
-                        act_id or "",
+                        "",
                         "blocked_by_contact",
                         {
                             "ok": False,
                             "error_code": "blocked_by_contact",
+                            "part": bad_part,
                             "reason": f"{bad_jname} lag {bad_err:.3f} {bad_unit} > {bad_lim:.3f} {bad_unit}",
                             "joint": bad_jname,
                             "unit": bad_unit,
                             "following_error": round(bad_err, 4),
+                            "remaining_stream_parts": [t.part for t in self._stream_tasks],
                         },
                     )
-                out_q = self._q_cmd.copy()
-                out_obs_ms = joint_obs_stamp_ms
+                    out_q = self._q_cmd.copy()
+                    out_obs_ms = joint_obs_stamp_ms
+                else:
+                    self._q_cmd = np.asarray(q_meas, dtype=float).copy()
+                    seg_stop_on_contact = (
+                        self._mode == "trajectory"
+                        and self._traj is not None
+                        and self._seg_idx < len(self._traj.segments)
+                        and self._traj.segments[self._seg_idx].stop_on_contact
+                    )
+                    act_id = self._active_action_id
+                    self._active_action_id = None
+                    self._traj = None
+                    self._stream_tasks = []
+                    self._mode = "idle"
+                    if act_id and seg_stop_on_contact:
+                        event_to_emit = ActiveActionEvent(
+                            act_id,
+                            "completed",
+                            {
+                                "ok": True,
+                                "contact_detected": True,
+                                "joint": bad_jname,
+                                "following_error": round(bad_err, 4),
+                            },
+                        )
+                    else:
+                        event_to_emit = ActiveActionEvent(
+                            act_id or "",
+                            "blocked_by_contact",
+                            {
+                                "ok": False,
+                                "error_code": "blocked_by_contact",
+                                "reason": f"{bad_jname} lag {bad_err:.3f} {bad_unit} > {bad_lim:.3f} {bad_unit}",
+                                "joint": bad_jname,
+                                "unit": bad_unit,
+                                "following_error": round(bad_err, 4),
+                            },
+                        )
+                    out_q = self._q_cmd.copy()
+                    out_obs_ms = joint_obs_stamp_ms
 
             elif self._mode == "trajectory" and self._traj is not None:
                 if joint_obs_stamp_ms is None:

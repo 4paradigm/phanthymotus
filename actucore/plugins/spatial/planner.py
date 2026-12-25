@@ -145,21 +145,27 @@ class TrajectoryPlanner:
         if n_pts > 1:
             check_indices.append(n_pts - 1)
 
-        # Recovery-only ceilings: if starting inside the safe set, enforce limits strictly;
-        # if already outside (e.g. parked inside 2 cm collision margin or tilted), allow only
-        # non-worsening paths back toward the safe set so the robot is never trapped.
-        tilt_cap = max(tilt_limit, start_tilt)
-        com_cap = max(float(self.tree.support_radius_m), start_com_r) if check_com else float("inf")
+        # Monotone recovery ceilings: if starting inside the safe set, enforce limits strictly;
+        # if already outside (e.g. parked inside 2 cm collision margin or tilted), require every
+        # step while outside to be monotone non-worsening toward the safe set AND require the
+        # final sample to strictly improve (or enter the safe set) so a path cannot linger at
+        # the violation.
+        running_tilt_cap = max(tilt_limit, start_tilt)
+        running_com_cap = max(float(self.tree.support_radius_m), start_com_r) if check_com else float("inf")
         start_clear = float("inf")
         if check_col:
             _, start_clear, _ = self.collision.evaluate(fk0)
-        clear_floor = min(self.collision.margin_m, start_clear) if check_col else -float("inf")
+        running_clear_floor = min(self.collision.margin_m, start_clear) if check_col else -float("inf")
+        last_tilt = start_tilt
+        last_com_r = start_com_r
+        last_clear = start_clear
 
         for idx in check_indices:
             fk = fk0 if idx == 0 else self.tree.forward_kinematics(path[idx], q_obs)
             if check_tilt and idx > 0:
                 tilt = self.tree.torso_tilt_rad(fk)
-                if tilt > tilt_cap + 1e-4:
+                last_tilt = tilt
+                if tilt > running_tilt_cap + 1e-4:
                     raise PlanError(
                         "torso_tilt_exceeded",
                         f"planned path tilts torso to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(tilt_limit):.1f} deg)",
@@ -168,11 +174,13 @@ class TrajectoryPlanner:
                         sample_index=idx,
                         hint="Use move(part='torso', position=[null, null, z]) so IK keeps multi-link torsos upright.",
                     )
+                running_tilt_cap = max(tilt_limit, min(running_tilt_cap, tilt))
             if check_com and idx > 0:
                 ck, _, mk = self.tree.com_position_and_jacobian(fk)
                 if mk > 1.0:
                     rk = math.hypot(float(ck[0]), float(ck[1]))
-                    if rk > com_cap + 1e-4:
+                    last_com_r = rk
+                    if rk > running_com_cap + 1e-4:
                         raise PlanError(
                             "com_out_of_support",
                             f"planned path moves CoM to radius {rk:.3f} m outside support_radius_m={self.tree.support_radius_m:.3f} m",
@@ -181,12 +189,14 @@ class TrajectoryPlanner:
                             sample_index=idx,
                             hint="Keep target closer to base or balance with torso/base adjustment.",
                         )
+                    running_com_cap = max(float(self.tree.support_radius_m), min(running_com_cap, rk))
             if check_col:
                 safe, clear, close = self.collision.evaluate(fk)
+                last_clear = clear
                 if clear < min_clear:
                     min_clear = clear
-                # Allow non-worsening recovery when starting inside margin_m
-                if not safe and (idx > 0 or start_clear >= self.collision.margin_m) and clear < clear_floor - 1e-4:
+                # Allow strictly monotone recovery toward margin_m when starting inside margin_m
+                if not safe and (idx > 0 or start_clear >= self.collision.margin_m) and clear < running_clear_floor - 1e-4:
                     worst = min(close, key=lambda c: c.clearance_m) if close else None
                     pair = [worst.link_a, worst.link_b] if worst else ["unknown", "unknown"]
                     raise PlanError(
@@ -198,6 +208,23 @@ class TrajectoryPlanner:
                         sample_index=idx,
                         hint="try motion='avoid', adjust waypoint, or raise workspace_z_min_m clearance",
                     )
+                if idx > 0:
+                    running_clear_floor = min(self.collision.margin_m, max(running_clear_floor, clear))
+        if len(check_indices) > 1:
+            if check_tilt and start_tilt > tilt_limit + 1e-4 and last_tilt > tilt_limit + 1e-4 and last_tilt >= start_tilt - 1e-4:
+                raise PlanError(
+                    "torso_tilt_exceeded",
+                    f"planned path stays at torso tilt {math.degrees(last_tilt):.1f} deg without recovering toward {math.degrees(tilt_limit):.1f} deg",
+                    tilt_deg=round(math.degrees(last_tilt), 2),
+                    limit_deg=round(math.degrees(tilt_limit), 1),
+                )
+            if check_com and start_com_r > float(self.tree.support_radius_m) + 1e-4 and last_com_r > float(self.tree.support_radius_m) + 1e-4 and last_com_r >= start_com_r - 1e-4:
+                raise PlanError(
+                    "com_out_of_support",
+                    f"planned path stays outside support_radius_m={self.tree.support_radius_m:.3f} m without recovering inward",
+                    com_radius_m=round(last_com_r, 4),
+                    support_radius_m=round(float(self.tree.support_radius_m), 4),
+                )
         return min_clear
 
     def _time_sync_joint_path(
