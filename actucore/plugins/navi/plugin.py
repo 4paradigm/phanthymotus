@@ -1450,7 +1450,8 @@ class NaviPlugin:
             return wait_for_route("正在从恢复的定位重新规划路径")
         base_lookahead = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
                              2. * self._config.half_width_m)
-        lookahead_m = max(base_lookahead, 1.05) if self._published_twist[0] > 0.10 else base_lookahead
+        speed_frac = max(0.0, min(1.0, float(self._published_twist[0]) / max(0.25, self._config.vx_max)))
+        lookahead_m = base_lookahead + (max(base_lookahead, 1.05) - base_lookahead) * speed_frac
         if route.escape_target is not None:
             # Check if the robot has reached clear free space and can hand over
             # to normal static-map-guided tracking. Require a small 5 cm margin
@@ -1695,6 +1696,9 @@ class NaviPlugin:
                     and decision.place_body_points is not None and len(decision.place_body_points) > 0
                     and route.local_esdf.turn_side_blocked_ahead_clear(
                         yaw_err, self._config.half_width_m, max(0.08, self._config.clearance_margin_m)
+                    )
+                    and not route.grid.segment_hits_occupied(
+                        (x, y), (x + 0.85 * math.cos(yaw), y + 0.85 * math.sin(yaw))
                     )):
                 glide_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.75, 0.35))
                 if glide_vx > 0.0 and clear_live((glide_vx, 0.0, 0.0)):

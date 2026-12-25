@@ -372,3 +372,43 @@ def test_plan_reference_crosses_short_unknown_gap_instead_of_giant_detour():
     grid = NavigationMap(payload, 0.30, 0.05)
     path, _ = grid.plan_reference((1.0, 1.5), (7.0, 1.5))
     assert max(p[1] for p in path) < 3.0, f"expected direct corridor across short gap, got {path}"
+
+
+def test_plan_reference_never_punches_through_solid_wall_even_with_long_detour_or_blocked_zone():
+    """A 1-cell solid wall separating two corridors must never be punched through,
+    even when the detour is >15 m long or a blocked_zone sits in the doorway."""
+    import base64
+    import zlib
+    import numpy as np
+
+    # 200 x 60 grid at 0.10 m/cell (20 m x 6 m):
+    # Thin 1-cell horizontal wall at y=30 from x=0..189, doorway at x=190..199.
+    h, w = 60, 200
+    cells = np.zeros((h, w), dtype=np.int8)
+    cells[30, :190] = 100
+    payload = {
+        "schema": "motus.navigation_map/1",
+        "map_id": "wall_detour",
+        "frame_id": "map",
+        "segment_id": "seg1",
+        "revision": 1,
+        "width": w,
+        "height": h,
+        "resolution_m": 0.1,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+        "places": [],
+    }
+    grid = NavigationMap(payload, 0.30, 0.05)
+    # Start on south side (1.0, 2.0), goal directly across wall on north side (1.0, 4.0):
+    # Detour via doorway at x=19.5 is ~38 m (~380 cells), yet must go around wall.
+    path, _ = grid.plan_reference((1.0, 2.0), (1.0, 4.0))
+    assert max(p[0] for p in path) >= 18.5, f"path punched through wall: {path}"
+    for a, b in zip(path[:-1], path[1:]):
+        assert not grid.segment_hits_occupied(a, b), f"simplified segment clipped wall: {a}->{b}"
+
+    # Even with a dynamic blocked_zone stamped in the doorway, must NOT punch through wall.
+    path_bz, _ = grid.plan_reference((1.0, 2.0), (1.0, 4.0), blocked_zones=[(19.5, 3.0, 0.45)])
+    assert max(p[0] for p in path_bz) >= 18.5, f"blocked_zone caused wall punch: {path_bz}"
+    for a, b in zip(path_bz[:-1], path_bz[1:]):
+        assert not grid.segment_hits_occupied(a, b), f"blocked_zone segment clipped wall: {a}->{b}"

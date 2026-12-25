@@ -323,7 +323,9 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     # zero-skew RGB-D frames for 3D-2D PnP without motion blur.
     if relocalizing and config.head_wz_max > 0.0 and cam_yaw is not None:
         sweep_limit = min(0.65, max(0.35, config.head_search_sweep_rad))
-        stops = (0.0, sweep_limit, -sweep_limit)
+        # relocalizing only triggers after >= 2.5 s stationary at 0 rad, so step
+        # left first, dwell 2.0 s, then right, then center.
+        stops = (sweep_limit, -sweep_limit, 0.0)
         idx = int(getattr(state, "_reloc_pan_idx", 0)) % len(stops)
         dwell_s = float(getattr(state, "_reloc_pan_dwell_s", 0.0))
         target_yaw = stops[idx]

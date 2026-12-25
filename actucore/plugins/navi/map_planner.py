@@ -208,7 +208,7 @@ class NavigationMap:
         )
         soft_cost = np.where(
             cells >= 50,
-            np.float32(80.0),
+            np.float32(2000.0),
             np.where(cells < 0, unk_cost, free_cost),
         )
         self._soft_base_cost = soft_cost.astype(np.float32, copy=False).ravel().tolist()
@@ -769,9 +769,22 @@ class NavigationMap:
         fraction = distance_m / length
         return tuple(a + fraction*(b-a) for a, b in zip(position, end)), index
 
+    def segment_hits_occupied(self, a, b) -> bool:
+        """Return True if the world-frame segment a->b passes through any occupied cell (cells >= 50)."""
+        ax, ay = self._grid(a)
+        bx, by = self._grid(b)
+        steps = max(1, int(math.ceil(math.hypot(bx - ax, by - ay) * 2.0)))
+        for i in range(1, steps):
+            t = i / steps
+            ix = int(math.floor(ax + t * (bx - ax)))
+            iy = int(math.floor(ay + t * (by - ay)))
+            if 0 <= ix < self.width and 0 <= iy < self.height and self._cells[iy, ix] >= 50:
+                return True
+        return False
+
     @staticmethod
-    def _simplify_polyline(points, eps_m):
-        """Douglas-Peucker simplification preserving exact start and end points."""
+    def _simplify_polyline(points, eps_m, *, segment_hits_occupied=None):
+        """Douglas-Peucker simplification preserving exact start/end and avoiding wall clipping."""
         if len(points) <= 2 or eps_m <= 0:
             return list(points)
         keep = [False] * len(points)
@@ -799,7 +812,11 @@ class NavigationMap:
                 if d2 > best_d2:
                     best_d2 = d2
                     best_i = i
-            if best_d2 > eps2 and best_i > 0:
+            clips_wall = (
+                segment_hits_occupied is not None
+                and segment_hits_occupied(points[i0], points[i1])
+            )
+            if (best_d2 > eps2 or clips_wall) and best_i > 0:
                 keep[best_i] = True
                 stack.append((i0, best_i))
                 stack.append((best_i, i1))
@@ -863,7 +880,8 @@ class NavigationMap:
         if blocked_mask is not None:
             cost_grid = list(self._soft_base_cost)
             for idx in np.flatnonzero(blocked_mask.ravel()).tolist():
-                cost_grid[idx] = 500.0
+                if cost_grid[idx] < 120.0:
+                    cost_grid[idx] = 120.0
         else:
             cost_grid = self._soft_base_cost
 
@@ -903,7 +921,7 @@ class NavigationMap:
                         heappush(queue, (new_cost + heuristic, new_cost, nxt))
 
         if not found:
-            return [tuple(start), tuple(goal)]
+            raise ValueError("no passable route found in navigation map")
         nodes = [target]
         while nodes[-1] != source:
             nodes.append(parents[nodes[-1]])
@@ -911,7 +929,10 @@ class NavigationMap:
         world_pts = [tuple(start)] + [
             self._world(((n % w) + .5, (n // w) + .5)) for n in nodes[1:-1]
         ] + [tuple(goal)]
-        return self._simplify_polyline(world_pts, max(0.15, 1.5 * self.resolution))
+        return self._simplify_polyline(
+            world_pts, max(0.15, 1.5 * self.resolution),
+            segment_hits_occupied=self.segment_hits_occupied,
+        )
 
     @staticmethod
     def path_enters_blocked_zones(path, blocked_zones, *, margin_m=0.05):

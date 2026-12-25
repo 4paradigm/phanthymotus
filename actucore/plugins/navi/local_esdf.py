@@ -302,11 +302,12 @@ class LocalEsdf:
             u_nom[:-1] = self._mppi_u[1:]
             u_nom[-1] = self._mppi_u[-1]
 
-        # 2. Sample Gaussian perturbations around nominal + deterministic left/right/straight
-        #    escape seeds so symmetric front obstacles always have feasible escape rollouts.
+        # 2. Sample deterministic perturbations around nominal + structured
+        #    left/right/straight escape seeds so identical observations yield
+        #    identical smooth commands without tick-to-tick Monte-Carlo jitter.
         n_seeds = 24
         n_rand = max(16, K - n_seeds)
-        noise = self._mppi_rng.normal(0.0, 1.0, size=(n_rand, H, 2))
+        noise = np.random.default_rng(42).normal(0.0, 1.0, size=(n_rand, H, 2))
         # Temporally smooth noise along horizon (1-pole IIR) for physically smooth curves.
         for t in range(1, H):
             noise[:, t, :] = 0.65 * noise[:, t - 1, :] + 0.76 * noise[:, t, :]
