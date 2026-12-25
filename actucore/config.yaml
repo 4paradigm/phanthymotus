@@ -394,3 +394,53 @@ plugins:
     # 目标看不见时，允许按预测继续驱动多久。有人从面前走过大约半秒；超过这个时
     # 间外推就是猜了（OC-SORT 量过这个猜测烂得多快），到点转入搜索。
     max_coast_s: 1.2
+
+  ik:
+    # 通用逆运动学（IK）卡片：把末端单点或连续位姿序列求解为 motus.control/1
+    # 关节位置指令流，直接复用现有驱动的 servo 卡片与 ControlSink 安全检查链。
+    # 与 vla/navi 相同，此处 enabled: true 仅在画布注册卡片（容器重启保持 idle，绝不自动启动）：
+    #   1. 必须人工在画布连线到驱动 servo 卡片提供 control_interface 才能 start；
+    #   2. 必须收到带有效 stamp_ms 的实时 sensor/skeleton 观测（fail-closed）；
+    #   3. 所有运动须先通过 IK 全程自碰撞预检，再经驱动侧 ControlSink 安全检查链。
+    enabled: true
+    topic: /actucore/ik/cmd
+    pose_topic: /actucore/ik/eef_pose
+    pose_rate_hz: 5.0
+    urdf_path: ""
+    urdf_topic: ""
+    tip_link: ""
+    base_link: ""
+    # 多段混合驱动（如双臂+夹爪）指定需要解 IK 的关节段名（对应 descriptor.groups[].name）。
+    # 单臂驱动留空即可。
+    arm_group: ""
+    rate_hz: null
+    priority: 50
+    resource: arm
+    # 连续性与收敛门禁（保守估计值 estimated，非单机测量极限）
+    max_pos_step_m: 0.02
+    max_rot_step_rad: 0.08
+    max_joint_jump_rad: 0.65
+    position_tolerance_m: 0.001
+    rotation_tolerance_rad: 0.001
+    damping: 0.01
+    damping_singular: 0.05
+    nullspace_gain: 0.05
+    max_iterations: 60
+    # 通用 URDF 连杆胶囊体自碰撞安全门禁（仅检测机器人自身碰撞，不检测外界）
+    # 以下三个半径/余量为保守估计值（estimated），仅在 URDF 连杆未声明 `<collision>` 基本几何体时作为兜底包络，
+    # 声明了 `<collision>` 的连杆优先采用 URDF 自身尺寸。
+    self_collision_check: true
+    arm_link_radius_m: 0.040
+    body_link_radius_m: 0.095
+    collision_margin_m: 0.010
+    # 可选工作台/底面安全高度下界（米，相对 base_link；固定桌面机械臂可设为 0.02 防止穿桌，人形机器人留空 null）
+    workspace_z_min_m: null
+
+  armnavi:
+    # 通用 3D 视觉操作与闭环跟随卡片（输出 control/eef 接 ik 卡片）：
+    # 与 vla/navi/ik 一致，enabled: true 仅在画布注册卡片（容器重启保持 idle，需人工连线与实测外参/深度才可工作）。
+    enabled: true
+    eef_topic: /actucore/armnavi/eef_cmd
+    rate_hz: 30.0
+    ttl_ms: 200
+    obs_timeout_s: 1.5

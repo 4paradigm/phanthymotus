@@ -143,6 +143,16 @@ class ActuCoreBundle:
             self._plugins.append(NaviPlugin(plugins_cfg["navi"], executor))
             log.info("NaviPlugin loaded")
 
+        if plugins_cfg.get("ik", {}).get("enabled", False):
+            from plugins.ik import IKPlugin
+            self._plugins.append(IKPlugin(plugins_cfg["ik"], executor))
+            log.info("IKPlugin loaded")
+
+        if plugins_cfg.get("armnavi", {}).get("enabled", False):
+            from plugins.armnavi import ArmNaviPlugin
+            self._plugins.append(ArmNaviPlugin(plugins_cfg["armnavi"], executor))
+            log.info("ArmNaviPlugin loaded")
+
         if not self._plugins:
             log.info("no cards enabled — ActuCore is running as an empty MCP host")
 
