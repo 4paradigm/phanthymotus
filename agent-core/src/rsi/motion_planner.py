@@ -5,7 +5,7 @@ import time
 import numpy as np
 
 from .tron2_kinematics import (DYNAMIC_MARGIN_M, LocalCollisionModel, StaticObstacle,
-                               solve_ik_arm, top_down_rot, upright_rot)
+                               _cylinder_distance, solve_ik_arm, top_down_rot, upright_rot)
 
 
 def _xyz(item):
@@ -27,11 +27,72 @@ def _dims(obj):
     return horizontal, r, length, yaw
 
 
+def _horizontal_release_blocker(model, dest, r, length, place_yaw, gap, boxes):
+    """Check the full drop, not just the last held pose and the settled cylinder."""
+    _, labels, centers, half, rotations, outer, margins = model._scene((), boxes)
+    rotation = top_down_rot(place_yaw)
+    rise = np.array([0., 0., gap/2])
+    mid = np.asarray(dest) + rise
+    bounds = abs(rotation) @ [length/2, r, r + gap/2]
+    for j, label in enumerate(labels):
+        if j < len(model.static_obstacles) and centers[j, 2] + outer[j, 2] <= dest[2] - r + 1e-6:
+            continue
+        delta = centers[j] - mid
+        if np.any(abs(delta) > outer[j] + bounds + margins[j] + 1e-10):
+            continue
+        # Sweep the box in the opposite direction. Its local bounding box is
+        # exact for yaw-only rotations and conservative for tilted obstacles.
+        swept = half[j] + abs(np.linalg.solve(rotations[j], rise))
+        edges = rotations[j].T * swept[:, None]
+        if _cylinder_distance(rotation[:, 0], length/2, r, delta, edges) <= margins[j] + 1e-10:
+            return label
+    return None
+
+
 def _obstacle(obj, index):
     horizontal, r, length, yaw = _dims(obj)
     half = [length/2, r, r] if horizontal else [r, r, length/2]
     return StaticObstacle(str(obj.get("id", f"obstacle_{index}")), _xyz(obj).tolist(), half,
                           rotation_matrix=top_down_rot(yaw).tolist(), margin_m=DYNAMIC_MARGIN_M)
+
+
+def _pitched_horizontal_rot(yaw_rad, beta_rad, invert_roll=False):
+    """Pair a horizontal grasp frame with the directed cylinder axis in that frame."""
+    if beta_rad == math.pi/2 and not invert_roll:
+        return top_down_rot(yaw_rad), np.array([1., 0., 0.])
+    d = np.array([math.cos(yaw_rad), math.sin(yaw_rad), 0.])
+    z = -math.cos(beta_rad)*d + [0., 0., math.sin(beta_rad)]
+    y = np.array([-d[1], d[0], 0.])
+    if invert_roll:
+        y = -y
+    rot = np.column_stack((np.cross(y, z), y, z))
+    axis = rot.T @ d
+    return rot, axis / np.linalg.norm(axis)
+
+
+def _orientations(horizontal, yaw, place_horizontal, place_yaw, allow_flip):
+    # None leaves upright approach yaw free. Each pair shares a rigid tool axis.
+    if horizontal and place_horizontal:
+        for degrees, invert in ((90, False), (55, True), (50, True), (60, True),
+                                (45, True), (55, False), (45, False)):
+            beta = math.radians(degrees)
+            grasp, axis = _pitched_horizontal_rot(yaw, beta, invert)
+            drop, _ = _pitched_horizontal_rot(place_yaw, beta, invert)
+            yield grasp, drop, axis.tolist()
+    else:
+        axis = [1., 0., 0.]
+        grasp = top_down_rot(yaw) if horizontal else None
+        drop = top_down_rot(place_yaw) if place_horizontal else None
+        yield grasp, drop, axis
+        if horizontal and allow_flip:
+            yield top_down_rot(yaw + math.pi), None, axis
+
+
+def _bounds(horizontal, yaw, r, length):
+    if not horizontal:
+        return [r, length]
+    c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+    return [c*length/2+s*r, s*length/2+c*r, r]
 
 
 class _Stop(Exception):
@@ -105,10 +166,10 @@ class _Search:
                     break
         return fallback
 
-    def endpoint(self, center, phase, horizontal=False, yaw=0.):
+    def endpoint(self, center, phase, fixed_rot):
         picking = phase == "pick"
-        if horizontal:
-            rotations = [top_down_rot(yaw), top_down_rot(yaw + math.pi)]
+        if fixed_rot is not None:
+            rotations = [fixed_rot]
         else:
             angles = [0., *(sign*a for a in (.15, .30, .45, .65, .85, 1.05) for sign in (-1, 1))]
             radial = math.atan2(center[1] - .16758*self.sign, center[0])
@@ -121,17 +182,17 @@ class _Search:
                     continue
                 reachable = True
                 away = self.ik(center + .085*rot[:, 2], rot, q)
-                lift = self.ik(center + [0, 0, .045], rot, q)
-                if picking:
-                    if self.edge(away, q, phase) and self.edge(q, lift, "carry"):
+                if not (self.edge(away, q, phase) if picking else self.edge(q, away, phase)):
+                    continue
+                heights = (.045, .026) if fixed_rot is not None else (.045,)
+                if not picking:
+                    heights += (.010,)
+                for dz in heights:
+                    lift = self.ik(center + [0, 0, dz], rot, q)
+                    if picking and self.edge(q, lift, "carry"):
                         return away, q, lift
-                elif self.edge(q, away, phase):
-                    if not self.edge(lift, q, "carry"):
-                        # A roof can obstruct the usual above-drop approach.
-                        lift = self.ik(center + [0, 0, .01], rot, q)
-                        if not self.edge(lift, q, "carry"):
-                            continue
-                    return lift, q, away
+                    if not picking and self.edge(lift, q, "carry"):
+                        return lift, q, away
         raise _Stop("blocked_by" if reachable and self.pair else "unreachable_for_arm")
 
     def rrt(self, start, goal, phase):
@@ -216,9 +277,9 @@ class _Search:
             path = path[j:]
         return short
 
-    def build(self, pick, place, horizontal, yaw):
-        pre, grasp, lift = self.endpoint(pick, "pick", horizontal, yaw)
-        hover, drop, retreat = self.endpoint(place, "place")
+    def build(self, pick, place, pick_rot, place_rot):
+        pre, grasp, lift = self.endpoint(pick, "pick", pick_rot)
+        hover, drop, retreat = self.endpoint(place, "place", place_rot)
         home = self.home[self.sl]
         steps = []
         clearance = math.inf
@@ -255,7 +316,7 @@ class _Search:
 
 def plan_pick_and_place(model: LocalCollisionModel, q_start, *, pick: dict, place: dict, obstacles=(),
                         arm: str = "auto", seed: int = 42, timeout_s: float = 4.0) -> dict:
-    """Plan a single cylindrical pickup and upright release; do not change the scene."""
+    """Plan a cylinder transfer without changing the scene."""
     start = time.monotonic()
     home = np.asarray(q_start)
     if (home.shape != (16,) or home.dtype.kind not in "iuf" or not np.isfinite(home).all()
@@ -267,43 +328,51 @@ def plan_pick_and_place(model: LocalCollisionModel, q_start, *, pick: dict, plac
     source, dest = _xyz(pick), _xyz(place)
     horizontal, r, length, yaw = _dims(pick)
     gap = place.get("release_clearance_m", .030)
+    place_horizontal = place.get("orientation") == "horizontal"
+    place_yaw = place.get("yaw_rad", pick.get("yaw_rad", 0.)) if place_horizontal else 0.
     if (type(gap) not in (float, int) or not 0 < gap <= .10 or not .010 < r <= .038
-            or place.get("orientation", "upright") != "upright"):
+            or place.get("orientation", "upright") not in ("upright", "horizontal")
+            or type(place_yaw) not in (float, int) or not math.isfinite(place_yaw)):
         raise ValueError("Unsupported gripper or release geometry")
     boxes = tuple(_obstacle(o, i) for i, o in enumerate(obstacles))
     name = str(pick.get("id", "payload"))
     if not name.strip():
         raise ValueError("Missing payload name")
-    blocker = model.release_blocker(dest, r, length, gap, boxes)
+    blocker = (_horizontal_release_blocker(model, dest, r, length, place_yaw, gap, boxes)
+               if place_horizontal else model.release_blocker(dest, r, length, gap, boxes))
     if blocker is not None:
         return dict(ok=False, reason="blocked_by", blocked_by=[name, blocker], arm_errors={},
                     planning_ms=round((time.monotonic()-start)*1000, 1))
-    contact = dict(name=name, center=source.tolist(), half_extents_or_radius_height=[r, length],
+    contact = dict(name=name, center=source.tolist(),
+                   half_extents_or_radius_height=_bounds(horizontal, yaw, r, length),
                    approach_speed_scale=.35, max_gripper_force=40)
-    placed = dict(contact, center=dest.tolist())
-    if horizontal:
-        c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
-        contact["half_extents_or_radius_height"] = [c*length/2+s*r, s*length/2+c*r, r]
+    placed = dict(contact, center=dest.tolist(),
+                  half_extents_or_radius_height=_bounds(place_horizontal, place_yaw, r, length))
     arms = ["left", "right"] if source[1]+dest[1] >= 0 else ["right", "left"]
     errors, pair = {}, []
     rng = np.random.default_rng(seed)
     for side in arms if arm == "auto" else [arm]:
-        held = dict(arm=side, shape="cylinder", offset_in_tcp=[0., 0., -.041],
-                    axis_in_tcp=[1., 0., 0.], half_length=length/2, radius=r)
-        overlays = {"pick": dict(contactable=[contact]), "place": dict(contactable=[placed]),
-                    "carry": dict(holding=held)}
-        # Leave a fallback budget if the preferred arm gets trapped.
         deadline = start + timeout_s*(.80 if arm == "auto" and not errors else 1.)
-        planner = _Search(model, home.astype(float), side, overlays, boxes, rng, deadline)
-        try:
-            steps, clearance = planner.build(source + [0, 0, .00035], dest + [0, 0, gap], horizontal, yaw)
-        except _Stop as exc:
-            errors[side] = str(exc)
-            pair = pair or planner.pair
-            continue
-        return dict(ok=True, arm=side, pick=pick, place=place, contactable_pick=contact,
-                    contactable_place=placed, held_object=held, steps=steps, min_clearance_m=clearance,
-                    planning_ms=round((time.monotonic()-start)*1000, 1))
+        for pick_rot, place_rot, axis in _orientations(horizontal, yaw, place_horizontal, place_yaw,
+                                                       pick.get("allow_flip") is True):
+            held = dict(arm=side, shape="cylinder", offset_in_tcp=[0., 0., -.041],
+                        axis_in_tcp=axis, half_length=length/2, radius=r)
+            overlays = {"pick": dict(contactable=[contact]), "place": dict(contactable=[placed]),
+                        "carry": dict(holding=held)}
+            # Different axes invalidate the motion cache, never the deadline.
+            planner = _Search(model, home.astype(float), side, overlays, boxes, rng, deadline)
+            try:
+                steps, clearance = planner.build(source + [0, 0, .00035], dest + [0, 0, gap], pick_rot, place_rot)
+            except _Stop as exc:
+                if errors.get(side) != "blocked_by":
+                    errors[side] = str(exc)
+                pair = pair or planner.pair
+                if time.monotonic() >= deadline:
+                    break
+                continue
+            return dict(ok=True, arm=side, pick=pick, place=place, contactable_pick=contact,
+                        contactable_place=placed, held_object=held, steps=steps, min_clearance_m=clearance,
+                        planning_ms=round((time.monotonic()-start)*1000, 1))
     reason = "blocked_by" if "blocked_by" in errors.values() else next(iter(errors.values()))
     return dict(ok=False, reason=reason, blocked_by=pair, arm_errors=errors,
                 planning_ms=round((time.monotonic()-start)*1000, 1))

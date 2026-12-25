@@ -319,8 +319,71 @@ def test_general_transfer_sweeps(two_levels, source, dest, flat, neighbor):
         np.testing.assert_allclose(tcp[:3, 3] - .041*tcp[:3, 2], point, atol=.001)
     assert abs(grasp[2, 0]) == pytest.approx(0. if flat else 1., abs=.005)
     if flat:
-        assert abs(grasp[:2, 0] @ [np.cos(2.2), np.sin(2.2)]) > .999
+        assert grasp[:2, 0] @ [np.cos(2.2), np.sin(2.2)] > .999
     assert release[2, 0] == pytest.approx(1., abs=.005)
+
+
+@pytest.mark.parametrize("stand_up", [False, True], ids=["inverted-pull", "cap-up"])
+def test_directed_horizontal_transfer(two_levels, stand_up):
+    # Match the measured support height without depending on a recorded scene.
+    model = LocalCollisionModel([
+        dict(name="desk", center=[.5, 0., -.46], half_extents=[.26, .55, .02], margin_m=.015),
+        two_levels.static_obstacles[1],
+    ])
+    under, clear = [.6057, .0498, -.4093], [.430, .080, -.4093]
+    source, yaw = (clear, -1.5708) if stand_up else (under, -.5469)
+    pick = dict(_item(source, flat=True), yaw_rad=yaw, radius_m=.0307, length_m=.168,
+                height_m=.0614, support_z_m=-.44)
+    place = (dict(center_m=[.580, .160, -.356]) if stand_up else
+             dict(center_m=clear, orientation="horizontal", yaw_rad=-1.5708))
+    plan = plan_pick_and_place(model, _Q_HOME, pick=pick, place=place)
+    assert plan["ok"] and plan["min_clearance_m"] > 0, plan
+    held = plan["held_object"]
+    axis = held["axis_in_tcp"]
+    assert np.linalg.norm(axis) == pytest.approx(1., abs=1e-8)
+    if stand_up:
+        assert axis == pytest.approx([1., 0., 0.])
+    else:
+        assert axis[0] < 0 and axis[2] < -.4  # Inverted roll and a nonvertical approach.
+        assert plan["contactable_place"]["half_extents_or_radius_height"] == pytest.approx(
+            [.0307, .084, .0307], abs=1e-6)
+    for step in plan["steps"]:
+        stage, rows = step["action"], step["q_waypoints"]
+        if stage == "carry":
+            overlay = {"holding": held}
+            release = model.fk(rows[-1])[plan["arm"] + "_tcp"]
+        else:
+            key = "contactable_place" if stage == "retreat" else "contactable_pick"
+            overlay = {"contactable": [plan[key]]}
+        if stage == "grasp":
+            grasp = model.fk(rows[-1])[plan["arm"] + "_tcp"]
+        for path in (rows, [rows[0], *step["via_waypoints"]]):
+            assert model.check_trajectory(path, **overlay).safe
+    # A flipped cylinder is geometrically identical, but its cap points down.
+    assert (grasp[:3, :3] @ axis) @ [np.cos(yaw), np.sin(yaw), 0.] > .999
+    assert (release[:3, :3] @ axis) @ ([0., 0., 1.] if stand_up else [0., -1., 0.]) > .999
+    for tcp, point in [(grasp, source), (release, np.add(place["center_m"], [0., 0., .030]))]:
+        np.testing.assert_allclose(tcp[:3, 3] + tcp[:3, :3] @ held["offset_in_tcp"], point, atol=.001)
+
+
+def test_horizontal_to_upright_requires_explicit_flip(two_levels):
+    # With this end directed the other way, the left arm can only reach a reversed grasp.
+    pick = dict(_item([.430, .080, -.4093], flat=True), yaw_rad=np.pi-1.5708, radius_m=.0307, length_m=.168)
+    place = dict(center_m=[.580, .160, -.356])
+    assert not plan_pick_and_place(two_levels, _Q_HOME, arm="left", pick=pick, place=place)["ok"]
+    flipped = plan_pick_and_place(two_levels, _Q_HOME, arm="left", pick=dict(pick, allow_flip=True), place=place)
+    assert flipped["ok"], flipped
+
+
+def test_horizontal_drop_checks_swept_volume(two_levels):
+    dest = [.430, .080, -.4193]
+    # The pin clears the 5 mm buffer at both endpoints but not halfway down.
+    pin = dict(id="pin", center_m=[.4662, .08, -.4043], radius_m=.001, height_m=.002)
+    plan = plan_pick_and_place(two_levels, _Q_HOME, pick=dict(_item([.6057, .0498, -.4193], flat=True),
+                               yaw_rad=-.5469, radius_m=.0307, length_m=.168),
+                               place=dict(center_m=dest, orientation="horizontal", yaw_rad=-np.pi/2),
+                               obstacles=[pin])
+    assert not plan["ok"] and "pin" in plan["blocked_by"]
 
 
 # Online boundary: real executor and router, fake MCP admission and ACP receipts.
@@ -350,6 +413,31 @@ def _execution_plan(arm="right", radius=.031, horizontal=False):
                 offset_in_tcp=[0., 0., -.041], axis_in_tcp=[1., 0., 0.])
     return dict(ok=True, arm=arm, pick=pick, place=place, contactable_pick=source,
                 contactable_place=dest, held_object=held, steps=steps, min_clearance_m=.02, planning_ms=1.)
+
+
+@pytest.mark.parametrize("fault", [None, "axis", "bounds"])
+async def test_general_pitched_horizontal_release(fault):
+    d, plan = Driver(), _execution_plan(horizontal=True)
+    d.arm = plan["arm"]
+    plan["place"].update(orientation="horizontal", yaw_rad=-np.pi/2)
+    # Within the executor tolerance but outside the Driver tolerance until normalized.
+    plan["held_object"]["axis_in_tcp"] = [-.8 * 1.0000005, 0., -.6 * 1.0000005]
+    dest = plan["contactable_place"]
+    dest["half_extents_or_radius_height"] = [.031, .09, .031]
+    if fault:
+        if fault == "axis":
+            plan["held_object"]["axis_in_tcp"][2] = -.5
+        else:
+            dest["half_extents_or_radius_height"] = [.09, .031, .031]
+        with pytest.raises(RuntimeError):
+            await d.motion.execute_general(plan, dry_run=False, telemetry=d.telemetry)
+        assert not d.motors and not d.checks
+        return
+    await d.motion.execute_general(plan, dry_run=False, telemetry=d.telemetry)
+    assert d.telemetry["gripper_trajectory"]["released_at_end"] and d.q == HOME
+    sent = next(c["holding"] for c in d.checks if c.get("holding"))
+    assert sent["axis_in_tcp"] == pytest.approx([-.8, 0., -.6], rel=0., abs=1e-12)
+    assert any(c.get("objects") == [dest] for c in d.checks)
 
 
 async def test_general_preflight_only_checks_each_dense_path_and_movej_chord():

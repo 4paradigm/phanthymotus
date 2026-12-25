@@ -499,28 +499,33 @@ class FrontdeskMotion:
         _require(all(isinstance(o, dict) for o in (pick, place, source, dest, held)),
                  "missing general payload")
         orientation = pick.get("orientation", "upright")
-        _require(orientation in ("upright", "horizontal") and place.get("orientation", "upright") == "upright",
+        _require(orientation in ("upright", "horizontal")
+                 and place.get("orientation", "upright") in ("upright", "horizontal"),
                  "invalid object orientation")
         horizontal = orientation == "horizontal"
         r = pick.get("radius_m")
         length = pick.get("length_m" if horizontal else "height_m")
         _require(_number(r) and 20 < 2000 * r <= OPEN_MM and _number(length) and length > 0,
                  "unsupported jaw or object dimensions")
+        axis = _vector(held.get("axis_in_tcp"), 3)
+        norm = math.hypot(*axis)
         _require(held.get("arm") == plan["arm"] and held.get("shape") == "cylinder"
                  and held.get("radius") == r and held.get("half_length") == length/2
-                 and _vector(held.get("axis_in_tcp"), 3) == [1., 0., 0.]
+                 and 1. - 1e-6 <= norm <= 1. + 1e-6
                  and _vector(held.get("offset_in_tcp"), 3) == [0., 0., -.041],
                  "inconsistent held object")
-        bounds = [r, length]
-        if horizontal:
-            yaw = pick.get("yaw_rad")
-            _require(_number(yaw), "invalid horizontal yaw")
-            c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
-            bounds = [c*length/2 + s*r, s*length/2 + c*r, r]
+        # Driver requires a tighter 1e-8 unit tolerance, including for pitched grasps.
+        held = {**held, "axis_in_tcp": [v/norm for v in axis]}
         name = source.get("name")
         _require(isinstance(name, str) and name.strip() and name == dest.get("name"),
                  "inconsistent contact name")
-        for obj, pose, shape in ((source, pick, bounds), (dest, place, [r, length])):
+        for obj, pose, default_yaw in ((source, pick, None), (dest, place, pick.get("yaw_rad", 0.))):
+            shape = [r, length]
+            if pose.get("orientation", "upright") == "horizontal":
+                yaw = pose.get("yaw_rad", default_yaw)
+                _require(_number(yaw), "invalid horizontal yaw")
+                c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+                shape = [c*length/2 + s*r, s*length/2 + c*r, r]
             scale = obj.setdefault("approach_speed_scale", .35)
             force = obj.setdefault("max_gripper_force", 40)
             dims = _vector(obj.get("half_extents_or_radius_height"), len(shape))
