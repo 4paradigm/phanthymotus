@@ -127,6 +127,18 @@ class MotionEngine:
         target_part = str(part or "all").strip()
         prev_id = None
         with self._lock:
+            if target_part != "all" and self._mode == "trajectory":
+                return {
+                    "ok": False,
+                    "stopped": False,
+                    "error_code": "partial_trajectory_stop_unsupported",
+                    "error": (
+                        f"cannot stop single part {target_part!r} while a discrete trajectory is active; "
+                        "use part='all' to halt the trajectory (per-part stop is supported for control/eef streams)"
+                    ),
+                    "part": target_part,
+                    "global_estop": False,
+                }
             if target_part != "all" and self._mode == "stream" and self._stream_tasks:
                 remaining = [t for t in self._stream_tasks if t.part != target_part]
                 self._stream_tasks = remaining
@@ -149,10 +161,7 @@ class MotionEngine:
             self._stopped_latch = True
         if prev_id:
             self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "scope": "all", "requested_part": target_part}))
-        out: dict[str, Any] = {"ok": True, "stopped": True, "part": "all", "scope": "all", "global_estop": False}
-        if target_part != "all":
-            out["requested_part"] = target_part
-        return out
+        return {"ok": True, "stopped": True, "part": "all", "scope": "all", "global_estop": False}
 
     # ── Multi-part control/eef ingestion ─────────────────────────────────────
 

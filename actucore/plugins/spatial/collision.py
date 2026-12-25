@@ -38,7 +38,6 @@ class Capsule:
     p1_local: np.ndarray
     p2_local: np.ndarray
     radius: float
-    is_synthetic: bool = False
 
 
 @dataclass(frozen=True)
@@ -252,12 +251,11 @@ class CollisionChecker:
                             u_dir * inset,
                             cj.origin_xyz - u_dir * inset,
                             r_seg,
-                            is_synthetic=True,
                         )
                     )
                     added = True
             if not added and (lname in tip_links or mass > 0.05):
-                caps.append(Capsule(lname, np.zeros(3, dtype=float), np.zeros(3, dtype=float), 0.025, is_synthetic=True))
+                caps.append(Capsule(lname, np.zeros(3, dtype=float), np.zeros(3, dtype=float), 0.025))
         return caps
 
     def _build_excluded_pairs(self) -> set[tuple[str, str]]:

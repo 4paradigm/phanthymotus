@@ -32,9 +32,9 @@ from .stream import (
 log = logging.getLogger(__name__)
 
 _HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
-# Safety guards (self_collision_check, workspace_z_min_m) are deploy-YAML-only and
-# cannot be disabled via the LLM-callable config action.
-_RESTART_CONFIG_KEYS = frozenset(("collision_margin_m", "urdf_topic"))
+# Safety guards (self_collision_check, workspace_z_min_m, collision_margin_m) are
+# deploy-YAML-only and cannot be loosened via the LLM-callable config action.
+_RESTART_CONFIG_KEYS = frozenset(("urdf_topic",))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 
 
@@ -106,6 +106,8 @@ class SpatialActionSequencePlugin:
         self._downstream_descriptor: dict[str, Any] = {}
         self._urdf_xml: str = ""
         self._urdf_event = threading.Event()
+        self._urdf_load_timeout_s: float = 15.0
+        self._start_gen: int = 0
         self._stream_event_log_count: int = 0
 
     # ── Schema & Discovery ───────────────────────────────────────────────────
@@ -130,7 +132,13 @@ class SpatialActionSequencePlugin:
 
     # ── Model initialization (also callable directly in offline tests) ───────
 
-    def load_model(self, urdf_xml: str, descriptor: dict[str, Any]) -> None:
+    def load_model(
+        self,
+        urdf_xml: str,
+        descriptor: dict[str, Any],
+        *,
+        expected_gen: int | None = None,
+    ) -> None:
         desc = descriptor if isinstance(descriptor, dict) else {}
         dof = int(desc.get("dof") or len(desc.get("joint_names") or ()))
         caps = {
@@ -229,9 +237,9 @@ class SpatialActionSequencePlugin:
         for pname, spec in tree.parts.items():
             if spec.cost_tier == 1 and spec.tip_link in fk_z0:
                 dyn_frames[pname] = fk_z0[spec.tip_link]
-        self._frames.set_dynamic_frames(dyn_frames)
-
         with self._lock:
+            if expected_gen is not None and self._start_gen != expected_gen:
+                return
             self._urdf_xml = urdf_xml
             self._downstream_descriptor = dict(descriptor or {})
             self._tree = tree
@@ -246,6 +254,7 @@ class SpatialActionSequencePlugin:
             self._eff_self_collision_check = self._self_collision_check
             self._eff_collision_margin_m = self._collision_margin_m
             self._eff_urdf_topic_override = self._urdf_topic_override
+            self._frames.set_dynamic_frames(dyn_frames)
 
     def update_joint_state(
         self,
@@ -454,18 +463,10 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_m must be a number, not bool"}
                 v = float(raw_v)
-                # Bounded ceiling: 0.08 m (80 mm) for prismatic axes
-                if not math.isfinite(v) or v <= 0.0 or v > 0.08:
-                    return {"ok": False, "error": "following_error_m must be in (0, 0.08]"}
+                # Ceiling equals DEFAULT_FOLLOWING_ERROR_M (0.05 m); LLM config may tighten but never loosen.
+                if not math.isfinite(v) or v <= 0.0 or v > DEFAULT_FOLLOWING_ERROR_M:
+                    return {"ok": False, "error": f"following_error_m must be in (0, {DEFAULT_FOLLOWING_ERROR_M}]"}
                 parsed_hot["following_error_m"] = v
-            if "collision_margin_m" in args:
-                raw_m = args["collision_margin_m"]
-                if isinstance(raw_m, bool):
-                    return {"ok": False, "error": "collision_margin_m must be a number, not bool"}
-                v = float(raw_m)
-                if not math.isfinite(v) or v < 0.005 or v > 0.5:
-                    return {"ok": False, "error": "collision_margin_m must be in [0.005, 0.5]"}
-                parsed_restart["collision_margin_m"] = v
             if "urdf_topic" in args:
                 t = str(args["urdf_topic"] or "").strip()
                 if t and not _is_abs_topic(t):
@@ -486,9 +487,6 @@ class SpatialActionSequencePlugin:
                 else:
                     eff_attr = "_eff_urdf_topic_override" if k == "urdf_topic" else f"_eff_{k}"
                     setattr(self, eff_attr, v)
-                    if k == "collision_margin_m" and self._collision is not None:
-                        self._collision.margin_m = max(0.0, float(v))
-                        self._collision.rebuild_from_nominal()
             if self._engine is not None:
                 self._engine.configure(
                     following_error_rad=self._following_error_rad,
@@ -623,9 +621,12 @@ class SpatialActionSequencePlugin:
 
         # ROS 2 wiring when running inside live ActuCore runtime
         if self._executor is not None:
-            self._start_ros(skeleton_topic, eef_topic, descriptor)
+            with self._lock:
+                self._start_gen += 1
+                gen = self._start_gen
+            self._start_ros(skeleton_topic, eef_topic, descriptor, gen)
             if self._tree is None and (self._urdf_topic_override or descriptor.get("urdf_topic")):
-                self._urdf_event.wait(timeout=3.0)
+                self._urdf_event.wait(timeout=self._urdf_load_timeout_s)
             if self._tree is None:
                 self._handle_stop()
                 return {
@@ -652,6 +653,7 @@ class SpatialActionSequencePlugin:
     def _handle_stop(self) -> dict:
         # Detach worker and ROS handles under lock, join/destroy outside lock!
         with self._lock:
+            self._start_gen += 1
             self._running = False
             self._bound_skeleton_topic = ""
             self._bound_eef_topic = ""
@@ -1029,7 +1031,7 @@ class SpatialActionSequencePlugin:
             if self._skeleton_err_count == 1 or self._skeleton_err_count % 50 == 0:
                 log.warning("dropping malformed sensor/skeleton message (%d): %s", self._skeleton_err_count, exc)
 
-    def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict) -> None:
+    def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict, gen: int) -> None:
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -1066,9 +1068,13 @@ class SpatialActionSequencePlugin:
 
                 def _load_async(xml_text: str) -> None:
                     try:
-                        if self._tree is None:
-                            self.load_model(xml_text, descriptor)
-                            self._urdf_event.set()
+                        with self._lock:
+                            if self._start_gen != gen or self._tree is not None:
+                                return
+                        self.load_model(xml_text, descriptor, expected_gen=gen)
+                        with self._lock:
+                            if self._start_gen == gen and self._tree is not None:
+                                self._urdf_event.set()
                     except Exception as exc:
                         log.warning("failed to load URDF from %s: %s", urdf_topic, exc)
 

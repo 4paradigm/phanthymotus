@@ -522,12 +522,13 @@ def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
 def test_restart_config_validation_and_movej_torso_tilt_guard():
     plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
-    # Invalid boolean rejected
-    bad_cfg = plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": "maybe"})
-    assert bad_cfg["ok"] is False
-    # Valid restart-scoped change while running does not falsely mutate info() effective value
-    ok_cfg = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.05})
-    assert ok_cfg["ok"] is True and "collision_margin_m" in ok_cfg["restart_required"]
+    # Deploy-YAML-only safety guards rejected via LLM config
+    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.08})["ok"] is False
+    # Valid restart-scoped change (urdf_topic) while running reports restart_required
+    ok_cfg = plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "/robot/urdf_alt"})
+    assert ok_cfg["ok"] is True and "urdf_topic" in ok_cfg["restart_required"]
     assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.02
 
     # Single-joint movej that tilts torso past 45 deg (0.785 rad) is rejected fail-closed
@@ -570,14 +571,68 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
         "following_error_rad": 0.35,
     })
     assert too_loose["ok"] is False
-    # Runtime config cannot disable collision margin (floor is 0.005 m)
+    # Runtime config cannot loosen following_error_m above DEFAULT_FOLLOWING_ERROR_M (0.05)
+    too_loose_m = plugin.dispatch("action_sequence", {
+        "action": "config",
+        "following_error_m": 0.08,
+    })
+    assert too_loose_m["ok"] is False
+    # Runtime config cannot touch collision_margin_m (deploy-YAML-only)
     zero_margin = plugin.dispatch("action_sequence", {
         "action": "config",
-        "collision_margin_m": 0.0,
+        "collision_margin_m": 0.005,
     })
     assert zero_margin["ok"] is False
     # MotionEngine default matches single source of truth
     assert MotionEngine.__init__.__kwdefaults__["following_error_rad"] == DEFAULT_FOLLOWING_ERROR_RAD
+
+
+def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
+    # 1. Targeted stop_motion(part='head') during an active trajectory fails closed
+    plugin = _make_loaded_plugin()
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    res = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.08},
+    })
+    assert res["ok"] is True
+    bad_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "head"})
+    assert bad_stop["ok"] is False
+    assert bad_stop["error_code"] == "partial_trajectory_stop_unsupported"
+    assert plugin._engine._mode == "trajectory"
+    # Full stop_motion(part='all') halts the trajectory cleanly
+    ok_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
+    assert ok_stop["ok"] is True
+    assert plugin._engine._mode == "idle"
+
+    # 2. Start timing out waiting on URDF returns model_not_ready and fences any late async load_model
+    class _FakeExecutor:
+        def add_node(self, node):
+            pass
+        def remove_node(self, node):
+            pass
+
+    p2 = SpatialActionSequencePlugin({"enabled": True}, executor=_FakeExecutor())
+    p2._urdf_load_timeout_s = 0.05
+    captured_gen = {}
+
+    def _fake_start_ros(skeleton_topic, eef_topic, descriptor, gen):
+        captured_gen["gen"] = gen
+
+    p2._start_ros = _fake_start_ros
+    desc = dict(PRISMATIC_DESC, urdf_topic="/robot/urdf")
+    start_res = p2.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": desc,
+    })
+    assert start_res["ok"] is False
+    assert start_res["error_code"] == "model_not_ready"
+    assert p2._running is False
+    # Late async load_model with the stale start generation must NOT install into the stopped card
+    p2.load_model(PRISMATIC_DUAL_ARM_URDF, desc, expected_gen=captured_gen["gen"])
+    assert p2._tree is None
 
 
 def test_singularity_escape_straight_arm_and_inertia_prefers_arm():
@@ -951,10 +1006,11 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     )
     assert ok_empty is False and "requires" in reason_empty
 
-    # 8. stop_motion(part='left_arm') on discrete trajectory reports scope='all' accurately
+    # 8. stop_motion(part='left_arm') on discrete trajectory fails closed (use part='all' to halt)
     plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})
     stop_res = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "left_arm"})
-    assert stop_res["ok"] is True and stop_res["scope"] == "all" and stop_res["requested_part"] == "left_arm"
+    assert stop_res["ok"] is False and stop_res["error_code"] == "partial_trajectory_stop_unsupported"
+    assert plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})["ok"] is True
 
     # 9. stop_motion(part='right_arm') during control/eef stream latches against subsequent right_arm frames
     plugin._engine.clear_stop_latch()
@@ -1291,14 +1347,14 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     assert safe_arm_low is False
     assert any(c.link_a == "workspace_table" and c.link_b == "arm_link" for c in close_low)
 
-    # 8. Stopped config update of collision_margin_m updates live CollisionChecker.margin_m immediately,
+    # 8. collision_margin_m is deploy-YAML-only (rejected even when stopped),
     #    and start() with a changed descriptor invalidates the stale kinematic model (never drives stale joint order).
     p5 = _make_loaded_plugin()
     p5.dispatch("action_sequence", {"action": "stop"})
     cfg_m = p5.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.09})
-    assert cfg_m["ok"] is True and cfg_m["restart_required"] == []
-    assert p5._collision.margin_m == pytest.approx(0.09)
-    assert p5.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.09)
+    assert cfg_m["ok"] is False
+    assert p5._collision.margin_m == pytest.approx(0.02)
+    assert p5.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.02)
     swapped_desc = copy.deepcopy(PRISMATIC_DESC)
     swapped_desc["joint_names"] = list(reversed(swapped_desc["joint_names"]))
     p5.dispatch("action_sequence", {

@@ -161,12 +161,6 @@ class UrdfJoint:
     def is_movable(self) -> bool:
         return self.joint_type in ("revolute", "continuous", "prismatic") and self.mimic_joint is None
 
-    @property
-    def is_locked(self) -> bool:
-        if self.joint_type == "continuous":
-            return False
-        return self.upper <= self.lower + 1e-9
-
 
 @dataclass(frozen=True)
 class LinkInertial:

@@ -66,10 +66,6 @@ class PlannedTrajectory:
     loop_start_seg: int = 0
     meta: dict[str, Any] = field(default_factory=dict)
 
-    @property
-    def total_samples(self) -> int:
-        return sum(seg.waypoints.shape[0] for seg in self.segments)
-
 
 class PlanError(RuntimeError):
     """Structured fail-closed planning error with actionable diagnostics."""
