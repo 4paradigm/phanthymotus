@@ -16,6 +16,8 @@ V10 = runpy.run_path(str(GRASP / "v10/solver.py"))
 V11 = runpy.run_path(str(GRASP / "v11/solver.py"))
 V12 = runpy.run_path(str(GRASP / "v12/solver.py"))
 V13 = runpy.run_path(str(GRASP / "v13/solver.py"))
+V14 = runpy.run_path(str(GRASP / "v14/solver.py"))
+LOCATOR_V9 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v9/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -308,3 +310,25 @@ def test_v13_loaded_release_margin_after_episode_9f4d7ae3(slot):
             if solver is V13:
                 assert margin > .0079
         assert margin == pytest.approx(release - .026, abs=.00003)
+
+
+@pytest.mark.parametrize("x, extract", [(.4458, False), (.454, False), (.460, False), (.460001, True), (.465, True)])
+def test_v9_locator_and_v14_grasp_agree_after_episode_8776e980(x, extract):
+    phi = 2.6006
+    # Center the fitted red label and cap pair on the observed diagonal bottle.
+    axis = np.array([math.cos(phi), math.sin(phi)])
+    offsets = np.r_[np.linspace(-.038, -.008, 41), np.linspace(.070, .084, 15)]
+    xy = [x, .0163] + offsets[:, None]*axis
+    xyz = np.column_stack((xy, np.repeat([-.380, -.408], [41, 15])))
+    rgb = np.tile(np.array([190, 26, 35], dtype=np.uint8), (1, len(xyz), 1))
+    cloud = xyz, np.zeros(len(xyz), dtype=int), np.arange(len(xyz))
+    target, = LOCATOR_V9["_fallen_bottles"](rgb, cloud, -.440, -.185, .560, [])
+    assert target["target_pose"] == pytest.approx([x, .0163, -.409])
+    assert target["isolated"] and target["needs_extract"] is extract
+    data = fallen(x, .0163, target["bottle_yaw_rad"])
+    data.update(target_pose=target["target_pose"], upper_z_m=-.163, place_pose=[.665, .20, -.163+.089])
+    result = V14["solve"](data)
+    assert result["mode"] == ("extract" if extract else "transfer")
+    if not extract:
+        assert max(abs(q[5]) + abs(q[6]) for step in result["plan"]
+                   for q in step.get("q_waypoints", [])) <= 1.45
