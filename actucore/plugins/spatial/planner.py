@@ -31,6 +31,7 @@ from .kinematics import (
     shortest_angular_diff,
 )
 from .qp_solver import TaskTarget, WholeBodyQPSolver
+from .schema import MAX_SPEED_SCALE
 
 
 def _min_jerk(u: float) -> float:
@@ -218,8 +219,8 @@ class TrajectoryPlanner:
         robot glides continuously around the loop without stop-and-go pauses at segment seams.
         """
         if isinstance(speed, bool) or not math.isfinite(float(speed)):
-            raise PlanError("invalid_speed", "speed must be a finite number in [0.05, 0.8]")
-        speed = max(0.05, min(0.8, float(speed)))
+            raise PlanError("invalid_speed", f"speed must be a finite number in [0.05, {MAX_SPEED_SCALE}]")
+        speed = max(0.05, min(MAX_SPEED_SCALE, float(speed)))
         if len(q_knots) == 0:
             return np.zeros((0, self.tree.dof), dtype=float), 0.0
         if len(q_knots) == 1:

@@ -470,6 +470,9 @@ class SpatialActionSequencePlugin:
                 else:
                     eff_attr = "_eff_urdf_topic_override" if k == "urdf_topic" else f"_eff_{k}"
                     setattr(self, eff_attr, v)
+                    if k == "collision_margin_m" and self._collision is not None:
+                        self._collision.margin_m = max(0.0, float(v))
+                        self._collision.rebuild_from_nominal()
             if self._engine is not None:
                 self._engine.configure(
                     following_error_rad=self._following_error_rad,
@@ -573,9 +576,34 @@ class SpatialActionSequencePlugin:
                     "error_code": "control_interface_incompatible",
                     "error": "; ".join(problems),
                 }
+            # If the incoming descriptor differs from the loaded model's descriptor (e.g. canvas
+            # rewired to a different driver), drop the stale kinematic model so we never drive
+            # the new driver with stale joint order/limits.
+            if self._tree is not None and descriptor != self._downstream_descriptor:
+                with self._lock:
+                    self._tree = None
+                    self._collision = None
+                    self._solver = None
+                    self._planner = None
+                    self._engine = None
+                    self._urdf_xml = None
+                    self._downstream_descriptor = {}
+                    self._q_meas = None
+                    self._q_startup = None
+                    self._part_z_ranges = {}
+                self._urdf_event.clear()
         urdf_xml = str(args.get("urdf_xml") or "")
         if urdf_xml and descriptor:
             self.load_model(urdf_xml, descriptor)
+        elif self._tree is None and self._executor is None and isinstance(descriptor, dict) and descriptor:
+            # Offline/test start with a swapped descriptor and no URDF cannot rebuild a model.
+            if args.get("require_model", False):
+                return {
+                    "ok": False,
+                    "running": False,
+                    "error_code": "model_not_ready",
+                    "error": "downstream descriptor changed; reload URDF model before starting",
+                }
 
         # ROS 2 wiring when running inside live ActuCore runtime
         if self._executor is not None:
@@ -763,13 +791,13 @@ class SpatialActionSequencePlugin:
                 quat_xyzw=args.get("quat_xyzw"),
                 motion=str(args.get("motion") or "auto"),
                 speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
-                stop_on_contact=bool(args.get("stop_on_contact", False)),
+                stop_on_contact=args.get("stop_on_contact") is True,
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, KeyError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
 
-        if bool(args.get("dry_run", False)):
+        if args.get("dry_run") is True:
             return {
                 "ok": True,
                 "dry_run": True,
@@ -806,7 +834,7 @@ class SpatialActionSequencePlugin:
         except (PlanError, ValueError, KeyError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
 
-        if bool(args.get("dry_run", False)):
+        if args.get("dry_run") is True:
             return {
                 "ok": True,
                 "dry_run": True,
@@ -1075,7 +1103,7 @@ class SpatialActionSequencePlugin:
                 if not ok:
                     self._eef_reject_count += 1
                     if self._eef_reject_count == 1 or self._eef_reject_count % 50 == 0:
-                        log.warning("control/eef rejected (%d): %s", self._eef_reject_count, reason)
+                        log.warning("control/eef rejected (%d): %s", self._eef_reject_count, str(reason)[:200])
         except Exception as exc:
             self._eef_err_count += 1
             if self._eef_err_count == 1 or self._eef_err_count % 50 == 0:

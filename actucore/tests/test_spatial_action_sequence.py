@@ -1260,3 +1260,20 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     safe_arm_low, _, close_low = cc_floor.evaluate(fk_low)
     assert safe_arm_low is False
     assert any(c.link_a == "workspace_table" and c.link_b == "arm_link" for c in close_low)
+
+    # 8. Stopped config update of collision_margin_m updates live CollisionChecker.margin_m immediately,
+    #    and start() with a changed descriptor invalidates the stale kinematic model (never drives stale joint order).
+    p5 = _make_loaded_plugin()
+    p5.dispatch("action_sequence", {"action": "stop"})
+    cfg_m = p5.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.09})
+    assert cfg_m["ok"] is True and cfg_m["restart_required"] == []
+    assert p5._collision.margin_m == pytest.approx(0.09)
+    assert p5.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.09)
+    swapped_desc = copy.deepcopy(PRISMATIC_DESC)
+    swapped_desc["joint_names"] = list(reversed(swapped_desc["joint_names"]))
+    p5.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": swapped_desc,
+    })
+    assert p5._tree is None  # stale model invalidated so old joint order can never be driven

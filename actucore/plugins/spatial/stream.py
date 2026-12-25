@@ -30,6 +30,7 @@ from .frames import FrameRegistry
 from .kinematics import KinematicTree, quat_xyzw_to_matrix
 from .planner import PlannedTrajectory
 from .qp_solver import TaskTarget, WholeBodyQPSolver
+from .schema import MAX_SPEED_SCALE
 
 DEFAULT_FOLLOWING_ERROR_RAD = 0.35
 DEFAULT_FOLLOWING_ERROR_M = 0.05
@@ -514,7 +515,7 @@ class MotionEngine:
                     dt=dt,
                     q_obs=q_obs,
                     allow_shared_ancestors=False,
-                    speed_scale=0.8,
+                    speed_scale=MAX_SPEED_SCALE,
                 )
                 # Final safety check before emitting q_next (fail-closed hold if QP infeasible or unsafe;
                 # allow strictly non-worsening recovery if already inside collision margin)

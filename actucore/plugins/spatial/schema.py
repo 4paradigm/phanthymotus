@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Iterable
 
 ACP_COMPLETION_TIMEOUT_S = 120
+MAX_SPEED_SCALE = 0.8
 
 
 def build_tool_schema(
@@ -147,8 +148,8 @@ def build_tool_schema(
                     "type": "number",
                     "default": 0.5,
                     "minimum": 0.05,
-                    "maximum": 0.8,
-                    "description": "可选速度倍率（默认 0.5，范围 0.05~0.8，保证自由空间伺服滞后低于接触守护阈值）",
+                    "maximum": MAX_SPEED_SCALE,
+                    "description": f"可选速度倍率（默认 0.5，范围 0.05~{MAX_SPEED_SCALE}，保证自由空间伺服滞后低于接触守护阈值）",
                 },
                 "name": {
                     "type": "string",
