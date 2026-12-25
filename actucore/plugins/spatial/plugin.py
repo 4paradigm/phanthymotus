@@ -838,6 +838,7 @@ class SpatialActionSequencePlugin:
             "status": "accepted",
             "action_id": action_id,
             "duration_s": round(plan.duration_s, 3),
+            "expected_duration_s": round(plan.duration_s, 3),
             "recruited_shared_torso": plan.recruited_shared_torso,
             **plan.meta,
         }
@@ -873,6 +874,7 @@ class SpatialActionSequencePlugin:
             "status": "accepted",
             "action_id": action_id,
             "duration_s": round(plan.duration_s, 3),
+            "expected_duration_s": round(plan.duration_s, 3),
             "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
             "recruited_shared_torso": plan.recruited_shared_torso,
         }
@@ -908,23 +910,19 @@ class SpatialActionSequencePlugin:
                 "recruited_shared_torso": plan.recruited_shared_torso,
             }
 
-        total_expected_s = (
-            float("inf")
-            if plan.repeat == -1
-            else plan.duration_s * plan.repeat * (2.0 if plan.ping_pong else 1.0)
-        )
-        if plan.repeat == -1 or total_expected_s > (ACP_COMPLETION_TIMEOUT_S - 10.0):
-            # Infinite loop or duration exceeding x-completion timeout: omit action_id
-            # so Agent Core does not hold an ACP barrier and falsely time out an active loop.
+        if plan.repeat == -1:
+            # Infinite loop: x-completion.background in agent-core is tool-scoped (setting it
+            # would make move/movej non-blocking too), so omit action_id only for repeat=-1.
             engine.start_trajectory(None, plan, q_meas)
             return {
                 "ok": True,
-                "status": "looping" if plan.repeat == -1 else "running_background",
+                "status": "looping",
                 "segments": len(plan.segments),
                 "duration_s": round(plan.duration_s, 3),
                 "repeat": plan.repeat,
                 "ping_pong": plan.ping_pong,
             }
+        total_expected_s = plan.duration_s * plan.repeat * (2.0 if plan.ping_pong else 1.0)
         action_id = f"sas_exec_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {
@@ -933,6 +931,7 @@ class SpatialActionSequencePlugin:
             "action_id": action_id,
             "segments": len(plan.segments),
             "duration_s": round(plan.duration_s, 3),
+            "expected_duration_s": round(total_expected_s, 3),
             "repeat": plan.repeat,
             "ping_pong": plan.ping_pong,
         }
@@ -1106,15 +1105,13 @@ class SpatialActionSequencePlugin:
             return
         if not isinstance(payload, dict):
             return
-        if any(k in payload for k in ("tasks", "targets", "eef_pose", "values")):
-            self._on_eef_ros(msg, payload=payload)
-        elif (
+        if (
             isinstance(payload.get("joints"), (list, dict))
             or (isinstance(payload.get("names"), list) and isinstance(payload.get("positions"), list))
             or (isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list))
         ):
             self._on_skeleton_ros(msg, payload=payload)
-        elif "position" in payload:
+        elif any(k in payload for k in ("tasks", "targets", "eef_pose", "values", "position")):
             self._on_eef_ros(msg, payload=payload)
 
     def _on_eef_ros(self, msg, *, payload: dict | None = None) -> None:

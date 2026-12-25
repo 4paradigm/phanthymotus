@@ -139,11 +139,11 @@ class MotionEngine:
                     "part": target_part,
                     "global_estop": False,
                 }
-            if target_part != "all" and self._mode == "stream" and self._stream_tasks:
+            if target_part != "all":
                 remaining = [t for t in self._stream_tasks if t.part != target_part]
                 self._stream_tasks = remaining
                 self._stopped_parts.add(target_part)
-                if not remaining:
+                if self._mode == "stream" and not remaining:
                     self._mode = "idle"
                 return {
                     "ok": True,

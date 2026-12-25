@@ -665,6 +665,17 @@ def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
     ok_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
     assert ok_stop["ok"] is True
     assert plugin._engine._mode == "idle"
+    # Per-part stop_motion while idle does NOT set global _stopped_latch and reports requested part
+    plugin._engine.clear_stop_latch()
+    idle_part_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "right_arm"})
+    assert idle_part_stop["ok"] is True
+    assert idle_part_stop["part"] == "right_arm"
+    assert idle_part_stop["scope"] == "right_arm"
+    assert plugin._engine._stopped_latch is False
+    # Finite movej emits expected_duration_s for Agent Core _pending_timeout
+    mv_dur = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})
+    assert mv_dur["ok"] is True and mv_dur["expected_duration_s"] == mv_dur["duration_s"]
+    plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
 
     # 2. Start timing out waiting on URDF returns model_not_ready and fences any late async load_model
     class _FakeExecutor:
@@ -1322,7 +1333,7 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     p2._engine.step_tick(0.02, q_frozen, joint_obs_stamp_ms=now_ms)
     assert any(st == "blocked_by_contact" for _, st in events)
 
-    # 3. repeat=-1 and long duration (> ACP_COMPLETION_TIMEOUT_S - 10) omit action_id
+    # 3. repeat=-1 omits action_id; long finite sequences emit action_id + expected_duration_s
     p3 = _make_loaded_plugin()
     r_inf = p3.dispatch("action_sequence", {
         "action": "execute",
@@ -1334,7 +1345,7 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
         "action": "execute",
         "steps": [{"type": "wait", "duration_s": float(ACP_COMPLETION_TIMEOUT_S)}],
     })
-    assert r_long["ok"] is True and "action_id" not in r_long
+    assert r_long["ok"] is True and r_long.get("action_id") and r_long["expected_duration_s"] == pytest.approx(float(ACP_COMPLETION_TIMEOUT_S))
 
     # 4. Heavy 3-link revolute leg torso height move(torso, [null, null, z]) converges within 2 mm
     heavy_leg_urdf = """<?xml version="1.0"?>

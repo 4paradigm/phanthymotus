@@ -241,6 +241,14 @@ class TrajectoryPlanner:
                     com_radius_m=round(last_com_r, 4),
                     support_radius_m=round(float(self.tree.support_radius_m), 4),
                 )
+            if check_col and start_clear < self.collision.margin_m - 1e-4 and last_clear < self.collision.margin_m - 1e-4 and last_clear <= start_clear + 1e-4:
+                raise PlanError(
+                    "self_collision",
+                    f"planned path stays inside collision margin ({last_clear:.4f} m < {self.collision.margin_m:.4f} m) without recovering",
+                    clearance_m=round(float(last_clear), 4),
+                    margin_m=round(float(self.collision.margin_m), 4),
+                    hint="move away from the obstacle or use motion='avoid'",
+                )
         return min_clear
 
     def _time_sync_joint_path(
