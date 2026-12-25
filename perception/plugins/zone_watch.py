@@ -119,13 +119,15 @@ _MAX_SCALE = 1.5
 
 
 class ZoneTracker:
-    """One occupancy state for the zone. Targets are followed only to measure approach."""
+    """One occupancy state for the zone; with `approach`, each newcomer also fires once."""
 
     def __init__(self, **settings):
         self.config = _config(settings)
         self.state = "idle"
         self.since = self.last_hit = self.last_input = self.cooldown_until = 0.0
-        self.targets = []  # {"label", "x", "height", "low", "at"} per followed target
+        # Per followed target: label, x, height, low (smallest height), at (last seen),
+        # since / hit_at (first and last hit of this visit), told (covered by a dwell event).
+        self.targets = []
         self.hit_count = self.dwell_count = 0
         self.last_event = None
 
@@ -141,7 +143,7 @@ class ZoneTracker:
             return self.last_event
 
     def _follow(self, seen: list, now: float) -> list:
-        """Growth of each seen target over its own smallest height, None without a bbox."""
+        """The followed target behind each seen one, None without a bbox."""
         old = [t for t in self.targets if now <= t["at"] + self.config["release_s"]]
         pairs = []
         for i, (label, _, point, height) in enumerate(seen):
@@ -156,16 +158,29 @@ class ZoneTracker:
         for _, i, j in sorted(pairs):
             if i not in match and j not in match.values():
                 match[i] = j
-        growths, new = [], []
+        followed = []
         for i, (label, _, point, height) in enumerate(seen):
             if height is None:
-                growths.append(None)
+                followed.append(None)
                 continue
-            low = min(height, old[match[i]]["low"]) if i in match else height
-            new.append({"label": label, "x": point[0], "height": height, "low": low, "at": now})
-            growths.append(height / low - 1)
-        self.targets = new + [t for j, t in enumerate(old) if j not in match.values()]
-        return growths
+            t = old[match[i]] if i in match else {
+                "label": label, "low": height, "since": None, "hit_at": None, "told": False}
+            t.update(x=point[0], height=height, low=min(height, t["low"]), at=now)
+            followed.append(t)
+        self.targets = ([t for t in followed if t]
+                        + [t for j, t in enumerate(old) if j not in match.values()])
+        return followed
+
+    def _newcomers(self, ready: list, now: float) -> list:
+        """Ready targets no event has covered yet, for a zone that is already occupied."""
+        if not self.config["approach"]:
+            return []  # Only approach tells a newcomer from someone already standing there.
+        if now < self.cooldown_until:
+            for hit in ready:
+                hit[4]["told"] = True  # Came with, or right behind, whoever just fired.
+            return []
+        return [hit for hit in ready
+                if not hit[4]["told"] and now >= hit[4]["since"] + self.config["dwell_s"]]
 
     def tick(self, now: float) -> dict | None:
         if self.state != "idle" and now > self.last_input + self.config["release_s"]:
@@ -180,8 +195,13 @@ class ZoneTracker:
         seen = [hit for obj in frame["objects"]
                 if (hit := _match(obj, frame.get("image_size"), cfg))]
         # Follow targets before the min_height cut: approach starts while they are far away.
-        hits = [(*hit, growth) for hit, growth in zip(seen, self._follow(seen, now))
+        hits = [(*hit, target) for hit, target in zip(seen, self._follow(seen, now))
                 if hit[3] is None or hit[3] >= cfg["min_height"]]
+        for *_, target in hits:
+            if target:
+                if target["since"] is None or now >= target["hit_at"] + cfg["release_s"]:
+                    target.update(since=now, told=False)  # First hit, or back after leaving.
+                target["hit_at"] = now
         if (self.state != "idle" and (not hits or self.last_input > self.last_hit)
                 and now >= self.last_hit + cfg["release_s"]):
             event = self._clear("departed")
@@ -195,24 +215,33 @@ class ZoneTracker:
             self.state = "candidate"
             self.since = now
             return event  # Even many objects on the first frame are only one sighting.
-        ready = [hit for hit in hits
-                 if not cfg["approach"] or (hit[4] is not None and hit[4] >= cfg["approach"])]
-        if (self.state == "candidate" and ready and now >= self.since + cfg["dwell_s"]
-                and now >= self.cooldown_until):
-            self.state = "active"
-            self.cooldown_until = now + cfg["cooldown_s"]
-            label, score, point, height, growth = max(ready, key=lambda hit: hit[1])
-            self.dwell_count += 1
-            self.last_event = {
-                "event": "zone_dwell", "priority": cfg["wake_priority"], "log_type": True,
-                "zone": cfg["zone_name"], "label": label, "count": len(hits),
-                "dwell_s": round(now - self.since, 3), "confidence": score,
-                "position_norm": point, "timestamp": time.time(),
-            }
-            if height is not None:
-                self.last_event["height_norm"] = round(height, 3)
-                self.last_event["growth"] = round(growth, 3)
-            return self.last_event
+        ready = [hit for hit in hits if not cfg["approach"]
+                 or (hit[4] and hit[3] / hit[4]["low"] - 1 >= cfg["approach"])]
+        since = self.since
+        if self.state == "active":
+            ready = self._newcomers(ready, now)
+            since = ready and max(ready, key=lambda hit: hit[1])[4]["since"]
+        elif now < since + cfg["dwell_s"] or now < self.cooldown_until:
+            return event
+        if not ready:
+            return event
+        self.state = "active"
+        self.cooldown_until = now + cfg["cooldown_s"]
+        for hit in ready:
+            if hit[4]:
+                hit[4]["told"] = True
+        label, score, point, height, target = max(ready, key=lambda hit: hit[1])
+        self.dwell_count += 1
+        self.last_event = {
+            "event": "zone_dwell", "priority": cfg["wake_priority"], "log_type": True,
+            "zone": cfg["zone_name"], "label": label, "count": len(hits),
+            "dwell_s": round(now - since, 3), "confidence": score,
+            "position_norm": point, "timestamp": time.time(),
+        }
+        if height is not None:
+            self.last_event["height_norm"] = round(height, 3)
+            self.last_event["growth"] = round(height / target["low"] - 1, 3)
+        return self.last_event
 
 
 def _output(topic: str) -> str:

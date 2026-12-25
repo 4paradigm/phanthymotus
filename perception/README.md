@@ -3481,18 +3481,21 @@ downstream, so the level has to be visible from outside.
   记录。相邻两次命中的横向位移不超过 0.2（画面宽）、框高相差不超过 1.5 倍才算同一个目标
   （经验值，未单独标定），不同的人不会互相算作增长；框高不受转头影响，机器人头部
   摆动时也不会误判，而 ROI 的边界会随之漂移，要留余量。
+  设了 `approach` 后按人触发：区域里还有人站着时，新走近的人会再触发一次；同一个人触发后，
+  离开区域满 `release_s` 秒再走近才会重新触发。不设时分不出谁是新来的，区域清空前只触发一次。
 - `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
   `image_size`，否则不计命中。
 - `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
   不识别身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
   `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
-  从触发时算起，取值 0–600 秒，设 0 可关闭冷却。
+  从触发时算起，取值 0–600 秒，设 0 可关闭冷却。区域里一直有人时，冷却期间走近的人算同一批，
+  不再补触发。
 
 只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
 
 - `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
   `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
-  `dwell_s` 是实际驻留时间，`position_norm` 是判断用的点（[0,1]，左上角为原点）。
+  `dwell_s` 是实际驻留时间（区域里原本有人时，按新走近的人自己的时间算），`position_norm` 是判断用的点（[0,1]，左上角为原点）。
   有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
 - `zone_cleared`：`priority: 0`，不唤醒主 Agent，但仍会进 agent-core 的后台事件处理。`held_s` 从首次到最后一次命中，
   `reason` 为 `departed`（离开）或 `input_timeout`（断流）。

@@ -185,6 +185,62 @@ def test_camera_pan_does_not_look_like_approach():
         assert tracker.update(_person((x, y, x + 100, y + 280)), i * 0.5) is None
 
 
+def _crowd(*people):
+    """One frame of people given as (centre x, height) in thousandths of the picture."""
+    boxes = [[x - 40, 1000 - h, x + 40, 1000] for x, h in people]
+    return {"objects": [{**PERSON, "bbox": box} for box in boxes], "image_size": [1000, 1000]}
+
+
+def _walk(tracker, frames, start=0.0):
+    """Feed frames 0.5 s apart; return the time and position of each dwell event."""
+    events = [(start + i * 0.5, tracker.update(_crowd(*people), start + i * 0.5))
+              for i, people in enumerate(frames)]
+    return [(now, e["position_norm"][0]) for now, e in events if e and e["event"] == "zone_dwell"]
+
+
+def _approach_tracker(**settings):
+    return ZoneTracker(**{"anchor": "bottom", "min_height": 0.35, "approach": 0.4,
+                          "dwell_s": 0.4, "release_s": 2, "cooldown_s": 5, **settings})
+
+
+STAYS = (700, 600)  # Already greeted, still standing at the desk.
+COMING = [(200, h) for h in (300, 360, 430, 500, 600)]
+
+
+def test_newcomer_fires_while_someone_else_is_still_standing_there():
+    tracker = _approach_tracker()
+    assert _walk(tracker, [[(700, h)] for h in (300, 400, 500, 600)]) == [(1.0, 0.7)]
+    assert _walk(tracker, [[STAYS]] * 12, 2) == []  # Standing on is no reason to fire again.
+    assert _walk(tracker, [[STAYS, p] for p in COMING], 8) == [(9.0, 0.2)]
+    assert tracker.last_event["count"] == 2 and tracker.last_event["dwell_s"] == 0.5
+    assert _walk(tracker, [[STAYS, COMING[-1]]] * 20, 10.5) == []
+    assert tracker.dwell_count == 2
+
+
+def test_people_arriving_together_share_one_event():
+    tracker = _approach_tracker()
+    together = [[(700, h), (200, h - 80)] for h in (300, 400, 500, 600, 700)]
+    assert len(_walk(tracker, together)) == 1
+    # The slower one got close during the cooldown: not fired late, long after it stopped.
+    assert _walk(tracker, [together[-1]] * 20, 2.5) == []
+
+
+def test_same_target_fires_again_only_after_leaving_the_zone():
+    tracker = _approach_tracker(cooldown_s=0)
+    assert len(_walk(tracker, [[STAYS, p] for p in COMING])) == 1
+    pacing = [[STAYS, (200, h)] for h in (500, 420, 500, 600, 500, 600)]
+    assert _walk(tracker, pacing, 2.5) == []
+    away = [[STAYS, (200, h)] for h in (500, 400, 300, 300, 300, 300, 300)]
+    assert _walk(tracker, away, 5.5) == []
+    assert len(_walk(tracker, [[STAYS, p] for p in COMING], 9)) == 1
+
+
+def test_newcomers_need_approach_to_be_told_apart():
+    tracker = _approach_tracker(approach=0)
+    assert len(_walk(tracker, [[STAYS]] * 12)) == 1
+    assert _walk(tracker, [[STAYS, p] for p in COMING], 6) == []
+
+
 def test_malformed_or_filtered_detections_do_not_count():
     tracker = ZoneTracker()
     objects = [None, {}, {**PERSON, "name": "cat"}, {**PERSON, "confidence": 0.299},
