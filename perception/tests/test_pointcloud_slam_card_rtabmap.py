@@ -108,7 +108,7 @@ def test_card_starts_mapping_with_cloud_and_existing_odom_without_rgbd(card):
     assert card._node.inputs == ('/pose', '/cloud')
     assert call(card, 'info')['topic_out'] == card.get_tools()[0]['topic_out']
     assert [port['format'] for port in card.get_tools()[0]['topic_out']] == [
-            'sensor/mapping', 'data/json', 'data/navigation-map', 'state/map-pose']
+            'sensor/mapping', 'data/json', 'data/navigation-map']
 
 
 def test_duplicate_start_reports_the_current_mapping_session(card):
@@ -912,7 +912,7 @@ def test_stable_mapping_output_for_live_and_saved_views(card):
     expected = card.get_tools()[0]['topic_out']
     assert [(port['topic'], port['format']) for port in expected] == [
         (PREVIEW_TOPIC, 'sensor/mapping'), ('/pointcloud_slam/status', 'data/json'),
-        (MAP_TOPIC, 'data/navigation-map'), ('/pointcloud_slam/map_pose', 'state/map-pose')]
+        (MAP_TOPIC, 'data/navigation-map')]
     assert call(card, 'info')['topic_out'] == expected
     assert card.dispatch('pointcloud_slam', arguments())['topic_out'] == expected
     running = call(card, 'start_mapping', map_name='Hall')
@@ -1048,7 +1048,7 @@ def test_core_main_topics_can_resolve_generic_geometry_without_robot_name(card, 
         assert plugin._session_settings['child_frame'] == '{segment_id}_base'
         assert call(plugin, 'info')['input_provenance']['resolution'] == 'observed_ros_messages'
         assert [port['format'] for port in plugin.get_tools()[0]['topic_out']] == [
-            'sensor/mapping', 'data/json', 'data/navigation-map', 'state/map-pose']
+            'sensor/mapping', 'data/json', 'data/navigation-map']
     finally:
         plugin.shutdown()
 
@@ -1554,12 +1554,16 @@ def test_selected_map_drives_distinct_live_pose_and_republishes_edited_places(ca
     assert loaded['state'] == 'loading' and loaded['action_id'].startswith('load_map-') and 'tracking' not in loaded
     nav = card._navigation
     outputs = {p.topic: p.messages for p in nav.publishers}
-    grids, poses = outputs[module.MAP_TOPIC], outputs[module.POSE_TOPIC]
-    assert _wait_until(lambda: grids)
-    grid = json.loads(grids[-1])
+    stream = outputs[module.MAP_TOPIC]
+    def _grids():
+        return [json.loads(m) for m in stream if json.loads(m).get('schema') == 'motus.navigation_map/1']
+    def _poses():
+        return [json.loads(m) for m in stream if json.loads(m).get('schema') == 'motus.map_pose/1']
+    assert _wait_until(_grids)
+    grid = _grids()[-1]
     assert zlib.decompress(base64.b64decode(grid['cells'])) == bytes([255, 0, 100])
     assert grid['places'] == [dict(name='door', x=1., y=2.)]
-    assert json.loads(poses[-1])['status'] == 'searching'
+    assert _poses()[-1]['status'] == 'searching'
     subs = {s.topic: s.callback for s in nav.subscriptions}
     def feed_pose(packet):
         msg = String()
@@ -1567,24 +1571,24 @@ def test_selected_map_drives_distinct_live_pose_and_republishes_edited_places(ca
         subs['/pose'](msg)
     feed_pose(chassis(1000))
     subs['/cloud'](cloud())
-    assert _wait_until(lambda: json.loads(poses[-1])['status'] == 'localized')
+    assert _wait_until(lambda: _poses()[-1]['status'] == 'localized')
     feed_pose(chassis(1100, x=.1))
-    current = json.loads(poses[-1])
+    current = _poses()[-1]
     assert (current['x'], current['y']) == pytest.approx((2.1, 3.))
     assert (current['stamp_ms'], current['last_match_stamp_ms']) == (1100, 1000)
     subs['/cloud'](cloud())  # A duplicate must not revoke or renew this fix.
     assert nav._pending is None and nav.status()['state'] == 'localized'
     assert all(current[k] == grid[k] for k in ('map_id', 'revision', 'segment_id', 'frame_id'))
     assert call(card, 'untag_place', tag_name='door')['state'] == 'ok'
-    assert json.loads(grids[-1])['places'] == []
+    assert _grids()[-1]['places'] == []
     assert call(card, 'list_tags', map_name=saved['map_name'])['places'] == []
     feed_pose(dict(schema='motus.odom/1', pose=None))
-    assert json.loads(poses[-1])['status'] == 'lost'
-    assert 'x' not in json.loads(poses[-1])
+    assert _poses()[-1]['status'] == 'lost'
+    assert 'x' not in _poses()[-1]
     assert call(card, 'unload_map')['state'] == 'unloaded'
     assert card._view is None and card._navigation is None
     assert nav.destroyed
-    assert json.loads(grids[-1])['available'] is False
+    assert _grids()[-1]['available'] is False
     assert call(card, 'start_mapping', map_name='Next')['state'] == 'running'
 
 
@@ -1606,7 +1610,8 @@ def test_saved_optical_segment_stays_viewable_and_withholds_navigation_pose(card
     assert loaded['state'] == 'loading' and card._view is not None
     assert _wait_until(lambda: card._navigation.status()['state'] == 'lost')
     assert 'horizontal' in card._navigation.status()['reason']
-    assert not card._navigation._grid_pub.messages
+    assert not any(json.loads(m).get('schema') == 'motus.navigation_map/1'
+                   for m in card._navigation._grid_pub.messages)
 
 
 @pytest.fixture
@@ -1653,7 +1658,9 @@ def navigation_inputs(monkeypatch):
         node._cloud(cloud(stamp * 1_000_000))
 
     def last_pose():
-        return json.loads(node._pose_pub.messages[-1])
+        poses = [json.loads(m) for m in node._grid_pub.messages
+                 if json.loads(m).get('schema') == 'motus.map_pose/1']
+        return poses[-1]
 
     try:
         yield SimpleNamespace(clock=clock, odom=feed_odom, cloud=feed_cloud, node=node, scans=scans, pose=last_pose)

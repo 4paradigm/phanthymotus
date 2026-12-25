@@ -37,7 +37,7 @@ def place_card(monkeypatch, request):
 
     monkeypatch.setattr(card, "_open_publisher", open_publisher)
     monkeypatch.setattr(card, "_post_acp", lambda *args: completions.append(args))
-    topics = ["/cam/visual_depth", "/slam/scene", "/slam/localization"]
+    topics = ["/cam/visual_depth", "/slam/scene"]
     profile = getattr(request, "param", None)
     if profile == "vop":
         topics.append("/cam/objects")
@@ -59,16 +59,13 @@ def place_card(monkeypatch, request):
                                     max_delta_per_step=[.03, 1e-6, 1e-6, 1e-6, 1e-6, .1],
                                     zero_immediate=True)
     reply = card.dispatch("navi", {"action": "start", "input_topics": topics,
-                                  "input_bindings": {topics[1]: "data/navigation-map",
-                                                     topics[2]: "state/map-pose"},
+                                  "input_bindings": {topics[1]: "data/navigation-map"},
                                   "control_interface": descriptor})
     assert reply["state"] == "running", reply
     subs = {t: (cb, qos) for _, t, cb, qos in node.subscription_details}
     assert subs[topics[1]][1].reliability == "reliable"
     assert subs[topics[1]][1].durability == "transient_local"
-    assert subs[topics[1]][1].depth == 1
-    assert subs[topics[2]][1].reliability == "reliable"
-    assert subs[topics[2]][1].durability == "volatile"
+    assert subs[topics[1]][1].depth == 8
     assert subs[topics[0]][1].reliability == "best_effort"
 
     def send(which, payload):
@@ -83,7 +80,7 @@ def place_card(monkeypatch, request):
 
     def pose(**updates):
         stamp = int(now[0] * 1000)
-        send(2, dict({"schema": "motus.map_pose/1", "map_id": "office", "revision": 1,
+        send(1, dict({"schema": "motus.map_pose/1", "map_id": "office", "revision": 1,
                       "segment_id": "floor", "frame_id": "map", "stamp_ms": stamp, "last_match_stamp_ms": stamp,
                       "x": 0., "y": 0., "yaw": 0., "status": "localized"}, **updates))
 

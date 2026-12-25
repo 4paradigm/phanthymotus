@@ -472,26 +472,23 @@ def test_saved_map_pose_and_depth_reach_navigation_without_visual_objects(rig, m
         {'topic': '/pointcloud_slam/map', 'format': 'sensor/mapping'},
         {'topic': '/pointcloud_slam/status', 'format': 'data/json'},
         {'topic': '/pointcloud_slam/navigation_map', 'format': 'data/navigation-map'},
-        {'topic': '/pointcloud_slam/map_pose', 'format': 'state/map-pose'},
     ]
     connections = [
         dict(_wire('odom', 1, 'slam', '/slam/odom', 'state/odom'), toPortIdx='0'),
         dict(_wire('cloud', 1, 'slam', '/lidar/native', 'sensor/pointcloud2'), toPortIdx='1'),
         dict(_wire('depth', 0, 'nav', '/bumi/depth', 'image/depth-zlib'), toPortIdx='2'),
         dict(_wire('odom', 1, 'nav', '/slam/odom', 'state/odom'), toPortIdx='3'),
-        dict(_wire('slam', 2, 'nav', '', 'data/navigation-map'), toPortIdx='6'),
-        dict(_wire('slam', 3, 'nav', '', 'state/map-pose'), toPortIdx='5'),
+        dict(_wire('slam', 2, 'nav', '', 'data/navigation-map'), toPortIdx='5'),
     ]
     cards = [_card('nav', 'navi'), _card('slam', 'pointcloud_slam'), _card('depth', 'camera_depth'),
              _card('cloud', 'lidar_cloud'), _card('odom', 'loco_state')]
     assert run({'cards': cards, 'connections': connections}) is True
     assert set(rig.starts['nav']['input_topics']) == {
-        '/bumi/depth', '/slam/odom', '/pointcloud_slam/navigation_map', '/pointcloud_slam/map_pose'}
+        '/bumi/depth', '/slam/odom', '/pointcloud_slam/navigation_map'}
     assert rig.starts['nav']['input_bindings'] == {
         '/bumi/depth': 'image/depth-zlib',
         '/slam/odom': 'state/odom',
         '/pointcloud_slam/navigation_map': 'data/navigation-map',
-        '/pointcloud_slam/map_pose': 'state/map-pose',
     }
 
 
@@ -503,24 +500,21 @@ def test_non_default_namespaced_navigation_map_reaches_navi_without_global_fallb
         {'topic': '/floor2/map', 'format': 'sensor/mapping'},
         {'topic': '/floor2/status', 'format': 'data/json'},
         {'topic': '/floor2/nav_grid', 'format': 'data/navigation-map'},
-        {'topic': '/floor2/pose', 'format': 'state/map-pose'},
     ]
     connections = [
         dict(_wire('odom', 1, 'slam', '/slam/odom', 'state/odom'), toPortIdx='0'),
         dict(_wire('cloud', 1, 'slam', '/lidar/native', 'sensor/pointcloud2'), toPortIdx='1'),
         dict(_wire('depth', 0, 'nav', '/bumi/depth', 'image/depth-zlib'), toPortIdx='2'),
-        dict(_wire('slam', 2, 'nav', '', 'data/navigation-map'), toPortIdx='6'),
-        dict(_wire('slam', 3, 'nav', '', 'state/map-pose'), toPortIdx='5'),
+        dict(_wire('slam', 2, 'nav', '', 'data/navigation-map'), toPortIdx='5'),
     ]
     cards = [_card('nav', 'navi'), _card('slam', 'pointcloud_slam'), _card('depth', 'camera_depth'),
              _card('cloud', 'lidar_cloud'), _card('odom', 'loco_state')]
     assert run({'cards': cards, 'connections': connections}) is True
-    assert set(rig.starts['nav']['input_topics']) == {'/bumi/depth', '/floor2/nav_grid', '/floor2/pose'}
+    assert set(rig.starts['nav']['input_topics']) == {'/bumi/depth', '/floor2/nav_grid'}
     assert '/pointcloud_slam/navigation_map' not in rig.starts['nav']['input_topics']
     assert rig.starts['nav']['input_bindings'] == {
         '/bumi/depth': 'image/depth-zlib',
         '/floor2/nav_grid': 'data/navigation-map',
-        '/floor2/pose': 'state/map-pose',
     }
 
 def test_input_bindings_follow_schema_flag_not_hardcoded_tool_name(rig, monkeypatch):

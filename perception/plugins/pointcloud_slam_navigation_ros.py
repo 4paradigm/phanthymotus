@@ -12,20 +12,26 @@ log = logging.getLogger(__name__)
 
 import numpy as np
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 
 from .pointcloud_normalization import decode_cloud
 from .pointcloud_slam_capture_mount import CaptureClouds
 from .pointcloud_slam_library import navigation_database
-from .pointcloud_slam_ros import _MAP_QOS, _POSE_QOS, _QOS
+from .pointcloud_slam_ros import _POSE_QOS, _QOS
 from .pointcloud_slam_stream import SlamStream
 from .pointcloud_slam_transforms import pose_matrix
 from .spatial_contract import normalize_pose_time
 
 
 MAP_TOPIC = '/pointcloud_slam/navigation_map'
-POSE_TOPIC = '/pointcloud_slam/map_pose'
+_NAV_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=8,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 
 
 def _publish(publisher, payload):
@@ -102,8 +108,8 @@ class SavedNavigationNode(Node):
         self._leases = []
         self._odom_lease = None
         self._timer = None
-        self._grid_pub = self.create_publisher(String, MAP_TOPIC, _MAP_QOS)
-        self._pose_pub = self.create_publisher(String, POSE_TOPIC, 1)
+        self._grid_pub = self.create_publisher(String, MAP_TOPIC, _NAV_QOS)
+        self._grid_sub_count = 0
         self._status = {'state': 'searching'}
         self._stream = self._mounts = None
 
@@ -200,6 +206,8 @@ class SavedNavigationNode(Node):
 
     def _expire_pose(self):
         with self._condition:
+            if not self._inactive():
+                self._maybe_republish_grid()
             if not self._inactive() and self._anchor is not None and self._latest is not None:
                 now = time.monotonic()
                 max_match_age_s = max(self._stream.max_age_s, _MAX_MATCH_BRIDGE_S)
@@ -210,6 +218,21 @@ class SavedNavigationNode(Node):
                     # as a guess for the next measured scan.
                     self._pose_status('lost', self._anchor[0])
                     self._anchor = None
+
+    def _maybe_republish_grid(self):
+        """Re-publish the occupancy grid snapshot whenever a new subscriber joins."""
+        if self._grid is None:
+            return
+        get_count = getattr(self._grid_pub, 'get_subscription_count', None)
+        if get_count is None:
+            return
+        try:
+            count = int(get_count())
+        except Exception:
+            return
+        if count > self._grid_sub_count:
+            self._publish_grid()
+        self._grid_sub_count = count
 
     def status(self):
         with self._condition:
@@ -233,7 +256,8 @@ class SavedNavigationNode(Node):
 
     def _pose_status(self, state, stamp, **fields):
         self._status = dict(state=state, **fields)
-        _publish(self._pose_pub, dict(self._identity, schema='motus.map_pose/1', status=state,
+        self._maybe_republish_grid()
+        _publish(self._grid_pub, dict(self._identity, schema='motus.map_pose/1', status=state,
                                      stamp_ms=int(stamp // 1000000), **fields))
         if self._on_pose is not None:
             pose = (fields['x'], fields['y'], fields['yaw']) if state == 'localized' else None

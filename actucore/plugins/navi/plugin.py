@@ -503,10 +503,8 @@ class NaviPlugin:
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
                 {"format": "sensor/pointcloud",
                  "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
-                {"format": "state/map-pose",
-                 "desc": "地点导航所用的当前地图定位（来自 pointcloud_slam）"},
                 {"format": "data/navigation-map",
-                 "desc": "地点导航所用的占据栅格地图与标点（来自 pointcloud_slam）"},
+                 "desc": "地点导航所用的占据栅格地图、标点与实时地图定位（来自 pointcloud_slam）"},
             ],
         }]
 
@@ -1219,7 +1217,8 @@ class NaviPlugin:
         with self._lock:
             if node is not self._node:
                 return
-            if role == "map_pose":
+            schema = data.get("schema") if isinstance(data, dict) else None
+            if schema == "motus.map_pose/1" or (schema is None and role == "map_pose"):
                 now_ms = int(time.time() * 1000)
                 stamp = data.get("stamp_ms") if data else None
                 identity = ("map_id", "revision", "segment_id", "frame_id")
@@ -2711,8 +2710,8 @@ class NaviPlugin:
             or (not self._descriptor and bool(self._head_descriptor))
         )
         missing = []
-        if not bound["objects"] and not (bound["navigation_map"] and bound["map_pose"] and bound["depth_map"]):
-            missing.append("vop 的检测结果，或地点导航所需的地图、定位和完整深度图")
+        if not bound["objects"] and not (bound["navigation_map"] and bound["depth_map"]):
+            missing.append("vop 的检测结果，或地点导航所需的地图与完整深度图")
         if not rotation_only and not bound["depth_map"] and not bound["depth_summary"]:
             missing.append("深度（深度图或深度摘要，至少一路）")
         if missing:
@@ -2854,7 +2853,8 @@ class NaviPlugin:
 
                 durability = (DurabilityPolicy.TRANSIENT_LOCAL if role == "navigation_map"
                               else DurabilityPolicy.VOLATILE)
-                profile = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                depth = 8 if role == "navigation_map" else 1
+                profile = QoSProfile(depth=depth, reliability=ReliabilityPolicy.RELIABLE,
                                      durability=durability, history=HistoryPolicy.KEEP_LAST)
                 node.create_subscription(String, bound[role],
                                          lambda msg, r=role: self._on_map_input(r, msg, node), profile,
