@@ -3485,6 +3485,8 @@ downstream, so the level has to be visible from outside.
   离开区域满 `release_s` 秒再走近才会重新触发。不设时分不出谁是新来的，区域清空前只触发一次。
   框被更高的人挡住超过 20% 时量到的高度偏矮，不记作最小值，免得露出来时被当成走近；代价是
   从别人身后穿过、露出来时已经站得很近的人可能不触发。
+  触发过的人没离开区域，但明显退开（框的高和宽都比触发后的最大值小到 `1/(1+approach)` 以下，满
+  `dwell_s` 秒）再走近，也会重新触发；弯腰只变矮、侧身只变窄，都不算退开。
 - `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
   `image_size`，否则不计命中。
 - `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
@@ -3499,6 +3501,8 @@ downstream, so the level has to be visible from outside.
   `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
   `dwell_s` 是实际驻留时间（区域里原本有人时，按新走近的人自己的时间算），`position_norm` 是判断用的点（[0,1]，左上角为原点）。
   有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
+  设了 `approach` 时附 `returning`：`true` 表示触发过的同一个人退开后又走近，`false` 是新走近的人。
+  只在画面里连续跟住时才认得出（中断不满 `release_s`），走出画面更久再回来算新来的人。
 - `zone_cleared`：`priority: 0`，不唤醒主 Agent，但仍会进 agent-core 的后台事件处理。`held_s` 从首次到最后一次命中，
   `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
 

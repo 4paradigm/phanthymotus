@@ -213,6 +213,7 @@ def test_newcomer_fires_while_someone_else_is_still_standing_there():
     assert _walk(tracker, [[(700, h)] for h in (300, 400, 500, 600)]) == [(1.0, 0.7)]
     assert _walk(tracker, [[STAYS]] * 12, 2) == []  # Standing on is no reason to fire again.
     assert _walk(tracker, [[STAYS, p] for p in COMING], 8) == [(9.0, 0.2)]
+    assert tracker.last_event["returning"] is False
     assert tracker.last_event["count"] == 2 and tracker.last_event["dwell_s"] == 0.5
     assert _walk(tracker, [[STAYS, COMING[-1]]] * 20, 10.5) == []
     assert tracker.dwell_count == 2
@@ -256,6 +257,58 @@ def test_newcomer_passing_behind_someone_still_counts_from_far_away():
     fired = _walk(tracker, [[STAYS, p] for p in coming], 7)
     assert [now for now, _ in fired] == [9.0]
     assert tracker.last_event["growth"] == 0.8
+
+
+def _sizes(tracker, sizes, start=0.0):
+    """One person 0.5 s apart, given as (height, width); return time and `returning` per event."""
+    events = [(start + i * 0.5, tracker.update(
+        _person((500 - w // 2, 1000 - h, 500 + w // 2, 1000)), start + i * 0.5))
+        for i, (h, w) in enumerate(sizes)]
+    return [(now, e["returning"]) for now, e in events if e and e["event"] == "zone_dwell"]
+
+
+ARRIVES = [(300, 120), (400, 160), (500, 200), (600, 240), (800, 320)]
+STANDS = [(800, 320)] * 12
+
+
+def test_greeted_person_who_backs_off_and_comes_again_is_returning():
+    tracker = _approach_tracker()
+    assert _sizes(tracker, ARRIVES + STANDS) == [(1.0, False)]
+    # Backs off without ever leaving the zone, stays there, then walks up again.
+    assert _sizes(tracker, [(600, 240)] + [(500, 200)] * 6, 8.5) == []
+    assert _sizes(tracker, [(600, 240), (720, 290), (800, 320)] + STANDS, 12) == [(12.5, True)]
+    # Beyond min_height for release_s the zone is cleared, but it is still the same person.
+    assert _sizes(tracker, [(600, 240), (450, 180)] + [(300, 120)] * 6, 19.5) == []
+    assert _sizes(tracker, ARRIVES[1:] + STANDS, 23.5) == [(24.0, True)]
+
+
+@pytest.mark.parametrize("poses", [
+    [(520, 340)],  # bends down: lower, no narrower
+    [(780, 180)],  # turns sideways: narrower, no lower
+    [(780, 180), (520, 340)],  # one after the other
+    [(660, 260)],  # half a step back
+])
+def test_changing_pose_is_not_coming_back(poses):
+    tracker = _approach_tracker()
+    _sizes(tracker, ARRIVES + STANDS)
+    moves = []
+    for h, w in poses * 3:
+        halfway = ((800 + h) // 2, (320 + w) // 2)
+        moves += [halfway] + [(h, w)] * 4 + [halfway] + [(800, 320)] * 3
+    assert _sizes(tracker, moves, 8.5) == []
+
+
+def test_target_lost_for_exactly_release_s_is_not_coming_back():
+    tracker = _approach_tracker()
+    _sizes(tracker, ARRIVES + STANDS)  # Last seen at 8.0, always close.
+    for now in (8.5, 9, 9.5):
+        tracker.update({"objects": []}, now)
+    assert _sizes(tracker, STANDS, 10) == []
+
+
+def test_coming_back_during_the_cooldown_is_not_fired_late():
+    tracker = _approach_tracker(cooldown_s=10)
+    assert _sizes(tracker, ARRIVES + [(500, 200)] * 3 + STANDS * 3) == [(1.0, False)]
 
 
 def test_newcomers_need_approach_to_be_told_apart():
