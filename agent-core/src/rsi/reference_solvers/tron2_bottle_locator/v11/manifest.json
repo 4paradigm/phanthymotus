@@ -1,0 +1,139 @@
+{
+  "name": "tron2_bottle_locator",
+  "version": "v11",
+  "parent_version": "v10",
+  "changelog": "Keep border labels, require foreground between label and cap, and check the open jaws for deep pinch extraction.",
+  "description": "sh-tron2 D455: locate upright and fallen bottles on cluttered desks and verify upright placement.",
+  "kind": "perception",
+  "entrypoint": "solver:solve",
+  "timeout_s": 8,
+  "schema": {
+    "type": "object",
+    "required": [
+      "frame",
+      "calibration"
+    ],
+    "properties": {
+      "frame": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "depth_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Optional aligned rectified floating point optical Z in metres (.npy)."
+          }
+        }
+      },
+      "calibration": {
+        "type": "object",
+        "required": [
+          "K",
+          "T_base_from_cam"
+        ]
+      },
+      "mode": {
+        "enum": [
+          "locate",
+          "verify"
+        ],
+        "default": "locate"
+      },
+      "arm": {
+        "enum": [
+          "left"
+        ],
+        "default": "left"
+      },
+      "table_z_m": {
+        "type": "number",
+        "default": -0.44
+      },
+      "low_table_z_m": {
+        "type": "number"
+      },
+      "upper_z_m": {
+        "type": "number",
+        "default": -0.175
+      },
+      "overhang_x_m": {
+        "type": "number",
+        "default": 0.56
+      },
+      "overhang_bottom_z_m": {
+        "type": "number",
+        "default": -0.191
+      },
+      "slots_xy_m": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        }
+      },
+      "reserved_slots_xy_m": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        }
+      },
+      "verify_pose": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      },
+      "bottle_height_m": {
+        "type": "number"
+      },
+      "bottle_radius_m": {
+        "type": "number"
+      },
+      "return_xy_m": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {
+          "type": "number"
+        }
+      }
+    },
+    "if": {
+      "properties": {
+        "mode": {
+          "const": "verify"
+        }
+      },
+      "required": [
+        "mode"
+      ]
+    },
+    "then": {
+      "required": [
+        "verify_pose",
+        "bottle_height_m",
+        "bottle_radius_m"
+      ]
+    }
+  }
+}
