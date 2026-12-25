@@ -10,6 +10,8 @@ services:
       - /var/run/dbus/system_bus_socket:/var/run/dbus/system_bus_socket
       - /opt/phanthy-motus/data:/work/resource
       - /opt/phanthy-motus:/opt/phanthy-motus
+      # Share only the versioned solver store with ActuCore and Perception.
+      - ${MODELS_PATH:-/opt/embodied/models}/solvers:/models/solvers
     environment:
       - DB_PATH=/work/resource/data.db
       - COMPOSE_DIR=/opt/phanthy-motus

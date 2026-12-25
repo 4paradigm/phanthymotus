@@ -1,0 +1,457 @@
+"""Offline, rectified pinhole bottle and slot observations in base_Link metres."""
+import math
+
+import numpy as np
+from PIL import Image
+
+
+RADIUS = .031  # seed only; fit the observed cylinder, not its front surface
+SHORT = (.155, .200, .026, .035)
+TALL = (.210, .245, .028, .036)
+
+
+def _transform(value):
+    t = np.asarray(value, dtype=float).reshape(4, 4)
+    r = t[:3, :3]
+    if (not np.isfinite(t).all() or not np.allclose(t[3], [0, 0, 0, 1])
+            or not np.allclose(r.T @ r, np.eye(3), atol=1e-3) or np.linalg.det(r) < 0):
+        raise ValueError("invalid camera transform")
+    return t
+
+
+def _runs(mask, gap):
+    indices = np.flatnonzero(mask)
+    if len(indices):
+        for run in np.split(indices, np.flatnonzero(np.diff(indices) > gap) + 1):
+            yield int(run[0]), int(run[-1])
+
+
+def _colored_bodies(mask):
+    """Eight-connected components of horizontal runs; discard isolated JPEG speckle."""
+    h, w = mask.shape
+    rows = [[(l, r) for l, r in _runs(row, 1) if r - l >= 2] for row in mask]
+    for i, row in enumerate(rows):
+        while row:
+            stack, spans = [(i, *row.pop())], []
+            while stack:
+                y, left, right = stack.pop()
+                spans.append((y, left, right))
+                for j in (y-1, y+1):
+                    if 0 <= j < h:
+                        for lo, hi in rows[j][:]:
+                            if lo <= right+1 and hi >= left-1:
+                                rows[j].remove((lo, hi))
+                                stack.append((j, lo, hi))
+            top, a, b = min(spans)
+            base, c, d = max(spans)
+            if top == 0 or base == h-1 or base - top < 5:
+                continue
+            # Use body width, not the bounding box of a perspective-slanted axis.
+            width = float(np.percentile([r-l+1 for _, l, r in spans], 65))
+            if 5 <= width <= w/3 and .60*width <= base-top <= 9*width:
+                rim = [r-l+1 for y, l, r in spans if y <= top+.1*(base-top)]
+                yield ((c+d)/2, base), ((a+b)/2, top), width, True, 1., float(np.percentile(rim, 90))/width
+
+
+def _silhouettes(rgb):
+    """Find persistent side edges, then measure the rim and foot, not the cap centroid."""
+    h, w = rgb.shape[:2]
+    r, g, b = rgb.astype(np.int16).transpose(2, 0, 1)
+    blue = (b > 75) & (b - r > 35) & (b - g > 12)
+    crimson = (r > 80) & (r - b > 35) & (g < .55*r)  # not ochre or yellow
+    color = blue | crimson
+    yield from _colored_bodies(color)
+    gray = (r + 2*g + b) // 4
+    edge = np.zeros_like(color)
+    edge[:, 1:-1] = np.abs(gray[:, 2:] - gray[:, :-2]) >= 25
+    mask = edge | color
+    columns = list(_runs(mask.sum(axis=0) >= max(3, h // 30), max(2, w // 120)))
+    # Clear bodies often leave two disjoint thin lines. Also try their union.
+    spans = columns + [(a[0], b[1]) for a, b in zip(columns, columns[1:]) if b[1] - a[0] < w // 3]
+    for left, right in spans:
+        width = right - left + 1
+        if not 5 <= width <= w // 3:
+            continue
+        strip = mask[:, left:right+1]
+        for top, base in _runs(strip.sum(axis=1) >= 2, max(3, h // 40)):
+            height = base - top
+            if top <= 0 or base >= h-1 or not 1.25*width <= height <= 9*width:
+                continue
+            body = strip[top:base+1]
+            middle = body[height//3:]
+            spans_px = width - middle.argmax(axis=1) - middle[:, ::-1].argmax(axis=1)
+            sides = (spans_px >= width * .55) & middle.any(axis=1)
+            if sides.mean() < .45:
+                continue
+            # The fallback is for neutral/clear bodies, not rejected colored clutter.
+            if (np.ptp(rgb[top+height//3:base+1, left:right+1], axis=2) > 45).mean() > .55:
+                continue
+            cap = color[top:top+height//3, left:right+1]
+            has_cap = cap.sum() >= max(5, .025 * cap.size)
+            def center(region):
+                xs = np.flatnonzero(region.any(axis=0))
+                return left + (int(xs[0]) + int(xs[-1])) / 2
+            rim = center(cap if has_cap else body[:max(2, height//10)])
+            foot = center(body[-max(2, height//10):])
+            yield (foot, base), (rim, top), float(np.median(spans_px[sides])), has_cap, float(sides.mean()), 0.
+
+
+def _centers(body, roi):
+    """Vote for cylinder axes, not the centroid of the visible front surface."""
+    step = .002
+    lo, hi = roi.T
+    size = np.ceil((hi - lo) / step).astype(int) + 1
+    if np.prod(size) > 2_000_000:
+        raise ValueError("depth ROI too large")
+    angles = np.arange(64) * (math.pi / 32)
+    ring = RADIUS * np.column_stack((np.cos(angles), np.sin(angles)))
+    # Bound work even for dense clutter in the workspace.
+    samples = body[::max(1, len(body) // 5000 + 1)]
+    bins = np.rint((samples[:, None] + ring - lo) / step).astype(int).reshape(-1, 2)
+    bins = bins[((bins >= 0) & (bins < size)).all(axis=1)]
+    votes = np.zeros(size, dtype=int)
+    np.add.at(votes, tuple(bins.T), 1)
+    padded = np.pad(votes, 1)
+    votes = np.lib.stride_tricks.sliding_window_view(padded, (3, 3)).sum(axis=(2, 3))
+    for _ in range(32):
+        i, j = np.unravel_index(votes.argmax(), votes.shape)
+        if votes[i, j] < 20:
+            break
+        yield lo + step * np.array([i, j])
+        votes[max(0, i-16):i+17, max(0, j-16):j+17] = 0
+
+
+def _fit(body, seed):
+    """Robust radial fit; a weak radius prior stabilizes partial arcs."""
+    center, radius = seed.copy(), RADIUS
+    for _ in range(5):
+        delta = body - center
+        dist = np.linalg.norm(delta, axis=1)
+        keep = np.abs(dist - radius) < .005
+        if keep.sum() < 30:
+            return None
+        normal = delta[keep] / dist[keep, None]
+        jac = np.column_stack((normal, np.ones(len(normal))))
+        penalty = .006 * len(normal)
+        lhs = jac.T @ jac + np.diag([0, 0, penalty])
+        rhs = jac.T @ (dist[keep] - radius) + [0, 0, penalty*(RADIUS-radius)]
+        if np.linalg.cond(lhs) > 180:
+            return None
+        update = np.linalg.solve(lhs, rhs)
+        center += update[:2]
+        radius += update[2]
+        if abs(radius - RADIUS) > .007 or np.linalg.norm(center-seed) > .009:
+            return None
+    # Require curved support on both flanks, not a tangent plane.
+    if np.linalg.norm(normal.mean(axis=0)) > .90:
+        return None
+    return center, float(radius)
+
+
+def _rim_contrast(rgb, rows, cols):
+    """Measure local RGB jumps across depth silhouette boundaries, including the cap."""
+    mask = np.zeros(rgb.shape[:2], dtype=bool)
+    mask[rows, cols] = True
+    edges = []
+    for axis in (0, 1):
+        y, x = np.nonzero(np.diff(mask, axis=axis))
+        dy, dx = int(axis == 0), int(axis == 1)
+        valid = (y >= dy) & (x >= dx) & (y+2*dy < mask.shape[0]) & (x+2*dx < mask.shape[1])
+        y, x = y[valid], x[valid]
+        jumps = rgb[y-dy, x-dx].astype(float) - rgb[y+2*dy, x+2*dx]
+        edges.extend(np.abs(jumps).max(axis=1))
+    return float(np.percentile(edges, 85)) if edges else 0.
+
+
+def _candidate(xy, table, height, radius, red, blue, neutral, method, confidence):
+    low, high, small, large = SHORT if height < .205 else TALL
+    if not (low <= height <= high and small <= radius <= large):
+        return None
+    if not (red if height < .205 else blue or neutral):
+        return None
+    return {"target_pose": [*xy.tolist(), float(table + height/2)],
+            "bottle_height_m": float(height), "bottle_radius_m": float(radius),
+            "method": method, "confidence": float(confidence)}
+
+
+def _appearance(pixels):
+    r, g, b = pixels.astype(np.int16).T
+    red = (r > 80) & (r - b > 35) & (g < .55*r)
+    blue = (b > 75) & (b - r > 35) & (b - g > 12)
+    return red.mean() > .01, blue.mean() > .01, (np.ptp(pixels, axis=1) < 40).mean() > .85
+
+
+def _cloud(depth, origin, rays):
+    y, x = np.nonzero(np.isfinite(depth) & (depth > 0) & (depth < 3))
+    xyz = origin + depth[y, x, None] * (x[:, None]*rays[:, 0] + y[:, None]*rays[:, 1] + rays[:, 2])
+    keep = (xyz[:, 0] > .12) & (xyz[:, 0] < .9) & (np.abs(xyz[:, 1]) < .53)
+    return xyz[keep], y[keep], x[keep]
+
+
+def _cylinders(rgb, cloud, table, origin):
+    xyz, y, x = cloud
+    h = xyz[:, 2] - table
+    keep = (h > .004) & (h < .255)
+    xy, h, y, x = xyz[keep, :2], h[keep], y[keep], x[keep]
+    # Fit below the shoulder even for the shortest supported bottle.
+    body = (h >= .012) & (h <= .108)
+    roi = np.array([[.20, .81], [-.41, .41]])
+    for seed in _centers(xy[body], roi):
+        fit = _fit(xy[body], seed)
+        if fit is None:
+            continue
+        center, radius = fit
+        dist = np.linalg.norm(xy-center, axis=1)
+        wall = body & (np.abs(dist-radius) < .0035)
+        if wall.sum() < 40 or not np.histogram(h[wall], bins=[.012, .035, .06, .085, .108])[0].all():
+            continue
+        # The central front stripe is one fitted radius closer to the camera
+        # than the axis. Reject inconsistent depth instead of grasping that skin.
+        ray = center - origin[:2]
+        if np.linalg.norm(ray) < .05:
+            continue
+        ray /= np.linalg.norm(ray)
+        flank = (xy[wall] - center) @ [-ray[1], ray[0]]
+        front = (xy[wall] - center) @ ray
+        stripe = (np.abs(flank) < radius*.15) & (front < 0)
+        if stripe.sum() >= 5:
+            shift = np.median(front[stripe] + np.sqrt(radius**2 - flank[stripe]**2))
+            if abs(shift) > .0025:
+                continue
+            center = center + shift*ray
+            dist = np.linalg.norm(xy-center, axis=1)
+        inside = dist < radius + .004
+        high = float(np.percentile(h[inside], 99.5))
+        # Quantize the cap plane, not a high noise quantile, to sensor millimetres.
+        plane = h[inside & (np.abs(h-high) < .002)]
+        if len(plane) < 5:
+            continue
+        height = round(float(np.median(plane)), 3)
+        # Require both a centered cap and connecting neck above the wall;
+        # an isolated high outlier cannot turn a fallen object into a bottle.
+        cap = inside & (h >= height - .012)
+        if cap.sum() < 6 or np.median(dist[cap]) > .023 or not (inside & (h > .125) & (h < height-.015)).any():
+            continue
+        contrast = _rim_contrast(rgb, y[inside], x[inside])
+        if contrast < 9:
+            continue
+        color = _appearance(rgb[y[inside], x[inside]])
+        yield _candidate(center, table, height, radius, *color, "rgbd_cylinder", .8 + .16*min(1., contrast/40))
+
+
+def _silhouette_candidates(rgb, table, origin, rays, t, k):
+    for foot, rim, pixels, cap, support, rim_ratio in _silhouettes(rgb):
+        bottom, top = (rays @ [u, v, 1] for u, v in (foot, rim))
+        if bottom[2] >= -1e-5 or np.linalg.norm(top[:2]) < 1e-5:
+            continue
+        scale = (table - origin[2]) / bottom[2]
+        xy = origin[:2] + scale * bottom[:2]
+        projection = top[:2] / (top[:2] @ top[:2])
+        distance = (xy - origin[:2]) @ projection
+        radius = pixels * (scale + distance) / (4 * k[0, 0])
+        rim_xy = xy
+        if rim_ratio:
+            # The lowest pixel on a solid cylinder is on the front tangent.
+            grad = t[:2, 1] - ((foot[1] - k[1, 2]) / k[1, 1]) * t[:2, 2]
+            if np.linalg.norm(grad) < 1e-6:
+                continue
+            offset = radius * grad / np.linalg.norm(grad)
+            xy = xy - offset
+            rim_xy = xy - offset * (.5 if rim_ratio < .69 else 1.)
+            distance = (rim_xy - origin[:2]) @ projection
+        height = origin[2] + distance * top[2] - table
+        miss = np.linalg.norm(origin[:2] + distance * top[:2] - rim_xy)
+        if distance <= 0 or miss > .018 or not (.2 < xy[0] < .81 and abs(xy[1]) < .41):
+            continue
+        left = max(0, int(min(foot[0], rim[0])-pixels/2))
+        right = int(max(foot[0], rim[0])+pixels/2)+1
+        colors = _appearance(rgb[rim[1]:foot[1]+1, left:right].reshape(-1, 3))
+        yield _candidate(xy, table, height, radius, *colors, "rgb_plane", .46+.2*support+.09*cap)
+
+
+def _pixels(points, origin, projection, shape):
+    p = (points - origin) @ projection.T
+    if (p[:, 2] <= .01).any():
+        return None
+    u, v = np.rint(p[:, :2] / p[:, 2:]).astype(int).T
+    if u.min() < 0 or v.min() < 0 or u.max() >= shape[1] or v.max() >= shape[0]:
+        return None
+    return v, u
+
+
+def _select(candidates, cloud, low, bottom, lip, rgb, projection, origin):
+    choices = []
+    for c in candidates:
+        x, y, _ = c["target_pose"]
+        h, r = c["bottle_height_m"], c["bottle_radius_m"]
+        outside = x+r+.010 < lip
+        c["reachable"] = .30 <= x <= .66 and -.05 <= y <= .30
+        c["clearance_ok"] = outside or (h < .210 and low+h+.03535+.010 < bottom-1e-9)
+        gap = min((math.dist([x, y], other["target_pose"][:2]) for other in candidates if other is not c), default=1.)
+        isolated = gap >= .09
+        if cloud is not None:
+            xyz = cloud[0]
+            # Check unclassified clutter, including the horizontal pull-out corridor.
+            mask = (xyz[:, 2] > low+.012) & (xyz[:, 2] < bottom-.009)
+            px, py = xyz[mask, :2].T
+            dx, dy = min(.415, lip-r-.025, x)-x, .12-y
+            t = np.clip(((px-x)*dx + (py-y)*dy) / max(dx*dx + dy*dy, 1e-12), 0., 1.)
+            near_path = np.hypot(px - x - t*dx, py - y - t*dy) < r+.031
+            isolated = isolated and np.sum(near_path & (np.hypot(px-x, py-y) > r+.008)) < 5
+        else:
+            # RGB cannot measure arbitrary obstacles. Reject obscured flanks
+            # rather than assuming that no second bottle means a clear grasp.
+            lateral = np.array([origin[1]-y, x-origin[0]])
+            lateral /= max(np.linalg.norm(lateral), 1e-6)
+            for side in (-1, 1):
+                strip = np.array([[*([x, y]+side*d*lateral), low+z] for d in (r+.012, r+.022, r+.03)
+                                  for z in np.linspace(.008, .115, 20)])
+                pixels = _pixels(strip, origin, projection, rgb.shape)
+                if pixels is None or np.ptp(rgb[pixels], axis=0).max() > 35:
+                    isolated = False
+        c["isolated"] = bool(isolated)
+        if c["isolated"] and c["reachable"] and c["clearance_ok"]:
+            choices.append((min(.2, gap), outside, c["confidence"], -abs(y-.12), c))
+    return max(choices, key=lambda item: item[:-1])[-1] if choices else None
+
+
+def _slot_state(xy, upper, lip, height, rgb, depth, cloud, origin, projection):
+    if cloud is not None:
+        xyz = cloud[0]
+        above = (xyz[:, 2] > upper + .009) & (xyz[:, 2] < upper + .32)
+        if (np.linalg.norm(xyz[above, :2] - xy, axis=1) < .059).sum() >= 3:
+            return "occupied"
+
+    def sample(points, color=False):
+        pixels = _pixels(points, origin, projection, rgb.shape)
+        if pixels is None:
+            return None
+        if depth is None or color:
+            return rgb[pixels].astype(float)
+        return depth[pixels] - (points-origin) @ projection[2]
+
+    # Observe the footprint and swept cylinder; a missing or foreground
+    # return is not evidence of a clear surface. Allow sparse depth speckle.
+    dx, dy = np.mgrid[-10:11, -10:11] * .004
+    disk = dx**2 + dy**2 <= .04**2
+    foot = np.column_stack((dx[disk]+xy[0], dy[disk]+xy[1], np.full(disk.sum(), upper)))
+    base = sample(foot)
+    volume = sample(np.vstack([foot[::5] + [0, 0, h] for h in np.linspace(.015, height, 14)]))
+    if base is None or volume is None:
+        return "unknown"
+    if depth is not None:
+        # A transparent object can return valid plane depth behind its label.
+        patch = sample(foot, color=True)
+        if (np.ptp(patch, axis=0).max() > 40
+                or (np.abs(base) < .011).mean() < .93 or np.sum(base < -.014) >= 3
+                or np.isfinite(volume).mean() < .93 or np.sum(volume < -.014) >= 3):
+            return "unknown"
+    else:
+        # No depth: require a visible step exactly at the calibrated shelf
+        # edge, plus an uninterrupted continuation of its colour through the slot.
+        edge = np.column_stack((np.full(21, lip), np.linspace(-.04, .04, 21)+xy[1], np.full(21, upper)))
+        front, back = sample(edge-[.009, 0, 0]), sample(edge+[.009, 0, 0])
+        if front is None or back is None:
+            return "unknown"
+        color = np.median(base, axis=0)
+        if (np.median(np.abs(front-back).max(axis=1)) < 22
+                or np.abs(np.vstack((back, base, volume))-color).max() > 18):
+            return "unknown"
+    return "free"
+
+
+def _slots(values):
+    coords = np.asarray(values, dtype=float)
+    if not len(coords):
+        return []
+    if coords.shape != (len(coords), 2) or not np.isfinite(coords).all():
+        raise ValueError("expected finite slot xy pairs")
+    return coords.tolist()
+
+
+def _verify(data, candidates):
+    pose, height, radius = data["verify_pose"], data["bottle_height_m"], data["bottle_radius_m"]
+    matches = [c for c in candidates if math.dist(c["target_pose"], pose) <= .025
+               and (height < .205) == (c["bottle_height_m"] < .205)
+               and abs(height-c["bottle_height_m"]) <= .012 and abs(radius-c["bottle_radius_m"]) <= .005]
+    match = matches[0] if len(matches) == 1 else None
+    return {"status": "verified" if match else "not_verified", "upright": bool(match),
+            "target_pose": match["target_pose"] if match else None, "confidence": match["confidence"] if match else 0,
+            "candidates": candidates}
+
+
+def solve(data):
+    cal = data["calibration"]
+    k = np.asarray(cal["K"], dtype=float).reshape(3, 3)
+    if (not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0 or not np.allclose(k[2], [0, 0, 1])):
+        raise ValueError("invalid rectified camera intrinsics")
+    t = _transform(cal["T_base_from_cam"])
+    origin, rays = t[:3, 3], t[:3, :3] @ np.linalg.inv(k)
+    low = data.get("table_z_m", data.get("low_table_z_m", -.440))
+    upper = data.get("upper_z_m", -.175)
+    lip = data.get("overhang_x_m", .560)
+    bottom = data.get("overhang_bottom_z_m", -.191)
+    if not all(map(math.isfinite, (low, upper, lip, bottom))) or not (low < bottom <= upper < origin[2]):
+        raise ValueError("invalid shelf or camera height")
+    if data.get("arm", "left") != "left" or data.get("mode", "locate") not in ("locate", "verify"):
+        raise ValueError("unsupported arm or mode")
+    verify = data.get("mode") == "verify"
+    table = low
+    if verify:
+        support = data["verify_pose"][2] - data["bottle_height_m"]/2
+        table = min((low, upper), key=lambda z: abs(support-z))
+    with Image.open(data["frame"]["path"]) as image:
+        if image.width * image.height > 8_500_000:
+            raise ValueError("frame too large")
+        if (cal.get("width", image.width), cal.get("height", image.height)) != image.size:
+            raise ValueError("calibration resolution mismatch")
+        rgb = np.asarray(image.convert("RGB"))
+    depth = cloud = None
+    path = data["frame"].get("depth_path")
+    if path:
+        if not path.endswith(".npy"):
+            raise ValueError("expected .npy optical depth")
+        depth = np.load(path, mmap_mode="r", allow_pickle=False)
+        if depth.shape != rgb.shape[:2] or depth.dtype.kind != "f":
+            raise ValueError("expected aligned floating point Z map")
+        cloud = _cloud(depth, origin, rays)
+        hits = _cylinders(rgb, cloud, table, origin)
+    else:
+        hits = _silhouette_candidates(rgb, table, origin, rays, t, k)
+    candidates = []
+    for hit in hits:
+        if hit and all(math.dist(hit["target_pose"][:2], c["target_pose"][:2]) > .04 for c in candidates):
+            candidates.append(hit)
+
+    projection = np.linalg.inv(rays)
+    best = None if verify else _select(candidates, cloud, low, bottom, lip, rgb, projection, origin)
+    slots = _slots(data.get("slots_xy_m", [[.63, .20], [.64, .105], [.64, .01], [.63, -.08]]))
+    reserved = _slots(data.get("reserved_slots_xy_m", []))
+    occupied, unknown, free = [], [], []
+    height = data["bottle_height_m"] if verify else best["bottle_height_m"] if best else .245
+    upper_centers = [c["target_pose"][:2] for c in candidates] if table == upper else []
+    if depth is None and table != upper:
+        upper_centers = [c["target_pose"][:2] for c in _silhouette_candidates(rgb, upper, origin, rays, t, k) if c]
+    for xy in slots:
+        if any(math.dist(xy, other) < .090 for other in reserved + upper_centers):
+            occupied.append(xy)
+            continue
+        state = _slot_state(xy, upper, lip, height, rgb, depth, cloud, origin, projection)
+        if state == "occupied":
+            occupied.append(xy)
+        elif state == "unknown":
+            unknown.append(xy)
+        elif best and lip+best["bottle_radius_m"]+.01 <= xy[0] <= .70 and -.10 <= xy[1] <= .30:
+            free.append(xy)
+    info = {"occupied_slots": occupied, "unknown_slots": unknown}
+    if verify:
+        if "return_xy_m" in data:
+            # A reverse pick is not permission to lower onto a now-obstructed table.
+            xy = _slots([data["return_xy_m"]])[0]
+            info["return_free"] = depth is not None and _slot_state(
+                xy, low, lip, height, rgb, depth, cloud, origin, projection) == "free"
+        return {**info, **_verify(data, candidates)}
+    if not best or not free:
+        status = "no_slot" if best else "blocked" if candidates else "no_target"
+        return {**info, "status": status, "candidates": candidates, "target_pose": None, "confidence": 0}
+    return {**info, **best, "table_z_m": low, "place_pose": [*free[0], upper+height/2], "candidates": candidates}

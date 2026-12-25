@@ -591,6 +591,8 @@ async def lifespan(app):
         finally:
             for t in tasks:
                 t.cancel()
+            from rsi.runtime import shutdown_runtime
+            await shutdown_runtime()
             await channel_manager.stop()
             from peer.registry import registry as peer_registry
             await peer_registry.stop()
@@ -686,6 +688,9 @@ app_api.include_router(api.performance.router)
 
 import api.benchmark
 app_api.include_router(api.benchmark.router)
+
+import api.rsi
+app_api.include_router(api.rsi.router)
 
 app = fastapi.FastAPI(lifespan=lifespan)
 app.middleware('http')(auth.auth_middleware)

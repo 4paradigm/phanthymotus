@@ -59,7 +59,7 @@ RUN cd /ros_ws && \
 
 # ── Python deps ────────────────────────────────────────────────────
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} \
-    pyyaml requests
+    pyyaml requests "jsonschema>=4" pytest
 
 # ── Application code ───────────────────────────────────────────────
 WORKDIR /work
@@ -82,6 +82,7 @@ COPY perception/utils/model_downloader.py /work/model_downloader.py
 # downloader: smolvla imports both, so shipping one without the other fails at
 # card start, on a robot, with an ImportError nothing here would have caught.
 COPY perception/utils/model_progress.py /work/model_progress.py
+COPY perception/utils/solver_runtime.py /work/solver_runtime.py
 # Calibration tools. In the image rather than `docker cp`-ed in when needed:
 # a hot-copied file keeps diverging from its image until the next real deploy,
 # and a measurement whose tool is of unknown provenance is worth very little.
