@@ -113,6 +113,7 @@ def _match(obj: dict, size, cfg: dict):
 
 # Frame-to-frame limits for "the same target". Height ignores camera pan and tilt, so it
 # tells two targets apart where position alone cannot when the robot turns its head.
+# Empirical, not calibrated separately; the replay and on-robot walks used these values.
 _MAX_SHIFT = 0.2
 _MAX_SCALE = 1.5
 
@@ -125,7 +126,7 @@ class ZoneTracker:
         self.state = "idle"
         self.since = self.last_hit = self.last_input = self.cooldown_until = 0.0
         self.targets = []  # {"label", "x", "height", "low", "at"} per followed target
-        self.hit_count = self.wake_count = 0
+        self.hit_count = self.dwell_count = 0
         self.last_event = None
 
     def _clear(self, reason: str) -> dict | None:
@@ -201,7 +202,7 @@ class ZoneTracker:
             self.state = "active"
             self.cooldown_until = now + cfg["cooldown_s"]
             label, score, point, height, growth = max(ready, key=lambda hit: hit[1])
-            self.wake_count += cfg["wake_priority"]
+            self.dwell_count += 1
             self.last_event = {
                 "event": "zone_dwell", "priority": cfg["wake_priority"], "log_type": True,
                 "zone": cfg["zone_name"], "label": label, "count": len(hits),
@@ -272,10 +273,11 @@ class _Instance:
     def stop(self, executor) -> None:
         self.retired.set()
         with self.lock:
-            if self.node is not None:
-                # destroy_node releases the timer and subscription after executor removal.
-                dispose_node(executor, self.node)
-                self.node = None
+            node, self.node = self.node, None
+        if node is not None:
+            # Outside the lock: an in-flight callback may be waiting for it.
+            # destroy_node releases the timer and subscription after executor removal.
+            dispose_node(executor, node)
 
     def configure(self, changes: dict) -> dict:
         with self.lock:
@@ -292,9 +294,9 @@ class _Instance:
         with self.lock:
             tracker = self.tracker
             return {
-                "state": "running" if self.node else "starting", **_topics(self.topic),
+                "state": "running" if self.node else "loading", **_topics(self.topic),
                 "config": tracker.config, "zone_state": tracker.state,
-                "hit_count": tracker.hit_count, "wake_count": tracker.wake_count,
+                "hit_count": tracker.hit_count, "dwell_count": tracker.dwell_count,
                 "last_event": tracker.last_event,
             }
 

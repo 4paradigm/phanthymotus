@@ -1,6 +1,7 @@
 """Zone occupancy uses injected monotonic times; no camera, model or ROS runtime."""
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -25,7 +26,7 @@ def test_single_frame_cannot_wake_and_a_gap_cannot_complete_dwell():
     assert tracker.state == "idle"
     assert tracker.update(HIT, 2) is None
     assert tracker.update(HIT, 3.1) is None  # resumed before the timer ran
-    assert tracker.wake_count == 0
+    assert tracker.dwell_count == 0
 
 
 def test_dwell_uses_elapsed_time_and_best_current_match_once(monkeypatch):
@@ -43,7 +44,7 @@ def test_dwell_uses_elapsed_time_and_best_current_match_once(monkeypatch):
     }
     for now in range(4, 20):
         assert tracker.update(HIT, now) is None
-    assert tracker.wake_count == 1
+    assert tracker.dwell_count == 1
 
 
 def test_short_misses_preserve_candidate_and_active_then_depart_once():
@@ -86,7 +87,7 @@ def test_missing_candidate_resets_and_timeout_only_clears_once():
     assert (event["event"], event["reason"], event["priority"]) == (
         "zone_cleared", "input_timeout", 0)
     assert tracker.tick(4) is None
-    assert tracker.wake_count == 0
+    assert tracker.dwell_count == 1  # Counted even when priority 0 wakes nobody.
 
 
 def test_bbox_uses_target_area_only_with_a_valid_image_size():
@@ -145,7 +146,7 @@ def test_approach_wakes_only_for_a_growing_box():
     standing = ZoneTracker(anchor="bottom", approach=0.15, dwell_s=0.5)
     for now in (0, 0.5, 1, 1.5, 2):
         assert standing.update(_person((400, 300, 480, 600)), now) is None
-    assert leaving.wake_count == standing.wake_count == 0
+    assert leaving.dwell_count == standing.dwell_count == 0
 
     entering = ZoneTracker(anchor="bottom", approach=0.15, dwell_s=0.5)
     assert entering.update(_person((400, 300, 480, 500)), 0) is None
@@ -174,7 +175,7 @@ def test_growth_never_spans_two_targets(second):
     tracker.update(_person((100, 300, 160, 450)), 0)
     for now in (0.5, 1, 1.5):
         assert tracker.update(_person(second), now) is None
-    assert tracker.wake_count == 0
+    assert tracker.dwell_count == 0
 
 
 def test_camera_pan_does_not_look_like_approach():
@@ -264,7 +265,7 @@ def test_bundle_dispatch_wiring_and_timer(executor, monkeypatch):
     assert dwell["priority"] == 1 and cleared["reason"] == "input_timeout"
     info = bundle.dispatch("zone_watch_info", {"instance_id": "front"})
     assert info["topic_out"] == started["topic_out"]
-    assert (info["hit_count"], info["wake_count"], info["last_event"]) == (3, 1, cleared)
+    assert (info["hit_count"], info["dwell_count"], info["last_event"]) == (3, 1, cleared)
     bundle.shutdown()
     assert node.destroyed and not executor.nodes
 
@@ -330,6 +331,27 @@ def test_instances_config_restart_and_idempotent_stop(executor):
     plugin.shutdown()
     assert second.destroyed and not executor.nodes
     assert plugin.dispatch("info", {})["instances"] == {}
+
+
+def test_stop_disposes_the_node_without_holding_the_callback_lock(executor, monkeypatch):
+    plugin = ZoneWatchPlugin({}, executor)
+    plugin.dispatch("start", {"input_topic": TOPIC})
+    instance = plugin._instances[TOPIC]
+    node, = executor.nodes
+    dispose, finished = zone_watch.dispose_node, []
+
+    def dispose_during_callback(target, disposed):
+        # The executor thread may be inside this node's callback while stop() runs.
+        callback = threading.Thread(target=node.tick, daemon=True)
+        callback.start()
+        callback.join(2)
+        finished.append(not callback.is_alive())
+        dispose(target, disposed)
+
+    monkeypatch.setattr(zone_watch, "dispose_node", dispose_during_callback)
+    plugin.dispatch("stop", {"input_topic": TOPIC})
+    assert finished == [True]
+    assert node.destroyed and not executor.nodes and instance.node is None
 
 
 def test_failed_start_does_not_leave_a_ghost_instance(executor, monkeypatch):

@@ -3389,7 +3389,9 @@ its frame; it is absent when the camera leaves the stamp at zero, and for
 one-shot results. `latency_ms` measures the time since processing started.
 `image_size` is `[width, height]` of the frame the pixel `bbox`es are in, so a
 reader can normalise them (`zone_watch` needs it for the foot point and box
-height). Streamed results always carry it; one-shot results do not.
+height). Streamed results always carry it, and so does the one-shot MCP reply;
+only a one-shot result echoed onto the stream topic lacks it, so `zone_watch`
+ignores that echo when it needs the foot point, box height or approach.
 
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
@@ -3476,7 +3478,8 @@ downstream, so the level has to be visible from outside.
 - `min_height=0`：目标框高度占画面高度的下限，够近才算命中，0 不限。
 - `approach=0`：同一个目标的框高须比它自己最小时至少增长这个比例（如 `0.3`），只认走近的人，
   走远（如出门）、横穿或原地停留的人不触发，0 不限。目标在 ROI 内未到 `min_height` 时就开始
-  记录。逐帧按位置和框高关联，不同的人不会互相算作增长；框高不受转头影响，机器人头部
+  记录。相邻两次命中的横向位移不超过 0.2（画面宽）、框高相差不超过 1.5 倍才算同一个目标
+  （经验值，未单独标定），不同的人不会互相算作增长；框高不受转头影响，机器人头部
   摆动时也不会误判，而 ROI 的边界会随之漂移，要留余量。
 - `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
   `image_size`，否则不计命中。
@@ -3491,7 +3494,7 @@ downstream, so the level has to be visible from outside.
   `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
   `dwell_s` 是实际驻留时间，`position_norm` 是判断用的点（[0,1]，左上角为原点）。
   有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
-- `zone_cleared`：`priority: 0`，不唤醒。`held_s` 从首次到最后一次命中，
+- `zone_cleared`：`priority: 0`，不唤醒主 Agent，但仍会进 agent-core 的后台事件处理。`held_s` 从首次到最后一次命中，
   `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
 
 例：前台机器人对着大门，`roi=[0.35,0.5,1,1]`（避开左侧会被认成人的雕像）、
