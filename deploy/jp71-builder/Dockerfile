@@ -21,14 +21,15 @@ ARG CUDA_HOME_DIR=/usr/local/cuda-13.0
 # In CUDA 13 numbering, Jetson Thor is sm_110 (CUDA 12 numbered it sm_101).
 ARG CUDA_ARCH=110
 ARG TORCH_CUDA_ARCH=11.0
-ARG CUDNN_DEV_PKG=libcudnn9-dev-cuda-13
-ARG TRT_DEV_PKGS="libnvinfer-headers-dev libnvinfer-headers-plugin-dev"
+ARG CUDNN_DEV_PKG="libcudnn9-dev-cuda-13=9.12.0.46-1 libcudnn9-cuda-13=9.12.0.46-1 libcudnn9-headers-cuda-13=9.12.0.46-1"
+ARG TRT_DEV_PKGS="libnvinfer-headers-dev=10.13.3.9-1+cuda13.0 libnvinfer-headers-plugin-dev=10.13.3.9-1+cuda13.0"
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        wget gnupg ca-certificates git build-essential ninja-build cmake patch \
+        curl wget gnupg ca-certificates git build-essential ninja-build cmake patch \
         python3-dev python3-pip python3-venv python3-setuptools python3-wheel python3-packaging \
-    && wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb \
+    && curl -fsSL --retry 3 -o cuda-keyring_1.1-1_all.deb \
+        https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb \
     && dpkg -i cuda-keyring_1.1-1_all.deb && rm cuda-keyring_1.1-1_all.deb && apt-get update \
     && apt-get install -y --no-install-recommends \
         cuda-nvcc-${CUDA_APT_VERSION} \
@@ -46,5 +47,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV PATH=${CUDA_HOME_DIR}/bin:${PATH} \
     CUDA_HOME=${CUDA_HOME_DIR} \
+    CPLUS_INCLUDE_PATH=${CUDA_HOME_DIR}/include/cccl \
     CMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
     TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH}

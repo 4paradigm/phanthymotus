@@ -77,6 +77,7 @@ capture() {
 
     local trt_lib_dir="${TRT_LIB_DIR:-/usr/lib/aarch64-linux-gnu}"
     local cuda_lib_dirs=(
+        "${cuda_dir}/targets/sbsa-linux/lib"
         "${cuda_dir}/targets/aarch64-linux/lib"
         "${cuda_dir}/lib64"
         "${trt_lib_dir}"
@@ -162,11 +163,17 @@ capture() {
     # Optional: capture host's cp312 TensorRT Python bindings (python3-libnvinfer).
     # JetPack 7.1 runs Ubuntu 24.04 (Python 3.12), the exact same ABI as the base
     # image, so copying host bindings guarantees an exact match to libnvinfer.so.10.
+    # Note: NVIDIA's deb ships tensorrt/tensorrt.so (no cpython-312 tag in filename)
+    # under /usr/lib/python3.12/dist-packages/ (or /usr/lib/python3/dist-packages/).
     local has_host_trt_py=0
     if [ "${capture_trt_py}" = 1 ]; then
-        local py_dist=""
-        for cand in /usr/lib/python3/dist-packages /usr/lib/python3.12/dist-packages; do
-            if [ -d "${cand}/tensorrt" ] && compgen -G "${cand}/tensorrt/*cpython-312*.so" >/dev/null; then
+        local py_dist="" host_py_ver
+        host_py_ver="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "")"
+        for cand in /usr/lib/python3.12/dist-packages /usr/lib/python3/dist-packages; do
+            if [ "${cand}" = "/usr/lib/python3/dist-packages" ] && [ "${host_py_ver}" != "3.12" ]; then
+                continue
+            fi
+            if [ -d "${cand}/tensorrt" ] && compgen -G "${cand}/tensorrt/*.so" >/dev/null; then
                 py_dist="${cand}"
                 break
             fi
@@ -174,7 +181,8 @@ capture() {
         if [ -n "${py_dist}" ]; then
             mkdir -p "${stage}/trt/py"
             cp -a "${py_dist}/tensorrt" "${stage}/trt/py/"
-            for extra in "${py_dist}"/tensorrt*.dist-info "${py_dist}"/tensorrt*.egg-info; do
+            find "${stage}/trt/py/tensorrt" -type d -name "__pycache__" -exec rm -rf {} +
+            for extra in "${py_dist}"/tensorrt-*.dist-info "${py_dist}"/tensorrt-*.egg-info; do
                 [ -e "${extra}" ] && cp -a "${extra}" "${stage}/trt/py/"
             done
             has_host_trt_py=1

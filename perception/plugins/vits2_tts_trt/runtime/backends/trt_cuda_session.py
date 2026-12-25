@@ -13,11 +13,19 @@ from utils.tensorrt_runtime import trt_dtype_to_numpy
 
 
 def _load_cuda_runtime():
+    # Prefer direct dlopen() to avoid ctypes.util.find_library() forking
+    # `/sbin/ldconfig -p` inside a multithreaded CUDA process.
+    last_error = None
+    for candidate in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError as exc:
+            last_error = exc
     library = ctypes.util.find_library("cudart") or "libcudart.so"
     try:
         return ctypes.CDLL(library)
     except OSError as exc:
-        raise RuntimeError(f"Unable to load CUDA Runtime library {library!r}") from exc
+        raise RuntimeError(f"Unable to load CUDA Runtime library {library!r}") from (exc or last_error)
 
 
 def _check_cuda(error: int, operation: str) -> None:

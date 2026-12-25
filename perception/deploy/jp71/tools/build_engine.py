@@ -100,12 +100,21 @@ def build_engine(
     return native_version
 
 
+def _parse_profile(spec: str):
+    parts = spec.split(":")
+    if len(parts) != 3:
+        raise ValueError(f"--profile expects min:opt:max (e.g. 1x3x256x256:1x3x256x256:4x3x256x256), got {spec!r}")
+    return tuple(tuple(int(d) for d in part.split("x")) for part in parts)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("onnx", type=Path)
     parser.add_argument("vocab", type=Path, nargs="?")
     parser.add_argument("engine", type=Path)
     parser.add_argument("--ocr-profile", choices=OCR_PROFILES)
+    parser.add_argument("--profile", type=str, default=None,
+                        help="Custom dynamic input profile min:opt:max, e.g. 1x3x256x256:1x3x256x256:4x3x256x256")
     parser.add_argument("--opt-level", type=int, default=2,
                         help="TensorRT builder_optimization_level (default: 2; use 3 for ST-GCN++ / VITS2)")
     parser.add_argument("--workspace-mb", type=int, default=768)
@@ -120,10 +129,11 @@ def main():
             "names": vocab["classes"],
             "imgsz": [vocab["imgsz"], vocab["imgsz"]],
         }
+    profile = _parse_profile(args.profile) if args.profile else OCR_PROFILES.get(args.ocr_profile)
     build_engine(
         args.onnx,
         args.engine,
-        profile=OCR_PROFILES.get(args.ocr_profile),
+        profile=profile,
         metadata=metadata,
         opt_level=args.opt_level,
         workspace_mb=args.workspace_mb,

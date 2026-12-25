@@ -77,18 +77,19 @@ RUN if [ "${ALLOW_CPU_ORT}" = "1" ]; then \
     rm -f /tmp/requirements.cuda.lock /tmp/share_onnxruntime.py
 
 # Fail the build, not the card, on a missing native dependency.
-RUN ALLOW_CPU_ORT="${ALLOW_CPU_ORT}" python3 -c '\
-import os, pathlib, cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp; \
-import wetext, jieba, g2p_en, inflect, nltk; \
-import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy, fugashi, webrtcvad; \
-from ai_edge_litert.interpreter import Interpreter; \
-from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
-cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \
-print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__); \
-if os.environ.get("ALLOW_CPU_ORT") != "1": \
-    assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers(); \
-    assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"; \
-    print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")'
+RUN ALLOW_CPU_ORT="${ALLOW_CPU_ORT}" python3 - <<'PY'
+import os, pathlib, cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp
+import wetext, jieba, g2p_en, inflect, nltk
+import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy, fugashi, webrtcvad
+from ai_edge_litert.interpreter import Interpreter
+from rapidocr.ch_ppocr_det.utils import DBPostProcess
+cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)
+if os.environ.get("ALLOW_CPU_ORT") != "1":
+    assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers()
+    assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"
+    print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")
+PY
 
 # asr_kws matches the wake word on phonemes (verify espeak-ng cmn-latn-pinyin).
 RUN PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1 python3 -c '\

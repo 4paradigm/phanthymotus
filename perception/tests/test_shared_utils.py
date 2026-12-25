@@ -958,3 +958,55 @@ def test_ensure_gpu_model_forwards_the_callback(monkeypatch):
     model_downloader.ensure_gpu_model("probe_gpu", "/tmp/x", progress_cb=sentinel)
 
     assert forwarded.get("progress_cb") is sentinel
+
+
+def test_tensorrt_shared_logger_reuses_instance_and_filters_asynchronously(monkeypatch, caplog):
+    """Concurrent TensorRT 10.x deserializations deadlock if every engine builds
+    its own Python ILogger doing synchronous I/O (releases GIL while TRT holds
+    its global logger mutex). Verify one shared logger per module and async
+    drain with profile-noise suppression."""
+    import time
+
+    module = _install_fake_tensorrt(monkeypatch, version="10.13.3")
+
+    class _ILogger:
+        pass
+
+    module.ILogger = _ILogger
+    module.Logger.INTERNAL_ERROR = 0
+    module.Logger.ERROR = 1
+    module.Logger.WARNING = 2
+    module.Logger.INFO = 3
+    module.Logger.VERBOSE = 4
+
+    l1 = trt_rt._shared_logger(module)
+    l2 = trt_rt._shared_logger(module)
+    assert l1 is l2
+
+    with caplog.at_level("WARNING", logger=trt_rt.log.name):
+        l1.log(module.Logger.WARNING, "bindingIndex 0 is not in profile 1")
+        l1.log(module.Logger.WARNING, "real tensorrt warning")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if any("real tensorrt warning" in r.getMessage() for r in caplog.records):
+                break
+            time.sleep(0.02)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("real tensorrt warning" in m for m in messages), messages
+    assert not any("is not in profile" in m for m in messages), messages
+
+
+def test_cuda_runtime_prefers_direct_dlopen_without_forking_ldconfig(monkeypatch):
+    """CudaRuntime must not invoke ctypes.util.find_library() (which forks
+    `/sbin/ldconfig -p` over a pipe and races with concurrent multiprocessing
+    forks) when direct ctypes.CDLL('libcudart.so') succeeds."""
+    fake = _FakeCudart()
+    monkeypatch.setattr(trt_rt.ctypes, "CDLL", lambda name: fake)
+    monkeypatch.setattr(
+        trt_rt.ctypes.util,
+        "find_library",
+        lambda name: pytest.fail(f"find_library({name!r}) must not run when CDLL works"),
+    )
+    rt = trt_rt.CudaRuntime()
+    rt.close()

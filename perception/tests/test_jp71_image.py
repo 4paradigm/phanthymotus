@@ -111,3 +111,42 @@ def test_build_common_maps_jp71_to_jetson_jp7_1():
         text=True,
     ).strip()
     assert out == "71|jetson-jp7.1"
+
+
+def test_jp71_tensorrt_and_whisper_bundles_are_complete():
+    from utils import install_whisper_turbo as wt
+    from utils.model_downloader import (
+        ACTION_MODEL_BUNDLES,
+        DEPTH_MODEL_BUNDLES,
+        HAND_MODEL_BUNDLES,
+        OCR_MODEL_BUNDLES,
+        POSE_MODEL_BUNDLES,
+        VITS2_MODEL_ARCHIVES,
+        VOP_MODEL_BUNDLES,
+    )
+
+    for table in (
+        OCR_MODEL_BUNDLES,
+        DEPTH_MODEL_BUNDLES,
+        POSE_MODEL_BUNDLES,
+        HAND_MODEL_BUNDLES,
+        ACTION_MODEL_BUNDLES,
+        VOP_MODEL_BUNDLES["yoloe-26s-seg"],
+        VOP_MODEL_BUNDLES["ovdeim-m-768"],
+    ):
+        assert "jp71" in table
+        for meta in table["jp71"]["files"].values():
+            assert meta["size"] > 0 and len(meta["sha256"]) == 64
+
+    vits2 = VITS2_MODEL_ARCHIVES["jp71"]
+    assert vits2["archive"].endswith(".tar.gz")
+    assert vits2["size"] > 0 and len(vits2["sha256"]) == 64
+
+    assert "jp71" in wt.RUNTIMES
+    names = set(wt.JP71_RUNTIME)
+    assert "jp71/bin/whisper_turbo_worker" in names
+    assert {"libggml.so", "libggml-base.so", "libggml-cpu.so", "libggml-cuda.so", "libwhisper.so"} == {
+        n.rsplit("/", 1)[1].split(".so.")[0] + ".so" for n in names if "/lib/" in n
+    }
+    for pin in wt.JP71_RUNTIME.values():
+        assert pin["size"] > 0 and len(pin["sha256"]) == 64

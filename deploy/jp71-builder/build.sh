@@ -41,6 +41,7 @@ in_builder() {
         -e MAX_JOBS="${MAX_JOBS:-8}" \
         -e CUDA_VERSION="${CUDA_VERSION}" \
         -e CUDA_HOME="${CUDA_HOME}" \
+        -e CPLUS_INCLUDE_PATH="${CUDA_HOME}/include/cccl" \
         -e CUDA_ARCH="${CUDA_ARCH}" \
         "$@" "$IMAGE" \
         bash -ec 'git config --global --add safe.directory "*"; '"$CMD"
@@ -50,6 +51,14 @@ case "$RECIPE" in
 ort)
     [ -d "$WORK/onnxruntime" ] || git clone -q --depth 1 --branch "${ORT_TAG}" \
         --recurse-submodules --shallow-submodules https://github.com/microsoft/onnxruntime.git "$WORK/onnxruntime"
+    # Apply local compatibility fixes idempotently (e.g. PadFusion null-shape
+    # dereference on FP16 models such as SenseVoice GPU).
+    for p in "$HERE"/patches/ort-*.patch; do
+        [ -f "$p" ] || continue
+        if ! patch -d "$WORK/onnxruntime" -p1 -R --dry-run -s < "$p" >/dev/null 2>&1; then
+            patch -d "$WORK/onnxruntime" -p1 -s < "$p"
+        fi
+    done
     CMD='cd onnxruntime && ./build.sh --config Release --build_dir /w/ort-build \
         --build_shared_lib --build_wheel --parallel "$MAX_JOBS" --nvcc_threads 1 --skip_tests \
         --skip_submodule_sync --allow_running_as_root --compile_no_warning_as_error \
@@ -62,8 +71,17 @@ sherpa)
     [ -d "$WORK/ort-build/Release" ] || { echo "build ort first (need $WORK/ort-build/Release)" >&2; exit 1; }
     [ -d "$WORK/sherpa-onnx" ] || git clone -q --depth 1 --branch "${SHERPA_TAG}" \
         https://github.com/k2-fsa/sherpa-onnx.git "$WORK/sherpa-onnx"
-    CMD='cd sherpa-onnx && python3 setup.py bdist_wheel && ls -lh dist/*.whl && sha256sum dist/*.whl'
-    in_builder -e SHERPA_ONNXRUNTIME_LIB_DIR=/w/ort-build/Release \
+    # Stage only the shared libraries from ort-build/Release so sherpa-onnx's
+    # CMake glob (libonnxruntime*) does not sweep ~80 MB of static .a build
+    # archives into the wheel.
+    CMD='rm -rf /w/ort-libs && mkdir -p /w/ort-libs
+        cp -a /w/ort-build/Release/libonnxruntime*.so* /w/ort-libs/
+        cd sherpa-onnx
+        git checkout -- sherpa-onnx/python/sherpa_onnx/__init__.py 2>/dev/null || true
+        rm -rf build dist sherpa_onnx.egg-info
+        python3 setup.py bdist_wheel
+        ls -lh dist/*.whl && sha256sum dist/*.whl'
+    in_builder -e SHERPA_ONNXRUNTIME_LIB_DIR=/w/ort-libs \
         -e SHERPA_ONNXRUNTIME_INCLUDE_DIR=/w/onnxruntime/include/onnxruntime/core/session \
         -e SHERPA_ONNX_MAKE_ARGS=-j"${MAX_JOBS:-8}" \
         -e "SHERPA_ONNX_CMAKE_ARGS=-DSHERPA_ONNX_ENABLE_GPU=ON -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF -DSHERPA_ONNX_ENABLE_BINARY=OFF" ;;
@@ -92,7 +110,7 @@ whisper)
         cmake --build ggml-build --target ggml ggml-base ggml-cpu ggml-cuda -j "$MAX_JOBS"
         rm -rf jp71 && mkdir -p jp71/lib jp71/bin rt
         cp ggml-build/ggml/src/libggml.so.0.9.5 ggml-build/ggml/src/libggml-base.so.0.9.5 \
-           ggml-build/ggml/src/libggml-cpu.so.0.9.5 ggml-build/ggml/src/libggml-cuda/libggml-cuda.so.0.9.5 jp71/lib/
+           ggml-build/ggml/src/libggml-cpu.so.0.9.5 ggml-build/ggml/src/ggml-cuda/libggml-cuda.so.0.9.5 jp71/lib/
         for l in jp71/lib/*.so.0.9.5; do ln -sf "$PWD/$l" rt/$(basename "$l" .0.9.5); done
         cd stage
         g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -DWHISPER_SHARED -DWHISPER_BUILD \
