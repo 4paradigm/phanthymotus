@@ -515,12 +515,13 @@ class MotionEngine:
                                         if act_id:
                                             event_to_emit = ActiveActionEvent(act_id, "completed", {"ok": True})
                         else:
+                            loop_start = max(0, min(len(self._traj.segments) - 1, int(self._traj.loop_start_seg)))
                             self._seg_idx -= 1
-                            if self._seg_idx < 0:
+                            if self._seg_idx < loop_start:
                                 self._reverse = False
                                 self._loop_count += 1
                                 if self._traj.repeat == -1 or self._loop_count < self._traj.repeat:
-                                    self._seg_idx = 0
+                                    self._seg_idx = loop_start
                                 else:
                                     act_id = self._active_action_id
                                     self._active_action_id = None

@@ -1087,13 +1087,15 @@ class SpatialActionSequencePlugin:
             return
         if not isinstance(payload, dict):
             return
-        if (
-            "joints" in payload
-            or ("names" in payload and "positions" in payload)
-            or ("name" in payload and "position" in payload)
+        if any(k in payload for k in ("tasks", "targets", "eef_pose", "values")):
+            self._on_eef_ros(msg, payload=payload)
+        elif (
+            isinstance(payload.get("joints"), (list, dict))
+            or (isinstance(payload.get("names"), list) and isinstance(payload.get("positions"), list))
+            or (isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list))
         ):
             self._on_skeleton_ros(msg, payload=payload)
-        elif any(k in payload for k in ("tasks", "targets", "eef_pose", "position", "values")):
+        elif "position" in payload:
             self._on_eef_ros(msg, payload=payload)
 
     def _on_eef_ros(self, msg, *, payload: dict | None = None) -> None:

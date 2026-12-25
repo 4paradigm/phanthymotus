@@ -1143,6 +1143,55 @@ def test_start_without_downstream_descriptor_fails_closed_and_loop_block_isolate
     assert plan.loop_start_seg == 1
     assert len(plan.segments) == 2
 
+    # Drive step_tick through 2 full ping_pong cycles and verify approach segment (idx=0) is NEVER re-entered
+    plan_pp = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[
+            {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.3, 0.2, 0.1]},
+            {
+                "type": "loop",
+                "repeat": -1,
+                "ping_pong": True,
+                "steps": [
+                    {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.4, 0.3, 0.1]},
+                ],
+            },
+        ],
+    )
+    assert plan_pp.loop_start_seg == 1 and plan_pp.ping_pong is True
+    engine = plugin._engine
+    engine.start_trajectory(None, plan_pp, plugin._q_meas)
+    q_sim = plugin._q_meas.copy()
+    entered_loop = False
+    reentered_prefix = False
+    now_ms = int(time.time() * 1000)
+    for _ in range(400):
+        q_out, _ = engine.step_tick(0.02, q_sim, joint_obs_stamp_ms=now_ms)
+        if q_out is not None:
+            q_sim = q_out.copy()
+        if engine._seg_idx >= 1:
+            entered_loop = True
+        elif entered_loop and engine._seg_idx == 0:
+            reentered_prefix = True
+        if engine._loop_count >= 2:
+            break
+    assert entered_loop is True
+    assert engine._loop_count >= 2
+    assert reentered_prefix is False
+
+    # Verify _on_auto_input_ros routes {"name": "right_arm", "position": [...]} to eef (not dropped by skeleton)
+    import json as _json
+
+    class _EefMsg:
+        data = _json.dumps({
+            "name": "right_arm",
+            "position": [0.4, -0.2, 1.0],
+            "obs_stamp_ms": int(time.time() * 1000),
+        })
+
+    plugin._on_auto_input_ros(_EefMsg())
+    assert plugin._engine._mode == "stream"
+
 
 def test_home_joints_three_tier_and_dynamic_torso_frame():
     # 1. Startup-measured home_joints (non-zero!) & dynamic 'torso' frame tracking live lift height

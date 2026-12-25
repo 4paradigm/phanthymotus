@@ -13,21 +13,16 @@ import logging
 import os
 import ssl
 import time
-import urllib.parse
 import urllib.request
 
 log = logging.getLogger(__name__)
 
 _TLS: ssl.SSLContext | None = None
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def _get_tls_context(url: str) -> ssl.SSLContext | None:
-    """Relax TLS verification ONLY for loopback Agent Core /api/acp/complete self-signed certs."""
+def _get_tls_context() -> ssl.SSLContext:
+    """Lazy TLS context matching navi's original self-signed Agent Core behavior."""
     global _TLS
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
-        return None
     if _TLS is None:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -61,7 +56,7 @@ def post_acp_complete(
         headers={"Content-Type": "application/json"},
     )
     try:
-        urllib.request.urlopen(req, timeout=timeout_s, context=_get_tls_context(url)).read()
+        urllib.request.urlopen(req, timeout=timeout_s, context=_get_tls_context()).read()
         log.info("%s ACP %s: %s", tool, status, result.get("reason", ""))
     except Exception as error:  # noqa: BLE001
         log.warning("%s ACP callback failed (%s): %s", tool, status, error)
