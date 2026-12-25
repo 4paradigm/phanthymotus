@@ -452,6 +452,10 @@ class CollisionChecker:
                         dn = float(np.linalg.norm(diff))
                         nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
                         close.append(CollisionPairInfo(ca.link, cb.link, clear, c1, c2, nrm))
+                if not np.isfinite(min_clear):
+                    # No pair entered the broad-phase window (margin_m + activation_dist_m);
+                    # report the window threshold as a conservative lower bound instead of inf/null.
+                    min_clear = thresh
 
         # 2. Explicit floor/table plane for ALL actuated-movable links
         if self.floor_z_m is not None:

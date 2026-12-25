@@ -16,7 +16,7 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 通用跨构型全身空间控制卡片（`Space → Control`），将三维空间目标、组合轨迹或关节目标转换为 50 Hz `motus.control/1` `joint_position` 流（`control/joint`）：
 
 - **输入与输出**：必选 `sensor/skeleton`（画布显式传入绝对话题，禁止飞线）、可选 `control/eef`（多部件 `tasks` 实时流，强制 `obs_stamp_ms`）；输出 `control/joint`（默认 `/actucore/spatial_action_sequence/cmd`）。启动时调用 `control_stream/negotiate.check` 与下游驱动 `control_interface` 对账。
-- **12 个动作**：4 个生命周期/配置动作（`start`、`stop`、`info`、`config`）+ 8 个空间动作（`get_state`、`move`（`auto`/`joint`/`linear`/`avoid`）、`movej`、`execute`（`move`/`movej`/`arc`/`spline`/`wait`/`look_at`/`aperture`/`loop` 及 `parallel` 并发编排）、`stop_motion`、`set_frame`、`remove_frame`、`interrupt` 钩子）。
+- **11 个动作 + 2 个中断钩子**：4 个生命周期/配置动作（`start`、`stop`、`info`、`config`）+ 7 个空间动作（`get_state`、`move`（`auto`/`joint`/`linear`/`avoid`）、`movej`、`execute`（`move`/`movej`/`arc`/`spline`/`wait`/`look_at`/`aperture`/`loop` 及 `parallel` 并发编排）、`stop_motion`、`set_frame`、`remove_frame`），以及 `x-hooks` 中断钩子（`on_interrupt_motion` / `on_interrupt_all` → `stop_motion`）。
 - **安全与协同语义**：
   - **严格 `part` 隔离 + 三级可达性诊断**：单步 `move` 永远只动所选 `part`（绝不静默动腰）；当目标超出单臂臂展但调整腰/升降柱可达时返回 `torso_adjustment_required` 与 `suggested_torso`（由 Agent 决定是否调腰或 `execute` 并行协同），仍不可达时返回 `out_of_reach` 与 `suggested_base_pose`。
   - **硬约束 QP + 碰撞复核**：`control/eef` 实时流路径每 tick 由 Task-Space QP 求解并在下发前经 `evaluate(q_next)` 复核（不可行或越界时原地保持）；离散轨迹（`move`/`movej`/`execute`）在规划阶段逐采样点校验自碰撞/地面/躯干倾角/质心约束，执行期再叠加关节限位与速度钳位。

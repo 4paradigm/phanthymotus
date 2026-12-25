@@ -281,7 +281,14 @@ class TrajectoryPlanner:
             smoothed.append(knots[-1])
             knots = smoothed
 
-        v_max = np.maximum(self.tree.act_max_vel * speed, 1e-3)
+        v_scale = np.full(self.tree.dof, float(speed), dtype=float)
+        # Keep gaze/head (task_kind == "look_at") joints well below the uniform contact guard
+        # (embodiment-agnostic: gives ~2x free-space lag headroom under following_error_rad=0.26).
+        for pspec in self.tree.parts.values():
+            if pspec.task_kind == "look_at":
+                for idx_h in pspec.act_indices:
+                    v_scale[idx_h] = min(v_scale[idx_h], 0.5)
+        v_max = np.maximum(self.tree.act_max_vel * v_scale, 1e-3)
         a_max = np.maximum(2.0 * v_max, 1e-2)
         m = len(knots)
         seg_dt: list[float] = []
@@ -793,7 +800,6 @@ class TrajectoryPlanner:
 
         knots = [q_start.copy()]
         q_cur = q_start.copy()
-        any_torso = False
         for k in range(1, n_pts + 1):
             frac = k / float(n_pts)
             th = theta0 + frac * sweep
@@ -812,7 +818,6 @@ class TrajectoryPlanner:
             if not sr.converged:
                 raise PlanError("out_of_reach", f"arc waypoint {k}/{n_pts} unreachable (err={sr.max_pos_err_m:.4f} m)")
             q_cur = sr.q_next
-            any_torso = any_torso or sr.recruited_shared_torso
             knots.append(q_cur.copy())
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
@@ -821,7 +826,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=any_torso,
+            recruited_shared_torso=False,
         )
 
     def plan_spline(
@@ -867,7 +872,6 @@ class TrajectoryPlanner:
 
         knots = [q_start.copy()]
         q_cur = q_start.copy()
-        any_torso = False
         for idx, p_k in enumerate(dense):
             sr = self.solver.solve_ik(
                 q_cur,
@@ -880,7 +884,6 @@ class TrajectoryPlanner:
             if not sr.converged:
                 raise PlanError("out_of_reach", f"spline sample {idx + 1}/{len(dense)} unreachable")
             q_cur = sr.q_next
-            any_torso = any_torso or sr.recruited_shared_torso
             knots.append(q_cur.copy())
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
@@ -889,7 +892,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, label=f"spline:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=any_torso,
+            recruited_shared_torso=False,
         )
 
     # ── Sequence Planner (execute) ───────────────────────────────────────────

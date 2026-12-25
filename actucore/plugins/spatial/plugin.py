@@ -453,6 +453,8 @@ class SpatialActionSequencePlugin:
                 "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
                 "pruned_collision_pairs": list(self._collision.pruned_pairs) if self._collision is not None else [],
             }
+            if self._tree is not None and any(t == "prismatic" for t in self._tree.act_types):
+                out["prismatic_contact_guard_basis"] = "estimated_uncalibrated"
             if self._error:
                 out["error"] = self._error
             return out
