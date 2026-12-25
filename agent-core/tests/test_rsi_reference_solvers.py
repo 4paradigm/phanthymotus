@@ -19,11 +19,13 @@ V13 = runpy.run_path(str(GRASP / "v13/solver.py"))
 V14 = runpy.run_path(str(GRASP / "v14/solver.py"))
 V15 = runpy.run_path(str(GRASP / "v15/solver.py"))
 V16 = runpy.run_path(str(GRASP / "v16/solver.py"))
+V18 = runpy.run_path(str(GRASP / "v18/solver.py"))
 LOCATOR_V9 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v9/solver.py"))
 LOCATOR_V10 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v10/solver.py"))
 LOCATOR_V11 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v11/solver.py"))
 LOCATOR_V12 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v12/solver.py"))
 LOCATOR_V13 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v13/solver.py"))
+LOCATOR_V14 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v14/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -359,21 +361,43 @@ def test_v10_rolled_bottle_to_v15_mid_body_pick(body_color):
     assert path[7]["center"][2] == pytest.approx(data["place_pose"][2] + .030)
 
 
-@pytest.mark.parametrize("locator", [LOCATOR_V11, LOCATOR_V12, LOCATOR_V13], ids=["v11", "v12", "v13"])
-@pytest.mark.parametrize("x, y, degrees, strategy", [
-    (.585, -.018, 63., "rake"), (.617, .111, 22.5, "pinch"),
-])
-def test_fallen_bottle_to_v16_extraction(locator, x, y, degrees, strategy):
+def fallen_cloud(x, y, degrees, clutter=None):
     phi = math.radians(degrees)
     axis = np.array([math.cos(phi), math.sin(phi)])
     offsets = np.r_[np.repeat(np.linspace(-.070, .032, 35), 5), np.linspace(.072, .086, 15)]
     xy = [x, y] + offsets[:, None]*axis
     xyz = np.column_stack((xy, np.repeat([-.380, -.408], [175, 15])))
-    rgb = np.full((1, len(xy), 3), (110, 110, 110), dtype=np.uint8)
-    rgb[0, (offsets < -.034) | (offsets > .070)] = [190, 26, 35]
-    cloud = xyz, np.zeros(len(xy), dtype=int), np.arange(len(xy))
-    target, = locator["_fallen_bottles"](rgb, cloud, -.440, -.185, .563, [])
+    if clutter is not None:
+        xyz = np.vstack((xyz, clutter))
+    rgb = np.full((1, len(xyz), 3), 110, dtype=np.uint8)
+    rgb[0, np.flatnonzero((offsets < -.034) | (offsets > .070))] = [190, 26, 35]
+    cloud = xyz, np.zeros(len(xyz), dtype=int), np.arange(len(xyz))
+    return rgb, cloud, -.440, -.185, .563, []
+
+
+@pytest.mark.parametrize("locator, grasp", [
+    (LOCATOR_V11, V16), (LOCATOR_V12, V16), (LOCATOR_V13, V16), (LOCATOR_V14, V18),
+], ids=["v11-v16", "v12-v16", "v13-v16", "v14-v18"])
+@pytest.mark.parametrize("x, y, degrees, strategy", [
+    (.585, -.018, 63., "rake"), (.617, .111, 22.5, "pinch"),
+])
+def test_fallen_bottle_to_extraction(locator, grasp, x, y, degrees, strategy):
+    target, = locator["_fallen_bottles"](*fallen_cloud(x, y, degrees))
     assert target["target_pose"] == pytest.approx([x, y, -.409])
     assert target["isolated"] and target["reachable"] and target["needs_extract"]
-    plan = V16["solve"](fallen(*target["target_pose"][:2], target["bottle_yaw_rad"]))
+    assert "hook_y_m" not in target
+    plan = grasp["solve"](fallen(*target["target_pose"][:2], target["bottle_yaw_rad"]))
     assert plan["mode"] == "extract" and plan.get("extract_strategy", "rake") == strategy
+
+
+def test_exposed_end_handoff_to_v18():
+    # Neighbor returns close the center lanes but leave +70 mm clear.
+    clutter = np.repeat([[.624, .009, -.340], [.624, .027, -.340]], 10, axis=0)
+    inputs = fallen_cloud(.5515, -.0057, 74.9, clutter)
+    old, = LOCATOR_V13["_fallen_bottles"](*inputs)
+    target, = LOCATOR_V14["_fallen_bottles"](*inputs)
+    assert not old["isolated"] and target["isolated"] and target["hook_y_m"] == .0643
+    data = fallen(*target["target_pose"][:2], target["bottle_yaw_rad"])
+    path = V18["solve"](dict(data, hook_y_m=target["hook_y_m"]))["extract_plan"]
+    assert path[2]["center"][1] == target["hook_y_m"]
+    assert path[3]["center"][:2] == pytest.approx([.390, .0293])

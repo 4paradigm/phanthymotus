@@ -273,6 +273,10 @@ class FrontdeskRunner:
             if (type(yaw) not in (float, int) or not math.isfinite(yaw)
                     or not isinstance(detection.get("needs_extract"), bool)):
                 return self._failed("localization_error")
+            if (hook_y := detection.get("hook_y_m")) is not None:
+                if type(hook_y) not in (float, int) or not -.02 <= hook_y <= .24 or not math.isfinite(hook_y):
+                    return self._failed("localization_error")
+                self.target["hook_y_m"] = float(hook_y)
         xy = self.target["place_pose"][:2]
         excluded = self.reserved + detection["occupied_slots"] + detection["unknown_slots"]
         if xy not in self.config.slots_xy_m or any(math.dist(xy, slot) < .09 for slot in excluded):

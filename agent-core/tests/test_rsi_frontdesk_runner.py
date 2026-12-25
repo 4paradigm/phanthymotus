@@ -268,6 +268,25 @@ async def test_extract_dry_run_never_mutates_or_assumes_a_post_pull_pose(desk):
     assert all(set(c) == {"action", "q_waypoints"} for c in desk.driver.checks)
 
 
+@pytest.mark.parametrize("hook_y", [.064, None, False, "0.064", -.021, .241])
+async def test_adaptive_hook_y_validated_before_planning(desk, hook_y):
+    recovery(desk, fallen(.5515, target_pose=[.5515, -.0057, -.409],
+                          bottle_yaw_rad=1.30725161, hook_y_m=hook_y))
+    desk.versions = {SOLVERS["perception"]: ["v14", "v13"], SOLVERS["control"]: ["v18", "v16"]}
+    desk.control = runpy.run_path(str(REFS / SOLVERS["control"] / "v18/solver.py"))["solve"]
+    run = await desk.run(**dict(REAL, dry_run=True, confirm_operator_present=False))
+    assert not desk.driver.motors
+    if hook_y is None or hook_y == .064:
+        assert run.stage == "dry_run" and run.telemetry["preflight_passed"]
+        plan, = desk.plans
+        assert plan.get("hook_y_m") == hook_y and ("hook_y_m" in plan) == (hook_y is not None)
+    else:
+        assert run.stage == "localization_error" and not desk.plans
+    # Non-finite numbers cannot round-trip through the JSON episode ledger.
+    for invalid in (float("inf"), float("nan")):
+        assert run._select_target(fallen(hook_y_m=invalid)).failure_tag == "localization_error"
+
+
 async def test_v9_v14_dry_run_accepts_direct_recovery_beyond_old_cutoff(desk):
     recovery(desk, fallen(.4465, needs_extract=False, bottle_yaw_rad=2.6006))
     desk.versions = {SOLVERS["perception"]: ["v9", "v8"], SOLVERS["control"]: ["v14", "v13"]}
