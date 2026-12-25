@@ -17,7 +17,9 @@ V11 = runpy.run_path(str(GRASP / "v11/solver.py"))
 V12 = runpy.run_path(str(GRASP / "v12/solver.py"))
 V13 = runpy.run_path(str(GRASP / "v13/solver.py"))
 V14 = runpy.run_path(str(GRASP / "v14/solver.py"))
+V15 = runpy.run_path(str(GRASP / "v15/solver.py"))
 LOCATOR_V9 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v9/solver.py"))
+LOCATOR_V10 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v10/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -332,3 +334,22 @@ def test_v9_locator_and_v14_grasp_agree_after_episode_8776e980(x, extract):
     if not extract:
         assert max(abs(q[5]) + abs(q[6]) for step in result["plan"]
                    for q in step.get("q_waypoints", [])) <= 1.45
+
+
+@pytest.mark.parametrize("body_color", [(190, 26, 35), (110, 110, 110)])
+def test_v10_rolled_bottle_to_v15_mid_body_pick(body_color):
+    phi = math.radians(151.5)
+    axis = np.array([math.cos(phi), math.sin(phi)])
+    offsets = np.r_[np.repeat(np.linspace(-.065, .005, 21), 5), np.linspace(.072, .086, 15)]
+    xy = [.445, .018] + offsets[:, None]*axis
+    xyz = np.column_stack((xy, np.repeat([-.380, -.408], [105, 15])))
+    rgb = np.full((1, len(xy), 3), body_color, dtype=np.uint8)
+    rgb[0, -15:] = [190, 26, 35]
+    cloud = xyz, np.zeros(len(xy), dtype=int), np.arange(len(xy))
+    target, = LOCATOR_V10["_fallen_bottles"](rgb, cloud, -.440, -.185, .560, [])
+    assert target["target_pose"] == pytest.approx([.445, .018, -.409])
+    assert target["isolated"] and not target["needs_extract"]
+    data = fallen(*target["target_pose"][:2], target["bottle_yaw_rad"])
+    path = V15["solve"](data)["plan"]
+    assert path[1]["center"][:2] == pytest.approx([.445, .018])
+    assert path[7]["center"][2] == pytest.approx(data["place_pose"][2] + .030)
