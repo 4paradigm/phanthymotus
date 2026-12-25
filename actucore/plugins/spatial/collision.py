@@ -208,9 +208,10 @@ class CollisionChecker:
                 elif cyl is not None:
                     r = float(cyl.attrib.get("radius", "0.03"))
                     length = float(cyl.attrib.get("length", "0.05"))
-                    # Standard cylinder-to-capsule half-length so flat chassis disks
-                    # (length <= 2*r) do not sprout a phantom hemisphere dome above their top face.
-                    half = max(0.0, 0.5 * length - r)
+                    # Outer-bounding capsule for limb cylinders (length >= 2*r: half = 0.5*length);
+                    # flat chassis disks (length < 2*r) collapse to a sphere (half = 0) to avoid
+                    # sprouting a phantom dome above their top face.
+                    half = 0.5 * length if length >= 2.0 * r else 0.0
                     p1 = (T @ np.array([0.0, 0.0, -half, 1.0]))[:3]
                     p2 = (T @ np.array([0.0, 0.0, half, 1.0]))[:3]
                     caps.append(Capsule(lname, p1, p2, r))

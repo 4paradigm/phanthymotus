@@ -30,10 +30,8 @@ from .frames import FrameRegistry
 from .kinematics import KinematicTree, quat_xyzw_to_matrix
 from .planner import PlannedTrajectory
 from .qp_solver import TaskTarget, WholeBodyQPSolver
-from .schema import MAX_SPEED_SCALE
+from .schema import DEFAULT_FOLLOWING_ERROR_M, DEFAULT_FOLLOWING_ERROR_RAD, MAX_SPEED_SCALE
 
-DEFAULT_FOLLOWING_ERROR_RAD = 0.26
-DEFAULT_FOLLOWING_ERROR_M = 0.05
 DEFAULT_STREAM_WATCHDOG_MS = 350.0
 
 

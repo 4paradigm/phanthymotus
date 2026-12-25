@@ -184,7 +184,6 @@ class PartSpec:
     tip_link: str
     task_kind: str  # pose | look_at | aperture | planar
     cost_tier: int  # 0=local arm/head/gripper, 1=shared torso/lift, 2=mobile base
-    tcp_offset: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=float))
     controllable_axes: tuple[str, ...] = ()
     joint_types: tuple[str, ...] = ()
 
@@ -317,7 +316,6 @@ class KinematicTree:
             uj.name: make_transform(rpy_to_matrix(uj.origin_rpy), uj.origin_xyz)
             for uj in self._topo_joints
         }
-        self.tcp_offsets: dict[str, np.ndarray] = {}
         self.parts: dict[str, PartSpec] = {}
         self.shared_ancestor_indices: tuple[int, ...] = ()
         self._build_parts()
@@ -504,7 +502,7 @@ class KinematicTree:
             tier = int(g.get("cost_tier")) if g.get("cost_tier") is not None else (
                 self.act_cost_tier[indices[0]] if indices else 0
             )
-            tip_link = str(g.get("tip_link") or self._deepest_link_for_joints(jnames))
+            tip_link = self._deepest_link_for_joints(jnames)
 
             if res in ("gripper", "hand", "fingers") or unit in ("normalized", "ratio"):
                 task_kind = "aperture"
@@ -516,7 +514,6 @@ class KinematicTree:
                 task_kind = "pose"
 
             jtypes = tuple(self.act_types[i] for i in indices)
-            tcp = self.tcp_offsets.get(gname, np.zeros(3, dtype=float))
             spec = PartSpec(
                 name=gname,
                 resource=res or gname,
@@ -526,7 +523,6 @@ class KinematicTree:
                 tip_link=tip_link,
                 task_kind=task_kind,
                 cost_tier=tier,
-                tcp_offset=tcp,
                 joint_types=jtypes,
             )
             self.parts[gname] = spec
@@ -581,7 +577,7 @@ class KinematicTree:
             else:
                 active = [False] * 6
                 for fk_s in sample_fks:
-                    J = self.link_jacobian(p.tip_link, fk_s, p.tcp_offset)
+                    J = self.link_jacobian(p.tip_link, fk_s)
                     J_local = J[:, list(p.act_indices)] if p.act_indices else J
                     for r in range(6):
                         if float(np.linalg.norm(J_local[r, :])) > 1e-4:
@@ -785,7 +781,7 @@ class KinematicTree:
         part = self.parts[part_name]
         T = fk[part.tip_link]
         R = T[:3, :3]
-        p = T[:3, 3] + R @ part.tcp_offset
+        p = T[:3, 3]
         return p, R
 
     def link_jacobian(
@@ -856,7 +852,7 @@ class KinematicTree:
         # Angular velocity error that rotates u_cur toward u_des: e_w = u_cur x u_des
         err = np.cross(u_cur, u_des)
         # Since du_cur/dt = w x u_cur = -[u_cur]_x w, we directly track angular velocity w_des = err
-        J_full = self.link_jacobian(self.parts[part_name].tip_link, fk, self.parts[part_name].tcp_offset)
+        J_full = self.link_jacobian(self.parts[part_name].tip_link, fk)
         # Project out roll around u_cur so only 2D gaze pitch/yaw are penalized
         P_perp = np.eye(3) - np.outer(u_cur, u_cur)
         return P_perp @ J_full[3:, :], P_perp @ err

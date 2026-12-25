@@ -6,6 +6,8 @@ from typing import Iterable
 
 ACP_COMPLETION_TIMEOUT_S = 120
 MAX_SPEED_SCALE = 0.8
+DEFAULT_FOLLOWING_ERROR_RAD = 0.26
+DEFAULT_FOLLOWING_ERROR_M = 0.05
 
 
 def build_tool_schema(
@@ -53,13 +55,13 @@ def build_tool_schema(
             "properties": {
                 "following_error_rad": {
                     "type": "number",
-                    "default": 0.35,
+                    "default": DEFAULT_FOLLOWING_ERROR_RAD,
                     "scope": "instance",
                     "description": "旋转关节跟踪误差阻挡阈值（rad，超限原地重锚报 blocked_by_contact，热更新）",
                 },
                 "following_error_m": {
                     "type": "number",
-                    "default": 0.05,
+                    "default": DEFAULT_FOLLOWING_ERROR_M,
                     "scope": "instance",
                     "description": "平移滑轨跟踪误差阻挡阈值（m，超限原地重锚报 blocked_by_contact，热更新）",
                 },
@@ -95,7 +97,6 @@ def build_tool_schema(
                         "stop_motion",
                         "set_frame",
                         "remove_frame",
-                        "interrupt",
                     ],
                 },
                 "part": {

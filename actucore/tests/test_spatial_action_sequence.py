@@ -544,10 +544,40 @@ def test_schema_declares_completion_hooks_and_interrupt():
     plugin = _make_loaded_plugin()
     tool = plugin.get_tools()[0]
     schema = tool["inputSchema"]
-    assert "interrupt" in schema["properties"]["action"]["enum"]
+    assert "interrupt" not in schema["properties"]["action"]["enum"]
+    assert "stop_motion" in schema["properties"]["action"]["enum"]
     assert "move" in schema["x-completion"]["actions"]
     assert schema["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
     assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head", "gripper"]
+
+
+def test_following_error_rad_defaults_and_safety_bounds_consistent():
+    import yaml
+    from pathlib import Path
+    from plugins.spatial.schema import DEFAULT_FOLLOWING_ERROR_RAD, build_tool_schema
+    from plugins.spatial.stream import MotionEngine
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
+    cfg_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    yaml_default = cfg_raw["plugins"]["spatial"]["following_error_rad"]
+    schema_default = build_tool_schema()["configSchema"]["properties"]["following_error_rad"]["default"]
+    assert yaml_default == DEFAULT_FOLLOWING_ERROR_RAD == schema_default == 0.26
+
+    plugin = _make_loaded_plugin()
+    # Runtime config cannot loosen following_error_rad above DEFAULT_FOLLOWING_ERROR_RAD
+    too_loose = plugin.dispatch("action_sequence", {
+        "action": "config",
+        "following_error_rad": 0.35,
+    })
+    assert too_loose["ok"] is False
+    # Runtime config cannot disable collision margin (floor is 0.005 m)
+    zero_margin = plugin.dispatch("action_sequence", {
+        "action": "config",
+        "collision_margin_m": 0.0,
+    })
+    assert zero_margin["ok"] is False
+    # MotionEngine default matches single source of truth
+    assert MotionEngine.__init__.__kwdefaults__["following_error_rad"] == DEFAULT_FOLLOWING_ERROR_RAD
 
 
 def test_singularity_escape_straight_arm_and_inertia_prefers_arm():

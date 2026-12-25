@@ -373,8 +373,6 @@ class SpatialActionSequencePlugin:
             return self._handle_start(args)
         if action == "stop":
             return self._handle_stop()
-        if action == "interrupt":
-            return self._handle_stop_motion({"part": "all"})
         if action == "get_state":
             return self._handle_get_state()
         if action == "move":
@@ -446,10 +444,10 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_rad must be a number, not bool"}
                 v = float(raw_v)
-                # Upper bound matches the measured Kuavo 5-W #026 free-space envelope (0.35 rad at speed <= 0.8);
-                # LLM config calls may tighten the guard but never loosen it above 0.35 rad.
-                if not math.isfinite(v) or v <= 0.0 or v > 0.35:
-                    return {"ok": False, "error": "following_error_rad must be in (0, 0.35]"}
+                # Ceiling equals DEFAULT_FOLLOWING_ERROR_RAD (0.26 rad, ~21% above measured #026
+                # worst-case speed=0.8 lag of 0.2144 rad); LLM config may tighten but never loosen.
+                if not math.isfinite(v) or v <= 0.0 or v > DEFAULT_FOLLOWING_ERROR_RAD:
+                    return {"ok": False, "error": f"following_error_rad must be in (0, {DEFAULT_FOLLOWING_ERROR_RAD}]"}
                 parsed_hot["following_error_rad"] = v
             if "following_error_m" in args:
                 raw_v = args["following_error_m"]
@@ -465,8 +463,8 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_m, bool):
                     return {"ok": False, "error": "collision_margin_m must be a number, not bool"}
                 v = float(raw_m)
-                if not math.isfinite(v) or v < 0.0 or v > 0.5:
-                    return {"ok": False, "error": "collision_margin_m must be in [0, 0.5]"}
+                if not math.isfinite(v) or v < 0.005 or v > 0.5:
+                    return {"ok": False, "error": "collision_margin_m must be in [0.005, 0.5]"}
                 parsed_restart["collision_margin_m"] = v
             if "urdf_topic" in args:
                 t = str(args["urdf_topic"] or "").strip()
@@ -780,7 +778,7 @@ class SpatialActionSequencePlugin:
                     float(np.linalg.norm(tree.joints[tree.act_joint_names[idx]].origin_xyz))
                     for idx in spec.act_indices[1:]
                     if tree.act_joint_names[idx] in tree.joints
-                ) + float(np.linalg.norm(spec.tcp_offset))
+                )
                 if chain_len > 0.05:
                     part_entry["reach_m"] = round(chain_len, 3)
             parts_out[pname] = part_entry

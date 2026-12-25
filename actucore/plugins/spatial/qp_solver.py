@@ -312,7 +312,7 @@ class WholeBodyQPSolver:
             first_t = tasks[0]
             if first_t.part in self.tree.parts and first_t.mode in ("pose", "delta", "velocity"):
                 ps = self.tree.parts[first_t.part]
-                J0 = self.tree.link_jacobian(ps.tip_link, fk, ps.tcp_offset)[:3, :]
+                J0 = self.tree.link_jacobian(ps.tip_link, fk)[:3, :]
                 rows = np.where(first_t.pos_mask)[0] if first_t.pos_mask is not None else np.array([0, 1, 2])
                 act_cols = sorted(allowed)
                 if act_cols and len(rows) > 0:
@@ -400,7 +400,7 @@ class WholeBodyQPSolver:
                     g -= wt * (J_g.T @ v_g)
 
             elif task.mode == "velocity":
-                J = self.tree.link_jacobian(pspec.tip_link, fk, pspec.tcp_offset)
+                J = self.tree.link_jacobian(pspec.tip_link, fk)
                 if task.linear_vel is not None:
                     Jp = J[:3, :]
                     H += wt * (Jp.T @ Jp)
@@ -412,7 +412,7 @@ class WholeBodyQPSolver:
 
             elif task.mode in ("pose", "delta"):
                 p_cur, R_cur = self.tree.part_pose(task.part, fk)
-                J = self.tree.link_jacobian(pspec.tip_link, fk, pspec.tcp_offset)
+                J = self.tree.link_jacobian(pspec.tip_link, fk)
                 if task.position is not None:
                     pmask = task.pos_mask if task.pos_mask is not None else np.ones(3, dtype=bool)
                     rows = np.where(pmask)[0]
@@ -436,8 +436,8 @@ class WholeBodyQPSolver:
             if part_a in self.tree.parts and part_b in self.tree.parts:
                 p_a, R_a = self.tree.part_pose(part_a, fk)
                 p_b, R_b = self.tree.part_pose(part_b, fk)
-                J_a = self.tree.link_jacobian(self.tree.parts[part_a].tip_link, fk, self.tree.parts[part_a].tcp_offset)
-                J_b = self.tree.link_jacobian(self.tree.parts[part_b].tip_link, fk, self.tree.parts[part_b].tcp_offset)
+                J_a = self.tree.link_jacobian(self.tree.parts[part_a].tip_link, fk)
+                J_b = self.tree.link_jacobian(self.tree.parts[part_b].tip_link, fk)
                 # Keep world-frame relative vector p_a - p_b equal to R_b @ rel_p_des
                 p_rel_des_w = R_b @ rel_p_des
                 e_rel_p = p_rel_des_w - (p_a - p_b)
