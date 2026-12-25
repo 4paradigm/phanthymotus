@@ -6,10 +6,11 @@ Design guarantees:
 - For links with only ``<mesh>`` geometry (no primitives), synthesizes
   kinematic-bone capsules along parent->child joint segments as a geometric
   estimate (not an exact mesh hull).
-- Excludes only 1-hop parent-child links (and fixed-joint rigid clusters) plus
-  any ``disabled_collision_pairs`` explicitly declared by the driver — never
-  permanently prunes non-adjacent arm-vs-torso pairs just because nominal pose
-  clearance is close to ``margin_m``.
+- Excludes 1-hop parent-child links (and fixed-joint rigid clusters), any
+  ``disabled_collision_pairs`` explicitly declared by the driver, and only
+  invariant mechanical-housing overlaps that remain intersecting (< 0 m) across
+  ``q_nom`` and 5 full-range joint configurations (logged once) — never prunes
+  a non-adjacent arm-vs-torso pair that overlaps at startup/nominal pose.
 - Explicit floor/table guard: active only when ``workspace_z_min_m`` or
   ``descriptor.floor_z_m`` is explicitly provided (never guesses from root link
   names and never disables itself when links cross below the floor).
@@ -20,12 +21,15 @@ Design guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
 from .kinematics import KinematicTree, make_transform, rpy_to_matrix
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -308,15 +312,25 @@ class CollisionChecker:
     def _rebuild_pairs(self) -> None:
         self.check_pairs.clear()
         fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
-        # Also sample a small interior perturbation so pairs that merely touch in one pose
-        # are not permanently pruned; only permanent mechanical housing overlaps are excluded.
-        q_pert = self.tree.q_nom.copy()
-        for k in range(self.tree.dof):
-            if not self.tree.act_locked[k] and self.tree.act_types[k] != "continuous":
-                span = self.tree.act_upper[k] - self.tree.act_lower[k]
-                mid = 0.5 * (self.tree.act_lower[k] + self.tree.act_upper[k])
-                q_pert[k] = q_pert[k] + (0.08 * span if q_pert[k] <= mid else -0.08 * span)
-        fk_pert = self.tree.forward_kinematics(q_pert)
+        # Sample 5 full-range joint configurations in addition to q_nom.
+        # A non-adjacent pair is pruned ONLY if its capsules overlap (< 0.0 m)
+        # across EVERY sampled configuration (permanent mechanical housing overlap
+        # such as multi-axis gimbals or nested cylinder sockets). Any pair that
+        # separates in even one configuration (e.g. an arm resting against the
+        # torso at startup) is NEVER pruned.
+        lo = self.tree.act_lower
+        hi = self.tree.act_upper
+        span = np.maximum(hi - lo, 0.0)
+        q_mid = 0.5 * (lo + hi)
+        q_samples = [
+            q_mid,
+            np.clip(lo + 0.25 * span, lo, hi),
+            np.clip(lo + 0.75 * span, lo, hi),
+            np.clip(q_mid + np.where(np.arange(self.tree.dof) % 2 == 0, 0.35, -0.35) * span, lo, hi),
+            np.clip(q_mid + np.where(np.arange(self.tree.dof) % 2 == 0, -0.35, 0.35) * span, lo, hi),
+        ]
+        fk_samples = [fk_nom] + [self.tree.forward_kinematics(q) for q in q_samples]
+        pruned_pairs: list[tuple[str, str]] = []
         n = len(self.capsules)
         for i in range(n):
             ca = self.capsules[i]
@@ -329,18 +343,24 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                # Skip only pairs whose capsules intersect at BOTH q_nom and perturbed pose (< 0.0 m),
-                # i.e. permanent adjacent mechanical housings; never prune arm-vs-torso pairs.
-                pa1, pa2 = self._world_seg(ca, fk_nom)
-                pb1, pb2 = self._world_seg(cb, fk_nom)
-                _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                if dist - ca.radius - cb.radius < 0.0:
-                    qa1, qa2 = self._world_seg(ca, fk_pert)
-                    qb1, qb2 = self._world_seg(cb, fk_pert)
-                    _, _, dist2 = segment_segment_closest_points(qa1, qa2, qb1, qb2)
-                    if dist2 - ca.radius - cb.radius < 0.0:
-                        continue
+                always_overlapping = True
+                for fk in fk_samples:
+                    pa1, pa2 = self._world_seg(ca, fk)
+                    pb1, pb2 = self._world_seg(cb, fk)
+                    _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
+                    if dist - (ca.radius + cb.radius) >= 0.0:
+                        always_overlapping = False
+                        break
+                if always_overlapping:
+                    pruned_pairs.append(key)
+                    continue
                 self.check_pairs.append((i, j))
+        if pruned_pairs:
+            log.info(
+                "CollisionChecker pruned %d invariant mechanical-housing overlap pair(s): %s",
+                len(pruned_pairs),
+                sorted(set(pruned_pairs)),
+            )
         # Precompute vectorized index & radius-sum arrays as one atomic tuple for lock-free reads in evaluate()
         if self.check_pairs:
             pair_i = np.array([p[0] for p in self.check_pairs], dtype=np.intp)

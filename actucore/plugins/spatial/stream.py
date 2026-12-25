@@ -403,34 +403,33 @@ class MotionEngine:
                 self._traj = None
                 self._stream_tasks = []
                 self._mode = "idle"
-                if act_id:
-                    if seg_stop_on_contact:
-                        event_to_emit = ActiveActionEvent(
-                            act_id,
-                            "completed",
-                            {
-                                "ok": True,
-                                "contact_detected": True,
-                                "joint": self.tree.act_joint_names[bad_idx],
-                                "following_error": round(bad_err, 4),
-                            },
-                        )
-                    else:
-                        bad_jname = self.tree.act_joint_names[bad_idx]
-                        bad_unit = self.tree.act_units[bad_idx]
-                        bad_lim = self.following_error_m if self.tree.act_types[bad_idx] == "prismatic" else self.following_error_rad
-                        event_to_emit = ActiveActionEvent(
-                            act_id,
-                            "blocked_by_contact",
-                            {
-                                "ok": False,
-                                "error_code": "blocked_by_contact",
-                                "reason": f"{bad_jname} lag {bad_err:.3f} {bad_unit} > {bad_lim:.3f} {bad_unit}",
-                                "joint": bad_jname,
-                                "unit": bad_unit,
-                                "following_error": round(bad_err, 4),
-                            },
-                        )
+                if act_id and seg_stop_on_contact:
+                    event_to_emit = ActiveActionEvent(
+                        act_id,
+                        "completed",
+                        {
+                            "ok": True,
+                            "contact_detected": True,
+                            "joint": self.tree.act_joint_names[bad_idx],
+                            "following_error": round(bad_err, 4),
+                        },
+                    )
+                else:
+                    bad_jname = self.tree.act_joint_names[bad_idx]
+                    bad_unit = self.tree.act_units[bad_idx]
+                    bad_lim = self.following_error_m if self.tree.act_types[bad_idx] == "prismatic" else self.following_error_rad
+                    event_to_emit = ActiveActionEvent(
+                        act_id or "",
+                        "blocked_by_contact",
+                        {
+                            "ok": False,
+                            "error_code": "blocked_by_contact",
+                            "reason": f"{bad_jname} lag {bad_err:.3f} {bad_unit} > {bad_lim:.3f} {bad_unit}",
+                            "joint": bad_jname,
+                            "unit": bad_unit,
+                            "following_error": round(bad_err, 4),
+                        },
+                    )
                 out_q = self._q_cmd.copy()
                 out_obs_ms = joint_obs_stamp_ms
 

@@ -321,15 +321,23 @@ class WholeBodyQPSolver:
                     if s_min < 0.05:
                         eff_damping += 0.015 * math.exp(-((s_min / 0.025) ** 2))
 
-        # Dimensionally normalized kinetic-energy + joint-limit barrier metric:
-        # W_tilde_ii = M_ii(q) * barrier(q_i) / s_i^2
+        # Dimensionally normalized kinetic-energy + joint-limit barrier metric.
+        # Normalize w_phys across the active `allowed` set so directly commanding a heavy
+        # torso/lift part is not over-damped 50x relative to arms, while preserving relative
+        # inertia ratios when both torso and arms are active together.
         s = np.maximum(self.tree.act_max_vel, 1e-3)
         w_phys = self._inertia_barrier_weights(q, fk, base_inertia=base_inertia)
+        if allowed:
+            act_list = sorted(allowed)
+            mean_w = float(np.mean(w_phys[act_list]))
+            if mean_w > 1e-6:
+                w_phys = w_phys / mean_w
         W_reg = np.diag(eff_damping * w_phys / (s * s))
         H = W_reg.copy()
         g = np.zeros(n, dtype=float)
 
-        # Nullspace posture regularization toward q_nom (also normalized by s^2)
+        # Gentle posture regularization toward q_nom (unscaled by 1/s^2 so slower torso
+        # joints do not suffer an 8x restoring spring that biases move(torso, z) short of target).
         if self.posture_weight > 0.0:
             qd_post = np.zeros(n, dtype=float)
             for i in range(n):
@@ -340,7 +348,7 @@ class WholeBodyQPSolver:
                         else (self.tree.q_nom[i] - q[i])
                     )
                     qd_post[i] = 0.5 * diff
-            W_post = np.diag(self.posture_weight / (s * s))
+            W_post = np.diag(np.full(n, self.posture_weight, dtype=float))
             H += W_post
             g -= W_post @ qd_post
 

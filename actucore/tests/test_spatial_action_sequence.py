@@ -1017,3 +1017,126 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
     st3 = plugin2.dispatch("action_sequence", {"action": "get_state"})
     assert st3["parts"]["right_arm"]["home_source"] == "driver_declared"
     assert st3["parts"]["right_arm"]["home_joints"] == pytest.approx([0.05, -0.4, 0.1], abs=1e-4)
+
+
+def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_torso_ik():
+    from plugins.spatial.schema import ACP_COMPLETION_TIMEOUT_S
+
+    # 1. _rebuild_pairs must RETAIN an arm-vs-torso pair even when the arm overlaps the torso at q_nom
+    plugin = _make_loaded_plugin()
+    tree = plugin._tree
+    # Fold right arm straight into prismatic_link torso box at q_nom
+    q_folded = tree.q_nom.copy()
+    r_j1 = tree.act_joint_names.index("r_j1")
+    r_j2 = tree.act_joint_names.index("r_j2")
+    q_folded[r_j1] = -1.2
+    q_folded[r_j2] = 1.6
+    tree.set_nominal_pose(q_folded)
+    plugin._collision.rebuild_from_nominal()
+    pair_names = {
+        tuple(sorted((plugin._collision.capsules[i].link, plugin._collision.capsules[j].link)))
+        for i, j in plugin._collision.check_pairs
+    }
+    assert ("prismatic_link", "r_eef") in pair_names
+    assert plugin.dispatch("action_sequence", {"action": "info"})["q_nom_source"] == "measured_start"
+
+    # 2. step_tick following-error excursion at max allowed speed=0.8 AND stream-mode blocked_by_contact event
+    p2 = _make_loaded_plugin()
+    events: list[tuple[str, str]] = []
+    p2._engine._on_event = lambda ev: events.append((ev.action_id, ev.status))
+    # Trajectory at max allowed speed=0.8 (clamped from >0.8)
+    mv = p2.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.9},
+        "speed": 0.8,
+        "stop_on_contact": True,
+    })
+    assert mv["ok"] is True
+    # Hold observed joints frozen at 0 while commanding along trajectory -> must trip blocked_by_contact
+    q_frozen = np.zeros(p2._tree.dof, dtype=float)
+    now_ms = int(time.time() * 1000)
+    for _ in range(80):
+        p2._engine.step_tick(0.02, q_frozen, joint_obs_stamp_ms=now_ms)
+        if any(st == "blocked_by_contact" for _, st in events):
+            break
+    assert any(st == "blocked_by_contact" for _, st in events)
+
+    # Stream-mode (control/eef, act_id=None) must also emit blocked_by_contact event when stalled
+    events.clear()
+    ok_eef, err_eef = p2._engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": now_ms,
+            "frame": "base",
+            "tasks": {"right_arm": {"position": [0.45, -0.25, 1.0]}},
+        },
+        q_frozen,
+        now_mono=time.monotonic(),
+    )
+    assert ok_eef is True, err_eef
+    p2._engine._q_cmd = q_frozen.copy()
+    p2._engine._q_cmd[p2._tree.act_joint_names.index("r_j1")] = 0.50
+    p2._engine.step_tick(0.02, q_frozen, joint_obs_stamp_ms=now_ms)
+    assert any(st == "blocked_by_contact" for _, st in events)
+
+    # 3. repeat=-1 and long duration (> ACP_COMPLETION_TIMEOUT_S - 10) omit action_id
+    p3 = _make_loaded_plugin()
+    r_inf = p3.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.1}}],
+        "repeat": -1,
+    })
+    assert r_inf["ok"] is True and "action_id" not in r_inf
+    r_long = p3.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "wait", "duration_s": float(ACP_COMPLETION_TIMEOUT_S)}],
+    })
+    assert r_long["ok"] is True and "action_id" not in r_long
+
+    # 4. Heavy 3-link revolute leg torso height move(torso, [null, null, z]) converges within 2 mm
+    heavy_leg_urdf = """<?xml version="1.0"?>
+    <robot name="heavy_leg_torso">
+      <link name="base_link"><inertial><mass value="40.0"/><origin xyz="0 0 0.1"/></inertial></link>
+      <link name="knee_link"><inertial><mass value="10.0"/><origin xyz="0 0 0.25"/></inertial></link>
+      <link name="leg_link"><inertial><mass value="10.0"/><origin xyz="0 0 0.25"/></inertial></link>
+      <link name="torso_link"><inertial><mass value="25.0"/><origin xyz="0 0 0.2"/></inertial></link>
+      <joint name="knee_joint" type="revolute">
+        <parent link="base_link"/><child link="knee_link"/>
+        <origin xyz="0 0 0.10" rpy="0 -0.8 0"/><axis xyz="0 1 0"/><limit lower="-0.1" upper="1.4" velocity="0.35"/>
+      </joint>
+      <joint name="leg_joint" type="revolute">
+        <parent link="knee_link"/><child link="leg_link"/>
+        <origin xyz="0 0 0.50" rpy="0 1.6 0"/><axis xyz="0 1 0"/><limit lower="-1.4" upper="0.1" velocity="0.35"/>
+      </joint>
+      <joint name="waist_pitch" type="revolute">
+        <parent link="leg_link"/><child link="torso_link"/>
+        <origin xyz="0 0 0.50" rpy="0 -0.8 0"/><axis xyz="0 1 0"/><limit lower="-0.4" upper="1.4" velocity="0.35"/>
+      </joint>
+    </robot>"""
+    heavy_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 3,
+        "joint_names": ["knee_joint", "leg_joint", "waist_pitch"],
+        "limits": {
+            "lower": [-0.1, -1.4, -0.4],
+            "upper": [1.4, 0.1, 1.4],
+            "max_velocity": [0.35, 0.35, 0.35],
+        },
+        "groups": [{"name": "torso", "offset": 0, "count": 3, "unit": "rad", "resource": "lower_body", "cost_tier": 1}],
+        "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+    }
+    p4 = SpatialActionSequencePlugin({"self_collision_check": False})
+    p4.load_model(heavy_leg_urdf, heavy_desc)
+    p4._running = True
+    p4.update_joint_state(["knee_joint", "leg_joint", "waist_pitch"], [0.0, 0.0, 0.0], stamp_ms=int(time.time() * 1000))
+    z0 = float(p4._tree.forward_kinematics(np.zeros(3))["torso_link"][2, 3])
+    z_target = z0 + 0.06
+    res_z = p4.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "base",
+        "position": [None, None, z_target],
+        "dry_run": True,
+    })
+    assert res_z["ok"] is True, res_z

@@ -212,8 +212,8 @@ class TrajectoryPlanner:
         robot glides continuously around the loop without stop-and-go pauses at segment seams.
         """
         if isinstance(speed, bool) or not math.isfinite(float(speed)):
-            raise PlanError("invalid_speed", "speed must be a finite number in [0.05, 1.0]")
-        speed = max(0.05, min(1.0, float(speed)))
+            raise PlanError("invalid_speed", "speed must be a finite number in [0.05, 0.8]")
+        speed = max(0.05, min(0.8, float(speed)))
         if len(q_knots) == 0:
             return np.zeros((0, self.tree.dof), dtype=float), 0.0
         if len(q_knots) == 1:

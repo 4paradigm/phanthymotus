@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Iterable
 
+ACP_COMPLETION_TIMEOUT_S = 120
+
 
 def build_tool_schema(
     *,
@@ -144,7 +146,9 @@ def build_tool_schema(
                 "speed": {
                     "type": "number",
                     "default": 0.5,
-                    "description": "可选速度倍率（默认 0.5，范围 0.05~1.0）",
+                    "minimum": 0.05,
+                    "maximum": 0.8,
+                    "description": "可选速度倍率（默认 0.5，范围 0.05~0.8，保证自由空间伺服滞后低于接触守护阈值）",
                 },
                 "name": {
                     "type": "string",
@@ -200,7 +204,7 @@ def build_tool_schema(
                     "description": "删除自定义外部参考系（内置 base 与 relative 不可删除）。",
                 },
             },
-            "x-completion": {"actions": ["move", "movej", "execute"], "timeout": 120},
+            "x-completion": {"actions": ["move", "movej", "execute"], "timeout": ACP_COMPLETION_TIMEOUT_S},
             "x-hooks": {
                 "on_interrupt_motion": {"action": "stop_motion"},
                 "on_interrupt_all": {"action": "stop_motion"},

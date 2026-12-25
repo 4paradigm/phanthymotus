@@ -20,7 +20,7 @@ from .frames import FrameRegistry
 from .kinematics import KinematicTree, matrix_to_quat_xyzw
 from .planner import PlanError, TrajectoryPlanner
 from .qp_solver import TaskTarget, WholeBodyQPSolver
-from .schema import build_tool_schema
+from .schema import ACP_COMPLETION_TIMEOUT_S, build_tool_schema
 from .stream import (
     DEFAULT_FOLLOWING_ERROR_M,
     DEFAULT_FOLLOWING_ERROR_RAD,
@@ -371,6 +371,7 @@ class SpatialActionSequencePlugin:
                     else None
                 ),
                 "obs_stamp_degraded": self._obs_stamp_degraded,
+                "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
             }
             if self._error:
                 out["error"] = self._error
@@ -401,7 +402,7 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_v, bool):
                     return {"ok": False, "error": "following_error_m must be a number, not bool"}
                 v = float(raw_v)
-                # Bounded ceiling: 0.08 m (80 mm, 4x default 0.02 m) for prismatic axes
+                # Bounded ceiling: 0.08 m (80 mm) for prismatic axes
                 if not math.isfinite(v) or v <= 0.0 or v > 0.08:
                     return {"ok": False, "error": "following_error_m must be in (0, 0.08]"}
                 parsed_hot["following_error_m"] = v
@@ -808,9 +809,9 @@ class SpatialActionSequencePlugin:
             if plan.repeat == -1
             else plan.duration_s * plan.repeat * (2.0 if plan.ping_pong else 1.0)
         )
-        if plan.repeat == -1 or total_expected_s > 110.0:
-            # Infinite loop or duration exceeding x-completion 120 s timeout: omit action_id
-            # so Agent Core does not hold a 120 s ACP barrier and falsely time out an active loop.
+        if plan.repeat == -1 or total_expected_s > (ACP_COMPLETION_TIMEOUT_S - 10.0):
+            # Infinite loop or duration exceeding x-completion timeout: omit action_id
+            # so Agent Core does not hold an ACP barrier and falsely time out an active loop.
             engine.start_trajectory(None, plan, q_meas)
             return {
                 "ok": True,
