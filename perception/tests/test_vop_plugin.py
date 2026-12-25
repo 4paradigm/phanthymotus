@@ -357,6 +357,8 @@ def test_the_full_frame_path_publishes_decoded_objects():
          "bbox": [100.0, 0.0, 200.0, 50.0],
          "color": "black gray neutral", "brightness": 0.0}
     ]
+    # The pixel bbox is only usable downstream with the frame it is in.
+    assert payload["image_size"] == [200, 100]
 
 
 def test_low_confidence_detections_are_dropped():

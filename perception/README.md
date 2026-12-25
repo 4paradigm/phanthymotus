@@ -3414,6 +3414,11 @@ already does to that instance. A switch is refused while an engine is loading.
 source `CompressedImage` header stamp in seconds, so a result can be matched to
 its frame; it is absent when the camera leaves the stamp at zero, and for
 one-shot results. `latency_ms` measures the time since processing started.
+`image_size` is `[width, height]` of the frame the pixel `bbox`es are in, so a
+reader can normalise them (`zone_watch` needs it for the foot point and box
+height). Streamed results always carry it, and so does the one-shot MCP reply;
+only a one-shot result echoed onto the stream topic lacks it, so `zone_watch`
+ignores that echo when it needs the foot point, box height or approach.
 
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
@@ -3479,6 +3484,58 @@ and six buckets cannot answer "is the room getting darker".
 `info()` reports both settings per instance. A card whose payload has been
 trimmed and a card whose detector has stopped working look identical from
 downstream, so the level has to be visible from outside.
+
+### `zone_watch`：区域驻留唤醒
+
+在画布连 `vop → zone_watch → decision_core`，不要把逐帧检测结果也接到决策卡。
+输入是 VOP 的 `data/json`（如 `/head/objects`），输出是 `<input_topic>/zone_events`。
+每张卡监测一路输入的一个区域；多实例用不同输入话题，避免输出重名。`info` 可以在
+启动前推导话题；只有 `start`（必填 `input_topic`）才创建 ROS 节点，不加载模型。
+
+用 `config` 设置实例参数，或在 `start` 时直接覆盖。默认值如下：
+
+- `zone_name="zone"`，`roi=[0,0,1,1]`。以图像左上角为原点，按 `[左,上,右,下]`
+  填写，取值 0–1，宽高至少 0.02。VOP 流式结果带 `image_size=[宽,高]` 和像素 `bbox`，
+  默认 `anchor="center"` 时按交集占目标框面积的比例判断（`min_overlap=0.15`）；
+  缺 `image_size` 或 `bbox` 时改看中心点是否落在 ROI 内。中心点优先取 `position`
+  （从 [-1,1] 换算成 [0,1]），没有才用框中心。
+- `anchor="bottom"`：按框底边中点（人的脚）是否落在 ROI 内判断。相机装在人身高附近时，
+  人框中心几乎都在地平线上，上下位置反映不了远近；脚点越近越靠下。透过玻璃门看到的门外
+  行人，脚点在门槛以上，ROI 的上沿放在门槛处即可排除。
+- `min_height=0`：目标框高度占画面高度的下限，够近才算命中，0 不限。
+- `approach=0`：同一个目标的框高须比它自己最小时至少增长这个比例（如 `0.3`），只认走近的人，
+  走远（如出门）、横穿或原地停留的人不触发，0 不限。目标在 ROI 内未到 `min_height` 时就开始
+  记录。相邻两次命中的横向位移不超过 0.2（画面宽）、框高相差不超过 1.5 倍才算同一个目标
+  （经验值，未单独标定），不同的人不会互相算作增长；框高不受转头影响，机器人头部
+  摆动时也不会误判，而 ROI 的边界会随之漂移，要留余量。
+  设了 `approach` 后按人触发：区域里还有人站着时，新走近的人会再触发一次；同一个人触发后，
+  离开区域满 `release_s` 秒再走近才会重新触发。不设时分不出谁是新来的，区域清空前只触发一次。
+  框被更高的人挡住超过 20% 时量到的高度偏矮，不记作最小值，免得露出来时被当成走近；代价是
+  从别人身后穿过、露出来时已经站得很近的人可能不触发。
+  触发过的人没离开区域，但明显退开（框的高和宽都比触发后的最大值小到 `1/(1+approach)` 以下，满
+  `dwell_s` 秒）再走近，也会重新触发；弯腰只变矮、侧身只变窄，都不算退开。
+- `anchor="bottom"`、`min_height` 或 `approach` 生效时，目标必须带 `bbox` 且帧带
+  `image_size`，否则不计命中。
+- `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
+  不识别身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
+  `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
+  从触发时算起，取值 0–600 秒，设 0 可关闭冷却。区域里一直有人时，冷却期间走近的人算同一批，
+  不再补触发。
+
+只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
+
+- `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
+  `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
+  `dwell_s` 是实际驻留时间（区域里原本有人时，按新走近的人自己的时间算），`position_norm` 是判断用的点（[0,1]，左上角为原点）。
+  有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
+  设了 `approach` 时附 `returning`：`true` 表示触发过的同一个人退开后又走近，`false` 是新走近的人。
+  只在画面里连续跟住时才认得出（中断不满 `release_s`），走出画面更久再回来算新来的人。
+- `zone_cleared`：`priority: 0`，不唤醒主 Agent，但仍会进 agent-core 的后台事件处理。`held_s` 从首次到最后一次命中，
+  `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
+
+例：前台机器人对着大门，`roi=[0.35,0.5,1,1]`（避开左侧会被认成人的雕像）、
+`anchor="bottom"`、`min_height=0.25`、`approach=0.3`、`dwell_s=0.4`、`min_confidence=0.4`，
+朝前台走来的人触发，门外路过、出门和横穿的人不触发。
 
 ### visual_depth outputs metres — this file used to say otherwise
 
@@ -4763,6 +4820,7 @@ Three rules that follow, each with a reason:
 | Output (echo_cancellation) | `{input_topic}/clean` | `audio/pcm-16k` |
 | Output (robot voice window) | `{input_topic}/clean/robot_voice` | `data/json` |
 | Output (vop) | `{input_topic}/objects` | `data/json` |
+| Output (zone_watch) | `{input_topic}/zone_events` | `data/json` |
 | Output (visual_depth map) | `{input_topic}/visual_depth` | `image/depth-zlib` |
 | Output (visual_depth summary) | `{input_topic}/visual_depth_summary` | `data/json` |
 
