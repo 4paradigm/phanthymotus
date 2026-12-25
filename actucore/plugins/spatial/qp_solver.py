@@ -463,7 +463,7 @@ class WholeBodyQPSolver:
         b_list: list[np.ndarray] = []
         min_clear = float("inf")
 
-        if self.collision is not None and self.collision.enabled:
+        if self.collision is not None and (self.collision.enabled or self.collision.floor_z_m is not None):
             _, min_clear, close_pairs = self.collision.evaluate(fk)
             A_cbf, b_cbf = self.collision.cbf_inequalities(fk, close_pairs=close_pairs, active_cols=allowed)
             if A_cbf.shape[0] > 0:

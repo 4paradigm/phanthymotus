@@ -1474,6 +1474,15 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     safe_arm_low, _, close_low = cc_floor.evaluate(fk_low)
     assert safe_arm_low is False
     assert any(c.link_a == "workspace_table" and c.link_b == "arm_link" for c in close_low)
+    # Discrete trajectory planner also enforces floor guard when self_collision_check=False
+    p_floor = SpatialActionSequencePlugin({"self_collision_check": False, "workspace_z_min_m": 0.95})
+    p_floor.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    p_floor.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    p_floor.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    assert "starting" in p_floor.dispatch("action_sequence", {"action": "info"})
+    # Lowering right_arm with r_j1=1.2 drops forearm/eef below workspace_z_min_m=0.95 -> rejected by floor guard
+    dip_res = p_floor.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 1.2}, "dry_run": True})
+    assert dip_res["ok"] is False and dip_res["error_code"] == "self_collision"
 
     # 8. collision_margin_m is deploy-YAML-only (rejected even when stopped),
     #    and start() with a changed descriptor invalidates the stale kinematic model (never drives stale joint order).

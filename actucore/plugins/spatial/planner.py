@@ -133,7 +133,7 @@ class TrajectoryPlanner:
         """
         tilt_limit = self.max_torso_tilt_rad if max_torso_tilt_rad is None else float(max_torso_tilt_rad)
         min_clear = float("inf")
-        check_col = self.collision is not None and self.collision.enabled
+        check_col = self.collision is not None and (self.collision.enabled or self.collision.floor_z_m is not None)
         check_tilt = self.tree.has_rotational_torso_pitch
         check_com = self.tree.support_radius_m is not None
         n_pts = path.shape[0]

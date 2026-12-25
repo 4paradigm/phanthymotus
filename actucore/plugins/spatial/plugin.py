@@ -52,6 +52,7 @@ class SpatialActionSequencePlugin:
         self._executor = executor
         self._lock = threading.Lock()
         self._running = False
+        self._starting = False
         self._node = None
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
@@ -430,6 +431,7 @@ class SpatialActionSequencePlugin:
             out = {
                 "ok": True,
                 "running": self._running,
+                "starting": self._starting,
                 "control_hz": self._control_hz,
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
@@ -630,9 +632,14 @@ class SpatialActionSequencePlugin:
             with self._lock:
                 self._start_gen += 1
                 gen = self._start_gen
-            self._start_ros(skeleton_topic, eef_topic, descriptor, gen)
-            if self._tree is None and (self._urdf_topic_override or descriptor.get("urdf_topic")):
-                self._urdf_event.wait(timeout=self._urdf_load_timeout_s)
+                self._starting = True
+            try:
+                self._start_ros(skeleton_topic, eef_topic, descriptor, gen)
+                if self._tree is None and (self._urdf_topic_override or descriptor.get("urdf_topic")):
+                    self._urdf_event.wait(timeout=self._urdf_load_timeout_s)
+            finally:
+                with self._lock:
+                    self._starting = False
             if self._tree is None:
                 self._handle_stop()
                 return {
@@ -661,6 +668,7 @@ class SpatialActionSequencePlugin:
         with self._lock:
             self._start_gen += 1
             self._running = False
+            self._starting = False
             self._bound_skeleton_topic = ""
             self._bound_eef_topic = ""
             self._stop_ev.set()
@@ -1192,6 +1200,7 @@ class SpatialActionSequencePlugin:
                     with self._lock:
                         self._error = str(exc)[:300]
                         self._running = False
+                        self._starting = False
                         self._stop_ev.set()
                         eng = self._engine
                     if eng is not None:
