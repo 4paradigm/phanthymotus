@@ -75,20 +75,49 @@ def test_tensorrt_family_is_quiet_for_a_known_major(version, caplog):
     # AgiBot A3 ADU: DRIVE OS 7.0.4.0, TensorRT 10.13.1. Same major as JetPack 6,
     # but Orin plans do not load on Thor — the kernel is what tells them apart.
     ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "10.13.1", "dos70"),
+    # JetPack 7.1 (L4T R38.x, Jetson Thor): 6.8.x-tegra + TensorRT 10.x.
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "10.14.1", "jp71"),
+    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", "10.13.1", "jp71"),
     ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", "10.3.0", "jp61"),
     ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", "8.5.2.2", "jp511"),
-    # A TensorRT 8 runtime is never DRIVE OS 7's, whatever the kernel says
+    # A TensorRT 8 runtime is never DRIVE OS 7's or JetPack 7's, whatever the kernel says
     ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "8.5.2.2", "jp511"),
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "8.5.2.2", "jp511"),
 ])
 def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, version, family):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
     assert trt_rt.tensorrt_family(version) == family
 
 
+def test_tensorrt_family_newer_major_on_jp7_warns_and_picks_jp71(monkeypatch, caplog):
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-rt-tegra (root@builder)")
+    with caplog.at_level("WARNING"):
+        assert trt_rt.tensorrt_family("11.0.0") == "jp71"
+    assert any("not portable across majors" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("kernel, driver_major, expected_jp7, expected_jp71", [
+    ("Linux version 6.8.12-rt-tegra (builder)", 580, True, True),
+    ("Linux version 6.8.12-rt-tegra (builder)", None, True, True),
+    ("Linux version 6.8.12-1021-tegra (builder)", 595, True, False),
+    ("Linux version 5.15.148-tegra (builder)", 580, False, False),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (builder)", 580, False, False),
+])
+def test_on_jp7_and_on_jp71_helpers(monkeypatch, kernel, driver_major, expected_jp7, expected_jp71):
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
+    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
+    assert trt_rt.on_jp7() is expected_jp7
+    assert trt_rt.on_jp71() is expected_jp71
+
+
 def test_normalize_family_aliases():
     assert trt_rt.normalize_family("61") == "jp61"
     assert trt_rt.normalize_family("JP511") == "jp511"
     assert trt_rt.normalize_family("511") == "jp511"
+    assert trt_rt.normalize_family("71") == "jp71"
+    assert trt_rt.normalize_family("JP71") == "jp71"
+    assert trt_rt.normalize_family("jp7.1") == "jp71"
+    assert trt_rt.normalize_family("jetson-jp7.1") == "jp71"
     assert trt_rt.normalize_family("driveos-7") == "dos70"
     assert trt_rt.normalize_family("bogus") is None
     assert trt_rt.normalize_family(None) is None

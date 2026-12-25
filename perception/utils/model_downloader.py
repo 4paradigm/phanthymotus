@@ -322,11 +322,11 @@ def require_models_subpath(path: str, root: str = MODELS_ROOT) -> str:
 
 
 def select_bundle_family(bundles: dict, family: str | None = None) -> str:
-    """Pick the bundle key ("jp511"/"jp61") for the runtime TensorRT.
+    """Pick the bundle key ("jp511"/"jp61"/"jp71"/"dos70") for the runtime TensorRT.
 
-    An explicit ``family`` (or alias such as "61"/"511") wins; otherwise the
-    family is derived from the importable TensorRT major version. Never
-    depends on a Docker build argument or image ENV.
+    An explicit ``family`` (or alias such as "61"/"511"/"71") wins; otherwise the
+    family is derived from the importable TensorRT major version and host kernel.
+    Never depends on a Docker build argument or image ENV.
     """
     from utils.tensorrt_runtime import normalize_family, tensorrt_family
 
@@ -1191,6 +1191,13 @@ KOKORO_TRT_ARCHIVES = {
             "size": 322731489,
             "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
         },
+        # JetPack 7.1 (Thor): same verified ONNX source release executed through
+        # KokoroORT on ONNX Runtime CUDA (platform-independent ONNX graph).
+        "jp71": {
+            "archive": "phanthyvoice-multi-v20-onnx-v17-20261212.tar.gz",
+            "size": 322731489,
+            "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
+        },
     },
     "phanthyvoice-zh-en": {
         "jp61": {
@@ -1206,6 +1213,12 @@ KOKORO_TRT_ARCHIVES = {
         # As phanthyvoice-multi's dos70 row: lanxijiang/xiaoyou01 @53bea6f,
         # xiaoyou-exp8k-6voice-onnx-lexicon-v17-20261212.tar.gz, re-hosted.
         "dos70": {
+            "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
+            "size": 315577811,
+            "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
+        },
+        # JetPack 7.1 (Thor): same verified ONNX source release via KokoroORT.
+        "jp71": {
             "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
             "size": 315577811,
             "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
@@ -1832,14 +1845,25 @@ DEPTHART_MODEL_BUNDLES = {
                 "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
             }
         }
+    },
+    # JetPack 7.1 (Thor): same verified platform-independent ONNX graph via
+    # DepthARTOnnxSession on ONNX Runtime CUDA.
+    "jp71": {
+        "base_url": f"{COS_BASE}/vision/depthart-metric-s/onnx-fp32-480x864-v1",
+        "files": {
+            "depthart.onnx": {
+                "size": 32772178,
+                "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
+            }
+        }
     }
 }
 
 
 def ensure_depthart_model(model_dir: str = "/models/depthart", family: str | None = None,
                           progress_cb=None) -> dict[str, str]:
-    """Download the dynamic-K engine and paired plugin for the runtime TensorRT
-    (the JetPack lines), or the ONNX (dos70) — see DEPTHART_MODEL_BUNDLES."""
+    """Download the dynamic-K engine and paired plugin for Orin JetPack lines,
+    or the ONNX for Thor lines (dos70 / jp71) — see DEPTHART_MODEL_BUNDLES."""
     key = select_bundle_family(DEPTHART_MODEL_BUNDLES, family)
     return _ensure_vision_bundle("depthart", DEPTHART_MODEL_BUNDLES,
                                  os.path.join(model_dir, key), key, progress_cb)

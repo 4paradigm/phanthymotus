@@ -906,8 +906,10 @@ run the tests or the code review — ask for those with `review`:
   ```
   /request_bot_review jp511            # perception, JetPack 5.11
   /request_bot_review jp61             # perception, JetPack 6.1
+  /request_bot_review jp71             # perception, JetPack 7.1 (Thor)
   /request_bot_review jp511 jp61       # Both versions
   /request_bot_review actucore jp61    # actucore only, JetPack 6.1
+  /request_bot_review actucore jp71    # actucore only, JetPack 7.1 (Thor)
   /request_bot_review dos7             # perception, DRIVE OS 7 (AgiBot A3 ADU)
   /request_bot_review jp61 dos7        # perception on JetPack 6.1 and DRIVE OS 7
   /request_bot_review actucore dos7    # actucore only, DRIVE OS 7

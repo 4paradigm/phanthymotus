@@ -83,7 +83,7 @@ class BuildTarget(str, Enum):
 # These are the versions `deploy/build_perception.sh` and
 # `deploy/build_actucore.sh` accept; they exit 1 on anything else, so an
 # unrecognised one must never reach them.
-SUPPORTED_JP_VERSIONS = ("5.11", "6.1")
+SUPPORTED_JP_VERSIONS = ("5.11", "6.1", "7.1")
 DEFAULT_JP_VERSION = "5.11"
 
 # NVIDIA DRIVE OS lines (Thor on DRIVE OS 7 — the AgiBot A3's ADU). Not a JetPack

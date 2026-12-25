@@ -43,11 +43,16 @@ def parse(line: str) -> dict:
         ("jp6.1", "6.1"),
         ("jp511", "5.11"),
         ("jp5.11", "5.11"),
+        ("jp71", "7.1"),
+        ("jp7.1", "7.1"),
         ("6.1", "6.1"),
         ("5.11", "5.11"),
+        ("7.1", "7.1"),
         ("jetson-jp6.1", "6.1"),
+        ("jetson-jp7.1", "7.1"),
         ("jetson-5.11", "5.11"),
         ("JP61", "6.1"),
+        ("JP71", "7.1"),
     ],
 )
 def test_every_accepted_spelling_resolves_to_one_version(token, expected):
@@ -147,9 +152,12 @@ def test_an_unsupported_driveos_version_is_dropped(token):
 def test_a_driveos_variant_builds_with_driveos_version_and_is_labelled_by_its_tag_suffix():
     assert variant_script_args("driveos7.0") == ["--driveos-version", "7.0"]
     assert variant_script_args("6.1") == ["--jp-version", "6.1"]
+    assert variant_script_args("7.1") == ["--jp-version", "7.1"]
     assert build_label(BuildTarget.PERCEPTION, None, "driveos7.0") == "perception (driveos7.0)"
     assert build_label(BuildTarget.PERCEPTION, None, "6.1") == "perception (jetson-jp6.1)"
+    assert build_label(BuildTarget.PERCEPTION, None, "7.1") == "perception (jetson-jp7.1)"
     assert log_filename(0, BuildTarget.ACTUCORE, None, "driveos7.0") == "0-actucore-driveos7.0.log"
+    assert log_filename(0, BuildTarget.ACTUCORE, None, "7.1") == "0-actucore-jetson-jp7.1.log"
 
 
 def test_the_help_advertises_dos7_and_it_parses():

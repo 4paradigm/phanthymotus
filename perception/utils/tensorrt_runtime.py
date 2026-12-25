@@ -11,10 +11,11 @@ pre/post-processing; everything below is the common part:
     CUDA stream / buffers      → CudaRuntime
     deserialize / execute      → TensorRTEngine
 
-Works with TensorRT 8.5 (JetPack 5.1.1) and TensorRT 10 (JetPack 6.x): both
-expose the tensor-name based API (num_io_tensors, set_tensor_address,
-execute_async_v3) that this module relies on. `tensorrt` itself is imported
-lazily so importing this module on a non-Jetson host is harmless.
+Works with TensorRT 8.5 (JetPack 5.1.1) and TensorRT 10 (JetPack 6.x / 7.x,
+DRIVE OS 7): both expose the tensor-name based API (num_io_tensors,
+set_tensor_address, execute_async_v3) that this module relies on. `tensorrt`
+itself is imported lazily so importing this module on a non-Jetson host is
+harmless.
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ _TRT_FAMILIES = {8: "jp511", 10: "jp61"}
 _FAMILY_ALIASES = {
     "511": "jp511", "jp511": "jp511", "jp5": "jp511",
     "61": "jp61", "jp61": "jp61", "jp6": "jp61",
+    "71": "jp71", "jp71": "jp71", "jp7.1": "jp71", "jetson-jp7.1": "jp71",
     "dos70": "dos70", "driveos7": "dos70", "driveos-7": "dos70",
 }
 
@@ -74,6 +76,17 @@ _FAMILY_ALIASES = {
 _DRIVEOS_FAMILY = "dos70"
 _DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
 
+# NVIDIA JetPack 7.1 (L4T R38.x, Jetson Thor, Ubuntu 24.04, CUDA 13.0) also
+# runs TensorRT 10, so the major alone would hand it Orin (jp61 / TRT 10.4)
+# plans, which do not load on Thor (sm_110) or a different TensorRT minor.
+# Same runtime host signal as agent-core/src/hostarch.py: a 6.8.x-tegra kernel
+# (which no JetPack 5/6 or DRIVE OS 7 release uses). Read at runtime from the
+# host, never from an image ENV or build argument.
+_JP71_FAMILY = "jp71"
+_JP7_KERNEL_RE = re.compile(r"\b6\.8\.\d+\S*-tegra\b")
+_JP71_MAX_DRIVER = 580
+_NVIDIA_DRIVER_VERSION = "/sys/module/nvidia/version"
+
 
 def _kernel_string() -> str:
     try:
@@ -83,9 +96,30 @@ def _kernel_string() -> str:
         return ""
 
 
+def _nvidia_driver_major() -> int | None:
+    try:
+        with open(_NVIDIA_DRIVER_VERSION) as f:
+            return int(f.read().strip().split(".")[0])
+    except (OSError, ValueError):
+        return None
+
+
 def on_driveos() -> bool:
     """True on an NVIDIA DRIVE OS 7 host (see _DRIVEOS_KERNEL_RE)."""
     return bool(_DRIVEOS_KERNEL_RE.search(_kernel_string()))
+
+
+def on_jp7() -> bool:
+    """True on an NVIDIA JetPack 7 host (6.8.x-tegra kernel, L4T R38.x/R39.x)."""
+    return bool(_JP7_KERNEL_RE.search(_kernel_string()))
+
+
+def on_jp71() -> bool:
+    """True on a JetPack 7.1 host (6.8.x-tegra with driver <= 580 or unreadable)."""
+    if not on_jp7():
+        return False
+    major = _nvidia_driver_major()
+    return major is None or major <= _JP71_MAX_DRIVER
 
 
 def tensorrt_version() -> str:
@@ -98,7 +132,7 @@ def tensorrt_version() -> str:
 
 
 def tensorrt_family(version: str | None = None) -> str:
-    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"dos70").
+    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"dos70").
 
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
@@ -117,7 +151,11 @@ def tensorrt_family(version: str | None = None) -> str:
         raise TensorRTError(f"Unsupported TensorRT version: {text or 'unknown'}") from error
     newest_major = max(_TRT_FAMILIES)
     if major > newest_major:
-        newest = _TRT_FAMILIES[newest_major]
+        newest = (
+            _DRIVEOS_FAMILY if on_driveos()
+            else _JP71_FAMILY if on_jp7()
+            else _TRT_FAMILIES[newest_major]
+        )
         log.warning(
             "[tensorrt] TensorRT %s is newer than any engine family we ship; "
             "using '%s' engines, which were built for TensorRT %d. Plans are not "
@@ -128,8 +166,11 @@ def tensorrt_family(version: str | None = None) -> str:
     family = _TRT_FAMILIES.get(major)
     if family is None:
         raise TensorRTError(f"Unsupported TensorRT version: {text}")
-    if major == 10 and on_driveos():
-        return _DRIVEOS_FAMILY
+    if major == 10:
+        if on_driveos():
+            return _DRIVEOS_FAMILY
+        if on_jp7():
+            return _JP71_FAMILY
     return family
 
 

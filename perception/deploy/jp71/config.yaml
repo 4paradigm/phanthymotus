@@ -1,0 +1,29 @@
+# JetPack 7.1 (L4T R38.x, Jetson Thor) overrides, merged onto
+# perception/config.yaml at image build time (merge_config.py). Every card from
+# perception/config.yaml is preserved; only Thor/JetPack 7.1 runtime defaults
+# differ here. Engine bundles are selected at runtime by
+# utils/tensorrt_runtime.py (`jp71` family) and fetched by
+# utils/model_downloader.py.
+plugins:
+  tts:
+    # phanthyvoice-multi is the default: 8 languages, runs via KokoroORT on
+    # ONNX Runtime CUDA (verified platform-independent ONNX archive). All six
+    # TTS engines remain enabled in available_engines — sherpa-onnx engines
+    # (matcha-zh-en, mms-th, kokoro-multi) run on CUDA via the jp71 wheel, and
+    # vits2-zh-en uses the `jp71` TensorRT archive once published on COS.
+    engine: phanthyvoice-multi
+    available_engines: [phanthyvoice-multi, phanthyvoice-zh-en, matcha-zh-en,
+                        vits2-zh-en, mms-th, kokoro-multi]
+    # model_dir follows the *configured* engine (tts.py _model_dir_for).
+    model_dir: /models/phanthyvoice-multi
+    device: gpu
+    japanese_worker_device: cpu
+  asr:
+    # SenseVoice int8 runs faster on CPU than CUDA (quantised ops fall back per
+    # node on CUDAExecutionProvider); users can still switch to fp16 GPU models.
+    device: cpu
+  face_recognition:
+    # Auto-selects CUDAExecutionProvider when onnxruntime-gpu is installed.
+    device: auto
+  speaker_recognition:
+    device: cpu
