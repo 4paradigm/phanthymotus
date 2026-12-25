@@ -22,6 +22,7 @@ V16 = runpy.run_path(str(GRASP / "v16/solver.py"))
 LOCATOR_V9 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v9/solver.py"))
 LOCATOR_V10 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v10/solver.py"))
 LOCATOR_V11 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v11/solver.py"))
+LOCATOR_V12 = runpy.run_path(str(GRASP.parent / "tron2_bottle_locator/v12/solver.py"))
 # Left D405 optical center in the TCP frame from the sh-tron2 safety model.
 D405_OFFSET = [.101184167, .012620250, .111697481]
 
@@ -357,10 +358,11 @@ def test_v10_rolled_bottle_to_v15_mid_body_pick(body_color):
     assert path[7]["center"][2] == pytest.approx(data["place_pose"][2] + .030)
 
 
+@pytest.mark.parametrize("locator", [LOCATOR_V11, LOCATOR_V12], ids=["v11", "v12"])
 @pytest.mark.parametrize("x, y, degrees, strategy", [
     (.585, -.018, 63., "rake"), (.617, .111, 22.5, "pinch"),
 ])
-def test_v11_fallen_bottle_to_v16_extraction(x, y, degrees, strategy):
+def test_fallen_bottle_to_v16_extraction(locator, x, y, degrees, strategy):
     phi = math.radians(degrees)
     axis = np.array([math.cos(phi), math.sin(phi)])
     offsets = np.r_[np.repeat(np.linspace(-.070, .032, 35), 5), np.linspace(.072, .086, 15)]
@@ -369,7 +371,7 @@ def test_v11_fallen_bottle_to_v16_extraction(x, y, degrees, strategy):
     rgb = np.full((1, len(xy), 3), (110, 110, 110), dtype=np.uint8)
     rgb[0, (offsets < -.034) | (offsets > .070)] = [190, 26, 35]
     cloud = xyz, np.zeros(len(xy), dtype=int), np.arange(len(xy))
-    target, = LOCATOR_V11["_fallen_bottles"](rgb, cloud, -.440, -.185, .563, [])
+    target, = locator["_fallen_bottles"](rgb, cloud, -.440, -.185, .563, [])
     assert target["target_pose"] == pytest.approx([x, y, -.409])
     assert target["isolated"] and target["reachable"] and target["needs_extract"]
     plan = V16["solve"](fallen(*target["target_pose"][:2], target["bottle_yaw_rad"]))
