@@ -1,11 +1,16 @@
 """Guarded front-desk transfer via the pinned TRON2 driver MCP only."""
 
 import asyncio
+import io
+import json
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import NamedTuple
+
+import numpy as np
 
 
 OPEN_MM = 76.0
@@ -15,6 +20,8 @@ EXTRACT_JAW_BAND_MM = [EXTRACT_JAW_MM - 3., EXTRACT_JAW_MM + 3.]
 _FORWARD = ("lift_under_overhang", "pull_out_clear", "lift_above_counter", "cross_to_place")
 _REVERSE = ("lift_above_counter", "pull_out_clear", "lower_clear", "push_under_overhang")
 _EXTRACT = ("extract_entry", "extract_reach", "extract_engage", "extract_pull", "extract_clear", "home")
+_PINCH_EXTRACT = ("pre_grasp", "grasp", "verify_grasp", "lift_under_overhang", "pull_out_clear",
+                  "lower_place", "release", "retreat", "home")
 _JOINTS = [f"{part}_{side}_Joint" for side in "LR" for part in (
     "proximal_pitch", "proximal_roll", "proximal_yaw", "elbow", "wrist_yaw", "wrist_pitch",
     "wrist_roll")] + ["head_pitch_Joint", "head_yaw_Joint"]
@@ -36,6 +43,71 @@ def _vector(q, size=16):
 
 def _delta(a, b):
     return max(abs(x - y) for x, y in zip(a, b, strict=True))
+
+
+def _check_pinch_space(frame, pick, yaw, radius):
+    """Rake isolation checks the pull corridor, not the two open-jaw flanks."""
+    _require(frame is not None, "missing pinch frame")
+    cal = frame.calibration or json.loads(os.environ.get("RSI_FRONTDESK_CALIBRATION", "null"))
+    _require(frame.depth is not None and isinstance(cal, dict), "pinch requires calibrated depth")
+    z = np.load(io.BytesIO(frame.depth), allow_pickle=False)
+    k = np.asarray(cal["K"], float).reshape(3, 3)
+    tf = np.asarray(cal["T_base_from_cam"], float).reshape(4, 4)
+    rot = tf[:3, :3]
+    _require(z.ndim == 2 and z.dtype.kind == "f" and z.size <= 8_500_000
+             and z.shape == (cal.get("height", z.shape[0]), cal.get("width", z.shape[1]))
+             and np.isfinite(k).all() and np.isfinite(tf).all() and min(k[0, 0], k[1, 1]) > 0
+             and np.allclose(k[2], [0., 0., 1.]) and np.allclose(tf[3], [0., 0., 0., 1.])
+             and np.allclose(rot.T @ rot, np.eye(3), atol=.001) and np.linalg.det(rot) > 0,
+             "invalid pinch depth or calibration")
+    rows, cols = np.nonzero((z > 0.) & (z < 3.))
+    rays = rot @ np.linalg.inv(k)
+    delta = tf[:3, 3] - pick + z[rows, cols, None] * (
+        cols[:, None]*rays[:, 0] + rows[:, None]*rays[:, 1] + rays[:, 2])
+    c, s = math.cos(yaw), math.sin(yaw)
+    along = np.abs(delta[:, :2] @ [c, s])
+    across = delta[:, :2] @ [-s, c]
+    height = delta[:, 2] + radius
+    # Require fresh surface returns on the bottle and table on BOTH sides.
+    body = (along < .045) & (abs(across) < radius) & (height > radius) & (height < 2*radius+.015)
+    _require(np.count_nonzero(body) >= 10, "pinch target not visible")
+    for side in (-1, 1):
+        flank = (along < .060) & (side*across > radius+.016) & (side*across < .084)
+        _require(np.count_nonzero(flank & (abs(height) < .018)) >= 10
+                 and np.count_nonzero(flank & (height > .024) & (height < .180)) < 10,
+                 "pinch jaw corridor blocked or unobserved")
+
+
+def _pinch_payload(solution, steps):
+    pick = _vector(solution.get("target_pose"), 3)
+    r, h, yaw = _vector([solution.get(k) for k in (
+        "bottle_radius_m", "bottle_height_m", "bottle_yaw_rad")], 3)
+    source, held = solution.get("contactable_object"), solution.get("held_object")
+    _require(solution.get("pose_type") == "fallen" and .460 < pick[0] <= .640
+             and .026 <= r <= .036 and .155 <= h <= .245
+             and isinstance(source, dict) and isinstance(held, dict), "invalid pinch payload")
+    c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+    bounds = _vector(source.get("half_extents_or_radius_height"), 3)
+    expected = [c*h/2 + s*r, s*h/2 + c*r, r]
+    _require(source.get("name") == "transfer_bottle" and source.get("center") == pick
+             and _delta(bounds, expected) <= 5.01e-6 and source.get("approach_speed_scale", .35) == .35
+             and source.get("max_gripper_force", 40) == 40, "invalid pinch contact box")
+    source = {"approach_speed_scale": .35, "max_gripper_force": 40, **source}
+    axis = _vector(held.get("axis_in_tcp"), 3)
+    length = math.hypot(*axis)
+    _require(held.get("arm") == "left" and held.get("shape") == "cylinder"
+             and held.get("radius") == r and held.get("half_length") == h/2
+             and _vector(held.get("offset_in_tcp"), 3) == [0., 0., -.041]
+             and abs(length - 1.) <= .001, "invalid pinch cylinder")
+    # Solver angles are transported to six decimals; the driver requires 1e-8.
+    held = {**held, "axis_in_tcp": [v/length for v in axis]}
+    drop = _vector(steps[5].get("center"), 3)
+    _require(_delta(drop, [.415, min(.16, max(.04, pick[1])), pick[2]+.028]) <= 1e-6,
+             "invalid pinch drop")
+    # Bound every possible horizontal landing yaw on the LOW table, never the goal slot.
+    reach = math.hypot(h/2, r)
+    dest = {**source, "center": [*drop[:2], pick[2]], "half_extents_or_radius_height": [reach, reach, r]}
+    return source, dest, held
 
 
 class _Grip(NamedTuple):
@@ -261,7 +333,7 @@ class FrontdeskMotion:
             else:
                 _require(previous == path[0], "discontinuous trajectory")
             if source is None:
-                overlay = {}  # Extraction has no payload or contact exemptions.
+                overlay = {}  # The closed-jaw rake has no payload or contact exemptions.
             elif stage in ("pre_grasp", "grasp"):
                 overlay = {"objects": [source]}
             elif stage in ("retreat", "home"):
@@ -285,9 +357,17 @@ class FrontdeskMotion:
 
     async def execute_extract(self, solution: dict, *, dry_run: bool, telemetry: dict) -> None:
         async with self._session(dry_run, telemetry):
-            steps = deepcopy(solution.get("extract_plan"))
-            _require(solution.get("mode") == "extract" and isinstance(steps, list)
-                     and tuple(s["action"] for s in steps) == _EXTRACT, "invalid extraction sequence")
+            solution = deepcopy(solution)
+            strategy = solution.get("extract_strategy", "rake")
+            steps = solution.get("extract_plan")
+            _require(solution.get("mode") == "extract" and strategy in ("rake", "pinch")
+                     and isinstance(steps, list) and all(isinstance(s, dict) for s in steps)
+                     and tuple(s.get("action") for s in steps) == (
+                         _PINCH_EXTRACT if strategy == "pinch" else _EXTRACT), "invalid extraction sequence")
+            if strategy == "pinch":
+                source, dest, held = _pinch_payload(solution, steps)
+                await self._carry(steps, source, dest, held, pinch_yaw=solution["bottle_yaw_rad"])
+                return
             gap = await self._preflight(steps)
             if dry_run:
                 return
@@ -335,14 +415,21 @@ class FrontdeskMotion:
                  and .155 <= height <= .245 and held["half_length"] == height / 2
                  and held["axis_in_tcp"] == [1, 0, 0] and held["offset_in_tcp"] == [0, 0, -.041],
                  "inconsistent payload")
-        diameter_mm = radius * 2000
-        # Allow soft PET to compress, but keep a free-air close 4 mm below the hold band.
-        close_mm = max(18., round(diameter_mm - 32., 1))
-        hold_band_mm = [round(diameter_mm - 28., 1), round(diameter_mm + 4., 1)]
         source, dest = ({**contact, "center": p} for p in ((place, pick) if reverse else (pick, place)))
         if pose_type == "fallen":
             dest["half_extents_or_radius_height"] = [radius, height]
+        await self._carry(steps, source, dest, held, reverse=reverse)
+
+    async def _carry(self, steps, source, dest, held, *, reverse=False, pinch_yaw=None):
+        diameter_mm = held["radius"] * 2000
+        # Allow soft PET to compress, but keep a free-air close 4 mm below the hold band.
+        close_mm = max(18., round(diameter_mm - 32., 1))
+        hold_band_mm = [round(diameter_mm - 28., 1), round(diameter_mm + 4., 1)]
         initial = await self._preflight(steps, source=source, dest=dest, held=held)
+        if pinch_yaw is not None:
+            _require(OPEN_BAND_MM[0] <= initial <= OPEN_BAND_MM[1], "pinch requires open jaw")
+            frame = await self.capture("pinch_clearance")
+            _check_pinch_space(frame, source["center"], pinch_yaw, held["radius"])
         base = self._objects
         if self._dry:
             return
@@ -381,5 +468,7 @@ class FrontdeskMotion:
                 await self.capture("hover_marble")
         await self._idle(OPEN_MM)
         await self._scene("home", objects=base)
+        if pinch_yaw is not None:
+            await self.capture("extract")
         trajectory["released_at_end"] = True
         self._telemetry["operator_required"] = False

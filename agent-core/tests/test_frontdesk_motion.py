@@ -1,11 +1,16 @@
 """Offline tests: the fake implements only PR #1032 decoded MCP replies."""
 
 import asyncio
+import io
 import math
+import runpy
 from copy import deepcopy
+from pathlib import Path
 
+import numpy as np
 import pytest
 
+from rsi.frontdesk_frames import Frame
 from rsi.frontdesk_motion import OPEN_MM, FrontdeskMotion, _JOINTS
 
 
@@ -599,3 +604,128 @@ def test_fallen_payload_fails_closed_before_motion(bad):
     with pytest.raises(RuntimeError):
         d.run(reverse=bad == "reverse", plan=plan)
     assert not d.motors and not d.checks
+
+
+def pinch_plan():
+    solver = Path(__file__).parents[1] / "src/rsi/reference_solvers/tron2_bottle_grasp/v16/solver.py"
+    home = [-.6843, 1.0382, -1.0475, -1.0402, .526085, -.5214, -.5249,
+            -.6919, -1.038, 1.0546, -1.0505, -.5177, -.5199, .5189, -.783827, 0.]
+    return runpy.run_path(str(solver))["solve"](dict(
+        target_pose=[.6171, .1109, -.409], bottle_yaw_rad=.3934, pose_type="fallen",
+        bottle_height_m=.178, bottle_radius_m=.031, q_start=home, table_z_m=-.440,
+        upper_z_m=-.163, overhang_bottom_z_m=-.185, place_pose=[.665, .200, -.074]))
+
+
+class PinchDriver(Driver):
+    def __init__(self, plan, fault=None):
+        super().__init__(fault)
+        self.q = plan["extract_plan"][0]["q_waypoints"][0].copy()
+        self.gap = OPEN_MM
+
+    async def capture(self, label):
+        await super().capture(label)
+        if label != "pinch_clearance":
+            return
+        # Downward-looking head, 1 m above the table, 1 mm per table pixel.
+        rows, cols = np.mgrid[-100:100, -100:100]
+        depth = np.ones((200, 200), np.float32)
+        along = cols*math.cos(.3934) - rows*math.sin(.3934)
+        across = -cols*math.sin(.3934) - rows*math.cos(.3934)
+        if self.fault != "missing_target":
+            depth[(abs(along) < 80) & (abs(across) < 30)] = .94
+        if self.fault in ("neighbor", "occluded"):
+            depth[(abs(along) < 70) & (across < -45)] = .95 if self.fault == "neighbor" else np.nan
+        cal = dict(K=[[1000., 0., 100.], [0., 1000., 100.], [0., 0., 1.]],
+                   T_base_from_cam=[[1, 0, 0, .6171], [0, -1, 0, .1109], [0, 0, -1, .56], [0, 0, 0, 1]])
+        encoded = io.BytesIO()
+        np.save(encoded, depth, allow_pickle=False)
+        return Frame(b"", None if self.fault == "no_depth" else encoded.getvalue(), cal)
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_pinch_reuses_guarded_carry_with_horizontal_destination(dry):
+    plan = pinch_plan()
+    d = PinchDriver(plan)
+    original = deepcopy(plan)
+    extract(d, plan, dry=dry)
+    assert original == plan
+    checks = iter(d.checks)
+    for step in plan["extract_plan"]:
+        if "q_waypoints" not in step:
+            continue
+        path = step["q_waypoints"]
+        via = [path[0], *step["via_waypoints"]]
+        for expected in [path] + [[a, b] for a, b in zip(via, via[1:])]:
+            checked = next(checks)
+            assert checked["q_waypoints"] == expected
+            if step["action"] in ("pre_grasp", "grasp"):
+                assert checked["objects"] == [plan["contactable_object"]]
+            elif step["action"] in ("retreat", "home"):
+                dest, = checked["objects"]
+                assert dest["center"] == pytest.approx([.415, .1109, -.409])
+                extent = math.hypot(.089, .031)
+                assert dest["half_extents_or_radius_height"] == pytest.approx([extent, extent, .031])
+            else:
+                held = checked["holding"]
+                assert math.hypot(*held["axis_in_tcp"]) == pytest.approx(1., abs=1e-8)
+                assert held["axis_in_tcp"] == pytest.approx(plan["held_object"]["axis_in_tcp"], abs=1e-6)
+    assert d.status["contactable"] == [OTHER] and d.status["holding"] is None
+    assert d.q == plan["extract_plan"][-1]["q_waypoints"][-1] and d.gap == OPEN_MM
+    if dry:
+        assert next(checks, None) is None and not d.motors and d.captures == ["pinch_clearance"]
+        assert all(action in {"info", "status", "check_safety"} for _, action in d.calls)
+        return
+    assert d.captures == ["pinch_clearance", "grasp", "extract"]
+    assert [(s, args["opening_mm"]) for s, tool, args in d.motors if tool == "gripper"] == [
+        ("grasp", 30.), ("release", OPEN_MM)]
+    assert [(s, a["joint"]) for s, tool, a in d.motors if tool == "arm_control"] == [
+        (step["action"], q[:14]) for step in plan["extract_plan"] for q in step.get("via_waypoints", [])]
+    assert [action for _, action in d.calls if action in ("set_contactable", "set_holding")] == [
+        "set_contactable", "set_holding", "set_contactable", "set_contactable", "set_holding", "set_contactable"]
+    assert d.telemetry["gripper_trajectory"]["released_at_end"] and not d.telemetry["operator_required"]
+
+
+@pytest.mark.parametrize("fault", ["collision", "neighbor", "missing_target", "occluded", "no_depth", "rake_gap"])
+def test_pinch_fails_before_motion_or_scene_mutation(fault):
+    plan = pinch_plan()
+    d = PinchDriver(plan, fault)
+    if fault == "rake_gap":
+        d.gap = 15.
+    with pytest.raises(RuntimeError, match="pinch|safety guard|loaded jaw"):
+        extract(d, plan)
+    assert not d.motors and all(action in {"info", "status", "check_safety"} for _, action in d.calls)
+
+
+@pytest.mark.parametrize("fault", ["slip", "ignore_holding"])
+def test_failed_pinch_never_advances_to_lift_or_release(fault):
+    plan = pinch_plan()
+    d = PinchDriver(plan, fault)
+    with pytest.raises(RuntimeError):
+        extract(d, plan)
+    assert d.telemetry["operator_required"]
+    assert d.motors[-1][:2] == ("grasp", "gripper")
+
+
+@pytest.mark.parametrize("bad", [
+    {"mode": "transfer"}, {"pose_type": "upright"}, {"extract_strategy": "unknown"},
+    {"extract_plan": extraction()["extract_plan"]}, {"bottle_yaw_rad": 1.},
+    {"bottle_height_m": .2}, {"bottle_radius_m": .035}, {"target_pose": [.617, 0, -.409]},
+    {"held_object": {"arm": "right"}}, {"held_object": {"shape": "capsule"}},
+    {"held_object": {"offset_in_tcp": [0., 0., -.042]}}, {"held_object": {"axis_in_tcp": [1., 0.]}},
+    {"held_object": {"axis_in_tcp": [math.nan, 0., 0.]}}, {"held_object": {"axis_in_tcp": [1.01, 0., 0.]}},
+    {"held_object": {"radius": .03}}, {"held_object": {"half_length": .09}},
+    {"contactable_object": {"half_extents_or_radius_height": [.031, .178]}},
+    {"contactable_object": {"half_extents_or_radius_height": [.089, .031, .031]}},
+    {"contactable_object": {"approach_speed_scale": 1.}}, {"contactable_object": {"max_gripper_force": 80}},
+])
+def test_invalid_pinch_payload_never_reaches_driver(bad):
+    plan = pinch_plan()
+    d = PinchDriver(plan)
+    for key, value in bad.items():
+        if isinstance(value, dict):
+            plan[key].update(value)
+        else:
+            plan[key] = value
+    with pytest.raises(RuntimeError):
+        extract(d, plan)
+    assert not d.calls and not d.captures
