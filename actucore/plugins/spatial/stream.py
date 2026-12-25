@@ -346,9 +346,11 @@ class MotionEngine:
 
         Threshold basis (aligned with ``actucore/config.yaml``):
         - ``following_error_rad = 0.35`` (~20 deg): Kuavo 5-W #026 measured WBC free-space lag
-          reaches 0.360–0.361 rad at speed=1.0 and <=0.25 rad at default speed=0.5 (40% headroom);
-          with threshold lowered to 0.04 rad on #026, ``blocked_by_contact`` fired and re-anchored
-          in <100 ms at 0.066 rad excursion.
+          reaches 0.360–0.361 rad at speed=1.0; with speed capped at 0.8 across discrete and
+          streaming paths, measured #026 free-space max lag at speed=0.8 is:
+          ``torso=0.0747 rad``, ``arm=0.1160 rad``, ``head=0.2144 rad`` (all <= 0.2144 rad,
+          leaving 0.136 rad / 63% headroom below 0.35 rad). With threshold lowered to 0.04 rad
+          on #026, ``blocked_by_contact`` fired and re-anchored in <100 ms at 0.066 rad excursion.
         - ``following_error_m = 0.05`` (50 mm) for prismatic rails/grippers (checked via URDF
           ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
         Enforced strictly without silent auto-widening.

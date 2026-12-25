@@ -144,20 +144,30 @@ class CollisionChecker:
         return descendants
 
     def _build_floor_exclusions(self) -> set[str]:
-        """Exclude only links directly bolted to root_link via 1-hop fixed/base joint."""
+        """Exclude support/base/foot links resting on or below floor_z_m at q_nom (embodiment-agnostic).
+
+        Never excludes arm/head/end-effector (cost_tier == 0) links so a tabletop arm or
+        humanoid arm penetrating the floor/table is always caught.
+        """
         excluded: set[str] = set()
         if self.floor_z_m is None:
             return excluded
-        tip_links = {p.tip_link for p in self.tree.parts.values()}
+        # Collect all links belonging to cost_tier == 0 (arm/head/manipulator) chains
+        manipulator_links: set[str] = set()
+        for part in self.tree.parts.values():
+            if part.cost_tier == 0:
+                manipulator_links.add(part.tip_link)
+                for idx in part.act_indices:
+                    uj = self.tree.joints.get(self.tree.act_joint_names[idx])
+                    if uj is not None:
+                        manipulator_links.add(uj.child)
         fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
-        for cj in self.tree.children_by_link.get(self.tree.root_link, []):
-            if cj.child in tip_links:
+        for cap in self.capsules:
+            if cap.link in manipulator_links or cap.link not in fk_nom:
                 continue
-            for cap in self.capsules:
-                if cap.link == cj.child and cap.link in fk_nom:
-                    pa1, pa2 = self._world_seg(cap, fk_nom)
-                    if min(float(pa1[2]), float(pa2[2])) - cap.radius < self.floor_z_m + self.margin_m:
-                        excluded.add(cj.child)
+            pa1, pa2 = self._world_seg(cap, fk_nom)
+            if min(float(pa1[2]), float(pa2[2])) - cap.radius < self.floor_z_m + self.margin_m:
+                excluded.add(cap.link)
         return excluded
 
     def _parse_capsules(self, urdf_xml: str) -> list[Capsule]:
@@ -356,7 +366,7 @@ class CollisionChecker:
                     continue
                 self.check_pairs.append((i, j))
         if pruned_pairs:
-            log.info(
+            log.warning(
                 "CollisionChecker pruned %d invariant mechanical-housing overlap pair(s): %s",
                 len(pruned_pairs),
                 sorted(set(pruned_pairs)),
@@ -394,7 +404,7 @@ class CollisionChecker:
 
         Returns ``(is_safe, min_clearance_m, active_close_pairs)``.
         """
-        if not self.enabled:
+        if not self.enabled and self.floor_z_m is None:
             return True, float("inf"), []
 
         min_clear = float("inf")
@@ -416,30 +426,31 @@ class CollisionChecker:
                 present[idx] = True
 
         # 1. Self-collision pairs with vectorized NumPy AABB broad-phase rejection
-        pi, pj, prad = self._pair_arrays
-        if pi.size > 0:
-            aabb_min = np.minimum(p1_arr, p2_arr)
-            aabb_max = np.maximum(p1_arr, p2_arr)
-            pad = (prad + thresh)[:, None]
-            active_mask = (
-                present[pi]
-                & present[pj]
-                & np.all(aabb_max[pi] + pad >= aabb_min[pj], axis=1)
-                & np.all(aabb_max[pj] + pad >= aabb_min[pi], axis=1)
-            )
-            for k in np.flatnonzero(active_mask):
-                i = int(pi[k])
-                j = int(pj[k])
-                ca, cb = self.capsules[i], self.capsules[j]
-                c1, c2, dist = segment_segment_closest_points(p1_arr[i], p2_arr[i], p1_arr[j], p2_arr[j])
-                clear = dist - ca.radius - cb.radius
-                if clear < min_clear:
-                    min_clear = clear
-                if clear < thresh:
-                    diff = c2 - c1
-                    dn = float(np.linalg.norm(diff))
-                    nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
-                    close.append(CollisionPairInfo(ca.link, cb.link, clear, c1, c2, nrm))
+        if self.enabled:
+            pi, pj, prad = self._pair_arrays
+            if pi.size > 0:
+                aabb_min = np.minimum(p1_arr, p2_arr)
+                aabb_max = np.maximum(p1_arr, p2_arr)
+                pad = (prad + thresh)[:, None]
+                active_mask = (
+                    present[pi]
+                    & present[pj]
+                    & np.all(aabb_max[pi] + pad >= aabb_min[pj], axis=1)
+                    & np.all(aabb_max[pj] + pad >= aabb_min[pi], axis=1)
+                )
+                for k in np.flatnonzero(active_mask):
+                    i = int(pi[k])
+                    j = int(pj[k])
+                    ca, cb = self.capsules[i], self.capsules[j]
+                    c1, c2, dist = segment_segment_closest_points(p1_arr[i], p2_arr[i], p1_arr[j], p2_arr[j])
+                    clear = dist - ca.radius - cb.radius
+                    if clear < min_clear:
+                        min_clear = clear
+                    if clear < thresh:
+                        diff = c2 - c1
+                        dn = float(np.linalg.norm(diff))
+                        nrm = diff / dn if dn > 1e-9 else np.array([0.0, 0.0, 1.0])
+                        close.append(CollisionPairInfo(ca.link, cb.link, clear, c1, c2, nrm))
 
         # 2. Explicit floor/table plane for ALL actuated-movable links
         if self.floor_z_m is not None:

@@ -1208,3 +1208,55 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     bad_desc["limits"]["upper"][1] = 3.0
     with pytest.raises(ValueError, match="disjoint joint limits"):
         KinematicTree(PRISMATIC_DUAL_ARM_URDF, bad_desc)
+
+    # 7. Biped leg-chain standing on floor_z_m=0.0 must NOT false-trip on foot (3 hops below root),
+    #    and self_collision_check=False must NOT silently disable the explicit floor guard.
+    biped_urdf = """<?xml version="1.0"?>
+    <robot name="biped_floor_test">
+      <link name="base_link"/>
+      <link name="hip_link"/>
+      <link name="shank_link"/>
+      <link name="foot_link"><collision><origin xyz="0 0 0"/><geometry><box size="0.2 0.1 0.04"/></geometry></collision></link>
+      <link name="arm_link"><collision><origin xyz="0 0 0"/><geometry><sphere radius="0.04"/></geometry></collision></link>
+      <joint name="hip_j" type="revolute">
+        <parent link="base_link"/><child link="hip_link"/>
+        <origin xyz="0 0 -0.4"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+      </joint>
+      <joint name="knee_j" type="revolute">
+        <parent link="hip_link"/><child link="shank_link"/>
+        <origin xyz="0 0 -0.4"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+      </joint>
+      <joint name="ankle_j" type="revolute">
+        <parent link="shank_link"/><child link="foot_link"/>
+        <origin xyz="0 0 -0.18"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+      </joint>
+      <joint name="arm_j" type="revolute">
+        <parent link="base_link"/><child link="arm_link"/>
+        <origin xyz="0.3 0 0.2"/><axis xyz="0 1 0"/><limit lower="-1.5" upper="2.5" velocity="1.0"/>
+      </joint>
+    </robot>"""
+    biped_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 4,
+        "joint_names": ["hip_j", "knee_j", "ankle_j", "arm_j"],
+        "limits": {"lower": [-0.5, -0.5, -0.5, -1.5], "upper": [0.5, 0.5, 0.5, 2.5], "max_velocity": [1.0] * 4},
+        "groups": [
+            {"name": "torso", "offset": 0, "count": 3, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+            {"name": "right_arm", "offset": 3, "count": 1, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+        ],
+        "floor_z_m": 0.0,
+        "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+    }
+    bt = KinematicTree(biped_urdf, biped_desc)
+    # Even with self_collision_check=False (enabled=False), explicit floor guard stays active!
+    cc_floor = CollisionChecker(bt, margin_m=0.02, descriptor_floor_z_m=0.0, enabled=False)
+    # Standing pose: foot_link is 3 hops below base_link at z=0.02 -> excluded, so standing is safe!
+    safe_stand, _, _ = cc_floor.evaluate(bt.forward_kinematics(np.zeros(4)))
+    assert safe_stand is True
+    # Arm link dipped below floor_z_m -> caught even when self_collision enabled=False!
+    fk_low = bt.forward_kinematics(np.zeros(4))
+    fk_low["arm_link"][2, 3] = -0.05
+    safe_arm_low, _, close_low = cc_floor.evaluate(fk_low)
+    assert safe_arm_low is False
+    assert any(c.link_a == "workspace_table" and c.link_b == "arm_link" for c in close_low)
