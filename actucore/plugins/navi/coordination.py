@@ -317,30 +317,46 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     stop = _rotate_twist(0.0, 0.0)
     cam_yaw, cam_pitch = P._live_camera_yaw_pitch(depth)
 
-    # Active head pan-scan relocalization: when saved-map localization has been
-    # searching/lost for >= 2.5 s (e.g. facing a blank wall), sweep head yaw
-    # +/-49 deg smoothly while holding pitch level (0.0) to widen the 58-deg FOV
-    # to ~155 deg without moving the chassis.
+    # Active head step-and-dwell relocalization: when saved-map localization has
+    # been searching/lost for >= 2.5 s, step head yaw across (0, +limit, -limit)
+    # and hold still for 2.0 s at each viewpoint so RTAB-Map gets crisp,
+    # zero-skew RGB-D frames for 3D-2D PnP without motion blur.
     if relocalizing and config.head_wz_max > 0.0 and cam_yaw is not None:
-        sweep_limit = min(0.85, max(0.35, config.head_search_sweep_rad))
-        scan_dir = getattr(state, "_reloc_pan_dir", 1.0)
-        if scan_dir > 0.0 and cam_yaw >= sweep_limit - 0.05:
-            scan_dir = -1.0
-        elif scan_dir < 0.0 and cam_yaw <= -sweep_limit + 0.05:
-            scan_dir = 1.0
-        state._reloc_pan_dir = scan_dir
-        speed = min(0.45, config.head_wz_max)
-        wz = _bounded_rate(scan_dir * speed, speed, config.head_floor_wz)
+        sweep_limit = min(0.65, max(0.35, config.head_search_sweep_rad))
+        stops = (0.0, sweep_limit, -sweep_limit)
+        idx = int(getattr(state, "_reloc_pan_idx", 0)) % len(stops)
+        dwell_s = float(getattr(state, "_reloc_pan_dwell_s", 0.0))
+        target_yaw = stops[idx]
+        yaw_err = target_yaw - cam_yaw
         wy = 0.0
         if (cam_pitch is not None and config.head_wy_max > 0.0
                 and abs(cam_pitch) > config.head_pitch_deadband_rad):
             wy = _bounded_rate(config.head_k_pitch_rad * (0.0 - cam_pitch),
                                config.head_wy_max, config.head_floor_wy)
+        if abs(yaw_err) <= 0.06:
+            dwell_s += max(0.0, float(dt))
+            if dwell_s >= 2.0:
+                idx = (idx + 1) % len(stops)
+                dwell_s = 0.0
+            state._reloc_pan_idx = idx
+            state._reloc_pan_dwell_s = dwell_s
+            return P.HeadDecision(
+                _rotate_twist(0.0, 0.0), "scan",
+                f"主动头部停顿辅助重定位 (cam_yaw={cam_yaw:+.2f}, dwell={dwell_s:.1f}s)",
+                cam_yaw, cam_pitch, target_yaw,
+            )
+        state._reloc_pan_idx = idx
+        state._reloc_pan_dwell_s = 0.0
+        speed = min(0.30, config.head_wz_max)
+        wz = _bounded_rate(math.copysign(speed, yaw_err), speed, config.head_floor_wz)
         return P.HeadDecision(
             _rotate_twist(wy, wz), "scan",
-            f"主动头部扫视辅助重定位 (cam_yaw={cam_yaw:+.2f}, dir={scan_dir:+.0f})",
-            cam_yaw, cam_pitch, scan_dir * sweep_limit,
+            f"主动头部步进扫视重定位 (cam_yaw={cam_yaw:+.2f}->{target_yaw:+.2f})",
+            cam_yaw, cam_pitch, target_yaw,
         )
+    else:
+        state._reloc_pan_idx = 0
+        state._reloc_pan_dwell_s = 0.0
 
     if decision.status in (P.IDLE, P.ARRIVED, P.FAILED) or not state.target:
         state.head_obstacle_look = False
