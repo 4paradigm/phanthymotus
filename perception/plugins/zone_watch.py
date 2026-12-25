@@ -206,7 +206,7 @@ class ZoneTracker:
                 "event": "zone_dwell", "priority": cfg["wake_priority"], "log_type": True,
                 "zone": cfg["zone_name"], "label": label, "count": len(hits),
                 "dwell_s": round(now - self.since, 3), "confidence": score,
-                "position_norm": point, "crop_bbox": cfg["roi"], "timestamp": time.time(),
+                "position_norm": point, "timestamp": time.time(),
             }
             if height is not None:
                 self.last_event["height_norm"] = round(height, 3)
@@ -415,14 +415,15 @@ class ZoneWatchPlugin:
             return self._info(key, topic)
         if action == "stop":
             return self._stop(key)
-        changes = {k: v for k, v in args.items()
-                   if k not in ("action", "instance_id", "input_topic", "input_topics",
-                                "_trace_id", "camera_info", "input_bindings")}
         if action == "config":
             # ValueError must reach JSON-RPC: Core checks it before auto-starting a card.
-            return self._configure(key, changes)
+            return self._configure(key, {
+                k: v for k, v in args.items()
+                if k not in ("action", "instance_id", "input_topic", "input_topics",
+                             "_trace_id", "camera_info", "input_bindings")})
         if action == "start":
-            return self._start(key, topic, changes)
+            # Core adds wiring metadata to start (camera_info, control_interface, ...).
+            return self._start(key, topic, {k: v for k, v in args.items() if k in _FIELDS})
 
     def shutdown(self) -> None:
         self._stop("")

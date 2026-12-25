@@ -39,7 +39,7 @@ def test_dwell_uses_elapsed_time_and_best_current_match_once(monkeypatch):
     assert tracker.update(frame, 3.1) == {
         "event": "zone_dwell", "priority": 1, "log_type": True, "zone": "entry",
         "label": "person", "count": 2, "dwell_s": 3.1, "confidence": 0.86,
-        "position_norm": [0.5, 0.55], "crop_bbox": roi, "timestamp": 1797320000.0,
+        "position_norm": [0.5, 0.55], "timestamp": 1797320000.0,
     }
     for now in range(4, 20):
         assert tracker.update(HIT, now) is None
@@ -274,10 +274,11 @@ def test_core_canvas_metadata_is_not_configuration(executor):
     args = {"_trace_id": "test", "camera_info": {TOPIC: {}}, "input_bindings": [],
             "input_topic": TOPIC, "input_topics": [TOPIC, TOPIC]}
     plugin.dispatch("config", {**args, "cooldown_s": 600})
-    started = plugin.dispatch("start", {**args, "dwell_s": 1})
+    wiring = {"control_interface": {}, "control_interfaces": {}, "scan_info": {}}
+    started = plugin.dispatch("start", {**args, **wiring, "dwell_s": 1})
     assert started["state"] == "running"
     assert started["config"]["cooldown_s"] == 600 and started["config"]["dwell_s"] == 1
-    assert args.keys().isdisjoint(started["config"])
+    assert (args.keys() | wiring.keys()).isdisjoint(started["config"])
     plugin.shutdown()
 
 

@@ -3387,6 +3387,9 @@ already does to that instance. A switch is refused while an engine is loading.
 source `CompressedImage` header stamp in seconds, so a result can be matched to
 its frame; it is absent when the camera leaves the stamp at zero, and for
 one-shot results. `latency_ms` measures the time since processing started.
+`image_size` is `[width, height]` of the frame the pixel `bbox`es are in, so a
+reader can normalise them (`zone_watch` needs it for the foot point and box
+height). Streamed results always carry it; one-shot results do not.
 
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
@@ -3465,7 +3468,8 @@ downstream, so the level has to be visible from outside.
 - `zone_name="zone"`，`roi=[0,0,1,1]`。以图像左上角为原点，按 `[左,上,右,下]`
   填写，取值 0–1，宽高至少 0.02。VOP 流式结果带 `image_size=[宽,高]` 和像素 `bbox`，
   默认 `anchor="center"` 时按交集占目标框面积的比例判断（`min_overlap=0.15`）；
-  缺 `image_size` 或 `bbox` 时退回中心点（`position` 从 [-1,1] 换算成 [0,1]）。
+  缺 `image_size` 或 `bbox` 时改看中心点是否落在 ROI 内。中心点优先取 `position`
+  （从 [-1,1] 换算成 [0,1]），没有才用框中心。
 - `anchor="bottom"`：按框底边中点（人的脚）是否落在 ROI 内判断。相机装在人身高附近时，
   人框中心几乎都在地平线上，上下位置反映不了远近；脚点越近越靠下。透过玻璃门看到的门外
   行人，脚点在门槛以上，ROI 的上沿放在门槛处即可排除。
@@ -3485,7 +3489,7 @@ downstream, so the level has to be visible from outside.
 
 - `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
   `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
-  `dwell_s` 是实际驻留时间，`crop_bbox` 就是 ROI，可传给 `vision_capture(camera="head", bbox=...)`。
+  `dwell_s` 是实际驻留时间，`position_norm` 是判断用的点（[0,1]，左上角为原点）。
   有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
 - `zone_cleared`：`priority: 0`，不唤醒。`held_s` 从首次到最后一次命中，
   `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
@@ -4778,6 +4782,7 @@ Three rules that follow, each with a reason:
 | Output (echo_cancellation) | `{input_topic}/clean` | `audio/pcm-16k` |
 | Output (robot voice window) | `{input_topic}/clean/robot_voice` | `data/json` |
 | Output (vop) | `{input_topic}/objects` | `data/json` |
+| Output (zone_watch) | `{input_topic}/zone_events` | `data/json` |
 | Output (visual_depth map) | `{input_topic}/visual_depth` | `image/depth-zlib` |
 | Output (visual_depth summary) | `{input_topic}/visual_depth_summary` | `data/json` |
 
