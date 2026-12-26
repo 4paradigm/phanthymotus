@@ -3680,14 +3680,156 @@ on jp5.11 (see `plugins/kokoro_worker.py`). A learned skeleton-action model
 hence `action_backend`, and hence `classify()` taking plain `PoseFrame`s and
 returning a plain dict.
 
+### Optional registered depth for pose
+
+Wire one JPEG camera and optionally its **measured, registered**
+`image/depth-zlib` stream to the same pose instance, in either order.
+Two JPEG streams, two depth streams or depth alone cause a start error.
+Stop the instance before rewiring. Core sends `camera_info` on `start`.
+Before start, `info` recognises a depth topic ending in `/depth` or
+`/visual_depth` in either wiring order and derives every output topic from
+the RGB input. The suffix identifies the port only. It cannot establish
+metric depth or registration. Two custom names without a depth suffix
+remain unresolved until their formats arrive. Explicit formats take
+precedence. Running instances report their actual subscriptions.
+
+Depth must contain little-endian uint16 optical Z in millimetres. Both
+ports must declare the same camera ID. For equal resolutions, at least
+one declaration must carry the matching 3×3 K. Only the depth port's
+`vendor.registration_to_color = registered` enables projection. Missing or
+unknown registration, mismatched calibration and nonzero distortion disable
+projection. An old saved `depth_registered` setting has no effect. Inherited
+declarations and monocular `visual_depth` estimates report `unverified_depth`.
+
+For different resolutions, the depth port must explicitly declare
+`registered` and both ports must provide K. Pose checks that scaling RGB
+intrinsics by the width and height ratios reproduces the depth intrinsics.
+It maps joints onto the native depth grid without resizing the images or
+changing 2D output. Cropped or offset grids fail this check.
+
+The [G1 driver](https://github.com/4paradigm/phanthymotus-driver/pull/831)
+provides this pair when colour alignment is enabled and live intrinsics
+are available. Its `camera_rgb` and `camera_depth` ports share an ID and the
+driver scales the colour K to the depth grid. Older drivers without these
+declarations support only the 2D path. See the [camera parameter convention](https://github.com/4paradigm/phanthymotus-driver/blob/main/README_dev.md#camera-parameters-camera_info).
+
+On the canvas, open **Monitor → poses → Latest**. Check `depth.state` for
+pairing status and `persons` for the measurements. To check capture skew,
+compare `depth.rgb_stamp_ns` and `depth.depth_stamp_ns` on `poses/skeleton`.
+That topic carries the available timestamps as decimal strings. On failure,
+read the affected card's `info.depth_note` or the skeleton topic's
+`depth.note`. A successful pair clears the diagnostic.
+
+The driver must publish nonzero ROS `header.stamp` values on a common time
+base. For each RGB frame, pose selects the closest timestamp in its 12-frame
+depth buffer. It accepts a difference of up to and including 50 ms. If no
+frame qualifies, pose publishes the 2D result immediately and tries again
+on the next RGB frame.
+See the [RGB-D camera declaration flow](../docs/camera-info.md#rgb-d-同时接入时).
+
+Repeat a start with the same camera inputs to keep the current subscriptions.
+If the camera declarations arrive late or change, stop that pose instance
+and start it again with both declarations. A repeated start with different
+inputs returns an error to keep the published camera metadata consistent
+with the calibration used for the running instance. Check
+`info.depth_calibration` for `ready` after restarting. A missing or corrupt
+pair leaves the 2D result intact and omits all metric fields.
+
+The 50 ms pairing window and the 0.10 m limit on deviation from the
+local median in a 3×3 patch are initial heuristics. Check them against
+motion and foreground edges on the target camera before relying on them.
+
+#### Troubleshooting depth
+
+`info.depth_calibration` describes the inputs at startup. If the driver or
+its declarations change, wait for both cameras to be ready, then stop and
+restart that pose instance to pick up the new declarations.
+
+| Startup state | What to check |
+|---|---|
+| `missing_camera_info` | Inspect both camera cards' `info` and the driver version. Both input topics need a camera declaration at startup. |
+| `unregistered` | Verify that the driver aligns depth to colour, then check for `vendor.registration_to_color = "registered"` in the depth port's `camera_info`. Two live pictures alone cannot establish registration. |
+| `unverified_depth` | Wire the camera's registered metric depth directly. Inherited declarations and monocular estimates are rejected. |
+| `camera_mismatch` | Check that both ports describe the same camera view with a matching, non-empty camera ID. |
+| `invalid_calibration` | Inspect the camera declarations, including positive dimensions, valid vendor metadata and finite intrinsics with positive focal lengths. |
+| `calibration_mismatch` | Compare the depth intrinsics with the colour intrinsics scaled to the depth resolution. Check for cropping or offsets. |
+| `distorted_image` | Pose uses a rectified pinhole projection. A nonzero distortion coefficient disables it. Supply rectified images with the corresponding calibration. |
+
+Even with calibration `ready`, a single frame can fail. Check the following
+`depth.state` values if they persist. Pose retries pairing on the next RGB
+frame without restarting the card.
+
+| Frame state | What to check |
+|---|---|
+| `missing_source_time` | Check the RGB capture timestamp in `header.stamp`. Missing, invalid or zero timestamps cannot be paired. |
+| `no_depth` | Check depth wiring, publication and timestamps. Only frames with valid capture timestamps enter the buffer. |
+| `unsynchronized` | Compare the two capture timestamps. Check for a stalled depth stream or clock drift if the nearest frame is over 50 ms away. |
+| `size_mismatch` | Compare the actual RGB frame dimensions with the RGB port declaration. |
+| `invalid_depth` | Verify the `image/depth-zlib` payload decompresses to one little-endian uint16 per pixel at the declared depth dimensions. |
+| `invalid_pose` | Check that each person's first 17 keypoints have three values each (x, y, confidence). |
+
+`ok` confirms the pair. If an individual reading is still null, check
+the person's centre depth, the joint's 2D confidence and the local depth patch.
+
+#### Joint distances from each person's position
+
+Read `{input}/poses` with or without video. The original 2D `position` is the
+normalised box centre (image centre `[0, 0]`, right and down positive).
+For each person and frame, pose projects the **same unrounded box centre**
+to `position_3d_m` using its own depth. This point follows the visible surface
+at the centre pixel. An occluder, background or change in the person's box can
+move it even when the torso is still.
+
+Both topics use the same camera axes and joint origin. The skeleton topic
+labels them with `depth.frame = "rgb_optical"` and
+`depth.joint_origin = "position_3d_m"`. Each joint offset is the projected
+joint **minus that person's projected centre**, in metres. X points right,
+Y down and Z away from the camera. The axes do not rotate with the person.
+The straight-line distance is the length of this vector, including all three
+components. Offsets and distances are computed before rounding.
+
+With `depth.state = "ok"`, each person in `poses` has a `position_3d_m`
+next to `position` at every detail level. The same `publish_keypoints`
+setting controls both 2D and 3D body joints in this topic.
+
+| Level | 2D body data in `poses` | Additional body data with paired depth |
+|---|---|---|
+| `off` (default) | No body joints | No joint offsets, distances or joint summaries |
+| `compact` | 17 integer pixel pairs `[x,y]` | 17 offsets `[X,Y,Z]` and 17 distances, rounded to two decimals in metres |
+| `full` | 17 subpixel points `[x,y,confidence]` | 17 entries `[X,Y,Z,confidence]` and 17 distances, rounded to three decimals in metres |
+
+The first three values of each valid `keypoints_3d_m[i]` are the XYZ offset.
+`keypoint_distances_m[i]` is the straight-line length of that offset alone.
+In `full`, the fourth value repeats `keypoints[i][2]`, the unitless 2D
+detection confidence. It gives no estimate of depth accuracy.
+Both arrays share the zero-based order of `keypoints[i]` for
+the same person. COCO-17 starts with the nose, followed by left/right pairs
+of eyes, ears, shoulders, elbows, wrists, hips, knees and ankles. There are
+no separate right-arm fields. For example, a right wrist at index 10 with
+offset `[0.30, 0, -0.40]` has a distance of 0.50 m and is 0.40 m closer to
+the camera than the centre. Rounding controls payload size, not accuracy.
+The separate `{input}/poses/skeleton` topic always carries all 17 body points
+and keeps the original XYZ triples and distances for a valid pair at every
+detail level. Hand landmarks remain 2D
+and follow their own setting.
+
+A low-confidence, missing or mixed-depth joint gives `null` at its own index.
+If the centre is invalid, `position_3d_m` and all relative readings for that
+person are `null`, with 17 null entries in each published metric array.
+No other person, frame or origin fills the gap. Check the individual fields
+even when `depth.state` is `ok`. These measurements do not establish
+collision clearance. RGB-only streams and
+photo actions retain their existing fields. The optional `overlay_img`
+shows only the 2D skeleton and action label on the video.
+
 ### Four output topics, and why it is not one
 
 | topic | format | who consumes it |
 |---|---|---|
-| `{input}/poses` | `data/json` | **lean** per-frame state: action, centre, bbox |
+| `{input}/poses` | `data/json` | per-frame action, centre, bbox and optional metric readings |
 | `{input}/poses/skeleton` | `sensor/pose2d` | the dashboard renderer — **full** keypoints |
 | `{input}/poses/gesture` | `data/json` | wired to `decision_core` — **sparse**, one message per transition |
-| `{input}/poses/overlay_img` | `image/jpeg` | skeleton drawn on the frame (`publish_overlay`, off by default) |
+| `{input}/poses/overlay_img` | `image/jpeg` | 2D skeleton and action label (`publish_overlay`, off by default) |
 
 Two of them are `data/json` and that is not an oversight: the format picks the
 renderer, and what separates these two is the **rate**. One publishes every
@@ -3702,12 +3844,28 @@ wired to `decision_core` is a byte of LLM context *on every frame*. 17 keypoints
 useless to a text model anyway, while being exactly what the dashboard wants to
 draw. So the fat payload goes on a topic the LLM does not subscribe to.
 
-Measured on a 640x480 frame, bytes per published message:
+Measured on a 640x480 RGB-only frame, bytes per published message:
 
 | | lean `off` | lean `compact` | lean `full` | skeleton topic |
 |---|---|---|---|---|
 | 1 person | **196** | 399 | 554 | 982 |
 | 3 people | **441** | 1076 | 1534 | 1936 |
+
+For comparison, these are UTF-8 bytes per `poses` message using the same
+synthetic person across all rows below (640×480, 17 visible points, one action,
+pixel box enabled, fixed timestamp, no optional `latency_ms`). A different
+fixture was used for the RGB-only table above. Sizes vary with the values.
+
+| Input | off | compact | full |
+|---|---:|---:|---:|
+| RGB only | 251 | 470 | 638 |
+| RGB + registered depth, paired | 314 | 1039 | 1369 |
+| RGB + depth, 100 ms apart | 289 | 508 | 676 |
+
+With paired depth, `off` keeps the person's projected centre and omits
+all body joint arrays. At every level the `depth` object in `poses` contains
+only `state`. Frame and origin labels, capture stamps and diagnostic text
+stay on `poses/skeleton`.
 
 At 5 fps and three people, `publish_keypoints: full` would be ~7.7 kB/s of LLM
 context against 2.2 kB/s — and none of it readable by a text model. (The skeleton
@@ -4654,7 +4812,7 @@ a report and not into a config file, and nothing noticed.
 `atan((width/2) / fx)`. Publish a resized image while passing `K` through
 untouched and both fields stay individually plausible while their ratio is wrong
 by exactly the resize factor — the same silent, confidently wrong geometry the
-format exists to prevent. `_rescale_K` scales the two axes independently, because
+format exists to prevent. `rescale_K` scales the two axes independently, because
 1280×720 → 640×480 is not a uniform scale and `fx`/`fy` are separate entries
 precisely so that is expressible.
 

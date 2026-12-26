@@ -64,6 +64,23 @@ camera 卡片（driver）          vop / visual_depth（perception）        nav
    的部分、再发给自己的下游。
 4. **采纳**（`actucore/plugins/navi/camera.py` + `policy._adopt_camera`）。
 
+## RGB-D 同时接入时
+
+同一台相机的彩色图和深度图可能有不同的分辨率、投影和时间基准。
+以 `pose` 为例，驱动按上面的 Camera Parameters 规范分别声明两路端口，
+Core 按话题转交，消费方分别判断空间配准和时间配对。
+
+- **空间配准**。原生深度端的 `vendor.registration_to_color` 必须明确为
+  `registered`。同一个 `id` 或相同的宽高都不能证明一个深度像素落在对应的彩色射线上。
+  若只做了整帧缩放，按各自的宽高比例核对两路内参，再把彩色关键点映射到深度图。
+  缺少声明、声明为 `unknown` 或只有单目估计时，保留二维结果。
+- **时间配对**。驱动应使用同一时间基准为彩色图和深度图填写有效的
+  `header.stamp`。例如，G1 为同一帧组的两张图填写相同的时间戳。
+  `pose` 按时间戳选择最接近的深度帧。找不到满足时差要求的深度帧时，
+  这一帧只输出二维结果，下一帧继续配对。
+
+阈值、配对状态和字段示例见 [pose 的 RGB-D 用法](../perception/README.md#troubleshooting-depth)。
+
 ## 被否掉的几种做法
 
 **加一路「相机参数」话题。** 最直接，也最不可扩展 —— 每多一种要传的东西就多一路话题，
