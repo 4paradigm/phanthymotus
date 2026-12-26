@@ -7,9 +7,9 @@ Guarantees:
 - ``control/eef`` supports arbitrary movable parts (arms, torso/lift, head
   ``look_at``, grippers ``aperture``, ``joint``) AND 100% backward-compatible
   legacy single-arm ``eef_pose`` / ``eef_velocity`` / ``eef_delta`` payloads.
-  This input is required by the upstream ``arm_navi`` continuous visual-servoing
-  / manipulation pipeline (and ``vla`` on robots without a driver-side
-  ``servo_eef``), which streams real-time task targets into this card's unified
+  This input is used by upstream continuous ``control/eef`` producers (such as
+  ``vla`` on robots without a driver-side ``servo_eef``, or external visual-servoing
+  pipelines), streaming real-time task targets into this card's unified
   whole-body QP solver.
 - Unit-separated following error guard (``following_error_rad`` for revolute
   joints, ``following_error_m`` for prismatic rails): re-anchors immediately on
@@ -397,6 +397,10 @@ class MotionEngine:
         indices = range(self.tree.dof) if active_indices is None else active_indices
         for i in indices:
             if self.tree.act_locked[i]:
+                continue
+            # Dimensionless gripper aperture joints (normalized/ratio) contact objects by design;
+            # never compare them against metre/radian following-error thresholds.
+            if self.tree.act_units[i] in ("normalized", "ratio"):
                 continue
             qc = float(q_cmd[i])
             qm = float(q_meas[i])

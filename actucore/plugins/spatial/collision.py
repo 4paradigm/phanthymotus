@@ -340,6 +340,22 @@ class CollisionChecker:
             np.clip(q_mid + np.where(np.arange(self.tree.dof) % 2 == 0, -0.35, 0.35) * span, lo, hi),
         ]
         fk_samples = [fk_nom] + [self.tree.forward_kinematics(q) for q in q_samples]
+        # Hard never-prune sets: a pair between a cost_tier==0 pose manipulator chain and a
+        # cost_tier>=1 shared/torso chain (or base/root) is NEVER auto-pruned, even if
+        # capsules overlap across all sampled poses.
+        manip_links: set[str] = set()
+        for pspec in self.tree.parts.values():
+            if pspec.task_kind == "pose" and pspec.cost_tier == 0:
+                for jname in pspec.joint_names:
+                    uj = self.tree.joints.get(jname)
+                    if uj is not None:
+                        manip_links.add(uj.child)
+        torso_links: set[str] = {self.tree.root_link}
+        for i, jname in enumerate(self.tree.act_joint_names):
+            if self.tree.act_cost_tier[i] >= 1:
+                uj = self.tree.joints.get(jname)
+                if uj is not None:
+                    torso_links.add(uj.child)
         pruned_pairs: list[tuple[str, str]] = []
         n = len(self.capsules)
         for i in range(n):
@@ -353,17 +369,22 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                always_overlapping = True
-                for fk in fk_samples:
-                    pa1, pa2 = self._world_seg(ca, fk)
-                    pb1, pb2 = self._world_seg(cb, fk)
-                    _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                    if dist - (ca.radius + cb.radius) >= 0.0:
-                        always_overlapping = False
-                        break
-                if always_overlapping:
-                    pruned_pairs.append(key)
-                    continue
+                is_manip_vs_torso = (
+                    (ca.link in manip_links and cb.link in torso_links)
+                    or (cb.link in manip_links and ca.link in torso_links)
+                )
+                if not is_manip_vs_torso:
+                    always_overlapping = True
+                    for fk in fk_samples:
+                        pa1, pa2 = self._world_seg(ca, fk)
+                        pb1, pb2 = self._world_seg(cb, fk)
+                        _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
+                        if dist - (ca.radius + cb.radius) >= 0.0:
+                            always_overlapping = False
+                            break
+                    if always_overlapping:
+                        pruned_pairs.append(key)
+                        continue
                 self.check_pairs.append((i, j))
         self.pruned_pairs = [[a, b] for a, b in sorted(set(pruned_pairs))]
         if pruned_pairs:

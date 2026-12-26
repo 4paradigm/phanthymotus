@@ -1651,3 +1651,22 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     assert bad_spd["ok"] is False
     bad_rep = plugin.dispatch("action_sequence", {"action": "execute", "steps": [{"type": "wait", "duration_s": 0.1}], "repeat": 0})
     assert bad_rep["ok"] is False and bad_rep["error_code"] == "invalid_repeat"
+
+    # 7. Dimensionless gripper aperture (unit='ratio') is never compared against following_error_m (metres),
+    #    and manipulator-vs-torso collision pairs are NEVER auto-pruned even with huge overlapping radii.
+    grip_idx = plugin._tree.act_joint_names.index("r_gripper")
+    q_cmd_g = np.zeros(plugin._tree.dof)
+    q_cmd_g[grip_idx] = 0.5
+    exceeded_g, _, _ = plugin._engine._check_following_error(q_cmd_g, np.zeros(plugin._tree.dof))
+    assert exceeded_g is False
+    from dataclasses import replace as dc_replace
+    plugin._collision.capsules = [
+        dc_replace(cap, radius=5.0) if cap.link in ("prismatic_link", "r_eef") else cap
+        for cap in plugin._collision.capsules
+    ]
+    plugin._collision.rebuild_from_nominal()
+    retained_pairs = {
+        tuple(sorted((plugin._collision.capsules[i].link, plugin._collision.capsules[j].link)))
+        for i, j in plugin._collision.check_pairs
+    }
+    assert ("prismatic_link", "r_eef") in retained_pairs
