@@ -530,13 +530,16 @@ class TrajectoryPlanner:
             target_parts = [part]
 
         # If caller invokes move(part='head', position=[x, y, z]) on a gaze-only (look_at) part,
-        # route directly to look_at so the head naturally turns toward the 3D point instead of failing.
-        if len(target_parts) == 1 and self.tree.parts[target_parts[0]].task_kind == "look_at" and position is not None:
+        # route directly to look_at (preserving frame) so the head turns toward the 3D point.
+        if len(target_parts) == 1 and self.tree.parts[target_parts[0]].task_kind == "look_at":
+            if position is None:
+                raise PlanError("missing_target", f"move on look_at part {target_parts[0]!r} requires position")
             return self._plan_single_step(
                 q_start,
                 {
                     "type": "look_at",
                     "part": target_parts[0],
+                    "frame": frame,
                     "target_m": position,
                     "speed": speed,
                     "stop_on_contact": stop_on_contact,
@@ -917,6 +920,8 @@ class TrajectoryPlanner:
     ) -> PlannedTrajectory:
         if not isinstance(steps, list) or not steps:
             raise PlanError("empty_steps", "execute.steps must be a non-empty list")
+        if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
+            raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
 
         q_cur = np.asarray(q_start, dtype=float).copy()
         segments: list[TrajectorySegment] = []
@@ -1015,9 +1020,6 @@ class TrajectoryPlanner:
             total_dur += seg_plan.duration_s
             min_clear = min(min_clear, seg_plan.min_clearance_m)
             any_torso = any_torso or seg_plan.recruited_shared_torso
-
-        if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
-            raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
 
         # Ensure C0-continuous loop wrap and merge consecutive motion segments so multi-step
         # trajectories and repeat=-1 loops run continuously without stop-and-go pauses between edges.
@@ -1198,7 +1200,16 @@ class TrajectoryPlanner:
             )
             if raw_t is None:
                 raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
-            target_m = np.asarray(raw_t, dtype=float).reshape(3)
+            step_frame = str(step.get("frame") or "base").strip()
+            fk_cur = self.tree.forward_kinematics(q_cur, q_obs)
+            p_cur_head, R_cur_head = self.tree.part_pose(part, fk_cur)
+            target_m, _, _ = self.frames.transform_pose_to_base(
+                step_frame,
+                [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
+                None,
+                current_pos=p_cur_head,
+                current_R=R_cur_head,
+            )
             sr = self.solver.solve_ik(
                 q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
             )

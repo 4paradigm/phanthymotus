@@ -593,9 +593,9 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     # MotionEngine default matches single source of truth
     assert MotionEngine.__init__.__kwdefaults__["following_error_rad"] == DEFAULT_FOLLOWING_ERROR_RAD
     # Every key advertised in configSchema must be accepted by _handle_config (no dead/rejected fields)
-    from plugins.spatial.plugin import _ALL_CONFIG_KEYS
+    from plugins.spatial.plugin import _HOT_CONFIG_KEYS
     cfg_props = build_tool_schema()["configSchema"]["properties"]
-    assert set(cfg_props.keys()) == set(_ALL_CONFIG_KEYS)
+    assert set(cfg_props.keys()) == set(_HOT_CONFIG_KEYS)
     sample_vals = {"following_error_rad": 0.2, "following_error_m": 0.04}
     for key in cfg_props:
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
@@ -1625,3 +1625,29 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
         "repeat": 3,
     })
     assert too_long["ok"] is False and too_long["error_code"] == "duration_exceeds_timeout"
+
+    # 6. look_at honors custom frame, move(part='head', position=None) rejects missing_target,
+    #    and non-numeric speed returns structured error instead of raising TypeError.
+    plugin.dispatch("action_sequence", {
+        "action": "set_frame",
+        "name": "shifted",
+        "parent": "base",
+        "translation_m": [0.0, 0.5, 0.0],
+        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+    })
+    p_base = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[{"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]}],
+    )
+    p_shifted = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[{"type": "look_at", "part": "head", "frame": "shifted", "target_m": [1.0, 0.0, 1.4]}],
+    )
+    head_yaw_i = plugin._tree.act_joint_names.index("head_yaw")
+    assert abs(p_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
+    miss_head = plugin.dispatch("action_sequence", {"action": "move", "part": "head", "position": None})
+    assert miss_head["ok"] is False and miss_head["error_code"] == "missing_target"
+    bad_spd = plugin.dispatch("action_sequence", {"action": "move", "part": "right_arm", "position": [0.4, -0.2, 1.0], "speed": {}})
+    assert bad_spd["ok"] is False
+    bad_rep = plugin.dispatch("action_sequence", {"action": "execute", "steps": [{"type": "wait", "duration_s": 0.1}], "repeat": 0})
+    assert bad_rep["ok"] is False and bad_rep["error_code"] == "invalid_repeat"

@@ -34,7 +34,6 @@ log = logging.getLogger(__name__)
 _HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
 # Safety guards and model source (self_collision_check, workspace_z_min_m, collision_margin_m,
 # urdf_topic) are deploy-YAML-only and cannot be changed via the LLM-callable config action.
-_ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS
 
 # Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
 # 1.5 * 333.0 ms = 500 ms local staleness window, matching navi's 500 ms default.
@@ -466,7 +465,7 @@ class SpatialActionSequencePlugin:
     def _handle_config(self, args: dict) -> dict:
         # Ignore framework-injected metadata/trace keys (e.g. instance_id, _trace_id)
         _META_KEYS = {"action", "instance_id", "card_id"}
-        unknown = [k for k in args if k not in _META_KEYS and not str(k).startswith("_") and k not in _ALL_CONFIG_KEYS]
+        unknown = [k for k in args if k not in _META_KEYS and not str(k).startswith("_") and k not in _HOT_CONFIG_KEYS]
         if unknown:
             return {"ok": False, "error": f"unknown config keys: {unknown}"}
 
@@ -502,7 +501,11 @@ class SpatialActionSequencePlugin:
                     following_error_rad=self._following_error_rad,
                     following_error_m=self._following_error_m,
                 )
-        return {"ok": True}
+            applied = {
+                "following_error_rad": self._following_error_rad,
+                "following_error_m": self._following_error_m,
+            }
+        return {"ok": True, **applied}
 
     def _collect_input_topics(self, args: dict) -> tuple[str, str]:
         """Require explicit absolute input topics (no flying wires / hardcoded defaults).
@@ -832,7 +835,7 @@ class SpatialActionSequencePlugin:
                 stop_on_contact=args.get("stop_on_contact") is True,
                 q_obs=q_obs,
             )
-        except (PlanError, ValueError, KeyError) as exc:
+        except (PlanError, ValueError, TypeError, KeyError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
 
         if args.get("dry_run") is True:
@@ -870,7 +873,7 @@ class SpatialActionSequencePlugin:
                 speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
                 q_obs=q_obs,
             )
-        except (PlanError, ValueError, KeyError) as exc:
+        except (PlanError, ValueError, TypeError, KeyError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
 
         if args.get("dry_run") is True:
