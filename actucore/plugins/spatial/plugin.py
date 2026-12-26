@@ -34,8 +34,16 @@ log = logging.getLogger(__name__)
 _HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
 # Safety guards and model source (self_collision_check, workspace_z_min_m, collision_margin_m,
 # urdf_topic) are deploy-YAML-only and cannot be changed via the LLM-callable config action.
-_RESTART_CONFIG_KEYS: frozenset[str] = frozenset()
-_ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
+_ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS
+
+# Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
+# 1.5 * 333.0 ms = 500 ms local staleness window, matching navi's 500 ms default.
+DEFAULT_MAX_OBS_AGE_MS = 333.0
+
+
+def _joint_staleness_limit_s(rate_cfg: dict[str, Any]) -> float:
+    obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or DEFAULT_MAX_OBS_AGE_MS)
+    return max(0.2, 1.5 * obs_age_ms / 1000.0)
 
 
 def _is_abs_topic(topic: Any) -> bool:
@@ -47,9 +55,10 @@ class SpatialActionSequencePlugin:
 
     PREFIX = "spatial"  # no underscore — ActuCoreBundle dispatches on partition("_")
 
-    def __init__(self, cfg: dict | None, executor=None):
+    def __init__(self, cfg: dict | None, executor=None, *, clock=None):
         self._cfg = dict(cfg or {})
         self._executor = executor
+        self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._running = False
         self._starting = False
@@ -182,8 +191,7 @@ class SpatialActionSequencePlugin:
         )
         rate_cfg = descriptor.get("rate") if isinstance(descriptor, dict) and isinstance(descriptor.get("rate"), dict) else {}
         wd_ms = float(rate_cfg.get("watchdog_ms") or DEFAULT_STREAM_WATCHDOG_MS)
-        obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or 333.0)
-        max_joint_age_s = max(0.2, 1.5 * obs_age_ms / 1000.0)
+        max_joint_age_s = _joint_staleness_limit_s(rate_cfg)
         engine = MotionEngine(
             tree,
             solver,
@@ -311,7 +319,7 @@ class SpatialActionSequencePlugin:
                             spec_d = self._tree.parts.get(dname)
                             if spec_d is not None and spec_d.tip_link in fk_live:
                                 self._frames.update_dynamic_frame(dname, fk_live[spec_d.tip_link])
-                    self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
+                    self._last_joint_mono = now_mono if now_mono is not None else self._clock()
                     self._last_joint_stamp_ms = valid_stamp
             else:
                 rebuild_col = None
@@ -463,7 +471,6 @@ class SpatialActionSequencePlugin:
 
         # Validate & coerce before mutating any state
         parsed_hot: dict[str, Any] = {}
-        parsed_restart: dict[str, Any] = {}
         try:
             if "following_error_rad" in args:
                 raw_v = args["following_error_rad"]
@@ -486,24 +493,15 @@ class SpatialActionSequencePlugin:
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 
-        restart_needed: list[str] = []
         with self._lock:
             for k, v in parsed_hot.items():
                 setattr(self, f"_{k}", v)
-            for k, v in parsed_restart.items():
-                attr = "_urdf_topic_override" if k == "urdf_topic" else f"_{k}"
-                setattr(self, attr, v)
-                if self._running:
-                    restart_needed.append(k)
-                else:
-                    eff_attr = "_eff_urdf_topic_override" if k == "urdf_topic" else f"_eff_{k}"
-                    setattr(self, eff_attr, v)
             if self._engine is not None:
                 self._engine.configure(
                     following_error_rad=self._following_error_rad,
                     following_error_m=self._following_error_m,
                 )
-        return {"ok": True, "restart_required": restart_needed}
+        return {"ok": True}
 
     def _collect_input_topics(self, args: dict) -> tuple[str, str]:
         """Require explicit absolute input topics (no flying wires / hardcoded defaults).
@@ -617,8 +615,7 @@ class SpatialActionSequencePlugin:
             # ttl_ms via _downstream_descriptor) from the newly negotiated descriptor.
             rate_cfg = descriptor.get("rate") if isinstance(descriptor.get("rate"), dict) else {}
             wd_ms = float(rate_cfg.get("watchdog_ms") or DEFAULT_STREAM_WATCHDOG_MS)
-            obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or 333.0)
-            max_joint_age_s = max(0.2, 1.5 * obs_age_ms / 1000.0)
+            max_joint_age_s = _joint_staleness_limit_s(rate_cfg)
             with self._lock:
                 self._downstream_descriptor = dict(descriptor)
                 self._max_joint_age_s = max_joint_age_s
@@ -709,8 +706,8 @@ class SpatialActionSequencePlugin:
                 raise PlanError("model_not_ready", "URDF model and downstream control_interface not loaded yet; start card first")
             if self._q_meas is None:
                 raise PlanError("no_joint_observation", "no measured joint state received yet (fail-closed)")
-            if self._last_joint_mono > 0.0 and (time.monotonic() - self._last_joint_mono) > self._max_joint_age_s:
-                age_ms = round((time.monotonic() - self._last_joint_mono) * 1000.0, 1)
+            if self._last_joint_mono > 0.0 and (self._clock() - self._last_joint_mono) > self._max_joint_age_s:
+                age_ms = round((self._clock() - self._last_joint_mono) * 1000.0, 1)
                 raise PlanError(
                     "stale_joint_observation",
                     f"measured joint state is stale ({age_ms} ms > {round(self._max_joint_age_s * 1000.0, 1)} ms limit; fail-closed)",

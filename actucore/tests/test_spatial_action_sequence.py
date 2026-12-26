@@ -156,7 +156,13 @@ REVOLUTE_DESC = {
 
 
 def _make_loaded_plugin(urdf=PRISMATIC_DUAL_ARM_URDF, desc=PRISMATIC_DESC):
-    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.02})
+    # Deterministic clock prevents slow CI runners from flaking on the 0.5 s staleness window.
+    fake_now = [1000.0]
+    plugin = SpatialActionSequencePlugin(
+        {"self_collision_check": True, "collision_margin_m": 0.02},
+        clock=lambda: fake_now[0],
+    )
+    plugin._test_clock = fake_now
     plugin.load_model(urdf, desc)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": desc})
     plugin.update_joint_state(desc["joint_names"], [0.0] * desc["dof"], stamp_ms=int(time.time() * 1000))
@@ -995,7 +1001,8 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     # 1. Prismatic following-error must follow URDF joint type, even if descriptor group unit says "rad"
     mislabeled_desc = json.loads(json.dumps(PRISMATIC_DESC))
     mislabeled_desc["groups"][0]["unit"] = "rad"
-    plugin = SpatialActionSequencePlugin({"control_hz": 50.0})
+    fake_now = [1000.0]
+    plugin = SpatialActionSequencePlugin({"control_hz": 50.0}, clock=lambda: fake_now[0])
     plugin.load_model(PRISMATIC_DUAL_ARM_URDF, mislabeled_desc)
     plugin._running = True
     # 0.06 m error on prismatic lift_joint must trip following_error_m=0.05 even though group unit="rad"
@@ -1597,7 +1604,7 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
 
     # 3. Stale joint observation (> _max_joint_age_s) is refused fail-closed with stale_joint_observation
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
-    plugin._last_joint_mono = time.monotonic() - (plugin._max_joint_age_s + 1.0)
+    plugin._test_clock[0] += plugin._max_joint_age_s + 1.0
     stale = plugin.dispatch("action_sequence", {
         "action": "movej",
         "part": "right_arm",
