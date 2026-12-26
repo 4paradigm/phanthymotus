@@ -322,8 +322,6 @@ class SpatialActionSequencePlugin:
                     self._last_joint_stamp_ms = valid_stamp
             else:
                 rebuild_col = None
-                self._last_joint_mono = now_mono if now_mono is not None else time.monotonic()
-                self._last_joint_stamp_ms = valid_stamp
         if rebuild_col is not None:
             # Never run O(capsules^2 * 6 FK) rebuild on the ROS callback thread under self._lock
             # (which the 50 Hz control loop acquires every tick).
@@ -613,6 +611,7 @@ class SpatialActionSequencePlugin:
                 self._q_meas = None
                 self._q_startup = None
                 self._part_z_ranges = {}
+            self._frames.set_dynamic_frames({})
             self._urdf_event.clear()
         elif self._tree is not None:
             # Same kinematic model on restart: refresh safety timing (watchdog_ms, max_obs_age_ms,

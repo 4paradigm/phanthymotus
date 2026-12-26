@@ -1670,3 +1670,11 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
         for i, j in plugin._collision.check_pairs
     }
     assert ("prismatic_link", "r_eef") in retained_pairs
+
+    # 8. Partial skeleton messages (missing an actuated joint) NEVER refresh staleness timestamps
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    plugin._test_clock[0] += plugin._max_joint_age_s + 1.0
+    # Feed incomplete joint list (omits r_gripper)
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"][:-1], [0.0] * (PRISMATIC_DESC["dof"] - 1), stamp_ms=int(time.time() * 1000))
+    partial_stale = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
+    assert partial_stale["ok"] is False and partial_stale["error_code"] == "stale_joint_observation"
