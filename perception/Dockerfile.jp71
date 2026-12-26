@@ -1,0 +1,133 @@
+# ── NVIDIA JetPack 7.1 variant (L4T R38.x, Jetson Thor) ─────────────────────
+# Base: jetson-base:jp71-jazzy (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
+# 13.0 runtime, cuDNN 9, TensorRT 10.x). See deploy/prepare_jp71_base.sh.
+#
+# Separate from Dockerfile.jetson (which targets ROS 2 Humble + cp38/cp310 on
+# JetPack 5.11 / 6.1). The application layout — /work, /ros_ws, /deploy/service.yml,
+# and runtime model fetching into /models via utils/model_downloader — is
+# identical so every perception card behaves identically across all lines.
+#
+# Card parity (100% of perception/config.yaml):
+#   face_recognition         GPU (auto) via CUDA 13 onnxruntime-gpu (sm_110)
+#   tts                      GPU via KokoroORT (phanthyvoice-multi / -zh-en),
+#                            sherpa-onnx CUDA (matcha / mms-th / kokoro-multi),
+#                            and TensorRT `jp71` bundle (vits2-zh-en)
+#   asr, speaker_recognition CPU default (SenseVoice int8 is faster on CPU)
+#   vop, visual_depth, pose, TensorRT `jp71` bundles fetched from COS at runtime
+#   ocr                      (DepthART uses verified ONNX on ORT CUDA)
+#   soundevent               LiteRT (ai-edge-litert cp312 aarch64)
+#   barcode, aruco, measure, same as JetPack 5.11 / 6.1 / DRIVE OS 7
+#   table_db, stream, music,
+#   audio_mixer, echo_cancel
+#
+# Build context: repo root.
+#   ./deploy/build_perception.sh --jp-version 7.1 --mirror tuna
+# ────────────────────────────────────────────────────────────────────────────
+
+ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp71-jazzy
+FROM ${BASE_IMAGE}
+ARG PYPI_MIRROR APT_MIRROR
+# Production builds (ALLOW_CPU_ORT=0) require the CUDA 13 sm_110 wheels pinned
+# in perception/deploy/jp71/requirements.cuda.lock. Set ALLOW_CPU_ORT=1 only
+# for an early bring-up build before those wheels are compiled & uploaded to COS.
+ARG ALLOW_CPU_ORT=0
+
+# ── System packages. OpenCV comes from apt (Ubuntu 24.04's 4.6 includes aruco
+# and links the apt numpy shipped in the base — avoiding a second numpy).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-opencv python3-requests python3-websockets python3-yaml \
+        python3-pil python3-jsonschema python3-setuptools \
+        ffmpeg libvips42t64 espeak-ng libespeak-ng1 \
+        python3-antlr4 python3-cffi python3-coloredlogs python3-colorlog \
+        python3-flatbuffers python3-packaging python3-protobuf \
+        python3-six python3-sympy python3-tqdm python3-typing-extensions \
+        python3-joblib python3-attr python3-regex python3-babel python3-isodate \
+        python3-rdflib python3-uritemplate python3-dateutil python3-termcolor \
+        python3-typeguard python3-click python3-jieba \
+        cython3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Pure-Python / PyPI cp312 wheels, hash-pinned (--no-deps; apt covers rest).
+COPY perception/deploy/jp71/requirements.lock /tmp/requirements.lock
+RUN pip3 install --require-hashes --no-deps --no-build-isolation \
+        -r /tmp/requirements.lock && \
+    rm /tmp/requirements.lock && \
+    # rapidocr ships ONNX models we never load (OCR runs the jp71 TensorRT bundle)
+    find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
+        -name '*.onnx' -delete
+
+# ── ONNX Runtime + sherpa-onnx (CUDA 13 sm_110 wheels from COS) ─────────────
+COPY perception/deploy/jp71/requirements.cuda.lock perception/deploy/jp71/share_onnxruntime.py /tmp/
+RUN if [ "${ALLOW_CPU_ORT}" = "1" ]; then \
+        echo "[build] WARNING: ALLOW_CPU_ORT=1 — installing CPU onnxruntime & sherpa-onnx for early bring-up" && \
+        pip3 install --no-deps onnxruntime sherpa-onnx; \
+    else \
+        if ! grep -Eq '^[[:space:]]*[^#[:space:]]' /tmp/requirements.cuda.lock; then \
+            echo "[error] perception/deploy/jp71/requirements.cuda.lock has no pinned CUDA wheels yet." >&2; \
+            echo "        1) Build onnxruntime-gpu + sherpa-onnx for CUDA 13 / sm_110 with deploy/jp71-builder/build.sh" >&2; \
+            echo "        2) Upload both wheels to COS and add their URL + --hash=sha256:... lines to requirements.cuda.lock" >&2; \
+            echo "        (Or pass --build-arg ALLOW_CPU_ORT=1 for a temporary CPU-ORT bring-up build.)" >&2; \
+            exit 1; \
+        fi && \
+        pip3 install --require-hashes --no-deps --no-build-isolation \
+            -r /tmp/requirements.cuda.lock && \
+        # Deduplicate sherpa-onnx's bundled onnxruntime libs against onnxruntime-gpu (~280 MB saved)
+        python3 /tmp/share_onnxruntime.py; \
+    fi && \
+    rm -f /tmp/requirements.cuda.lock /tmp/share_onnxruntime.py
+
+# Fail the build, not the card, on a missing native dependency.
+RUN ALLOW_CPU_ORT="${ALLOW_CPU_ORT}" python3 - <<'PY'
+import os, pathlib, cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp
+import wetext, jieba, g2p_en, inflect, nltk
+import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy, fugashi, webrtcvad
+from ai_edge_litert.interpreter import Interpreter
+from rapidocr.ch_ppocr_det.utils import DBPostProcess
+cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)
+if os.environ.get("ALLOW_CPU_ORT") != "1":
+    assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers()
+    assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"
+    print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")
+PY
+
+# asr_kws matches the wake word on phonemes (verify espeak-ng cmn-latn-pinyin).
+RUN PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1 python3 -c '\
+from phonemizer.backend import EspeakBackend; \
+ipa = EspeakBackend("cmn-latn-pinyin").phonemize(["小范"], strip=True)[0]; \
+assert "f" in ipa and "(en)" not in ipa, ipa; print("[build] phonemizer cmn:", ipa)'
+
+# ── audio_msgs, built against Jazzy (/ros_ws matches all other lines) ───────
+COPY deploy/ros-base/audio_msgs/ /ros_ws/src/audio_msgs/
+RUN cd /ros_ws && . /opt/ros/jazzy/setup.sh && \
+    colcon build --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release && \
+    . /ros_ws/install/setup.sh && \
+    python3 -c 'from audio_msgs.msg import AudioChunk; print("[build] AudioChunk ok")'
+
+# ── Application ─────────────────────────────────────────────────────────────
+WORKDIR /work
+COPY perception/main.py     /work/main.py
+COPY perception/plugins/    /work/plugins/
+COPY perception/utils/      /work/utils/
+COPY perception/config.yaml /work/config.base.yaml
+COPY perception/deploy/jp71/config.yaml /tmp/config.jp71.yaml
+COPY perception/deploy/jp71/merge_config.py /tmp/merge_config.py
+RUN python3 /tmp/merge_config.py /work/config.base.yaml /tmp/config.jp71.yaml /work/config.yaml && \
+    rm /tmp/config.jp71.yaml /tmp/merge_config.py
+# Thai frontend self_check(): verifies pinned pythainlp/khanaa/wunsen on cp312.
+RUN cd /work && python3 -m plugins.thai_frontend
+# Agent Core reads /deploy/service.yml out of the image to merge into compose.
+COPY perception/deploy/jp71/service.yml /deploy/service.yml
+
+EXPOSE 15720
+EXPOSE 15721
+
+ENV PYTHONUNBUFFERED=1 \
+    RCUTILS_COLORIZED_OUTPUT=0 \
+    ROS_DOMAIN_ID=42 \
+    PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1
+
+CMD ["/bin/bash", "-c", \
+    "source /opt/ros/jazzy/setup.bash && \
+     source /ros_ws/install/setup.bash && \
+     exec python3 /work/main.py"]

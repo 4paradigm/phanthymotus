@@ -7,6 +7,7 @@
 # Usage:
 #   ./build_actucore.sh                          # JetPack 5.11（默认，与 build_perception.sh 一致）
 #   ./build_actucore.sh --jp-version 6.1         # JetPack 6.1
+#   ./build_actucore.sh --jp-version 7.1         # JetPack 7.1（Thor，Ubuntu 24.04 / ROS Jazzy / CUDA 13.0）
 #   ./build_actucore.sh --driveos-version 7.0    # DRIVE OS 7（智元 A3 的 ADU）：只有远端 provider
 #   ./build_actucore.sh --mirror tuna
 #
@@ -86,7 +87,21 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.driveos"
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
-    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"  # r1: remote providers only, no cuDNN needed
+    BASE_IMAGE="${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy}"  # r1: remote providers only, no cuDNN needed
+elif [ "${JP_VERSION}" = "7.1" ]; then
+    # JetPack 7.1 线（Ubuntu 24.04 / Python 3.12 / ROS 2 Jazzy / CUDA 13.0）：
+    # 独立 Dockerfile.jp71。默认基于 jetson-base:jp71-jazzy 构建远端 provider 可用的薄镜像；
+    # 后续若准备好带 CUDA 13 torch + lerobot 的 jetson-base-actucore:jp71-jazzy，可通过
+    # BASE_IMAGE_OVERRIDE 指向它直接构建本机推理版，应用层无需改动。
+    jetpack_vars "${JP_VERSION}" || exit 1
+    JP71_BASE_TAG="${JP71_BASE_TAG:-jp71-jazzy}"
+    DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.jp71"
+    BASE_IMAGE="${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:${JP71_BASE_TAG}}"
+    echo ""
+    echo "[note] JetPack ${JP_VERSION}：默认基于 ${BASE_IMAGE} 构建远端 provider 可用的薄镜像。"
+    echo "       如需本机推理（provider: smolvla），请先准备携带 CUDA 13 torch + lerobot 的"
+    echo "       base 并通过 BASE_IMAGE_OVERRIDE 指定。"
+    echo ""
 else
     # ── 根据 jp_version 选择 base image  ────────────────────────
     # 表在 build_common.sh 的 jetpack_vars 里，build_perception.sh 共用同一份。

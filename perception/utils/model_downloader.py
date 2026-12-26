@@ -322,11 +322,11 @@ def require_models_subpath(path: str, root: str = MODELS_ROOT) -> str:
 
 
 def select_bundle_family(bundles: dict, family: str | None = None) -> str:
-    """Pick the bundle key ("jp511"/"jp61") for the runtime TensorRT.
+    """Pick the bundle key ("jp511"/"jp61"/"jp71"/"dos70") for the runtime TensorRT.
 
-    An explicit ``family`` (or alias such as "61"/"511") wins; otherwise the
-    family is derived from the importable TensorRT major version. Never
-    depends on a Docker build argument or image ENV.
+    An explicit ``family`` (or alias such as "61"/"511"/"71") wins; otherwise the
+    family is derived from the importable TensorRT major version and host kernel.
+    Never depends on a Docker build argument or image ENV.
     """
     from utils.tensorrt_runtime import normalize_family, tensorrt_family
 
@@ -805,6 +805,26 @@ OCR_MODEL_BUNDLES = {
             "keys.txt": _OCR_KEYS,
         },
     },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
+    # perception/deploy/jp71/tools/build_engine.py --ocr-profile {det,rec,cls}.
+    "jp71": {
+        "base_url": f"{DOS70_VISION_BASE}/ppocrv6-small/tensorrt-jp71-trt10.13-thor-batch8-cls8",
+        "files": {
+            "det.engine": {
+                "size": 11797268,
+                "sha256": "1f2b5ec55eb48f004d78ef47e87f607f888f6d51f2133f78b523474b124e7e6d",
+            },
+            "rec.engine": {
+                "size": 13888868,
+                "sha256": "24b0b04ee645e4dbf69722054f91d5d51c51fab5cc8c9aa07ea837c8a37559b6",
+            },
+            "cls.engine": {
+                "size": 3427484,
+                "sha256": "b236439a9bed06ef2e3849b6d15151830258c302f846dc6a9aaa715bf513a5ae",
+            },
+            "keys.txt": _OCR_KEYS,
+        },
+    },
     "jp61": {
         "base_url": f"{OCR_MODEL_BASE}/tensorrt-jp6-trt10.4-orin-batch8-cls8",
         "files": {
@@ -1133,6 +1153,13 @@ VITS2_MODEL_ARCHIVES = {
         "size": 60004103,
         "sha256": "12c25cfe64d9b2cf8d7e8732cecaec4bde213cb4ba57b6996e9b65c8c937d5ef",
     },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
+    # perception/deploy/jp71/tools/build_vits2_models.py (opt-level 3, verify passed).
+    "jp71": {
+        "archive": "vits2-zh-en-male-16k-v6-tensorrt-jp71-trt10.13-thor.tar.gz",
+        "size": 60855446,
+        "sha256": "3fae12f10b95930ed5b7cdb71486c624adba68fd09637344e3968ff769fa8e3c",
+    },
 }
 
 
@@ -1191,6 +1218,13 @@ KOKORO_TRT_ARCHIVES = {
             "size": 322731489,
             "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
         },
+        # JetPack 7.1 (Thor): same verified ONNX source release executed through
+        # KokoroORT on ONNX Runtime CUDA (platform-independent ONNX graph).
+        "jp71": {
+            "archive": "phanthyvoice-multi-v20-onnx-v17-20261212.tar.gz",
+            "size": 322731489,
+            "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
+        },
     },
     "phanthyvoice-zh-en": {
         "jp61": {
@@ -1206,6 +1240,12 @@ KOKORO_TRT_ARCHIVES = {
         # As phanthyvoice-multi's dos70 row: lanxijiang/xiaoyou01 @53bea6f,
         # xiaoyou-exp8k-6voice-onnx-lexicon-v17-20261212.tar.gz, re-hosted.
         "dos70": {
+            "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
+            "size": 315577811,
+            "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
+        },
+        # JetPack 7.1 (Thor): same verified ONNX source release via KokoroORT.
+        "jp71": {
             "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
             "size": 315577811,
             "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
@@ -1459,6 +1499,19 @@ VOP_MODEL_BUNDLES = {
                 },
             },
         },
+        "jp71": {
+            "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-jp71-trt10.13-thor-640",
+            "files": {
+                "yoloe-26s-seg.engine": {
+                    "size": 24049191,
+                    "sha256": "851a690237d2b8e369e5900c73e09918bb47e33815671741e8b570554465e2f9",
+                },
+                "vocab.json": {
+                    "size": 2262,
+                    "sha256": "47818587d81fe804bd2cfe0d5b4a164f49f9fcf16fd220243e0b742ddde39168",
+                },
+            },
+        },
         "jp61": {
             "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-jp61-trt10.4-orin-640",
             "files": {
@@ -1517,6 +1570,16 @@ VOP_MODEL_BUNDLES = {
                 "vocab.json": _VOP_OVDEIM_VOCAB,
             },
         },
+        "jp71": {
+            "base_url": f"{VISION_MODEL_BASE}/ovdeim-m-768/tensorrt-jp71-trt10.13-thor-768",
+            "files": {
+                "ovdeim-m-768-vop220.engine": {
+                    "size": 43454084,
+                    "sha256": "23f24b2acb5929d8d50d6266a6e581488288bb948e17793c0d1efef26226a254",
+                },
+                "vocab.json": _VOP_OVDEIM_VOCAB,
+            },
+        },
     },
 }
 
@@ -1527,6 +1590,15 @@ DEPTH_MODEL_BUNDLES = {
             "yolo26n-depth.engine": {
                 "size": 12252476,
                 "sha256": "2f6d12baea28d9470e1725b01774b9683e7946c64903950f9fc64e9096492b0d",
+            },
+        },
+    },
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/yolo26n-depth/tensorrt-jp71-trt10.13-thor-640",
+        "files": {
+            "yolo26n-depth.engine": {
+                "size": 12749396,
+                "sha256": "578a5c073c156bac6e3814afbe5d5b6328a9c068d4b947c76e193a42a21c60d6",
             },
         },
     },
@@ -1558,6 +1630,15 @@ POSE_MODEL_BUNDLES = {
             "yolo26s-pose.engine": {
                 "size": 23481732,
                 "sha256": "e86c79ff034ce0bc55f08d0766a20313419d3ce75e88a3b696095f2460a9091a",
+            },
+        },
+    },
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/yolo26s-pose/tensorrt-jp71-trt10.13-thor-640",
+        "files": {
+            "yolo26s-pose.engine": {
+                "size": 24000068,
+                "sha256": "48782b27363c5f3c5e876fa1893f045c2cda51ce73c4ad66055a4ee746424155",
             },
         },
     },
@@ -1651,6 +1732,16 @@ HAND_MODEL_BUNDLES = {
             "rtmpose-m-hand5.engine": {
                 "size": 29355364,
                 "sha256": "564b09b6bfffda41ffa6023efb5c3213f3e1cac3fb985cd3cc0be073ff189cc3",
+            },
+        },
+    },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): dynamic batch 1..4 profile.
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/rtmpose-m-hand5/tensorrt-jp71-trt10.13-thor-256",
+        "files": {
+            "rtmpose-m-hand5.engine": {
+                "size": 29411876,
+                "sha256": "f6df75995702912ca32207398be8c5db45f801c332adce5c676690ee6e8836d2",
             },
         },
     },
@@ -1755,6 +1846,17 @@ ACTION_MODEL_BUNDLES = {
             },
         },
     },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
+    # builder_optimization_level 3 from the same pinned ACTION_CHECKPOINT ONNX.
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/stgcnpp-ntu60-2d/tensorrt-jp71-trt10.13-thor-t100",
+        "files": {
+            "stgcnpp-ntu60-2d.engine": {
+                "size": 5673140,
+                "sha256": "94a5e8b26daa35eab5f7b2d94d31ecd115ff414abaa53dba59586f77efdaeffc",
+            },
+        },
+    },
 }
 
 
@@ -1832,14 +1934,25 @@ DEPTHART_MODEL_BUNDLES = {
                 "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
             }
         }
+    },
+    # JetPack 7.1 (Thor): same verified platform-independent ONNX graph via
+    # DepthARTOnnxSession on ONNX Runtime CUDA.
+    "jp71": {
+        "base_url": f"{COS_BASE}/vision/depthart-metric-s/onnx-fp32-480x864-v1",
+        "files": {
+            "depthart.onnx": {
+                "size": 32772178,
+                "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
+            }
+        }
     }
 }
 
 
 def ensure_depthart_model(model_dir: str = "/models/depthart", family: str | None = None,
                           progress_cb=None) -> dict[str, str]:
-    """Download the dynamic-K engine and paired plugin for the runtime TensorRT
-    (the JetPack lines), or the ONNX (dos70) — see DEPTHART_MODEL_BUNDLES."""
+    """Download the dynamic-K engine and paired plugin for Orin JetPack lines,
+    or the ONNX for Thor lines (dos70 / jp71) — see DEPTHART_MODEL_BUNDLES."""
     key = select_bundle_family(DEPTHART_MODEL_BUNDLES, family)
     return _ensure_vision_bundle("depthart", DEPTHART_MODEL_BUNDLES,
                                  os.path.join(model_dir, key), key, progress_cb)

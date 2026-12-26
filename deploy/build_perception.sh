@@ -7,6 +7,7 @@
 # Usage:
 #   ./build_perception.sh                          # JetPack 5.11（默认），交互选源
 #   ./build_perception.sh --jp-version 6.1         # JetPack 6.1
+#   ./build_perception.sh --jp-version 7.1         # JetPack 7.1（Thor，Ubuntu 24.04 / ROS Jazzy / CUDA 13.0）
 #   ./build_perception.sh --driveos-version 7.0    # DRIVE OS 7（智元 A3 的 ADU，Thor）
 #   ./build_perception.sh --mirror tuna
 set -euo pipefail
@@ -51,17 +52,30 @@ COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD)"
 
 # ── GPU 平台专用：感知栈跑在 Jetson / DRIVE OS 上，没有 CPU 变体 ──────
 BUILD_CONTEXT="${REPO_ROOT}"
-BUILD_ARGS=""
+BUILD_ARGS=()
+BASE_REGISTRY="${BASE_REGISTRY:-bj-warehouse.tencentcloudcr.com}"
+BASE_NAMESPACE="${BASE_NAMESPACE:-phanthy-motus}"
 if [ -n "${DRIVEOS_VERSION}" ]; then
     # DRIVE OS 线：单独的 Dockerfile，FROM driveos-base（deploy/prepare_driveos_base.sh）。
     # base 和 build_actucore.sh 一样从真实仓库拉，与「推不推」无关 —— TCR 允许匿名拉取。
     driveos_vars "${DRIVEOS_VERSION}" || exit 1
-    BASE_REGISTRY="${BASE_REGISTRY:-bj-warehouse.tencentcloudcr.com}"
-    BASE_NAMESPACE="${BASE_NAMESPACE:-phanthy-motus}"
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.driveos"
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
-    BUILD_ARGS="BASE_IMAGE=${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:${DOS_BASE_TAG}"
+    BUILD_ARGS+=("BASE_IMAGE=${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:${DOS_BASE_TAG}}")
+elif [ "${JP_VERSION}" = "7.1" ]; then
+    # JetPack 7.1 线（L4T R38.x，Ubuntu 24.04 / Python 3.12 / ROS 2 Jazzy / CUDA 13.0 /
+    # TensorRT 10.x）：单独的 Dockerfile.jp71，FROM jetson-base:jp71-jazzy
+    # （deploy/prepare_jp71_base.sh）。不塞进 Dockerfile.jetson（后者是 Humble + cp38/cp310）。
+    jetpack_vars "${JP_VERSION}" || exit 1
+    JP71_BASE_TAG="${JP71_BASE_TAG:-jp71-jazzy}"
+    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jp71"
+    TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
+    LINE="JetPack ${JP_VERSION}"
+    BUILD_ARGS+=("BASE_IMAGE=${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:${JP71_BASE_TAG}}")
+    if [ -n "${ALLOW_CPU_ORT:-}" ]; then
+        BUILD_ARGS+=("ALLOW_CPU_ORT=${ALLOW_CPU_ORT}")
+    fi
 else
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
@@ -69,7 +83,7 @@ else
     # ── 根据 jp_version 选择 base image  ────────────────────────
     # 表在 build_common.sh 的 jetpack_vars 里，build_actucore.sh 共用同一份。
     jetpack_vars "${JP_VERSION}" || exit 1
-    BUILD_ARGS="${BUILD_ARGS} JP_VERSION=${JP_ARG}"
+    BUILD_ARGS+=("JP_VERSION=${JP_ARG}")
 fi
 
 # 两条线的 base 都只有 arm64
@@ -92,11 +106,7 @@ fi
 
 select_mirror
 
-# trim leading and trailing space
-BUILD_ARGS="${BUILD_ARGS#${BUILD_ARGS%%[![:space:]]*}}"
-BUILD_ARGS="${BUILD_ARGS%${BUILD_ARGS##*[![:space:]]}}"
-
-do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS}"
+do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS[@]}"
 
 if ${PUSH_ENABLED}; then
     do_push "${FULL_IMAGE}"

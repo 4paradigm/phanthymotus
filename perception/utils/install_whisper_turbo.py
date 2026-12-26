@@ -85,6 +85,34 @@ DOS70_RUNTIME = {
         "sha256": "a3a51940d1328c423da4ed36ac48d4b91a4328ee43951d10f17793e6564960d7"},
 }
 
+# JetPack 7.1 (Thor, L4T R38.x, CUDA 13.0, sm_110): ggml 0.9.5 + libwhisper +
+# whisper_turbo_worker built in deploy/jp71-builder (`build.sh whisper`).
+JP71_URL = os.environ.get(
+    "WHISPER_TURBO_JP71_BASE_URL",
+    "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
+    "public/whisper-turbo/jp71-v1.8.3-20261225",
+)
+JP71_RUNTIME = {
+    "jp71/bin/whisper_turbo_worker": {
+        "size": 262856,
+        "sha256": "7cd906d7bb65e176131218932dfa53f5f997c477c07c331cdbe0375d05a055ea"},
+    "jp71/lib/libggml.so.0.9.5": {
+        "size": 77824,
+        "sha256": "4135c21c29aad5674e0bb64a58b7ac9fb686d3ffb31b845fb0bbea2b2b049f22"},
+    "jp71/lib/libggml-base.so.0.9.5": {
+        "size": 656488,
+        "sha256": "608d6da69978ed4e5eb0b1b9be029530dac3b26950fa610acbd788a93f892683"},
+    "jp71/lib/libggml-cpu.so.0.9.5": {
+        "size": 714128,
+        "sha256": "b587700149789f1de92d8035fc3b58e0f8c38586a4af9248f5fc018b3139e45d"},
+    "jp71/lib/libggml-cuda.so.0.9.5": {
+        "size": 53782456,
+        "sha256": "f44364583efa918b0d69ee8cf58a6f732d0f3adef70ae4ed7075438653d5e29e"},
+    "jp71/lib/libwhisper.so.1.8.3": {
+        "size": 629152,
+        "sha256": "aa62c5451fcca627f5c6a0613b5bfcc39f182b3cdc9dedee12aceb440cee7b33"},
+}
+
 
 def _sources():
     # Match other bundles: an operator's verified mirror replaces the first
@@ -109,8 +137,8 @@ def _whisper_post_install(root, runtime):
             link.symlink_to(real.name)
 
 
-# Runtime families this release (plus OVERRIDES / DOS70_RUNTIME) covers.
-RUNTIMES = ("jp511", "jp61", "dos70")
+# Runtime families this release (plus OVERRIDES / DOS70_RUNTIME / JP71_RUNTIME) covers.
+RUNTIMES = ("jp511", "jp61", "dos70", "jp71")
 
 
 def ensure_release(model_dir, family=None, on_status=None):
@@ -122,7 +150,12 @@ def ensure_release(model_dir, family=None, on_status=None):
     from utils.model_downloader import select_bundle_family
 
     prefix = select_bundle_family(dict.fromkeys(RUNTIMES), family)
-    extra_bundles = (("whisper-turbo-dos70", DOS70_URL, DOS70_RUNTIME),) if prefix == "dos70" else ()
+    if prefix == "dos70":
+        extra_bundles = (("whisper-turbo-dos70", DOS70_URL, DOS70_RUNTIME),)
+    elif prefix == "jp71":
+        extra_bundles = (("whisper-turbo-jp71", JP71_URL, JP71_RUNTIME),)
+    else:
+        extra_bundles = ()
     return ensure_cuda_bundle(
         "whisper-turbo",
         "Whisper Turbo",
@@ -137,7 +170,7 @@ def ensure_release(model_dir, family=None, on_status=None):
         overrides=OVERRIDES.get(prefix) or None,
         overrides_url=OVERRIDES_URL,
         extra_bundles=extra_bundles,
-        require_manifest_worker=(prefix != "dos70"),
+        require_manifest_worker=(prefix not in ("dos70", "jp71")),
         post_install=_whisper_post_install,
         on_status=on_status,
     )

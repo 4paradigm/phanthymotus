@@ -1,0 +1,31 @@
+actucore:
+  image: __IMAGE__
+  container_name: embodied-actucore
+  # Self-contained JetPack 7.1 (L4T R38.x, Jetson Thor) image: CUDA 13 runtime,
+  # cuDNN 9, TensorRT 10.x and ROS 2 Jazzy live in jetson-base:jp71-jazzy.
+  # Keeping runtime: nvidia and SYS_NICE ensures both remote providers and a
+  # future local-inference actucore base work without compose changes.
+  runtime: nvidia
+  cap_add: [SYS_NICE]
+  network_mode: host
+  ipc: host
+  pid: host
+  privileged: true
+  volumes:
+    - /dev:/dev
+    - /opt/embodied/models:/models
+    # DDS profile 只读挂载。必须与其它 DDS 容器加载同一份，
+    # 否则本容器会与本机其余部分失联。
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  # always: after a host reboot the robot must come back on its own (see
+  # actucore/deploy/service.yml).
+  restart: always

@@ -1,0 +1,51 @@
+# ── NVIDIA JetPack 7.1 variant (L4T R38.x, Jetson Thor) ─────────────────────
+# Base: jetson-base:jp71-jazzy (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
+# 13.0 runtime, cuDNN 9, TensorRT 10.x). See deploy/prepare_jp71_base.sh.
+#
+# By default, builds a thin image for remote VLA providers (vla_cloud, mock).
+# Local inference (smolvla) needs CUDA 13 torch + lerobot; once a
+# jetson-base-actucore:jp71-jazzy base is published, passing
+# BASE_IMAGE_OVERRIDE=... to deploy/build_actucore.sh --jp-version 7.1 produces
+# the local-inference image from this exact same Dockerfile.
+#
+# Separate from Dockerfile.jetson (which targets ROS 2 Humble + cp38/cp310 on
+# JetPack 5.11 / 6.1). Application layout (/work, /ros_ws, /deploy/service.yml)
+# is identical across all lines.
+#
+#   ./deploy/build_actucore.sh --jp-version 7.1 --mirror tuna
+# ────────────────────────────────────────────────────────────────────────────
+
+ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp71-jazzy
+FROM ${BASE_IMAGE}
+ARG PYPI_MIRROR APT_MIRROR
+
+# numpy is in the base; opencv for camera frames encoded by VLA providers.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-opencv python3-yaml python3-requests \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY deploy/ros-base/audio_msgs/ /ros_ws/src/audio_msgs/
+RUN cd /ros_ws && . /opt/ros/jazzy/setup.sh && \
+    colcon build --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release
+
+# ── Application code (identical set to Dockerfile.jetson / Dockerfile.driveos)
+WORKDIR /work
+COPY actucore/main.py     /work/main.py
+COPY actucore/plugins/    /work/plugins/
+COPY actucore/config.yaml /work/config.yaml
+COPY perception/utils/logsafe.py /work/logsafe.py
+COPY perception/utils/model_downloader.py /work/model_downloader.py
+COPY perception/utils/model_progress.py /work/model_progress.py
+COPY actucore/tools/      /work/tools/
+COPY actucore/deploy/jp71/service.yml /deploy/service.yml
+
+EXPOSE 15730
+
+ENV PYTHONUNBUFFERED=1 \
+    RCUTILS_COLORIZED_OUTPUT=0 \
+    ROS_DOMAIN_ID=42
+
+CMD ["/bin/bash", "-c", \
+    "source /opt/ros/jazzy/setup.bash && \
+     source /ros_ws/install/setup.bash && \
+     exec python3 /work/main.py"]
