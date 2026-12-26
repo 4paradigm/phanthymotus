@@ -1,0 +1,12 @@
+# Opt-in override for the DRIVE OS image built from this checkout.
+# These are upper bounds. Both cards must consume the same RGB stream.
+plugins:
+  vop:
+    enabled: true
+    backend: tensorrt
+    fps: 24
+    publish_bbox: true
+  visual_depth:
+    enabled: true
+    backend: yolo
+    fps: 16

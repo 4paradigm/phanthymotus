@@ -149,6 +149,7 @@ class NaviPlugin:
 
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
+        self._require_camera_stamps = self._cfg.get("require_camera_stamps") is True
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
@@ -234,7 +235,7 @@ class NaviPlugin:
         self._depth_bands = {}
         self._depth_ms = 0
         self._depth_source_ms = None
-        self._depth_header_host_time = False
+        self._depth_header_host_time = self._require_camera_stamps
         self._depth_mount_required = False
         self._depth_source_ns = None
         self._depth_capture_ms = None
@@ -814,6 +815,20 @@ class NaviPlugin:
         self._objects_frame = (objects_decl.get("width") or 0,
                                objects_decl.get("height") or 0)
         depth_id, objects_id = camera_id(depth_decl), camera_id(objects_decl)
+        # A3's D457 RGB and both derived streams use the ADU clock. Do not
+        # apply this assumption to cameras with a device-relative clock.
+        strict = (self._cfg.get("require_camera_stamps") is True
+                  or objects_id == "agibot/a3/chest_front_d457/rgb")
+        with self._obs_lock:
+            if strict != self._require_camera_stamps:
+                # A callback may already have run while subscriptions were bound.
+                self._objects = self._depth_map = self._depth_raw = None
+                self._objects_ms = self._depth_ms = 0
+                self._depth_bands = {}
+                self._recent.clear()
+            self._require_camera_stamps = strict
+            if strict:
+                self._depth_header_host_time = True
         if depth_id and objects_id and depth_id != objects_id:
             return (f"两路输入来自不同的相机：检测结果来自 {objects_id}，深度图来自 "
                     f"{depth_id}。这张卡片用同一个视场角把两者都换算成米，"
@@ -1312,8 +1327,7 @@ class NaviPlugin:
                 "odom_timing": {"max_age_ms": self._odom_max_age_ms,
                                 "interface": dict(self._odom_interface)},
                 # (width, height) of the frame vop's boxes are in. (0, 0) means
-                # no declaration arrived and boxes cannot be used — see
-                # `_degradations`.
+                # no declaration arrived. Pre-normalised VOP boxes are still usable.
                 "objects_frame": list(self._objects_frame),
                 "image_age_ms": (int(time.time() * 1000) - self._image_ms
                                  if self._image_ms else None),
@@ -1409,7 +1423,7 @@ class NaviPlugin:
         if self._depth_vendor.get("reprojection_verified") is False or self._depth_vendor.get("calibration_warning"):
             warning = self._depth_vendor.get("calibration_warning")
             out.append(str(warning) if warning else "深度相机重投影标定未验证（reprojection_verified=false），测距与避障精度可能受限")
-        if not all(self._objects_frame):
+        if not all(self._objects_frame) and not self._box_stats()["with_bbox_norm"]:
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
             # "percentile over the whole target" to "one small patch at its
@@ -1447,6 +1461,7 @@ class NaviPlugin:
         # normal camera/depth paths and namespaced head cameras.
         ("/camera/head/depth", "depth_map"),
         ("/camera/depth", "depth_map"),
+        ("/camera_chest_front_d457_depth", "depth_map"),
         ("/depth", "depth_map"),
 
         ("/objects", "objects"),
@@ -1501,8 +1516,8 @@ class NaviPlugin:
         连线完全正确，报错却说没连上。
 
         所以角色按**话题名**判定：后缀由 perception 自己的 `output_topic_for` /
-        `output_topics_for` 决定，是个确定的契约，不依赖时序。消息类型只在名字
-        认不出来时作为兜底 —— 那时图里有没有发布者才真的有参考价值。
+        `output_topics_for` 或硬件驱动决定，是个确定的契约，不依赖时序。
+        名字认不出来时，才查 ROS 图上的消息类型。
 
         还没有数据不是错误：`observation()` 的过期检查已经覆盖它，而那条路径的
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
@@ -1775,6 +1790,14 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
+    @staticmethod
+    def _image_stamp_ms(payload, now):
+        stamp = payload.get("image_stamp")
+        if (type(stamp) not in (int, float) or not 0 < stamp <= (now + 1) / 1000):
+            return None
+        ms = int(stamp * 1000)
+        return ms if 0 < ms <= now else None
+
     def _store_lidar_scan(self, pts, meta, now: int):
         """Store parsed LiDAR obstacles under `self._obs_lock`, without hiding close sparse returns."""
         far = meta.get("far_returns")
@@ -1826,13 +1849,23 @@ class NaviPlugin:
         with self._obs_lock:
             if node is not None and node is not self._node:
                 return
+            captured = now
+            if self._require_camera_stamps and role in ("objects", "depth_summary"):
+                captured = self._image_stamp_ms(payload, now)
+                if captured is None or now - captured >= self._config.max_obs_age_ms:
+                    return
+                previous = self._objects_ms if role == "objects" else self._depth_source_ms
+                if previous and captured <= previous:
+                    return
             if role == "objects":
                 self._objects = self._normalise_boxes(payload)
-                self._objects_ms = now
+                self._objects_ms = captured
                 self._recent.append(payload)
             elif role == "depth_summary":
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
+                if self._require_camera_stamps:
+                    self._depth_source_ms = captured
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:
@@ -2043,6 +2076,9 @@ class NaviPlugin:
         with self._obs_lock:
             if node is not None and node is not self._node:
                 return
+            if self._require_camera_stamps and (
+                    source_ms is None or received_ms - source_ms >= self._config.max_obs_age_ms):
+                return
             if (source_ms is not None and self._depth_source_ms is not None
                     and source_ms <= self._depth_source_ms):
                 return
@@ -2180,6 +2216,16 @@ class NaviPlugin:
                 odom_age = now - self._odom_ms
                 odom = (self._odom
                         if 0 <= odom_age <= feedback_age else None)
+                if self._require_camera_stamps:
+                    if not 0 <= now - self._objects_ms < max_age:
+                        objects = None
+                    source = self._depth_source_ms
+                    if source is None or not 0 <= now - source < min(max_age, depth_age):
+                        depth = None
+                if depth is not None:
+                    # A new detection may arrive during policy evaluation.
+                    # Preserve the stamp in the per-tick snapshot, under _obs_lock.
+                    depth["objects_ms"] = self._objects_ms
                 if (self._latest_mount is not None
                         and 0 <= now - self._latest_mount_recv_ms <= max_age):
                     if depth is None:
@@ -2240,6 +2286,20 @@ class NaviPlugin:
                               state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
         if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
             decision = self._state.pending_stop
+        if self._require_camera_stamps and decision.publishes and any(decision.values):
+            # A frame can expire during decode or planning. Do not issue a
+            # nonzero search or predicted command on a partial A3 snapshot.
+            now = time.time()
+            send_ms = int(now * 1000)
+            age = self._config.max_obs_age_ms
+            objects_ms = (depth or {}).get("objects_ms", 0)
+            depth_ms = (depth or {}).get("source_ms")
+            if (objects is None or not 0 <= send_ms - objects_ms < age
+                    or depth_ms is None or not 0 <= send_ms - depth_ms < min(
+                        age, self._config.max_depth_age_ms or age)):
+                decision = replace(decision, values=None, status=policy_mod.BLIND,
+                                   reason="A3 相机观测缺失或已过期")
+                self._state.commanded = (0., 0., 0.)
         message = None
         if decision.publishes:
             try:
@@ -2273,6 +2333,10 @@ class NaviPlugin:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
                     self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
+                    if self._require_camera_stamps and any(values):
+                        self._published_until_s = min(
+                            self._published_until_s,
+                            (message["obs_stamp_ms"] + self._config.max_obs_age_ms) / 1000.)
                     self._state.pending_stop = None
                     self._state.arrived = decision.status == policy_mod.ARRIVED
         rotating = self._state.mode == "rotate"
@@ -2369,9 +2433,11 @@ class NaviPlugin:
     def _message_for(self, decision, depth, now):
         values = decision.values
         now_ms = int(now * 1000)
-        obs_ms = self._objects_ms or now_ms
+        obs_ms = (depth or {}).get("objects_ms", self._objects_ms) or now_ms
         if not any(values):
             obs_ms = now_ms
+        elif self._require_camera_stamps:
+            obs_ms = min(obs_ms, depth["source_ms"])
         elif self._state.mode != "rotate" and depth:
             lidar_fresh = (
                 bool(depth.get("lidar_verified_mount"))

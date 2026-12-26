@@ -703,6 +703,7 @@ def test_lidar_freshness_contract_prevents_loco_600ms_drop():
     plugin._descriptor = {}
     plugin._depth_header_host_time = False
     plugin._depth_mount_required = False
+    plugin._require_camera_stamps = False  # Generic LiDAR profile, not the A3 RGB pair.
     now = 1000.0
     now_ms = int(now * 1000)
     plugin._objects_ms = now_ms - 700   # transient 700 ms VOP jitter (> 600 ms loco limit)

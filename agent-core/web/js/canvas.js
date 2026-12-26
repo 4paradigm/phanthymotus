@@ -338,6 +338,7 @@ async function _rearmBrowserSources() {
 /** Record what the backend says about the run state, and unblock editing. */
 function _applyProjectState(running) {
   _projectRunning = !!running;
+  if (!_projectRunning) _resetNavRequests();
   _projectStateKnown = true;
   _syncProjectBtn();
   _syncEmptyState();
@@ -1391,6 +1392,9 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
     // Actuator/processor/default card
     const props   = schema?.properties || {};
     const required = schema?.required || [];
+    const inputOnly = schema?.['x-navigation-request'] === 'input-only/1';
+    const holdNav = toolName === 'navi' && (inputOnly || schema?.['x-navigation-request'] === 'hold/1')
+      && props.canvas_challenge?.type === 'string';
 
     const _SYSTEM_ACTIONS = new Set(['start', 'stop', 'info', 'config']);
     const _TOPIC_KEY_RE = /input.*topic|topic.*in|output.*topic|topic.*out/i;
@@ -1399,12 +1403,20 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       if ((effectiveType === 'processor' || effectiveType === 'actuator') && _TOPIC_KEY_RE.test(key)) return '';
       const isReq = required.includes(key);
       const label = key + (isReq ? ' *' : '');
+      if (holdNav && key === 'canvas_challenge') {
+        return `<div class="canvas-field">
+          <button type="button" aria-pressed="false" class="canvas-nav-switch"
+            data-key="canvas_challenge">画布输入 · 已松开</button>
+          <div class="canvas-field-help">${inputOnly ? '聚焦此键后按住空格。只核对持续输入，不会移动。' : '聚焦此键并按住空格。执行需另点，松开或按 Esc 请求停止。仍需现场授权。'}</div>
+        </div>`;
+      }
       let inputHtml;
       if (def.enum) {
         // Filter system actions from processor cards
         let enumVals = def.enum;
         if (key === 'action') {
           enumVals = enumVals.filter(v => !_SYSTEM_ACTIONS.has(v));
+          if (holdNav) enumVals = enumVals.filter(v => v !== 'canvas_hold');
           // The page owns internal actions; the card exposes its entry and public actions.
           if (schema['x-workbench'] && schema['x-action-params']) {
             enumVals = enumVals.filter(v => v === schema['x-workbench'].entry || v in schema['x-action-params']);
@@ -1469,6 +1481,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
         ${fieldsHtml ? `<div class="canvas-card-body">${fieldsHtml}</div>` : ''}
         <div class="canvas-card-footer"${!fieldsHtml ? ' style="padding:8px 10px"' : ''}>
           ${hasUsableFields ? `<button class="canvas-exec-btn${_projectRunning ? '' : ' locked'}">▶ 执行</button>` : ''}
+          ${holdNav ? `<button type="button" class="canvas-nav-stop">${inputOnly ? '结束输入核对' : '停止导航'}</button>` : ''}
           ${hasUsableFields && showViewBtn ? '<hr class="canvas-footer-divider">' : ''}
           ${showViewBtn ? '<button class="canvas-view-btn">📡 查看数据流</button>' : ''}
         </div>
@@ -1492,7 +1505,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
           const selected = actionSelect.value;
           const paramKeys = actionParams[selected]?.params || [];
           el.querySelectorAll('.canvas-field').forEach(field => {
-            const key = field.querySelector('.canvas-field-input')?.dataset?.key;
+            const key = field.querySelector('.canvas-field-input, .canvas-nav-switch')?.dataset?.key;
             if (!key || key === 'action') return;
             field.style.display = paramKeys.includes(key) ? '' : 'none';
           });
@@ -1539,11 +1552,17 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       });
     }
 
+    const launchHeld = holdNav ? _bindNavRequest(el, mcpId, inputOnly) : null;
     const execBtn = el.querySelector('.canvas-exec-btn');
     if (execBtn) {
       execBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (holdNav && el.querySelector('[data-key="action"]').value === 'navigate_to') {
+          if (e.isTrusted && e.detail > 0) launchHeld();
+          return;
+        }
         if (!(await _ensureEdit())) return;
+        if (holdNav && el.querySelector('[data-key="action"]').value === 'navigate_to') return;
         await _executeCard(el, mcpId, toolName);
       });
     }
@@ -2952,7 +2971,156 @@ async function _fetchInfoAndShow(mcp, toolObj, opts) {
 
 // ── Execute ───────────────────────────────────────────────────────────────────
 
+// Extra veto only. One in-flight request per gesture; no retries, no
+// offline queue. The server checks the original physical hold independently.
+let _navGesture = null;
+
+function _resetNavRequests() {
+  _navGesture?.release();
+}
+
+window.addEventListener('blur', _resetNavRequests);
+window.addEventListener('pagehide', _resetNavRequests);
+document.addEventListener('visibilitychange', _resetNavRequests);
+window.addEventListener('keydown', e => {
+  if (_navGesture && e.isTrusted && e.code === 'Escape') _resetNavRequests();
+}, true);
+window.addEventListener('keyup', e => {
+  if (e.isTrusted && e.code === 'Space') _resetNavRequests();
+}, true);
+
+function _bindNavRequest(el, mcpId, inputOnly = false) {
+  const button = el.querySelector('.canvas-nav-switch');
+  const stop = el.querySelector('.canvas-nav-stop');
+  const action = el.querySelector('[data-key="action"]');
+  let active = null;
+  const ready = () => el.isConnected && _projectRunning && _isEditor && !_clearing &&
+    !document.hidden && document.hasFocus() && !stop.disabled &&
+    action.value === (inputOnly ? 'navigation_status' : 'navigate_to');
+
+  async function call(args, timeout) {
+    const res = await fetch(`/api/mcp/${encodeURIComponent(mcpId)}/call`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({tool:'navi', arguments:args}),
+      signal:AbortSignal.timeout(timeout),
+    });
+    const json = await res.json();
+    if (!res.ok || json.code !== 200) throw new Error(json.message || '请求失败');
+    return JSON.parse(_formatCallResult(json.data));
+  }
+
+  async function release(reason = '') {
+    if (stop.disabled) return;
+    const wasActive = !!active;
+    if (active) {
+      clearTimeout(active.timer);
+      active = _navGesture = null;
+    }
+    button.setAttribute('aria-pressed', 'false');
+    button.textContent = '画布输入 · 已松开';
+    stop.disabled = true;
+    el._navStopGeneration = (el._navStopGeneration || 0) + 1;
+    try {
+      // On loss of focus do not wait for a new edit claim. Silence alone
+      // must also revoke the lease, even if this request never arrives.
+      if (!wasActive && !(await _ensureEdit())) throw new Error('无法提交停止请求');
+      if (inputOnly) {
+        const reply = await call({action:'canvas_hold', canvas_challenge:'release'}, 3000);
+        if (reply?.state !== 'input_only' || reply.motion_authorized !== false ||
+            reply.input_state !== 'released' || !Number.isInteger(reply.samples)) {
+          throw new Error(reply?.reason || '未收到松开回执，请查询导航状态');
+        }
+        _showResult(el, reason + '已松开，收到 ' + reply.samples + ' 次输入，最大间隔 ' +
+          reply.max_gap_ms + ' ms。未授权运动。', !!reason);
+        return;
+      }
+      const reply = await call({action:'stop_navigation'}, 3000);
+      if (!['released', 'idle'].includes(reply?.state)) throw new Error(reply?.reason || '未收到有效回执');
+      _showResult(el, reason + '停止请求回执，请核对底盘停稳状态\n' + JSON.stringify(reply), !!reason);
+    } catch (err) {
+      _showResult(el, reason + (inputOnly ? '输入核对中断。' : '停止未确认，请立即按现场停机流程处理。') + String(err), true);
+    } finally {
+      stop.disabled = false;
+    }
+  }
+
+  async function pulse(g) {
+    if (active !== g) return;
+    if (!ready()) return release();
+    const bindingExpired = () => g.token === 'begin' && performance.now() - g.begin >= 1500;
+    if (bindingExpired()) return release('底盘绑定超时，未提交目标。');
+    const launching = !!g.request;
+    const args = g.request || {action:'canvas_hold'};
+    g.request = null;
+    const start = performance.now();
+    try {
+      const reply = await call({...args, canvas_challenge:g.token}, 90);
+      if (active !== g) return;
+      if (bindingExpired()) return release('底盘绑定超时，未提交目标。');
+      if (!inputOnly && !launching && g.token === 'begin' && reply?.state === 'waiting_assignment' &&
+          reply.motion_authorized === false && !('canvas_challenge' in reply)) {
+        if (!ready() || performance.now() - start >= 90) {
+          return release('底盘授权未就绪，未提交目标。');
+        }
+        button.textContent = '等待底盘绑定 · 暂不可执行';
+        g.timer = setTimeout(() => pulse(g), 50);
+        return;
+      }
+      if (!ready() || performance.now() - start >= 90 ||
+          reply?.state !== (inputOnly ? 'input_only' : launching ? 'running' : 'holding') ||
+          (inputOnly && (reply.motion_authorized !== false || reply.input_state !== 'receiving')) ||
+          typeof reply.canvas_challenge !== 'string' || !/^[a-f0-9]{32}$/.test(reply.canvas_challenge)) {
+        throw new Error(reply?.reason || '画布持续输入未确认');
+      }
+      g.token = reply.canvas_challenge;
+      if (launching) {
+        _showResult(el, '已提交本次导航，松开空格或按 Esc 请求停止', false);
+      }
+      button.textContent = inputOnly ? '仅核对输入 · ' + reply.samples
+        : reply.decision === 'pending' ? '请核对目标，在独立输入端确认'
+        : reply.decision === 'accepted' ? '目标已确认 · 松开请求停止'
+        : reply.decision === 'unconfirmed' ? '目标未确认 · 请松开'
+        : g.used && !g.request ? '等待识别目标 · 暂勿确认' : '画布输入 · 按住中';
+      g.timer = setTimeout(() => pulse(g), 12);
+    } catch (err) {
+      if (active === g) await release(String(err) + '。');
+    }
+  }
+
+  button.addEventListener('keydown', e => {
+    if (e.code !== 'Space') return;
+    e.preventDefault();
+    if (!e.isTrusted || e.repeat || _navGesture) return;
+    if (!ready()) return _showToast('请确认项目运行中且当前画布可编辑');
+    active = _navGesture = {release, token:'begin', used:false, begin:performance.now()};
+    button.setAttribute('aria-pressed', 'true');
+    button.textContent = inputOnly ? '核对画布输入' : '正在核对现场授权';
+    pulse(active);
+  });
+  el.addEventListener('change', () => { if (active) release(); });
+  el.addEventListener('focusout', e => { if (active && !el.contains(e.relatedTarget)) release(); });
+  stop.addEventListener('click', e => {
+    e.stopPropagation();
+    if (e.isTrusted) release();
+  });
+  return () => {
+    if (inputOnly) return;
+    if (!active || active.used || !ready() || active.token === 'begin') {
+      _showToast('请确认现场授权并保持按住空格');
+      return;
+    }
+    const request = {action:'navigate_to'};
+    for (const key of ['target','stop_distance_m','stop_tolerance_m']) {
+      const value = el.querySelector(`[data-key="${key}"]`)?.value?.trim();
+      if (value) request[key] = key === 'target' ? value : Number(value);
+    }
+    active.used = true;
+    active.request = request;
+  };
+}
+
 async function _executeCard(el, mcpId, toolName, instanceId) {
+  const generation = el._navStopGeneration;
   const btn = el.querySelector('.canvas-exec-btn');
   btn.disabled = true;
   btn.textContent = '执行中…';
@@ -3000,6 +3168,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
     });
     const json = await res.json();
 
+    if (generation !== el._navStopGeneration) return;
     if (json.code === 200) {
       const spec = _toolObj?.inputSchema?.['x-workbench'];
       if (spec?.protocol === 'motus.workbench/1' && args.action === spec.entry) {
@@ -3018,6 +3187,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
       _logActivity('mcp_error', `${toolName} 失败: ${errText}`);
     }
   } catch (err) {
+    if (generation !== el._navStopGeneration) return;
     _showResult(el, String(err), true);
     _logActivity('mcp_error', `${toolName} error: ${err}`);
   } finally {
@@ -3283,6 +3453,7 @@ function _createEditorBar() {
 }
 
 function _updateEditorUI() {
+  if (!_isEditor) _resetNavRequests();
   let bar = document.getElementById('canvas-editor-bar');
   if (!bar) bar = _createEditorBar();
   bar.classList.toggle('canvas-editor-bar--locked', !_isEditor && !!_currentEditor);

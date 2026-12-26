@@ -2193,6 +2193,32 @@ html, body {
   transition: opacity 0.1s;
 }
 .canvas-exec-btn:hover { opacity: 0.88; }
+.canvas-nav-switch, .canvas-nav-stop {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font: 600 12px var(--font-ui);
+  cursor: pointer;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--border);
+}
+.canvas-nav-switch::before {
+  content: '';
+  display: inline-block;
+  width: 26px;
+  height: 14px;
+  border-radius: 9px;
+  margin-right: 8px;
+  vertical-align: -3px;
+  background: radial-gradient(circle at 7px 50%, white 5px, transparent 5.5px), #777;
+}
+.canvas-nav-switch[aria-pressed="true"] { border-color: var(--accent); }
+.canvas-nav-switch[aria-pressed="true"]::before {
+  background: radial-gradient(circle at 19px 50%, white 5px, transparent 5.5px), var(--accent);
+}
+.canvas-nav-stop { color: #fff; background: #b12e26; border-color: #b12e26; }
+.canvas-nav-stop:disabled { opacity: 0.65; cursor: wait; }
 .canvas-exec-btn:disabled { opacity: 0.5; cursor: default; }
 .canvas-exec-btn.locked {
   opacity: 0.35;

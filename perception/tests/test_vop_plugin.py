@@ -92,6 +92,19 @@ def test_explicit_engine_loads_its_local_vocabulary(tmp_path):
     assert plugin._vocabulary == ["desk", "person"]
 
 
+def test_switch_leaves_the_local_engine_and_only_returns_to_the_configured_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    engine = tmp_path / "custom.engine"
+    engine.touch()
+    plugin, _ = _plugin(cfg={"model": str(engine)})
+    assert plugin._switch_model(str(tmp_path / "other.engine"))["status"] == "error"
+    assert plugin._switch_model("ovdeim-m-768") is None
+    assert plugin._configured_engine_path() is None
+    assert plugin._switch_model(str(engine)) is None
+    assert plugin._configured_engine_path() == str(engine)
+
+
 def test_bundled_model_is_fetched_by_its_canonical_name(monkeypatch):
     """With no engine path configured, the bundle is looked up by model name.
 
@@ -285,7 +298,8 @@ def test_objects_are_published_with_center_relative_coordinates():
     # `bbox` rides along because publish_bbox defaults to on. No colour: this
     # path is given a bare shape tuple rather than pixels.
     assert objects == [{"name": "person", "position": [0.5, -0.5],
-                        "confidence": 0.9, "bbox": [100.0, 0.0, 200.0, 50.0]}]
+                        "confidence": 0.9, "bbox": [100.0, 0.0, 200.0, 50.0],
+                        "bbox_norm": [0.5, 0.0, 1.0, 0.5]}]
 
 
 def test_bbox_can_be_switched_off():
@@ -355,6 +369,7 @@ def test_the_full_frame_path_publishes_decoded_objects():
     assert payload["objects"] == [
         {"name": "door", "position": [0.5, -0.5], "confidence": 0.9,
          "bbox": [100.0, 0.0, 200.0, 50.0],
+         "bbox_norm": [0.5, 0.0, 1.0, 0.5],
          "color": "black gray neutral", "brightness": 0.0}
     ]
 
@@ -435,6 +450,7 @@ def test_recognize_by_photo_reports_objects_without_any_instance(tmp_path):
     # The caller cannot see the frame, so the pixel box is the only way back
     # to where in the image this was.
     assert obj["bbox"] == [100.0, 0.0, 200.0, 50.0]
+    assert obj["bbox_norm"] == [0.5, 0.0, 1.0, 0.5]
     assert result["image_size"] == [200, 100]
 
 
@@ -712,6 +728,21 @@ def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
     plugin.dispatch("vop", {"action": "stop"})
 
 
+def test_paced_rgb_publishes_matching_capture(monkeypatch):
+    monkeypatch.setenv("MOTUS_A3_PACED_RGB", "1")
+    plugin, executor = _plugin(cfg={"fps": 24}, model=_FakeModel())
+    topic = "/agibot_a3/camera_chest_front_d457_rgb"
+    plugin.dispatch("vop", {"action": "start", "input_topic": topic})
+    node = executor.nodes[0]
+    try:
+        assert node._paced is not None
+        node._image_cb(_stamped(200, 11))
+        assert _wait_until(lambda: node.publishers[0].messages)
+        assert json.loads(node.publishers[0].messages[0])["image_stamp"] == 11.
+    finally:
+        plugin.dispatch("vop", {"action": "stop", "input_topic": topic})
+
+
 def test_an_empty_detection_still_reports_count_zero():
     plugin, executor = _plugin(model=_FakeModel(rows=[]))
     plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
@@ -763,6 +794,7 @@ def test_the_card_offers_every_bundled_model_and_nothing_else():
 
 def test_each_model_downloads_into_its_own_directory(monkeypatch):
     """Every bundle ships a vocab.json, and the vocabularies differ."""
+    import os
     from utils import model_downloader
 
     seen = []
@@ -771,7 +803,7 @@ def test_each_model_downloads_into_its_own_directory(monkeypatch):
                         seen.append((name, model_dir)) or {})
     for model in model_downloader.VOP_MODEL_BUNDLES:
         model_downloader.ensure_vop_model("/models/vop", model=model)
-    assert seen == [(f"vop/{m}", f"/models/vop/{m}")
+    assert seen == [(f"vop/{m}", os.path.join("/models/vop", m))
                     for m in model_downloader.VOP_MODEL_BUNDLES]
     with pytest.raises(ValueError, match="Unknown vop model"):
         model_downloader.ensure_vop_model("/models/vop", model="nope")
