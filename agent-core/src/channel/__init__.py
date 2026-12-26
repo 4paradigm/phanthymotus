@@ -10,6 +10,8 @@ from channel.manager import register_adapter
 
 def _register_builtin_adapters():
     """注册内置平台适配器（延迟导入避免缺少依赖时启动失败）。"""
+    from channel.adapters.fanshi import FanshiAdapter
+    register_adapter('fanshi', FanshiAdapter)
     try:
         from channel.adapters.telegram import TelegramAdapter
         register_adapter('telegram', TelegramAdapter)

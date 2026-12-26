@@ -10,6 +10,20 @@ let _closeQQ, _closeWecom;
 let _channels = [];
 let _usersList;
 
+const FANSHI_FIELDS = [
+  ['robot_account', '机器人账号', 'text'],
+  ['group_id', '范式+ 群 ID', 'text'],
+  ['webhook_url', '群机器人 Webhook URL', 'password'],
+  ['callback_key', '回调路径密钥', 'password'],
+  ['encoding_aes_key', 'EncodingAESKey', 'password'],
+];
+
+function _fanshiConfig() {
+  return Object.fromEntries(FANSHI_FIELDS.map(([field]) => [
+    field, document.getElementById('channel-form-fanshi-' + field).value.trim(),
+  ]));
+}
+
 export function initChannels() {
   _overlay = document.getElementById('channel-overlay');
   if (!_overlay) return;
@@ -69,10 +83,12 @@ function _renderChannels(channels) {
       <div class="channel-item-header">
         <span class="channel-item-icon">${_platformIcon(ch.platform)}</span>
         <span class="channel-item-name">${_esc(ch.id)}</span>
-        <span class="channel-item-platform">${_esc(ch.platform)}</span>
+        <span class="channel-item-platform">${ch.platform === 'fanshi' ? '范式+' : _esc(ch.platform)}</span>
         <span class="channel-item-status ${ch.status === 'connected' ? 'online' : 'offline'}"
               title="${_escAttr(ch.health_error || '')}">${_esc(ch.status)}</span>
       </div>
+      ${ch.platform === 'fanshi' ? '<div class="channel-users-hint">群 ID：' +
+        _esc(ch.group_id) + ' · 机器人：' + _esc(ch.robot_account) + '</div>' : ''}
       ${ch.health_error ? `<div class="channel-item-error">${_esc(ch.health_error)}</div>` : ''}
       <div class="channel-item-actions">
         ${ch.platform === 'feishu' ? `
@@ -110,6 +126,7 @@ function _showAddForm() {
           <option value="lan">LAN (机器人之间)</option>
           <option value="wecom">WeCom (企业微信)</option>
           <option value="qq">QQ</option>
+          <option value="fanshi">范式+</option>
         </select>
       </div>
       <div class="channel-form-row">
@@ -144,6 +161,18 @@ function _showAddForm() {
         <label>Secret</label>
         <input type="password" id="channel-form-wecom-secret" placeholder="长连接专用 Secret" />
       </div>
+      <div class="hidden" id="channel-form-fanshi-fields">
+        ${FANSHI_FIELDS.map(([field, label, type]) => `
+          <div class="channel-form-row">
+            <label for="channel-form-fanshi-${field}">${label}</label>
+            <input type="${type}" id="channel-form-fanshi-${field}" autocomplete="off" spellcheck="false" />
+          </div>`).join('')}
+        <div class="channel-form-row">
+          <button class="btn-ghost btn-sm" type="button" id="channel-form-fanshi-generate">生成回调密钥</button>
+          <button class="btn-ghost btn-sm" type="button" id="channel-form-fanshi-copy">复制回调路径</button>
+          <span class="channel-users-hint">每个渠道对应一个群。将回调路径拼到范式+可访问的回调入口。</span>
+        </div>
+      </div>
       <div class="channel-form-row hidden" id="channel-form-lan-hint">
         <label>说明</label>
         <span class="channel-users-hint">不需要凭据：peer 的信任来自「多机协同」里的配对（钉住公钥），
@@ -172,6 +201,8 @@ function _showAddForm() {
     const isSlack = p === 'slack';
     const isFeishu = p === 'feishu';
     const isWecom = p === 'wecom';
+    const isFanshi = p === 'fanshi';
+    document.getElementById('channel-form-fanshi-fields').classList.toggle('hidden', !isFanshi);
     // lan needs no credentials at all: a peer is trusted because it is in the
     // peers table with a pinned public key (Settings → 多机协同), and every
     // request carries an Ed25519 signature. So every field below is hidden and
@@ -189,7 +220,7 @@ function _showAddForm() {
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-token-row').querySelector('label').textContent =
       isSlack ? 'Bot Token (xoxb-...)' : 'Bot Token';
-    document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan || isWecom);
+    document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan || isWecom || isFanshi);
   }
 
   platformSel.addEventListener('change', () => {
@@ -220,6 +251,27 @@ function _showAddForm() {
       form.remove();
       _loadChannels();
     });
+  });
+  document.getElementById('channel-form-fanshi-generate').addEventListener('click', () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    document.getElementById('channel-form-fanshi-callback_key').value =
+      Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  });
+  document.getElementById('channel-form-fanshi-copy').addEventListener('click', async () => {
+    const id = document.getElementById('channel-form-id').value.trim();
+    const { robot_account: account, callback_key: key } = _fanshiConfig();
+    const validId = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+    if (!validId.test(id) || !validId.test(account) || !/^[A-Za-z0-9_-]{32,128}$/.test(key)) {
+      alert('请先填写有效的渠道 ID、机器人账号和回调路径密钥。');
+      return;
+    }
+    const path = `/api/channel/webhook/fanshi/${id}/${account}/${key}`;
+    try {
+      await navigator.clipboard.writeText(path);
+      alert('已复制回调路径。');
+    } catch {
+      window.prompt('复制回调路径', path);
+    }
   });
   document.getElementById('channel-form-submit').addEventListener('click', () => _submitAdd(form));
   document.getElementById('channel-form-cancel').addEventListener('click', () => form.remove());
@@ -260,6 +312,13 @@ async function _submitAdd(formEl) {
     if (!botId || !wecomSecret) { alert('Bot ID and Secret are required'); return; }
     config.bot_id = botId;
     config.secret = wecomSecret;
+  } else if (platform === 'fanshi') {
+    const fanshi = _fanshiConfig();
+    if (Object.values(fanshi).some(value => !value)) {
+      alert('请填完范式+群配置。');
+      return;
+    }
+    Object.assign(config, fanshi);
   }
 
   // 进入 loading 状态
@@ -679,6 +738,7 @@ function _platformIcon(platform) {
     case 'feishu':   return '飞';
     case 'lan':      return '⇄';
     case 'wecom':    return '企';
+    case 'fanshi':   return '范';
     case 'whatsapp': return '◉';
     default:         return '◇';
   }

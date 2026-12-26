@@ -289,7 +289,7 @@ def _register_core_mcp(silent=False):
                 'name': 'channel_request',
                 'type': 'sensor',
                 'description': (
-                    'Inbound gateway for messaging platforms (Feishu / Telegram / Slack / WeCom): delivers '
+                    'Inbound gateway for messaging platforms (Feishu / Telegram / Slack / WeCom / Fanshi+): delivers '
                     'messages users send from a chat app — including image and file attachments — '
                     'into the decision core. You never call this tool. The events it produces carry '
                     'channel="channel:<platform>"; reply to those with channel_reply. '
@@ -316,7 +316,7 @@ def _register_core_mcp(silent=False):
                 'name': 'channel_reply',
                 'type': 'actuator',
                 'description': (
-                    'Send a reply on a messaging platform (Feishu / Telegram / Slack / WeCom). '
+                    'Send a reply on a messaging platform (Feishu / Telegram / Slack / WeCom / Fanshi+). '
                     'This is the ONLY way those users receive anything from you — text left in '
                     '`content` reaches nobody. When the triggering event\'s channel attribute starts '
                     'with "channel:" (for example channel="channel:feishu" or '
@@ -1170,6 +1170,12 @@ if __name__ == '__main__':
                   f'{window / 60:.0f} min ({total / window:.1f}/s): {detail}')
 
         def filter(self, record):
+            prefix = api.channel.fanshi.FANSHI_WEBHOOK_PREFIX
+            if isinstance(record.args, tuple) and len(record.args) == 5:
+                client, method, path, version, status = record.args
+                if isinstance(path, str) and path.startswith(prefix):
+                    record.args = (client, method, prefix + '[redacted]', version, status)
+                    return True
             msg = record.getMessage()
             if '" 2' not in msg and '" 3' not in msg:
                 return True          # not a 2xx/3xx — always keep

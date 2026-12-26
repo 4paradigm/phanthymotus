@@ -17,6 +17,8 @@ api/channel.py — Channel 管理 REST API。
 import asyncio
 
 import fastapi
+from fastapi.responses import PlainTextResponse
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, Field
 
 from channel.manager import (
@@ -25,6 +27,7 @@ from channel.manager import (
     supports_bot_to_bot, uses_trusted_bots,
 )
 from channel import acl
+from channel.adapters import fanshi
 import config
 import auth
 
@@ -32,6 +35,13 @@ router = fastapi.APIRouter(prefix='/channel', tags=['channel'])
 
 
 # ── Channel CRUD ─────────────────────────────────────────────────────────────
+
+
+def _public_channel(entry):
+    if entry and entry['platform'] == 'fanshi':
+        return {**entry, 'config': fanshi.public_config(entry['config'])}
+    return entry
+
 
 @router.get('/list')
 def list_channels():
@@ -77,7 +87,7 @@ async def add_channel(req: AddChannelReq):
     # 如果 enabled，立即启动
     if req.enabled:
         await manager.restart_adapter(req.id)
-    return {'channel': entry}
+    return {'channel': _public_channel(entry)}
 
 
 class UpdateChannelReq(BaseModel):
@@ -116,7 +126,7 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
         raise fastapi.HTTPException(400, str(e))
     # 重启 adapter 以应用新配置
     await manager.restart_adapter(channel_id)
-    return {'channel': result}
+    return {'channel': _public_channel(result)}
 
 
 @router.delete('/{channel_id}')
@@ -252,6 +262,60 @@ async def qr_session(platform: str, action: str, req: QRSessionRef, response: fa
         session.cancel()
     # QQ's snapshot reads the adapter and the Canvas wiring, so keep it off the loop.
     return await asyncio.to_thread(session.snapshot)
+
+
+# ── Fanshi+ inbound ───────────────────────────────────────────────────────────
+
+
+async def _fanshi_body(request: fastapi.Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > fanshi.MAX_CALLBACK_BYTES:
+            raise fastapi.HTTPException(413)
+        body.extend(chunk)
+    return bytes(body)
+
+
+@router.api_route('/webhook/fanshi/{channel_id}/{account}/{key}',
+                  methods=['GET', 'POST'], include_in_schema=False)
+async def fanshi_webhook(request: fastapi.Request, channel_id: str, account: str, key: str):
+    # /api/channel/webhook/ is exempt from dashboard auth. Verify the
+    # per-channel path key before echoing or reading any request body.
+    def reply(status, content=''):
+        return PlainTextResponse(content, status_code=status, headers={'Cache-Control': 'no-store'})
+
+    adapter = manager._adapters.get(channel_id)
+    if not isinstance(adapter, fanshi.FanshiAdapter) or not adapter.matches_callback(account, key):
+        return reply(404)
+    try:
+        echo = fanshi.echo_value(request.url.query)
+        if echo is not None:
+            return reply(200, echo)
+        if request.method != 'POST':
+            return reply(400)
+        size = request.headers.get('content-length')
+        if size is not None:
+            if len(size) > 12 or not size.isdecimal():
+                return reply(400)
+            if int(size) > fanshi.MAX_CALLBACK_BYTES:
+                return reply(413)
+        body = await asyncio.wait_for(_fanshi_body(request), timeout=5)
+        if manager._adapters.get(channel_id) is not adapter or not adapter.is_running:
+            return reply(404)
+        if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() == (
+                'application/x-www-form-urlencoded'):
+            echo = fanshi.echo_value(body.decode('ascii'))
+            return reply(200, echo) if echo is not None else reply(400)
+        event = adapter.decode_callback(body)
+    except fastapi.HTTPException as exc:
+        return reply(exc.status_code)
+    except (ValueError, RecursionError, asyncio.TimeoutError, ClientDisconnect):
+        return reply(400)
+    try:
+        await adapter.accept_event(event)
+    except ValueError:
+        return reply(400)
+    return reply(200, 'ok')
 
 
 # ── User Management ──────────────────────────────────────────────────────────
