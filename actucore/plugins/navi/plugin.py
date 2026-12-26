@@ -1,10 +1,8 @@
-"""The navi card — go to a thing you can see.
+"""Navigate to a visible object or a named place on a localized saved map.
 
-Three wires in (what is there, how far away it is, and optionally how fast we
-are actually going) and one command stream out. The card's own job is small:
-negotiate once at start, then run `policy.step` on a timer and publish what it
-returns. All of the behaviour is in `policy.py`, all of the geometry in
-`depth.py`, and both are ROS-free so they can be tested without a robot.
+Detections supply visual goals. The saved occupancy grid and current map pose
+supply route waypoints for place goals. Both use the same local depth policy,
+chassis limits, command publisher and asynchronous action lifecycle.
 
 Built on the same skeleton as `plugins/vla/plugin.py`, including the several
 rules in it that were learned the hard way and apply verbatim here:
@@ -32,6 +30,7 @@ an answer, so this one does, and pushes the ACP callback when it gets there.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -39,7 +38,7 @@ import queue
 import threading
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
@@ -49,6 +48,8 @@ from . import lidar as lidar_mod
 from . import odom as odom_mod
 from . import policy as policy_mod
 from . import reactive as reactive_mod
+from .local_esdf import LocalEsdf
+from .map_planner import NavigationMap
 
 log = logging.getLogger(__name__)
 
@@ -57,8 +58,16 @@ CONTROL_MODE = "twist"
 ACTION_DIM = 6
 REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
 _DEPTH_PAIR_HISTORY = 8
+# Two possible initial limiter states and two short packets, each delivered or dropped.
+_MAX_LIMITER_STATES = 8
 _ACP_TIMEOUT_S = 300
 _ACP_CALLBACK_TIMEOUT_S = 10
+# Minimum remaining observation/packet freshness (ms) required before emitting
+# non-zero place-navigation motion, leaving transport margin so downstream
+# ControlSink does not silently drop near-expiry packets and trip watchdog.
+_PLACE_MIN_FRESHNESS_MS = 50
+# Maximum total reverse backoff (m) permitted under static-map-only guard (no LiDAR).
+_PLACE_STATIC_REVERSE_MAX_M = 0.20
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
@@ -136,6 +145,34 @@ def _sensor_qos(depth=2):
                       durability=DurabilityPolicy.VOLATILE)
 
 
+@dataclass
+class PlaceRoute:
+    grid: NavigationMap
+    path: list
+    index: int = 1  # path[0] is the pose planning started from
+    recovery: str = ""  # reconnect to the route after pose loss, or wait for a replacement plan
+    goal_yaw: float | None = None
+    align_s: float = 0.
+    turn_sign: int = 0
+    replan_failures: int = 0
+    escape_target: tuple[float, float] | None = None
+    escape_s: float = 0.
+    near_goal_best_m: float | None = None
+    near_goal_stall_s: float = 0.
+    last_goal_dist_m: float | None = None
+    last_yaw_err_rad: float | None = None
+    goal_position_locked: bool = False
+    final_approach_min_m: float | None = None
+    escape_turn_sign: int = 0
+    mppi_hold_s: float = 0.0
+    blocked_zones: list = field(default_factory=list)
+    route_block_s: float = 0.0
+    route_block_anchor: tuple[float, float] | None = None
+    blocked_replans: int = 0
+    replanning: bool = False
+    local_esdf: LocalEsdf = field(default_factory=LocalEsdf)
+
+
 def _translates(descriptor: dict) -> bool:
     """Whether a twist action space has a non-zero vx or vy limit."""
     limits = descriptor.get("limits") or {}
@@ -188,6 +225,8 @@ class NaviPlugin:
         self._publish_failures = 0
         self._head_publish_failures = 0
         self._published_twist = (0., 0., 0.)
+        self._limited_twists = ()
+        self._uncertain_step = False
         self._published_until_s = 0.
         self._last_error = ""
         self._last_decision = None
@@ -232,6 +271,10 @@ class NaviPlugin:
         self._depth_raw = None
         self._view_depth_map = None
         self._depth_bands = {}
+        self._depth_pending = None
+        self._depth_decode_event = threading.Event()
+        self._depth_decode_stop = threading.Event()
+        self._depth_decode_thread = None
         self._depth_ms = 0
         self._depth_source_ms = None
         self._depth_header_host_time = False
@@ -258,6 +301,13 @@ class NaviPlugin:
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
+        self._navigation_map = None
+        self._map_pose = None
+        self._map_pose_stamp_ms = 0
+        self._min_map_match_ms = 0
+        self._map_pose_received_ms = 0
+        self._place_route = None
+
         self._acp_action_id = ""
         self._limit_notes: list = []
         self._head_limit_notes: list = []
@@ -299,7 +349,7 @@ class NaviPlugin:
             "name": "navi",
             "type": "processor",
             "multiInstance": False,
-            "description": ("视觉导航：朝一个目标走过去。目标不在视野里时会**自行"
+            "description": ("导航：可以按已保存的地图标记前往地点，也可以朝视觉目标走过去。目标不在视野里时会**自行"
                             "原地转身搜索**，所以不需要先手动转动机器人。"
                             "路上按深度减速避障，到设定距离停下。"
                             "底盘速度范围、横移能力、搜索转速和转向响应均从"
@@ -310,8 +360,9 @@ class NaviPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "list_visible_objects",
-                                        "navigate_to", "rotate_to", "stop_navigation",
+                                        "navigate_to", "navigate_to_place", "rotate_to", "stop_navigation",
                                         "pause", "resume", "info", "config"]},
+                    "tag_name": {"type": "string", "description": "所选地图中的地点标记全名"},
                     "target": {"type": "string",
                                "description": "目标物体名称。用 list_visible_objects "
                                               "返回的 key（如 chair#azure）最准；"
@@ -371,6 +422,11 @@ class NaviPlugin:
                             "「跟着那个人」），用普通名字即可，不必先 "
                             "list_visible_objects —— 那一步在这里只是多一次往返。",
                     },
+                    "navigate_to_place": {
+                        "params": ["tag_name"], "required": ["tag_name"],
+                        "description": "前往当前所选地图的标记地点。需要地图、有效定位和新鲜深度图；"
+                                       "返回 action_id，到达或失败时回调。",
+                    },
                     "rotate_to": {
                         "params": ["target", "continuous", "search", "actuator"],
                         "required": ["target"],
@@ -395,9 +451,10 @@ class NaviPlugin:
                     },
                 },
                 # Unlike the vla card, this one finishes: arriving is an answer.
-                "x-completion": {"actions": ["navigate_to", "rotate_to"], "timeout": _ACP_TIMEOUT_S},
+                "x-completion": {"actions": ["navigate_to", "navigate_to_place", "rotate_to"], "timeout": _ACP_TIMEOUT_S},
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
+                "x-input-bindings": True,
                 "x-is-dangerous": True,
                 "x-resource": ["base"],
             },
@@ -435,7 +492,7 @@ class NaviPlugin:
                            "desc": "头部协调角速度流（可选，接 head_servo，与 loco_servo 联动实现先转头找目标及避障中安全盯目标；也可单独接线做纯转头 rotate_to）"}],
             "topic_in": [
                 {"format": "data/json",
-                 "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
+                 "desc": "VOP 检测结果（视觉目标导航必需），可同时接入 visual_depth 的深度摘要"},
                 {"format": "image/jpeg",
                  "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
                          "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
@@ -446,6 +503,8 @@ class NaviPlugin:
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
                 {"format": "sensor/pointcloud",
                  "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
+                {"format": "data/navigation-map",
+                 "desc": "地点导航所用的占据栅格地图、标点与实时地图定位（来自 pointcloud_slam）"},
             ],
         }]
 
@@ -459,6 +518,8 @@ class NaviPlugin:
             return self._list_visible_objects()
         if action == "navigate_to":
             return self._navigate_to(args)
+        if action == "navigate_to_place":
+            return self._navigate_to_place(args)
         if action == "rotate_to":
             return self._rotate_to(args)
         if action == "stop_navigation":
@@ -611,11 +672,17 @@ class NaviPlugin:
             self._last_head_decision = None
             self._last_head_message = None
             self._published_twist = (0., 0., 0.)
+            self._limited_twists = ()
+            self._uncertain_step = False
             self._published_until_s = 0.
             self._last_tick = 0.
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
+            self._navigation_map = self._map_pose = self._place_route = None
+            self._cached_nav_map = None
+            self._map_pose_stamp_ms = self._map_pose_received_ms = self._min_map_match_ms = 0
+            self._acp_action_id = ""
 
         with self._obs_lock:
             self._image_jpeg = None
@@ -656,6 +723,8 @@ class NaviPlugin:
         watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
         if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
             self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+        else:
+            self._config.reactive_hold_s = max(self._config.reactive_hold_s, self._ttl_ms / 1000.)
         length = (descriptor.get("footprint") or {}).get("half_length")
         if type(length) in (int, float) and math.isfinite(length) and length > 0.:
             self._config.reactive_rear_m = 2. * length
@@ -949,7 +1018,12 @@ class NaviPlugin:
             # A new target discards everything remembered about the old one —
             # the search direction and the stuck timer both refer to a target
             # that is no longer being chased.
-            self._state = policy_mod.State(target=target)
+            pending = self._state.pending_stop if not self._state.target else None
+            if self._place_route is not None:
+                pending = self._brake_place("切换至视觉目标")
+                self._cancel_acp("切换至视觉目标")
+                self._place_route = None
+            self._state = policy_mod.State(target=target, pending_stop=pending)
             self._last_tick = time.time()
             self._paused = False
             # **The card mints this, agent-core does not supply it.** The ACP
@@ -959,7 +1033,7 @@ class NaviPlugin:
             # and the completion later refers back to it. Reading it out of
             # `args` — which is what this did first — finds nothing, so no
             # pending is ever registered and no completion can be matched.
-            self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
             arrival = {"stop_distance_m": self._config.stop_distance_m,
                        "stop_tolerance_m": self._config.stop_tolerance_m,
                        "arrival_distance_m": self._config.arrival_distance_m}
@@ -969,7 +1043,7 @@ class NaviPlugin:
                # Without it in the reply the action completes instantly as far
                # as the barrier is concerned, and the completion POST below
                # later refers to an id nobody is waiting on.
-               "action_id": self._acp_action_id,
+               "action_id": action_id,
                **arrival,
                "degraded": self._degradations()}
 
@@ -987,6 +1061,1062 @@ class NaviPlugin:
                               f"若它其实就在眼前，多半是 key 抄错了")
             out["visible_now"] = visible
         return out
+
+    def _navigate_to_place(self, args):
+        name = args.get("tag_name")
+        if not isinstance(name, str) or not name.strip():
+            return self._error("navigate_to_place 需要 tag_name")
+        name = name.strip()
+        with self._lock:
+            if not self._running or self._starting:
+                return self._error("请先在画布上启动导航卡片")
+            snapshot = self._navigation_map
+            if not snapshot:
+                return self._error("等待所选地图")
+            try:
+                x, y, yaw = self._localized_xyyaw(snapshot, int(time.time() * 1000))
+            except ValueError as error:
+                return self._error(str(error))
+            _, depth, _ = self.observation()
+            if depth is None or depth.get("map") is None:
+                return self._error("地点导航需要新鲜的完整深度图")
+            previous_state, paused = self._state, self._paused
+            half_length = (self._config.reactive_rear_m or 2. * self._config.half_width_m) / 2.
+            half_width = self._config.half_width_m
+            rect_radius = math.hypot(half_length, half_width)
+            turn_radius = self._config.turn_radius_m
+            # Only use the rounded disk-only envelope when no explicit chassis
+            # length (`half_length`/`front`/`rear`) was declared; otherwise keep
+            # the full rectangular swept-rear-corner check intact.
+            if (self._config.reactive_rear_m is None
+                    and turn_radius is not None
+                    and half_width <= turn_radius < rect_radius):
+                radius = turn_radius + .10 * half_width
+                nav_half_length, nav_half_width = None, None
+            else:
+                radius = rect_radius + .10 * half_width
+                nav_half_length, nav_half_width = half_length, half_width
+            tracking_margin = self._config.clearance_margin_m
+            cached = getattr(self, "_cached_nav_map", None)
+        # Inflate and search outside the control lock. Cancellation and the
+        # current action's command/stop timer remain responsive during A*.
+        escape_target = None
+        built_new_grid = False
+        try:
+            origin_d = snapshot.get("origin") if isinstance(snapshot.get("origin"), dict) else {}
+            raw_cells = snapshot.get("cells")
+            cells_digest = (
+                hashlib.blake2b(raw_cells.encode("ascii"), digest_size=16).digest()
+                if isinstance(raw_cells, str) else None
+            )
+            cache_key = (
+                snapshot.get("map_id"), snapshot.get("revision"), snapshot.get("segment_id"),
+                snapshot.get("frame_id"), snapshot.get("width"), snapshot.get("height"),
+                snapshot.get("resolution_m"), origin_d.get("x"), origin_d.get("y"), origin_d.get("yaw"),
+                cells_digest, radius, tracking_margin, nav_half_length, nav_half_width,
+                json.dumps(snapshot.get("places"), sort_keys=True, ensure_ascii=False),
+            )
+            if cached is not None and cached[0] == cache_key:
+                grid = cached[1]
+            else:
+                grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
+                                     half_length_m=nav_half_length, half_width_m=nav_half_width)
+                built_new_grid = True
+            if name not in grid.places:
+                available = ", ".join(repr(k) for k in sorted(grid.places))
+                suffix = f"；当前可用地点：{available}" if available else "；当前地图暂无地点标记"
+                raise ValueError(f"当前地图没有地点标记 {name!r}{suffix}")
+            goal = grid.places[name]
+            path, used_soft = grid.plan_reference((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
+            if used_soft:
+                log.info("navi: using soft-guided reference trajectory to %r from (%.2f, %.2f) "
+                         "under live sensor guard (%d waypoints)",
+                         name, x, y, len(path))
+        except ValueError as error:
+            return self._error(str(error))
+        with self._lock:
+            if (not self._running or self._state is not previous_state or self._paused != paused
+                    or self._navigation_map is not snapshot):
+                return self._error("规划期间地图或导航动作已改变")
+            if built_new_grid:
+                self._cached_nav_map = (cache_key, grid)
+            try:
+                current = self._localized_xyyaw(snapshot, int(time.time() * 1000))
+            except ValueError as error:
+                return self._error(str(error))
+            pending = self._state.pending_stop
+            if self._acp_action_id:
+                pending = self._brake_place("切换至地图地点")
+                self._cancel_acp("切换至地图地点")
+            self._state = policy_mod.State(target=name, pending_stop=pending)
+            raw_yaw = goal.get("yaw")
+            goal_yaw = float(raw_yaw) if type(raw_yaw) in (int, float) and math.isfinite(raw_yaw) else None
+            self._place_route = PlaceRoute(
+                grid, path, recovery="reconnect" if current != (x, y, yaw) else "",
+                goal_yaw=goal_yaw, escape_target=escape_target,
+            )
+            self._last_decision = None
+            self._last_tick = time.time()
+            self._paused = False
+            self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            return {"state": "running", "action_id": self._acp_action_id,
+                    "tag_name": name, "map_id": grid.map_id, "revision": grid.revision}
+
+    def _map_pose_age_limits(self, *, monotonic_ages: bool = False):
+        # Monotonic mode: pose_age <= 1500 ms ensures fresh live odometry propagation;
+        # match_age <= 60000 ms aligns with Perception's _MAX_MATCH_BRIDGE_S (60 s) so
+        # 180-deg U-turns and reverse-facing corridor segments bridge continuously on
+        # odometry until the next RTAB-Map loop/proximity match.
+        # Wall-clock fallback: 5000 ms pose budget absorbs cross-container clock skew.
+        obs_ms = int(self._config.max_obs_age_ms)
+        if monotonic_ages:
+            return max(1500, obs_ms), max(60000, obs_ms)
+        return max(5000, obs_ms), max(60000, obs_ms)
+
+    def _localized_xyyaw(self, snapshot, now_ms):
+        pose = self._map_pose
+        if not snapshot or not pose or pose.get("status") != "localized":
+            raise ValueError("等待有效地图定位")
+        if (pose.get("schema") != "motus.map_pose/1" or type(pose.get("revision")) is not int
+                or any(pose.get(k) != snapshot.get(k)
+                       for k in ("map_id", "revision", "frame_id", "segment_id"))):
+            raise ValueError("定位与当前地图版本或坐标系不一致")
+        stamp = pose.get("stamp_ms")
+        match = pose.get("last_match_stamp_ms")
+        if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
+                or not self._map_pose_received_ms <= now_ms):
+            raise ValueError("地图定位时间无效或已过期")
+        recv_elapsed = now_ms - self._map_pose_received_ms
+        pose_age = pose.get("pose_age_ms")
+        match_age = pose.get("match_age_ms")
+        if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
+            if (recv_elapsed > pose_max_age_ms
+                    or pose_age + recv_elapsed > pose_max_age_ms
+                    or match_age + recv_elapsed > match_max_age_ms):
+                raise ValueError("地图定位时间无效或已过期")
+        else:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
+            if (recv_elapsed > self._config.max_obs_age_ms
+                    or stamp > self._map_pose_received_ms + 100
+                    or now_ms - stamp > pose_max_age_ms
+                    or now_ms - match > match_max_age_ms):
+                raise ValueError("地图定位时间无效或已过期")
+        xyz = tuple(pose.get(k) for k in ("x", "y", "yaw"))
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in xyz):
+            raise ValueError("地图定位坐标无效")
+        return xyz
+
+    def _on_map_input(self, role, message, node):
+        try:
+            data = json.loads(message.data)
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            data = None
+        with self._lock:
+            if node is not self._node:
+                return
+            schema = data.get("schema") if isinstance(data, dict) else None
+            if schema == "motus.map_pose/1" or (schema is None and role == "map_pose"):
+                now_ms = int(time.time() * 1000)
+                stamp = data.get("stamp_ms") if data else None
+                identity = ("map_id", "revision", "segment_id", "frame_id")
+                matching = (data and self._navigation_map and data.get("schema") == "motus.map_pose/1"
+                            and type(data.get("revision")) is int
+                            and all(data.get(k) == self._navigation_map.get(k) for k in identity))
+                if matching and data.get("status") in ("lost", "searching"):
+                    # A rejected scan can follow newer extrapolated odometry.
+                    # Order its veto against verified scans, independently of odometry.
+                    if type(stamp) is int and 0 < stamp <= now_ms:
+                        if stamp < self._min_map_match_ms:
+                            return
+                        self._min_map_match_ms = stamp + 1
+                    else:
+                        self._min_map_match_ms = max(now_ms, self._map_pose_stamp_ms + 1,
+                                                     self._min_map_match_ms)
+                elif matching and data.get("status") == "localized" and type(stamp) is int:
+                    match = data.get("last_match_stamp_ms")
+                    if (stamp < self._map_pose_stamp_ms
+                            or type(match) is int and match < self._min_map_match_ms):
+                        return
+                self._map_pose = data
+                self._map_pose_received_ms = now_ms
+                status_val = data.get("status") if isinstance(data, dict) else None
+                if status_val == "localized":
+                    self._reloc_lost_since = None
+                elif status_val in ("searching", "lost"):
+                    if getattr(self, "_reloc_lost_since", None) is None:
+                        self._reloc_lost_since = time.monotonic()
+                try:
+                    self._localized_xyyaw(self._navigation_map, now_ms)
+                except ValueError as error:
+                    self._place_lost()
+                    if self._place_route and any(self._published_twist):
+                        self._brake_place(str(error))
+                else:
+                    self._map_pose_stamp_ms = stamp
+                    self._min_map_match_ms = data["last_match_stamp_ms"]
+                return
+            previous = self._navigation_map
+            if data and (data.get("schema") != "motus.navigation_map/1" or data.get("available") is False):
+                data = None
+            if data == previous:
+                return
+            self._navigation_map = data
+            if not previous or not data or any(previous.get(k) != data.get(k)
+                                                for k in ("map_id", "revision", "frame_id", "segment_id")):
+                self._map_pose = None
+                self._map_pose_stamp_ms = self._min_map_match_ms = 0
+            if self._place_route and not self._state.arrived:
+                # Place edits can update the retained snapshot without changing
+                # the SLAM revision. Only edits to this destination affect it.
+                fields = ("map_id", "revision", "segment_id", "frame_id", "cells",
+                          "width", "height", "origin", "resolution_m")
+                goal = self._place_route.grid.places[self._state.target]
+                places = data.get("places") if data else None
+                if (not previous or not data or any(previous.get(k) != data.get(k) for k in fields)
+                        or not isinstance(places, list)
+                        or [p for p in places if isinstance(p, dict) and p.get("name") == self._state.target] != [goal]):
+                    self._state.failed_reason = "所选地图、版本或目标标记已改变"
+                    if any(self._published_twist):
+                        self._brake_place(self._state.failed_reason)
+
+    def _place_lost(self):
+        route = self._place_route
+        if route and not route.recovery:
+            route.recovery = "reconnect"
+        if route:
+            route.near_goal_best_m = None
+            route.near_goal_stall_s = 0.
+
+    def _replan_place(self, route, pose):
+        escape_target = None
+        reason = None
+        zones = tuple(route.blocked_zones)
+        try:
+            path, used_soft = route.grid.plan_reference(
+                pose[:2], route.path[-1], start_yaw=pose[2], blocked_zones=zones,
+            )
+            if used_soft:
+                log.info("navi: replan using soft-guided reference trajectory from (%.2f, %.2f) (%d waypoints)",
+                         pose[0], pose[1], len(path))
+        except ValueError as error:
+            path, reason = None, str(error)
+        with self._lock:
+            route.replanning = False
+            if self._place_route is not route or self._state.failed_reason:
+                return
+            try:
+                current = self._localized_xyyaw(self._navigation_map, int(time.time() * 1000))
+            except ValueError:
+                route.recovery = "reconnect"
+                return
+            same_spot = (math.hypot(current[0] - pose[0], current[1] - pose[1]) < .05
+                         and abs(math.remainder(current[2] - pose[2], 2. * math.pi)) < math.radians(5))
+            route.recovery = "" if (path is not None and escape_target is None) else ("reconnect" if not same_spot else "")
+            if path is not None:
+                prev_escape = route.escape_target
+                route.path, route.index, route.replan_failures = path, 1, 0
+                route.escape_target = escape_target
+                route.near_goal_best_m = None
+                route.near_goal_stall_s = 0.
+                route.goal_position_locked = False
+                route.final_approach_min_m = None
+                route.escape_turn_sign = 0
+                route.mppi_hold_s = 0.0
+                route.route_block_s = 0.0
+                route.route_block_anchor = None
+                if not zones or not route.grid.path_enters_blocked_zones(path, zones):
+                    self._state.blocked_for_s = 0.0
+                    self._state.idle_for_s = 0.0
+                    self._state.reverse_stuck_s = 0.0
+                    self._state.reverse_escape_m = 0.0
+                    self._state.reverse_escaping = False
+                    self._state.reverse_cooldown_s = 0.0
+                else:
+                    log.info(
+                        "navi: replan found no alternate corridor bypassing %d blocked zone(s); "
+                        "retaining blocked timer",
+                        len(zones),
+                    )
+                if escape_target is None or escape_target != prev_escape:
+                    route.escape_s = 0.
+                if escape_target is not None:
+                    log.info(
+                        "navi: replan (%.2f, %.2f) outside static free space; "
+                        "escaping %.2f m to clear entry (%.2f, %.2f) under live depth guard",
+                        pose[0], pose[1],
+                        math.hypot(escape_target[0] - pose[0], escape_target[1] - pose[1]),
+                        escape_target[0], escape_target[1],
+                    )
+            else:
+                route.replan_failures += 1
+                if same_spot or route.replan_failures >= 3:
+                    self._state.failed_reason = reason
+
+    def _step_origins(self, now):
+        """Return every driver limiter baseline still reachable at `now`.
+
+        Invariant: includes every prior post-limiter twist the downstream driver
+        could still hold after a dropped/short-delivered packet, plus `(0, 0, 0)`
+        once a watchdog timeout could have reset the sink to rest.
+        """
+        rest = (0., 0., 0.)
+        if not self._limited_twists:
+            # A fresh sink can accept the first tuple directly, or have been
+            # explicitly initialized to zero by the chassis driver.
+            return (None, rest)
+        watchdog = (self._descriptor.get("rate") or {}).get("watchdog_ms")
+        since_send = int(now * 1000) - (round(self._published_until_s * 1000) - self._ttl_ms)
+        if type(watchdog) in (int, float) and 0. < watchdog <= since_send:
+            # Receipt may lag publication by up to the packet TTL. Once even
+            # the latest admissible receipt expired, a watchdog-rebased sink
+            # starts at rest; a sink that retains its baseline follows [0].
+            retained = self._limited_twists
+            if since_send >= watchdog + self._ttl_ms and not self._uncertain_step:
+                retained = retained[:1]
+            return (*retained, rest)
+        return self._limited_twists
+
+    def _limited_step(self, twist, previous):
+        limits = self._descriptor.get("limits") or {}
+        steps = limits.get("max_delta_per_step")
+        if previous is None or not isinstance(steps, (list, tuple)) or len(steps) != ACTION_DIM:
+            return twist
+        result = []
+        for axis, want, prior in zip((0, 1, 5), twist, previous):
+            step = steps[axis]
+            if ((want == 0. and limits.get("zero_immediate") is True)
+                    or type(step) not in (int, float) or not math.isfinite(step) or step <= 0.):
+                result.append(want)
+            else:
+                result.append(max(prior-step, min(prior+step, want)))
+        return tuple(result)
+
+    def _next_limiter_steps(self, twist, now, short_delivery):
+        """Advance the reachable driver limiter states after publishing `twist`.
+
+        Invariant: preserves every twist the sink could hold whether the packet
+        was applied or dropped; if branching exceeds `_MAX_LIMITER_STATES`,
+        returns `(), True` so the caller brakes rather than skipping sweep checks.
+        """
+        origins = self._step_origins(now)
+        reached = tuple(dict.fromkeys(self._limited_step(twist, prior) for prior in origins))
+        if self._place_route is None or not (self._descriptor.get("limits") or {}).get("max_delta_per_step"):
+            return reached, False
+        if short_delivery and any(twist):
+            reached = tuple(dict.fromkeys((*reached, *origins)))
+        uncertain = (short_delivery or self._uncertain_step) and len(reached) > 1
+        if uncertain and any(twist) and len(reached) > _MAX_LIMITER_STATES:
+            # Brake instead of omitting a possible curvature or letting sweep
+            # checks grow without bound during a string of short deliveries.
+            return (), True
+        return reached, uncertain
+
+    def _limiter_transition(self, twist, ref_time, ttl_ms):
+        """Compute reachable limiter states for `twist` at `ref_time` and `ttl_ms`."""
+        short_delivery = self._place_route is not None and ttl_ms < self._ttl_ms
+        return self._next_limiter_steps(twist, ref_time, short_delivery)
+
+    def _place_decision(self, depth, odom, now, dt):
+        stop = [0.] * ACTION_DIM
+
+        def wait_for_route(reason):
+            # The base may coast or be pushed after a brake. Its remembered
+            # jambs must keep following body motion while map guidance waits.
+            policy_mod.observe_place_obstacles(depth, odom, self._config, self._state, dt)
+            return policy_mod.Decision(stop, policy_mod.BLIND, reason)
+
+        if self._state.arrived:
+            return policy_mod.Decision(None, policy_mod.ARRIVED, "已到达地图标记地点")
+        if self._state.failed_reason:
+            sent = bool(self._last_decision and self._last_decision.status == policy_mod.FAILED)
+            return policy_mod.Decision(None if sent else stop, policy_mod.FAILED, self._state.failed_reason)
+        try:
+            x, y, yaw = self._localized_xyyaw(self._navigation_map, int(now * 1000))
+        except ValueError as error:
+            self._place_lost()
+            return wait_for_route(str(error))
+        lidar_bridge = (
+            depth is not None
+            and bool(depth.get("depth_stale_lidar_guard"))
+            and bool(depth.get("lidar_verified_mount"))
+        )
+        if depth is None or (depth.get("map") is None and not lidar_bridge):
+            return wait_for_route("地点导航需要新鲜的完整深度图")
+        route = self._place_route
+        if route.recovery == "planning":
+            return wait_for_route("正在从恢复的定位重新规划路径")
+        base_lookahead = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
+                             2. * self._config.half_width_m)
+        speed_frac = max(0.0, min(1.0, float(self._published_twist[0]) / max(0.25, self._config.vx_max)))
+        lookahead_m = base_lookahead + (max(base_lookahead, 1.05) - base_lookahead) * speed_frac
+        if route.escape_target is not None:
+            # Check if the robot has reached clear free space and can hand over
+            # to normal static-map-guided tracking. Require a small 5 cm margin
+            # (or arrival within 6 cm of escape_target) so localization jitter
+            # does not flip-flop across the static boundary into repeated replans.
+            handed_over = False
+            escape_dist = math.hypot(route.escape_target[0] - x, route.escape_target[1] - y)
+            if escape_dist > 1.5:
+                route.escape_target = None
+                route.escape_s = 0.
+                route.recovery = "planning"
+                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                 daemon=True, name="navi_place_replan").start()
+                return wait_for_route("脱困点偏离当前定位，正在重新规划路径")
+            if escape_dist <= 0.06 or route.grid.has_margin((x, y), 0.05):
+                for try_yaw in (yaw, None):
+                    try:
+                        target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=try_yaw)
+                        route.escape_target = None
+                        route.escape_s = 0.
+                        handed_over = True
+                        break
+                    except ValueError:
+                        pass
+            if not handed_over:
+                route.escape_s += dt
+                ex, ey = route.escape_target
+                dx, dy = ex - x, ey - y
+                distance = math.hypot(dx, dy)
+                aim_x, aim_y = ex, ey
+                if distance < 0.15 and len(route.path) > route.index:
+                    aim_x, aim_y = route.path[route.index]
+                error = math.atan2(aim_y - y, aim_x - x) - yaw
+                yaw_err = math.atan2(math.sin(error), math.cos(error))
+                # Estimated (pending real-robot calibration): 15 s budget to pivot/step out
+                # of a stale obstacle edge into static free space.
+                if route.escape_s > 15.0:
+                    last_reason = self._last_decision.reason if self._last_decision else ""
+                    log.warning(
+                        "navi: escape timeout after %.1fs at (%.2f, %.2f, yaw=%.2f) -> "
+                        "entry=(%.2f, %.2f) dist=%.2fm yaw_err=%.2frad last=%r",
+                        route.escape_s, x, y, yaw, ex, ey, distance, yaw_err, last_reason,
+                    )
+                    self._state.failed_reason = "未能从障碍边缘脱困至自由空间"
+                    return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason)
+                # Escape target is a pass-through entry into free space, not a stop point:
+                # keep drive distance >= lookahead_m so we do not brake to a crawl or disable
+                # DWA 3-6 cm short of the static free-space handover boundary.
+                drive_distance = max(distance, lookahead_m)
+                waypoint = policy_mod.MapWaypoint(drive_distance, yaw_err, False)
+                decision = policy_mod.decide_command(
+                    detections=None, depth=depth, odom=odom, config=self._config,
+                    state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
+                    waypoint=waypoint,
+                )
+                if not decision.publishes:
+                    decision.values = stop
+                elif not any(decision.values) and abs(yaw_err) > math.radians(20) and decision.checked_pivot_wz:
+                    # When facing a near obstacle while free space is to the side
+                    # or behind, allow live-depth-checked in-place rotation toward
+                    # the clear entry without static-map veto on the stale start cell.
+                    turn = [0.] * ACTION_DIM
+                    turn[5] = decision.checked_pivot_wz
+                    decision = policy_mod.Decision(
+                        turn, policy_mod.ALIGNING, "起步脱困：原地转向自由空间",
+                        distance_m=distance, bearing=decision.bearing,
+                    )
+                return decision
+        else:
+            target, route.index, cross_track = route.grid.lookahead_geometric(
+                (x, y), route.path, route.index, lookahead_m,
+            )
+            if cross_track > 1.5:
+                if route.recovery or cross_track > 2.5:
+                    # Post-loss recovery or large jump across a wall: pause briefly
+                    # while refreshing the global reference trajectory.
+                    route.replanning = True
+                    route.recovery = "planning"
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
+                    return wait_for_route("偏离参考轨迹较远，正在重新规划路径")
+                if not route.replanning:
+                    # Moderate local-avoidance detour (1.5..2.5 m): refresh reference
+                    # trajectory in background without hard-braking.
+                    route.replanning = True
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
+        was_recovering = bool(route.recovery)
+        if was_recovering:
+            route.near_goal_best_m = None
+            route.near_goal_stall_s = 0.
+        route.recovery = ""
+        dx, dy = target[0] - x, target[1] - y
+        distance = math.hypot(dx, dy)
+        error = math.atan2(dy, dx) - yaw
+        yaw_err = math.atan2(math.sin(error), math.cos(error))
+        on_final_leg = target == route.path[-1]
+        goal_dist = math.hypot(route.path[-1][0] - x, route.path[-1][1] - y)
+        tol = self._config.place_arrival_tolerance_m
+        unlock_m = max(tol + 0.30, 0.50)
+        if on_final_leg and goal_dist <= unlock_m:
+            route.final_approach_min_m = (
+                goal_dist if route.final_approach_min_m is None
+                else min(route.final_approach_min_m, goal_dist)
+            )
+        elif goal_dist > max(tol + 0.45, 0.65):
+            route.final_approach_min_m = None
+        overshot_goal = (
+            on_final_leg
+            and route.final_approach_min_m is not None
+            and route.final_approach_min_m <= tol + 0.15
+            and goal_dist <= tol + 0.20
+            and abs(yaw_err) > math.radians(105)
+        )
+        if (on_final_leg and distance <= tol) or overshot_goal:
+            route.goal_position_locked = True
+        elif route.goal_position_locked and goal_dist > unlock_m:
+            route.goal_position_locked = False
+        at_goal = bool(on_final_leg and route.goal_position_locked)
+        route.last_goal_dist_m = goal_dist
+        route.last_yaw_err_rad = yaw_err
+        near_goal_zone_m = max(1.0, self._config.obstacle_stop_m + .45)
+        # Estimated (pending real-robot calibration): 12 s cap on final goal_yaw alignment.
+        align_timeout_s = 12.0
+        need_goal_align = False
+        yaw_diff = 0.
+        if at_goal and route.goal_yaw is not None and route.align_s < align_timeout_s:
+            yaw_diff = math.atan2(math.sin(route.goal_yaw - yaw), math.cos(route.goal_yaw - yaw))
+            need_goal_align = abs(yaw_diff) > math.radians(15)
+        # Always run decide_command first so live depth/mount pairing, BLIND veto
+        # and live obstacle points (`place_body_points`) govern every branch,
+        # including goal_yaw alignment and final-step creep.
+        waypoint = policy_mod.MapWaypoint(distance, yaw_err, at_goal and not need_goal_align)
+        decision = policy_mod.decide_command(detections=None, depth=depth, odom=odom, config=self._config,
+                                             state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
+                                             waypoint=waypoint)
+        pose = (x, y, yaw)
+        hold = self._config.reactive_hold_s
+        origins = self._step_origins(now)
+        if odom:
+            origins += tuple(tuple(odom[axis] if odom.get(axis) is not None else base
+                                   for axis, base in zip(("vx", "vy", "wz"), prior or (0., 0., 0.)))
+                             for prior in origins)
+
+        def clear(twist, onward=None, *, static_map=True, body_points=None):
+            # The requested curvature and the driver's per-axis limited
+            # curvature can differ, even in sign during a reversal.
+            pts = decision.place_body_points if body_points is None else body_points
+            candidates = dict.fromkeys([twist] + [self._limited_step(twist, prior) for prior in origins])
+            return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
+                                               body_points=pts,
+                                               static_map=static_map)
+                       for candidate in candidates)
+
+        live_near_pts = decision.place_body_points
+        if live_near_pts is not None and len(live_near_pts):
+            import numpy as _np
+            _arr = _np.asarray(live_near_pts, dtype=float)
+            if _arr.ndim == 2 and _arr.shape[1] >= 2:
+                _near = (_arr[:, 0] >= -0.8) & (_arr[:, 0] <= 2.2) & (_np.abs(_arr[:, 1]) <= 1.5)
+                live_near_pts = _arr[_near] if _near.any() else _arr[:0]
+
+        def clear_live(twist):
+            # Fast live-sensor-only rear-corner/body-sweep guard (no static-map
+            # veto). Crops to near-field points once per tick to keep 10 Hz fast.
+            if live_near_pts is None or not len(live_near_pts):
+                return True
+            return clear(twist, onward=None, static_map=False, body_points=live_near_pts)
+
+        if need_goal_align:
+            if decision.status == policy_mod.BLIND:
+                decision.values = stop
+                return decision
+            if abs(self._published_twist[0]) > .05 or abs(self._published_twist[1]) > .05:
+                return policy_mod.Decision(stop, policy_mod.ALIGNING, "到达目标点，正在减速准备对齐朝向",
+                                           distance_m=distance, bearing=0.)
+            rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
+            pivot_wz = math.copysign(rate, yaw_diff)
+            pivot_ok = clear_live((0., 0., pivot_wz))
+            if pivot_ok:
+                route.align_s += dt
+                align_twist = [0.] * ACTION_DIM
+                align_twist[5] = pivot_wz
+                return policy_mod.Decision(align_twist, policy_mod.ALIGNING, "到达目标点，正在对齐标点朝向",
+                                           distance_m=distance, bearing=0.)
+            route.align_s += dt
+            if route.align_s >= align_timeout_s:
+                self._state.arrived = True
+                return policy_mod.Decision(stop, policy_mod.ARRIVED, "已到达地图标记地点（终点朝向未完全对齐）",
+                                           distance_m=distance, bearing=0.)
+            return policy_mod.Decision(stop, policy_mod.AVOIDING, "终点朝向对齐受实时障碍限制，等待净空",
+                                       distance_m=distance, bearing=0.)
+
+        onward = route.path[route.index]
+        # Update the 3 m x 3 m rolling local ESDF with live RGB-D (+ optional LiDAR)
+        # points propagated by odometry so narrow-FOV robots retain side obstacles.
+        ovx = float(odom.get("vx") or 0.0) if isinstance(odom, dict) else float(self._published_twist[0])
+        ovy = float(odom.get("vy") or 0.0) if isinstance(odom, dict) else float(self._published_twist[1])
+        owz = float(odom.get("wz") or 0.0) if isinstance(odom, dict) else float(self._published_twist[2])
+        route.local_esdf.update(
+            decision.place_body_points,
+            odom_delta=(ovx * max(0.0, dt), ovy * max(0.0, dt), owz * max(0.0, dt)),
+            now_s=now,
+        )
+        if not decision.publishes:
+            # A missing mount or another local safety veto must brake the
+            # previous packet on this tick too.
+            decision.values = stop
+        else:
+            # Unified MPPI continuous obstacle avoidance over the rolling local ESDF:
+            # engages both during normal forward approach when an obstacle is within
+            # 1.35 m AND when reactive front-braking fired despite side clearance,
+            # replacing abrupt stop-then-turn state flips with smooth curving motion.
+            front_brake_avoidable = (
+                decision.status == policy_mod.AVOIDING
+                and self._state.reactive.front_blocked
+                and not any(decision.values)
+                and distance > 0.45
+                and abs(yaw_err) <= math.radians(85)
+                and decision.place_body_points is not None and len(decision.place_body_points) > 0
+            )
+            if (live_near_pts is not None and len(live_near_pts) > 0
+                    and route.local_esdf.corridor_obstacle_near(
+                        self._config.half_width_m, lookahead_m=1.05,
+                        margin_m=max(0.08, self._config.clearance_margin_m),
+                    )):
+                route.mppi_hold_s = 0.4
+            else:
+                route.mppi_hold_s = max(0.0, route.mppi_hold_s - max(0.0, dt))
+            forward_near_obs = (
+                decision.status == policy_mod.APPROACHING
+                and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
+                and not self._state.reactive.front_blocked
+                and distance > 0.45 and abs(yaw_err) <= math.radians(75)
+                and decision.place_body_points is not None and len(decision.place_body_points) > 0
+                and route.mppi_hold_s > 0.0
+            )
+            if (not on_final_leg and distance > 0.60
+                    and math.radians(25) < abs(yaw_err) < math.radians(110)
+                    and self._published_twist[0] > 0.05
+                    and not self._state.reactive.front_blocked
+                    and decision.place_body_points is not None and len(decision.place_body_points) > 0
+                    and route.local_esdf.turn_side_blocked_ahead_clear(
+                        yaw_err, self._config.half_width_m, max(0.08, self._config.clearance_margin_m)
+                    )
+                    and not route.grid.segment_hits_occupied(
+                        (x, y), (x + 0.85 * math.cos(yaw), y + 0.85 * math.sin(yaw))
+                    )):
+                glide_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.75, 0.35))
+                if glide_vx > 0.0 and clear_live((glide_vx, 0.0, 0.0)):
+                    decision.values = [0.] * ACTION_DIM
+                    decision.values[0] = glide_vx
+                    decision.status = policy_mod.APPROACHING
+                    decision.reason = "实景转角未开：沿走廊直行待路口开启"
+            elif (not on_final_leg
+                    and not self._state.reactive.front_blocked
+                    and decision.status == policy_mod.APPROACHING
+                    and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
+                    and abs(yaw_err) <= math.radians(35)
+                    and live_near_pts is not None and len(live_near_pts) > 0
+                    and (door := route.local_esdf.detect_doorway_center(
+                        yaw_err, self._config.half_width_m,
+                        max(0.08, self._config.clearance_margin_m),
+                    )) is not None):
+                # Dedicated doorway centering mode: align cleanly to the geometric
+                # centerline of a narrow doorway (< 1.30 m) and traverse steadily
+                # without lateral wall-repulsion veering or corridor oscillation.
+                door_x, door_y, _ = door
+                door_yaw = max(-0.25, min(0.25, math.atan2(door_y, max(0.70, door_x))))
+                aligned = abs(door_y) <= 0.12 and abs(door_yaw) <= math.radians(10)
+                door_vx = max(
+                    self._config.floor_vx,
+                    min(self._config.vx_max, 0.24 if aligned else 0.20),
+                )
+                door_wz = (
+                    0.0 if aligned
+                    else max(-0.18, min(0.18, 0.65 * door_yaw))
+                )
+                if 0.0 < abs(door_wz) < self._config.floor_wz_moving:
+                    door_wz = (math.copysign(self._config.floor_wz_moving, door_wz)
+                               if abs(door_wz) >= 0.5 * self._config.floor_wz_moving else 0.0)
+                if clear_live((door_vx, 0.0, door_wz)):
+                    decision.values = [0.] * ACTION_DIM
+                    decision.values[0] = door_vx
+                    decision.values[5] = door_wz
+                    decision.status = policy_mod.APPROACHING
+                    decision.reason = ("过门对准：沿门洞中心线平稳通过"
+                                       if aligned else "过门对准：修正横向偏移对正门洞")
+                    route.mppi_hold_s = 0.0
+            elif forward_near_obs or front_brake_avoidable:
+                mppi_vx_max = (
+                    min(self._config.vx_max, float(decision.values[0]))
+                    if forward_near_obs else self._config.vx_max * 0.55
+                )
+                mppi_cmd = route.local_esdf.mppi_step(
+                    distance, yaw_err,
+                    vx_max=mppi_vx_max,
+                    wz_max=self._config.wz_max,
+                    floor_vx=self._config.floor_vx,
+                    floor_wz_moving=self._config.floor_wz_moving,
+                    radius_m=self._config.half_width_m,
+                    half_length_m=max(self._config.half_width_m, 0.5 * (self._config.reactive_rear_m or 0.0)),
+                    safety_margin_m=max(0.08, self._config.clearance_margin_m),
+                    prev_vx=float(self._published_twist[0]),
+                    prev_wz=float(self._published_twist[2]),
+                )
+                applied_mppi = None
+                if mppi_cmd is not None:
+                    if clear_live((mppi_cmd[0], 0.0, mppi_cmd[1])):
+                        applied_mppi = mppi_cmd
+                    else:
+                        slow_vx = max(self._config.floor_vx, mppi_cmd[0] * 0.6)
+                        if slow_vx > 0.0 and clear_live((slow_vx, 0.0, mppi_cmd[1])):
+                            applied_mppi = (slow_vx, mppi_cmd[1])
+                if applied_mppi is not None:
+                    if front_brake_avoidable:
+                        decision.values = [0.] * ACTION_DIM
+                        decision.status = policy_mod.APPROACHING
+                        decision.reason = "局部 MPPI 平滑绕障"
+                    decision.values[0], decision.values[5] = applied_mppi[0], applied_mppi[1]
+                elif (front_brake_avoidable and not decision.static_reverse_candidate
+                      and self._config.wz_max > 0.):
+                    turn_dir = route.local_esdf.open_turn_sign(
+                        self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
+                        prev_sign=route.escape_turn_sign, goal_yaw_rad=yaw_err,
+                    )
+                    if turn_dir is not None:
+                        wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
+                        if clear_live((0.0, 0.0, wz_esc)):
+                            route.escape_turn_sign = 1 if turn_dir > 0 else -1
+                            decision.values = [0.] * ACTION_DIM
+                            decision.values[5] = wz_esc
+                            decision.status = policy_mod.AVOIDING
+                            decision.reason = "前向受阻：朝实时开阔侧转向脱困"
+            elif (decision.status == policy_mod.AVOIDING
+                  and self._state.reactive.front_blocked
+                  and not any(decision.values)
+                  and distance > 0.45
+                  and abs(yaw_err) > math.radians(85)
+                  and not decision.static_reverse_candidate
+                  and self._config.wz_max > 0.
+                  and decision.place_body_points is not None and len(decision.place_body_points) > 0):
+                turn_dir = route.local_esdf.open_turn_sign(
+                    self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
+                    prev_sign=route.escape_turn_sign, goal_yaw_rad=yaw_err,
+                )
+                if turn_dir is not None:
+                    wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
+                    if clear_live((0.0, 0.0, wz_esc)):
+                        route.escape_turn_sign = 1 if turn_dir > 0 else -1
+                        decision.values = [0.] * ACTION_DIM
+                        decision.values[5] = wz_esc
+                        decision.status = policy_mod.AVOIDING
+                        decision.reason = "前向受阻：朝实时开阔侧转向脱困"
+            if decision.values and decision.values[0] > 0.0:
+                route.escape_turn_sign = 0
+        if decision.publishes and any(decision.values):
+            vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
+            # Asymmetric cruise slew-rate smoother: never delay emergency braking
+            # (vx <= 0), but smooth continuous forward speed and yaw transitions
+            # across reactive/MPPI/doorway handoffs to eliminate step jerks.
+            prev_vx = float(self._published_twist[0])
+            prev_wz = float(self._published_twist[2])
+            if (vx > 0.05 and prev_vx > 0.05
+                    and not self._state.reactive.front_blocked
+                    and decision.place_body_points is not None
+                    and len(decision.place_body_points) > 0):
+                max_dvx_up = max(0.06, 0.60 * max(0.0, dt))
+                max_dvx_dn = max(0.08, 0.80 * max(0.0, dt))
+                if vx - prev_vx > max_dvx_up:
+                    cand_vx = prev_vx + max_dvx_up
+                    if clear_live((cand_vx, vy, wz)):
+                        vx = cand_vx
+                        decision.values[0] = vx
+                elif prev_vx - vx > max_dvx_dn:
+                    cand_vx = max(self._config.floor_vx, prev_vx - max_dvx_dn)
+                    if clear_live((cand_vx, vy, wz)):
+                        vx = cand_vx
+                        decision.values[0] = vx
+                max_dwz = max(0.18, 1.8 * max(0.0, dt))
+                if abs(wz - prev_wz) > max_dwz:
+                    cand_wz = prev_wz + math.copysign(max_dwz, wz - prev_wz)
+                    if clear_live((vx, vy, cand_wz)):
+                        wz = cand_wz
+                        decision.values[5] = wz
+            # Heading hysteresis for high-deadband robots: prevent small yaw errors
+            # from being silently zeroed out, and prevent chattering around 0 deg.
+            # Live RGB-D (+ optional LiDAR) inside policy_mod.decide_command governs
+            # real-time collision safety; do not veto open real-world motion on stale
+            # static-map cells here.
+            if vx > 0. and wz == 0. and self._config.floor_wz_moving > 0.:
+                enter_rad = math.radians(10)
+                exit_rad = math.radians(5)
+                if abs(yaw_err) >= enter_rad or (route.turn_sign != 0 and abs(yaw_err) >= exit_rad
+                                                 and (yaw_err > 0) == (route.turn_sign > 0)):
+                    wz_boost = math.copysign(self._config.floor_wz_moving, yaw_err)
+                    if clear_live((vx, vy, wz_boost)):
+                        wz = wz_boost
+                        decision.values[5] = wz_boost
+                        route.turn_sign = 1 if wz_boost > 0 else -1
+                elif abs(yaw_err) < exit_rad:
+                    route.turn_sign = 0
+            elif wz != 0.:
+                route.turn_sign = 1 if wz > 0 else -1
+            if not clear_live((vx, vy, wz)):
+                if (vx == 0. and wz == 0. and vy != 0.
+                        and decision.checked_alt_vy
+                        and clear_live((0., decision.checked_alt_vy, 0.))):
+                    alt_twist = [0.] * ACTION_DIM
+                    alt_twist[1] = decision.checked_alt_vy
+                    decision = policy_mod.Decision(
+                        alt_twist, policy_mod.AVOIDING, "反应式避障：侧移绕障",
+                        distance_m=decision.distance_m, bearing=decision.bearing,
+                        place_body_points=decision.place_body_points,
+                    )
+                else:
+                    pivot = decision.checked_pivot_wz
+                    found_forward = False
+                    if vx > 0.:
+                        candidates = []
+                        if wz and not vy:
+                            candidates.append((vx, 0., 0.))
+                        if wz:
+                            candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25)])
+                        candidates.extend([(vx * scale, vy * scale, wz * scale) for scale in (.75, .6, .35)])
+                        if wz:
+                            candidates.append((vx * .6, vy * .6, wz * .25))
+                        fvx = self._config.floor_vx
+                        if fvx > 0. and vx > fvx:
+                            ratio = fvx / vx
+                            candidates.append((fvx, vy * ratio, wz * ratio))
+                            if wz:
+                                candidates.append((fvx, vy * ratio, wz * .25))
+                            if not vy:
+                                candidates.append((fvx, 0., 0.))
+                        elif wz and not vy:
+                            candidates.append((vx * .5, 0., 0.))
+                        seen = set()
+                        for svx, svy, swz in candidates:
+                            if (svx, svy, swz) in seen:
+                                continue
+                            seen.add((svx, svy, swz))
+                            if (svx < self._config.floor_vx
+                                    or (svy and abs(svy) < self._config.floor_vy)
+                                    or (swz and abs(swz) < self._config.floor_wz_moving)):
+                                continue
+                            if clear_live((svx, svy, swz)):
+                                stop[0], stop[1], stop[5] = svx, svy, swz
+                                found_forward = True
+                                break
+                    if not found_forward and pivot and clear_live((0., 0., pivot)):
+                        stop[5] = pivot
+                    elif (not found_forward and vx == 0. and wz != 0.
+                          and not self._state.reactive.front_blocked
+                          and self._config.vx_max > 0.):
+                        # In-place pivot blocked by a side/rear wall: if forward space is clear,
+                        # pull forward first to gain rotational clearance instead of stalling.
+                        pull_vx = max(self._config.floor_vx, min(0.25, self._config.vx_max * 0.55))
+                        pull_wz = max(self._config.floor_wz_moving, min(0.25, self._config.wz_max * 0.4))
+                        pull_candidates = [(pull_vx, 0., 0.), (max(self._config.floor_vx, pull_vx * 0.65), 0., 0.)]
+                        if pull_wz > 0. and pull_wz <= self._config.wz_max:
+                            pull_candidates.extend([
+                                (max(self._config.floor_vx, pull_vx * 0.75), 0., math.copysign(pull_wz, wz)),
+                                (max(self._config.floor_vx, pull_vx * 0.75), 0., -math.copysign(pull_wz, wz)),
+                            ])
+                        for pvx, pvy, pwz in pull_candidates:
+                            if pvx >= self._config.floor_vx and clear_live((pvx, pvy, pwz)):
+                                stop[0], stop[1], stop[5] = pvx, pvy, pwz
+                                found_forward = True
+                                break
+                    reason_text = ("贴墙避障：先向前拉出转向净空"
+                                   if (found_forward and vx == 0. and wz != 0.)
+                                   else "近场实时障碍限制车身扫掠")
+                    decision = policy_mod.Decision(
+                        stop, policy_mod.AVOIDING, reason_text,
+                        distance_m=decision.distance_m, bearing=decision.bearing,
+                        place_body_points=decision.place_body_points,
+                        static_reverse_candidate=decision.static_reverse_candidate,
+                    )
+        if decision.values and abs(decision.values[1]) > 1e-6:
+            self._state.reverse_stuck_s = 0.0
+        # Wall-hugging pivot deadlock escape: when in-place rotation is blocked
+        # by a wall beside/behind the chassis (`not front_blocked`, `cmd == (0,0)`),
+        # pull straight forward slightly to open pivot clearance before resuming turn.
+        if (decision.status == policy_mod.AVOIDING
+                and (not decision.values or not any(decision.values))
+                and not self._state.reactive.front_blocked
+                and not on_final_leg
+                and "原地转向净空不足" in (decision.reason or "")):
+            pull_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.6, 0.18))
+            if pull_vx > 0.0 and clear_live((pull_vx, 0.0, 0.0)):
+                pull_cmd = [0.] * ACTION_DIM
+                pull_cmd[0] = pull_vx
+                decision = policy_mod.Decision(
+                    pull_cmd, policy_mod.AVOIDING, "贴墙避障：先向前拉出转向净空",
+                    distance_m=decision.distance_m, bearing=decision.bearing,
+                    place_body_points=decision.place_body_points,
+                )
+        # Static-map-guarded bounded short reverse escape for place_route
+        # without LiDAR when trapped in front+pivot deadlock with no lateral
+        # escape: requires both rear blind-zone memory clear (checked in
+        # policy.py) and static NavigationMap + place_body_points clear().
+        if (decision.status == policy_mod.AVOIDING
+                and (not decision.values or not any(decision.values))
+                and decision.static_reverse_candidate
+                and (self._state.reverse_cooldown_s <= 0.0 or self._state.reverse_escaping)):
+            rev_speed = max(self._config.reverse_escape_speed, self._config.floor_vx)
+            rev_vx = max(self._config.vx_min, -rev_speed)
+            has_live_lidar = bool(depth and depth.get("lidar_verified_mount"))
+            max_static_rev_m = (
+                self._config.reverse_escape_max_m
+                if has_live_lidar
+                else min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)
+            )
+            rev_clear = (clear_live((rev_vx, 0., 0.)) if has_live_lidar
+                         else clear((rev_vx, 0., 0.), onward))
+            if (abs(rev_vx) >= self._config.floor_vx - 1e-6 and rev_clear):
+                self._state.reverse_stuck_s += max(0.0, dt)
+                if ((self._state.reverse_stuck_s >= self._config.reverse_escape_wait_s
+                     or self._state.reverse_escaping)
+                        and self._state.reverse_escape_m < max_static_rev_m):
+                    self._state.reverse_escaping = True
+                    odom_vx = odom.get("vx") if isinstance(odom, dict) else None
+                    meas_rev = (abs(min(0.0, float(odom_vx)))
+                                if isinstance(odom_vx, (int, float)) and math.isfinite(odom_vx)
+                                else 0.0)
+                    step_m = max(meas_rev, abs(rev_vx) * 0.5) * max(0.0, dt)
+                    self._state.reverse_escape_m += step_m
+                    rev_twist = [0.] * ACTION_DIM
+                    rev_twist[0] = rev_vx
+                    decision = policy_mod.Decision(
+                        rev_twist, policy_mod.AVOIDING, "反应式避障：地图护航短距后退脱困",
+                        distance_m=decision.distance_m, bearing=decision.bearing,
+                        place_body_points=decision.place_body_points,
+                    )
+        # Final-step deadband unsticking when already close (<= 0.45 m) to the goal.
+        if (on_final_leg and distance <= .45 and not at_goal
+                and decision.status not in (policy_mod.ARRIVED, policy_mod.BLIND, policy_mod.FAILED)
+                and (not self._depth_mount_required or decision.place_body_points is not None)):
+            if not decision.values or not any(decision.values):
+                fvx = self._config.floor_vx
+                if (fvx > 0. and not self._state.reactive.front_blocked
+                        and abs(yaw_err) <= math.radians(25)
+                        and clear_live((fvx, 0., 0.))):
+                    creep = [0.] * ACTION_DIM
+                    creep[0] = fvx
+                    decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",
+                                                   distance_m=distance, bearing=decision.bearing)
+        en_route = (
+            not at_goal
+            and not was_recovering
+            and not route.recovery
+            and decision.status not in (policy_mod.BLIND, policy_mod.ARRIVED, policy_mod.FAILED)
+            and goal_dist > max(0.85, self._config.obstacle_stop_m + 0.25)
+        )
+        if not en_route:
+            route.route_block_s = 0.0
+            route.route_block_anchor = None
+        else:
+            if (route.route_block_anchor is None
+                    or math.hypot(x - route.route_block_anchor[0], y - route.route_block_anchor[1]) >= 0.35):
+                route.route_block_anchor = (x, y)
+                route.route_block_s = 0.0
+            turning_in_place = (
+                not self._state.reactive.front_blocked
+                and decision.values is not None
+                and abs(decision.values[5]) >= max(0.05, self._config.floor_wz)
+                and (decision.status == policy_mod.ALIGNING or abs(yaw_err) > math.radians(45))
+            )
+            blocked_tick = (
+                not turning_in_place
+                and (
+                    decision.status == policy_mod.AVOIDING
+                    or self._state.reactive.front_blocked
+                    or not decision.values
+                    or decision.values[0] <= 0.02
+                )
+            )
+            if blocked_tick:
+                route.route_block_s += max(0.0, dt)
+                if route.route_block_s >= 5.5 and route.blocked_replans < 5 and not route.replanning:
+                    stamp_dist = 0.75
+                    pts = decision.place_body_points
+                    if pts is not None and len(pts) > 0:
+                        import numpy as np
+                        arr = np.asarray(pts, dtype=float)
+                        if arr.ndim == 2 and arr.shape[1] >= 2:
+                            fx = arr[:, 0]
+                            fy = arr[:, 1]
+                            corridor = (
+                                np.isfinite(fx) & np.isfinite(fy)
+                                & (fx >= 0.15) & (fx <= 1.35)
+                                & (np.abs(fy) <= self._config.half_width_m + 0.15)
+                            )
+                            if corridor.any():
+                                cfx = fx[corridor]
+                                near_front = cfx <= float(np.min(cfx)) + 0.30
+                                stamp_dist = max(0.45, min(1.05, float(np.median(cfx[near_front]))))
+                    if distance > 1e-3:
+                        ux, uy = dx / distance, dy / distance
+                    else:
+                        ux, uy = math.cos(yaw), math.sin(yaw)
+                    bx = x + stamp_dist * ux
+                    by = y + stamp_dist * uy
+                    zone_radius = max(
+                        0.42,
+                        self._config.half_width_m + max(0.08, self._config.clearance_margin_m),
+                    )
+                    duplicate = any(
+                        math.hypot(bx - zx, by - zy) < max(0.45, zone_radius)
+                        for zx, zy, _ in route.blocked_zones
+                    )
+                    if not duplicate:
+                        route.blocked_zones.append((bx, by, zone_radius))
+                        if len(route.blocked_zones) > 12:
+                            route.blocked_zones.pop(0)
+                    route.blocked_replans += 1
+                    route.route_block_s = 0.0
+                    route.route_block_anchor = None
+                    log.info(
+                        "navi: passage blocked for >=5.5s near (%.2f, %.2f) (r=%.2fm); "
+                        "stamping blocked zone #%d and replanning alternate route",
+                        bx, by, zone_radius, len(route.blocked_zones),
+                    )
+                    route.replanning = True
+                    route.recovery = "planning"
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
+                    return wait_for_route("前方通道受阻，正在重新规划绕行路线")
+            else:
+                route.route_block_s = max(0.0, route.route_block_s - max(0.0, dt))
+        if not at_goal:
+            if goal_dist > near_goal_zone_m + .15:
+                route.near_goal_best_m = None
+                route.near_goal_stall_s = 0.
+            elif (goal_dist <= near_goal_zone_m
+                  and not was_recovering and not route.recovery
+                  and decision.status not in (policy_mod.BLIND, policy_mod.ARRIVED, policy_mod.FAILED)
+                  and self._place_motion_fresh(depth, int(now * 1000))):
+                if route.near_goal_best_m is None or goal_dist < route.near_goal_best_m - .08:
+                    route.near_goal_best_m = goal_dist
+                    route.near_goal_stall_s = 0.
+                else:
+                    route.near_goal_stall_s += dt
+                    # Estimated (pending real-robot calibration): 10 s stall limit inside
+                    # the near-goal zone before failing as goal occupied.
+                    if route.near_goal_stall_s >= 10.0:
+                        self._state.failed_reason = "目标点附近被障碍物占据，无法继续接近"
+                        return policy_mod.Decision([0.] * ACTION_DIM, policy_mod.FAILED,
+                                                   self._state.failed_reason,
+                                                   distance_m=goal_dist, bearing=0.)
+        return decision
+
+    def _cancel_acp(self, reason):
+        action_id, self._acp_action_id = self._acp_action_id, ""
+        if action_id:
+            result = {"status": "cancelled", "reason": reason, "target": self._state.target}
+            threading.Thread(target=self._post_acp, args=(action_id, "failed", result),
+                             daemon=True, name="navi_acp").start()
+
+    def _brake_place(self, reason):
+        if self._publisher is not None and (any(self._published_twist) or self._state.pending_stop):
+            brake = policy_mod.Decision([0.] * ACTION_DIM, policy_mod.IDLE, reason)
+            self._next_command(self._publisher, override=brake)
+        return self._state.pending_stop
 
     def _rotate_to(self, args: dict):
         target = (args.get("target") or "").strip()
@@ -1044,6 +2174,7 @@ class NaviPlugin:
                 result = {"status": "cancelled", "reason": "切换至旋转跟随目标", "target": old_target}
                 threading.Thread(target=self._post_acp, args=(old_action_id, "failed", result),
                                  daemon=True, name="navi_acp").start()
+            self._place_route = None
             self._state = policy_mod.State(
                 target=target,
                 mode="rotate",
@@ -1104,13 +2235,12 @@ class NaviPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
-            action_id, self._acp_action_id = self._acp_action_id, ""
-            target = self._state.target
-            self._state = policy_mod.State()
-            if action_id:
-                result = {"status": "cancelled", "reason": "用户停止导航", "target": target}
-                threading.Thread(target=self._post_acp, args=(action_id, "failed", result),
-                                 daemon=True, name="navi_acp").start()
+            pending = self._state.pending_stop
+            if self._place_route:
+                pending = self._brake_place("用户停止导航")
+            self._cancel_acp("用户停止导航")
+            self._place_route = None
+            self._state = policy_mod.State(pending_stop=pending)
         return {"state": "running", "message": "已停止导航，卡片仍在运行"}
 
     def _halt(self, halted: bool):
@@ -1122,12 +2252,16 @@ class NaviPlugin:
             self._state.adaptive_fwd_scale = 1.0
             if self._paused and not halted:
                 self._last_tick = time.time()
+            if halted and self._place_route:
+                self._brake_place("暂停地点导航")
             self._paused = bool(halted)
         return {"state": "paused" if halted else "running",
                 "target": self._state.target}
 
     def _stop(self, *, cancel_start=True):
         with self._lock:
+            if self._stopping:
+                return {"state": "stopping"}
             if self._starting and cancel_start:
                 self._start_cancelled = True
                 # The start owner will unwind once it has finished binding.
@@ -1138,13 +2272,32 @@ class NaviPlugin:
             self._stopping = True
             self._paused = False
             self._view_stop.set()
-            node, self._node = self._node, None
-            self._timer = None
-            self._publisher = None
-            self._head_publisher = None
-            self._view_publisher = None
+            pending = None
+            if self._place_route or self._state.pending_stop:
+                pending = self._brake_place("停止卡片")
+            if self._place_route:
+                self._cancel_acp("停止卡片")
+                self._place_route = None
+            # Retry only within the remaining lifetime of the last movement.
+            # A failed brake must never give that packet a fresh TTL.
+            deadline = time.monotonic() + max(0., self._published_until_s - time.time())
 
         try:
+            while pending is not None and any(self._published_twist):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.:
+                    break
+                time.sleep(min(1. / self._rate_hz, remaining))
+                if time.monotonic() < deadline:
+                    with self._lock:
+                        pending = self._brake_place("停止卡片")
+            with self._lock:
+                node, self._node = self._node, None
+                self._timer = None
+                self._publisher = None
+                self._head_publisher = None
+                self._view_publisher = None
+                self._cached_nav_map = None
             if node is not None and self._executor is not None:
                 try:
                     self._executor.remove_node(node)
@@ -1169,6 +2322,13 @@ class NaviPlugin:
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
         self._view_queue = None
+        self._depth_decode_stop.set()
+        self._depth_decode_event.set()
+        dthread, self._depth_decode_thread = self._depth_decode_thread, None
+        if dthread is not None and dthread.is_alive():
+            dthread.join(timeout=2.0)
+        with self._obs_lock:
+            self._depth_pending = None
 
     def _config_action(self, args: dict):
         changed = {}
@@ -1244,7 +2404,8 @@ class NaviPlugin:
         with self._lock:
             decision = self._last_decision
             return {
-                "state": ("running" if self._running and not self._paused else
+                "state": ("stopping" if self._stopping else
+                          "running" if self._running and not self._paused else
                           "paused" if self._running else "idle"),
                 "topic": self._topic,
                 # **agent-core registers monitored topics from here, not from
@@ -1280,6 +2441,12 @@ class NaviPlugin:
                 "target": self._state.target,
                 "mode": self._state.mode if self._state.target else None,
                 "controller": "reactive" if self._running else None,
+                "place_route": ({"tag_name": self._state.target,
+                                 "map_id": self._place_route.grid.map_id,
+                                 "revision": self._place_route.grid.revision,
+                                 "waypoint_index": self._place_route.index,
+                                 "waypoints": len(self._place_route.path)}
+                                if self._place_route else None),
                 "rate_hz": self._rate_hz,
                 "config": {**{key: getattr(self._config, key)
                               for key in _TUNING_FIELDS},
@@ -1409,7 +2576,7 @@ class NaviPlugin:
         if self._depth_vendor.get("reprojection_verified") is False or self._depth_vendor.get("calibration_warning"):
             warning = self._depth_vendor.get("calibration_warning")
             out.append(str(warning) if warning else "深度相机重投影标定未验证（reprojection_verified=false），测距与避障精度可能受限")
-        if not all(self._objects_frame):
+        if self._binding.get("objects") and not all(self._objects_frame):
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
             # "percentile over the whole target" to "one small patch at its
@@ -1449,6 +2616,8 @@ class NaviPlugin:
         ("/camera/depth", "depth_map"),
         ("/depth", "depth_map"),
 
+        ("/pointcloud_slam/navigation_map", "navigation_map"),
+        ("/pointcloud_slam/map_pose", "map_pose"),
         ("/objects", "objects"),
         ("/state/odom", "odom"),
         ("/state/laser_scan/points", "lidar"),
@@ -1508,14 +2677,15 @@ class NaviPlugin:
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
         """
         bound = {"objects": "", "depth_map": "", "depth_summary": "", "odom": "",
-                 "image": "", "lidar": ""}
+                 "image": "", "navigation_map": "", "map_pose": "", "lidar": ""}
         unknown = []
 
         for topic in topics:
-            role = self._role_of(topic)
+            fmt = (self._declared_format(input_bindings, topic)
+                   or self._declared_format(declarations, topic))
+            role = {"data/navigation-map": "navigation_map", "state/map-pose": "map_pose",
+                    "image/depth-zlib": "depth_map"}.get(fmt) or self._role_of(topic)
             if not role:
-                fmt = (self._declared_format(input_bindings, topic)
-                       or self._declared_format(declarations, topic))
                 # Older canvases only send topic names. VOP's /objects
                 # output names its camera even before DDS discovers it.
                 if fmt == "image/jpeg" or (
@@ -1544,8 +2714,8 @@ class NaviPlugin:
             or (not self._descriptor and bool(self._head_descriptor))
         )
         missing = []
-        if not bound["objects"]:
-            missing.append("vop 的检测结果")
+        if not bound["objects"] and not (bound["navigation_map"] and bound["depth_map"]):
+            missing.append("vop 的检测结果，或地点导航所需的地图与完整深度图")
         if not rotation_only and not bound["depth_map"] and not bound["depth_summary"]:
             missing.append("深度（深度图或深度摘要，至少一路）")
         if missing:
@@ -1681,6 +2851,18 @@ class NaviPlugin:
                     lambda message, r=role: self._on_string(r, message, node=node), qos,
                     **_cb_kwargs(obs_group),
                 )
+        for role in ("map_pose", "navigation_map"):
+            if bound[role]:
+                from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+                durability = (DurabilityPolicy.TRANSIENT_LOCAL if role == "navigation_map"
+                              else DurabilityPolicy.VOLATILE)
+                depth = 8 if role == "navigation_map" else 1
+                profile = QoSProfile(depth=depth, reliability=ReliabilityPolicy.RELIABLE,
+                                     durability=durability, history=HistoryPolicy.KEEP_LAST)
+                node.create_subscription(String, bound[role],
+                                         lambda msg, r=role: self._on_map_input(r, msg, node), profile,
+                                         **_cb_kwargs(obs_group))
         if bound["lidar"]:
             lidar_topic = bound["lidar"]
             if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):
@@ -1919,6 +3101,8 @@ class NaviPlugin:
         if frame is not None and mount is not None and (
                 self._paired_depth is None or self._paired_depth[0] < source_ns):
             self._paired_depth = source_ns, *frame, mount
+            if isinstance(frame[0], (bytes, bytearray)):
+                self._depth_decode_event.set()
             return frame[1]  # First local receipt of this depth frame.
         return None
 
@@ -2025,8 +3209,68 @@ class NaviPlugin:
                         _, rec_ms, fid = self._depth_frames[paired_ns]
                         self._depth_frames[paired_ns] = (decoded, rec_ms, fid)
 
+    def _depth_decode_worker(self):
+        """Decode compressed depth frames off the 10 Hz `_tick()` timer thread."""
+        while not self._depth_decode_stop.is_set():
+            self._depth_decode_event.wait(timeout=0.5)
+            self._depth_decode_event.clear()
+            if self._depth_decode_stop.is_set():
+                break
+            with self._obs_lock:
+                pending = self._depth_pending
+                self._depth_pending = None
+                paired = self._paired_depth
+                paired_raw = (paired[1] if paired is not None
+                              and isinstance(paired[1], (bytes, bytearray)) else None)
+                paired_ns = paired[0] if paired_raw is not None else None
+            if pending is not None:
+                data, received_ms, source_ms, source_ns, capture_ms, frame_id, node = pending
+                try:
+                    decoded = depth_mod.decode(data)
+                    bands = depth_mod.nearest_by_band(decoded)
+                except depth_mod.DepthError as error:
+                    with self._lock:
+                        self._last_error = f"深度图解码失败：{error}"
+                else:
+                    with self._obs_lock:
+                        if node is None or node is self._node:
+                            if not (source_ms is not None and self._depth_source_ms is not None
+                                    and source_ms < self._depth_source_ms):
+                                self._depth_map = decoded
+                                self._view_depth_map = decoded
+                                self._depth_bands = bands
+                                self._depth_raw = None
+                                self._depth_ms = received_ms
+                                self._depth_source_ms = source_ms
+                                self._depth_source_ns = source_ns
+                                self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+                                self._depth_frame_id = frame_id
+                            if source_ns is not None and source_ns in self._depth_frames and self._depth_frames[source_ns][0] is data:
+                                _, rec_ms, fid = self._depth_frames[source_ns]
+                                self._depth_frames[source_ns] = (decoded, rec_ms, fid)
+                            if self._paired_depth is not None and self._paired_depth[1] is data:
+                                p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                                self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                                if paired_raw is data:
+                                    paired_raw = None
+            if paired_raw is not None:
+                try:
+                    decoded_p = depth_mod.decode(paired_raw)
+                except depth_mod.DepthError:
+                    with self._obs_lock:
+                        if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                            self._paired_depth = None
+                else:
+                    with self._obs_lock:
+                        if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                            p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                            self._paired_depth = (p_ns, decoded_p, p_rec, p_fid, p_mount)
+                        if paired_ns is not None and paired_ns in self._depth_frames and self._depth_frames[paired_ns][0] is paired_raw:
+                            _, rec_ms, fid = self._depth_frames[paired_ns]
+                            self._depth_frames[paired_ns] = (decoded_p, rec_ms, fid)
+
     def _on_depth_map(self, message, *, node=None):
-        """Store compressed depth bytes in the ROS callback; decode lazily on tick."""
+        """Store compressed depth bytes in the ROS callback; decode asynchronously when worker is live."""
         received_ms = int(time.time() * 1000)
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
@@ -2040,6 +3284,28 @@ class NaviPlugin:
             capture_ms = ns / 1e6
             if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
                 source_ms, source_ns = ns // 10**6, ns
+        frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+        worker = self._depth_decode_thread
+        if worker is not None and worker.is_alive():
+            paired_received = None
+            with self._obs_lock:
+                if node is not None and node is not self._node:
+                    return
+                if (source_ms is not None and self._depth_source_ms is not None
+                        and source_ms <= self._depth_source_ms):
+                    return
+                self._depth_pending = (data, received_ms, source_ms, source_ns, capture_ms, frame_id, node)
+                # Always register every depth frame for body_mount timestamp pairing
+                # so skipped intermediate frames never starve _paired_depth freshness.
+                if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                    self._depth_frames[source_ns] = (data, received_ms, frame_id)
+                    if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                        self._depth_frames.pop(next(iter(self._depth_frames)))
+                    paired_received = self._pair_depth(source_ns)
+            self._depth_decode_event.set()
+            if paired_received is not None:
+                self._resume_on_depth_pair(paired_received)
+            return
         with self._obs_lock:
             if node is not None and node is not self._node:
                 return
@@ -2053,7 +3319,7 @@ class NaviPlugin:
             self._depth_source_ms = source_ms
             self._depth_source_ns = source_ns
             self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
-            self._depth_frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+            self._depth_frame_id = frame_id
             if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
                 self._depth_frames[source_ns] = (data, received_ms, self._depth_frame_id)
                 if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
@@ -2073,6 +3339,12 @@ class NaviPlugin:
             self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
         self._head_publisher = node.create_publisher(String, self._head_topic, 10)
+        self._depth_decode_stop = threading.Event()
+        self._depth_decode_event.clear()
+        self._depth_decode_thread = threading.Thread(
+            target=self._depth_decode_worker, daemon=True, name="navi_depth_decode",
+        )
+        self._depth_decode_thread.start()
         if self._view_hz > 0:
             self._view_failed = False
             self._view_publisher = node.create_publisher(
@@ -2099,6 +3371,11 @@ class NaviPlugin:
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
+    def _fresh_odom(self, now_ms):
+        with self._obs_lock:
+            max_age = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
+            return self._odom if 0 <= now_ms - self._odom_ms <= max_age else None
+
     def observation(self):
         """The three inputs, with anything stale replaced by None.
 
@@ -2117,13 +3394,14 @@ class NaviPlugin:
                 feedback_age = self._odom_max_age_ms
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
                 depth_age = self._config.max_depth_age_ms or max_age
-                registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
+                registered_age = max(depth_age, 1050) if self._config.max_depth_age_ms is None else depth_age
                 fresh_verified_lidar = (
                     self._lidar_points is not None
                     and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms
                     and bool(self._lidar_meta.get("verified_mount"))
                 )
-                bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
+                bridge_age = max(registered_age, 1500) if fresh_verified_lidar else registered_age
+                lidar_only_bridge_age = max(bridge_age, 5000) if fresh_verified_lidar else bridge_age
                 fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
                                and now - self._depth_ms <= bridge_age)
                 depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
@@ -2141,9 +3419,10 @@ class NaviPlugin:
                         # Uncompensated depth and head-mounted RGB-D (body_mount)
                         # must satisfy total capture-to-now age <= registered_age
                         # so outgoing commands stay below downstream staleness gates.
-                        # When fresh verified 360-deg LiDAR is online, bridge brief
-                        # depth drops up to 1000 ms at reduced speed instead of
-                        # triggering an abrupt BLIND brake.
+                        # Estimated (pending real-robot calibration): when fresh verified
+                        # 360-deg LiDAR is online, bridge brief depth drops up to 1000 ms
+                        # while flagging depth_stale_lidar_guard so policy caps speed
+                        # instead of triggering an abrupt BLIND brake.
                         host_aged = self._depth_header_host_time and (delta is None or self._depth_mount_required)
                         stale_beyond_normal = ((now - self._depth_ms > depth_age and delta is None)
                                                or (host_aged and now - stamp > registered_age))
@@ -2170,7 +3449,7 @@ class NaviPlugin:
                                 paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
                                 paired_ms = paired_ns // 10**6
                                 if (not isinstance(paired_map, (bytes, bytearray))
-                                        and now - paired_received <= registered_age
+                                        and now - paired_received <= bridge_age
                                         and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS):
                                     p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
                                     if p_delta is not None:
@@ -2203,6 +3482,12 @@ class NaviPlugin:
                         )
                     depth["lidar_verified_mount"] = bool(
                         self._lidar_meta.get("verified_mount"))
+                    if (depth.get("map") is None and not depth.get("bands")
+                            and fresh_verified_lidar
+                            and self._depth_ms > 0
+                            and 0 <= now - self._depth_ms <= lidar_only_bridge_age):
+                        depth["depth_stale_lidar_guard"] = True
+                        depth["age_ms"] = now - self._depth_ms
                 return objects, depth, odom
         return None, None, None
 
@@ -2215,7 +3500,7 @@ class NaviPlugin:
         with self._lock:
             return self._next_command()
 
-    def _next_command(self, publisher=None):
+    def _next_command(self, publisher=None, *, override=None):
         now = time.time()
         dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
         self._last_tick = now
@@ -2228,22 +3513,49 @@ class NaviPlugin:
                 inactive_s = min(max(0., dt), max(0., now - self._published_until_s))
             fraction = 1. - inactive_s / dt if dt > 0. else 0.
             self._state.commanded = tuple(v * fraction for v in self._published_twist)
-        objects, depth, odom = self.observation()
-        decide = policy_mod.decide_command if live else policy_mod.step
-        if (self._state.rotate_deadline is not None
-                and time.monotonic() >= self._state.rotate_deadline
-                and not self._state.failed_reason and not self._state.arrived):
-            self._state.failed_reason = "单次对准超时"
-            decision = policy_mod.Decision([0.0] * ACTION_DIM, policy_mod.FAILED, self._state.failed_reason)
+        prev_near_goal = None
+        if override is not None:
+            # An explicit brake must work even when the sensor path has failed.
+            objects, depth, odom = [], None, None
+            decision = override
         else:
-            decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
-                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
-        if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
-            decision = self._state.pending_stop
+            objects, depth, odom = self.observation()
+            if self._place_route:
+                prev_near_goal = (self._place_route.near_goal_best_m,
+                                  self._place_route.near_goal_stall_s)
+                decision = self._place_decision(depth, odom, now, dt)
+                if not live:
+                    decision = policy_mod.account_command(decision, self._state, self._config,
+                                                          0. if self._place_route.recovery else dt)
+            elif (self._state.rotate_deadline is not None
+                    and time.monotonic() >= self._state.rotate_deadline
+                    and not self._state.failed_reason and not self._state.arrived):
+                self._state.failed_reason = "单次对准超时"
+                decision = policy_mod.Decision([0.0] * ACTION_DIM, policy_mod.FAILED, self._state.failed_reason)
+            else:
+                decide = policy_mod.decide_command if live else policy_mod.step
+                decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
+                                  state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
+        pending = self._state.pending_stop
+        if (live and pending is not None and override is None and decision.status != policy_mod.ARRIVED
+                and (not self._place_route or decision.publishes and any(decision.values))):
+            if self._place_route and pending.status == policy_mod.ARRIVED:
+                decision = policy_mod.Decision([0.] * ACTION_DIM, policy_mod.BLIND, "重新确认到达地点")
+            else:
+                decision = pending
         message = None
         if decision.publishes:
             try:
-                message = self._message_for(decision, depth, time.time())
+                pre_status = decision.status
+                message = self._message_for(decision, depth, now if self._place_route else time.time())
+                if (self._place_route and prev_near_goal is not None
+                        and pre_status != policy_mod.BLIND
+                        and decision.status == policy_mod.BLIND
+                        and not self._place_route.recovery):
+                    # Freshness-guard brake waiting for fresh map_pose/depth:
+                    # do not charge near_goal_stall_s on this tick.
+                    (self._place_route.near_goal_best_m,
+                     self._place_route.near_goal_stall_s) = prev_near_goal
                 if publisher is not None:
                     from std_msgs.msg import String
                     payload = String()
@@ -2272,9 +3584,19 @@ class NaviPlugin:
                 if live:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
-                    self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
+                    sent_at = message["stamp_ms"] / 1000. if self._place_route is not None else now
+                    self._limited_twists, self._uncertain_step = self._limiter_transition(
+                        self._published_twist, sent_at, message["ttl_ms"])
+                    # A shorter delivery TTL vetoes a late packet at the sink.
+                    # An already-applied twist can keep moving until braked.
+                    self._published_until_s = (message["stamp_ms"] + self._ttl_ms) / 1000.
                     self._state.pending_stop = None
                     self._state.arrived = decision.status == policy_mod.ARRIVED
+        if override is not None and self._place_route:
+            # An immediate brake splits the timer interval. Account for the
+            # motion preceding it after the zero packet has been attempted.
+            policy_mod.advance_avoidance(self._fresh_odom(int(now * 1000)), self._state,
+                                         self._config, dt, place=True)
         rotating = self._state.mode == "rotate"
         if rotating:
             head_ok = self._step_head(decision=decision, detections=objects, depth=depth,
@@ -2286,12 +3608,18 @@ class NaviPlugin:
                 decision = replace(decision, status="publish_failed", head_values=None,
                                    reason="头部指令发布失败")
         if live:
-            decision = policy_mod.account_command(decision, self._state, self._config,
-                                                  dt if message is not None else inactive_s)
+            # Waiting for map localization is recoverable on the same place action.
+            elapsed = dt if message is not None else inactive_s
+            if self._place_route and self._place_route.recovery:
+                elapsed = 0.
+            decision = policy_mod.account_command(decision, self._state, self._config, elapsed)
             if message is None and time.time() < self._published_until_s:
                 self._state.commanded = self._published_twist
             if decision.status == policy_mod.FAILED:
-                self._state.pending_stop = None
+                if self._place_route and message is None and self._state.pending_stop:
+                    decision = replace(decision, status="publish_failed")
+                else:
+                    self._state.pending_stop = None
                 if message is not None:
                     decision.values = message["values"]
         self._last_decision = decision
@@ -2306,9 +3634,22 @@ class NaviPlugin:
             self._last_head_decision = None
             self._last_head_message = None
             return True
+        place_route = getattr(self, "_place_route", None)
+        reloc_since = getattr(self, "_reloc_lost_since", None)
+        relocalizing = (
+            self._navigation_map is not None
+            and isinstance(self._map_pose, dict)
+            and self._map_pose.get("status") in ("searching", "lost")
+            and reloc_since is not None
+            and (time.monotonic() - reloc_since) >= 2.5
+        )
         head_dec = policy_mod.head_command(
             decision=decision, detections=detections, depth=depth,
             config=self._config, state=self._state, dt=dt, odom=odom,
+            place_mode=place_route is not None,
+            goal_distance_m=place_route.last_goal_dist_m if place_route is not None else None,
+            route_yaw_error_rad=place_route.last_yaw_err_rad if place_route is not None else None,
+            relocalizing=relocalizing,
         )
         self._last_head_decision = head_dec
         if not head_dec.publishes:
@@ -2319,7 +3660,8 @@ class NaviPlugin:
         if not any(head_dec.values):
             obs_ms = now_ms
         elif head_dec.mode in ("recenter", "scan") and (depth or {}).get("head_mount_ms"):
-            obs_ms = int(depth["head_mount_ms"])
+            hms = int(depth["head_mount_ms"])
+            obs_ms = hms if 0 <= now_ms - hms <= 250 else now_ms
         elif head_dec.mode == "recenter" and (depth or {}).get("body_from_optical") is not None:
             # Recentring uses the camera pose even when VOP has stopped.
             obs_ms = depth.get("paired_received_ms") or depth.get("received_ms") or obs_ms
@@ -2366,37 +3708,131 @@ class NaviPlugin:
                 return False
         return True
 
-    def _message_for(self, decision, depth, now):
-        values = decision.values
-        now_ms = int(now * 1000)
-        obs_ms = self._objects_ms or now_ms
-        if not any(values):
-            obs_ms = now_ms
-        elif self._state.mode != "rotate" and depth:
-            lidar_fresh = (
-                bool(depth.get("lidar_verified_mount"))
-                and self._lidar_ms > 0
-                and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
-            )
-            if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
-                depth_ms = int(self._lidar_ms)
+    def _safety_observation_ms(self, depth, now_ms, fallback_ms, *, place_route=None):
+        lidar_fresh = (
+            bool(depth.get("lidar_verified_mount"))
+            and self._lidar_ms > 0
+            and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
+        )
+        if depth.get("depth_stale_lidar_guard") and self._lidar_ms and (not place_route or depth.get("map") is None):
+            depth_ms = int(self._lidar_ms)
+        else:
+            source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+            recv_ms = depth.get("paired_received_ms", depth.get("received_ms", fallback_ms))
+            if (self._depth_header_host_time
+                    and isinstance(source_ms, (int, float))
+                    and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                depth_ms = int(source_ms)
             else:
-                source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
-                recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
-                if (self._depth_header_host_time
-                        and isinstance(source_ms, (int, float))
-                        and (depth.get("planar_delta") is None or self._depth_mount_required)):
-                    depth_ms = int(source_ms)
-                else:
-                    depth_ms = recv_ms
-            # Unified multi-sensor freshness contract: when verified 360-deg
-            # LiDAR is actively guarding the chassis, use the freshest
-            # collision-safety timestamp (max of depth and LiDAR) and do not
-            # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
-            # downstream loco_servo's 600 ms hard-brake watchdog.
-            safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
+                depth_ms = recv_ms
+        # Unified multi-sensor freshness contract: when verified 360-deg
+        # LiDAR is actively guarding the chassis, use the freshest
+        # collision-safety timestamp (max of depth and LiDAR) and do not
+        # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
+        # downstream loco_servo's 600 ms hard-brake watchdog.
+        safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
+        return safety_ms, lidar_fresh
+
+    def _place_freshness_deadlines(self, safety_ms, lidar_fresh):
+        match_ms = self._map_pose["last_match_stamp_ms"]
+        pose_ms = self._map_pose.get("stamp_ms") or match_ms
+        obs_ms = (
+            safety_ms
+            if lidar_fresh
+            else min(self._map_pose_received_ms, safety_ms)
+        )
+        pose_age = self._map_pose.get("pose_age_ms")
+        match_age = self._map_pose.get("match_age_ms")
+        if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
+            match_deadline = min(
+                self._map_pose_received_ms + (match_max_age_ms - match_age),
+                self._map_pose_received_ms + (pose_max_age_ms - pose_age),
+                self._map_pose_received_ms + pose_max_age_ms,
+            )
+        else:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
+            match_deadline = min(
+                match_ms + match_max_age_ms,
+                pose_ms + pose_max_age_ms,
+                self._map_pose_received_ms + int(self._config.max_obs_age_ms),
+            )
+        # Downstream ControlSink drops non-zero motion packets whose
+        # (now_ms - obs_stamp_ms) > max_obs_age_ms. Respect the downstream
+        # descriptor's declared max_obs_age_ms (works both with and without LiDAR),
+        # and also mirror navigate_to's +500 ms allowance when verified LiDAR is fresh.
+        desc_max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
+        sink_budget = int(self._config.max_obs_age_ms)
+        if (isinstance(desc_max_age, (int, float))
+                and not isinstance(desc_max_age, bool) and desc_max_age > 0):
+            sink_budget = max(sink_budget, min(int(desc_max_age), sink_budget + 500))
+        elif lidar_fresh:
+            sink_budget = sink_budget + 500
+        depth_age = (
+            int(self._config.max_depth_age_ms)
+            if self._config.max_depth_age_ms
+            else sink_budget
+        ) + (500 if lidar_fresh else 0)
+        sink_obs_deadline = obs_ms + sink_budget
+        obs_deadline = min(match_deadline, sink_obs_deadline, safety_ms + int(depth_age))
+        return obs_ms, match_deadline, obs_deadline
+
+    def _place_min_freshness_ms(self):
+        return min(_PLACE_MIN_FRESHNESS_MS, self._ttl_ms, max(1, int(self._config.max_obs_age_ms)))
+
+    def _place_motion_fresh(self, depth, now_ms):
+        if not depth or not self._map_pose:
+            return False
+        safety_ms, lidar_fresh = self._safety_observation_ms(
+            depth, now_ms, now_ms, place_route=self._place_route,
+        )
+        _, _, obs_deadline = self._place_freshness_deadlines(safety_ms, lidar_fresh)
+        return (obs_deadline - now_ms) >= self._place_min_freshness_ms()
+
+    def _message_for(self, decision, depth, now):
+        place_route = getattr(self, "_place_route", None)
+        sent_at = time.time() if place_route else now
+        sent_ms = int(sent_at * 1000)
+        now_ms = int(now * 1000)
+        ttl_ms = self._ttl_ms
+        obs_ms = self._objects_ms or sent_ms
+        if not any(decision.values):
+            obs_ms = sent_ms
+        elif self._state.mode != "rotate" and depth:
+            safety_ms, lidar_fresh = self._safety_observation_ms(
+                depth, now_ms, obs_ms, place_route=place_route,
+            )
             track = self._state.tracker.track
-            if (decision.status == policy_mod.SEARCHING
+            if place_route:
+                obs_ms, match_deadline, obs_deadline = self._place_freshness_deadlines(
+                    safety_ms, lidar_fresh,
+                )
+                # Mirror navigate_to: issue the full negotiated TTL from send time
+                # as long as the observation remains within its freshness deadline,
+                # so normal tick compute jitter never shrinks TTL below one 10 Hz
+                # period and triggers spurious downstream watchdog brakes.
+                remaining_ms = obs_deadline - sent_ms
+                min_fresh_ms = self._place_min_freshness_ms()
+                twist = tuple(decision.values[i] for i in (0, 1, 5))
+                eff_ttl = min(ttl_ms, remaining_ms)
+                steps, _ = self._limiter_transition(twist, now, eff_ttl)
+                limiter_ready = steps and self._step_origins(sent_at) == self._step_origins(now)
+                if remaining_ms >= min_fresh_ms and sent_at >= now and limiter_ready:
+                    ttl_ms = eff_ttl
+                else:
+                    # Planning itself may consume the final observation budget, or
+                    # map_pose may be in a brief >max_obs_age_ms pause within the
+                    # 1500 ms lost hysteresis. Emit a clean zero brake with
+                    # ordinary TTL and fresh obs_stamp_ms so ControlSink never
+                    # drops a stale non-zero packet and triggers watchdog.
+                    if sent_ms >= match_deadline or sent_at < now:
+                        self._place_lost()
+                    decision.values = [0.] * ACTION_DIM
+                    decision.status = policy_mod.BLIND
+                    decision.reason = ("地点导航的观测或运动指令已过期" if limiter_ready
+                                       else "等待确认底盘限幅状态")
+                    obs_ms = sent_ms
+            elif (decision.status == policy_mod.SEARCHING
                     or self._state.reactive.target_heading is not None
                     or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
                 obs_ms = safety_ms
@@ -2405,10 +3841,10 @@ class NaviPlugin:
             else:
                 obs_ms = min(obs_ms, safety_ms)
         elif self._state.mode != "rotate":
-            obs_ms = now_ms
-        return self._command_message(values, now, obs_ms)
+            obs_ms = sent_ms
+        return self._command_message(decision.values, sent_at, obs_ms, ttl_ms)
 
-    def _command_message(self, values, now, obs_ms):
+    def _command_message(self, values, now, obs_ms, ttl_ms):
         """Build one guarded normal-navigation command."""
         self._seq += 1
         message = build_message(
@@ -2422,7 +3858,7 @@ class NaviPlugin:
             # command generated this instant from a 1100 ms old frame is the
             # characteristic failure here, and only this number catches it.
             obs_stamp_ms=obs_ms,
-            ttl_ms=self._ttl_ms,
+            ttl_ms=ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
 
@@ -2456,10 +3892,10 @@ class NaviPlugin:
     def _tick(self):
         with self._lock:
             publisher = self._publisher
-            if publisher is None or not self._running or self._paused:
+            if publisher is None or not self._running or self._paused and self._state.pending_stop is None:
                 return
             try:
-                self._next_command(publisher)
+                self._next_command(publisher, override=self._state.pending_stop if self._paused else None)
                 self._maybe_complete()
             except Exception as error:                        # noqa: BLE001
                 self._last_error = f"{type(error).__name__}: {error}"
@@ -2581,6 +4017,7 @@ class NaviPlugin:
         payload = self._objects or {}
         objects = payload.get("objects") or []
         target = (self._state.target or "").strip().lower()
+        target = "" if getattr(self, "_place_route", None) is not None else (self._state.target or "").lower()
         named = [o for o in objects
                  if target and (target in str(o.get("name") or "").lower()
                                 or str(o.get("name") or "").lower() in target)]
@@ -2615,6 +4052,8 @@ class NaviPlugin:
         is itself the thing worth showing.
         """
         payload = snapshot["objects"] or {}
+        if getattr(self, "_place_route", None) is not None:
+            return None, None
         target = snapshot["target"]
         bearing = snapshot["bearing"]
         if not target or bearing is None:
