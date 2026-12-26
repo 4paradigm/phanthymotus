@@ -346,6 +346,7 @@ class CollisionChecker:
         manip_links: set[str] = set()
         for pspec in self.tree.parts.values():
             if pspec.task_kind == "pose" and pspec.cost_tier == 0:
+                manip_links.add(pspec.tip_link)
                 for jname in pspec.joint_names:
                     uj = self.tree.joints.get(jname)
                     if uj is not None:

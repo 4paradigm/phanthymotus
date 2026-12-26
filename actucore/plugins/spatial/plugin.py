@@ -77,14 +77,20 @@ class SpatialActionSequencePlugin:
 
         self._cmd_topic = str(self._cfg.get("cmd_topic") or "/actucore/spatial_action_sequence/cmd")
         self._control_hz = float(self._cfg.get("control_hz") if self._cfg.get("control_hz") is not None else 50.0)
-        self._following_error_rad = min(
-            DEFAULT_FOLLOWING_ERROR_RAD,
-            max(0.01, float(self._cfg.get("following_error_rad") if self._cfg.get("following_error_rad") is not None else DEFAULT_FOLLOWING_ERROR_RAD)),
-        )
-        self._following_error_m = min(
-            DEFAULT_FOLLOWING_ERROR_M,
-            max(0.002, float(self._cfg.get("following_error_m") if self._cfg.get("following_error_m") is not None else DEFAULT_FOLLOWING_ERROR_M)),
-        )
+        raw_err_rad = float(self._cfg.get("following_error_rad") if self._cfg.get("following_error_rad") is not None else DEFAULT_FOLLOWING_ERROR_RAD)
+        self._following_error_rad = min(DEFAULT_FOLLOWING_ERROR_RAD, max(0.01, raw_err_rad))
+        if self._following_error_rad != raw_err_rad:
+            log.warning(
+                "deploy config following_error_rad=%s clamped to %s (allowed range [0.01, %s])",
+                raw_err_rad, self._following_error_rad, DEFAULT_FOLLOWING_ERROR_RAD,
+            )
+        raw_err_m = float(self._cfg.get("following_error_m") if self._cfg.get("following_error_m") is not None else DEFAULT_FOLLOWING_ERROR_M)
+        self._following_error_m = min(DEFAULT_FOLLOWING_ERROR_M, max(0.002, raw_err_m))
+        if self._following_error_m != raw_err_m:
+            log.warning(
+                "deploy config following_error_m=%s clamped to %s (allowed range [0.002, %s])",
+                raw_err_m, self._following_error_m, DEFAULT_FOLLOWING_ERROR_M,
+            )
         # Deploy-tightened ceilings: LLM config may tighten further (down to MotionEngine floor)
         # but never loosen above the deploy-YAML configured value or module default.
         self._configured_following_error_rad = self._following_error_rad
