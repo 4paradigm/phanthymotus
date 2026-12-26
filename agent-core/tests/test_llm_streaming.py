@@ -158,6 +158,21 @@ def _call(fake, **kw):
 
 # ── 聚合结果的形状 ────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize('stream', [True, False])
+def test_http_200_error_body(stream, monkeypatch):
+    from api import config as api_config
+    from unittest.mock import AsyncMock
+    fake = _FakeClient([])  # SDK 将错误 JSON 解码成空流
+    llm_mod.STREAM_ENABLED = stream
+    if not stream:
+        fake.chat.completions.create = AsyncMock(return_value={'success': False})
+        monkeypatch.setattr(openai, 'AsyncOpenAI', lambda **kw: fake)
+        req = api_config.ServiceTestRequest(type='llm', url=fake.base_url, key='test')
+        assert 'HTTP 200' in asyncio.run(api_config.config_test(req))['data']['info']
+    with pytest.raises(ValueError, match='HTTP 200'):
+        _call(fake)
+
+
 def test_plain_text_is_reassembled():
     msg = _call(_FakeClient([_chunk('你'), _chunk('好'), _chunk(finish_reason='stop')]))
     assert msg == {'role': 'assistant', 'content': '你好'}
