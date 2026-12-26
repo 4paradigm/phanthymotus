@@ -22,7 +22,7 @@ def build_tool_schema(
 ) -> dict:
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
-    parents = list(dict.fromkeys(["base", *[str(f) for f in custom_frame_enum if f]]))
+    parents = list(dict.fromkeys(["base", *[str(f) for f in frames if f and str(f) != "relative"]]))
     removable = list(dict.fromkeys([str(f) for f in custom_frame_enum if f]))
     x_resources = list(dict.fromkeys([str(r) for r in resources if r]))
 

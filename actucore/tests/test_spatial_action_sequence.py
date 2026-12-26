@@ -1678,3 +1678,38 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"][:-1], [0.0] * (PRISMATIC_DESC["dof"] - 1), stamp_ms=int(time.time() * 1000))
     partial_stale = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
     assert partial_stale["ok"] is False and partial_stale["error_code"] == "stale_joint_observation"
+
+    # 9. Parallel look_at honors custom frame, loop(repeat=-1) inherits top-level ping_pong,
+    #    move(part='torso') reports recruited_shared_torso=True, and schema parent enum includes 'torso'.
+    p_clean = _make_loaded_plugin()
+    p_clean.dispatch("action_sequence", {
+        "action": "set_frame",
+        "name": "shifted",
+        "parent": "base",
+        "translation_m": [0.0, 0.5, 0.0],
+        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+    })
+    mv_torso = p_clean.dispatch("action_sequence", {"action": "move", "part": "torso", "frame": "base", "position": [None, None, 1.05], "dry_run": True})
+    assert mv_torso["ok"] is True and mv_torso["recruited_shared_torso"] is True
+    p_par_base = p_clean._planner.plan_execute(
+        p_clean._q_meas,
+        steps=[{"parallel": [
+            {"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
+        ]}],
+    )
+    p_par_shifted = p_clean._planner.plan_execute(
+        p_clean._q_meas,
+        steps=[{"parallel": [
+            {"type": "look_at", "part": "head", "frame": "shifted", "target_m": [1.0, 0.0, 1.4]},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
+        ]}],
+    )
+    assert abs(p_par_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_par_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
+    loop_pp = p_clean.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "loop", "repeat": -1, "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}]}],
+        "ping_pong": True,
+    })
+    assert loop_pp["ok"] is True and loop_pp["ping_pong"] is True
+    assert "torso" in p_clean.get_tools()[0]["inputSchema"]["properties"]["parent"]["enum"]

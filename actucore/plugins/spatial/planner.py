@@ -122,8 +122,6 @@ class TrajectoryPlanner:
         self,
         path: np.ndarray,
         q_obs: dict[str, float] | None,
-        *,
-        max_torso_tilt_rad: float | None = None,
     ) -> float:
         """Full-path conservative collision, torso-tilt, and radial CoM stability check.
 
@@ -131,7 +129,7 @@ class TrajectoryPlanner:
         so tip displacement between checked frames stays strictly inside half the safety
         margin across any robot scale (mini arms to 2 m industrial arms).
         """
-        tilt_limit = self.max_torso_tilt_rad if max_torso_tilt_rad is None else float(max_torso_tilt_rad)
+        tilt_limit = self.max_torso_tilt_rad
         min_clear = float("inf")
         check_col = self.collision is not None and (self.collision.enabled or self.collision.floor_z_m is not None)
         check_tilt = self.tree.has_rotational_torso_pitch
@@ -675,6 +673,10 @@ class TrajectoryPlanner:
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
+        recruited_torso = any(
+            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            for i in self.tree.shared_ancestor_indices
+        ) if samples.shape[0] > 0 else False
         meta: dict[str, Any] = {"motion": effective_motion}
         if linear_fallback:
             meta["linear_fallback"] = True
@@ -682,7 +684,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=False,
+            recruited_shared_torso=recruited_torso,
             meta=meta,
         )
 
@@ -833,11 +835,15 @@ class TrajectoryPlanner:
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
+        recruited_torso = any(
+            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            for i in self.tree.shared_ancestor_indices
+        ) if samples.shape[0] > 0 else False
         return PlannedTrajectory(
             segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=False,
+            recruited_shared_torso=recruited_torso,
         )
 
     def plan_spline(
@@ -899,11 +905,15 @@ class TrajectoryPlanner:
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
+        recruited_torso = any(
+            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            for i in self.tree.shared_ancestor_indices
+        ) if samples.shape[0] > 0 else False
         return PlannedTrajectory(
             segments=[TrajectorySegment(waypoints=samples, label=f"spline:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=False,
+            recruited_shared_torso=recruited_torso,
         )
 
     # ── Sequence Planner (execute) ───────────────────────────────────────────
@@ -939,7 +949,7 @@ class TrajectoryPlanner:
                 sub_rep = raw_step.get("repeat", -1)
                 if isinstance(sub_rep, bool) or (int(sub_rep) != -1 and int(sub_rep) < 1):
                     raise PlanError("invalid_repeat", f"loop repeat must be -1 or >= 1 (got {sub_rep!r})")
-                sub_pp = bool(raw_step.get("ping_pong", False))
+                sub_pp = bool(raw_step.get("ping_pong", ping_pong))
                 sub_speed = _opt_float(raw_step.get("speed"), speed, "loop.speed")
                 sub_plan = self.plan_execute(
                     q_cur,
@@ -1342,7 +1352,15 @@ class TrajectoryPlanner:
                 )
                 if raw_t is None:
                     raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
-                t_m = np.asarray(raw_t, dtype=float).reshape(3)
+                sub_frame = str(sub.get("frame") or "base").strip()
+                p_cur_head, R_cur_head = self.tree.part_pose(pname, fk0)
+                t_m, _, _ = self.frames.transform_pose_to_base(
+                    sub_frame,
+                    [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
+                    None,
+                    current_pos=p_cur_head,
+                    current_R=R_cur_head,
+                )
                 tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
             elif stype == "aperture":
                 tasks.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(sub["value"])))
