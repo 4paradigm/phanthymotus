@@ -115,7 +115,7 @@ _SYNTH_DONE = object()
 # plugins/tts.py — this package is one implementation behind it. Importing it
 # rather than restating it is what keeps the two engines from drifting into
 # different config forms for the same tool.
-from plugins.tts import TOOLS  # noqa: E402
+from plugins.tts import TOOLS, fire_hook, utterance_error  # noqa: E402
 def _error_chain(error: BaseException) -> str:
     """Flatten an exception chain into one line for info/error reporting.
 
@@ -140,7 +140,7 @@ def _error_chain(error: BaseException) -> str:
 
 def _release_actions(items) -> None:
     """Cancel ACP actions for utterances that will never be played."""
-    for text, action_id, *_language in items:
+    for text, action_id, *_rest in items:
         _complete_action(action_id, text, 0, interrupted=True)
 
 
@@ -314,10 +314,10 @@ class _Vits2TTSNode(Node):
             _complete_action(action_id, text, 0, interrupted=True)
         return len(discarded)
 
-    def enqueue(self, text: str, action_id: str = "", language: str = ""):
+    def enqueue(self, text: str, action_id: str = "", language: str = "", error: bool = False):
         if self.state != "running":
             raise RuntimeError("TTS not running; call start first")
-        self._text_queue.put((text, action_id, self._current_gen(), language or None))
+        self._text_queue.put((text, action_id, self._current_gen(), language or None, error))
 
     def _text_callback(self, message: String):
         if self.state != "running":
@@ -406,6 +406,7 @@ class _Vits2TTSNode(Node):
             except queue.Empty:
                 continue
             text, action_id, gen, language = _unpack_utterance(item)
+            error_flag = utterance_error(item)
             # Discard only utterances that predate the latest interrupt. An
             # interrupt that landed while this node was idle must not touch the
             # next speak — that is what used to swallow a whole reply.
@@ -454,6 +455,10 @@ class _Vits2TTSNode(Node):
             # deadlock every later utterance. Bound before the try so the
             # finally can always reach it.
             utterance_abort = threading.Event()
+            # Whether on_speaking was fired for this utterance; the exception
+            # path closes the pair with on_idle so a card bound to it does not
+            # stay in the talking state after a mid-utterance failure.
+            speaking_notified = False
             try:
                 task_started = time.monotonic()
                 first_published_at = None
@@ -476,7 +481,7 @@ class _Vits2TTSNode(Node):
                     nonlocal started, frames_sent, first_published_at, total_bytes
                     nonlocal last_published_at, max_frame_gap, burst_frames
                     nonlocal subscriber_wait_seconds, subscriber_settle_seconds
-                    nonlocal subscriber_count
+                    nonlocal subscriber_count, speaking_notified
                     if self._utterance_cancelled():
                         return False
                     now = time.monotonic()
@@ -503,6 +508,11 @@ class _Vits2TTSNode(Node):
                         # worth of audio, and the frame after them is due one
                         # interval from now — pacing continues untouched.
                         started = now - max(0, len(prebuffer) - 1) * frame_interval
+                        # Same hooks as the Sherpa engines (plugins/tts.py): the
+                        # cards bound to on_speaking (A3 face, R1/G1 LEDs,
+                        # Tianyi light) never heard this engine speak at all.
+                        fire_hook("on_speaking", {"error": True} if error_flag else None)
+                        speaking_notified = True
                     if frame_interval:
                         target = started + frames_sent * frame_interval
                         delay = target - now
@@ -660,6 +670,13 @@ class _Vits2TTSNode(Node):
                     )
                 self._publish_eof()
                 eof_published = True
+                # on_idle for every utterance end, not just action-bearing ones
+                # (see plugins/tts.py): a topic-driven utterance has no action_id
+                # but must still tell the bound card that speech ended. Paired
+                # with on_speaking, as on the exception path.
+                if speaking_notified:
+                    fire_hook("on_idle")
+                speaking_notified = False
                 _complete_action(action_id, text, frames_sent, interrupted)
                 if interrupted:
                     log.info(
@@ -672,6 +689,8 @@ class _Vits2TTSNode(Node):
                 # interrupt() and drop the signal for the utterance that follows.
             except Exception:
                 log.exception("[vits2_tts_trt] synthesis failed")
+                if speaking_notified:
+                    fire_hook("on_idle")
                 _complete_action(action_id, text, 0, interrupted=True)
             finally:
                 if not eof_published:
@@ -738,7 +757,7 @@ class TTSPlugin:
         self._state_lock = threading.RLock()
         self._nodes = {}
         self._pending_starts = {}        # node_key -> input_topic
-        self._pending_speech = {}        # node_key -> [(text, action_id, language), ...]
+        self._pending_speech = {}        # node_key -> [(text, action_id, language, error), ...]
         self._adapter = None
         self._adapter_state = "idle"     # idle|loading|ready|error
         self._load_error = None
@@ -878,9 +897,10 @@ class TTSPlugin:
         """Hand a freshly started node the utterances queued while it loaded."""
         with self._state_lock:
             queued = self._pending_speech.pop(node_key, [])
-        for text, action_id, language in queued:
+        for text, action_id, language, error in queued:
             try:
-                node.enqueue(text, action_id=action_id, language=language)
+                node.enqueue(text, action_id=action_id, language=language,
+                             error=error)
             except Exception:  # noqa: BLE001
                 log.exception("[vits2_tts_trt] failed to queue deferred utterance")
                 _complete_action(action_id, text, 0, interrupted=True)
@@ -1099,6 +1119,9 @@ class TTSPlugin:
         # Validated here, on the request thread, so a typo is an error the
         # caller sees rather than a silent fallback inside the worker.
         language = reading_language(args.get("reading_language"))
+        error = args.get("error", False)
+        if not isinstance(error, bool):
+            raise ValueError("error must be a boolean")
         import uuid
 
         action_id = f"speak-{uuid.uuid4().hex[:8]}"
@@ -1114,11 +1137,11 @@ class TTSPlugin:
                     return {"state": "error", "message": self._load_error}
                 self._pending_starts.setdefault(key, args.get("input_topic") or "")
                 self._pending_speech.setdefault(key, []).append(
-                    (text, action_id, language))
+                    (text, action_id, language, error))
                 self._request_load_locked()
                 adapter = self._adapter
         if node is not None:
-            node.enqueue(text, action_id=action_id, language=language)
+            node.enqueue(text, action_id=action_id, language=language, error=error)
             return {"status": "queued", "action_id": action_id, "text": text}
         if adapter is not None:
             # Model is resident (a stopped instance, say) — start it now.

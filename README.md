@@ -861,6 +861,7 @@ System Event (ASR arrives / LLM starts / error)
 
 ```bash
 POST /api/hooks/fire  {"hook": "on_interrupt_all"}
+POST /api/hooks/fire  {"hook": "on_speaking", "params": {"error": true}}   # params merge into each bound call's args
 GET  /api/hooks       # list all registered hooks
 ```
 
