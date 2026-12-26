@@ -18,6 +18,7 @@ import time
 import config
 from channel.adapter import ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError
 from channel import acl, chat_only
+from channel.adapters import fanshi
 
 
 # ── Channel Config 持久化 ────────────────────────────────────────────────────
@@ -138,6 +139,8 @@ def add_channel_config(channel_id: str, platform: str, cfg: dict,
     # 检查 ID 唯一
     if any(c['id'] == channel_id for c in configs):
         raise ValueError(f'Channel ID already exists: {channel_id}')
+    if platform == 'fanshi':
+        cfg = fanshi.normalize_config(channel_id, cfg)
     entry = {
         'id': channel_id,
         'platform': platform,
@@ -159,6 +162,9 @@ def update_channel_config(channel_id: str, **updates) -> dict | None:
     for ch in configs:
         if ch['id'] == channel_id:
             target_platform = updates.get('platform', ch['platform'])
+            if target_platform == 'fanshi' and ('config' in updates or ch['platform'] != target_platform):
+                updates['config'] = fanshi.normalize_config(
+                    channel_id, updates.get('config', ch['config']))
             if not uses_trusted_bots(target_platform):
                 updates['trusted_bots'] = []
             elif 'trusted_bots' in updates:
@@ -1063,6 +1069,7 @@ class ChannelManager:
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
+                **(fanshi.public_config(ch_cfg['config']) if ch_cfg['platform'] == 'fanshi' else {}),
                 'enabled': ch_cfg.get('enabled', False),
                 'bot_to_bot_enabled': ch_cfg.get('bot_to_bot_enabled', False),
                 'trusted_bots': ch_cfg.get('trusted_bots', []),
