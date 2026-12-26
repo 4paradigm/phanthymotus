@@ -275,16 +275,7 @@ class KinematicTree:
             )
             self.act_max_vel[i] = max(vel, 1e-3)
 
-            if i in tier_by_idx:
-                self.act_cost_tier[i] = tier_by_idx[i]
-            else:
-                res = resource_by_idx.get(i, "").lower()
-                if res in ("lower_body", "torso", "waist", "lift"):
-                    self.act_cost_tier[i] = 1
-                elif res in ("base", "chassis", "wheels"):
-                    self.act_cost_tier[i] = 2
-                else:
-                    self.act_cost_tier[i] = 0
+            self.act_cost_tier[i] = tier_by_idx.get(i, 0)
 
         # Nominal resting posture: initialize to a safe 10% interior point (avoiding
         # asymmetric boundary singularities offline), then update to the robot's
@@ -330,6 +321,11 @@ class KinematicTree:
     # ── URDF Parsing ─────────────────────────────────────────────────────────
 
     def _parse_urdf(self, urdf_xml: str) -> None:
+        if not isinstance(urdf_xml, str) or not urdf_xml or len(urdf_xml) > 2 * 1024 * 1024:
+            raise ValueError("URDF XML must be a non-empty string <= 2 MiB")
+        upper_xml = urdf_xml.upper()
+        if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+            raise ValueError("URDF XML must not contain DOCTYPE or ENTITY declarations")
         root = ET.fromstring(urdf_xml)
         child_links: set[str] = set()
 

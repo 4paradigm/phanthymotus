@@ -220,8 +220,6 @@ class MotionEngine:
         raw_tasks: dict[str, dict[str, Any]] = {}
         if isinstance(msg.get("tasks"), dict):
             raw_tasks = msg["tasks"]
-        elif isinstance(msg.get("targets"), dict):
-            raw_tasks = msg["targets"]
         else:
             pname = str(msg.get("part") or self._default_part)
             if not pname:
@@ -511,7 +509,7 @@ class MotionEngine:
 
             elif self._mode == "trajectory" and self._traj is not None:
                 if joint_obs_stamp_ms is None:
-                    # Never fabricate obs_stamp_ms=now when joint capture time is missing
+                    # Wait until plugin supplies an observation stamp before emitting control frames
                     return None, None
                 if not self._traj.segments:
                     act_id = self._active_action_id

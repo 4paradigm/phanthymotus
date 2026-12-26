@@ -32,9 +32,9 @@ from .stream import (
 log = logging.getLogger(__name__)
 
 _HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
-# Safety guards (self_collision_check, workspace_z_min_m, collision_margin_m) are
-# deploy-YAML-only and cannot be loosened via the LLM-callable config action.
-_RESTART_CONFIG_KEYS = frozenset(("urdf_topic",))
+# Safety guards and model source (self_collision_check, workspace_z_min_m, collision_margin_m,
+# urdf_topic) are deploy-YAML-only and cannot be changed via the LLM-callable config action.
+_RESTART_CONFIG_KEYS: frozenset[str] = frozenset()
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 
 
@@ -149,15 +149,6 @@ class SpatialActionSequencePlugin:
         expected_gen: int | None = None,
     ) -> None:
         desc = descriptor if isinstance(descriptor, dict) else {}
-        dof = int(desc.get("dof") or len(desc.get("joint_names") or ()))
-        caps = {
-            "control_mode": "joint_position",
-            "action_dim": dof,
-            "control_hz": self._control_hz,
-        }
-        problems = ctrl_negotiate.check(caps, desc, label="spatial_action_sequence")
-        if problems:
-            raise ValueError("; ".join(problems))
         tree = KinematicTree(urdf_xml, desc)
         # Validate actual URDF/KinematicTree dimensions and joint order against the negotiated descriptor
         declared_dof = desc.get("dof")
@@ -492,11 +483,6 @@ class SpatialActionSequencePlugin:
                 if not math.isfinite(v) or v < 0.002 or v > cap_m:
                     return {"ok": False, "error": f"following_error_m must be in [0.002, {cap_m}]"}
                 parsed_hot["following_error_m"] = v
-            if "urdf_topic" in args:
-                t = str(args["urdf_topic"] or "").strip()
-                if t and not _is_abs_topic(t):
-                    return {"ok": False, "error": f"urdf_topic {t!r} must be empty or absolute ROS topic"}
-                parsed_restart["urdf_topic"] = t
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -553,9 +539,7 @@ class SpatialActionSequencePlugin:
                 elif not eef_topic and t != skeleton_topic:
                     eef_topic = t
         if not skeleton_topic:
-            skeleton_topic = str(args.get("input_topic") or args.get("skeleton_topic") or "")
-        if not eef_topic:
-            eef_topic = str(args.get("eef_topic") or "")
+            skeleton_topic = str(args.get("input_topic") or "")
         return skeleton_topic, eef_topic
 
     def _handle_start(self, args: dict) -> dict:
@@ -628,6 +612,18 @@ class SpatialActionSequencePlugin:
                 self._q_startup = None
                 self._part_z_ranges = {}
             self._urdf_event.clear()
+        elif self._tree is not None:
+            # Same kinematic model on restart: refresh safety timing (watchdog_ms, max_obs_age_ms,
+            # ttl_ms via _downstream_descriptor) from the newly negotiated descriptor.
+            rate_cfg = descriptor.get("rate") if isinstance(descriptor.get("rate"), dict) else {}
+            wd_ms = float(rate_cfg.get("watchdog_ms") or DEFAULT_STREAM_WATCHDOG_MS)
+            obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or 333.0)
+            max_joint_age_s = max(0.2, 1.5 * obs_age_ms / 1000.0)
+            with self._lock:
+                self._downstream_descriptor = dict(descriptor)
+                self._max_joint_age_s = max_joint_age_s
+                if self._engine is not None:
+                    self._engine.stream_watchdog_ms = max(50.0, wd_ms)
 
         # ROS 2 wiring when running inside live ActuCore runtime
         if self._executor is not None:
@@ -681,6 +677,10 @@ class SpatialActionSequencePlugin:
             self._node = None
             self._cmd_pub = None
             self._subs = []
+            self._q_meas = None
+            self._q_obs = {}
+            self._last_joint_mono = 0.0
+            self._last_joint_stamp_ms = None
         if engine is not None:
             engine.stop_motion("all")
         if worker is not None and worker.is_alive():
@@ -709,6 +709,12 @@ class SpatialActionSequencePlugin:
                 raise PlanError("model_not_ready", "URDF model and downstream control_interface not loaded yet; start card first")
             if self._q_meas is None:
                 raise PlanError("no_joint_observation", "no measured joint state received yet (fail-closed)")
+            if self._last_joint_mono > 0.0 and (time.monotonic() - self._last_joint_mono) > self._max_joint_age_s:
+                age_ms = round((time.monotonic() - self._last_joint_mono) * 1000.0, 1)
+                raise PlanError(
+                    "stale_joint_observation",
+                    f"measured joint state is stale ({age_ms} ms > {round(self._max_joint_age_s * 1000.0, 1)} ms limit; fail-closed)",
+                )
             return self._tree, self._planner, self._engine, self._q_meas.copy(), dict(self._q_obs)
 
     def _handle_get_state(self) -> dict:
@@ -892,18 +898,11 @@ class SpatialActionSequencePlugin:
     def _handle_execute(self, args: dict) -> dict:
         try:
             _, planner, engine, q_meas, q_obs = self._require_ready()
-            steps = args.get("steps")
-            if isinstance(steps, str):
-                steps = json.loads(steps)
-            ping_pong_raw = args.get("ping_pong", False)
-            ping_pong = (
-                ping_pong_raw.lower() == "true" if isinstance(ping_pong_raw, str) else bool(ping_pong_raw)
-            )
             plan = planner.plan_execute(
                 q_meas,
-                steps=steps,
+                steps=args.get("steps"),
                 repeat=int(args.get("repeat") if args.get("repeat") is not None else 1),
-                ping_pong=ping_pong,
+                ping_pong=bool(args.get("ping_pong", False)),
                 speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
                 q_obs=q_obs,
             )
@@ -1008,12 +1007,9 @@ class SpatialActionSequencePlugin:
                             return
                         names.append(str(k))
                         positions.append(vf)
-            elif (
-                (isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list))
-                or (isinstance(payload.get("names"), list) and isinstance(payload.get("positions"), list))
-            ):
-                n_list = payload["name"] if isinstance(payload.get("name"), list) else payload["names"]
-                p_list = payload["position"] if isinstance(payload.get("position"), list) else payload["positions"]
+            elif isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list):
+                n_list = payload["name"]
+                p_list = payload["position"]
                 if len(n_list) != len(p_list):
                     return
                 for n, p in zip(n_list, p_list):
@@ -1079,7 +1075,16 @@ class SpatialActionSequencePlugin:
 
             def _on_urdf(msg):
                 data = getattr(msg, "data", "")
-                if not isinstance(data, str) or not data or self._tree is not None:
+                if (
+                    not isinstance(data, str)
+                    or not data
+                    or len(data) > 2 * 1024 * 1024
+                    or self._tree is not None
+                ):
+                    return
+                upper_xml = data.upper()
+                if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+                    log.warning("rejected URDF from %s: DOCTYPE/ENTITY not allowed", urdf_topic)
                     return
 
                 def _load_async(xml_text: str) -> None:
@@ -1117,7 +1122,6 @@ class SpatialActionSequencePlugin:
             return
         if (
             isinstance(payload.get("joints"), (list, dict))
-            or (isinstance(payload.get("names"), list) and isinstance(payload.get("positions"), list))
             or (isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list))
         ):
             self._on_skeleton_ros(msg, payload=payload)

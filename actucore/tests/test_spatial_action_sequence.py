@@ -104,11 +104,11 @@ PRISMATIC_DESC = {
         "max_velocity": [0.3, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0],
     },
     "groups": [
-        {"name": "torso", "offset": 0, "count": 1, "unit": "m", "resource": "lower_body"},
-        {"name": "left_arm", "offset": 1, "count": 3, "unit": "rad", "resource": "arm_l"},
-        {"name": "right_arm", "offset": 4, "count": 3, "unit": "rad", "resource": "arm_r"},
-        {"name": "head", "offset": 7, "count": 2, "unit": "rad", "resource": "head"},
-        {"name": "right_gripper", "offset": 9, "count": 1, "unit": "ratio", "resource": "gripper"},
+        {"name": "torso", "offset": 0, "count": 1, "unit": "m", "resource": "lower_body", "cost_tier": 1},
+        {"name": "left_arm", "offset": 1, "count": 3, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
+        {"name": "right_arm", "offset": 4, "count": 3, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+        {"name": "head", "offset": 7, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
+        {"name": "right_gripper", "offset": 9, "count": 1, "unit": "ratio", "resource": "gripper", "cost_tier": 0},
     ],
     "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
 }
@@ -149,8 +149,8 @@ REVOLUTE_DESC = {
         "max_velocity": [0.35, 0.45, 1.0, 1.0],
     },
     "groups": [
-        {"name": "torso", "offset": 0, "count": 2, "unit": "rad", "resource": "lower_body"},
-        {"name": "right_arm", "offset": 2, "count": 2, "unit": "rad", "resource": "arm_r"},
+        {"name": "torso", "offset": 0, "count": 2, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+        {"name": "right_arm", "offset": 2, "count": 2, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
     ],
 }
 
@@ -389,6 +389,7 @@ def test_frames_session_scoped_clear_on_restart():
     assert r["ok"] is True and "ext_cam" in r["frames"]
     # Restart clears session memory frames (fail-closed)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     st = plugin.dispatch("action_sequence", {"action": "get_state"})
     assert "ext_cam" not in st["frames"]
 
@@ -522,15 +523,15 @@ def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
 def test_restart_config_validation_and_movej_torso_tilt_guard():
     plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": REVOLUTE_DESC})
-    # Deploy-YAML-only safety guards rejected via LLM config
+    # Deploy-YAML-only safety guards and model source rejected via LLM config
     assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.08})["ok"] is False
-    # Valid restart-scoped change (urdf_topic) while running reports restart_required
-    ok_cfg = plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "/robot/urdf_alt"})
-    assert ok_cfg["ok"] is True and "urdf_topic" in ok_cfg["restart_required"]
+    assert plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "/robot/urdf_alt"})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.02
 
+    # Fresh joint observation after restart before movej
+    plugin.update_joint_state(REVOLUTE_DESC["joint_names"], [0.0] * REVOLUTE_DESC["dof"], stamp_ms=int(time.time() * 1000))
     # Single-joint movej that tilts torso past 45 deg (0.785 rad) is rejected fail-closed
     bad_tilt = plugin.dispatch("action_sequence", {
         "action": "movej",
@@ -589,11 +590,12 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     from plugins.spatial.plugin import _ALL_CONFIG_KEYS
     cfg_props = build_tool_schema()["configSchema"]["properties"]
     assert set(cfg_props.keys()) == set(_ALL_CONFIG_KEYS)
-    sample_vals = {"following_error_rad": 0.2, "following_error_m": 0.04, "urdf_topic": "/robot/urdf_override"}
+    sample_vals = {"following_error_rad": 0.2, "following_error_m": 0.04}
     for key in cfg_props:
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
     # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
@@ -623,6 +625,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
         "downstream_descriptor": desc_with_extra,
     })
     assert r_same["ok"] is True and plugin._tree is not None
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     # start() ignores caller-supplied urdf_xml (URDF comes only from driver urdf_topic / load_model)
     inject_p = SpatialActionSequencePlugin({})
     inject_p.dispatch("action_sequence", {
@@ -651,6 +654,7 @@ def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
     # 1. Targeted stop_motion(part='head') during an active trajectory fails closed
     plugin = _make_loaded_plugin()
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     res = plugin.dispatch("action_sequence", {
         "action": "movej",
         "part": "right_arm",
@@ -979,9 +983,9 @@ def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
     plugin.dispatch("action_sequence", {"action": "stop"})
     after_stop = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
     assert after_stop["ok"] is False and after_stop.get("error_code") == "card_not_running"
-    # get_state must report running=False after stop
+    # After stop(), stale _q_meas is cleared so get_state fails closed until a fresh observation arrives
     st_stopped = plugin.dispatch("action_sequence", {"action": "get_state"})
-    assert st_stopped["ok"] is True and st_stopped["running"] is False
+    assert st_stopped["ok"] is False and st_stopped.get("error_code") == "no_joint_observation"
 
 
 def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
@@ -1266,7 +1270,6 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
             self.data = json.dumps(d)
     for payload in (
         {"stamp_ms": int(time.time() * 1000), "name": PRISMATIC_DESC["joint_names"], "position": q_boot},
-        {"stamp_ms": int(time.time() * 1000), "names": PRISMATIC_DESC["joint_names"], "positions": q_boot},
     ):
         plugin._q_meas = None
         plugin._on_auto_input_ros(_Raw(payload))
@@ -1564,3 +1567,45 @@ def test_contact_guard_ignores_uncommanded_joints_in_trajectory_and_stream():
     plugin._engine._q_cmd[r_j1_idx] = q_stream_meas[r_j1_idx] + 0.50
     plugin._engine.step_tick(0.02, q_stream_meas, joint_obs_stamp_ms=now_ms)
     assert any(st == "blocked_by_contact" for _, st, _ in events)
+
+
+def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked():
+    """Restart updates safety timings even for same model; stale joints fail closed; DOCTYPE URDF rejected."""
+    import copy
+
+    plugin = _make_loaded_plugin()
+    # 1. Restart with tightened rate.watchdog_ms & rate.max_obs_age_ms updates live timing limits
+    tight_desc = copy.deepcopy(PRISMATIC_DESC)
+    tight_desc["rate"] = {"expected_hz": 50.0, "watchdog_ms": 120, "max_obs_age_ms": 150}
+    res = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "control_interface": tight_desc,
+    })
+    assert res["ok"] is True
+    assert plugin._engine.stream_watchdog_ms == pytest.approx(120.0)
+    assert plugin._max_joint_age_s == pytest.approx(max(0.2, 1.5 * 0.15))
+    assert plugin._downstream_descriptor["rate"]["watchdog_ms"] == 120
+
+    # 2. _handle_stop() cleared _q_meas -> movej refuses with no_joint_observation
+    no_obs = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.1},
+    })
+    assert no_obs["ok"] is False and no_obs["error_code"] == "no_joint_observation"
+
+    # 3. Stale joint observation (> _max_joint_age_s) is refused fail-closed with stale_joint_observation
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    plugin._last_joint_mono = time.monotonic() - (plugin._max_joint_age_s + 1.0)
+    stale = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.1},
+    })
+    assert stale["ok"] is False and stale["error_code"] == "stale_joint_observation"
+
+    # 4. DOCTYPE / ENTITY in URDF XML is rejected before ElementTree parses it
+    p_xxe = SpatialActionSequencePlugin({})
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        p_xxe.load_model('<!DOCTYPE foo [<!ENTITY x "y">]><robot name="bad"/>', PRISMATIC_DESC)

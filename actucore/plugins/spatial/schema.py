@@ -67,12 +67,6 @@ def build_tool_schema(
                     "scope": "instance",
                     "description": "平移滑轨跟踪误差阻挡阈值（m，超限原地重锚报 blocked_by_contact，热更新）",
                 },
-                "urdf_topic": {
-                    "type": "string",
-                    "default": "",
-                    "scope": "instance",
-                    "description": "可选覆盖下游 URDF 话题（默认从下游 control_interface.urdf_topic 自动拉取，仅重启生效）",
-                },
             },
         },
         "inputSchema": {
