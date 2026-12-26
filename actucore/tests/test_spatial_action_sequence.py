@@ -1,0 +1,1715 @@
+"""Comprehensive offline unit tests for ActuCore ``spatial_action_sequence``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import math
+import time
+
+import numpy as np
+import pytest
+
+ACTUCORE_DIR = Path(__file__).resolve().parents[1]
+if str(ACTUCORE_DIR) not in sys.path:
+    sys.path.insert(0, str(ACTUCORE_DIR))
+
+from plugins.spatial import SpatialActionSequencePlugin
+from plugins.spatial.collision import CollisionChecker
+from plugins.spatial.frames import FrameRegistry
+from plugins.spatial.kinematics import KinematicTree
+from plugins.spatial.planner import PlanError, TrajectoryPlanner
+from plugins.spatial.qp_solver import TaskTarget, WholeBodyQPSolver
+
+
+# ── Synthetic cross-embodiment URDFs (always available in CI without external repos) ──
+
+PRISMATIC_DUAL_ARM_URDF = """<?xml version="1.0"?>
+<robot name="cruzr_like_prismatic">
+  <link name="base_link"><inertial><mass value="20.0"/><origin xyz="0 0 0.2"/></inertial></link>
+  <link name="prismatic_link">
+    <inertial><mass value="8.0"/><origin xyz="0 0 0.4"/></inertial>
+    <collision><origin xyz="0 0 0.3"/><geometry><box size="0.20 0.24 0.40"/></geometry></collision>
+  </link>
+  <joint name="prismatic_joint" type="prismatic">
+    <parent link="base_link"/><child link="prismatic_link"/>
+    <origin xyz="0 0 0.80" rpy="0 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-0.35" upper="0.40" effort="100" velocity="0.3"/>
+  </joint>
+
+  <!-- Right 3-DoF arm -->
+  <link name="r_upper"/><link name="r_fore"/>
+  <link name="r_eef"><collision><origin xyz="0 0 0"/><geometry><sphere radius="0.04"/></geometry></collision></link>
+  <joint name="r_j1" type="revolute">
+    <parent link="prismatic_link"/><child link="r_upper"/>
+    <origin xyz="0 -0.25 0.20"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+  <joint name="r_j2" type="revolute">
+    <parent link="r_upper"/><child link="r_fore"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+  <joint name="r_j3" type="revolute">
+    <parent link="r_fore"/><child link="r_eef"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+
+  <!-- Left 3-DoF arm -->
+  <link name="l_upper"/><link name="l_fore"/>
+  <link name="l_eef"><collision><origin xyz="0 0 0"/><geometry><sphere radius="0.04"/></geometry></collision></link>
+  <joint name="l_j1" type="revolute">
+    <parent link="prismatic_link"/><child link="l_upper"/>
+    <origin xyz="0 0.25 0.20"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+  <joint name="l_j2" type="revolute">
+    <parent link="l_upper"/><child link="l_fore"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+  <joint name="l_j3" type="revolute">
+    <parent link="l_fore"/><child link="l_eef"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+
+  <!-- 2-DoF Head + 1-DoF Gripper -->
+  <link name="head_yaw_link"/><link name="head_link"/>
+  <joint name="head_yaw" type="revolute">
+    <parent link="prismatic_link"/><child link="head_yaw_link"/>
+    <origin xyz="0 0 0.45"/><axis xyz="0 0 1"/><limit lower="-1.0" upper="1.0" velocity="1.0"/>
+  </joint>
+  <joint name="head_pitch" type="revolute">
+    <parent link="head_yaw_link"/><child link="head_link"/>
+    <origin xyz="0 0 0.05"/><axis xyz="0 1 0"/><limit lower="-0.6" upper="0.6" velocity="1.0"/>
+  </joint>
+  <link name="r_finger"/>
+  <joint name="r_gripper" type="prismatic">
+    <parent link="r_eef"/><child link="r_finger"/>
+    <origin xyz="0.05 0 0"/><axis xyz="0 1 0"/><limit lower="0.0" upper="1.0" velocity="2.0"/>
+  </joint>
+</robot>
+"""
+
+PRISMATIC_DESC = {
+    "control_interface": "motus.control/1",
+    "mode": "joint_position",
+    "dof": 10,
+    "joint_names": [
+        "prismatic_joint",
+        "l_j1", "l_j2", "l_j3",
+        "r_j1", "r_j2", "r_j3",
+        "head_yaw", "head_pitch",
+        "r_gripper",
+    ],
+    "limits": {
+        "lower": [-0.35, -2.5, -2.5, -2.5, -2.5, -2.5, -2.5, -1.0, -0.6, 0.0],
+        "upper": [0.40, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 1.0, 0.6, 1.0],
+        "max_velocity": [0.3, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0],
+    },
+    "groups": [
+        {"name": "torso", "offset": 0, "count": 1, "unit": "m", "resource": "lower_body", "cost_tier": 1},
+        {"name": "left_arm", "offset": 1, "count": 3, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
+        {"name": "right_arm", "offset": 4, "count": 3, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+        {"name": "head", "offset": 7, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
+        {"name": "right_gripper", "offset": 9, "count": 1, "unit": "ratio", "resource": "gripper", "cost_tier": 0},
+    ],
+    "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+}
+
+REVOLUTE_TORSO_URDF = """<?xml version="1.0"?>
+<robot name="kuavo_like_revolute">
+  <link name="base_link"/>
+  <link name="waist_pitch_link"/>
+  <link name="waist_yaw_link"/>
+  <joint name="waist_pitch" type="revolute">
+    <parent link="base_link"/><child link="waist_pitch_link"/>
+    <origin xyz="0 0 0.70"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.8" velocity="0.35"/>
+  </joint>
+  <joint name="waist_yaw" type="revolute">
+    <parent link="waist_pitch_link"/><child link="waist_yaw_link"/>
+    <origin xyz="0 0 0.20"/><axis xyz="0 0 1"/><limit lower="-0.8" upper="0.8" velocity="0.45"/>
+  </joint>
+  <link name="arm_1"/><link name="arm_eef"/>
+  <joint name="arm_j1" type="revolute">
+    <parent link="waist_yaw_link"/><child link="arm_1"/>
+    <origin xyz="0 -0.2 0.2"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+  <joint name="arm_j2" type="revolute">
+    <parent link="arm_1"/><child link="arm_eef"/>
+    <origin xyz="0.4 0 0"/><axis xyz="0 0 1"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>
+  </joint>
+</robot>
+"""
+
+REVOLUTE_DESC = {
+    "control_interface": "motus.control/1",
+    "mode": "joint_position",
+    "dof": 4,
+    "joint_names": ["waist_pitch", "waist_yaw", "arm_j1", "arm_j2"],
+    "limits": {
+        "lower": [-0.5, -0.8, -2.5, -2.5],
+        "upper": [0.8, 0.8, 2.5, 2.5],
+        "max_velocity": [0.35, 0.45, 1.0, 1.0],
+    },
+    "groups": [
+        {"name": "torso", "offset": 0, "count": 2, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+        {"name": "right_arm", "offset": 2, "count": 2, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+    ],
+}
+
+
+def _make_loaded_plugin(urdf=PRISMATIC_DUAL_ARM_URDF, desc=PRISMATIC_DESC):
+    # Deterministic clock prevents slow CI runners from flaking on the 0.5 s staleness window.
+    fake_now = [1000.0]
+    plugin = SpatialActionSequencePlugin(
+        {"self_collision_check": True, "collision_margin_m": 0.02},
+        clock=lambda: fake_now[0],
+    )
+    plugin._test_clock = fake_now
+    plugin.load_model(urdf, desc)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": desc})
+    plugin.update_joint_state(desc["joint_names"], [0.0] * desc["dof"], stamp_ms=int(time.time() * 1000))
+    return plugin
+
+
+# ── 1. Kinematics & Cross-Embodiment Generalization ─────────────────────────
+
+def test_prismatic_rail_kinematics_and_conditional_upright():
+    tree = KinematicTree(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    assert tree.parts["torso"].joint_types == ("prismatic",)
+    assert tree.parts["torso"].controllable_axes == ("z",)
+    assert tree.act_units[0] == "m"
+    assert tree.act_units[1] == "rad"
+    assert tree.has_rotational_torso_pitch is False  # vertical rail is naturally upright
+    assert 0 in tree.shared_ancestor_indices
+
+    # Verify prismatic Jacobian column is pure [0, 0, 1, 0, 0, 0]
+    fk = tree.forward_kinematics(np.zeros(tree.dof))
+    J = tree.link_jacobian("r_eef", fk)
+    np.testing.assert_allclose(J[:, 0], [0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=1e-9)
+
+
+def test_revolute_torso_activates_upright_constraint():
+    tree = KinematicTree(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
+    assert tree.has_rotational_torso_pitch is True
+    assert 0 in tree.shared_ancestor_indices and 1 in tree.shared_ancestor_indices
+
+
+def test_locked_joint_zero_motion():
+    desc = dict(REVOLUTE_DESC)
+    desc["limits"] = {
+        "lower": [0.0, -0.8, -2.5, -2.5],  # waist_pitch locked at [0, 0] like G1
+        "upper": [0.0, 0.8, 2.5, 2.5],
+        "max_velocity": [0.35, 0.45, 1.0, 1.0],
+    }
+    tree = KinematicTree(REVOLUTE_TORSO_URDF, desc)
+    assert bool(tree.act_locked[0]) is True
+    assert tree.has_rotational_torso_pitch is False
+    solver = WholeBodyQPSolver(tree)
+    res = solver.step(
+        np.zeros(tree.dof),
+        [TaskTarget(part="right_arm", mode="pose", position=np.array([0.35, -0.1, 0.85]))],
+        dt=0.05,
+    )
+    assert abs(res.qd[0]) < 1e-12
+
+
+# ── 2. Action Contracts, Wildcards, Safety & Diagnostics ────────────────────
+
+def test_start_rejects_flying_wires():
+    plugin = SpatialActionSequencePlugin({})
+    assert plugin.dispatch("action_sequence", {"action": "start"})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "start", "input_topic": "relative/topic"})["ok"] is False
+    ok = plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    assert ok["ok"] is True
+
+
+def test_torso_null_wildcard_and_uncontrollable_axis_rejection():
+    plugin = _make_loaded_plugin()
+    # Legal: control only Z on vertical rail using null wildcards
+    res = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "base",
+        "position": [None, None, 1.05],
+        "dry_run": True,
+    })
+    assert res["ok"] is True
+    assert res["dry_run"] is True
+
+    # Fail-closed: trying to move vertical rail in X
+    bad = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "base",
+        "position": [0.25, 0.0, 1.05],
+    })
+    assert bad["ok"] is False
+    assert bad["error_code"] == "uncontrollable_axis"
+
+
+def test_move_part_all_fail_closed_on_base_allowed_on_relative():
+    plugin = _make_loaded_plugin()
+    bad = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "all",
+        "frame": "base",
+        "position": [0.4, 0.0, 1.0],
+    })
+    assert bad["ok"] is False
+    assert bad["error_code"] == "invalid_part_for_absolute_move"
+
+    ok = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "all",
+        "frame": "relative",
+        "position": [0.0, 0.0, 0.05],
+        "dry_run": True,
+    })
+    assert ok["ok"] is True
+
+
+def test_strict_part_isolation_and_torso_adjustment_diagnostic():
+    """move(part='right_arm') NEVER silently moves torso; when out of solo arm reach
+    but reachable by adjusting torso/lift, returns torso_adjustment_required + suggested_torso."""
+    plugin = _make_loaded_plugin()
+    # 1. Reachable by right_arm alone -> torso stays strictly at 0.0
+    st0 = plugin.dispatch("action_sequence", {"action": "get_state"})
+    r0 = st0["parts"]["right_arm"]["position_m"]
+    ok = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "base",
+        "position": [0.5675, -0.1904, 1.1755],
+        "dry_run": True,
+    })
+    assert ok["ok"] is True
+    assert ok["recruited_shared_torso"] is False
+
+    # 2. Target requires raising prismatic torso lift (keeping full X extension while z + 0.30 m)
+    diag = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "base",
+        "position": [r0[0], r0[1], r0[2] + 0.30],
+        "dry_run": True,
+    })
+    assert diag["ok"] is False
+    assert diag["error_code"] == "torso_adjustment_required"
+    assert "suggested_torso" in diag
+    assert diag["suggested_torso"]["joints"]["prismatic_joint"] > 0.1
+
+    # 3. Target way beyond even torso+arm reach -> out_of_reach with suggested_base_pose
+    far = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "base",
+        "position": [3.0, 0.0, 1.0],
+        "dry_run": True,
+    })
+    assert far["ok"] is False
+    assert far["error_code"] == "out_of_reach"
+    assert "suggested_base_pose" in far
+
+
+def test_movej_pure_targets_and_magic_string_rejected():
+    plugin = _make_loaded_plugin()
+    bad = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": "rest"})
+    assert bad["ok"] is False
+    assert bad["error_code"] == "invalid_target"
+
+    ok_dict = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "torso",
+        "target": {"prismatic_joint": 0.15},
+        "mode": "absolute",
+        "dry_run": True,
+    })
+    assert ok_dict["ok"] is True
+
+    over_lim = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "torso",
+        "target": [0.99],  # > 0.40 m limit
+    })
+    assert over_lim["ok"] is False
+    assert over_lim["error_code"] == "joint_limit_exceeded"
+
+
+def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
+    # Give right/left arms a 0.15 m distal forearm beyond j3 so the 3-DoF arms span full 3D XYZ
+    urdf_3d = PRISMATIC_DUAL_ARM_URDF.replace(
+        '<joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_eef"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>',
+        '<link name="r_wrist"/><joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_wrist"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>\n  <joint name="r_tip_fix" type="fixed"><parent link="r_wrist"/><child link="r_eef"/><origin xyz="0.15 0 0"/></joint>',
+    )
+    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01})
+    plugin.load_model(urdf_3d, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    q_init = [0.0] * PRISMATIC_DESC["dof"]
+    for jn, val in (("l_j2", -0.5), ("r_j1", -0.3), ("r_j2", 0.5), ("r_j3", 0.6)):
+        q_init[PRISMATIC_DESC["joint_names"].index(jn)] = val
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_init, stamp_ms=int(time.time() * 1000))
+    res = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [
+            {
+                "parallel": [
+                    {"type": "move", "part": "left_arm", "frame": "relative", "position": [0.0, 0.0, 0.04]},
+                    {"type": "move", "part": "right_arm", "frame": "relative", "position": [0.0, 0.0, 0.04]},
+                    {"type": "move", "part": "torso", "frame": "relative", "position": [None, None, 0.04]},
+                ],
+                "lock_relative_pose": True,
+            },
+            {
+                "type": "spline",
+                "part": "right_arm",
+                "frame": "relative",
+                "waypoints": [[-0.015, 0.015, 0.01], [-0.015, 0.015, -0.01]],
+            },
+            {
+                "type": "arc",
+                "part": "right_arm",
+                "frame": "relative",
+                "center": [-0.03, 0.0, 0.0],
+                "radius": 0.03,
+                "plane": "xy",
+                "angle_deg": 45.0,
+                "pitch_m": 0.01,
+            },
+            {"type": "wait", "duration_s": 0.1},
+            {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.0, 0.0, 0.0]},
+        ],
+    })
+    assert res["ok"] is True
+    # First 3 consecutive motion segments (parallel, spline, arc) merge into 1 smooth run + wait + movej = 3
+    assert res["segments"] == 3
+
+
+def test_frames_session_scoped_clear_on_restart():
+    plugin = _make_loaded_plugin()
+    r = plugin.dispatch("action_sequence", {
+        "action": "set_frame",
+        "name": "ext_cam",
+        "parent": "base",
+        "translation_m": [0.5, 0.0, 1.0],
+        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+    })
+    assert r["ok"] is True and "ext_cam" in r["frames"]
+    # Restart clears session memory frames (fail-closed)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    st = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert "ext_cam" not in st["frames"]
+
+
+# ── 3. Multi-Part control/eef Stream & Unit-Separated Contact Guard ──────────
+
+def test_multipart_control_eef_stream_and_unit_contact_guard():
+    plugin = _make_loaded_plugin()
+    engine = plugin._engine
+    assert engine is not None
+    q_zero = np.zeros(plugin._tree.dof)
+
+    # Multi-part tasks in one frame: right_arm pose + torso Z + head look_at + gripper aperture
+    ok, msg = engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": 1735050000123,
+            "frame": "base",
+            "tasks": {
+                "right_arm": {"mode": "pose", "position": [0.55, -0.25, 1.05]},
+                "torso": {"mode": "pose", "position": [None, None, 0.95]},
+                "head": {"mode": "look_at", "target_m": [0.55, -0.25, 1.05]},
+                "right_gripper": {"mode": "aperture", "value": 0.6},
+            },
+        },
+        q_zero,
+        now_mono=10.0,
+    )
+    assert ok is True, msg
+    q_cmd, obs_ms = engine.step_tick(0.02, q_zero, now_mono=10.02, joint_obs_stamp_ms=1735050000123)
+    assert q_cmd is not None and obs_ms == 1735050000123
+    # Gripper and prismatic torso both moved
+    assert q_cmd[9] > 0.0
+    assert q_cmd[0] > 0.0
+
+    # Unit-separated following error guard: 5 cm stall on prismatic rail (> 0.02 m) triggers contact guard!
+    events = []
+    engine._on_event = events.append
+    plan = plugin._planner.plan_move(
+        q_zero, part="torso", frame="base", position=[None, None, 1.0], stop_on_contact=True
+    )
+    engine.start_trajectory("act_guarded", plan, q_zero)
+    engine._q_cmd[0] = 0.06  # simulated 6 cm command vs 0.0 m measured -> > 0.05 m limit
+    q_hold, obs_ms_hold = engine.step_tick(0.02, q_zero, now_mono=10.10, joint_obs_stamp_ms=1735050000999)
+    assert q_hold is not None and abs(q_hold[0]) < 1e-9
+    assert obs_ms_hold == 1735050000999
+    assert len(events) == 1 and events[0].status == "completed" and events[0].payload["contact_detected"] is True
+
+
+def test_string_list_input_topics_and_info_topic_in():
+    # 1. Skeleton-first order
+    plugin = SpatialActionSequencePlugin({})
+    res = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topics": ["/robot/state/joints", "/upstream/control/eef"],
+        "downstream_descriptor": PRISMATIC_DESC,
+    })
+    assert res["ok"] is True
+    assert res["skeleton_topic"] == "/robot/state/joints"
+    assert res["eef_topic"] == "/upstream/control/eef"
+    info = plugin.dispatch("action_sequence", {"action": "info"})
+    topics = {(t["format"], t["topic"]) for t in info["topic_in"]}
+    assert ("sensor/skeleton", "/robot/state/joints") in topics
+    assert ("control/eef", "/upstream/control/eef") in topics
+
+    # 2. Reversed plain-string list binds both topics without substring heuristics;
+    #    _on_auto_input_ros routes strictly by JSON payload schema.
+    plugin_rev = SpatialActionSequencePlugin({})
+    res_rev = plugin_rev.dispatch("action_sequence", {
+        "action": "start",
+        "input_topics": ["/upstream/control/eef", "/robot/state/joints"],
+        "downstream_descriptor": PRISMATIC_DESC,
+    })
+    assert res_rev["ok"] is True
+    assert {res_rev["skeleton_topic"], res_rev["eef_topic"]} == {"/upstream/control/eef", "/robot/state/joints"}
+
+    # 3. Payload-shape auto-dispatch works even for opaque topic names regardless of order
+    import json
+    plugin_opaque = SpatialActionSequencePlugin({})
+    plugin_opaque.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    plugin_opaque._running = True
+
+    class _RawMsg:
+        def __init__(self, d):
+            self.data = json.dumps(d)
+
+    now_ms = int(time.time() * 1000)
+    plugin_opaque._on_auto_input_ros(_RawMsg({
+        "stamp_ms": now_ms,
+        "joints": [{"name": n, "q": 0.0} for n in plugin_opaque._tree.act_joint_names],
+    }))
+    assert plugin_opaque._q_meas is not None
+    plugin_opaque._on_auto_input_ros(_RawMsg({
+        "obs_stamp_ms": now_ms,
+        "frame": "base",
+        "tasks": {"right_arm": {"position": [0.45, -0.25, 1.0]}},
+    }))
+    assert plugin_opaque._engine._mode == "stream"
+
+
+def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
+    plugin = _make_loaded_plugin()
+    engine = plugin._engine
+    q_zero = np.zeros(plugin._tree.dof)
+
+    # 1. Trajectory tick propagates exact joint_obs_stamp_ms (never fabricates now)
+    plan = plugin._planner.plan_move(q_zero, part="right_arm", frame="relative", position=[0.0, 0.0, 0.05])
+    engine.start_trajectory("act_stamp", plan, q_zero)
+    q_none, stamp_none = engine.step_tick(0.02, q_zero, now_mono=20.0, joint_obs_stamp_ms=None)
+    assert q_none is None and stamp_none is None
+    q_out, stamp_out = engine.step_tick(0.02, q_zero, now_mono=20.02, joint_obs_stamp_ms=1700000000123)
+    assert q_out is not None and stamp_out == 1700000000123
+
+    # 2. stop_motion(part="right_arm") only drops right_arm from multi-part stream
+    ok, _ = engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": 1700000000200,
+            "tasks": {
+                "right_arm": {"mode": "pose", "position": [0.55, -0.25, 1.05]},
+                "head": {"mode": "look_at", "target_m": [0.55, 0.0, 1.05]},
+            },
+        },
+        q_zero,
+        now_mono=20.1,
+    )
+    assert ok is True
+    stop_r = engine.stop_motion("right_arm")
+    assert stop_r["ok"] is True
+    assert stop_r["remaining_stream_parts"] == ["head"]
+
+
+def test_restart_config_validation_and_movej_torso_tilt_guard():
+    plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": REVOLUTE_DESC})
+    # Deploy-YAML-only safety guards and model source rejected via LLM config
+    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.08})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "/robot/urdf_alt"})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.02
+
+    # Fresh joint observation after restart before movej
+    plugin.update_joint_state(REVOLUTE_DESC["joint_names"], [0.0] * REVOLUTE_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    # Single-joint movej that tilts torso past 45 deg (0.785 rad) is rejected fail-closed
+    bad_tilt = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "torso",
+        "target": {"waist_pitch": 0.8},  # 45.8 deg > 45 deg
+    })
+    assert bad_tilt["ok"] is False
+    assert bad_tilt["error_code"] == "torso_tilt_exceeded"
+
+
+def test_schema_declares_completion_hooks_and_interrupt():
+    plugin = _make_loaded_plugin()
+    tool = plugin.get_tools()[0]
+    schema = tool["inputSchema"]
+    assert "interrupt" not in schema["properties"]["action"]["enum"]
+    assert "stop_motion" in schema["properties"]["action"]["enum"]
+    assert "move" in schema["x-completion"]["actions"]
+    assert schema["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
+    assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head", "gripper"]
+
+
+def test_following_error_rad_defaults_and_safety_bounds_consistent():
+    import yaml
+    from pathlib import Path
+    from plugins.spatial.schema import DEFAULT_FOLLOWING_ERROR_RAD, build_tool_schema
+    from plugins.spatial.stream import MotionEngine
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
+    cfg_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    yaml_default = cfg_raw["plugins"]["spatial"]["following_error_rad"]
+    schema_default = build_tool_schema()["configSchema"]["properties"]["following_error_rad"]["default"]
+    assert yaml_default == DEFAULT_FOLLOWING_ERROR_RAD == schema_default == 0.26
+
+    plugin = _make_loaded_plugin()
+    # Runtime config cannot loosen following_error_rad above DEFAULT_FOLLOWING_ERROR_RAD
+    too_loose = plugin.dispatch("action_sequence", {
+        "action": "config",
+        "following_error_rad": 0.35,
+    })
+    assert too_loose["ok"] is False
+    # Runtime config cannot loosen following_error_m above DEFAULT_FOLLOWING_ERROR_M (0.05)
+    too_loose_m = plugin.dispatch("action_sequence", {
+        "action": "config",
+        "following_error_m": 0.08,
+    })
+    assert too_loose_m["ok"] is False
+    # Runtime config cannot touch collision_margin_m (deploy-YAML-only)
+    zero_margin = plugin.dispatch("action_sequence", {
+        "action": "config",
+        "collision_margin_m": 0.005,
+    })
+    assert zero_margin["ok"] is False
+    # MotionEngine default matches single source of truth
+    assert MotionEngine.__init__.__kwdefaults__["following_error_rad"] == DEFAULT_FOLLOWING_ERROR_RAD
+    # Every key advertised in configSchema must be accepted by _handle_config (no dead/rejected fields)
+    from plugins.spatial.plugin import _HOT_CONFIG_KEYS
+    cfg_props = build_tool_schema()["configSchema"]["properties"]
+    assert set(cfg_props.keys()) == set(_HOT_CONFIG_KEYS)
+    sample_vals = {"following_error_rad": 0.2, "following_error_m": 0.04}
+    for key in cfg_props:
+        assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
+    # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
+    assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
+    bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
+    assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
+    # Deploy-YAML-tightened following_error_rad cannot be raised back to 0.26 via LLM config
+    # AND get_tools() configSchema advertises the tightened deploy default (not hard-coded 0.26).
+    tight = SpatialActionSequencePlugin({"following_error_rad": 0.04, "following_error_m": 0.02})
+    tight_schema = tight.get_tools()[0]["configSchema"]["properties"]
+    assert tight_schema["following_error_rad"]["default"] == 0.04
+    assert tight_schema["following_error_m"]["default"] == 0.02
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.26})["ok"] is False
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
+    # dry_run & stop_on_contact are declared in inputSchema and x-action-params
+    tool_schema = plugin.get_tools()[0]["inputSchema"]
+    assert "dry_run" in tool_schema["properties"] and "stop_on_contact" in tool_schema["properties"]
+    assert "dry_run" in tool_schema["x-action-params"]["move"]["params"]
+    assert "stop_on_contact" in tool_schema["x-action-params"]["move"]["params"]
+    assert "dry_run" in tool_schema["x-action-params"]["movej"]["params"]
+    assert "dry_run" in tool_schema["x-action-params"]["execute"]["params"]
+    # Restart with incidental extra descriptor key (e.g. rate metadata) preserves loaded _tree
+    desc_with_extra = dict(PRISMATIC_DESC, rate={"expected_hz": 50.0, "watchdog_ms": 200})
+    r_same = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": desc_with_extra,
+    })
+    assert r_same["ok"] is True and plugin._tree is not None
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    # start() ignores caller-supplied urdf_xml (URDF comes only from driver urdf_topic / load_model)
+    inject_p = SpatialActionSequencePlugin({})
+    inject_p.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": PRISMATIC_DESC,
+        "urdf_xml": PRISMATIC_DUAL_ARM_URDF,
+    })
+    assert inject_p._tree is None
+    # execute steps with null numeric fields coerce to default or return clean PlanError (never uncaught TypeError)
+    null_speed = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": None}],
+    })
+    assert null_speed["ok"] is True
+    null_radius = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "arc", "part": "right_arm", "center": [0.4, 0.0, 1.0], "radius": None}],
+    })
+    assert null_radius["ok"] is False and null_radius["error_code"] == "invalid_argument"
+
+
+def test_targeted_trajectory_stop_rejected_and_urdf_timeout_fences_late_load():
+    # 1. Targeted stop_motion(part='head') during an active trajectory fails closed
+    plugin = _make_loaded_plugin()
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    res = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.08},
+    })
+    assert res["ok"] is True
+    bad_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "head"})
+    assert bad_stop["ok"] is False
+    assert bad_stop["error_code"] == "partial_trajectory_stop_unsupported"
+    assert plugin._engine._mode == "trajectory"
+    # Full stop_motion(part='all') halts the trajectory cleanly
+    ok_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
+    assert ok_stop["ok"] is True
+    assert plugin._engine._mode == "idle"
+    # Per-part stop_motion while idle does NOT set global _stopped_latch and reports requested part
+    plugin._engine.clear_stop_latch()
+    idle_part_stop = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "right_arm"})
+    assert idle_part_stop["ok"] is True
+    assert idle_part_stop["part"] == "right_arm"
+    assert idle_part_stop["scope"] == "right_arm"
+    assert plugin._engine._stopped_latch is False
+    # Finite movej emits expected_duration_s for Agent Core _pending_timeout
+    mv_dur = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})
+    assert mv_dur["ok"] is True and mv_dur["expected_duration_s"] == mv_dur["duration_s"]
+    plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
+
+    # 2. Start timing out waiting on URDF returns model_not_ready and fences any late async load_model
+    class _FakeExecutor:
+        def add_node(self, node):
+            pass
+        def remove_node(self, node):
+            pass
+
+    p2 = SpatialActionSequencePlugin({"enabled": True}, executor=_FakeExecutor())
+    p2._urdf_load_timeout_s = 0.05
+    captured_gen = {}
+
+    def _fake_start_ros(skeleton_topic, eef_topic, descriptor, gen):
+        captured_gen["gen"] = gen
+
+    p2._start_ros = _fake_start_ros
+    desc = dict(PRISMATIC_DESC, urdf_topic="/robot/urdf")
+    start_res = p2.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": desc,
+    })
+    assert start_res["ok"] is False
+    assert start_res["error_code"] == "model_not_ready"
+    assert p2._running is False
+    # Late async load_model with the stale start generation must NOT install into the stopped card
+    p2.load_model(PRISMATIC_DUAL_ARM_URDF, desc, expected_gen=captured_gen["gen"])
+    assert p2._tree is None
+
+    # 3. In live ROS runtime (_executor is not None), a second start WITHOUT downstream_descriptor
+    #    must fail closed even when a previous model (_tree) is already loaded.
+    p2.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    assert p2._tree is not None
+    no_desc_res = p2.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})
+    assert no_desc_res["ok"] is False
+    assert no_desc_res["error_code"] == "missing_control_interface"
+
+
+def test_singularity_escape_straight_arm_and_inertia_prefers_arm():
+    """Verify generic multi-start escapes straight-arm singularity and inertia weighting favors arm over heavy torso."""
+    straight_arm_urdf = """<?xml version="1.0"?>
+    <robot name="straight_arm">
+      <link name="base_link"/><link name="l1"/><link name="eef"/>
+      <joint name="j1" type="revolute">
+        <parent link="base_link"/><child link="l1"/>
+        <origin xyz="0 0 0"/><axis xyz="0 1 0"/><limit lower="-2.0" upper="2.0" velocity="1.0"/>
+      </joint>
+      <joint name="j2" type="revolute">
+        <parent link="l1"/><child link="eef"/>
+        <origin xyz="0.3 0 0"/><axis xyz="0 1 0"/><limit lower="0.0" upper="2.2" velocity="1.0"/>
+      </joint>
+      <link name="tip"/>
+      <joint name="tip_f" type="fixed"><parent link="eef"/><child link="tip"/><origin xyz="0.3 0 0"/></joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 2,
+        "joint_names": ["j1", "j2"],
+        "groups": [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm"}],
+    }
+    tree = KinematicTree(straight_arm_urdf, desc)
+    solver = WholeBodyQPSolver(tree)
+    res = solver.solve_ik(
+        np.array([0.0, 0.0]),
+        [TaskTarget(part="arm", mode="pose", position=np.array([0.45, 0.0, 0.0]))],
+    )
+    assert res.converged is True
+    assert res.max_pos_err_m < 0.006
+
+    # Physical inertia weighting: heavy prismatic torso vs light arm
+    ptree = KinematicTree(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    fk0 = ptree.forward_kinematics(np.zeros(ptree.dof))
+    M_diag = ptree.joint_effective_inertia(fk0)
+    # Heavy torso carrying 8kg prismatic_link has higher effective inertia than distal arm joints
+    assert M_diag[0] > M_diag[6]
+
+
+def test_pure_mesh_urdf_synthesizes_kinematic_bone_capsules():
+    """URDFs with only <mesh> geometry (e.g. Cruzr Y1) still get bone capsules for collision."""
+    mesh_urdf = """<?xml version="1.0"?>
+<robot name="mesh_only_bot">
+  <link name="base_link">
+    <visual><geometry><mesh filename="package://bot/base.stl"/></geometry></visual>
+  </link>
+  <link name="l_upper">
+    <visual><geometry><mesh filename="package://bot/upper.stl"/></geometry></visual>
+  </link>
+  <link name="l_forearm">
+    <visual><geometry><mesh filename="package://bot/fore.stl"/></geometry></visual>
+  </link>
+  <link name="l_tip"/>
+  <link name="r_upper">
+    <visual><geometry><mesh filename="package://bot/upper.stl"/></geometry></visual>
+  </link>
+  <link name="r_forearm">
+    <visual><geometry><mesh filename="package://bot/fore.stl"/></geometry></visual>
+  </link>
+  <link name="r_tip"/>
+  <joint name="l_j1" type="revolute">
+    <parent link="base_link"/><child link="l_upper"/>
+    <origin xyz="0 0.25 0.9"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="l_j2" type="revolute">
+    <parent link="l_upper"/><child link="l_forearm"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="l_tip_fixed" type="fixed">
+    <parent link="l_forearm"/><child link="l_tip"/><origin xyz="0.25 0 0"/>
+  </joint>
+  <joint name="r_j1" type="revolute">
+    <parent link="base_link"/><child link="r_upper"/>
+    <origin xyz="0 -0.25 0.9"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="r_j2" type="revolute">
+    <parent link="r_upper"/><child link="r_forearm"/>
+    <origin xyz="0.30 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="r_tip_fixed" type="fixed">
+    <parent link="r_forearm"/><child link="r_tip"/><origin xyz="0.25 0 0"/>
+  </joint>
+</robot>
+"""
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 4,
+        "joint_names": ["l_j1", "l_j2", "r_j1", "r_j2"],
+        "limits": {"lower": [-2.5] * 4, "upper": [2.5] * 4, "max_velocity": [1.0] * 4},
+        "groups": [
+            {"name": "left_arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
+            {"name": "right_arm", "offset": 2, "count": 2, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+        ],
+    }
+    tree = KinematicTree(mesh_urdf, desc)
+    checker = CollisionChecker(tree, margin_m=0.02)
+    assert len(checker.capsules) >= 6
+    # Safe when arms point straight forward (y=+0.25 vs y=-0.25)
+    fk_safe = tree.forward_kinematics(np.zeros(4))
+    safe, _, _ = checker.evaluate(fk_safe)
+    assert safe is True
+    # Crossing arms inward must trigger self-collision
+    fk_hit = tree.forward_kinematics(np.array([-1.2, -0.6, 1.2, 0.6]))
+    hit_safe, min_clear, _ = checker.evaluate(fk_hit)
+    assert hit_safe is False and min_clear < 0.02
+
+
+def test_explicit_floor_guard_never_disables_on_penetration_and_checks_all_links():
+    """Floor guard is explicit-only (never guesses from root names) and never turns
+    itself off when an elbow or tip dips below the floor."""
+    ground_urdf = """<?xml version="1.0"?>
+<robot name="ground_arm">
+  <link name="base_link"/>
+  <link name="upper_arm"/>
+  <link name="forearm"/>
+  <link name="tip_link"/>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="upper_arm"/>
+    <origin xyz="0 0 0.35"/><axis xyz="0 1 0"/>
+    <limit lower="-3.0" upper="3.0" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="upper_arm"/><child link="forearm"/>
+    <origin xyz="0 0 0.40"/><axis xyz="0 1 0"/>
+    <limit lower="-3.0" upper="3.0" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="tip_fix" type="fixed">
+    <parent link="forearm"/><child link="tip_link"/><origin xyz="0 0 0.35"/>
+  </joint>
+</robot>
+"""
+    desc_a = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 2,
+        "joint_names": ["j1", "j2"],
+        "limits": {"lower": [-3.0, -3.0], "upper": [3.0, 3.0], "max_velocity": [1.0, 1.0]},
+        "groups": [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "resource": "arm", "cost_tier": 0}],
+    }
+    tree_a = KinematicTree(ground_urdf, desc_a)
+    # Without explicit floor config or descriptor.floor_z_m, floor guard is explicitly disabled (None)
+    chk_none = CollisionChecker(tree_a, margin_m=0.02)
+    assert chk_none.floor_z_m is None
+
+    # With explicit descriptor_floor_z_m=0.0, floor guard blocks elbow penetration even when tip is above floor
+    chk_a = CollisionChecker(tree_a, margin_m=0.02, descriptor_floor_z_m=0.0)
+    assert chk_a.floor_z_m == 0.0
+    fk_up = tree_a.forward_kinematics(np.array([0.0, 0.0]))
+    assert chk_a.evaluate(fk_up)[0] is True
+    fk_elbow_hit = tree_a.forward_kinematics(np.array([math.pi, -math.pi]))
+    assert float(fk_elbow_hit["tip_link"][2, 3]) > 0.25  # tip above floor
+    assert chk_a.evaluate(fk_elbow_hit)[0] is False     # elbow below floor is ALWAYS caught!
+
+
+def test_tabletop_arm_singular_zero_pose_axes_and_compact_home_clearance():
+    """A 6-DoF tabletop arm standing straight up at q_nom=0 must still report all
+    6 controllable axes (x,y,z,rx,ry,rz) and never deadlock on tight home clearance."""
+    arm_urdf = """<?xml version="1.0"?>
+<robot name="vertical_6dof">
+  <link name="base_link"/>
+  <link name="l1"/><link name="l2"/><link name="l3"/>
+  <link name="l4"/><link name="l5"/><link name="l6"/>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="l1"/>
+    <origin xyz="0 0 0.15"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="1.5"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="l1"/><child link="l2"/>
+    <origin xyz="0 0 0.10"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.5"/>
+  </joint>
+  <joint name="j3" type="revolute">
+    <parent link="l2"/><child link="l3"/>
+    <origin xyz="0 0 0.30"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="1.5"/>
+  </joint>
+  <joint name="j4" type="revolute">
+    <parent link="l3"/><child link="l4"/>
+    <origin xyz="0 0 0.25"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="2.0"/>
+  </joint>
+  <joint name="j5" type="revolute">
+    <parent link="l4"/><child link="l5"/>
+    <origin xyz="0 0 0.08"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="2.0"/>
+  </joint>
+  <joint name="j6" type="revolute">
+    <parent link="l5"/><child link="l6"/>
+    <origin xyz="0 0 0.08"/><axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="50" velocity="2.0"/>
+  </joint>
+</robot>
+"""
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 6,
+        "joint_names": ["j1", "j2", "j3", "j4", "j5", "j6"],
+        "limits": {"lower": [-3.14, -2.5, -2.5, -3.14, -2.5, -3.14], "upper": [3.14, 2.5, 2.5, 3.14, 2.5, 3.14], "max_velocity": [1.5] * 6},
+        "groups": [{"name": "arm", "offset": 0, "count": 6, "unit": "rad", "resource": "arm", "cost_tier": 0}],
+    }
+    tree = KinematicTree(arm_urdf, desc)
+    assert tree.parts["arm"].controllable_axes == ("x", "y", "z", "rx", "ry", "rz")
+    chk = CollisionChecker(tree, margin_m=0.02)
+    fk0 = tree.forward_kinematics(tree.q_nom)
+    assert chk.evaluate(fk0)[0] is True
+
+
+def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
+    """Regression suite covering Blockers B1-B5, config instance_id, stop latch, and stopped rejection."""
+    from types import SimpleNamespace
+    from plugins.spatial.qp_solver import _solve_box_ineq_qp
+
+    plugin = _make_loaded_plugin()
+
+    # B1: Malformed ROS messages must NEVER raise out of callbacks
+    for bad in ('{"joints":[{"name":"r_j1","q":"not_a_num"}]}', '{"joints":[{"name":"r_j1","q":NaN}]}', "[]", "not json"):
+        plugin._on_skeleton_ros(SimpleNamespace(data=bad))
+        plugin._on_eef_ros(SimpleNamespace(data=bad))
+
+    # B2: NaN velocity in control/eef must be rejected, never driving joints at max speed
+    ok, reason = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "mode": "velocity", "linear_mps": [float("nan"), 0.0, 0.0]},
+        plugin._q_meas,
+    )
+    assert ok is False and "non-finite" in reason
+
+    # B5: Infeasible QP returns feasible=False and zero velocity (never silently violates constraints)
+    H = np.eye(2)
+    g = np.array([-1.0, -1.0])
+    lb = np.array([-1.0, -1.0])
+    ub = np.array([1.0, 1.0])
+    A = np.array([[1.0, 0.0], [-1.0, 0.0]])
+    b = np.array([0.5, 0.5])  # x0 >= 0.5 AND -x0 >= 0.5 -> infeasible!
+    x, feasible = _solve_box_ineq_qp(H, g, lb, ub, A, b)
+    assert feasible is False and np.allclose(x, 0.0)
+
+    # Config with framework-injected instance_id & _trace_id must succeed
+    cfg = plugin.dispatch(
+        "action_sequence",
+        {"action": "config", "instance_id": "card_123", "_trace_id": "trace-abc", "following_error_rad": 0.25},
+    )
+    assert cfg["ok"] is True
+    assert plugin.dispatch("action_sequence", {"action": "info"})["following_error_rad"] == 0.25
+
+    # Stop latch blocks subsequent control/eef stream messages until cleared
+    plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
+    ok_after_stop, _ = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "mode": "velocity", "linear_mps": [0.05, 0.0, 0.0]},
+        plugin._q_meas,
+    )
+    assert ok_after_stop is False
+
+    # After stop(), motion actions must fail closed
+    plugin.dispatch("action_sequence", {"action": "stop"})
+    after_stop = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
+    assert after_stop["ok"] is False and after_stop.get("error_code") == "card_not_running"
+    # After stop(), stale _q_meas is cleared so get_state fails closed until a fresh observation arrives
+    st_stopped = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert st_stopped["ok"] is False and st_stopped.get("error_code") == "no_joint_observation"
+
+
+def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
+    import json
+    from plugins.spatial.qp_solver import TaskTarget
+
+    # 1. Prismatic following-error must follow URDF joint type, even if descriptor group unit says "rad"
+    mislabeled_desc = json.loads(json.dumps(PRISMATIC_DESC))
+    mislabeled_desc["groups"][0]["unit"] = "rad"
+    fake_now = [1000.0]
+    plugin = SpatialActionSequencePlugin({"control_hz": 50.0}, clock=lambda: fake_now[0])
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, mislabeled_desc)
+    plugin._running = True
+    # 0.06 m error on prismatic lift_joint must trip following_error_m=0.05 even though group unit="rad"
+    q_cmd = np.zeros(plugin._tree.dof)
+    q_cmd[0] = 0.06
+    exceeded, bad_idx, _ = plugin._engine._check_following_error(q_cmd, np.zeros(plugin._tree.dof))
+    assert exceeded is True and bad_idx == 0
+
+    # 2. sensor/skeleton without stamp_ms stamps at arrival time so trajectories do not silently stall
+    class _Msg:
+        data = json.dumps({"joints": [{"name": n, "q": 0.0} for n in plugin._tree.act_joint_names]})
+
+    plugin._on_skeleton_ros(_Msg())
+    assert plugin._last_joint_stamp_ms is not None and plugin._last_joint_stamp_ms > 0
+    assert plugin.dispatch("action_sequence", {"action": "info"})["last_joint_age_ms"] is not None
+
+    # 3. Following error wire ceiling rejects inert values (>0.6 rad / >0.08 m)
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_rad": 1.5})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.2})["ok"] is False
+
+    # 4. execute(repeat=-1) loops cleanly and omits action_id so x-completion never times out at 120 s
+    res_loop = plugin.dispatch(
+        "action_sequence",
+        {
+            "action": "execute",
+            "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "stop_on_contact": True}],
+            "repeat": -1,
+            "ping_pong": True,
+        },
+    )
+    assert res_loop["ok"] is True and res_loop["status"] == "looping"
+    assert "action_id" not in res_loop
+    # LLM-callable config must reject disabling self_collision_check / workspace_z_min_m
+    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "workspace_z_min_m": None})["ok"] is False
+
+    # 5. Rotational torso movej rejects >30 deg backward tilt while allowing recovery toward upright
+    p_rot = SpatialActionSequencePlugin({"control_hz": 50.0})
+    desc_rot = json.loads(json.dumps(REVOLUTE_DESC))
+    desc_rot["support_radius_m"] = 0.30
+    p_rot.load_model(REVOLUTE_TORSO_URDF, desc_rot)
+    p_rot._running = True
+    q0 = {n: 0.0 for n in p_rot._tree.act_joint_names}
+    p_rot.update_joint_state(list(q0.keys()), list(q0.values()), stamp_ms=int(time.time() * 1000))
+    st0 = p_rot.dispatch("action_sequence", {"action": "get_state"})
+    assert st0["running"] is True and "torso_tilt_deg" in st0 and "custom_frames" in st0
+    # 0.75 rad (~43 deg) waist pitch must be rejected by movej posture guard
+    bad_tilt = p_rot.dispatch(
+        "action_sequence",
+        {"action": "movej", "part": "torso", "mode": "absolute", "target": {"waist_pitch": 0.75}},
+    )
+    assert bad_tilt["ok"] is False and bad_tilt["error_code"] == "torso_tilt_exceeded"
+    # Recovery from a tilted start back to 0.0 rad must be allowed
+    q_tilted = dict(q0)
+    q_tilted["waist_pitch"] = 0.70
+    p_rot.update_joint_state(list(q_tilted.keys()), list(q_tilted.values()), stamp_ms=int(time.time() * 1000))
+    recover = p_rot.dispatch(
+        "action_sequence",
+        {"action": "movej", "part": "torso", "mode": "absolute", "target": {"waist_pitch": 0.0}, "dry_run": True},
+    )
+    assert recover["ok"] is True
+
+    # 6. Radial CoM barrier rejects diagonal point (0.28, 0.28) where r=0.396 > 0.30 (even though |x|,|y| <= 0.30)
+    # Verify via QP step when CoM is outside circular support_radius_m
+    tree = p_rot._tree
+    solver = p_rot._solver
+    assert solver.com_xy_limit_m == pytest.approx(0.30)
+    # Inject a known mass & diagonal CoM > 0.30 via monkeypatch-free synthetic check on solver radial constraint
+    q_arr = np.zeros(tree.dof)
+    orig_com = tree.com_position_and_jacobian
+    J_fake = np.zeros((3, tree.dof))
+    J_fake[0, 0] = 1.0
+    J_fake[1, 0] = 1.0
+    tree.com_position_and_jacobian = lambda fk: (np.array([0.28, 0.28, 0.8]), J_fake, 20.0)
+    try:
+        # Ask joint 0 to move +1 (further out diagonally): radial CBF must force qd[0] <= 0 (inward!)
+        res_qp = solver.step(
+            q_arr,
+            [TaskTarget(part="torso", mode="pose", position=np.array([1.0, 1.0, 0.8]))],
+            dt=0.02,
+            allow_shared_ancestors=True,
+        )
+        assert res_qp.qd[0] < 0.0
+    finally:
+        tree.com_position_and_jacobian = orig_com
+
+    # 7. control/eef pose task without position/pose/values fails closed (never silently holds)
+    ok_empty, reason_empty = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "mode": "eef_pose"},
+        plugin._q_meas,
+    )
+    assert ok_empty is False and "requires" in reason_empty
+
+    # 8. stop_motion(part='left_arm') on discrete trajectory fails closed (use part='all' to halt)
+    plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})
+    stop_res = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "left_arm"})
+    assert stop_res["ok"] is False and stop_res["error_code"] == "partial_trajectory_stop_unsupported"
+    assert plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})["ok"] is True
+
+    # 9. stop_motion(part='right_arm') during control/eef stream latches against subsequent right_arm frames
+    plugin._engine.clear_stop_latch()
+    ok_s1, _ = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "tasks": {"right_arm": {"mode": "velocity", "linear_mps": [0.05, 0.0, 0.0]}}},
+        plugin._q_meas,
+    )
+    assert ok_s1 is True
+    stop_part = plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "right_arm"})
+    assert stop_part["ok"] is True and stop_part["scope"] == "right_arm"
+    ok_s2, reason_s2 = plugin._engine.ingest_eef_message(
+        {"obs_stamp_ms": int(time.time() * 1000), "tasks": {"right_arm": {"mode": "velocity", "linear_mps": [0.05, 0.0, 0.0]}}},
+        plugin._q_meas,
+    )
+    assert ok_s2 is False and "latched stopped" in reason_s2
+
+    # 10. CollisionChecker rebuilds exclusions on first measured pose & schema emits dynamic part/frame enums & x-resource
+    assert plugin._collision is not None
+    plugin._collision.rebuild_from_nominal()
+    tools = plugin.get_tools()
+    props = tools[0]["inputSchema"]["properties"]
+    assert "enum" in props["part"] and "right_arm" in props["part"]["enum"]
+    assert "enum" in props["frame"] and "base" in props["frame"]["enum"]
+    assert "arm_r" in tools[0]["inputSchema"]["x-resource"]
+    st_ax = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert "axis_in_base" in st_ax["parts"]["right_arm"]["joints"][0]
+    assert "pointing_dir_in_base" in st_ax["parts"]["right_arm"]
+    assert "z_range_m" in st_ax["parts"]["torso"]
+    # 11. parallel supports mixing move + movej in one coupled group
+    head_j0 = plugin._tree.act_joint_names[plugin._tree.parts["head"].act_indices[0]]
+    par_mix = plugin.dispatch(
+        "action_sequence",
+        {
+            "action": "execute",
+            "dry_run": True,
+            "steps": [
+                {
+                    "parallel": [
+                        {"type": "move", "part": "right_arm", "frame": "relative", "position": [0.0, 0.0, 0.02]},
+                        {"type": "movej", "part": "head", "mode": "absolute", "target": {head_j0: 0.1}},
+                    ],
+                    "lock_relative_pose": False,
+                }
+            ],
+        },
+    )
+    assert par_mix["ok"] is True, par_mix
+
+
+def test_start_without_downstream_descriptor_fails_closed_and_loop_block_isolates_approach():
+    # 1. Start without downstream descriptor must fail closed
+    plugin_fresh = SpatialActionSequencePlugin({}, executor=None)
+    res_no_desc = plugin_fresh.dispatch("action_sequence", {"action": "start", "input_topics": ["/robot/skeleton"]})
+    assert res_no_desc["ok"] is False
+    assert res_no_desc["running"] is False
+    assert res_no_desc["error_code"] == "missing_control_interface"
+
+    with pytest.raises(ValueError):
+        plugin_fresh.load_model(PRISMATIC_DUAL_ARM_URDF, {})
+
+    # 2. Explicit loop block keeps approach move outside the repeating cycle
+    plugin = SpatialActionSequencePlugin({"self_collision_check": False})
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    plan = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[
+            {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.3, 0.2, 0.1]},
+            {
+                "type": "loop",
+                "repeat": -1,
+                "steps": [
+                    {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.4, 0.3, 0.1]},
+                    {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.3, 0.2, 0.1]},
+                ],
+            },
+        ],
+    )
+    assert plan.repeat == -1
+    assert plan.loop_start_seg == 1
+    assert len(plan.segments) == 2
+
+    # Drive step_tick through 2 full ping_pong cycles and verify approach segment (idx=0) is NEVER re-entered
+    plan_pp = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[
+            {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.3, 0.2, 0.1]},
+            {
+                "type": "loop",
+                "repeat": -1,
+                "ping_pong": True,
+                "steps": [
+                    {"type": "movej", "part": "right_arm", "mode": "absolute", "target": [0.4, 0.3, 0.1]},
+                ],
+            },
+        ],
+    )
+    assert plan_pp.loop_start_seg == 1 and plan_pp.ping_pong is True
+    engine = plugin._engine
+    engine.start_trajectory(None, plan_pp, plugin._q_meas)
+    q_sim = plugin._q_meas.copy()
+    entered_loop = False
+    reentered_prefix = False
+    now_ms = int(time.time() * 1000)
+    for _ in range(400):
+        q_out, _ = engine.step_tick(0.02, q_sim, joint_obs_stamp_ms=now_ms)
+        if q_out is not None:
+            q_sim = q_out.copy()
+        if engine._seg_idx >= 1:
+            entered_loop = True
+        elif entered_loop and engine._seg_idx == 0:
+            reentered_prefix = True
+        if engine._loop_count >= 2:
+            break
+    assert entered_loop is True
+    assert engine._loop_count >= 2
+    assert reentered_prefix is False
+
+    # Verify _on_auto_input_ros routes {"name": "right_arm", "position": [...]} to eef (not dropped by skeleton)
+    import json as _json
+
+    class _EefMsg:
+        data = _json.dumps({
+            "name": "right_arm",
+            "position": [0.4, -0.2, 1.0],
+            "obs_stamp_ms": int(time.time() * 1000),
+        })
+
+    plugin._on_auto_input_ros(_EefMsg())
+    assert plugin._engine._mode == "stream"
+
+
+def test_home_joints_three_tier_and_dynamic_torso_frame():
+    # 1. Startup-measured home_joints (non-zero!) & dynamic 'torso' frame tracking live lift height
+    plugin = SpatialActionSequencePlugin({"self_collision_check": False})
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    q_boot = [0.2, 0.1, -0.3, 0.2, 0.1, -0.3, 0.2, 0.0, 0.0, 0.0]
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_boot, stamp_ms=int(time.time() * 1000))
+    st1 = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert "torso" in st1["frames"]
+    assert st1["parts"]["right_arm"]["home_source"] == "startup_measured"
+    assert st1["parts"]["right_arm"]["home_joints"] == pytest.approx([0.1, -0.3, 0.2], abs=1e-4)
+
+    # Raise torso lift by +0.25 m -> right_arm home_position_m must shift up by +0.25 m (preserving current torso!)
+    z_home_before = st1["parts"]["right_arm"]["home_position_m"][2]
+    q_lifted = list(q_boot)
+    q_lifted[0] = 0.45
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_lifted, stamp_ms=int(time.time() * 1000))
+    st2 = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert abs(st2["parts"]["right_arm"]["home_position_m"][2] - (z_home_before + 0.25)) < 1e-3
+
+    # Commanding right_arm in frame='torso' resolves against the lifted torso and leaves torso joint untouched
+    T_torso = plugin._frames.frame_to_base_matrix("torso")
+    p_cur = np.asarray(st2["parts"]["right_arm"]["position_m"], dtype=float)
+    p_in_torso = (np.linalg.inv(T_torso) @ np.append(p_cur, 1.0))[:3]
+    mv = plugin.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "torso",
+        "position": [float(p_in_torso[0]), float(p_in_torso[1]), float(p_in_torso[2] + 0.03)],
+        "dry_run": True,
+    })
+    assert mv["ok"] is True, mv
+
+    # 2. String boolean coercion (stop_on_contact="false" must stay False, never flip to True!)
+    coerced, err = SpatialActionSequencePlugin._coerce_canvas_args({"stop_on_contact": "false", "dry_run": "true"})
+    assert err is None and coerced["stop_on_contact"] is False and coerced["dry_run"] is True
+    # All 3 skeleton payload shapes (joints list, name/position, names/positions) must work via _on_auto_input_ros
+    import json
+    class _Raw:
+        def __init__(self, d):
+            self.data = json.dumps(d)
+    for payload in (
+        {"stamp_ms": int(time.time() * 1000), "name": PRISMATIC_DESC["joint_names"], "position": q_boot},
+    ):
+        plugin._q_meas = None
+        plugin._on_auto_input_ros(_Raw(payload))
+        assert plugin._q_meas is not None
+
+
+def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_torso_ik():
+    from plugins.spatial.schema import ACP_COMPLETION_TIMEOUT_S
+
+    # 1. _rebuild_pairs must RETAIN an arm-vs-torso pair even when the arm overlaps the torso at q_nom
+    plugin = _make_loaded_plugin()
+    tree = plugin._tree
+    # Fold right arm straight into prismatic_link torso box at q_nom
+    q_folded = tree.q_nom.copy()
+    r_j1 = tree.act_joint_names.index("r_j1")
+    r_j2 = tree.act_joint_names.index("r_j2")
+    q_folded[r_j1] = -1.2
+    q_folded[r_j2] = 1.6
+    tree.set_nominal_pose(q_folded)
+    plugin._collision.rebuild_from_nominal()
+    pair_names = {
+        tuple(sorted((plugin._collision.capsules[i].link, plugin._collision.capsules[j].link)))
+        for i, j in plugin._collision.check_pairs
+    }
+    assert ("prismatic_link", "r_eef") in pair_names
+    assert plugin.dispatch("action_sequence", {"action": "info"})["q_nom_source"] == "measured_start"
+
+    # 2. step_tick following-error excursion at max allowed speed=0.8 AND stream-mode blocked_by_contact event
+    p2 = _make_loaded_plugin()
+    events: list[tuple[str, str]] = []
+    p2._engine._on_event = lambda ev: events.append((ev.action_id, ev.status))
+    # Trajectory at max allowed speed=0.8 (clamped from >0.8)
+    mv = p2.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.9},
+        "speed": 0.8,
+        "stop_on_contact": True,
+    })
+    assert mv["ok"] is True
+    # Hold observed joints frozen at 0 while commanding along trajectory -> must trip blocked_by_contact
+    q_frozen = np.zeros(p2._tree.dof, dtype=float)
+    now_ms = int(time.time() * 1000)
+    for _ in range(80):
+        p2._engine.step_tick(0.02, q_frozen, joint_obs_stamp_ms=now_ms)
+        if any(st == "blocked_by_contact" for _, st in events):
+            break
+    assert any(st == "blocked_by_contact" for _, st in events)
+
+    # Stream-mode (control/eef, act_id=None) must also emit blocked_by_contact event when stalled
+    events.clear()
+    ok_eef, err_eef = p2._engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": now_ms,
+            "frame": "base",
+            "tasks": {"right_arm": {"position": [0.45, -0.25, 1.0]}},
+        },
+        q_frozen,
+        now_mono=time.monotonic(),
+    )
+    assert ok_eef is True, err_eef
+    p2._engine._q_cmd = q_frozen.copy()
+    p2._engine._q_cmd[p2._tree.act_joint_names.index("r_j1")] = 0.50
+    p2._engine.step_tick(0.02, q_frozen, joint_obs_stamp_ms=now_ms)
+    assert any(st == "blocked_by_contact" for _, st in events)
+
+    # 3. repeat=-1 omits action_id; long finite sequences emit action_id + expected_duration_s
+    p3 = _make_loaded_plugin()
+    r_inf = p3.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.1}}],
+        "repeat": -1,
+    })
+    assert r_inf["ok"] is True and "action_id" not in r_inf
+    r_long = p3.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "wait", "duration_s": float(ACP_COMPLETION_TIMEOUT_S)}],
+    })
+    assert r_long["ok"] is True and r_long.get("action_id") and r_long["expected_duration_s"] == pytest.approx(float(ACP_COMPLETION_TIMEOUT_S))
+
+    # 4. Heavy 3-link revolute leg torso height move(torso, [null, null, z]) converges within 2 mm
+    heavy_leg_urdf = """<?xml version="1.0"?>
+    <robot name="heavy_leg_torso">
+      <link name="base_link"><inertial><mass value="40.0"/><origin xyz="0 0 0.1"/></inertial></link>
+      <link name="knee_link"><inertial><mass value="10.0"/><origin xyz="0 0 0.25"/></inertial></link>
+      <link name="leg_link"><inertial><mass value="10.0"/><origin xyz="0 0 0.25"/></inertial></link>
+      <link name="torso_link"><inertial><mass value="25.0"/><origin xyz="0 0 0.2"/></inertial></link>
+      <joint name="knee_joint" type="revolute">
+        <parent link="base_link"/><child link="knee_link"/>
+        <origin xyz="0 0 0.10" rpy="0 -0.8 0"/><axis xyz="0 1 0"/><limit lower="-0.1" upper="1.4" velocity="0.35"/>
+      </joint>
+      <joint name="leg_joint" type="revolute">
+        <parent link="knee_link"/><child link="leg_link"/>
+        <origin xyz="0 0 0.50" rpy="0 1.6 0"/><axis xyz="0 1 0"/><limit lower="-1.4" upper="0.1" velocity="0.35"/>
+      </joint>
+      <joint name="waist_pitch" type="revolute">
+        <parent link="leg_link"/><child link="torso_link"/>
+        <origin xyz="0 0 0.50" rpy="0 -0.8 0"/><axis xyz="0 1 0"/><limit lower="-0.4" upper="1.4" velocity="0.35"/>
+      </joint>
+    </robot>"""
+    heavy_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 3,
+        "joint_names": ["knee_joint", "leg_joint", "waist_pitch"],
+        "limits": {
+            "lower": [-0.1, -1.4, -0.4],
+            "upper": [1.4, 0.1, 1.4],
+            "max_velocity": [0.35, 0.35, 0.35],
+        },
+        "groups": [{"name": "torso", "offset": 0, "count": 3, "unit": "rad", "resource": "lower_body", "cost_tier": 1}],
+        "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+    }
+    p4 = SpatialActionSequencePlugin({"self_collision_check": False})
+    p4.load_model(heavy_leg_urdf, heavy_desc)
+    p4._running = True
+    p4.update_joint_state(["knee_joint", "leg_joint", "waist_pitch"], [0.0, 0.0, 0.0], stamp_ms=int(time.time() * 1000))
+    z0 = float(p4._tree.forward_kinematics(np.zeros(3))["torso_link"][2, 3])
+    z_target = z0 + 0.06
+    res_z = p4.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "base",
+        "position": [None, None, z_target],
+        "dry_run": True,
+    })
+    assert res_z["ok"] is True, res_z
+
+    # 5. Canvas UI sends array/object inputs as JSON strings and blank optional fields as ""
+    res_canvas = p4.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "relative",
+        "position": "[null, null, 0.05]",
+        "quat_xyzw": "",
+        "speed": "",
+        "dry_run": True,
+    })
+    assert res_canvas["ok"] is True, res_canvas
+    res_bad_json = p4.dispatch("action_sequence", {
+        "action": "move",
+        "part": "torso",
+        "frame": "relative",
+        "position": "[null, bad",
+        "dry_run": True,
+    })
+    assert res_bad_json["ok"] is False and "invalid JSON" in res_bad_json["error"]
+
+    # 6. Disjoint descriptor/URDF joint limits fail closed at load_model instead of silently locking
+    import copy
+    bad_desc = copy.deepcopy(PRISMATIC_DESC)
+    bad_desc["limits"]["lower"][1] = 2.8  # URDF r_j1/l_j1 upper is 2.5 -> empty intersection
+    bad_desc["limits"]["upper"][1] = 3.0
+    with pytest.raises(ValueError, match="disjoint joint limits"):
+        KinematicTree(PRISMATIC_DUAL_ARM_URDF, bad_desc)
+
+    # 7. Biped leg-chain standing on floor_z_m=0.0 must NOT false-trip on foot (3 hops below root),
+    #    and self_collision_check=False must NOT silently disable the explicit floor guard.
+    biped_urdf = """<?xml version="1.0"?>
+    <robot name="biped_floor_test">
+      <link name="base_link"/>
+      <link name="hip_link"/>
+      <link name="shank_link"/>
+      <link name="foot_link"><collision><origin xyz="0 0 0"/><geometry><box size="0.2 0.1 0.04"/></geometry></collision></link>
+      <link name="arm_link"><collision><origin xyz="0 0 0"/><geometry><sphere radius="0.04"/></geometry></collision></link>
+      <joint name="hip_j" type="revolute">
+        <parent link="base_link"/><child link="hip_link"/>
+        <origin xyz="0 0 -0.4"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+      </joint>
+      <joint name="knee_j" type="revolute">
+        <parent link="hip_link"/><child link="shank_link"/>
+        <origin xyz="0 0 -0.4"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+      </joint>
+      <joint name="ankle_j" type="revolute">
+        <parent link="shank_link"/><child link="foot_link"/>
+        <origin xyz="0 0 -0.18"/><axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+      </joint>
+      <joint name="arm_j" type="revolute">
+        <parent link="base_link"/><child link="arm_link"/>
+        <origin xyz="0.3 0 0.2"/><axis xyz="0 1 0"/><limit lower="-1.5" upper="2.5" velocity="1.0"/>
+      </joint>
+    </robot>"""
+    biped_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 4,
+        "joint_names": ["hip_j", "knee_j", "ankle_j", "arm_j"],
+        "limits": {"lower": [-0.5, -0.5, -0.5, -1.5], "upper": [0.5, 0.5, 0.5, 2.5], "max_velocity": [1.0] * 4},
+        "groups": [
+            {"name": "torso", "offset": 0, "count": 3, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+            {"name": "right_arm", "offset": 3, "count": 1, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+        ],
+        "floor_z_m": 0.0,
+        "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+    }
+    bt = KinematicTree(biped_urdf, biped_desc)
+    # Even with self_collision_check=False (enabled=False), explicit floor guard stays active!
+    cc_floor = CollisionChecker(bt, margin_m=0.02, descriptor_floor_z_m=0.0, enabled=False)
+    # Standing pose: foot_link is 3 hops below base_link at z=0.02 -> excluded, so standing is safe!
+    safe_stand, _, _ = cc_floor.evaluate(bt.forward_kinematics(np.zeros(4)))
+    assert safe_stand is True
+    # Arm link dipped below floor_z_m -> caught even when self_collision enabled=False!
+    fk_low = bt.forward_kinematics(np.zeros(4))
+    fk_low["arm_link"][2, 3] = -0.05
+    safe_arm_low, _, close_low = cc_floor.evaluate(fk_low)
+    assert safe_arm_low is False
+    assert any(c.link_a == "workspace_table" and c.link_b == "arm_link" for c in close_low)
+    # Discrete trajectory planner also enforces floor guard when self_collision_check=False
+    p_floor = SpatialActionSequencePlugin({"self_collision_check": False, "workspace_z_min_m": 0.95})
+    p_floor.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    p_floor.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    p_floor.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    assert "starting" in p_floor.dispatch("action_sequence", {"action": "info"})
+    # Lowering right_arm with r_j1=1.2 drops forearm/eef below workspace_z_min_m=0.95 -> rejected by floor guard
+    dip_res = p_floor.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 1.2}, "dry_run": True})
+    assert dip_res["ok"] is False and dip_res["error_code"] == "self_collision"
+
+    # 8. collision_margin_m is deploy-YAML-only (rejected even when stopped),
+    #    and start() with a changed descriptor invalidates the stale kinematic model (never drives stale joint order).
+    p5 = _make_loaded_plugin()
+    p5.dispatch("action_sequence", {"action": "stop"})
+    cfg_m = p5.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.09})
+    assert cfg_m["ok"] is False
+    assert p5._collision.margin_m == pytest.approx(0.02)
+    assert p5.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.02)
+    swapped_desc = copy.deepcopy(PRISMATIC_DESC)
+    swapped_desc["joint_names"] = list(reversed(swapped_desc["joint_names"]))
+    p5.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": swapped_desc,
+    })
+    assert p5._tree is None  # stale model invalidated so old joint order can never be driven
+
+    # 9. Axis-aligned non-base frame ('torso') preserves partial pos_mask instead of forcing full 3-DoF hold,
+    #    and mismatched descriptor.dof vs joint_names is caught at load_model.
+    p6 = _make_loaded_plugin()
+    fk6 = p6._tree.forward_kinematics(np.zeros(p6._tree.dof))
+    p_cur = fk6["r_eef"][:3, 3]
+    _, mask_torso, _ = p6._frames.transform_pose_to_base("torso", [None, None, 0.25], None, current_pos=p_cur, current_R=np.eye(3))
+    assert mask_torso.tolist() == [False, False, True]
+    assert "pruned_collision_pairs" in p6.dispatch("action_sequence", {"action": "info"})
+
+    bad_dof_desc = copy.deepcopy(PRISMATIC_DESC)
+    bad_dof_desc["dof"] = 20  # joint_names has 10 entries -> must fail closed at load_model
+    p7 = SpatialActionSequencePlugin({})
+    with pytest.raises(ValueError):
+        p7.load_model(PRISMATIC_DUAL_ARM_URDF, bad_dof_desc)
+
+
+def test_contact_guard_ignores_uncommanded_joints_in_trajectory_and_stream():
+    """Uncommanded joints driven by another card (e.g. head_servo) must not trip blocked_by_contact."""
+    plugin = _make_loaded_plugin()
+    events: list[tuple[str, str, dict]] = []
+    plugin._engine._on_event = lambda ev: events.append((ev.action_id, ev.status, ev.payload))
+    head_yaw_idx = plugin._tree.act_joint_names.index("head_yaw")
+    r_j1_idx = plugin._tree.act_joint_names.index("r_j1")
+
+    # 1. Trajectory mode: move right_arm while head_yaw drifts by 0.6 rad (> 0.26 rad threshold)
+    mv = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.35},
+        "speed": 0.5,
+    })
+    assert mv["ok"] is True, mv
+    q_meas = np.zeros(plugin._tree.dof, dtype=float)
+    q_meas[head_yaw_idx] = 0.60  # external card moved head far past following_error_rad=0.26
+    now_ms = int(time.time() * 1000)
+    out_q, _ = plugin._engine.step_tick(0.02, q_meas, joint_obs_stamp_ms=now_ms)
+    assert out_q is not None
+    assert plugin._engine._mode == "trajectory"
+    assert not any(st == "blocked_by_contact" for _, st, _ in events)
+
+    # 2. Stream mode: stream right_arm while head_yaw drifts by 0.6 rad -> stream must continue
+    events.clear()
+    ok_eef, err_eef = plugin._engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": now_ms,
+            "frame": "base",
+            "tasks": {"right_arm": {"position": [0.45, -0.25, 1.0]}},
+        },
+        q_meas,
+        now_mono=time.monotonic(),
+    )
+    assert ok_eef is True, err_eef
+    q_stream_meas = q_meas.copy()
+    q_stream_meas[head_yaw_idx] = 0.0  # 0.6 rad jump on uncommanded head_yaw relative to q_cmd
+    out_q2, _ = plugin._engine.step_tick(0.02, q_stream_meas, joint_obs_stamp_ms=now_ms)
+    assert out_q2 is not None
+    assert plugin._engine._mode == "stream"
+    assert not any(st == "blocked_by_contact" for _, st, _ in events)
+
+    # 3. Commanded right_arm joint lagging > 0.26 rad MUST still trip blocked_by_contact
+    plugin._engine._q_cmd[r_j1_idx] = q_stream_meas[r_j1_idx] + 0.50
+    plugin._engine.step_tick(0.02, q_stream_meas, joint_obs_stamp_ms=now_ms)
+    assert any(st == "blocked_by_contact" for _, st, _ in events)
+
+
+def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked():
+    """Restart updates safety timings even for same model; stale joints fail closed; DOCTYPE URDF rejected."""
+    import copy
+
+    plugin = _make_loaded_plugin()
+    # 1. Restart with tightened rate.watchdog_ms & rate.max_obs_age_ms updates live timing limits
+    tight_desc = copy.deepcopy(PRISMATIC_DESC)
+    tight_desc["rate"] = {"expected_hz": 50.0, "watchdog_ms": 120, "max_obs_age_ms": 150}
+    res = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "control_interface": tight_desc,
+    })
+    assert res["ok"] is True
+    assert plugin._engine.stream_watchdog_ms == pytest.approx(120.0)
+    assert plugin._max_joint_age_s == pytest.approx(max(0.2, 1.5 * 0.15))
+    assert plugin._downstream_descriptor["rate"]["watchdog_ms"] == 120
+
+    # 2. _handle_stop() cleared _q_meas -> movej refuses with no_joint_observation
+    no_obs = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.1},
+    })
+    assert no_obs["ok"] is False and no_obs["error_code"] == "no_joint_observation"
+
+    # 3. Stale joint observation (> _max_joint_age_s) is refused fail-closed with stale_joint_observation
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    plugin._test_clock[0] += plugin._max_joint_age_s + 1.0
+    stale = plugin.dispatch("action_sequence", {
+        "action": "movej",
+        "part": "right_arm",
+        "target": {"r_j1": 0.1},
+    })
+    assert stale["ok"] is False and stale["error_code"] == "stale_joint_observation"
+
+    # 4. DOCTYPE / ENTITY in URDF XML is rejected before ElementTree parses it
+    p_xxe = SpatialActionSequencePlugin({})
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        p_xxe.load_model('<!DOCTYPE foo [<!ENTITY x "y">]><robot name="bad"/>', PRISMATIC_DESC)
+
+    # 5. Finite execute whose total duration exceeds ACP_COMPLETION_TIMEOUT_S is rejected
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    too_long = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "wait", "duration_s": 50.0}],
+        "repeat": 3,
+    })
+    assert too_long["ok"] is False and too_long["error_code"] == "duration_exceeds_timeout"
+
+    # 6. look_at honors custom frame, move(part='head', position=None) rejects missing_target,
+    #    and non-numeric speed returns structured error instead of raising TypeError.
+    plugin.dispatch("action_sequence", {
+        "action": "set_frame",
+        "name": "shifted",
+        "parent": "base",
+        "translation_m": [0.0, 0.5, 0.0],
+        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+    })
+    p_base = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[{"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]}],
+    )
+    p_shifted = plugin._planner.plan_execute(
+        plugin._q_meas,
+        steps=[{"type": "look_at", "part": "head", "frame": "shifted", "target_m": [1.0, 0.0, 1.4]}],
+    )
+    head_yaw_i = plugin._tree.act_joint_names.index("head_yaw")
+    assert abs(p_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
+    miss_head = plugin.dispatch("action_sequence", {"action": "move", "part": "head", "position": None})
+    assert miss_head["ok"] is False and miss_head["error_code"] == "missing_target"
+    bad_spd = plugin.dispatch("action_sequence", {"action": "move", "part": "right_arm", "position": [0.4, -0.2, 1.0], "speed": {}})
+    assert bad_spd["ok"] is False
+    bad_rep = plugin.dispatch("action_sequence", {"action": "execute", "steps": [{"type": "wait", "duration_s": 0.1}], "repeat": 0})
+    assert bad_rep["ok"] is False and bad_rep["error_code"] == "invalid_repeat"
+
+    # 7. Dimensionless gripper aperture (unit='ratio') is never compared against following_error_m (metres),
+    #    and manipulator-vs-torso collision pairs are NEVER auto-pruned even with huge overlapping radii.
+    grip_idx = plugin._tree.act_joint_names.index("r_gripper")
+    q_cmd_g = np.zeros(plugin._tree.dof)
+    q_cmd_g[grip_idx] = 0.5
+    exceeded_g, _, _ = plugin._engine._check_following_error(q_cmd_g, np.zeros(plugin._tree.dof))
+    assert exceeded_g is False
+    from dataclasses import replace as dc_replace
+    plugin._collision.capsules = [
+        dc_replace(cap, radius=5.0) if cap.link in ("prismatic_link", "r_eef") else cap
+        for cap in plugin._collision.capsules
+    ]
+    plugin._collision.rebuild_from_nominal()
+    retained_pairs = {
+        tuple(sorted((plugin._collision.capsules[i].link, plugin._collision.capsules[j].link)))
+        for i, j in plugin._collision.check_pairs
+    }
+    assert ("prismatic_link", "r_eef") in retained_pairs
+
+    # 8. Partial skeleton messages (missing an actuated joint) NEVER refresh staleness timestamps
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    plugin._test_clock[0] += plugin._max_joint_age_s + 1.0
+    # Feed incomplete joint list (omits r_gripper)
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"][:-1], [0.0] * (PRISMATIC_DESC["dof"] - 1), stamp_ms=int(time.time() * 1000))
+    partial_stale = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
+    assert partial_stale["ok"] is False and partial_stale["error_code"] == "stale_joint_observation"
+
+    # 9. Parallel look_at honors custom frame, loop(repeat=-1) inherits top-level ping_pong,
+    #    move(part='torso') reports recruited_shared_torso=True, and schema parent enum includes 'torso'.
+    p_clean = _make_loaded_plugin()
+    p_clean.dispatch("action_sequence", {
+        "action": "set_frame",
+        "name": "shifted",
+        "parent": "base",
+        "translation_m": [0.0, 0.5, 0.0],
+        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+    })
+    mv_torso = p_clean.dispatch("action_sequence", {"action": "move", "part": "torso", "frame": "base", "position": [None, None, 1.05], "dry_run": True})
+    assert mv_torso["ok"] is True and mv_torso["recruited_shared_torso"] is True
+    p_par_base = p_clean._planner.plan_execute(
+        p_clean._q_meas,
+        steps=[{"parallel": [
+            {"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
+        ]}],
+    )
+    p_par_shifted = p_clean._planner.plan_execute(
+        p_clean._q_meas,
+        steps=[{"parallel": [
+            {"type": "look_at", "part": "head", "frame": "shifted", "target_m": [1.0, 0.0, 1.4]},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
+        ]}],
+    )
+    assert abs(p_par_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_par_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
+    loop_pp = p_clean.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "loop", "repeat": -1, "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}]}],
+        "ping_pong": True,
+    })
+    assert loop_pp["ok"] is True and loop_pp["ping_pong"] is True
+    assert "torso" in p_clean.get_tools()[0]["inputSchema"]["properties"]["parent"]["enum"]

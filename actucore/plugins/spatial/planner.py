@@ -1,0 +1,1449 @@
+"""Full-mode trajectory planner with S-curve time sync & actionable diagnostics.
+
+Supports:
+- ``move``: ``auto`` / ``joint`` (MoveJ) / ``linear`` (MoveL) / ``avoid`` (Bi-RRT + shortcut)
+- ``movej``: ``absolute`` / ``relative`` pure joint targets (dict or array with ``null`` hold)
+- ``arc``: planar circular arc + optional ``pitch_m`` 3D helix
+- ``spline``: C2 multi-waypoint Catmull-Rom cubic spline (MoveP)
+- ``execute``: serial + ``[a, b]`` / ``{"parallel": [...], "lock_relative_pose": true}``
+  + ``blend_radius_m`` + ``stop_on_contact`` + ``wait`` + ``repeat`` / ``ping_pong``
+- ``dry_run`` + structured actionable diagnostics (``out_of_reach`` with
+  ``suggested_base_pose``, ``self_collision`` with ``pair`` and ``clearance_m``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import random
+from typing import Any, Iterable
+
+import numpy as np
+
+from .collision import CollisionChecker
+from .frames import FrameRegistry
+from .kinematics import (
+    KinematicTree,
+    axis_angle_to_matrix,
+    matrix_to_quat_xyzw,
+    quat_xyzw_to_matrix,
+    rotation_error_vec,
+    shortest_angular_diff,
+)
+from .qp_solver import TaskTarget, WholeBodyQPSolver
+from .schema import MAX_SPEED_SCALE
+
+
+def _min_jerk(u: float) -> float:
+    u = max(0.0, min(1.0, float(u)))
+    return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+
+
+def _slerp(R0: np.ndarray, R1: np.ndarray, alpha: float) -> np.ndarray:
+    alpha = max(0.0, min(1.0, float(alpha)))
+    err = rotation_error_vec(R0, R1)
+    ang = float(np.linalg.norm(err))
+    if ang < 1e-9:
+        return R1.copy()
+    return axis_angle_to_matrix(err / ang, ang * alpha) @ R0
+
+
+@dataclass
+class TrajectorySegment:
+    waypoints: np.ndarray  # (M, dof) sampled at control_hz
+    stop_on_contact: bool = False
+    label: str = ""
+
+
+@dataclass
+class PlannedTrajectory:
+    segments: list[TrajectorySegment] = field(default_factory=list)
+    duration_s: float = 0.0
+    min_clearance_m: float = float("inf")
+    recruited_shared_torso: bool = False
+    repeat: int = 1
+    ping_pong: bool = False
+    loop_start_seg: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class PlanError(RuntimeError):
+    """Structured fail-closed planning error with actionable diagnostics."""
+
+    def __init__(self, error_code: str, message: str, **details):
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.details = details
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"ok": False, "error_code": self.error_code, "error": self.message, **self.details}
+
+
+def _opt_float(val: Any, default: float | None, name: str) -> float:
+    if val is None:
+        if default is None:
+            raise PlanError("invalid_argument", f"{name} is required and cannot be null")
+        return float(default)
+    if isinstance(val, bool):
+        raise PlanError("invalid_argument", f"{name} must be a number, not bool")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise PlanError("invalid_argument", f"{name} must be a finite number (got {val!r})") from exc
+    if not math.isfinite(out):
+        raise PlanError("invalid_argument", f"{name} must be finite (got {val!r})")
+    return out
+
+
+class TrajectoryPlanner:
+    """Whole-body trajectory planner backed by WholeBodyQPSolver + CollisionChecker."""
+
+    def __init__(
+        self,
+        tree: KinematicTree,
+        solver: WholeBodyQPSolver,
+        frames: FrameRegistry,
+        collision: CollisionChecker | None = None,
+        *,
+        control_hz: float = 50.0,
+        max_torso_tilt_rad: float = math.radians(20.0),
+    ):
+        self.tree = tree
+        self.solver = solver
+        self.frames = frames
+        self.collision = collision
+        self.control_hz = max(10.0, float(control_hz))
+        self.max_torso_tilt_rad = max(math.radians(5.0), float(max_torso_tilt_rad))
+
+    # ── Helpers ──────────────────────────────────────────────────────────────
+
+    def _check_path_collision(
+        self,
+        path: np.ndarray,
+        q_obs: dict[str, float] | None,
+    ) -> float:
+        """Full-path conservative collision, torso-tilt, and radial CoM stability check.
+
+        Derives joint-space sampling stride from ``0.5 * collision.margin_m / max_reach_m``
+        so tip displacement between checked frames stays strictly inside half the safety
+        margin across any robot scale (mini arms to 2 m industrial arms).
+        """
+        tilt_limit = self.max_torso_tilt_rad
+        min_clear = float("inf")
+        check_col = self.collision is not None and (self.collision.enabled or self.collision.floor_z_m is not None)
+        check_tilt = self.tree.has_rotational_torso_pitch
+        check_com = self.tree.support_radius_m is not None
+        n_pts = path.shape[0]
+        if (not check_col and not check_tilt and not check_com) or n_pts == 0:
+            return min_clear
+
+        fk0 = self.tree.forward_kinematics(path[0], q_obs)
+        start_tilt = self.tree.torso_tilt_rad(fk0) if check_tilt else 0.0
+        start_com_r = 0.0
+        if check_com:
+            c0, _, m0 = self.tree.com_position_and_jacobian(fk0)
+            if m0 > 1.0:
+                start_com_r = math.hypot(float(c0[0]), float(c0[1]))
+            else:
+                check_com = False
+
+        margin_ref = self.collision.margin_m if (self.collision is not None and self.collision.margin_m > 0.0) else 0.02
+        dq_stride = max(0.005, min(0.05, 0.5 * margin_ref / max(0.25, self.tree.max_reach_m)))
+        check_indices = [0]
+        last_q = path[0]
+        for idx in range(1, n_pts - 1):
+            if float(np.max(np.abs(path[idx] - last_q))) >= dq_stride:
+                check_indices.append(idx)
+                last_q = path[idx]
+        if n_pts > 1:
+            check_indices.append(n_pts - 1)
+
+        # Monotone recovery ceilings: if starting inside the safe set, enforce limits strictly;
+        # if already outside (e.g. parked inside 2 cm collision margin or tilted), require every
+        # step while outside to be monotone non-worsening toward the safe set AND require the
+        # final sample to strictly improve (or enter the safe set) so a path cannot linger at
+        # the violation.
+        running_tilt_cap = max(tilt_limit, start_tilt)
+        running_com_cap = max(float(self.tree.support_radius_m), start_com_r) if check_com else float("inf")
+        start_clear = float("inf")
+        if check_col:
+            _, start_clear, _ = self.collision.evaluate(fk0)
+        running_clear_floor = min(self.collision.margin_m, start_clear) if check_col else -float("inf")
+        last_tilt = start_tilt
+        last_com_r = start_com_r
+        last_clear = start_clear
+
+        for idx in check_indices:
+            fk = fk0 if idx == 0 else self.tree.forward_kinematics(path[idx], q_obs)
+            if check_tilt and idx > 0:
+                tilt = self.tree.torso_tilt_rad(fk)
+                last_tilt = tilt
+                if tilt > running_tilt_cap + 1e-4:
+                    raise PlanError(
+                        "torso_tilt_exceeded",
+                        f"planned path tilts torso to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(tilt_limit):.1f} deg)",
+                        tilt_deg=round(math.degrees(tilt), 2),
+                        limit_deg=round(math.degrees(tilt_limit), 1),
+                        sample_index=idx,
+                        hint="Use move(part='torso', position=[null, null, z]) so IK keeps multi-link torsos upright.",
+                    )
+                running_tilt_cap = max(tilt_limit, min(running_tilt_cap, tilt))
+            if check_com and idx > 0:
+                ck, _, mk = self.tree.com_position_and_jacobian(fk)
+                if mk > 1.0:
+                    rk = math.hypot(float(ck[0]), float(ck[1]))
+                    last_com_r = rk
+                    if rk > running_com_cap + 1e-4:
+                        raise PlanError(
+                            "com_out_of_support",
+                            f"planned path moves CoM to radius {rk:.3f} m outside support_radius_m={self.tree.support_radius_m:.3f} m",
+                            com_radius_m=round(rk, 4),
+                            support_radius_m=round(float(self.tree.support_radius_m), 4),
+                            sample_index=idx,
+                            hint="Keep target closer to base or balance with torso/base adjustment.",
+                        )
+                    running_com_cap = max(float(self.tree.support_radius_m), min(running_com_cap, rk))
+            if check_col:
+                safe, clear, close = self.collision.evaluate(fk)
+                last_clear = clear
+                if clear < min_clear:
+                    min_clear = clear
+                # Allow strictly monotone recovery toward margin_m when starting inside margin_m
+                if not safe and (idx > 0 or start_clear >= self.collision.margin_m) and clear < running_clear_floor - 1e-4:
+                    worst = min(close, key=lambda c: c.clearance_m) if close else None
+                    pair = [worst.link_a, worst.link_b] if worst else ["unknown", "unknown"]
+                    raise PlanError(
+                        "self_collision",
+                        f"planned path violates collision margin ({clear:.4f} m < {self.collision.margin_m:.4f} m) on {pair}",
+                        pair=pair,
+                        clearance_m=round(float(clear), 4),
+                        margin_m=round(float(self.collision.margin_m), 4),
+                        sample_index=idx,
+                        hint="try motion='avoid', adjust waypoint, or raise workspace_z_min_m clearance",
+                    )
+                if idx > 0:
+                    running_clear_floor = min(self.collision.margin_m, max(running_clear_floor, clear))
+        if len(check_indices) > 1:
+            if check_tilt and start_tilt > tilt_limit + 1e-4 and last_tilt > tilt_limit + 1e-4 and last_tilt >= start_tilt - 1e-4:
+                raise PlanError(
+                    "torso_tilt_exceeded",
+                    f"planned path stays at torso tilt {math.degrees(last_tilt):.1f} deg without recovering toward {math.degrees(tilt_limit):.1f} deg",
+                    tilt_deg=round(math.degrees(last_tilt), 2),
+                    limit_deg=round(math.degrees(tilt_limit), 1),
+                )
+            if check_com and start_com_r > float(self.tree.support_radius_m) + 1e-4 and last_com_r > float(self.tree.support_radius_m) + 1e-4 and last_com_r >= start_com_r - 1e-4:
+                raise PlanError(
+                    "com_out_of_support",
+                    f"planned path stays outside support_radius_m={self.tree.support_radius_m:.3f} m without recovering inward",
+                    com_radius_m=round(last_com_r, 4),
+                    support_radius_m=round(float(self.tree.support_radius_m), 4),
+                )
+            if check_col and start_clear < self.collision.margin_m - 1e-4 and last_clear < self.collision.margin_m - 1e-4 and last_clear <= start_clear + 1e-4:
+                raise PlanError(
+                    "self_collision",
+                    f"planned path stays inside collision margin ({last_clear:.4f} m < {self.collision.margin_m:.4f} m) without recovering",
+                    clearance_m=round(float(last_clear), 4),
+                    margin_m=round(float(self.collision.margin_m), 4),
+                    hint="move away from the obstacle or use motion='avoid'",
+                )
+        return min_clear
+
+    def _time_sync_joint_path(
+        self,
+        q_knots: list[np.ndarray],
+        *,
+        speed: float,
+        blend_radius_m: float = 0.0,
+        periodic: bool = False,
+    ) -> tuple[np.ndarray, float]:
+        """Resample a sequence of joint knots with velocity- and acceleration-limited S-curve timing.
+
+        When ``periodic=True`` (closed-loop cycle), uses uniform arc-length parameterization
+        (``tau = u``) and circular zero-phase binomial smoothing ``[0.25, 0.5, 0.25]`` so the
+        robot glides continuously around the loop without stop-and-go pauses at segment seams.
+        """
+        if isinstance(speed, bool) or not math.isfinite(float(speed)):
+            raise PlanError("invalid_speed", f"speed must be a finite number in [0.05, {MAX_SPEED_SCALE}]")
+        speed_f = float(speed)
+        if speed_f < 0.05 or speed_f > MAX_SPEED_SCALE:
+            raise PlanError(
+                "invalid_speed",
+                f"speed must be in [0.05, {MAX_SPEED_SCALE}] (got {speed_f:g})",
+            )
+        speed = speed_f
+        if len(q_knots) == 0:
+            return np.zeros((0, self.tree.dof), dtype=float), 0.0
+        if len(q_knots) == 1:
+            return q_knots[0].reshape(1, -1), 0.0
+
+        # Smooth interior corners in joint space when blend_radius_m > 0
+        knots = [np.asarray(q, dtype=float).copy() for q in q_knots]
+        if blend_radius_m > 0.0 and len(knots) >= 3 and not periodic:
+            alpha = min(0.35, float(blend_radius_m) * 4.0)
+            smoothed = [knots[0]]
+            for i in range(1, len(knots) - 1):
+                smoothed.append((1.0 - alpha) * knots[i] + 0.5 * alpha * (knots[i - 1] + knots[i + 1]))
+            smoothed.append(knots[-1])
+            knots = smoothed
+
+        v_scale = np.full(self.tree.dof, float(speed), dtype=float)
+        # Keep gaze/head (task_kind == "look_at") joints well below the uniform contact guard
+        # (embodiment-agnostic: gives ~2x free-space lag headroom under following_error_rad=0.26).
+        for pspec in self.tree.parts.values():
+            if pspec.task_kind == "look_at":
+                for idx_h in pspec.act_indices:
+                    v_scale[idx_h] = min(v_scale[idx_h], 0.5)
+        v_max = np.maximum(self.tree.act_max_vel * v_scale, 1e-3)
+        a_max = np.maximum(2.0 * v_max, 1e-2)
+        m = len(knots)
+        seg_dt: list[float] = []
+        dq_total = np.zeros(self.tree.dof, dtype=float)
+        for i in range(m - 1):
+            dq = np.abs(knots[i + 1] - knots[i])
+            dq_total += dq
+            seg_dt.append(max(float(np.max(dq / v_max)), 1e-4))
+
+        raw_vel_dur = sum(seg_dt)
+        if periodic:
+            total_dur = max(raw_vel_dur, 1.0 / self.control_hz)
+        else:
+            t_vel = 1.875 * raw_vel_dur
+            t_acc = float(np.max(np.sqrt(5.7735 * dq_total / a_max)))
+            total_dur = max(t_vel, t_acc, 1.0 / self.control_hz)
+
+        # Normalized knot parameter s_k in [0, 1]
+        s_knots = np.zeros(m, dtype=float)
+        acc = 0.0
+        for i, dt_i in enumerate(seg_dt):
+            acc += dt_i
+            s_knots[i + 1] = acc / raw_vel_dur if raw_vel_dur > 0.0 else float(i + 1) / max(1, m - 1)
+        s_knots[-1] = 1.0
+
+        # Monotone-preserving PCHIP tangents dq/ds at each knot (cyclic at endpoints if periodic)
+        h = np.maximum(np.diff(s_knots), 1e-9)
+        slopes = np.array([(knots[i + 1] - knots[i]) / h[i] for i in range(m - 1)], dtype=float)
+        tangents = np.zeros((m, self.tree.dof), dtype=float)
+        for i in range(1, m - 1):
+            s0 = slopes[i - 1]
+            s1 = slopes[i]
+            same_sign = (s0 * s1) > 0.0
+            w0 = 2.0 * h[i] + h[i - 1]
+            w1 = h[i] + 2.0 * h[i - 1]
+            denom = w0 * s1 + w1 * s0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                harm = np.where(np.abs(denom) > 1e-12, (w0 + w1) * s0 * s1 / denom, 0.0)
+            tangents[i] = np.where(same_sign, harm, 0.0)
+        if periodic and m >= 3:
+            s0, s1 = slopes[-1], slopes[0]
+            same_sign = (s0 * s1) > 0.0
+            w0 = 2.0 * h[0] + h[-1]
+            w1 = h[0] + 2.0 * h[-1]
+            denom = w0 * s1 + w1 * s0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                harm = np.where(np.abs(denom) > 1e-12, (w0 + w1) * s0 * s1 / denom, 0.0)
+            t_wrap = np.where(same_sign, harm, 0.0)
+            tangents[0] = t_wrap
+            tangents[-1] = t_wrap
+
+        n_steps = max(2, int(math.ceil(total_dur * self.control_hz)))
+        samples = np.zeros((n_steps, self.tree.dof), dtype=float)
+        for k in range(n_steps):
+            u = (k / float(n_steps)) if periodic else (k / float(n_steps - 1))
+            s_curved = u if periodic else _min_jerk(u)
+            seg_idx = int(np.searchsorted(s_knots, s_curved, side="right")) - 1
+            seg_idx = max(0, min(m - 2, seg_idx))
+            hi = h[seg_idx]
+            tau = max(0.0, min(1.0, (s_curved - s_knots[seg_idx]) / hi))
+            t2 = tau * tau
+            t3 = t2 * tau
+            h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+            h10 = t3 - 2.0 * t2 + tau
+            h01 = -2.0 * t3 + 3.0 * t2
+            h11 = t3 - t2
+            samples[k] = (
+                h00 * knots[seg_idx]
+                + h10 * hi * tangents[seg_idx]
+                + h01 * knots[seg_idx + 1]
+                + h11 * hi * tangents[seg_idx + 1]
+            )
+
+        # Zero-phase binomial smoothing [0.25, 0.5, 0.25] for corner rounding without phase lag
+        if periodic and n_steps >= 6:
+            for _ in range(3):
+                samples = 0.25 * np.roll(samples, -1, axis=0) + 0.5 * samples + 0.25 * np.roll(samples, 1, axis=0)
+        elif blend_radius_m > 0.0 and n_steps >= 6:
+            for _ in range(2):
+                interior = 0.25 * samples[:-2] + 0.5 * samples[1:-1] + 0.25 * samples[2:]
+                samples[1:-1] = interior
+
+        # Clamp non-continuous joints to declared limits after smoothing
+        for j in range(self.tree.dof):
+            if self.tree.act_types[j] != "continuous":
+                samples[:, j] = np.clip(samples[:, j], self.tree.act_lower[j], self.tree.act_upper[j])
+        return samples, total_dur
+
+    def _suggest_base_pose(self, p_cur: np.ndarray, p_des: np.ndarray) -> list[float]:
+        dx = float(p_des[0] - p_cur[0])
+        dy = float(p_des[1] - p_cur[1])
+        dist = math.hypot(dx, dy)
+        if dist < 1e-4:
+            return [0.0, 0.0, 0.0]
+        comfort = 0.4 * self.tree.max_reach_m
+        step = max(0.0, dist - comfort)
+        yaw = math.atan2(dy, dx)
+        return [round(dx * (step / dist), 3), round(dy * (step / dist), 3), round(yaw, 3)]
+
+    def _birrt_avoid(
+        self,
+        q_start: np.ndarray,
+        q_goal: np.ndarray,
+        allowed: set[int],
+        q_obs: dict[str, float] | None,
+        *,
+        max_iters: int = 250,
+    ) -> list[np.ndarray]:
+        """Lightweight joint-space Bi-RRT + shortcutting for ``motion='avoid'``."""
+        if self.collision is None or not self.collision.enabled:
+            return [q_start, q_goal]
+
+        def edge_free(qa: np.ndarray, qb: np.ndarray) -> bool:
+            dist = float(np.linalg.norm(qb - qa))
+            steps = max(3, int(math.ceil(dist / 0.06)))
+            for s in range(1, steps + 1):
+                qm = qa + (s / float(steps)) * (qb - qa)
+                safe, _, _ = self.collision.evaluate(self.tree.forward_kinematics(qm, q_obs))
+                if not safe:
+                    return False
+            return True
+
+        if edge_free(q_start, q_goal):
+            return [q_start, q_goal]
+
+        rng = random.Random(42)
+        idx_list = sorted(allowed)
+        tree_a: list[tuple[np.ndarray, int]] = [(q_start.copy(), -1)]
+        tree_b: list[tuple[np.ndarray, int]] = [(q_goal.copy(), -1)]
+        step_size = 0.25
+
+        def nearest(tree: list[tuple[np.ndarray, int]], q_rand: np.ndarray) -> int:
+            best_i = 0
+            best_d = float("inf")
+            for i, (qn, _) in enumerate(tree):
+                d = float(np.linalg.norm(qn - q_rand))
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            return best_i
+
+        def trace(tree: list[tuple[np.ndarray, int]], idx: int) -> list[np.ndarray]:
+            out: list[np.ndarray] = []
+            while idx >= 0:
+                out.append(tree[idx][0])
+                idx = tree[idx][1]
+            out.reverse()
+            return out
+
+        for it in range(max_iters):
+            q_rand = q_start.copy()
+            if it % 5 == 0:
+                q_rand = tree_b[rng.randrange(len(tree_b))][0].copy()
+            else:
+                for j in idx_list:
+                    lo, hi = self.tree.act_lower[j], self.tree.act_upper[j]
+                    if self.tree.act_types[j] == "continuous":
+                        lo, hi = -math.pi, math.pi
+                    q_rand[j] = rng.uniform(lo, hi)
+
+            ia = nearest(tree_a, q_rand)
+            qa = tree_a[ia][0]
+            diff = q_rand - qa
+            dn = float(np.linalg.norm(diff))
+            q_new = qa + (diff / dn) * min(step_size, dn) if dn > 1e-6 else qa.copy()
+            if not edge_free(qa, q_new):
+                tree_a, tree_b = tree_b, tree_a
+                continue
+            new_ia = len(tree_a)
+            tree_a.append((q_new, ia))
+
+            ib = nearest(tree_b, q_new)
+            qb = tree_b[ib][0]
+            if edge_free(q_new, qb):
+                pa = trace(tree_a, new_ia)
+                pb = trace(tree_b, ib)
+                pb.reverse()
+                raw_path = pa + pb
+                if np.linalg.norm(raw_path[0] - q_start) > np.linalg.norm(raw_path[-1] - q_start):
+                    raw_path.reverse()
+                # Shortcut smoothing
+                for _ in range(25):
+                    if len(raw_path) <= 2:
+                        break
+                    i1 = rng.randrange(0, len(raw_path) - 2)
+                    i2 = rng.randrange(i1 + 2, len(raw_path))
+                    if edge_free(raw_path[i1], raw_path[i2]):
+                        raw_path = raw_path[: i1 + 1] + raw_path[i2:]
+                return raw_path
+            tree_a, tree_b = tree_b, tree_a
+
+        raise PlanError(
+            "collision_avoidance_failed",
+            "Bi-RRT could not find a collision-free path between start and goal",
+            hint="try adding an intermediate waypoint or reducing obstacle crowding",
+        )
+
+    # ── Single-Action Planners ───────────────────────────────────────────────
+
+    def plan_move(
+        self,
+        q_start: np.ndarray,
+        *,
+        part: str,
+        frame: str = "base",
+        position: Iterable[float | None] | None = None,
+        quat_xyzw: Iterable[float] | None = None,
+        motion: str = "auto",
+        speed: float = 0.5,
+        stop_on_contact: bool = False,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        motion_mode = str(motion or "auto").strip().lower()
+        if motion_mode not in ("auto", "joint", "linear", "avoid"):
+            raise PlanError("invalid_motion", f"unknown motion mode {motion!r}; expected auto|joint|linear|avoid")
+
+        # Validate part == 'all' rule: only legal under frame='relative'
+        if part == "all":
+            if str(frame or "base").strip() != "relative":
+                raise PlanError(
+                    "invalid_part_for_absolute_move",
+                    "part='all' is only valid when frame='relative' (cannot send multiple parts to one absolute point)",
+                    hint="specify a single part name, or use execute with a parallel array [move(left), move(right)]",
+                )
+            target_parts = [p.name for p in self.tree.parts.values() if p.task_kind == "pose" and p.cost_tier == 0]
+            if not target_parts:
+                target_parts = list(self.tree.parts.keys())
+        else:
+            if part not in self.tree.parts:
+                raise PlanError("unknown_part", f"unknown part {part!r}; available: {sorted(self.tree.parts)}")
+            target_parts = [part]
+
+        # If caller invokes move(part='head', position=[x, y, z]) on a gaze-only (look_at) part,
+        # route directly to look_at (preserving frame) so the head turns toward the 3D point.
+        if len(target_parts) == 1 and self.tree.parts[target_parts[0]].task_kind == "look_at":
+            if position is None:
+                raise PlanError("missing_target", f"move on look_at part {target_parts[0]!r} requires position")
+            return self._plan_single_step(
+                q_start,
+                {
+                    "type": "look_at",
+                    "part": target_parts[0],
+                    "frame": frame,
+                    "target_m": position,
+                    "speed": speed,
+                    "stop_on_contact": stop_on_contact,
+                },
+                default_speed=speed,
+                q_obs=q_obs,
+            )
+
+        fk0 = self.tree.forward_kinematics(q_start, q_obs)
+        tasks: list[TaskTarget] = []
+        p_starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        p_goals: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+
+        for pname in target_parts:
+            p0, R0 = self.tree.part_pose(pname, fk0)
+            p_starts[pname] = (p0, R0)
+            p_des, p_mask, R_des = self.frames.transform_pose_to_base(
+                frame, position, quat_xyzw, current_pos=p0, current_R=R0
+            )
+            # Fail-closed if user constrains an uncontrollable axis on an underactuated part (e.g. X/Y on vertical rail)
+            pspec = self.tree.parts[pname]
+            if pspec.task_kind == "pose" and pspec.cost_tier == 1:
+                axis_names = ("x", "y", "z")
+                for ax_i in range(3):
+                    if p_mask[ax_i] and axis_names[ax_i] not in pspec.controllable_axes:
+                        if abs(float(p_des[ax_i] - p0[ax_i])) > 0.01:
+                            raise PlanError(
+                                "uncontrollable_axis",
+                                f"part {pname!r} cannot control axis {axis_names[ax_i]!r} (controllable_axes={list(pspec.controllable_axes)})",
+                                part=pname,
+                                controllable_axes=list(pspec.controllable_axes),
+                                hint=f"pass null for uncontrollable axes, e.g. position=[null, null, {p_des[2]:.3f}]",
+                            )
+            p_goals[pname] = (p_des, p_mask, R_des)
+            tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+
+        # Solve goal IK strictly for the commanded part(s) (never silently move torso)
+        ik_res = self.solver.solve_ik(q_start, tasks, q_obs=q_obs, allow_shared_ancestors=False)
+        if not ik_res.converged:
+            first_p = target_parts[0]
+            p0 = p_starts[first_p][0]
+            p_des = p_goals[first_p][0]
+            # Tier-2 read-only diagnostic probe: check if adjusting shared torso/lift makes target reachable
+            torso_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
+            if self.tree.shared_ancestor_indices and not any(pn in torso_parts for pn in target_parts):
+                probe = self.solver.solve_ik(
+                    q_start, tasks, q_obs=q_obs, allow_shared_ancestors=True, max_iters=50
+                )
+                if probe.converged:
+                    fk_probe = self.tree.forward_kinematics(probe.q_next, q_obs)
+                    probe_safe = True
+                    if self.collision is not None and self.collision.enabled:
+                        probe_safe, _, _ = self.collision.evaluate(fk_probe)
+                    if probe_safe and (
+                        not self.tree.has_rotational_torso_pitch
+                        or self.tree.torso_tilt_rad(fk_probe) <= self.max_torso_tilt_rad
+                    ):
+                        t_part = torso_parts[0] if torso_parts else "torso"
+                        t_joints = {
+                            self.tree.act_joint_names[i]: round(float(probe.q_next[i]), 4)
+                            for i in self.tree.shared_ancestor_indices
+                        }
+                        suggested_torso: dict[str, Any] = {"part": t_part, "joints": t_joints}
+                        if t_part in self.tree.parts and self.tree.parts[t_part].tip_link in fk_probe:
+                            tp, _ = self.tree.part_pose(t_part, fk_probe)
+                            suggested_torso["position_m"] = [round(float(v), 4) for v in tp]
+                        raise PlanError(
+                            "torso_adjustment_required",
+                            f"{part} cannot reach target at current torso pose (shortfall={ik_res.max_pos_err_m:.4f} m), "
+                            f"but CAN reach it after adjusting {t_part}",
+                            part=part,
+                            shortfall_m=round(float(ik_res.max_pos_err_m), 4),
+                            suggested_torso=suggested_torso,
+                            hint=f"Adjust {t_part} first (move/movej to suggested_torso), or execute [{t_part}, {part}] in parallel.",
+                        )
+            raise PlanError(
+                "out_of_reach",
+                f"target unreachable (pos_err={ik_res.max_pos_err_m:.4f} m, rot_err={ik_res.max_rot_err_rad:.3f} rad)",
+                part=part,
+                shortfall_m=round(float(ik_res.max_pos_err_m), 4),
+                suggested_base_pose=self._suggest_base_pose(p0, p_des),
+                hint="target is outside workspace; move robot base closer using suggested_base_pose",
+            )
+
+        q_goal = ik_res.q_next
+        max_cart_dist = max(
+            float(np.linalg.norm((p_goals[pn][0] - p_starts[pn][0])[p_goals[pn][1]]))
+            if np.any(p_goals[pn][1]) else 0.0
+            for pn in target_parts
+        )
+        effective_motion = motion_mode
+        if effective_motion == "auto":
+            effective_motion = "linear" if max_cart_dist <= 0.35 * self.tree.max_reach_m else "joint"
+
+        knots: list[np.ndarray]
+        linear_fallback = False
+        if effective_motion == "linear":
+            n_cart = max(4, int(math.ceil(max_cart_dist / 0.025)))
+            knots = [q_start.copy()]
+            q_cur = q_start.copy()
+            for s in range(1, n_cart + 1):
+                a = s / float(n_cart)
+                step_tasks: list[TaskTarget] = []
+                for pn in target_parts:
+                    p0, R0 = p_starts[pn]
+                    p_des, p_mask, R_des = p_goals[pn]
+                    p_mid = (1.0 - a) * p0 + a * p_des
+                    R_mid = _slerp(R0, R_des, a) if R_des is not None else None
+                    step_tasks.append(TaskTarget(part=pn, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
+                sr = self.solver.solve_ik(
+                    q_cur, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=35, restarts=0
+                )
+                if not sr.converged:
+                    if motion_mode == "linear":
+                        raise PlanError(
+                            "linear_path_failed",
+                            f"Cartesian linear interpolation failed at step {s}/{n_cart} (pos_err={sr.max_pos_err_m:.4f} m)",
+                            hint="switch motion='joint' or motion='avoid' for singularity-free joint interpolation",
+                        )
+                    # Under motion='auto', fall back cleanly to joint interpolation instead of
+                    # claiming a linear path through unconverged Cartesian samples.
+                    effective_motion = "joint"
+                    linear_fallback = True
+                    knots = [q_start.copy(), q_goal.copy()]
+                    break
+                q_cur = sr.q_next
+                knots.append(q_cur.copy())
+        elif effective_motion == "avoid":
+            allowed = self.tree.active_indices_for_parts(target_parts, include_shared=False)
+            knots = self._birrt_avoid(q_start, q_goal, allowed, q_obs)
+        else:
+            knots = [q_start.copy(), q_goal.copy()]
+
+        samples, dur = self._time_sync_joint_path(knots, speed=speed)
+        min_clear = self._check_path_collision(samples, q_obs)
+        recruited_torso = any(
+            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            for i in self.tree.shared_ancestor_indices
+        ) if samples.shape[0] > 0 else False
+        meta: dict[str, Any] = {"motion": effective_motion}
+        if linear_fallback:
+            meta["linear_fallback"] = True
+        return PlannedTrajectory(
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}")],
+            duration_s=dur,
+            min_clearance_m=min_clear,
+            recruited_shared_torso=recruited_torso,
+            meta=meta,
+        )
+
+    def plan_movej(
+        self,
+        q_start: np.ndarray,
+        *,
+        part: str,
+        target: dict[str, float] | Iterable[float | None],
+        mode: str = "absolute",
+        speed: float = 0.5,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        jmode = str(mode or "absolute").strip().lower()
+        if jmode not in ("absolute", "relative"):
+            raise PlanError("invalid_mode", f"movej mode must be 'absolute' or 'relative', got {mode!r}")
+        if isinstance(target, str):
+            raise PlanError(
+                "invalid_target",
+                "movej target must be a joint dict {name: value} or array [q1, q2, ...] (no magic strings)",
+                hint="call get_state() to inspect joint names, units (m/rad), and limits",
+            )
+
+        if part == "all":
+            part_indices = tuple(range(self.tree.dof))
+        elif part in self.tree.parts:
+            part_indices = self.tree.parts[part].act_indices
+        else:
+            raise PlanError("unknown_part", f"unknown part {part!r}; available: {sorted(self.tree.parts)}")
+
+        q_goal = np.asarray(q_start, dtype=float).copy()
+        if isinstance(target, dict):
+            if not target:
+                raise PlanError("empty_target", "movej target dict must specify at least one joint")
+            allowed_set = set(part_indices)
+            for jname, val in target.items():
+                if val is None:
+                    continue
+                if jname not in self.tree.act_index_by_name:
+                    raise PlanError("unknown_joint", f"unknown actuated joint {jname!r}")
+                idx = self.tree.act_index_by_name[jname]
+                if idx not in allowed_set:
+                    raise PlanError("joint_not_in_part", f"joint {jname!r} does not belong to part {part!r}")
+                fv = float(val)
+                if not math.isfinite(fv):
+                    raise PlanError("invalid_joint_value", f"joint {jname!r} value must be finite")
+                q_goal[idx] = (q_start[idx] + fv) if jmode == "relative" else fv
+        else:
+            vals = list(target)
+            if len(vals) != len(part_indices):
+                raise PlanError(
+                    "joint_length_mismatch",
+                    f"part {part!r} expects {len(part_indices)} joint values, got {len(vals)}",
+                    expected_dof=len(part_indices),
+                    joint_names=[self.tree.act_joint_names[i] for i in part_indices],
+                )
+            for k, val in enumerate(vals):
+                if val is None:
+                    continue
+                idx = part_indices[k]
+                fv = float(val)
+                if not math.isfinite(fv):
+                    raise PlanError("invalid_joint_value", f"joint value at index {k} must be finite")
+                q_goal[idx] = (q_start[idx] + fv) if jmode == "relative" else fv
+
+        # Check joint limits fail-closed
+        for idx in part_indices:
+            if self.tree.act_types[idx] == "continuous":
+                continue
+            lo, hi = self.tree.act_lower[idx], self.tree.act_upper[idx]
+            if q_goal[idx] < lo - 1e-6 or q_goal[idx] > hi + 1e-6:
+                lo_in = math.ceil(float(lo) * 1e4) / 1e4
+                hi_in = math.floor(float(hi) * 1e4) / 1e4
+                raise PlanError(
+                    "joint_limit_exceeded",
+                    f"joint {self.tree.act_joint_names[idx]!r} target {q_goal[idx]:.4f} {self.tree.act_units[idx]} outside [{lo_in:.4f}, {hi_in:.4f}]",
+                    joint=self.tree.act_joint_names[idx],
+                    unit=self.tree.act_units[idx],
+                    limits=[lo_in, hi_in],
+                )
+
+        samples, dur = self._time_sync_joint_path([q_start.copy(), q_goal], speed=speed)
+        min_clear = self._check_path_collision(samples, q_obs)
+        return PlannedTrajectory(
+            segments=[TrajectorySegment(waypoints=samples, label=f"movej:{part}")],
+            duration_s=dur,
+            min_clearance_m=min_clear,
+            recruited_shared_torso=any(
+                abs(float(q_goal[i] - q_start[i])) > 1e-4 for i in self.tree.shared_ancestor_indices
+            ),
+            meta={"mode": jmode},
+        )
+
+    def plan_arc(
+        self,
+        q_start: np.ndarray,
+        *,
+        part: str,
+        center: Iterable[float],
+        radius: float,
+        plane: str = "xy",
+        angle_deg: float = 90.0,
+        pitch_m: float = 0.0,
+        frame: str = "base",
+        speed: float = 0.5,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        if part not in self.tree.parts:
+            raise PlanError("unknown_part", f"unknown part {part!r}")
+        r = float(radius)
+        if r <= 1e-4:
+            raise PlanError("invalid_radius", "arc radius must be > 0")
+        plane_low = str(plane or "xy").strip().lower()
+        axes_map = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
+        if plane_low not in axes_map:
+            raise PlanError("invalid_plane", f"arc plane must be xy|xz|yz, got {plane!r}")
+        ax1, ax2, ax_n = axes_map[plane_low]
+
+        fk0 = self.tree.forward_kinematics(q_start, q_obs)
+        p0, R0 = self.tree.part_pose(part, fk0)
+        c_base, _, _ = self.frames.transform_pose_to_base(frame, center, None, current_pos=p0, current_R=R0)
+
+        theta0 = math.atan2(float(p0[ax2] - c_base[ax2]), float(p0[ax1] - c_base[ax1]))
+        sweep = math.radians(float(angle_deg))
+        n_pts = max(8, int(math.ceil(abs(sweep) / math.radians(8.0))))
+
+        knots = [q_start.copy()]
+        q_cur = q_start.copy()
+        for k in range(1, n_pts + 1):
+            frac = k / float(n_pts)
+            th = theta0 + frac * sweep
+            p_k = c_base.copy()
+            p_k[ax1] = c_base[ax1] + r * math.cos(th)
+            p_k[ax2] = c_base[ax2] + r * math.sin(th)
+            p_k[ax_n] = p0[ax_n] + frac * float(pitch_m)
+            sr = self.solver.solve_ik(
+                q_cur,
+                [TaskTarget(part=part, mode="pose", position=p_k)],
+                q_obs=q_obs,
+                allow_shared_ancestors=False,
+                max_iters=35,
+                restarts=0,
+            )
+            if not sr.converged:
+                raise PlanError("out_of_reach", f"arc waypoint {k}/{n_pts} unreachable (err={sr.max_pos_err_m:.4f} m)")
+            q_cur = sr.q_next
+            knots.append(q_cur.copy())
+
+        samples, dur = self._time_sync_joint_path(knots, speed=speed)
+        min_clear = self._check_path_collision(samples, q_obs)
+        recruited_torso = any(
+            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            for i in self.tree.shared_ancestor_indices
+        ) if samples.shape[0] > 0 else False
+        return PlannedTrajectory(
+            segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}")],
+            duration_s=dur,
+            min_clearance_m=min_clear,
+            recruited_shared_torso=recruited_torso,
+        )
+
+    def plan_spline(
+        self,
+        q_start: np.ndarray,
+        *,
+        part: str,
+        waypoints: list[Iterable[float]],
+        frame: str = "base",
+        speed: float = 0.5,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        """C2 Catmull-Rom cubic spline through Cartesian waypoints (MoveP)."""
+        if part not in self.tree.parts:
+            raise PlanError("unknown_part", f"unknown part {part!r}")
+        if len(waypoints) < 2:
+            raise PlanError("invalid_waypoints", "spline requires at least 2 waypoints")
+
+        fk0 = self.tree.forward_kinematics(q_start, q_obs)
+        p0, R0 = self.tree.part_pose(part, fk0)
+        pts = [p0.copy()]
+        for wp in waypoints:
+            pw, _, _ = self.frames.transform_pose_to_base(frame, wp, None, current_pos=pts[-1], current_R=R0)
+            pts.append(pw)
+
+        # Catmull-Rom dense evaluation
+        padded = [pts[0]] + pts + [pts[-1]]
+        dense: list[np.ndarray] = []
+        for i in range(1, len(padded) - 2):
+            P0, P1, P2, P3 = padded[i - 1], padded[i], padded[i + 1], padded[i + 2]
+            seg_len = float(np.linalg.norm(P2 - P1))
+            m = max(4, int(math.ceil(seg_len / 0.025)))
+            for s in range(1, m + 1):
+                t = s / float(m)
+                t2, t3 = t * t, t * t * t
+                p = 0.5 * (
+                    (2.0 * P1)
+                    + (-P0 + P2) * t
+                    + (2.0 * P0 - 5.0 * P1 + 4.0 * P2 - P3) * t2
+                    + (-P0 + 3.0 * P1 - 3.0 * P2 + P3) * t3
+                )
+                dense.append(p)
+
+        knots = [q_start.copy()]
+        q_cur = q_start.copy()
+        for idx, p_k in enumerate(dense):
+            sr = self.solver.solve_ik(
+                q_cur,
+                [TaskTarget(part=part, mode="pose", position=p_k)],
+                q_obs=q_obs,
+                allow_shared_ancestors=False,
+                max_iters=35,
+                restarts=0,
+            )
+            if not sr.converged:
+                raise PlanError("out_of_reach", f"spline sample {idx + 1}/{len(dense)} unreachable")
+            q_cur = sr.q_next
+            knots.append(q_cur.copy())
+
+        samples, dur = self._time_sync_joint_path(knots, speed=speed)
+        min_clear = self._check_path_collision(samples, q_obs)
+        recruited_torso = any(
+            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            for i in self.tree.shared_ancestor_indices
+        ) if samples.shape[0] > 0 else False
+        return PlannedTrajectory(
+            segments=[TrajectorySegment(waypoints=samples, label=f"spline:{part}")],
+            duration_s=dur,
+            min_clearance_m=min_clear,
+            recruited_shared_torso=recruited_torso,
+        )
+
+    # ── Sequence Planner (execute) ───────────────────────────────────────────
+
+    def plan_execute(
+        self,
+        q_start: np.ndarray,
+        *,
+        steps: list[Any],
+        repeat: int = 1,
+        ping_pong: bool = False,
+        speed: float = 0.5,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        if not isinstance(steps, list) or not steps:
+            raise PlanError("empty_steps", "execute.steps must be a non-empty list")
+        if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
+            raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
+
+        q_cur = np.asarray(q_start, dtype=float).copy()
+        segments: list[TrajectorySegment] = []
+        total_dur = 0.0
+        min_clear = float("inf")
+        any_torso = False
+
+        for step_idx, raw_step in enumerate(steps):
+            # Explicit sub-sequence loop block: {"type": "loop", "repeat": -1, "ping_pong": false, "steps": [...]}
+            # Allows approach moves BEFORE the loop so only the pattern inside `loop.steps` repeats!
+            if isinstance(raw_step, dict) and str(raw_step.get("type") or "").strip().lower() == "loop":
+                loop_substeps = raw_step.get("steps") or []
+                if not isinstance(loop_substeps, list) or not loop_substeps:
+                    raise PlanError("empty_steps", f"loop block at step {step_idx} requires non-empty steps")
+                sub_rep = raw_step.get("repeat", -1)
+                if isinstance(sub_rep, bool) or (int(sub_rep) != -1 and int(sub_rep) < 1):
+                    raise PlanError("invalid_repeat", f"loop repeat must be -1 or >= 1 (got {sub_rep!r})")
+                sub_pp = bool(raw_step.get("ping_pong", ping_pong))
+                sub_speed = _opt_float(raw_step.get("speed"), speed, "loop.speed")
+                sub_plan = self.plan_execute(
+                    q_cur,
+                    steps=loop_substeps,
+                    repeat=int(sub_rep),
+                    ping_pong=sub_pp,
+                    speed=sub_speed,
+                    q_obs=q_obs,
+                )
+                if int(sub_rep) == -1:
+                    if step_idx != len(steps) - 1:
+                        raise PlanError("unreachable_steps_after_loop", "infinite loop (repeat=-1) must be the last step")
+                    prefix_count = len(segments)
+                    for seg in sub_plan.segments:
+                        if seg.waypoints.shape[0] > 0:
+                            segments.append(seg)
+                            q_cur = seg.waypoints[-1].copy()
+                    total_dur += sub_plan.duration_s
+                    min_clear = min(min_clear, sub_plan.min_clearance_m)
+                    any_torso = any_torso or sub_plan.recruited_shared_torso
+                    return PlannedTrajectory(
+                        segments=segments,
+                        duration_s=total_dur,
+                        min_clearance_m=min_clear,
+                        recruited_shared_torso=any_torso,
+                        repeat=-1,
+                        ping_pong=sub_pp,
+                        loop_start_seg=prefix_count + sub_plan.loop_start_seg,
+                    )
+                # Finite repeat loop block: unroll sub_rep cycles seamlessly
+                for _ in range(int(sub_rep)):
+                    for seg in sub_plan.segments:
+                        if seg.waypoints.shape[0] > 0:
+                            segments.append(seg)
+                            q_cur = seg.waypoints[-1].copy()
+                    if sub_pp:
+                        for seg in reversed(sub_plan.segments):
+                            if seg.waypoints.shape[0] > 0:
+                                rev = TrajectorySegment(waypoints=seg.waypoints[::-1].copy(), stop_on_contact=seg.stop_on_contact, label=seg.label)
+                                segments.append(rev)
+                                q_cur = rev.waypoints[-1].copy()
+                total_dur += sub_plan.duration_s * int(sub_rep) * (2 if sub_pp else 1)
+                min_clear = min(min_clear, sub_plan.min_clearance_m)
+                any_torso = any_torso or sub_plan.recruited_shared_torso
+                continue
+
+            # Parallel group: either [stepA, stepB] or {"parallel": [stepA, stepB], "lock_relative_pose": true}
+            if isinstance(raw_step, list) or (isinstance(raw_step, dict) and "parallel" in raw_step):
+                if isinstance(raw_step, list):
+                    sub_steps = raw_step
+                    lock_rel = False
+                    step_speed = speed
+                else:
+                    sub_steps = raw_step.get("parallel") or []
+                    lock_rel = bool(raw_step.get("lock_relative_pose", False))
+                    step_speed = _opt_float(raw_step.get("speed"), speed, "parallel.speed")
+                seg_plan = self._plan_parallel_group(
+                    q_cur,
+                    sub_steps,
+                    lock_relative_pose=lock_rel,
+                    default_speed=step_speed,
+                    q_obs=q_obs,
+                )
+            elif isinstance(raw_step, dict):
+                seg_plan = self._plan_single_step(
+                    q_cur,
+                    raw_step,
+                    default_speed=speed,
+                    q_obs=q_obs,
+                )
+            else:
+                raise PlanError("invalid_step", f"step {step_idx} must be a dict or parallel list")
+
+            for seg in seg_plan.segments:
+                if seg.waypoints.shape[0] > 0:
+                    segments.append(seg)
+                    q_cur = seg.waypoints[-1].copy()
+            total_dur += seg_plan.duration_s
+            min_clear = min(min_clear, seg_plan.min_clearance_m)
+            any_torso = any_torso or seg_plan.recruited_shared_torso
+
+        # Ensure C0-continuous loop wrap and merge consecutive motion segments so multi-step
+        # trajectories and repeat=-1 loops run continuously without stop-and-go pauses between edges.
+        def _merge_run(run: list[TrajectorySegment], *, is_periodic: bool) -> tuple[TrajectorySegment, float, float]:
+            merged_knots: list[np.ndarray] = []
+            for seg in run:
+                pts = seg.waypoints
+                n_p = pts.shape[0]
+                if n_p == 0:
+                    continue
+                # Subsample ~12 knots per segment to preserve geometry while removing per-segment S-curve stops
+                stride = max(1, n_p // 12)
+                indices = list(range(0, n_p, stride))
+                if indices[-1] != n_p - 1:
+                    indices.append(n_p - 1)
+                for idx_k in indices:
+                    q_k = pts[idx_k]
+                    if not merged_knots or float(np.max(np.abs(q_k - merged_knots[-1]))) > 1e-4:
+                        merged_knots.append(q_k.copy())
+            if is_periodic and len(merged_knots) >= 2 and float(np.max(np.abs(merged_knots[-1] - merged_knots[0]))) > 1e-4:
+                merged_knots.append(merged_knots[0].copy())
+            samples, dur = self._time_sync_joint_path(
+                merged_knots,
+                speed=speed,
+                blend_radius_m=0.02,
+                periodic=is_periodic,
+            )
+            clear = self._check_path_collision(samples, q_obs)
+            return TrajectorySegment(waypoints=samples, label="loop_periodic" if is_periodic else "blended"), dur, clear
+
+        loop_start_seg = 0
+        if int(repeat) != 1 and not ping_pong and segments:
+            q_end = segments[-1].waypoints[-1]
+            d_full = float(np.max(np.abs(q_end - segments[0].waypoints[0])))
+            # Scan k = 1 .. N-1 to find the earliest entry boundary where the loop closes back
+            # (handles both 1-step parallel approach and multi-step sequential arm-raising approach).
+            if len(segments) >= 2 and d_full > 0.08:
+                for k in range(1, len(segments)):
+                    if float(np.max(np.abs(q_end - segments[k].waypoints[0]))) < 0.15:
+                        loop_start_seg = k
+                        break
+            loop_body = segments[loop_start_seg:]
+            can_merge_loop = len(loop_body) >= 2 and all(
+                not s.stop_on_contact and s.label != "wait" for s in loop_body
+            )
+            if can_merge_loop:
+                merged_seg, merged_dur, merged_clear = _merge_run(loop_body, is_periodic=True)
+                prefix = segments[:loop_start_seg]
+                segments = prefix + [merged_seg]
+                total_dur = sum(s.waypoints.shape[0] / self.control_hz for s in prefix) + merged_dur
+                min_clear = min(min_clear, merged_clear)
+            else:
+                q_loop_start = segments[loop_start_seg].waypoints[0]
+                if float(np.max(np.abs(q_end - q_loop_start))) > 0.03:
+                    close_samples, close_dur = self._time_sync_joint_path([q_end.copy(), q_loop_start.copy()], speed=speed)
+                    close_clear = self._check_path_collision(close_samples, q_obs)
+                    segments.append(TrajectorySegment(waypoints=close_samples, label="loop_close"))
+                    total_dur += close_dur
+                    min_clear = min(min_clear, close_clear)
+        elif len(segments) >= 2:
+            # Merge contiguous non-wait, non-stop_on_contact runs into one smooth S-curve trajectory
+            new_segments: list[TrajectorySegment] = []
+            run: list[TrajectorySegment] = []
+
+            def _flush_run() -> None:
+                nonlocal min_clear
+                if len(run) >= 2:
+                    mseg, _, mclear = _merge_run(run, is_periodic=False)
+                    new_segments.append(mseg)
+                    min_clear = min(min_clear, mclear)
+                else:
+                    new_segments.extend(run)
+                run.clear()
+
+            for seg in segments:
+                if not seg.stop_on_contact and seg.label != "wait":
+                    run.append(seg)
+                else:
+                    _flush_run()
+                    new_segments.append(seg)
+            _flush_run()
+            segments = new_segments
+            total_dur = sum(s.waypoints.shape[0] / self.control_hz for s in segments)
+
+        return PlannedTrajectory(
+            segments=segments,
+            duration_s=total_dur,
+            min_clearance_m=min_clear,
+            recruited_shared_torso=any_torso,
+            repeat=int(repeat),
+            ping_pong=bool(ping_pong),
+            loop_start_seg=loop_start_seg,
+        )
+
+    def _plan_single_step(
+        self,
+        q_cur: np.ndarray,
+        step: dict[str, Any],
+        *,
+        default_speed: float,
+        q_obs: dict[str, float] | None,
+    ) -> PlannedTrajectory:
+        stype = str(step.get("type") or "").strip().lower()
+        step_speed = _opt_float(step.get("speed"), default_speed, "step.speed")
+        raw_soc = step.get("stop_on_contact", False)
+        if isinstance(raw_soc, str):
+            step_soc = raw_soc.strip().lower() in ("true", "1", "yes", "on")
+        else:
+            step_soc = bool(raw_soc)
+        if stype == "wait":
+            dur = max(0.0, _opt_float(step.get("duration_s"), 0.0, "wait.duration_s"))
+            n = max(1, int(math.ceil(dur * self.control_hz)))
+            pts = np.repeat(q_cur.reshape(1, -1), n, axis=0)
+            return PlannedTrajectory(segments=[TrajectorySegment(waypoints=pts, label="wait")], duration_s=dur)
+        if stype == "move":
+            return self.plan_move(
+                q_cur,
+                part=str(step["part"]),
+                frame=str(step.get("frame", "base")),
+                position=step.get("position"),
+                quat_xyzw=step.get("quat_xyzw"),
+                motion=str(step.get("motion", "auto")),
+                speed=step_speed,
+                stop_on_contact=step_soc,
+                q_obs=q_obs,
+            )
+        if stype == "movej":
+            plan = self.plan_movej(
+                q_cur,
+                part=str(step["part"]),
+                target=step["target"],
+                mode=str(step.get("mode", "absolute")),
+                speed=step_speed,
+                q_obs=q_obs,
+            )
+            if step_soc:
+                for seg in plan.segments:
+                    seg.stop_on_contact = True
+            return plan
+        if stype == "arc":
+            plan = self.plan_arc(
+                q_cur,
+                part=str(step["part"]),
+                center=step["center"],
+                radius=_opt_float(step.get("radius"), None, "arc.radius"),
+                plane=str(step.get("plane", "xy")),
+                angle_deg=_opt_float(step.get("angle_deg"), 90.0, "arc.angle_deg"),
+                pitch_m=_opt_float(step.get("pitch_m"), 0.0, "arc.pitch_m"),
+                frame=str(step.get("frame", "base")),
+                speed=step_speed,
+                q_obs=q_obs,
+            )
+            if step_soc:
+                for seg in plan.segments:
+                    seg.stop_on_contact = True
+            return plan
+        if stype == "spline":
+            plan = self.plan_spline(
+                q_cur,
+                part=str(step["part"]),
+                waypoints=list(step["waypoints"]),
+                frame=str(step.get("frame", "base")),
+                speed=step_speed,
+                q_obs=q_obs,
+            )
+            if step_soc:
+                for seg in plan.segments:
+                    seg.stop_on_contact = True
+            return plan
+        if stype == "look_at":
+            part = str(step["part"])
+            if part not in self.tree.parts:
+                raise PlanError("unknown_part", f"unknown part {part!r}")
+            raw_t = (
+                step.get("target_m")
+                if step.get("target_m") is not None
+                else (step.get("target") if step.get("target") is not None else step.get("position"))
+            )
+            if raw_t is None:
+                raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
+            step_frame = str(step.get("frame") or "base").strip()
+            fk_cur = self.tree.forward_kinematics(q_cur, q_obs)
+            p_cur_head, R_cur_head = self.tree.part_pose(part, fk_cur)
+            target_m, _, _ = self.frames.transform_pose_to_base(
+                step_frame,
+                [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
+                None,
+                current_pos=p_cur_head,
+                current_R=R_cur_head,
+            )
+            sr = self.solver.solve_ik(
+                q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
+            )
+            clamped_gaze = False
+            if not sr.converged:
+                # If target is in the forward hemisphere (<75 deg residual), look as far as joint limits allow
+                # (e.g. "look up" at the ceiling) instead of refusing to move; reject targets behind the robot.
+                if sr.feasible and sr.max_rot_err_rad < math.radians(75.0):
+                    clamped_gaze = True
+                else:
+                    raise PlanError(
+                        "out_of_reach",
+                        f"look_at target unreachable for part {part!r} (rot_err={sr.max_rot_err_rad:.3f} rad)",
+                        part=part,
+                        hint="target lies behind the part's gaze hemisphere; turn base/torso first",
+                    )
+            samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
+            min_clear = self._check_path_collision(samples, q_obs)
+            meta = {"clamped_to_gaze_limit": True, "gaze_residual_rad": round(sr.max_rot_err_rad, 3)} if clamped_gaze else {}
+            return PlannedTrajectory(
+                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"look_at:{part}")],
+                duration_s=dur,
+                min_clearance_m=min_clear,
+                meta=meta,
+            )
+        if stype == "aperture":
+            part = str(step["part"])
+            if part not in self.tree.parts:
+                raise PlanError("unknown_part", f"unknown part {part!r}")
+            val = float(step["value"])
+            q_goal = q_cur.copy()
+            for idx in self.tree.parts[part].act_indices:
+                q_goal[idx] = max(self.tree.act_lower[idx], min(self.tree.act_upper[idx], val))
+            samples, dur = self._time_sync_joint_path([q_cur.copy(), q_goal], speed=step_speed)
+            min_clear = self._check_path_collision(samples, q_obs)
+            return PlannedTrajectory(
+                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"aperture:{part}")],
+                duration_s=dur,
+                min_clearance_m=min_clear,
+            )
+        raise PlanError(
+            "unknown_step_type",
+            f"unsupported step type {stype!r}; each step dict must set 'type' to move|movej|arc|spline|wait|look_at|aperture",
+            example={"type": "move", "part": "right_arm", "frame": "base", "position": [0.4, -0.2, 1.0]},
+        )
+
+    def _plan_parallel_group(
+        self,
+        q_cur: np.ndarray,
+        sub_steps: list[dict[str, Any]],
+        *,
+        lock_relative_pose: bool,
+        default_speed: float,
+        q_obs: dict[str, float] | None,
+    ) -> PlannedTrajectory:
+        if not sub_steps:
+            raise PlanError("empty_parallel", "parallel step group cannot be empty")
+        fk0 = self.tree.forward_kinematics(q_cur, q_obs)
+
+        # Build joint coupled targets across all sub-steps in this parallel group
+        tasks: list[TaskTarget] = []
+        starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        goals: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+        arc_specs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, np.ndarray]] = {}
+        joint_interp: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        pose_parts: list[str] = []
+
+        for sub in sub_steps:
+            stype = str(sub.get("type") or "").strip().lower()
+            pname = str(sub.get("part") or "")
+            if pname not in self.tree.parts:
+                raise PlanError("unknown_part", f"unknown part {pname!r} in parallel group")
+            if stype == "move":
+                p0, R0 = self.tree.part_pose(pname, fk0)
+                p_des, p_mask, R_des = self.frames.transform_pose_to_base(
+                    str(sub.get("frame", "base")), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
+                )
+                starts[pname] = (p0, R0)
+                goals[pname] = (p_des, p_mask, R_des)
+                pose_parts.append(pname)
+                tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+            elif stype == "arc":
+                p0, R0 = self.tree.part_pose(pname, fk0)
+                arc_obj = sub.get("arc") if isinstance(sub.get("arc"), dict) else sub
+                raw_c = arc_obj.get("center")
+                if raw_c is None:
+                    raise PlanError("missing_target", f"parallel arc for {pname!r} requires center")
+                c_b, _, _ = self.frames.transform_pose_to_base(str(sub.get("frame", "base")), raw_c, None, current_pos=p0, current_R=R0)
+                radius = float(arc_obj.get("radius", arc_obj.get("radius_m", 0.0)))
+                if radius <= 1e-4:
+                    raise PlanError("invalid_radius", f"parallel arc radius must be > 0 (got {radius})")
+                plane = str(arc_obj.get("plane", sub.get("plane", "xy"))).lower()
+                if plane == "xy":
+                    u_ax, v_ax, n_ax = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+                elif plane == "xz":
+                    u_ax, v_ax, n_ax = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])
+                else:
+                    u_ax, v_ax, n_ax = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0])
+                rel0 = p0 - c_b
+                theta0 = math.atan2(float(np.dot(rel0, v_ax)), float(np.dot(rel0, u_ax)))
+                ang_rad = math.radians(float(arc_obj.get("angle_deg", sub.get("angle_deg", 360.0))))
+                pitch_m = float(arc_obj.get("pitch_m", sub.get("pitch_m", 0.0)))
+                p_end = c_b + radius * (math.cos(theta0 + ang_rad) * u_ax + math.sin(theta0 + ang_rad) * v_ax) + pitch_m * n_ax
+                arc_specs[pname] = (c_b, u_ax, v_ax, radius, theta0, ang_rad, pitch_m * n_ax)
+                starts[pname] = (p0, R0)
+                pose_parts.append(pname)
+                tasks.append(TaskTarget(part=pname, mode="pose", position=p_end))
+            elif stype == "movej":
+                # Validate & resolve joint target via plan_movej so limits/names match identically
+                jplan = self.plan_movej(
+                    q_cur,
+                    part=pname,
+                    target=sub["target"],
+                    mode=str(sub.get("mode", "absolute")),
+                    speed=float(sub.get("speed", default_speed)),
+                    q_obs=q_obs,
+                )
+                q_jgoal = jplan.segments[-1].waypoints[-1]
+                p_idx = list(self.tree.parts[pname].act_indices)
+                q_s_part = np.array([q_cur[i] for i in p_idx], dtype=float)
+                q_g_part = np.array([q_jgoal[i] for i in p_idx], dtype=float)
+                j_mask = np.ones(len(p_idx), dtype=bool)
+                joint_interp[pname] = (q_s_part, q_g_part, j_mask)
+                tasks.append(TaskTarget(part=pname, mode="joint", joint_values=q_g_part, joint_mask=j_mask))
+            elif stype == "look_at":
+                raw_t = (
+                    sub.get("target_m")
+                    if sub.get("target_m") is not None
+                    else (sub.get("target") if sub.get("target") is not None else sub.get("position"))
+                )
+                if raw_t is None:
+                    raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
+                sub_frame = str(sub.get("frame") or "base").strip()
+                p_cur_head, R_cur_head = self.tree.part_pose(pname, fk0)
+                t_m, _, _ = self.frames.transform_pose_to_base(
+                    sub_frame,
+                    [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
+                    None,
+                    current_pos=p_cur_head,
+                    current_R=R_cur_head,
+                )
+                tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
+            elif stype == "aperture":
+                tasks.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(sub["value"])))
+            else:
+                raise PlanError("unsupported_parallel_step", f"parallel step type {stype!r} not supported in coupled group")
+
+        lock_pair = None
+        if lock_relative_pose and len(pose_parts) >= 2:
+            pa, pb = pose_parts[0], pose_parts[1]
+            p_a0, R_a0 = starts[pa]
+            p_b0, R_b0 = starts[pb]
+            rel_p = R_b0.T @ (p_a0 - p_b0)
+            rel_R = R_b0.T @ R_a0
+            lock_pair = (pa, pb, rel_p, rel_R)
+
+        # Interpolate synchronously so bimanual relative pose / arcs hold throughout the path
+        n_steps = 16 if arc_specs else 12
+        knots = [q_cur.copy()]
+        q_iter = q_cur.copy()
+        any_torso = False
+        cartesian_ok = True
+        fail_msg = ""
+        for s in range(1, n_steps + 1):
+            a = s / float(n_steps)
+            step_tasks: list[TaskTarget] = []
+            for t in tasks:
+                if t.mode == "pose" and t.part in arc_specs:
+                    c_b, u_ax, v_ax, radius, theta0, ang_rad, pitch_vec = arc_specs[t.part]
+                    th = theta0 + a * ang_rad
+                    p_mid = c_b + radius * (math.cos(th) * u_ax + math.sin(th) * v_ax) + a * pitch_vec
+                    step_tasks.append(TaskTarget(part=t.part, mode="pose", position=p_mid))
+                elif t.mode == "pose" and t.part in starts:
+                    p0, R0 = starts[t.part]
+                    p_des, p_mask, R_des = goals[t.part]
+                    p_mid = (1.0 - a) * p0 + a * p_des
+                    R_mid = _slerp(R0, R_des, a) if R_des is not None else None
+                    step_tasks.append(TaskTarget(part=t.part, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
+                elif t.mode == "joint" and t.part in joint_interp:
+                    qs_p, qg_p, jm_p = joint_interp[t.part]
+                    step_tasks.append(TaskTarget(part=t.part, mode="joint", joint_values=(1.0 - a) * qs_p + a * qg_p, joint_mask=jm_p))
+                else:
+                    step_tasks.append(t)
+            sr = self.solver.solve_ik(
+                q_iter,
+                step_tasks,
+                q_obs=q_obs,
+                allow_shared_ancestors=False,
+                max_iters=60,
+                pos_tol_m=0.010,
+                lock_relative_pair=lock_pair,
+                restarts=0,
+            )
+            tol_ok = sr.converged or (s < n_steps and sr.max_pos_err_m < 0.015 and sr.max_rot_err_rad < 0.08)
+            if not tol_ok:
+                cartesian_ok = False
+                fail_msg = f"coupled parallel step failed at {s}/{n_steps} (pos_err={sr.max_pos_err_m:.4f} m, rot_err={sr.max_rot_err_rad:.3f} rad)"
+                break
+            q_iter = sr.q_next
+            any_torso = any_torso or sr.recruited_shared_torso
+            knots.append(q_iter.copy())
+
+        if not cartesian_ok:
+            # When relative pose is not locked and no arc is requested, fall back to coupled joint-space
+            # interpolation (matching single-arm plan_move auto fallback, e.g. lifting from straight-arm zero).
+            if lock_relative_pose or arc_specs:
+                raise PlanError("parallel_ik_failed", fail_msg)
+            sr_goal = self.solver.solve_ik(
+                q_cur, tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=80, pos_tol_m=0.010, restarts=2
+            )
+            if not sr_goal.converged:
+                raise PlanError(
+                    "parallel_ik_failed",
+                    f"{fail_msg}; joint-space fallback also unreachable (pos_err={sr_goal.max_pos_err_m:.4f} m, rot_err={sr_goal.max_rot_err_rad:.3f} rad)",
+                )
+            knots = [q_cur.copy(), sr_goal.q_next]
+            any_torso = sr_goal.recruited_shared_torso
+
+        samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
+        min_clear = self._check_path_collision(samples, q_obs)
+        any_soc = any(bool(sub.get("stop_on_contact", False)) for sub in sub_steps)
+        return PlannedTrajectory(
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=any_soc, label="parallel")],
+            duration_s=dur,
+            min_clearance_m=min_clear,
+            recruited_shared_torso=any_torso,
+        )
