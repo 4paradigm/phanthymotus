@@ -1616,3 +1616,12 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     p_xxe = SpatialActionSequencePlugin({})
     with pytest.raises(ValueError, match="DOCTYPE"):
         p_xxe.load_model('<!DOCTYPE foo [<!ENTITY x "y">]><robot name="bad"/>', PRISMATIC_DESC)
+
+    # 5. Finite execute whose total duration exceeds ACP_COMPLETION_TIMEOUT_S is rejected
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    too_long = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "wait", "duration_s": 50.0}],
+        "repeat": 3,
+    })
+    assert too_long["ok"] is False and too_long["error_code"] == "duration_exceeds_timeout"

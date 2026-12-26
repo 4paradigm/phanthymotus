@@ -150,7 +150,7 @@ def build_tool_schema(
                 "stop_on_contact": {
                     "type": "boolean",
                     "default": False,
-                    "description": "接触探测模式：true 时跟踪误差超限按探测到位正常完成，false 报 blocked_by_contact",
+                    "description": "接触探测模式（仅 move 与 execute 单步生效，movej 不适用）：true 时跟踪误差超限按探测到位正常完成，false 报 blocked_by_contact",
                 },
                 "name": {
                     "type": "string",

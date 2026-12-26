@@ -498,8 +498,6 @@ class KinematicTree:
                 task_kind = "aperture"
             elif res == "head":
                 task_kind = "look_at"
-            elif res in ("base", "chassis", "wheels"):
-                task_kind = "planar"
             else:
                 task_kind = "pose"
 
@@ -562,8 +560,6 @@ class KinematicTree:
                 p.controllable_axes = ("aperture",)
             elif p.task_kind == "look_at":
                 p.controllable_axes = ("yaw", "pitch")
-            elif p.task_kind == "planar":
-                p.controllable_axes = ("x", "y", "yaw")
             else:
                 active = [False] * 6
                 for fk_s in sample_fks:

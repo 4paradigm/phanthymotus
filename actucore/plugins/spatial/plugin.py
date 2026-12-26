@@ -448,13 +448,14 @@ class SpatialActionSequencePlugin:
                 "frames": self._frames.list_names(),
                 "cmd_topic": self._cmd_topic,
                 "last_joint_age_ms": (
-                    round((time.monotonic() - self._last_joint_mono) * 1000.0, 1)
+                    round((self._clock() - self._last_joint_mono) * 1000.0, 1)
                     if self._last_joint_mono > 0.0
                     else None
                 ),
                 "obs_stamp_degraded": self._obs_stamp_degraded,
                 "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
                 "pruned_collision_pairs": list(self._collision.pruned_pairs) if self._collision is not None else [],
+                "revolute_contact_guard_basis": "estimated_from_free_space_lag",
             }
             if self._tree is not None and any(t == "prismatic" for t in self._tree.act_types):
                 out["prismatic_contact_guard_basis"] = "estimated_uncalibrated"
@@ -929,6 +930,18 @@ class SpatialActionSequencePlugin:
                 "ping_pong": plan.ping_pong,
             }
         total_expected_s = plan.duration_s * plan.repeat * (2.0 if plan.ping_pong else 1.0)
+        if total_expected_s > float(ACP_COMPLETION_TIMEOUT_S):
+            return {
+                "ok": False,
+                "error_code": "duration_exceeds_timeout",
+                "error": (
+                    f"planned finite sequence duration ({total_expected_s:.1f}s) exceeds "
+                    f"ACP completion timeout ({ACP_COMPLETION_TIMEOUT_S}s); reduce repeat, "
+                    "split into shorter sequences, or use repeat=-1 for an unbounded loop"
+                ),
+                "expected_duration_s": round(total_expected_s, 3),
+                "max_duration_s": float(ACP_COMPLETION_TIMEOUT_S),
+            }
         action_id = f"sas_exec_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {
