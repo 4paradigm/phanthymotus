@@ -61,7 +61,6 @@ _DEPTH_PAIR_HISTORY = 8
 _ACP_TIMEOUT_S = 300
 _ACP_CALLBACK_TIMEOUT_S = 10
 
-TOPIC_FORMAT = VELOCITY_FORMATS["base"]
 HEAD_TOPIC_FORMAT = VELOCITY_FORMATS["head"]
 
 # How often the descriptor is echoed back into the stream. See next_command.

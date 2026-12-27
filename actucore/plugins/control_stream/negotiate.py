@@ -171,7 +171,9 @@ def _velocity_target(descriptor, allowed):
             value = declaration[key]
             field = f"{path}.{key}={value!r}"
             if key == "resource":
-                if allowed is None and path != "descriptor" and value in (None, ""):
+                # An empty group string declares no target. Only a generic
+                # policy also accepts legacy nulls, never a dedicated port.
+                if path != "descriptor" and (value == "" or (allowed is None and value is None)):
                     continue
                 if value not in ("base", "head"):
                     problems.append(f"{field}，应为 'base' 或 'head'")

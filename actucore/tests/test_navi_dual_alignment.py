@@ -171,6 +171,39 @@ def test_primary_velocity_target_follows_negotiation_across_restarts():
         card.dispatch("navi", {"action": "stop"})
 
 
+@pytest.mark.parametrize("descriptor,target", [
+    (_loco_servo_descriptor(max_vx=0.), "base"),
+    (_head_servo_descriptor(max_wy=0.), "head"),
+])
+def test_empty_group_resource_leaves_the_primary_frame_in_force(descriptor, target):
+    descriptor["groups"][0]["resource"] = ""
+    card = _card()
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    result = card.dispatch("navi", {"action": "start", "input_topics": ["/cam/objects"],
+                                    "control_interface": descriptor})
+    assert result["state"] == "running", result
+    for seq in (1, 2):
+        frame = card._command_message([0.] * 5 + [.25], 1000., 1000000)
+        assert frame["seq"] == seq and frame["resource"] == target
+        if seq == 1:
+            assert frame["control_interface"]["groups"][0]["resource"] == ""
+    card.dispatch("navi", {"action": "stop"})
+
+
+def test_empty_group_does_not_hide_a_nonempty_conflicting_target():
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    descriptor = _head_servo_descriptor()
+    descriptor["groups"] = [
+        {"name": "linear", "offset": 0, "count": 3, "resource": ""},
+        {"name": "angular", "offset": 3, "count": 3, "resource": "base"},
+    ]
+    result = card.dispatch("navi", {"action": "start", "control_interfaces": {"2": descriptor}})
+    assert result["state"] == "error"
+    assert all(s in result["message"] for s in ("head_cmd", "groups[1].resource", "base", "head_link"))
+    assert "groups[0].resource" not in result["message"]
+
+
 def test_explicit_resource_conflicts_are_rejected_before_opening_publishers():
     card = _card()
     card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
@@ -179,6 +212,9 @@ def test_explicit_resource_conflicts_are_rejected_before_opening_publishers():
         ("0", dict(_head_servo_descriptor(), resource="base")),
         ("0", dict(_loco_servo_descriptor(), groups=[{"resource": "head"}])),
         ("0", dict(_loco_servo_descriptor(), groups=[{"resource": "arm"}])),
+        ("0", dict(_loco_servo_descriptor(), resource="")),
+        *(("0", dict(_loco_servo_descriptor(), groups=[{"resource": value}]))
+          for value in (None, False, 0, [], {}, " ")),
     ):
         result = card.dispatch("navi", {
             "action": "start", "control_interfaces": {port: descriptor},
