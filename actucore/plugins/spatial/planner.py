@@ -25,10 +25,7 @@ from .frames import FrameRegistry
 from .kinematics import (
     KinematicTree,
     axis_angle_to_matrix,
-    matrix_to_quat_xyzw,
-    quat_xyzw_to_matrix,
     rotation_error_vec,
-    shortest_angular_diff,
 )
 from .qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import MAX_SPEED_SCALE
@@ -405,7 +402,10 @@ class TrajectoryPlanner:
     ) -> list[np.ndarray]:
         """Lightweight joint-space Bi-RRT + shortcutting for ``motion='avoid'``."""
         if self.collision is None or not self.collision.enabled:
-            return [q_start, q_goal]
+            raise PlanError(
+                "collision_check_disabled",
+                "motion='avoid' requires self_collision_check=True in deploy config (refusing silent straight-line fallback)",
+            )
 
         def edge_free(qa: np.ndarray, qb: np.ndarray) -> bool:
             dist = float(np.linalg.norm(qb - qa))

@@ -1723,3 +1723,18 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     p_clean._tree.act_max_vel[:] = 0.05  # slow velocity so a 1.0 rad movej at speed=0.05 exceeds 120s
     slow_mj = p_clean.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 1.0}, "speed": 0.05})
     assert slow_mj["ok"] is False and slow_mj["error_code"] == "duration_exceeds_timeout"
+
+    # 11. motion='avoid' with self_collision_check=False refuses fail-closed instead of silently falling back
+    p_nocol = SpatialActionSequencePlugin({"self_collision_check": False}, clock=lambda: 1000.0)
+    p_nocol.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    p_nocol.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "control_interface": PRISMATIC_DESC})
+    p_nocol.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    avoid_off = p_nocol.dispatch("action_sequence", {
+        "action": "move",
+        "part": "right_arm",
+        "frame": "base",
+        "motion": "avoid",
+        "position": [0.5675, -0.1904, 1.1755],
+        "dry_run": True,
+    })
+    assert avoid_off["ok"] is False and avoid_off["error_code"] == "collision_check_disabled"
