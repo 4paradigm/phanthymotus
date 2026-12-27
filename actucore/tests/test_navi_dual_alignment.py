@@ -109,8 +109,79 @@ def test_head_stop_delivery_precedes_one_shot_success(monkeypatch):
     card._head_publisher = SimpleNamespace(publish=lambda m: sent.append(json.loads(m.data)))
     card._tick()
     assert sent[-1]["values"] == [0.] * 6
+    assert (sent[-1]["format"], sent[-1]["resource"]) == ("control/head_velocity", "head")
     assert card._last_decision.status == P.ARRIVED
     assert not card._acp_action_id
+
+
+def test_identical_twists_keep_distinct_targets_between_descriptor_echoes(monkeypatch):
+    card, obs, _, _ = _start(monkeypatch)
+    base, head = [], []
+    card._publisher = SimpleNamespace(publish=lambda m: base.append(json.loads(m.data)))
+    card._head_publisher = SimpleNamespace(publish=lambda m: head.append(json.loads(m.data)))
+    # Both velocity streams can be pure yaw or zero at the same time.
+    monkeypatch.setattr(P, "decide_command", lambda **kw: P.Decision(values, P.SEARCHING))
+    monkeypatch.setattr(P, "head_command", lambda **kw: P.HeadDecision(values, "scan"))
+    for seq in range(1, 52):
+        obs([(.4, .4, .9)])
+        values = [0.] * 5 + [.25 if seq % 2 else 0.]
+        card._tick()
+        assert len(base) == len(head) == seq
+        for frame, fmt, target, source in (
+            (base[-1], "control/velocity", "base", "mcp__actucore__navi"),
+            (head[-1], "control/head_velocity", "head", "mcp__actucore__navi_head"),
+        ):
+            assert (frame["format"], frame["resource"]) == (fmt, target)
+            assert frame["seq"] == seq and frame["source"] == source
+            assert frame["values"] == values
+            assert ("control_interface" in frame) == (seq in (1, 51))
+
+
+def test_primary_velocity_target_follows_negotiation_across_restarts():
+    card = _card()
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    legacy = _head_servo_descriptor()
+    del legacy["groups"], legacy["frame"]
+    yaw_head = _head_servo_descriptor(max_wy=0.)
+    del yaw_head["groups"]
+    for descriptor, expected in (
+        (_head_servo_descriptor(max_wy=0.), ("control/head_velocity", "head")),
+        (_loco_servo_descriptor(max_vx=0.), ("control/velocity", "base")),
+        (yaw_head, ("control/head_velocity", "head")),
+        (legacy, ("control/head_velocity", "head")),
+        ({}, ("control/velocity", "base")),
+    ):
+        result = card.dispatch("navi", {
+            "action": "start", "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+            "control_interface": descriptor,
+        })
+        assert result["state"] == "running", result
+        if descriptor:
+            other = "base" if expected[1] == "head" else "head"
+            wrong = card.dispatch("navi", {"action": "rotate_to", "target": "chair",
+                                            "actuator": other})
+            assert wrong["state"] == "error"
+        for seq in (1, 2):
+            frame = card._command_message([0.] * 6, 1000., 1000000)
+            assert (frame["format"], frame["resource"]) == expected
+            assert frame["seq"] == seq and frame["source"] == "mcp__actucore__navi"
+        card.dispatch("navi", {"action": "stop"})
+
+
+def test_explicit_resource_conflicts_are_rejected_before_opening_publishers():
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    for port, descriptor in (
+        ("2", _loco_servo_descriptor(max_vx=0.)),
+        ("0", dict(_head_servo_descriptor(), resource="base")),
+        ("0", dict(_loco_servo_descriptor(), groups=[{"resource": "head"}])),
+        ("0", dict(_loco_servo_descriptor(), groups=[{"resource": "arm"}])),
+    ):
+        result = card.dispatch("navi", {
+            "action": "start", "control_interfaces": {port: descriptor},
+            "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        })
+        assert result["state"] == "error"
 
 
 def test_stationary_odometry_cannot_complete_a_chassis_search():

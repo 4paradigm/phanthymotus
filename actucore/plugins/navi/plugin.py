@@ -144,6 +144,19 @@ def _translates(descriptor: dict) -> bool:
                for i in (0, 1) if i < len(bound))
 
 
+def _declared_resource(descriptor: dict) -> str | None:
+    """Read one unambiguous target after negotiate.check has checked the groups."""
+    resource = None
+    for declaration in (descriptor, *(descriptor.get("groups") or [])):
+        if "resource" not in declaration:
+            continue
+        value = declaration["resource"]
+        if value not in ("base", "head") or (resource and resource != value):
+            raise ValueError("速度接口的 resource 应一致指定 base 或 head")
+        resource = value
+    return resource
+
+
 class NaviPlugin:
     PREFIX = "navi"          # no underscore — dispatch routes on partition("_")
 
@@ -169,6 +182,7 @@ class NaviPlugin:
         self._lock = threading.RLock()
         self._descriptor: dict = {}
         self._head_descriptor: dict = {}
+        self._primary_head = False
         self._node = None
         self._publisher = None
         self._head_publisher = None
@@ -563,6 +577,17 @@ class NaviPlugin:
                         "同时连接 cmd（port 0）与 head_cmd（port 2）时，"
                         "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
 
+        try:
+            primary = _declared_resource(descriptor)
+            if _declared_resource(head_descriptor) == "base":
+                return self._error("head_cmd（port 2）不能接底盘执行器")
+        except ValueError as exc:
+            return self._error(str(exc))
+        if primary is None and descriptor.get("frame") == "head_link":
+            primary = "head"
+        if primary == "head" and _translates(descriptor):
+            return self._error("头部执行器不能声明底盘平动自由度（vx/vy）")
+
         # Fit the policy's ceilings to the robot before the first tick.
         #
         # Without this the card happily runs a configuration the chassis cannot
@@ -597,6 +622,11 @@ class NaviPlugin:
                 return self._error("already running")
             self._descriptor = descriptor
             self._head_descriptor = head_descriptor
+            # Legacy single-port heads may omit resource. Use the negotiated
+            # pitch capability, never the current vector or rotation alone.
+            self._primary_head = primary == "head" or (
+                primary is None and self._config.wy_max > 0
+                and self._config.vx_max <= 0 and self._config.vy_max <= 0)
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
             self._head_ttl_ms = (negotiate.ttl_ms(rate, head_descriptor)
@@ -1009,8 +1039,7 @@ class NaviPlugin:
                         "message": "卡片未在运行，请先在画布上启动"}
             if self._binding and not self._binding.get("objects"):
                 return self._error("rotate_to 需要 VOP 检测结果")
-            has_primary_head = (self._config.wy_max > 0 and self._config.vx_max <= 0
-                                and self._config.vy_max <= 0)
+            has_primary_head = self._primary_head
             has_secondary_head = (self._config.head_wz_max > 0 or self._config.head_wy_max > 0)
             # If only port 2 (head_cmd) is wired with no primary chassis on port 0,
             # auto-route rotate_to to the secondary head actuator.
@@ -2337,6 +2366,7 @@ class NaviPlugin:
             ttl_ms=self._head_ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
+        head_msg.update(format=HEAD_TOPIC_FORMAT, resource="head")
         if self._head_seq % _DESCRIPTOR_EVERY == 1:
             head_msg["control_interface"] = self._head_descriptor or {
                 "control_interface": negotiate.SCHEMA,
@@ -2425,6 +2455,11 @@ class NaviPlugin:
             ttl_ms=self._ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
+
+        if self._primary_head:
+            message.update(format=HEAD_TOPIC_FORMAT, resource="head")
+        else:
+            message.update(format=TOPIC_FORMAT, resource="base")
 
         # Echo the downstream descriptor periodically, so the stream describes
         # itself.

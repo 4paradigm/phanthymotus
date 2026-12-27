@@ -119,6 +119,17 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 `control_interfaces={"0": 底盘描述, "2": 头部描述}`；只接 port 0 的画布仍只收到
 `control_interface`，与原来一致。只接 port 2 时 `rotate_to` 自动改用头部。
 
+每条速度消息均在顶层标明控制对象，纯偏航和全零指令也带有这两个字段。
+底盘使用 `format=control/velocity`、`resource=base`，头部使用
+`format=control/head_velocity`、`resource=head`。完整 `control_interface`
+仍在第 1、51、101 等帧回显。订阅者应逐帧核对目标，转发时保留两个字段。
+这些标记用于识别错接，不能证明发送者身份或授予运动权限。
+
+新画布请把头部卡接到 port 2。旧画布仅用 port 0 接头部时，原话题和来源名称不变，
+消息按协商结果标为头部。启动时检查描述及分组中的 `resource` 是否一致。
+旧描述缺少资源声明时，`head_link` 或仅支持旋转且有俯仰能力的接口可识别为头部。
+仅靠偏航速度无法判断目标，只有偏航轴的头部应显式声明 `resource=head`。
+
 `navigate_to(target="椅子")` 之后：朝目标走 + 同时转向对正 → 按深度三段减速、
 必要时侧向让开 → 到 `stop_distance_m` 停下并推 ACP 完成事件。
 
