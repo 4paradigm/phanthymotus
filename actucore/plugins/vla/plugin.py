@@ -30,8 +30,9 @@ import logging
 import threading
 import time
 
-from . import negotiate
-from .message import build as build_message
+from ..control_stream import build as build_message
+from ..control_stream import negotiate
+from ..control_stream.message import VELOCITY_FORMATS
 from .providers import discover
 
 log = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ DEFAULT_TOPIC = "/actucore/vla/cmd"
 FORMATS = {"joint_position": "control/joint",
            "joint_velocity": "control/joint-velocity",
            "joint_torque": "control/joint-torque",
-           "twist": "control/velocity",
+           "twist": VELOCITY_FORMATS["base"],
            # **不是 `control/waypoint`。** 那个在 agent-core 的格式表里是**导航**
            # 语义（`waypoint` / `navigate_to` / `goto`，见 `api/mcp_manage.py`）
            # —— 「去那个地方」，不是「把手放到这个位姿」。用它会让一张导航卡片
@@ -169,6 +170,8 @@ class VLAPlugin:
         self._lock = threading.RLock()
         self._provider = None
         self._descriptor: dict = {}
+        self._last_descriptor: dict = {}
+        self._velocity_resource: str | None = None
         self._capabilities: dict = {}
         self._node = None
         self._publisher = None
@@ -209,6 +212,10 @@ class VLAPlugin:
     # ── tools ────────────────────────────────────────────────────────────────
 
     def get_tools(self) -> list:
+        # One snapshot: a concurrent stop must not mix a live resource with
+        # the configured format for the next connection.
+        with self._lock:
+            resources, output_format = self._resources(), self._format()
         providers = discover()
         available = sorted(providers)
         # Each provider declares what kind of model name it takes, so the form
@@ -282,7 +289,7 @@ class VLAPlugin:
                 "x-hooks": {"on_interrupt_all": {"action": "interrupt"},
                             "on_interrupt_motion": {"action": "interrupt"}},
                 "x-is-dangerous": True,
-                "x-resource": self._resources(),
+                "x-resource": resources,
             },
             "configSchema": {
                 "type": "object",
@@ -397,7 +404,7 @@ class VLAPlugin:
             # and is known here. It also makes the feedback wiring
             # (vla → servo → vla) resolvable, since in a cycle neither card can
             # learn its input from a source that has already started.
-            "topic_out": [{"topic": self._topic, "format": self._format(),
+            "topic_out": [{"topic": self._topic, "format": output_format,
                            "desc": "motus.control/1 命令流"}],
             # 观测。连哪几路由 provider 的 capabilities() 说了算 —— mock 声明
             # n_cameras=0/needs_state=false，开环，不连也能跑；smolvla 两样都要，
@@ -503,6 +510,7 @@ class VLAPlugin:
                 return self._error("already running")
             self._provider = provider
             self._descriptor = descriptor
+            self._velocity_resource = negotiate.velocity_resource(descriptor)
             self._capabilities = capabilities
             self._task = args.get("task") or self._cfg.get("task") or ""
             self._rate_hz = rate
@@ -527,26 +535,23 @@ class VLAPlugin:
         try:
             self._open_publisher(mode)
             binding, problem = self._bind_inputs(self._node, inputs, capabilities)
+            if not problem:
+                self._binding = binding
+                # 实体都建完了，现在才开始转。
+                self._attach_node()
         except Exception as error:      # noqa: BLE001
-            with self._lock:
-                self._running = False
-                self._provider = None
-            self._close_node()
-            self._close(provider)
-            return self._error(f"publisher 启动失败：{error}")
+            problem = f"publisher 启动失败：{error}"
 
         if problem:
             with self._lock:
                 self._running = False
                 self._provider = None
+                self._reset_output()
             self._close_node()
             self._close(provider)
             # 启动就拒绝，而不是跑起来一条指令都不发：后者的原因只留在
             # info().error 里，而画布上那张卡看着是 running 的。
             return self._error(problem)
-        self._binding = binding
-        # 实体都建完了，现在才开始转。
-        self._attach_node()
 
         log.info("vla started: provider=%s topic=%s %.1f Hz ttl=%d ms task=%r",
                  provider_name, self._topic, rate, self._ttl_ms, self._task)
@@ -618,6 +623,13 @@ class VLAPlugin:
             self._paused = False
         return {"state": "running", "topic": self._topic}
 
+    def _reset_output(self):
+        """Under _lock, release live wiring while retaining info() diagnostics."""
+        if self._descriptor:
+            self._last_descriptor = self._descriptor
+        self._descriptor = {}
+        self._velocity_resource = None
+
     def _stop(self):
         with self._lock:
             node, self._node = self._node, None
@@ -625,6 +637,7 @@ class VLAPlugin:
             provider, self._provider = self._provider, None
             was_running, self._running = self._running, False
             self._publisher = None
+            self._reset_output()
 
         if timer is not None and node is not None:
             try:
@@ -652,6 +665,7 @@ class VLAPlugin:
                 "state": self._state(),
                 "topic": self._topic,
                 "format": self._format(),
+                "resources": self._resources(),
                 "provider": self._cfg.get("provider") or "mock",
                 "providers_available": sorted(discover()),
                 "providers_unavailable": dict(discover.errors),
@@ -666,7 +680,7 @@ class VLAPlugin:
                 # showing 0 here will re-infer; one showing 9 will replay.
                 "chunk_pending": max(0, len(self._chunk) - self._chunk_index),
                 "capabilities": dict(self._capabilities),
-                "control_interface": dict(self._descriptor),
+                "control_interface": dict(self._descriptor or self._last_descriptor),
                 "error": self._last_error,
                 # Present only while something is being fetched, so a caller can
                 # tell "still loading" from "loading, 40% of 906 MB in".
@@ -680,6 +694,8 @@ class VLAPlugin:
             self._cfg[key] = value
         if "topic" in (args or {}):
             self._topic = args["topic"] or DEFAULT_TOPIC
+        if "action_space" in (args or {}):
+            self._out_mode = str(args["action_space"] or "joint_position")
         return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
 
     # ── publishing ───────────────────────────────────────────────────────────
@@ -970,6 +986,9 @@ class VLAPlugin:
             # brings the arm to rest, whereas a repeated last command would keep
             # driving it on a policy that is no longer running.
             return
+        # A stop or rewire during inference has retired this publisher.
+        if publisher is not self._publisher or not self._running or self._paused:
+            return
         from std_msgs.msg import String
         payload = String()
         payload.data = json.dumps(message, ensure_ascii=False)
@@ -1009,6 +1028,7 @@ class VLAPlugin:
             seq=self._seq,
             values=values,
             mode=self._descriptor.get("mode", "joint_position"),
+            resource=self._velocity_resource,
             dof=int(self._descriptor.get("dof") or len(values)),
             source=f"mcp__actucore__{self.PREFIX}",
             stamp_ms=int(time.time() * 1000),
@@ -1055,6 +1075,8 @@ class VLAPlugin:
         要 start 之后才有。默认 `joint_position` 是今天所有卡片的行为，所以这个
         字段不填的机器人一切照旧。
         """
+        if self._velocity_resource:
+            return VELOCITY_FORMATS[self._velocity_resource]
         mode = self._descriptor.get("mode") or self._out_mode
         return FORMATS.get(mode, "control/joint")
 
@@ -1083,6 +1105,8 @@ class VLAPlugin:
         ports. A resource that cannot be read is worth skipping; it is not worth
         that.
         """
+        if self._velocity_resource:
+            return [self._velocity_resource]
         groups = self._descriptor.get("groups") or []
         negotiated = []
         for group in groups:

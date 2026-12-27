@@ -692,6 +692,7 @@ def test_tracker_converts_camera_bearing_to_body_frame_when_head_yawed():
 def test_lidar_freshness_contract_prevents_loco_600ms_drop():
     """Fresh verified 360-deg LiDAR must keep obs_stamp_ms fresh across a
     transient 700 ms VOP/depth hiccup so loco_servo does not hard-brake."""
+    # _command_message needs the primary target initialized by NaviPlugin.__init__.
     plugin = _card()
     plugin._config = P.Config()
     plugin._state = P.State(target="person", mode="navigate")

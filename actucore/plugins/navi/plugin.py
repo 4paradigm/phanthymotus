@@ -43,6 +43,7 @@ from dataclasses import replace
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
+from ..control_stream.message import VELOCITY_FORMATS
 from . import camera as camera_mod
 from . import depth as depth_mod
 from . import lidar as lidar_mod
@@ -60,10 +61,8 @@ _DEPTH_PAIR_HISTORY = 8
 _ACP_TIMEOUT_S = 300
 _ACP_CALLBACK_TIMEOUT_S = 10
 
-# The format the downstream port must speak. Only one, unlike the vla card:
-# a body twist is the only thing this card knows how to produce.
-TOPIC_FORMAT = "control/velocity"
-HEAD_TOPIC_FORMAT = "control/head_velocity"
+TOPIC_FORMAT = VELOCITY_FORMATS["base"]
+HEAD_TOPIC_FORMAT = VELOCITY_FORMATS["head"]
 
 # How often the descriptor is echoed back into the stream. See next_command.
 _DESCRIPTOR_EVERY = 50
@@ -142,19 +141,6 @@ def _translates(descriptor: dict) -> bool:
     return any(abs(float(bound[i] or 0.0)) > 1e-6
                for bound in (limits.get("upper") or [], limits.get("lower") or [])
                for i in (0, 1) if i < len(bound))
-
-
-def _declared_resource(descriptor: dict) -> str | None:
-    """Read one unambiguous target after negotiate.check has checked the groups."""
-    resource = None
-    for declaration in (descriptor, *(descriptor.get("groups") or [])):
-        if "resource" not in declaration:
-            continue
-        value = declaration["resource"]
-        if value not in ("base", "head") or (resource and resource != value):
-            raise ValueError("速度接口的 resource 应一致指定 base 或 head")
-        resource = value
-    return resource
 
 
 class NaviPlugin:
@@ -290,7 +276,19 @@ class NaviPlugin:
 
     # ── tool ─────────────────────────────────────────────────────────────────
 
+    def _output_targets(self):
+        """Reported formats and resources follow the live wiring, including pause."""
+        with self._lock:
+            if not self._running:
+                return "base", ["base"]
+            if self._primary_head:
+                return "head", ["head"]
+            if self._head_descriptor:
+                return "base", ["base", "head"] if self._descriptor else ["head"]
+            return "base", ["base"]
+
     def get_tools(self) -> list:
+        primary, resources = self._output_targets()
         tuning_properties = {
             "stop_distance_m": {"type": "number", "minimum": 0,
                                 "title": "目标停止距离 stop_distance_m（m）",
@@ -413,7 +411,7 @@ class NaviPlugin:
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
                 "x-is-dangerous": True,
-                "x-resource": ["base"],
+                "x-resource": resources,
             },
             # agent-core submits schema defaults along with dialog values.
             # Tuning defaults must therefore reflect this card's startup YAML,
@@ -440,8 +438,10 @@ class NaviPlugin:
             # topic until it runs leaves a downstream card with "missing topic"
             # the moment this one fails to start, which reads like a wiring
             # problem on a canvas that is wired correctly.
-            "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT,
-                           "desc": "motus.control/1 twist 底盘主控速度流（接 loco_servo）"},
+            "topic_out": [{"topic": self._topic, "format": VELOCITY_FORMATS[primary],
+                           "desc": ("motus.control/1 twist 头部速度流（旧版单口接线）"
+                                    if primary == "head" else
+                                    "motus.control/1 twist 底盘主控速度流（接 loco_servo）")},
                           {"topic": self._view_topic, "format": "image/jpeg",
                            "desc": "这张卡片看到的与决定的：深度图、走廊、目标框与"
                                    "距离、三个轴的指令。只给人看"},
@@ -545,48 +545,28 @@ class NaviPlugin:
                 head_descriptor = per_port["2"]
         capabilities = self._capabilities()
 
-        if descriptor:
-            problems = negotiate.check(capabilities, descriptor, label="策略")
-            if problems:
-                return self._error("导航策略与下游动作空间不匹配："
-                                   + "；".join(problems))
-            mode = descriptor.get("mode")
-            if mode != CONTROL_MODE:
-                return self._error(
-                    f"下游 mode 是 {mode!r}，这张卡片只会产生 {CONTROL_MODE!r} —— "
-                    "它输出的是底盘速度，不是关节角")
-
-        if head_descriptor:
-            head_problems = negotiate.check(capabilities, head_descriptor, label="头部协调策略")
-            if head_problems:
-                return self._error("头部协调输出与下游动作空间不匹配："
-                                   + "；".join(head_problems))
-            if head_descriptor.get("mode") != CONTROL_MODE:
-                return self._error(
-                    f"头部协调下游 mode 是 {head_descriptor.get('mode')!r}，只接受 {CONTROL_MODE!r}")
-            # The canvas already keeps loco_servo off port 2 by format
-            # (`control/head_velocity`); this guards descriptors that reach
-            # start some other way, by what the action space can do.
-            if _translates(head_descriptor):
-                return self._error(
-                    "head_cmd（port 2）只能接头部/云台旋转执行器，"
-                    "检测到下游含底盘平动自由度（vx/vy），请改接到 cmd（port 0）")
-            if descriptor:
-                if not _translates(descriptor):
-                    return self._error(
-                        "同时连接 cmd（port 0）与 head_cmd（port 2）时，"
-                        "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
-
-        try:
-            primary = _declared_resource(descriptor)
-            if _declared_resource(head_descriptor) == "base":
-                return self._error("head_cmd（port 2）不能接底盘执行器")
-        except ValueError as exc:
-            return self._error(str(exc))
-        if primary is None and descriptor.get("frame") == "head_link":
-            primary = "head"
+        problems = []
+        primary_targets = ("base",) if head_descriptor else ("base", "head")
+        for port, downstream, allowed in (
+            ("cmd（port 0）", descriptor, primary_targets),
+            ("head_cmd（port 2）", head_descriptor, ("head",)),
+        ):
+            if downstream:
+                issues = negotiate.check(capabilities, downstream, label="策略",
+                                         velocity_targets=allowed)
+                problems.extend(f"{port} {issue}" for issue in issues)
+        primary = negotiate.velocity_resource(descriptor, velocity_targets=primary_targets)
         if primary == "head" and _translates(descriptor):
-            return self._error("头部执行器不能声明底盘平动自由度（vx/vy）")
+            problems.append("cmd（port 0）头部执行器不能声明底盘平动自由度（vx/vy）")
+        if head_descriptor:
+            if _translates(head_descriptor):
+                problems.append("head_cmd（port 2）只能接头部/云台旋转执行器，"
+                                "检测到下游含底盘平动自由度（vx/vy），请改接到 cmd（port 0）")
+            if descriptor and not _translates(descriptor):
+                problems.append("同时连接 cmd（port 0）与 head_cmd（port 2）时，"
+                                "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
+        if problems:
+            return self._error("导航策略与下游动作空间不匹配：" + "；".join(problems))
 
         # Fit the policy's ceilings to the robot before the first tick.
         #
@@ -939,7 +919,7 @@ class NaviPlugin:
                         "message": "卡片未在运行，请先在画布上启动"}
             if self._binding and not self._binding.get("objects"):
                 return self._error("视觉目标导航需要 VOP 检测结果")
-            if self._head_descriptor and not self._descriptor:
+            if self._primary_head or (self._head_descriptor and not self._descriptor):
                 return self._error("仅连接头部执行器，无法执行 navigate_to；请改用 rotate_to")
             if self._config.vx_max <= 0 and self._config.vy_max <= 0:
                 return self._error(
@@ -1039,7 +1019,10 @@ class NaviPlugin:
                         "message": "卡片未在运行，请先在画布上启动"}
             if self._binding and not self._binding.get("objects"):
                 return self._error("rotate_to 需要 VOP 检测结果")
-            has_primary_head = self._primary_head
+            # A stream label alone cannot authorize an explicit head action.
+            primary_pitch = (self._config.wy_max > 0 and self._config.vx_max <= 0
+                             and self._config.vy_max <= 0)
+            has_primary_head = self._primary_head and primary_pitch
             has_secondary_head = (self._config.head_wz_max > 0 or self._config.head_wy_max > 0)
             # If only port 2 (head_cmd) is wired with no primary chassis on port 0,
             # auto-route rotate_to to the secondary head actuator.
@@ -1047,7 +1030,7 @@ class NaviPlugin:
                 actuator = "head"
             if actuator == "head" and not (has_primary_head or has_secondary_head):
                 return self._error("未连接 head_servo，无法指定 actuator='head'")
-            if actuator == "base" and (has_primary_head or self._config.wz_max <= 0
+            if actuator == "base" and (self._primary_head or primary_pitch or self._config.wz_max <= 0
                                        or (self._head_descriptor and not self._descriptor)):
                 return self._error("当前未连接支持旋转的底盘执行器，无法指定 actuator='base'")
             if self._config.wz_max <= 0 and self._config.wy_max <= 0 and not has_secondary_head:
@@ -1272,6 +1255,7 @@ class NaviPlugin:
     def _info(self):
         with self._lock:
             decision = self._last_decision
+            primary, resources = self._output_targets()
             return {
                 "state": ("running" if self._running and not self._paused else
                           "paused" if self._running else "idle"),
@@ -1290,7 +1274,9 @@ class NaviPlugin:
                 # reply, so a port missing here is a card that publishes into a
                 # topic the dashboard never subscribes to — healthy everywhere,
                 # invisible in the panel.
-                "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT},
+                "primary_resource": primary,
+                "resources": resources,
+                "topic_out": [{"topic": self._topic, "format": VELOCITY_FORMATS[primary]},
                               {"topic": self._view_topic,
                                "format": "image/jpeg"},
                               {"topic": self._head_topic, "format": HEAD_TOPIC_FORMAT}],
@@ -2357,6 +2343,7 @@ class NaviPlugin:
         self._head_seq += 1
         head_msg = build_message(
             seq=self._head_seq,
+            resource="head",
             values=head_dec.values,
             mode=CONTROL_MODE,
             dof=ACTION_DIM,
@@ -2366,7 +2353,6 @@ class NaviPlugin:
             ttl_ms=self._head_ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
-        head_msg.update(format=HEAD_TOPIC_FORMAT, resource="head")
         if self._head_seq % _DESCRIPTOR_EVERY == 1:
             head_msg["control_interface"] = self._head_descriptor or {
                 "control_interface": negotiate.SCHEMA,
@@ -2445,6 +2431,7 @@ class NaviPlugin:
             seq=self._seq,
             values=values,
             mode=CONTROL_MODE,
+            resource="head" if self._primary_head else "base",
             dof=ACTION_DIM,
             source=f"mcp__actucore__{self.PREFIX}",
             stamp_ms=int(now * 1000),
@@ -2455,11 +2442,6 @@ class NaviPlugin:
             ttl_ms=self._ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
-
-        if self._primary_head:
-            message.update(format=HEAD_TOPIC_FORMAT, resource="head")
-        else:
-            message.update(format=TOPIC_FORMAT, resource="base")
 
         # Echo the downstream descriptor periodically, so the stream describes
         # itself.

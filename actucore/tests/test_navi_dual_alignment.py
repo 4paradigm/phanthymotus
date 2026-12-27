@@ -146,6 +146,9 @@ def test_primary_velocity_target_follows_negotiation_across_restarts():
     del yaw_head["groups"]
     for descriptor, expected in (
         (_head_servo_descriptor(max_wy=0.), ("control/head_velocity", "head")),
+        (dict(yaw_head, groups=[{"name": "linear", "offset": 0, "count": 3},
+                                {"name": "angular", "offset": 3, "count": 3, "resource": "head"}]),
+         ("control/head_velocity", "head")),
         (_loco_servo_descriptor(max_vx=0.), ("control/velocity", "base")),
         (yaw_head, ("control/head_velocity", "head")),
         (legacy, ("control/head_velocity", "head")),
@@ -182,6 +185,179 @@ def test_explicit_resource_conflicts_are_rejected_before_opening_publishers():
             "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
         })
         assert result["state"] == "error"
+
+
+@pytest.mark.parametrize("port,descriptor", [
+    ("0", dict(_loco_servo_descriptor(max_vx=0.), format="control/head_velocity")),
+    ("2", dict(_head_servo_descriptor(), format="control/velocity")),
+    ("2", dict(_head_servo_descriptor(), groups=[], format="control/velocity")),
+    ("0", dict(_loco_servo_descriptor(), groups=[{"format": "control/head_velocity"}])),
+    ("0", dict(_head_servo_descriptor(), groups=[{"resource": "head",
+                                                   "format": "control/velocity"}])),
+    ("0", dict(_loco_servo_descriptor(), format="control/unknown")),
+    ("2", dict(_head_servo_descriptor(), format=None)),
+    ("0", dict(_loco_servo_descriptor(), format=[])),
+])
+def test_unknown_or_conflicting_velocity_format_refused_before_publishing(port, descriptor):
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    result = card.dispatch("navi", {
+        "action": "start", "control_interfaces": {port: descriptor},
+        "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+    })
+    assert result["state"] == "error"
+
+
+@pytest.mark.parametrize("port,frame,fields", [
+    ("0", "head_link", {"format": "control/velocity"}),
+    ("0", "head_link", {"groups": [{"format": "control/velocity"}]}),
+    ("0", "head_link", {"resource": "base"}),
+    ("0", "base_link", {"format": "control/head_velocity"}),
+    ("0", "base_link", {"groups": [{"resource": "head"}]}),
+    ("2", "base_link", {}),
+    ("2", "base_link", {"resource": "head"}),
+    ("0", "base_link", {"groups": [{"frame": "head_link"}]}),
+    ("0", "head_link", {"frame_id": "base_link"}),
+])
+def test_yaw_only_frame_must_agree_with_target_before_publishing(port, frame, fields):
+    descriptor = _head_servo_descriptor(max_wy=0.)
+    del descriptor["groups"]
+    descriptor.update(frame=frame, **fields)
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    result = card.dispatch("navi", {
+        "action": "start", "control_interfaces": {port: descriptor},
+        "input_topics": ["/cam/objects"],
+    })
+    assert result["state"] == "error"
+
+
+@pytest.mark.parametrize("fmt,resource", [
+    ("control/head_velocity", "head"),
+    ("control/velocity", "base"),
+])
+def test_format_only_yaw_control_keeps_target_between_echoes(fmt, resource):
+    descriptor = _head_servo_descriptor(max_wy=0.)
+    del descriptor["groups"], descriptor["frame"]
+    descriptor["format"] = fmt
+    card = _card()
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    result = card.dispatch("navi", {
+        "action": "start", "input_topics": ["/cam/objects"],
+        "control_interface": descriptor,
+    })
+    assert result["state"] == "running", result
+    # Agent Core feeds info().topic_out back into the graph's tool definition.
+    info = card.dispatch("navi", {"action": "info"})
+    tool = card.get_tools()[0]
+    assert info["topic_out"][0]["format"] == tool["topic_out"][0]["format"] == fmt
+    assert info["primary_resource"] == resource
+    assert info["resources"] == tool["inputSchema"]["x-resource"] == [resource]
+    for seq in (1, 2):
+        frame = card._command_message([0.] * 5 + [.25], 1000., 1000000)
+        assert (frame["format"], frame["resource"]) == (fmt, resource)
+        assert frame.get("control_interface") == (descriptor if seq == 1 else None)
+    card.dispatch("navi", {"action": "stop"})
+    assert card.get_tools()[0]["topic_out"][0]["format"] == "control/velocity"
+    assert card.dispatch("navi", {"action": "info"})["topic_out"][0]["format"] == "control/velocity"
+
+
+@pytest.mark.parametrize("ports,resources", [
+    ({"2": _head_servo_descriptor()}, ["head"]),
+    ({"0": _loco_servo_descriptor(), "2": _head_servo_descriptor()}, ["base", "head"]),
+])
+def test_runtime_resources_match_wired_actuators(ports, resources):
+    card = _card()
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    assert card.get_tools()[0]["inputSchema"]["x-resource"] == ["base"]
+    result = card.dispatch("navi", {
+        "action": "start", "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        "control_interfaces": ports,
+    })
+    assert result["state"] == "running", result
+    for state in ("running", "paused"):
+        info = card.dispatch("navi", {"action": "info"})
+        assert info["state"] == state
+        assert info["resources"] == card.get_tools()[0]["inputSchema"]["x-resource"] == resources
+        assert info["topic_out"][2]["format"] == "control/head_velocity"
+        if state == "running":
+            card.dispatch("navi", {"action": "pause"})
+    card.dispatch("navi", {"action": "stop"})
+    assert card.get_tools()[0]["inputSchema"]["x-resource"] == ["base"]
+
+
+def test_negotiation_reports_both_ports_and_all_conflicting_values_before_open():
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    base = dict(_loco_servo_descriptor(), dof=7, format="control/head_velocity")
+    head = dict(_head_servo_descriptor(), format="control/velocity",
+                groups=[{"resource": "arm"}, {"resource": "base"}])
+    result = card.dispatch("navi", {"action": "start",
+                                     "control_interfaces": {"0": base, "2": head}})
+    assert result["state"] == "error"
+    for detail in ("cmd（port 0）", "head_cmd（port 2）", "7 维", "base_link", "head_link",
+                   "groups[0].resource", "groups[1].resource", "arm", "base",
+                   "control/head_velocity", "control/velocity"):
+        assert detail in result["message"], result
+
+
+def test_navi_never_treats_a_mixed_mode_vector_as_one_twist():
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    descriptor = _head_servo_descriptor()
+    descriptor["groups"][0]["mode"] = "joint_position"
+    result = card.dispatch("navi", {"action": "start",
+                                     "control_interfaces": {"2": descriptor}})
+    assert result["state"] == "error"
+    assert all(s in result["message"] for s in
+               ("head_cmd（port 2）", "groups[0].mode", "joint_position", "twist"))
+
+
+@pytest.mark.parametrize("descriptor,actuator,allowed", [
+    (_head_servo_descriptor(max_wy=0.), "head", False),
+    (_head_servo_descriptor(max_wy=0.), "base", False),
+    (_head_servo_descriptor(), "head", True),
+    (_loco_servo_descriptor(max_vx=0.), "base", True),
+])
+def test_target_labels_do_not_grant_new_rotate_permissions(descriptor, actuator, allowed):
+    card = _card()
+    card._post_acp = lambda *args: None
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    assert card.dispatch("navi", {"action": "start", "input_topics": ["/cam/objects"],
+                                  "control_interface": descriptor})["state"] == "running"
+    result = card.dispatch("navi", {"action": "rotate_to", "target": "chair",
+                                    "actuator": actuator, "continuous": False})
+    if allowed:
+        assert result["action_id"] and result["actuator"] == actuator
+    else:
+        assert result["state"] == "error" and not card._acp_action_id
+        assert not card._state.target
+    card.dispatch("navi", {"action": "stop"})
+
+
+@pytest.mark.parametrize("limits", [None, {}])
+def test_primary_head_cannot_navigate_even_without_declared_limits(limits):
+    card = _card()
+    card._post_acp = lambda *args: None
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    for descriptor in (_head_servo_descriptor(), _loco_servo_descriptor()):
+        if limits is None:
+            del descriptor["limits"]
+        else:
+            descriptor["limits"] = limits
+        started = card.dispatch("navi", {
+            "action": "start", "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+            "control_interface": descriptor,
+        })
+        assert started["state"] == "running", started
+        result = card.dispatch("navi", {"action": "navigate_to", "target": "chair"})
+        if descriptor["frame"] == "head_link":
+            assert result["state"] == "error" and "rotate_to" in result["message"]
+            assert not card._acp_action_id and not card._state.target
+            assert card._published == card._head_published == 0
+        else:
+            assert result["action_id"] and card._state.target == "chair"
+        card.dispatch("navi", {"action": "stop"})
 
 
 def test_stationary_odometry_cannot_complete_a_chassis_search():

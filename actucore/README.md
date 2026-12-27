@@ -126,9 +126,19 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 这些标记用于识别错接，不能证明发送者身份或授予运动权限。
 
 新画布请把头部卡接到 port 2。旧画布仅用 port 0 接头部时，原话题和来源名称不变，
-消息按协商结果标为头部。启动时检查描述及分组中的 `resource` 是否一致。
-旧描述缺少资源声明时，`head_link` 或仅支持旋转且有俯仰能力的接口可识别为头部。
-仅靠偏航速度无法判断目标，只有偏航轴的头部应显式声明 `resource=head`。
+消息按协商结果标为头部。启动前和停止后，端口 0 默认显示底盘格式。运行和暂停期间，
+`info.primary_resource` 表示端口 0 的输出目标，`info.topic_out` 和工具的 `topic_out`
+显示对应的实际格式。`info.resources` 和工具的 `x-resource` 列出所用的控制资源，
+只接端口 2 时为 `["head"]`，两路都接时为 `["base", "head"]`。
+
+启动时核对接口及分组的 `format`、`resource` 和 `frame` 或 `frame_id`。
+`head_link` 指向头部，`base_link` 指向底盘。出现未知格式或目标冲突时，
+启动会在创建发布器前失败，错误中列出相应端口、字段和值。
+旧描述缺少目标声明时，仅支持旋转且有俯仰能力的接口可识别为头部。
+仅靠偏航速度无法判断目标，只有偏航轴的头部应显式声明 `resource=head` 或
+`format=control/head_velocity`。即使识别为头部，单接端口 0 时显式请求
+`rotate_to(actuator="head")` 仍要求有俯仰能力且不能平移。
+仅连接头部时始终拒绝 `navigate_to`，即使接口没有提供速度限制。
 
 `navigate_to(target="椅子")` 之后：朝目标走 + 同时转向对正 → 按深度三段减速、
 必要时侧向让开 → 到 `stop_distance_m` 停下并推 ACP 完成事件。
@@ -657,6 +667,20 @@ ttl  = negotiate.ttl_ms(rate, descriptor)
 
 `label` 是报错里对上游的称呼，默认「模型」。导航策略不是模型，告诉它的操作者
 「模型输出 6 维」会把人送去找一个不存在的 checkpoint。
+
+专用速度口用 `velocity_targets=("head",)` 等参数限制目标。协商通过后，
+用相同的端口限制调用 `negotiate.velocity_resource(descriptor, ...)` 取得声明的目标。
+Navi 和 VLA 都把 `resource` 传给 `build_message`，由它配对生成顶层速度格式。
+VLA 仅给明确指向单个底盘或头部的 `twist` 帧加标记。多段速度向量按非空分组资源去重，
+部分分组未填资源时仍会核对已声明的目标、格式和坐标系。混合资源、其他执行器、
+其他动作空间及缺少目标的向量保留原消息结构。不会用模型配置、速度值或话题名推断控制对象。
+VLA 在运行及暂停期间按协商结果显示端口格式和资源。停止或启动失败后，画布恢复
+`action_space` 和 `resource` 的配置值，`info.control_interface` 保留最近协商的接口供排错。
+
+配套接收校验和协议说明见 `phanthymotus-driver` 的 `common/control/sink.py` 和
+`README_dev.md` 的 Continuous Control 章节。
+接收端应先于发送端或与它同步更新。旧版无标记消息仍可按原协议校验，
+仅依赖目标字段无法识别被转发器删去标记的错接。
 
 这两个模块原本在 `plugins/vla/` 下，第二个消费者出现时提到了 `control_stream/`；
 `plugins/vla/` 留了两个 re-export shim，所以照旧从那里 import 的代码不用改。
