@@ -17,7 +17,7 @@ is what lets the whole wire format be tested without a node, a canvas, or a
 robot.
 """
 
-from .message import SCHEMA, build
+from .message import SCHEMA, VELOCITY_FORMATS, build
 from .negotiate import check, effective_rate, ttl_ms
 
-__all__ = ["SCHEMA", "build", "check", "effective_rate", "ttl_ms"]
+__all__ = ["SCHEMA", "VELOCITY_FORMATS", "build", "check", "effective_rate", "ttl_ms"]

@@ -30,9 +30,7 @@ import logging
 import threading
 import time
 
-from ..control_stream import build as build_message
-from ..control_stream import negotiate
-from ..control_stream.message import VELOCITY_FORMATS
+from ..control_stream import VELOCITY_FORMATS, build as build_message, negotiate
 from .providers import discover
 
 log = logging.getLogger(__name__)
@@ -450,6 +448,10 @@ class VLAPlugin:
     # ── actions ──────────────────────────────────────────────────────────────
 
     def _start(self, args: dict):
+        with self._lock:
+            if not self._running:
+                # A refusal must not be diagnosed against the previous run.
+                self._last_descriptor = {}
         descriptor = args.get("control_interface") or {}
         if not descriptor:
             return self._error(
@@ -955,13 +957,12 @@ class VLAPlugin:
             self._executor.add_node(node)
 
     def _tick(self):
-        publisher = self._publisher
-        if publisher is None or not self._running or self._paused:
-            # Emitting nothing is how a halt reaches the arm: the driver's
-            # watchdog holds within watchdog_ms. Nothing here needs to command
-            # a stop, and commanding one would fight the hold.
-            return
-        provider = self._provider
+        with self._lock:
+            publisher, provider = self._publisher, self._provider
+            if publisher is None or not self._running or self._paused:
+                # Silence lets the driver's watchdog hold the arm.
+                return
+            capabilities = self._capabilities or {}
         # A provider that loads its weights in the background is not an error
         # while it does so — it simply has nothing to say yet. Publishing
         # nothing keeps the receiver's watchdog holding the arm, which is the
@@ -970,40 +971,49 @@ class VLAPlugin:
             return
         # 需要观测却还没有，就什么都不发。下游的 watchdog 会 hold 住手臂，那是
         # "没有策略在驱动"的正确状态；拿上一条指令顶着才是危险的。
-        capabilities = self._capabilities or {}
         if (int(capabilities.get("n_cameras") or 0) or capabilities.get("needs_state")) \
                 and self.observation() is None:
             self._report_starvation(capabilities)
             return
         self._starved_since = 0.0
         try:
-            message = self.next_command()
+            message = self.next_command(_publisher=publisher)
         except Exception as error:      # noqa: BLE001
             with self._lock:
+                if publisher is not self._publisher or provider is not self._provider:
+                    return
                 self._last_error = f"{type(error).__name__}: {error}"
             log.warning("vla inference failed: %s", error)
             # Publishing nothing is the correct failure: the receiver's watchdog
             # brings the arm to rest, whereas a repeated last command would keep
             # driving it on a policy that is no longer running.
             return
-        # A stop or rewire during inference has retired this publisher.
-        if publisher is not self._publisher or not self._running or self._paused:
+        if message is None:
             return
         from std_msgs.msg import String
         payload = String()
         payload.data = json.dumps(message, ensure_ascii=False)
-        publisher.publish(payload)
+        # Stop must not retire this publisher between checking it and sending.
+        # Inference, serialization and node teardown all run outside this lock.
         with self._lock:
+            if publisher is not self._publisher or not self._running or self._paused:
+                return
+            publisher.publish(payload)
             self._published += 1
 
-    def next_command(self) -> dict:
+    def next_command(self, *, _publisher=None) -> dict | None:
         """One command, refilling the chunk when it runs out.
 
         Public and ROS-free so the whole of the wire format — sequence numbers,
-        the two timestamps, chunk indices — is testable without a node. `_tick`
-        is only this plus a publish.
+        the two timestamps, chunk indices — is testable without a node. A tick
+        retired by stop or a new plan while inference runs returns no command.
         """
-        if self._chunk_index >= len(self._chunk):
+        with self._lock:
+            if _publisher is not None and (_publisher is not self._publisher or self._paused):
+                return None
+            provider, pending = self._provider, self._chunk
+            refill = self._chunk_index >= len(pending)
+        if refill:
             # The observation timestamp belongs to the moment the chunk was
             # computed, and every command paced out of it carries that same
             # value while its own stamp advances. That is what makes an ageing
@@ -1012,28 +1022,37 @@ class VLAPlugin:
             # 观测的采集时刻，不是现在 —— 这条 chunk 里每一条指令都带着它，
             # 下游据此判断指令有多陈旧。用 now() 会让一条基于 800ms 前画面算出
             # 的指令看起来永远新鲜。
-            self._chunk_obs_ms = (observation.t_capture_ms if observation
-                                  and observation.t_capture_ms
-                                  else int(time.time() * 1000))
-            self._chunk = list(self._provider.infer(observation) or [])
-            self._chunk_index = 0
-            if not self._chunk:
-                raise RuntimeError("provider returned an empty chunk")
+            captured = (observation.t_capture_ms if observation and observation.t_capture_ms
+                        else int(time.time() * 1000))
+            chunk = list(provider.infer(observation) or [])
 
-        values = self._chunk[self._chunk_index]
-        index, size = self._chunk_index, len(self._chunk)
-        self._chunk_index += 1
-        self._seq += 1
+        with self._lock:
+            # A late inference belongs to its original provider and plan only.
+            if provider is not self._provider or pending is not self._chunk:
+                return None
+            if refill:
+                if not chunk:
+                    raise RuntimeError("provider returned an empty chunk")
+                self._chunk, self._chunk_index, self._chunk_obs_ms = chunk, 0, captured
+            if _publisher is not None and self._paused:
+                return None
+            index, size = self._chunk_index, len(self._chunk)
+            values = self._chunk[index]
+            self._chunk_index += 1
+            self._seq += 1
+            # _reset_output replaces both fields under this same lock.
+            descriptor, resource = self._descriptor, self._velocity_resource
+            seq, obs_ms, ttl_ms = self._seq, self._chunk_obs_ms, self._ttl_ms
         return build_message(
-            seq=self._seq,
+            seq=seq,
             values=values,
-            mode=self._descriptor.get("mode", "joint_position"),
-            resource=self._velocity_resource,
-            dof=int(self._descriptor.get("dof") or len(values)),
+            mode=descriptor.get("mode", "joint_position"),
+            resource=resource,
+            dof=int(descriptor.get("dof") or len(values)),
             source=f"mcp__actucore__{self.PREFIX}",
             stamp_ms=int(time.time() * 1000),
-            obs_stamp_ms=self._chunk_obs_ms,
-            ttl_ms=self._ttl_ms,
+            obs_stamp_ms=obs_ms,
+            ttl_ms=ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
             chunk_index=index,
             chunk_size=size,

@@ -131,7 +131,8 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 显示对应的实际格式。`info.resources` 和工具的 `x-resource` 列出所用的控制资源，
 只接端口 2 时为 `["head"]`，两路都接时为 `["base", "head"]`。
 
-启动时核对接口及分组的 `format`、`resource` 和 `frame` 或 `frame_id`。
+单目标 `twist` 必须用受控部位自身的坐标系描述。启动时核对接口及分组的
+`format`、`resource` 和 `frame` 或 `frame_id`。
 `head_link` 指向头部，`base_link` 指向底盘。出现未知格式或目标冲突时，
 启动会在创建发布器前失败，错误中列出相应端口、字段和值。
 旧描述缺少目标声明时，仅支持旋转且有俯仰能力的接口可识别为头部。
@@ -675,7 +676,8 @@ VLA 仅给明确指向单个底盘或头部的 `twist` 帧加标记。多段速�
 部分分组未填资源时仍会核对已声明的目标、格式和坐标系。混合资源、其他执行器、
 其他动作空间及缺少目标的向量保留原消息结构。不会用模型配置、速度值或话题名推断控制对象。
 VLA 在运行及暂停期间按协商结果显示端口格式和资源。停止或启动失败后，画布恢复
-`action_space` 和 `resource` 的配置值，`info.control_interface` 保留最近协商的接口供排错。
+`action_space` 和 `resource` 的配置值。停止后 `info.control_interface` 可查到本次协商的接口。
+下一次启动若协商失败，该字段为空，失败原因见 `info.error`。
 
 配套接收校验和协议说明见 `phanthymotus-driver` 的 `common/control/sink.py` 和
 `README_dev.md` 的 Continuous Control 章节。

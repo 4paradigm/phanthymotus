@@ -314,7 +314,11 @@ def test_runtime_resources_match_wired_actuators(ports, resources):
     for state in ("running", "paused"):
         info = card.dispatch("navi", {"action": "info"})
         assert info["state"] == state
-        assert info["resources"] == card.get_tools()[0]["inputSchema"]["x-resource"] == resources
+        tool = card.get_tools()[0]
+        assert info["resources"] == tool["inputSchema"]["x-resource"] == resources
+        # When only port 2 is wired, port 0 still advertises its unused base outlet.
+        assert info["primary_resource"] == "base"
+        assert info["topic_out"][0]["format"] == tool["topic_out"][0]["format"] == "control/velocity"
         assert info["topic_out"][2]["format"] == "control/head_velocity"
         if state == "running":
             card.dispatch("navi", {"action": "pause"})

@@ -41,9 +41,7 @@ import time
 import uuid
 from dataclasses import replace
 
-from ..control_stream import build as build_message
-from ..control_stream import negotiate
-from ..control_stream.message import VELOCITY_FORMATS
+from ..control_stream import VELOCITY_FORMATS, build as build_message, negotiate
 from . import camera as camera_mod
 from . import depth as depth_mod
 from . import lidar as lidar_mod

@@ -171,8 +171,10 @@ def _velocity_target(descriptor, allowed):
             value = declaration[key]
             field = f"{path}.{key}={value!r}"
             if key == "resource":
-                # An empty group string declares no target. Only a generic
-                # policy also accepts legacy nulls, never a dedicated port.
+                # Match the driver's Descriptor.twist_targets on nonempty
+                # declarations. It treats null as absent, but a dedicated
+                # sender rejects an explicit null (including at top level).
+                # Only generic policies also support legacy null groups.
                 if path != "descriptor" and (value == "" or (allowed is None and value is None)):
                     continue
                 if value not in ("base", "head"):

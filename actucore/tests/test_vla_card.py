@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import threading
 
 import pytest
 
@@ -1051,6 +1052,96 @@ def test_vla_rewiring_restores_configured_output_after_stop_or_failed_start(exit
     assert (frame["seq"], frame["resource"], frame["format"]) == (1, "base", "control/velocity")
     card.dispatch("vla", {"action": "stop"})
     assert opened == destroyed
+
+
+def _live_mock_vla():
+    card = make_card(action_space="twist", resource="base")
+    node = _Graph({})
+    node.destroy_node = lambda: None
+    card._open_publisher = lambda mode: setattr(card, "_node", node)
+    base = dict(DESCRIPTOR, mode="twist", frame="base_link", dof=6,
+                joint_names=list("abcdef"), limits={"lower": [-1.] * 6, "upper": [1.] * 6})
+    assert card._start({"control_interface": base})["state"] == "running"
+    card._publisher = _CountingPublisher()
+    return card, base
+
+
+def test_vla_active_tick_still_publishes_and_reports_its_own_inference_failure():
+    card, _ = _live_mock_vla()
+    sent = []
+    card._publisher.publish = lambda msg: sent.append(json.loads(msg.data))
+    card._tick()
+    assert len(sent) == 1 and sent[0]["seq"] == 1
+    assert (sent[0]["mode"], sent[0]["resource"], sent[0]["format"]) == (
+        "twist", "base", "control/velocity")
+    card.dispatch("vla", {"action": "interrupt"})
+    card.dispatch("vla", {"action": "resume"})
+    card._provider.infer = lambda observation: []
+    card._tick()
+    assert "empty chunk" in card._info()["error"] and len(sent) == 1
+    card._stop()
+
+
+def test_vla_refused_negotiation_does_not_report_the_previous_interface():
+    card, base = _live_mock_vla()
+    card._stop()
+    assert card._info()["control_interface"] == base
+    result = card._start({"control_interface": dict(base, groups=_twist_groups("head"))})
+    assert result["state"] == "error" and "head" in result["message"]
+    info = card._info()
+    assert info["control_interface"] == {} and info["error"] == result["message"]
+    assert info["state"] == "idle" and card._publisher is None
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_old_inference_cannot_replace_a_restarted_stream_or_its_error(late_failure):
+    card, base = _live_mock_vla()
+    publisher = card._publisher
+    entered, release = threading.Event(), threading.Event()
+    timed_out = []
+
+    def delayed(observation):
+        entered.set()
+        if not release.wait(3):
+            timed_out.append(True)
+        if late_failure:
+            raise ValueError("old inference failed")
+        return [[.25] * 6]
+
+    card._provider.infer = delayed
+    worker = threading.Thread(target=card._tick)
+    worker.start()
+    try:
+        assert entered.wait(3)
+        card._stop()
+        result = card._start({"control_interface": dict(base, frame="head_link")})
+        assert result["state"] == "running"
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive() and not timed_out
+    assert publisher.published == 0 and not card._info()["error"]
+    frame = card.next_command()
+    assert (frame["seq"], frame["resource"], frame["chunk"]["index"]) == (1, "head", 0)
+    assert frame["values"] != [.25] * 6
+    card._stop()
+
+
+def test_vla_stop_while_serializing_does_not_publish_a_retired_frame(monkeypatch):
+    from types import SimpleNamespace
+
+    card, _ = _live_mock_vla()
+    publisher = card._publisher
+    encode = json.dumps
+
+    def stop_then_encode(*args, **kwargs):
+        card._stop()
+        return encode(*args, **kwargs)
+
+    monkeypatch.setattr("plugins.vla.plugin.json", SimpleNamespace(dumps=stop_then_encode))
+    card._tick()
+    assert publisher.published == card._published == 0
+    assert card._info()["state"] == "idle" and not card._info()["error"]
 
 
 def test_vla_stop_during_inference_drops_retired_output_and_uses_latest_config():
