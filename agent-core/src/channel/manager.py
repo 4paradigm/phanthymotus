@@ -16,9 +16,7 @@ import re
 import time
 
 import config
-from channel.adapter import (
-    ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError, context_image_settings,
-)
+from channel.adapter import ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError
 from channel import acl, chat_only
 
 
@@ -775,26 +773,27 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
-        message_context = {}
-        if msg.prepare_attachments:
+        # Adapters may defer downloads and context lookup until after admission.
+        message_context = None
+        if msg.prepare_attachments is not None:
             await msg.prepare_attachments()
-        if msg.prepare_context:
-            def can_read_images() -> bool:
-                llm = config.main.get('event', {}).get('llm', {})
-                return (not private_chat and bool(llm.get('vision_input'))
-                        and acl.check_permission(msg.platform, msg.user_id, 'operator')[0])
-
+        if msg.prepare_context is not None:
             adapter = self._adapters.get(msg.channel_id)
             if adapter is None:
                 return
-            message_context = await msg.prepare_context(can_read_images)
-            if self._adapters.get(msg.channel_id) is not adapter:
-                return  # 等图期间渠道已停用或重启。
+
+            def can_access(role: str) -> bool:
+                return (not private_chat and self._adapters.get(msg.channel_id) is adapter
+                        and msg.channel_id in self.active_input_channels
+                        and acl.check_permission(msg.platform, msg.user_id, role)[0])
+
+            message_context = await msg.prepare_context(can_access)
+            if message_context is None or self._adapters.get(msg.channel_id) is not adapter:
+                return
 
         if (msg.prepare_attachments or msg.prepare_context) and not private_chat and not is_bot:
             user = acl.get_user(msg.platform, msg.user_id)
-            required = 'operator' if message_context.get('messages') else 'viewer'
-            if user is None or not acl.check_permission(msg.platform, msg.user_id, required)[0]:
+            if user is None or not acl.check_permission(msg.platform, msg.user_id, required_role='viewer')[0]:
                 return
 
         # 4. Store last conversation context for reply routing (persisted)
@@ -1073,10 +1072,11 @@ class ChannelManager:
             channel_id = ch_cfg['id']
             adapter = self._adapters.get(channel_id)
             health = self._health.get(channel_id)
+            public_settings = getattr(_ADAPTER_CLASSES.get(ch_cfg['platform']), 'public_settings', None)
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
-                **(context_image_settings(ch_cfg['config']) if ch_cfg['platform'] == 'feishu' else {}),
+                **(public_settings(ch_cfg['config']) if public_settings else {}),
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),

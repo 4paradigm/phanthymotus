@@ -33,18 +33,15 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
-from functools import partial
-from typing import Callable
 from weakref import WeakValueDictionary
 
 import aiohttp
 
 from channel.adapter import (
     Attachment, ChannelAdapter, InboundMessage, OnMessageCallback, OutboundMessage,
-    PartialSendError, KIND_AUDIO, KIND_FILE, KIND_IMAGE, KIND_VIDEO, context_image_settings,
+    PartialSendError, KIND_AUDIO, KIND_FILE, KIND_IMAGE, KIND_VIDEO,
 )
-from channel.media import limit_for
+from channel.adapters.feishu_images import FeishuImages, context_image_settings, message_content
 
 # Common Feishu error codes and actionable messages
 _FEISHU_ERROR_HINTS = {
@@ -67,51 +64,6 @@ _TEXT_CHUNK = 3500
 # 探测结果缓存时长（秒）——status() 可能被前端高频轮询
 _PROBE_TTL = 15
 _BOT_ID_LOG_INTERVAL = 60
-
-# 只为看图请求等待。查找和下载另计总时限，避免稀疏群聊扫描全部历史。
-_IMAGE_WAIT = 8
-_EXPLICIT_IMAGE_WAIT = 30
-_IMAGE_IO_TIMEOUT = 20
-_IMAGE_MAX_PAGES = 5
-_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
-_IMAGE_HINT = re.compile(r'图片|图像|照片|相片|截图|图[中里]|[这那上下读看发传附的张幅]图|[这那上下]一?张|识别文字|'
-                         r'(?:刚才|上面|下面|对比|比较|发|看)[的这那]?[一二两三四五六七八九十\d]{1,3}张|'
-                         r'\b(?:images?|photos?|pictures?|screenshots?|ocr)\b', re.I)
-# 拍照、出图指令不需要用户补图。只匹配开头，避免误伤“识别我刚拍的照片”。
-_IMAGE_OUTPUT = re.compile(r'^\s*(?:@_user_\d+\s*)*(?:(?:请|麻烦|你|帮我|现在|立即|先)\s*)*'
-                           r'(?:给我(?:拍|发|画|截|生成)|拍|画|绘制|生成|截[图屏](?:$|给|发)|发(?:送)?.{0,12}给我|发我)')
-_PAST_IMAGE = re.compile(r'刚[才刚发传]|之前|上[面文方张图]|上一张|前[面文张]|已发|发过的|最后一张|'
-                         r'\b(?:above|previous|earlier|last)\b', re.I)
-_NEXT_IMAGE = re.compile(r'接下来|稍后|等[会下我]|待会|随后|马上发|我会发|我再发|后面|下[面文方张]|'
-                         r'下一[张条]|(?<!一)下图(?![片像])|\b(?:below|following|next|will send)\b', re.I)
-_DIGITS = str.maketrans('一二两三四五六七八九', '1223456789')
-
-
-def _image_count(text: str) -> int | None:
-    # 排除“第 2 张”这类序号。
-    match = re.search(r'(?<![第\d十])(\d?十\d?|\d{1,3})\s*张', text.replace(' ', '').translate(_DIGITS))
-    if not match:
-        return None
-    tens, sep, ones = match[1].partition('十')
-    return int(tens or 1) * 10 + int(ones or 0) if sep else int(tens)
-
-
-@dataclass
-class _GroupImage:
-    message_id: str
-    user_id: str
-    created: int
-    key: str
-
-
-@dataclass
-class _ImageWait:
-    after: int
-    until: int
-    count: int
-    images: list[_GroupImage] = field(default_factory=list)
-    ready: asyncio.Future = field(default_factory=asyncio.Future)
-
 
 _BOT_REQUEST_LABEL = '【机器人协作请求·需要回复】'
 _BOT_FINAL_LABEL = '【机器人协作答复·无需回复】'
@@ -166,6 +118,7 @@ class FeishuAdapter(ChannelAdapter):
     SINGLE_SESSION = True  # 同一应用的多个连接会分摊入站消息。
     SUPPORTS_BOT_TO_BOT = True
     USES_TRUSTED_BOTS = True
+    public_settings = staticmethod(context_image_settings)
 
     def __init__(self, channel_id: str, platform: str, config: dict,
                  on_message: OnMessageCallback):
@@ -178,7 +131,7 @@ class FeishuAdapter(ChannelAdapter):
         self._token_expire = 0.0
         self._token_lock = asyncio.Lock()
         self._resource_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self._image_waits: dict[tuple[str, str], _ImageWait] = {}
+        self._images = FeishuImages(self)
         self._probe_ok = False
         self._probe_err = ''
         self._probe_ts = 0.0
@@ -346,9 +299,7 @@ class FeishuAdapter(ChannelAdapter):
 
     async def stop(self) -> None:
         self._running = False
-        for wait in self._image_waits.values():
-            wait.ready.cancel()
-        self._image_waits.clear()
+        self._images.close()
 
         # 停自己的 SDK loop 以打断 _select()
         if self._sdk_loop and not self._sdk_loop.is_closed():
@@ -373,10 +324,11 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        群聊过滤依赖 bot.open_id，无法获取身份时不能报告健康。
+        群聊读图和 Bot @ Bot 都需要 bot.open_id。仅文字模式保留原有探测策略。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
             return self._probe_ok, self._probe_err
+        needs_identity = self._images.enabled or self.config.get('bot_to_bot_enabled')
         try:
             body = await self._request('GET', '/open-apis/bot/v3/info', return_body=True)
             # 同一适配器的应用身份固定。探测返回缺字段时保留已核实的 ID。
@@ -385,17 +337,22 @@ class FeishuAdapter(ChannelAdapter):
                 self._bot_open_id = open_id
                 self._missing_bot_id_drops = 0
                 self._missing_bot_id_log_ts = 0.0
-                self._probe_ok, self._probe_err = True, ''
-            elif self._bot_open_id and not force:
+            if needs_identity and not open_id:
                 # 避免一次不完整的周期探测就触发 watchdog 拆掉正常的长连接。
-                return await self._probe(force=True)
-            else:
+                if self._bot_open_id and not force:
+                    return await self._probe(force=True)
                 self._probe_ok = False
                 self._probe_err = (
                     '/bot/v3/info returned no bot.open_id; group message handling '
                     'requires the bot identity. Enable the bot and publish the app.'
                 )
-
+            else:
+                self._probe_ok, self._probe_err = True, ''
+        except FeishuError as e:
+            if e.code == 99991672 and not needs_identity:
+                self._probe_ok, self._probe_err = True, ''
+            else:
+                self._probe_ok, self._probe_err = False, str(e)
         except Exception as e:
             self._probe_ok, self._probe_err = False, str(e)
         self._probe_ts = time.time()
@@ -625,17 +582,9 @@ class FeishuAdapter(ChannelAdapter):
                     'mentioned_type': getattr(mention, 'mentioned_type', '') or '',
                 })
 
-            raw = {
-                'message_id': getattr(message, 'message_id', '') or '',
-                'message_type': getattr(message, 'message_type', '') or '',
-                'create_time': getattr(message, 'create_time', '') or '',
-                'content': getattr(message, 'content', '') or '',
-                'chat_id': getattr(message, 'chat_id', '') or '',
-                'chat_type': getattr(message, 'chat_type', '') or '',
-                'sender_id': sender_id,
-                'sender_type': getattr(sender, 'sender_type', '') or '',
-                'mentions': mentions,
-            }
+            fields = ('message_id', 'parent_id', 'message_type', 'create_time', 'content', 'chat_id', 'chat_type')
+            raw = {name: getattr(message, name, '') or '' for name in fields}
+            raw.update(sender_id=sender_id, sender_type=getattr(sender, 'sender_type', '') or '', mentions=mentions)
 
             self._last_event_ts = time.time()
 
@@ -696,15 +645,17 @@ class FeishuAdapter(ChannelAdapter):
                 {**m, 'is_self': bool(self._bot_open_id) and m.get('open_id') == self._bot_open_id}
                 for m in raw.get('mentions', [])
             ]
+            early = None
             if raw.get('chat_type') == 'group' and not any(m['is_self'] for m in mentions):
-                if not is_bot and raw['message_type'] == 'image' and not mentions:
-                    self._receive_image(raw)
+                if not is_bot and raw['message_type'] in ('image', 'post') and not mentions:
+                    self._images.receive(raw)
                     return
                 incomplete = (any(not m.get('open_id') for m in mentions)
                               or (not mentions and '@_user_' in raw.get('content', '')))
                 if is_bot or raw['message_type'] != 'text' or not incomplete:
                     return
-                mentions = await self._verify_mention(raw)
+                with self._images.verifying(raw) as early:
+                    mentions = await self._verify_mention(raw)
                 if not any(m['is_self'] for m in mentions):
                     print(f"[feishu] group mention unverified id={raw['message_id'][:64]!r}")
                     return
@@ -713,8 +664,6 @@ class FeishuAdapter(ChannelAdapter):
             if self._is_duplicate(raw['message_id']):
                 return
             text, attachments = await self._parse_content(raw)
-            if not text and not attachments:
-                return
 
             expect_reply = None
             if is_bot:
@@ -742,154 +691,16 @@ class FeishuAdapter(ChannelAdapter):
                 mentions=mentions,
                 expect_reply=expect_reply,
             )
-            if not is_bot and msg.chat_type == 'group':
-                created = _created_ms(raw)
-                previous = self._image_waits.get((msg.chat_id, msg.user_id))
-                image_input = (raw['message_type'] == 'text' and _IMAGE_HINT.search(text)
-                               and not _IMAGE_OUTPUT.match(text))
-                if previous and created >= previous.after:
-                    previous.ready.cancel()
-                elif previous and image_input:
-                    return  # 迟到的旧读图请求不能覆盖当前等待，普通命令仍正常交付。
-                if image_input:
-                    msg.prepare_context = partial(self._image_context, msg, created)
-            admitted = await self._on_message(msg)
-            if not is_bot and msg.chat_type == 'group':
-                print(f'[feishu] group mention id={msg.message_id[:64]!r} admitted={admitted is True}')
+            if not is_bot and msg.chat_type == 'group' and not self._images.bind(msg, raw, early):
+                return
+            if msg.text or msg.attachments or msg.prepare_context is not None:
+                await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')
 
-    def _receive_image(self, raw: dict) -> None:
-        """补图只唤醒原指令，不单独下载、发布或改变回复目标。"""
-        wait = self._image_waits.get((raw['chat_id'], raw['sender_id']))
-        if not wait or wait.ready.done():
-            return
-        created = _created_ms(raw)
-        key = _message_content(raw).get('image_key')
-        if not wait.after < created <= wait.until or not raw.get('message_id') or not key:
-            return
-        if self._is_duplicate(raw['message_id']):
-            return
-        wait.images.append(_GroupImage(raw['message_id'], raw['sender_id'], created, key))
-        if len(wait.images) >= wait.count:
-            wait.ready.set_result(None)
-
-    async def _wait_for_images(self, msg: InboundMessage, before: int, count: int,
-                               timeout: float) -> list[_GroupImage]:
-        key = (msg.chat_id, msg.user_id)
-        wait = self._image_waits[key] = _ImageWait(before, before + int(timeout * 1000), count)
-        try:
-            await asyncio.wait_for(wait.ready, timeout)
-        except asyncio.TimeoutError:
-            pass  # 已收到部分新图时，只使用新图。
-        finally:
-            if self._image_waits.get(key) is wait:
-                del self._image_waits[key]
-        return sorted(wait.images, key=lambda image: image.created, reverse=True)
-
-    async def _history_images(self, msg: InboundMessage, before: int, context: dict) -> list[_GroupImage]:
-        params = {
-            'container_id_type': 'chat', 'container_id': msg.chat_id,
-            'sort_type': 'ByCreateTimeDesc', 'page_size': 50,
-            # 飞书按秒查询，再按毫秒排除本次及之后的消息。
-            'end_time': str(before // 1000 + 1),
-        }
-        images = {}
-        seen_pages = set()
-        own_only = re.search(r'我(?:刚才|刚刚|刚|之前)?(?:发|上传)过?的|我的(?:图片|照片|截图)', msg.text)
-        for _ in range(_IMAGE_MAX_PAGES):
-            data = await self._request('GET', '/open-apis/im/v1/messages', params=params)
-            for item in data.get('items') or []:
-                if (item.get('msg_type') != 'image' or item.get('deleted')
-                        or item.get('chat_id') != msg.chat_id):
-                    continue
-                mid = item.get('message_id')
-                created = _created_ms(item)
-                if not mid or mid == msg.message_id or mid in images or not 0 < created < before:
-                    continue
-                sender = (item.get('sender') or {}).get('id', '')
-                key = _message_content(item.get('body') or {}).get('image_key')
-                if not key or (own_only and sender != msg.user_id):
-                    continue
-                images[mid] = _GroupImage(mid, sender, created, key)
-                if len(images) == context['limit']:
-                    return list(images.values())
-            if not data.get('has_more'):
-                return list(images.values())
-            token = data.get('page_token')
-            if not token or token in seen_pages:
-                raise ValueError('飞书历史消息分页未能继续')
-            seen_pages.add(token)
-            params['page_token'] = token
-        context['error'] = '已达到群聊历史查询页数上限，仅提供已找到的图片'
-        return list(images.values())
-
-    async def _load_images(self, msg: InboundMessage, before: int,
-                           images: list[_GroupImage], context: dict) -> None:
-        if context['direction'] == 'before':
-            images = await self._history_images(msg, before, context)
-        remaining = _IMAGE_TOTAL_BYTES
-        for image in images:  # 优先保留最近的图片，最终按时间升序展示。
-            if remaining <= 0:
-                context['error'] = '图片总大小已达上限，未读取更早的图片'
-                break
-            file = await self._download(image.message_id, image.key, 'image', KIND_IMAGE,
-                                        name='image.jpg', fallback_ext='.jpg',
-                                        max_bytes=min(remaining, limit_for('feishu', KIND_IMAGE)))
-            if not file:
-                context['error'] = '有图片未能下载，不能推断其内容'
-                continue
-            remaining -= file.size
-            context['messages'].append({
-                'message_id': image.message_id, 'user_id': image.user_id,
-                'create_time': str(image.created), 'message_type': 'image', 'files': [file.to_dict()],
-            })
-
-    async def _image_context(self, msg: InboundMessage, before: int, can_read: Callable[[], bool]) -> dict:
-        """明确指向上文时直接查历史。其他请求先等新图，未指定方向且没收到图才回查。"""
-        options = context_image_settings(self.config)
-        limit = options['context_message_limit']
-        count = _image_count(msg.text)
-        context = {'messages': [], 'limit': count or limit, 'direction': 'before',
-                   'read_context_images': options['read_context_images'] is True}
-        try:
-            if not context['read_context_images']:
-                raise ValueError('群聊读图已关闭')
-            if not can_read():
-                raise ValueError('当前账号无 Read 权限或模型未开启图片输入')
-            if type(limit) is not int or not 1 <= limit <= 50:
-                raise ValueError('图片上限应为 1 到 50 的整数')
-            if count is not None and not 1 <= count <= limit:
-                raise ValueError(f'本次最多读取 {limit} 张图片')
-            if before <= 0 or not all((msg.chat_id, msg.user_id, msg.message_id)):
-                raise ValueError('缺少当前消息的时间或标识')
-
-            images = []
-            if not _PAST_IMAGE.search(msg.text):
-                count = count or 1
-                future = _NEXT_IMAGE.search(msg.text)
-                timeout = _EXPLICIT_IMAGE_WAIT if future else _IMAGE_WAIT
-                images = await self._wait_for_images(msg, before, count, timeout)
-                if not can_read():
-                    raise ValueError('等图期间已失去读图权限')
-                if images or future:
-                    context['direction'] = 'after'
-                    if len(images) < count:
-                        context['error'] = f'等待补图超时，已收到 {len(images)}/{count} 张'
-            await asyncio.wait_for(self._load_images(msg, before, images, context), _IMAGE_IO_TIMEOUT)
-        except asyncio.TimeoutError:
-            context['error'] = '图片读取超时'
-        except ValueError as exc:
-            context['error'] = str(exc)
-        except Exception as exc:
-            context['error'] = '群聊图片读取失败'
-            print(f'[feishu] image context failed: {type(exc).__name__}')
-        context['messages'].reverse()
-        return context
-
     async def _parse_content(self, raw: dict) -> tuple[str, list[Attachment]]:
         msg_type = raw['message_type']
-        content = _message_content(raw)
+        content = message_content(raw)
 
         message_id = raw['message_id']
         attachments: list[Attachment] = []
@@ -901,9 +712,7 @@ class FeishuAdapter(ChannelAdapter):
             return '[表情]', []
 
         if msg_type == 'image':
-            key = content.get('image_key', '')
-            att = await self._download(message_id, key, 'image', KIND_IMAGE,
-                                       name='image.jpg', fallback_ext='.jpg')
+            att = await self._download_image(message_id, content.get('image_key', ''))
             return ('[图片]', [att]) if att else ('[图片]（下载失败，未获得图片内容）', [])
 
         if msg_type in ('file', 'media', 'audio'):
@@ -929,9 +738,7 @@ class FeishuAdapter(ChannelAdapter):
                     elif tag == 'a':
                         parts.append(f'{el.get("text", "")}({el.get("href", "")})')
                     elif tag == 'img':
-                        att = await self._download(message_id, el.get('image_key', ''),
-                                                   'image', KIND_IMAGE,
-                                                   name='image.jpg', fallback_ext='.jpg')
+                        att = await self._download_image(message_id, el.get('image_key', ''))
                         if att:
                             attachments.append(att)
                             parts.append('[图片]')
@@ -951,6 +758,10 @@ class FeishuAdapter(ChannelAdapter):
 
         # 其它类型（分享、位置…）：给出可读占位，不静默丢弃
         return f'[{msg_type}]', []
+
+    async def _download_image(self, message_id: str, key: str, max_bytes: int | None = None) -> Attachment | None:
+        return await self._download(message_id, key, 'image', KIND_IMAGE, name='image.jpg',
+                                    fallback_ext='.jpg', max_bytes=max_bytes)
 
     async def _download(self, message_id: str, key: str, res_type: str,
                         kind: str, *, name: str = '', fallback_ext: str = '',
@@ -984,20 +795,6 @@ class FeishuAdapter(ChannelAdapter):
             mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
             return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
                                     name=name, mime=mime, fallback_ext=fallback_ext, path=path)
-
-
-def _created_ms(message: dict) -> int:
-    value = str(message.get('create_time', ''))
-    return int(value) if value.isdecimal() and len(value) <= 16 else 0
-
-
-def _message_content(raw: dict) -> dict:
-    """实时消息和历史消息共用飞书 content 的 JSON 解析。"""
-    try:
-        content = json.loads(raw.get('content') or '{}')
-    except (TypeError, ValueError):
-        return {}
-    return content if isinstance(content, dict) else {}
 
 
 def _chunks(text: str, size: int):

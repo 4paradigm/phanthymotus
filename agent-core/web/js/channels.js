@@ -168,7 +168,7 @@ function _showAddForm() {
       <div class="channel-form-row hidden" id="channel-form-context-limit-row">
         <label for="channel-form-context-limit">图片上限（张）</label>
         <input type="number" id="channel-form-context-limit" value="15" min="1" max="50" step="1" />
-        <span class="channel-users-hint">只计独立图片。未指定前后时先等新图，超时再找旧图。</span>
+        <span class="channel-users-hint">独立图片和富文本配图按张计数。可回复旧图并 @ 机器人，也可先 @ 再发图。</span>
       </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
@@ -265,9 +265,6 @@ async function _submitAdd(formEl) {
   const enabled = document.getElementById('channel-form-enabled').checked;
   const botToBotEnabled = platform === 'feishu'
     && document.getElementById('channel-form-bot-to-bot').checked;
-  const imageLimit = platform === 'feishu'
-    ? _imageLimit(document.getElementById('channel-form-context-limit').value) : undefined;
-  if (imageLimit === null) return;
 
   if (!id) { alert('ID is required'); return; }
 
@@ -284,6 +281,9 @@ async function _submitAdd(formEl) {
     if (!appId || !appSecret) { alert('App ID and App Secret are required'); return; }
     config.app_id = appId;
     config.app_secret = appSecret;
+    config.context_message_limit = _imageLimit(document.getElementById('channel-form-context-limit').value);
+    if (config.context_message_limit === null) return;
+    config.read_context_images = document.getElementById('channel-form-read-context-images').checked;
   } else if (platform === 'wecom') {
     if (!botId || !wecomSecret) { alert('Bot ID and Secret are required'); return; }
     config.bot_id = botId;
@@ -306,10 +306,6 @@ async function _submitAdd(formEl) {
         config,
         enabled,
         bot_to_bot_enabled: botToBotEnabled,
-        ...(platform === 'feishu' ? {
-          context_message_limit: imageLimit,
-          read_context_images: document.getElementById('channel-form-read-context-images').checked,
-        } : {}),
       }),
     });
     const json = await res.json();
@@ -343,7 +339,7 @@ function _handleChannelAction(e) {
     case 'trusted-bots': _showTrustedBots(channel, item); break;
     case 'context-limit': _setContextLimit(channel, btn); break;
     case 'read-context-images':
-      _updateFeishu(channel.id, btn, { read_context_images: channel.read_context_images === false });
+      _updateFeishu(channel.id, btn, { config: { read_context_images: channel.read_context_images === false } });
       break;
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
@@ -392,11 +388,11 @@ async function _updateFeishu(id, btn, updates) {
 }
 
 function _setContextLimit(channel, btn) {
-  const value = prompt('每次群聊指令最多读取多少张图片？（1–50，只计独立图片）',
+  const value = prompt('每次群聊指令最多读取多少张图片？（1–50，含富文本配图）',
     String(channel.context_message_limit ?? 15));
   if (value === null) return;
   const limit = _imageLimit(value);
-  if (limit !== null) return _updateFeishu(channel.id, btn, { context_message_limit: limit });
+  if (limit !== null) return _updateFeishu(channel.id, btn, { config: { context_message_limit: limit } });
 }
 
 function _channelSetBotToBot(id, enabled, btn) {

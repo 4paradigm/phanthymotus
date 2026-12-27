@@ -2839,7 +2839,7 @@ class Event:
                 if _steered_pre:
                     for sev in _steered_pre:
                         turn_messages.append({'role': 'user', 'content':
-                            f'[system notification source={sev.get("source", "")}]\n{collector.format_event_text(sev)}'})
+                            f'[system notification source={sev.get("source", "")}]\n{sev.get("text", "")}'})
                     print(f'[decision] reconsider pending before request, steered {len(_steered_pre)} message(s)')
                 continue
 
@@ -2866,7 +2866,7 @@ class Event:
                 if _steered_inflight:
                     for sev in _steered_inflight:
                         turn_messages.append({'role': 'user', 'content':
-                            f'[system notification source={sev.get("source", "")}]\n{collector.format_event_text(sev)}'})
+                            f'[system notification source={sev.get("source", "")}]\n{sev.get("text", "")}'})
                     print(f'[decision] llm call reconsidered, steered {len(_steered_inflight)} message(s) into retry')
                 round_idx += 1
                 total_rounds += 1
@@ -3201,7 +3201,7 @@ class Event:
                 if _steered_void:
                     for sev in _steered_void:
                         turn_messages.append({'role': 'user', 'content':
-                            f'[system notification source={sev.get("source", "")}]\n{collector.format_event_text(sev)}'})
+                            f'[system notification source={sev.get("source", "")}]\n{sev.get("text", "")}'})
                     print(f'[decision] round voided by reconsider, steered {len(_steered_void)} message(s) into retry')
                 if reconsider_event is not None:
                     reconsider_event.clear()
@@ -3320,7 +3320,7 @@ class Event:
                     steered = [sev for sev in steered if sev not in deferred]
                 if steered:
                     for sev in steered:
-                        s_text = collector.format_event_text(sev)
+                        s_text = sev.get('text', '')
                         s_source = sev.get('source', '')
                         turn_messages.append({
                             'role': 'user',
