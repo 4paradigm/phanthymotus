@@ -59,6 +59,7 @@ from plugins.pose_action import (
     DEFAULT_THRESHOLDS,
     POSTURE_LABELS_ZH,
     TEMPORAL_ACTIVITIES,
+    PoseActionClassifier,
     PoseFrame,
     PoseTracker,
     action_catalogue,

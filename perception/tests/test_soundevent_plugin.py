@@ -531,6 +531,11 @@ def test_start_replaces_an_errored_node(monkeypatch):
             == "running"
         )
         failed = executor.nodes[0]
+        # `start()` publishes state "running" a moment before it starts the
+        # worker thread, and `info` reads state without the lifecycle lock, so
+        # under load the thread can still be unstarted here; join() would then
+        # raise "cannot join thread before it is started".
+        assert _wait_until(failed._thread.is_alive)
         failed._stop_event.set()
         failed._queue.put_nowait(None)
         failed._thread.join(timeout=1.0)

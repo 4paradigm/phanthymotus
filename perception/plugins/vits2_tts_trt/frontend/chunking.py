@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from typing import Iterator
 
 import jieba
 
@@ -201,7 +202,7 @@ def iter_text_chunks(
     text: str,
     token_count,
     max_tokens: int,
-) -> "generator[str, None, None]":
+) -> Iterator[str]:
     """Yield text chunks that each fit within ``max_tokens``.
 
     Shared by every backend (TensorRT / ONNX) so that chunk boundaries — and
