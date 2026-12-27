@@ -514,8 +514,11 @@ class NaviPlugin:
                     return result
             self._unwind()
         except BaseException:
-            with self._lock:
-                self._starting = False
+            try:
+                self._unwind()
+            finally:
+                with self._lock:
+                    self._starting = False
             raise
         with self._lock:
             self._starting = False
@@ -1141,6 +1144,11 @@ class NaviPlugin:
                 self._start_cancelled = True
                 # The start owner will unwind once it has finished binding.
                 return {"state": "stopped"}
+            # Negotiation precedes publisher creation, which may itself fail.
+            # Retire every live target even if there is no node to tear down.
+            self._descriptor = {}
+            self._head_descriptor = {}
+            self._primary_head = False
             if not self._running and self._node is None and self._view_thread is None:
                 return {"state": "idle"}
             self._running = False

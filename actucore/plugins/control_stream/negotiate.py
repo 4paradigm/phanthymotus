@@ -16,6 +16,11 @@ from __future__ import annotations
 
 from .message import SCHEMA, VELOCITY_FORMATS
 
+# Keep the names and exemptions aligned with the driver's Descriptor.twist_targets.
+# A VLA can drive these channels without using either velocity port.
+_OTHER_CHANNELS = ("arm", "arm_l", "arm_r", "hand_l", "hand_r", "gripper_l",
+                   "gripper_r", "leg", "waist", "mouth")
+
 
 def check(capabilities: dict, descriptor: dict, label: str = "模型", *,
           velocity_targets: tuple[str, ...] | None = None) -> list:
@@ -144,23 +149,39 @@ def _velocity_target(descriptor, allowed):
     if not isinstance(groups, (list, tuple)) or not all(isinstance(g, dict) for g in groups):
         return None, []  # shape errors are already reported by check()
 
+    declarations = [("descriptor", descriptor)]
+    declarations.extend((f"groups[{i}]", g) for i, g in enumerate(groups))
     # A mixed VLA vector can name a reference frame for the whole robot.
     # Its frame does not make every component a command for that actuator.
     if allowed is None:
         if any(g.get("mode") not in (None, "", "twist") for g in groups):
             return None, []
-        # Omitting a resource in one segment does not create another target
-        # or exempt the declared ones from checking against the frame.
-        resources = [g["resource"] for g in groups if g.get("resource") not in (None, "")]
-        if any(r not in ("base", "head") for r in resources):
+        # Check spellings before exempting mixed vectors: base + Base is a
+        # typo, not a second actuator. Legacy null groups declare no resource.
+        resources = {}
+        invalid = []
+        for path, part in declarations:
+            resource = part.get("resource", "")
+            if resource == "" or (path != "descriptor" and resource is None):
+                continue
+            if not isinstance(resource, str) or (
+                    resource not in VELOCITY_FORMATS and resource not in _OTHER_CHANNELS):
+                invalid.append(f"{path}.resource={resource!r}，未知的 twist 控制资源")
+            else:
+                resources[path] = resource
+        if invalid:
+            return None, invalid
+        if len({r for path, r in resources.items() if path != "descriptor"}) > 1:
             return None, []
-        if len(set(resources)) > 1:
-            return None, []
-        if descriptor.get("resource") not in (None, "base", "head"):
-            return None, []
+        channels = set(resources.values())
+        if channels.intersection(_OTHER_CHANNELS):
+            fields = [f"{path}.resource={r!r}" for path, r in resources.items()]
+            velocity = [f"{path}.format={part['format']!r}" for path, part in declarations
+                        if part.get("format") in VELOCITY_FORMATS.values()]
+            if len(channels) > 1 or velocity:
+                return None, ["控制资源冲突，" + "、".join(fields + velocity)]
+            return None, []  # A non-velocity actuator owns its format and frame.
 
-    declarations = [("descriptor", descriptor)]
-    declarations.extend((f"groups[{i}]", g) for i, g in enumerate(groups))
     targets, fields, problems = set(), [], []
     for path, declaration in declarations:
         if path != "descriptor" and declaration.get("mode") not in (None, "", "twist"):
@@ -171,11 +192,10 @@ def _velocity_target(descriptor, allowed):
             value = declaration[key]
             field = f"{path}.{key}={value!r}"
             if key == "resource":
-                # Match the driver's Descriptor.twist_targets on nonempty
-                # declarations. It treats null as absent, but a dedicated
-                # sender rejects an explicit null (including at top level).
-                # Only generic policies also support legacy null groups.
-                if path != "descriptor" and (value == "" or (allowed is None and value is None)):
+                # The driver's default empty string means no declaration,
+                # both at top level and in a group. Only generic policies
+                # accept legacy group nulls. An explicit top-level null fails.
+                if value == "" or (allowed is None and path != "descriptor" and value is None):
                     continue
                 if value not in ("base", "head"):
                     problems.append(f"{field}，应为 'base' 或 'head'")
@@ -187,7 +207,10 @@ def _velocity_target(descriptor, allowed):
                     continue
                 target = "head" if value == VELOCITY_FORMATS["head"] else "base"
             else:
+                if value in ("", "body", "world"):
+                    continue  # Legacy reference frames do not identify the target.
                 if value not in ("base_link", "head_link"):
+                    problems.append(f"{field}，未知的速度坐标系，应为 'base_link' 或 'head_link'")
                     continue
                 target = "head" if value == "head_link" else "base"
             targets.add(target)

@@ -971,6 +971,12 @@ def _twist_groups(*resources):
     ("twist", {"groups": _twist_groups("", "base")}, "base"),
     ("twist", {"groups": _twist_groups("base", ..., "head"), "frame": "head_link"}, None),
     ("twist", {"groups": _twist_groups(..., ...)}, None),
+    ("twist", {"resource": "", "groups": _twist_groups("head")}, "head"),
+    ("twist", {"resource": "", "frame_id": "base_link"}, "base"),
+    ("twist", {"resource": "", "frame": "body"}, None),
+    ("twist", {"resource": "head", "frame": "world"}, "head"),
+    ("twist", {"groups": _twist_groups("arm"), "format": "control/arm"}, None),
+    ("twist", {"groups": _twist_groups("base", "arm"), "frame": "custom"}, None),
 ])
 def test_vla_only_labels_single_target_twists(monkeypatch, mode, fields, target):
     card = make_card(resource="base")
@@ -1184,6 +1190,29 @@ def test_vla_missing_group_resource_cannot_hide_frame_conflict(resource, frame, 
     assert result["state"] == "error"
     assert all(s in result["message"] for s in ("groups[0].resource", resource, frame))
     assert card._provider is card._publisher is None and not card._running
+
+
+@pytest.mark.parametrize("fields,offender", [
+    ({"resource": "", "groups": _twist_groups("base"), "frame": "head_link"}, "head_link"),
+    ({"resource": "Base"}, "Base"),
+    ({"resource": None}, "resource"),
+    ({"groups": _twist_groups("base", "Base")}, "Base"),
+    ({"groups": _twist_groups("head", [])}, "resource"),
+    ({"groups": _twist_groups("arm"), "resource": "head"}, "head"),
+    ({"groups": _twist_groups("arm"), "format": "control/velocity"}, "control/velocity"),
+    ({"resource": "arm", "groups": _twist_groups("base")}, "base"),
+    ({"resource": "base", "frame_id": "base_links"}, "base_links"),
+    ({"groups": [dict(_twist_groups("head")[0], frame="head_links")]}, "head_links"),
+    ({"frame": None}, "frame"),
+])
+def test_vla_unknown_or_conflicting_twist_declarations_refused_at_start(fields, offender):
+    card = make_card()
+    card._open_publisher = lambda mode: pytest.fail("must refuse before opening publishers")
+    descriptor = dict(DESCRIPTOR, mode="twist", dof=6, joint_names=list("abcdef"),
+                      limits={"lower": [-1.] * 6, "upper": [1.] * 6}, **fields)
+    result = card.dispatch("vla", {"action": "start", "control_interface": descriptor})
+    assert result["state"] == "error" and offender in result["message"]
+    assert card._provider is card._publisher is None
 
 
 def test_vla_refuses_conflicting_single_target_twist_before_publishing():

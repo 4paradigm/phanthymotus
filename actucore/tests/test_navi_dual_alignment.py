@@ -190,6 +190,53 @@ def test_empty_group_resource_leaves_the_primary_frame_in_force(descriptor, targ
     card.dispatch("navi", {"action": "stop"})
 
 
+@pytest.mark.parametrize("target", ["base", "head"])
+def test_empty_top_level_resource_follows_the_remaining_declarations(target):
+    descriptor = _loco_servo_descriptor() if target == "base" else _head_servo_descriptor()
+    descriptor["resource"] = ""
+    card = _card()
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    result = card.dispatch("navi", {
+        "action": "start", "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        "control_interface": descriptor,
+    })
+    assert result["state"] == "running", result
+    for seq in (1, 2):
+        frame = card._command_message([0.] * 6, 1000., 1000000)
+        assert frame["resource"] == target and frame["seq"] == seq
+    card.dispatch("navi", {"action": "stop"})
+
+
+@pytest.mark.parametrize("stage", ["publish", "bind", "activate", "stop"])
+def test_legacy_head_wiring_is_retired_on_stop_or_start_failure(stage):
+    card = _card()
+
+    def fail():
+        raise RuntimeError(f"failed {stage}")
+
+    card._open_publisher = (fail if stage == "publish" else
+                            lambda: setattr(card, "_node", _FakeNode()))
+    if stage == "bind":
+        card._bind_inputs = lambda *args: ({}, "bad binding")
+    if stage == "activate":
+        card._activate_node = fail
+    args = {"action": "start", "input_topics": ["/cam/objects"],
+            "control_interface": _head_servo_descriptor()}
+    if stage == "activate":
+        with pytest.raises(RuntimeError, match="failed activate"):
+            card.dispatch("navi", args)
+    else:
+        result = card.dispatch("navi", args)
+        if stage == "stop":
+            assert result["state"] == "running" and card._primary_head
+            card.dispatch("navi", {"action": "stop"})
+        else:
+            assert result["state"] == "error"
+    assert not card._primary_head and not card._running
+    assert card._node is None and not card._descriptor and not card._head_descriptor
+    assert card.get_tools()[0]["inputSchema"]["x-resource"] == ["base"]
+
+
 def test_empty_group_does_not_hide_a_nonempty_conflicting_target():
     card = _card()
     card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
@@ -212,7 +259,11 @@ def test_explicit_resource_conflicts_are_rejected_before_opening_publishers():
         ("0", dict(_head_servo_descriptor(), resource="base")),
         ("0", dict(_loco_servo_descriptor(), groups=[{"resource": "head"}])),
         ("0", dict(_loco_servo_descriptor(), groups=[{"resource": "arm"}])),
-        ("0", dict(_loco_servo_descriptor(), resource="")),
+        ("0", dict(_loco_servo_descriptor(), resource="", frame="head_link")),
+        ("0", dict(_loco_servo_descriptor(), resource=None)),
+        ("0", dict(_loco_servo_descriptor(), frame="head_links")),
+        ("2", dict(_head_servo_descriptor(), frame_id="/head_link")),
+        ("2", dict(_head_servo_descriptor(), frame=None)),
         *(("0", dict(_loco_servo_descriptor(), groups=[{"resource": value}]))
           for value in (None, False, 0, [], {}, " ")),
     ):
