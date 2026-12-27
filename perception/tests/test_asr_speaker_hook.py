@@ -329,10 +329,8 @@ def test_info_resolves_both_output_topics():
     自己的 topic_out，一份都没改。
     """
     outs = asr_module._asr_topics_out("/mic/audio")
-    # The third (asr_session) is appended — canvas connections address ports by
-    # index, so the first two must never move.
-    assert [t["topic"] for t in outs] == ["/mic/audio/asr", "/mic/audio/asr_background",
-                                          "/mic/audio/asr/asr_session"]
+    # Canvas connections address ports by index, so these two must never move.
+    assert [t["topic"] for t in outs] == ["/mic/audio/asr", "/mic/audio/asr_background"]
     assert all(t["format"] == "data/json" for t in outs)
 
 
@@ -349,7 +347,7 @@ def test_the_two_ports_are_distinguishable():
 def test_disabled_background_is_said_on_the_port():
     """关掉之后端口还在（静态声明画的），所以要在上面说清楚它现在不发。"""
     outs = asr_module._asr_topics_out("/mic/audio", publish_background=False)
-    assert len(outs) == 3
+    assert len(outs) == 2
     assert "已关" in outs[1]["desc"]
     assert "已关" not in outs[0]["desc"]
 
@@ -427,7 +425,7 @@ def test_a_loading_card_still_reports_its_topics():
                                    "input_topic": "/mic/audio"})
     assert info["state"] == "loading"
     assert [t["topic"] for t in info["topic_out"]] == [
-        "/mic/audio/asr", "/mic/audio/asr_background", "/mic/audio/asr/asr_session"]
+        "/mic/audio/asr", "/mic/audio/asr_background"]
     assert [t["topic"] for t in info["topic_in"]] == ["/mic/audio", ""]
 
 
@@ -436,7 +434,7 @@ def test_a_card_with_a_deferred_start_also_reports_topics():
     info = plugin.dispatch("asr", {"action": "info", "instance_id": "card-x",
                                    "input_topic": "/mic/audio"})
     assert info["state"] == "loading"
-    assert len(info["topic_out"]) == 3
+    assert len(info["topic_out"]) == 2
 
 
 def test_a_failed_load_reports_topics_too():
@@ -445,7 +443,7 @@ def test_a_failed_load_reports_topics_too():
     info = plugin.dispatch("asr", {"action": "info", "instance_id": "card-x",
                                    "input_topic": "/mic/audio"})
     assert info["state"] == "error"
-    assert len(info["topic_out"]) == 3
+    assert len(info["topic_out"]) == 2
 
 
 def test_loading_without_an_input_topic_reports_none():

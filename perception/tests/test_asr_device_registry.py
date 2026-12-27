@@ -38,7 +38,7 @@ sys.modules.setdefault("sherpa_onnx", types.ModuleType("sherpa_onnx"))
 from plugins import asr  # noqa: E402
 from utils import model_downloader  # noqa: E402
 
-VALID_DTYPES = {"int8", "fp32", "fp16", "q5_0"}
+VALID_DTYPES = {"int8", "fp32", "fp16", "q5_0", "q5_k_m"}
 
 
 class _StubAdapter(asr.ASRAdapter):
@@ -53,9 +53,9 @@ def _device_specs():
 
 
 def test_every_model_has_a_cpu_entry():
-    """ONNX backends retain CPU fallback; the native CUDA backend is explicit."""
+    """ONNX backends retain CPU fallback; native CUDA backends are explicit."""
     for model, info in asr.ASR_MODELS.items():
-        if model == asr.WHISPER_MODEL:
+        if model in (asr.WHISPER_MODEL, asr.QWEN3_MODEL):
             assert set(info["devices"]) == {"gpu"}
             continue
         assert "cpu" in info["devices"], f"{model} has no cpu weights"
@@ -100,6 +100,16 @@ def test_download_keys_resolve():
             assert model == "whisper-turbo-q5" and device == "gpu"
             assert spec["dir"] == MODEL_DIR and REVISION in MODEL_DIR
             assert len(MANIFEST_SHA256) == 64
+            continue
+        if spec.get("runtime") == "transcribe.cpp":
+            import re
+            from utils.install_qwen3_asr import (
+                MANIFEST_SHA256, MANIFEST_SIZE, MODEL_DIR, REVISION,
+            )
+            assert model == "qwen3-asr-q5" and device == "gpu"
+            assert spec["dir"] == MODEL_DIR and REVISION in MODEL_DIR
+            assert re.fullmatch(r"[0-9a-f]{40}", REVISION)
+            assert len(MANIFEST_SHA256) == 64 and MANIFEST_SIZE > 0
             continue
         key = spec["download"]
         if device == "gpu":
@@ -149,6 +159,7 @@ def test_asr_models_supporting():
     assert asr.asr_models_supporting("cpu") == sorted(
         model for model, info in asr.ASR_MODELS.items() if "cpu" in info["devices"])
     assert "whisper-turbo-q5" in asr.asr_models_supporting("gpu")
+    assert "qwen3-asr-q5" in asr.asr_models_supporting("gpu")
 
 
 @pytest.mark.parametrize("cfg, expected_dir", [

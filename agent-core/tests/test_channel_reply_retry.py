@@ -1,17 +1,25 @@
 """Channel turns get one retry when the model writes text without a tool call."""
 
+import asyncio
 import json
 import os
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 import collector  # noqa: E402
+import config  # noqa: E402
+import hooks  # noqa: E402
+import mcp_client  # noqa: E402
 from event.llm import _channel_tool_retry_message, _missed_channel_reply_warning  # noqa: E402
+
+_llm_mod = sys.modules['event.llm']
 
 
 class ChannelReplyRetryTest(unittest.TestCase):
@@ -95,6 +103,227 @@ class MissedChannelReplyWarningTest(unittest.TestCase):
         ], urgent=True)
 
         self.assertEqual(trigger['_channel_message_ids'], ['om_human'])
+
+
+class ChannelReplyToolCallErrorAccountingTest(unittest.TestCase):
+    """Non-'Error'-prefixed `ToolCallError` (e.g. schema validation `参数校验失败: ...`)
+    must not count as a delivered `channel_reply`."""
+
+    def test_schema_validation_failure_does_not_mark_channel_replied(self):
+        orig_registry = dict(mcp_client.registry)
+        orig_pending = mcp_client._pending_actions
+        orig_layout = config.main.get('canvas_layout')
+
+        schema = {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['send']},
+                'text': {'type': 'string'},
+                'source_message_id': {'type': 'string'},
+            },
+            'required': ['action', 'text'],
+        }
+        mcp_client.registry.clear()
+        mcp_client.registry['channel'] = {
+            'online': True,
+            'transport': 'internal',
+            'tools': ['channel_reply'],
+            'split_map': {},
+            'tool_meta': {},
+            'schemas': {
+                'mcp__channel__channel_reply': {
+                    'name': 'mcp__channel__channel_reply',
+                    'description': 'Send reply',
+                    'parameters': schema,
+                },
+            },
+            'input_schemas': {'mcp__channel__channel_reply': schema},
+            'tool_groups': {},
+        }
+        config.main['canvas_layout'] = {
+            'cards': [
+                {'id': 'core-1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                {'id': 'card-reply-1', 'mcpId': 'channel', 'toolName': 'channel_reply'},
+            ],
+            'execConnections': [{
+                'fromCardId': 'core-1',
+                'toCardId': 'card-reply-1',
+                'toMcpId': 'channel',
+                'toToolName': 'channel_reply',
+            }],
+        }
+        mcp_client._pending_actions = {}
+
+        try:
+            pushed = []
+            llm_calls = []
+            seen_replied_ids = []
+
+            async def fake_push(ev):
+                pushed.append(ev)
+
+            async def fake_llm_call(**kw):
+                llm_calls.append(kw)
+                if len(llm_calls) == 1:
+                    # Missing required `text` -> triggers in-process ToolCallError("参数校验失败: ...")
+                    return {
+                        'role': 'assistant',
+                        'content': '我先回一下用户。',
+                        'tool_calls': [
+                            {
+                                'id': 'call_bad_reply',
+                                'type': 'function',
+                                'function': {
+                                    'name': 'mcp__channel__channel_reply',
+                                    'arguments': json.dumps({
+                                        'action': 'send',
+                                        'source_message_id': 'om_u1_999',
+                                    }),
+                                },
+                            },
+                            {
+                                'id': 'call_finish',
+                                'type': 'function',
+                                'function': {'name': 'finish', 'arguments': '{}'},
+                            },
+                        ],
+                    }
+                # Second round triggered by _no_output_guard because round 1 did NOT deliver!
+                return {'role': 'assistant', 'content': '已记录失败', 'tool_calls': []}
+
+            orig_missed_warn = _llm_mod._missed_channel_reply_warning
+
+            def spy_missed_warn(trigger_event, replied_ids):
+                seen_replied_ids.append(set(replied_ids))
+                return orig_missed_warn(trigger_event, replied_ids)
+
+            async def fake_finish():
+                return 'Done'
+
+            ev = _llm_mod.Event()
+            ev._desktop_tools = types.SimpleNamespace(reset_python_namespace=lambda: None)
+            ev._sys_tools = _llm_mod._build_system_tools([('finish', fake_finish)])
+
+            trigger = {
+                'source': 'collector',
+                'text': '<event channel="channel:feishu" message_id="om_u1_999">你好</event>',
+                'ts': 1000.0,
+                '_channel_message_ids': ['om_u1_999'],
+                'payload': {
+                    'sources': ['dds:/channel/request/feishu_1'],
+                    'channel_ids': ['feishu_1'],
+                },
+            }
+
+            # 1) Non-'Error'-prefixed ToolCallError (the exact gap flagged in review:
+            #    previously `not result.startswith('Error')` falsely set _channel_replied=True)
+            with mock.patch.object(_llm_mod, 'push_event', side_effect=fake_push), \
+                 mock.patch.object(_llm_mod.client, 'llm', side_effect=fake_llm_call), \
+                 mock.patch.object(_llm_mod.prompt_mod, 'build_system',
+                                   return_value={'role': 'system', 'content': 'sys'}), \
+                 mock.patch.object(
+                     _llm_mod.prompt_mod, 'build',
+                     side_effect=lambda system_msg, message_list, trigger_event: [
+                         system_msg, *message_list, {'role': 'user', 'content': trigger_event['text']},
+                     ],
+                 ), \
+                 mock.patch.object(_llm_mod.perf_log, 'commit_spans', return_value=None), \
+                 mock.patch.object(_llm_mod, '_missed_channel_reply_warning', side_effect=spy_missed_warn), \
+                 mock.patch.object(_llm_mod, '_narration_enabled', return_value=True), \
+                 mock.patch.object(hooks, 'has_bindings', side_effect=lambda hid: hid == 'on_notify'), \
+                 mock.patch.object(hooks, 'fire', new=mock.AsyncMock(return_value=[])), \
+                 mock.patch.object(_llm_mod, '_on_task_started', return_value=None), \
+                 mock.patch.object(_llm_mod, '_on_speaking_started', return_value=None), \
+                 mock.patch.object(_llm_mod, '_start_countdown', return_value=None), \
+                 mock.patch.object(ev, '_flush_current_turn', return_value=None), \
+                 mock.patch.object(ev, '_maybe_compress', new=mock.AsyncMock()), \
+                 mock.patch.object(
+                     mcp_client, '_dispatch_internal',
+                     new=mock.AsyncMock(return_value=mcp_client.ToolCallError(
+                         "参数校验失败: 'text' is a required property")),
+                 ), \
+                 mock.patch.dict(sys.modules, {'ros2_bridge': types.SimpleNamespace(publish=lambda *a, **k: None)}):
+                asyncio.run(ev._one_turn(trigger))
+
+            # Round 1 failed validation -> _channel_replied must remain False, so
+            # _no_output_guard forced a retry round instead of ending silently.
+            self.assertEqual(len(llm_calls), 2)
+            # source_message_id must NOT be marked replied; missed-reply warning fires.
+            self.assertEqual(seen_replied_ids, [set()])
+            self.assertTrue(any(
+                e.get('type') == 'error' and 'om_u1_999' in (e.get('payload') or {}).get('message', '')
+                for e in pushed
+            ))
+            # Activity state matches delivery accounting: no agent_reply, failed mcp_result flagged.
+            self.assertFalse(any(e.get('type') == 'agent_reply' for e in pushed))
+            mcp_results = [e for e in pushed if e.get('type') == 'mcp_result']
+            self.assertEqual(len(mcp_results), 2)
+            self.assertTrue(mcp_results[0]['payload'].get('is_error'))
+            self.assertIn('参数校验失败', mcp_results[0]['payload'].get('result', ''))
+
+            # 2) Unmocked real `_dispatch_internal` empty-reply failure also suppresses accounting & REPLY
+            pushed_real, calls_real, replied_real = [], [], []
+
+            async def fake_push_real(ev_item):
+                pushed_real.append(ev_item)
+
+            async def fake_llm_real(**kw):
+                calls_real.append(kw)
+                if len(calls_real) == 1:
+                    return {
+                        'role': 'assistant',
+                        'content': '尝试回复',
+                        'tool_calls': [{
+                            'id': 'call_empty_reply',
+                            'type': 'function',
+                            'function': {
+                                'name': 'mcp__channel__channel_reply',
+                                'arguments': json.dumps({
+                                    'action': 'send',
+                                    'source_message_id': 'om_u1_999',
+                                }),
+                            },
+                        }],
+                    }
+                return {'role': 'assistant', 'content': '仍然失败', 'tool_calls': []}
+
+            def spy_warn_real(trigger_event, replied_ids):
+                replied_real.append(set(replied_ids))
+                return orig_missed_warn(trigger_event, replied_ids)
+
+            with mock.patch.object(_llm_mod, 'push_event', side_effect=fake_push_real), \
+                 mock.patch.object(_llm_mod.client, 'llm', side_effect=fake_llm_real), \
+                 mock.patch.object(_llm_mod.prompt_mod, 'build_system',
+                                   return_value={'role': 'system', 'content': 'sys'}), \
+                 mock.patch.object(
+                     _llm_mod.prompt_mod, 'build',
+                     side_effect=lambda system_msg, message_list, trigger_event: [
+                         system_msg, *message_list, {'role': 'user', 'content': trigger_event['text']},
+                     ],
+                 ), \
+                 mock.patch.object(_llm_mod.perf_log, 'commit_spans', return_value=None), \
+                 mock.patch.object(_llm_mod, '_missed_channel_reply_warning', side_effect=spy_warn_real), \
+                 mock.patch.object(_llm_mod, '_narration_enabled', return_value=True), \
+                 mock.patch.object(hooks, 'has_bindings', side_effect=lambda hid: hid == 'on_notify'), \
+                 mock.patch.object(hooks, 'fire', new=mock.AsyncMock(return_value=[])), \
+                 mock.patch.object(_llm_mod, '_on_task_started', return_value=None), \
+                 mock.patch.object(_llm_mod, '_on_speaking_started', return_value=None), \
+                 mock.patch.object(_llm_mod, '_start_countdown', return_value=None), \
+                 mock.patch.object(ev, '_flush_current_turn', return_value=None), \
+                 mock.patch.object(ev, '_maybe_compress', new=mock.AsyncMock()), \
+                 mock.patch.dict(sys.modules, {'ros2_bridge': types.SimpleNamespace(publish=lambda *a, **k: None)}):
+                asyncio.run(ev._one_turn(trigger))
+
+            self.assertEqual(replied_real, [set()])
+            self.assertFalse(any(e.get('type') == 'agent_reply' for e in pushed_real))
+            real_results = [e for e in pushed_real if e.get('type') == 'mcp_result']
+            self.assertEqual(len(real_results), 1)
+            self.assertTrue(real_results[0]['payload'].get('is_error'))
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(orig_registry)
+            mcp_client._pending_actions = orig_pending
+            config.main['canvas_layout'] = orig_layout if orig_layout is not None else {}
 
 
 if __name__ == '__main__':

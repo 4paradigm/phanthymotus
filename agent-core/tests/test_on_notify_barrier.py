@@ -42,6 +42,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 
@@ -388,6 +389,254 @@ class TestNoOutputGuard(_RegistryFixture):
         self.assertIn('nonlocal _no_output_retried', guard)
         self.assertIn('if _no_output_retried or _turn_interacted or not text:', guard)
         self.assertIn('_no_output_retried = True', guard)
+
+
+class TestUserFacingToolCall(_RegistryFixture):
+    """确认 `agent_reply` 只在面向用户的调用真正派发成功后才发出，拒绝/失败绝不误报 REPLY。"""
+
+    def test_channel_reply_and_on_notify_are_user_facing(self):
+        from event.llm import _is_user_facing_tool_call
+        self.assertTrue(_is_user_facing_tool_call(
+            'mcp__channel__channel_reply', {'text': '收到'}))
+
+        mcp_client.registry.update(_split_tts_registry())
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+        self.assertTrue(_is_user_facing_tool_call(
+            'mcp__dev1__tts__speak', {'text': '前面有一张桌子'}))
+        self.assertFalse(_is_user_facing_tool_call(
+            'mcp__dev1__tts__interrupt', {}))
+
+        mcp_client.registry.update(_unsplit_tts_registry())
+        hooks.register('dev2', 'tts', {'on_notify': {'action': 'speak'}})
+        self.assertTrue(_is_user_facing_tool_call(
+            'mcp__dev2__tts', {'action': 'speak', 'text': '你好'}))
+        self.assertFalse(_is_user_facing_tool_call(
+            'mcp__dev2__tts', {'action': 'status'}))
+
+    def test_successful_user_facing_dispatch_emits_agent_reply_post_dispatch(self):
+        llm_mod = sys.modules['event.llm']
+        mcp_client.registry.update(_split_tts_registry())
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+        emitted = []
+
+        async def _capture(ev):
+            # Must be JSON-serializable even if internal `_`-prefixed keys were present.
+            json.dumps(ev, ensure_ascii=False)
+            emitted.append(ev)
+
+        async def _scenario():
+            args = {'text': '前面有一张桌子', '_trace_id': 't1', '_cancel_event': asyncio.Event()}
+            is_uf = llm_mod._is_user_facing_tool_call('mcp__dev1__tts__speak', args)
+            self.assertTrue(is_uf)
+            with mock.patch.object(llm_mod, 'push_event', side_effect=_capture):
+                await llm_mod._push_tool_call_activity(
+                    'mcp__dev1__tts__speak', args, is_user_facing=is_uf)
+                await llm_mod._push_tool_result_activity(
+                    'mcp__dev1__tts__speak', args, '{"ok": true}', is_user_facing=is_uf)
+
+        asyncio.run(_scenario())
+
+        self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'agent_reply', 'mcp_result'])
+        # Pre-dispatch mcp_call must NOT claim delivered user_facing reply
+        self.assertTrue(emitted[0]['payload'].get('reply_attempt'))
+        self.assertNotIn('user_facing', emitted[0]['payload'])
+        # Delivered agent_reply carries clean public args and extracted reply text
+        self.assertEqual(emitted[1]['mcp_id'], 'dev1')
+        self.assertEqual(emitted[1]['payload']['text'], '前面有一张桌子')
+        self.assertEqual(emitted[1]['payload']['args'], {'text': '前面有一张桌子'})
+
+    def test_rejected_restricted_or_failed_user_facing_calls_never_emit_agent_reply(self):
+        llm_mod = sys.modules['event.llm']
+        mcp_client.registry.update(_split_tts_registry())
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+        failure_cases = [
+            # Rejected bot-triggered channel_reply (llm.py source_message_id guard)
+            ('mcp__channel__channel_reply', {'text': '试图跨会话回复'},
+             'Error: bot-triggered replies must use the current source_message_id and cannot send files.'),
+            # Tool-restricted turn rejection
+            ('mcp__dev1__tts__speak', {'text': '受限回复'},
+             'Error: this turn is tool-restricted (a viewer-role source) and cannot call mutating tools.'),
+            # Failed on_notify TTS device call (JSON error string)
+            ('mcp__dev1__tts__speak', {'text': '设备离线'},
+             '{"ok": false, "error": "speaker offline"}'),
+            # Barrier cancelled / not_dispatched dict
+            ('mcp__dev1__tts__speak', {'text': '被打断'},
+             {'status': 'not_dispatched', 'reason': 'cancelled'}),
+            # Resource busy skip
+            ('mcp__dev1__tts__speak', {'text': '忙跳过'},
+             '{"skipped": "resource busy"}'),
+            # Plain-string regressions for ordinary mcp_client failure strings
+            ('mcp__dev1__tts__speak', {'text': '参数错'},
+             "参数校验失败: 'text' is a required property"),
+            ('mcp__dev1__tts__speak', {'text': '未配置'},
+             '[tts] 尚未配置：缺少 api_key，请先在设备面板中填写后再启动。'),
+            ('mcp__dev1__tts__speak', {'text': '超时'},
+             '[tts] MCP 调用超时（30s），设备可能正在执行耗时操作。请稍后重试。'),
+            ('mcp__dev1__tts__speak', {'text': '调用失败'},
+             '[tts] 调用失败（-32000）：device busy。此次调用未执行任何动作。'),
+            # None result
+            ('mcp__dev1__tts__speak', {'text': '空返回'}, None),
+        ]
+
+        async def _scenario():
+            for tool_name, args, result in failure_cases:
+                emitted = []
+
+                async def _capture(ev):
+                    emitted.append(ev)
+
+                is_uf = llm_mod._is_user_facing_tool_call(tool_name, args)
+                self.assertTrue(is_uf, f'expected {tool_name} to be user-facing')
+                with mock.patch.object(llm_mod, 'push_event', side_effect=_capture):
+                    await llm_mod._push_tool_call_activity(tool_name, args, is_user_facing=is_uf)
+                    await llm_mod._push_tool_result_activity(tool_name, args, result, is_user_facing=is_uf)
+
+                types = [e['type'] for e in emitted]
+                self.assertEqual(
+                    types, ['mcp_call', 'mcp_result'],
+                    f'failed/rejected call {tool_name} with result={result!r} must not emit agent_reply')
+                self.assertTrue(
+                    emitted[1]['payload'].get('is_error'),
+                    f'failed call {tool_name} should mark mcp_result.is_error=True')
+
+        asyncio.run(_scenario())
+
+    def test_real_mcp_client_call_tool_failures_suppress_agent_reply(self):
+        """Exercise real `mcp_client.call_tool()` failure branches (schema
+        validation, missing config, timeout, JSON-RPC error, MCP isError) and
+        verify each returns `ToolCallError`, suppresses `agent_reply`, and marks
+        `mcp_result` as `is_error=True`."""
+        llm_mod = sys.modules['event.llm']
+        entry = _split_tts_registry()['dev1']
+        entry['input_schemas'] = {
+            'mcp__dev1__tts__speak': {
+                'type': 'object',
+                'properties': {
+                    'action': {'type': 'string'},
+                    'text': {'type': 'string'},
+                },
+                'required': ['text'],
+            },
+        }
+        entry['tool_meta']['mcp__dev1__tts__speak']['has_config_schema'] = True
+        mcp_client.registry['dev1'] = entry
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+        async def _run_and_collect(full_name, args):
+            emitted = []
+
+            async def _capture(ev):
+                emitted.append(ev)
+
+            is_uf = llm_mod._is_user_facing_tool_call(full_name, args)
+            with mock.patch.object(llm_mod, 'push_event', side_effect=_capture):
+                await llm_mod._push_tool_call_activity(full_name, args, is_user_facing=is_uf)
+                result = await mcp_client.call_tool(full_name, dict(args))
+                await llm_mod._push_tool_result_activity(full_name, args, result, is_user_facing=is_uf)
+            return result, emitted
+
+        async def _scenario():
+            # 1) Schema validation failure (`参数校验失败: ...`)
+            res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('参数校验失败', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 2) Unconfigured start failure (`[tts] 尚未配置...`)
+            mcp_client.registry['dev1']['split_map']['mcp__dev1__tts__start'] = {
+                'tool': 'tts', 'action': 'start',
+            }
+            mcp_client.registry['dev1']['tool_meta']['mcp__dev1__tts__start'] = {
+                'has_config_schema': True,
+            }
+            hooks.register('dev1', 'tts', {'on_notify': {'action': 'start'}})
+            with mock.patch.object(mcp_client, '_get_tool_config', return_value=None), \
+                 mock.patch('tool_config.find_tool', return_value={}), \
+                 mock.patch('tool_config.missing_required_config', return_value=['api_key']):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__start', {'text': 'hi'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('尚未配置', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # Restore on_notify -> speak for runtime transport tests
+            hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+            # 3) Timeout (`[tts] MCP 调用超时...`)
+            with mock.patch.object(mcp_client, '_jrpc', side_effect=asyncio.TimeoutError()):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('MCP 调用超时', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 4) JSON-RPC error (`[tts] 调用失败...`)
+            jrpc_err = {mcp_client.JRPC_ERROR_KEY: {'code': -32000, 'message': 'speaker busy'}}
+            with mock.patch.object(mcp_client, '_jrpc', new=mock.AsyncMock(return_value=jrpc_err)):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('调用失败', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 5) MCP tools/call result with isError=True
+            is_err = {'content': [{'type': 'text', 'text': 'audio device disconnected'}], 'isError': True}
+            with mock.patch.object(mcp_client, '_jrpc', new=mock.AsyncMock(return_value=is_err)):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 6) Successful call emits agent_reply and keeps mcp_result non-error
+            ok_resp = {'content': [{'type': 'text', 'text': '{"ok": true}'}]}
+            with mock.patch.object(mcp_client, '_jrpc', new=mock.AsyncMock(return_value=ok_resp)):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertNotIsInstance(res, mcp_client.ToolCallError)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'agent_reply', 'mcp_result'])
+            self.assertEqual(emitted[1]['payload']['text'], '你好')
+            self.assertNotIn('is_error', emitted[2]['payload'])
+
+        asyncio.run(_scenario())
+
+    def test_non_user_facing_tool_never_emits_agent_reply_or_reply_attempt(self):
+        llm_mod = sys.modules['event.llm']
+        mcp_client.registry.update(_split_tts_registry())
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+        emitted = []
+
+        async def _capture(ev):
+            emitted.append(ev)
+
+        async def _scenario():
+            args = {'resolution': '720p'}
+            is_uf = llm_mod._is_user_facing_tool_call('mcp__cam__capture', args)
+            self.assertFalse(is_uf)
+            with mock.patch.object(llm_mod, 'push_event', side_effect=_capture):
+                await llm_mod._push_tool_call_activity('mcp__cam__capture', args, is_user_facing=is_uf)
+                await llm_mod._push_tool_result_activity('mcp__cam__capture', args, '{"ok": true}', is_user_facing=is_uf)
+
+        asyncio.run(_scenario())
+
+        self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+        self.assertNotIn('reply_attempt', emitted[0]['payload'])
+
+    def test_dispatch_emits_reply_only_after_guards_and_execution(self):
+        """Pin dispatch ordering: `_push_tool_result_activity` must run after all
+        restriction guards and `mcp_client.call_tool`, never pre-dispatch."""
+        src = (pathlib.Path(__file__).resolve().parents[1]
+               / 'src' / 'event' / 'llm.py').read_text(encoding='utf-8')
+        body = src[src.index('async def _dispatch(call: dict) -> dict:'):]
+        pre = body.index('_push_tool_call_activity(')
+        bot_guard = body.index('_bot_channel_reply_allowed(')
+        exec_call = body.index('await mcp_client.call_tool(')
+        post = body.index('_push_tool_result_activity(')
+        self.assertLess(pre, bot_guard)
+        self.assertLess(bot_guard, exec_call)
+        self.assertLess(exec_call, post)
 
 
 if __name__ == '__main__':

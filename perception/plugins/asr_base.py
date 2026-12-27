@@ -34,8 +34,9 @@ class ASRAdapter(ABC):
 
         Called once while the model loads and again on every `start`, so it must
         be cheap when there is nothing to do. Most adapters hold everything from
-        construction and need nothing here; Whisper downloads its release and
-        (re)starts its native worker process.
+        construction and need nothing here; persistent-worker adapters
+        (plugins/asr_worker.py) download their release and (re)start their
+        native worker process.
         """
 
     def release(self) -> None:

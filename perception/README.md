@@ -26,6 +26,25 @@ automatic detection reuses base encoder features for non-LoRA languages to
 avoid redundant encoding. Select a fixed language to decode directly and skip
 language detection.
 
+### Qwen3-ASR Q5
+
+Select `asr_model: qwen3-asr-q5` with `device: gpu` to use the optional
+multilingual Qwen3-ASR 0.6B `Q5_K_M` backend (30 native languages — including
+`zh`, `en`, `ja`, `th`, `fr`, `de`, `es`, `ru`, `yue`, `ko`, `ar`, `vi`, `pt`,
+`it`, `id`, `hi`, etc. — powered by a persistent `transcribe.cpp` CUDA worker). Verified on JetPack 5.1.1 (Jetson Orin and Unitree G1); JetPack
+6.1 runtime selection and image builds are wired in, but have not yet been
+verified on physical JP6.1 hardware. Only an Orin (`sm_87`) runtime is
+published, so Thor (JetPack 7) and DRIVE OS images reject it at load with a
+message asking for another model. The pinned runtime/model bundle (~1.2 GB)
+downloads on first load from COS (ModelScope as fallback; private CUDA 11.8
+packages from the COS mirror, NVIDIA as fallback) and releases its GPU worker
+once the last instance stops. CUDA graphs are disabled (`GGML_CUDA_DISABLE_GRAPHS=1`) to keep unified
+memory bounded under multi-instance concurrency, and digital-silence segments
+(below `-70 dBFS` RMS and `0.001` peak) are gated before inference. In the ASR
+configuration, `Qwen3 识别语种` (`qwen3_language`) defaults to automatic
+30-language detection per segment; select a fixed language to skip language
+detection.
+
 ### ROS2 Message Type
 
 ```
@@ -109,11 +128,11 @@ start can use the VAD onset; a spoken prefix returns `unknown`. Recognition
 and wake triggering continue normally. Check token timing accuracy on the
 robot; the timestamps do not establish the physical alignment error by themselves.
 
-Whisper Turbo Q5 does not provide word or token timestamps. Text wake-word
-matching still works. Wake direction follows the no-timing rule above: a wake
-word at the utterance start can use the VAD onset, while a spoken prefix before
-the wake word returns `unknown`. Use a timestamp-capable backend when wake
-direction must be matched after other speech.
+Whisper Turbo Q5 and Qwen3-ASR Q5 do not provide word or token timestamps.
+Text wake-word matching still works. Wake direction follows the no-timing rule
+above: a wake word at the utterance start can use the VAD onset, while a spoken
+prefix before the wake word returns `unknown`. Use a timestamp-capable backend
+when wake direction must be matched after other speech.
 
 Direction history keeps up to 60 seconds / 1201 events, covering a 30-second
 VAD segment plus queueing margin at Bumi's maximum 20 Hz publication rate.
@@ -1829,7 +1848,9 @@ Checklist:
 2. Decode real audio on the target device and read the transcripts. Compare against
    the same weights on the other provider, and against the cpu entry.
 3. Add the entry to `ASR_MODELS` with its `dtype`, and add the pinned bundle to
-   `SHERPA_GPU_BUNDLES` in `utils/model_downloader.py`.
+   `SHERPA_GPU_BUNDLES` in `utils/model_downloader.py` (for sherpa-onnx models) or
+   a `utils/install_*.py` installer backed by `utils/install_cuda_bundle.py` (for
+   native CUDA workers such as `install_whisper_turbo.py` and `install_qwen3_asr.py`).
 4. Add the model to the `device` field's `x-show-when` list in the configSchema.
    `tests/test_asr_device_registry.py` asserts that list matches the registry, that
    no gpu entry is int8, and that no cpu entry is fp16.
@@ -2047,8 +2068,14 @@ Topics, all by naming convention — nothing new to wire on the canvas:
 |---|---|---|
 | `<input>/robot_voice` | in | from echo_cancellation, see § Echo Cancellation. Never arriving is fine: the session then runs on utterances alone, and `info().dialogue.robot_voice_note` says so |
 | `<asr>/dialogue_control` | in | `{"op": "end", "session_id"?}` — ends the session (`control`); a `session_id` that is not the current one is ignored. BEST_EFFORT reader |
-| `<asr>/asr_session` | out | `{"event": "start"\|"end", "session_id", "opened_by": "wake"\|"robot_speech", "reason" (end only: timeout\|control\|config\|stop\|rewake), "t"}`. RELIABLE |
 | `<asr>` | out | wake utterances: the usual payload with `kws_triggered: true` plus `session_id`, `session_opened_by`, `robot_speaking`. In-session non-wake: the same plus `dialogue: true`, `kws_triggered: false`, `priority: 1` |
+
+Session state has no topic of its own. Which session an utterance belongs to
+travels on the utterance itself, and that is all agent-core reads
+(`collector.py`, `steer_judge.py`). There was an `<asr>/asr_session` topic of
+start/end events; nothing ever subscribed to it, so it was removed. The
+transitions are logged (`[asr] dialogue session start|end`) and the last 20 are
+in `info().dialogue.recent_session_events`.
 
 `robot_speaking` is true when the utterance's speech overlaps an interval in
 which `robot_voice` said the robot was audible. Expiry and the end of the grace
@@ -4732,7 +4759,6 @@ Three rules that follow, each with a reason:
 | Input (mic) | `/{namespace}/mic/audio` or `/{namespace}/ext_mic/{id}/audio` | `audio/pcm-16k` |
 | Output (ASR result) | `{input_topic}/asr` | `data/json` |
 | Output (ASR overheard) | `{input_topic}/asr_background` | `data/json` |
-| Output (ASR dialogue session) | `{input_topic}/asr/asr_session` | `data/json` |
 | Input (ASR dialogue control) | `{input_topic}/asr/dialogue_control` | `data/json` |
 | Output (echo_cancellation) | `{input_topic}/clean` | `audio/pcm-16k` |
 | Output (robot voice window) | `{input_topic}/clean/robot_voice` | `data/json` |

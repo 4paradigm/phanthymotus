@@ -1920,16 +1920,18 @@ async def reset_config(req: ResetRequest):
         reset_items.append('memory')
 
     if req.skills:
+        # event.skills (attribute) is rebound to a Tools() instance by
+        # event/__init__.py, shadowing the submodule where set_runtime_activated
+        # actually lives — must go through sys.modules, not `import event.skills`.
+        # Clear runtime state first so a write failure cannot leave hidden skills
+        # with stale loaded slugs.
+        import sys
+        import event.skills  # ensure it's imported/registered in sys.modules
+        sys.modules['event.skills'].set_runtime_activated(set())
         skills_cfg = config.main.get('skills', {'installed': []})
         for skill in skills_cfg.get('installed', []):
             skill['active'] = False
         config.main['skills'] = skills_cfg
-        # event.skills (attribute) is rebound to a Tools() instance by
-        # event/__init__.py, shadowing the submodule where _runtime_activated
-        # actually lives — must go through sys.modules, not `import event.skills`.
-        import sys
-        import event.skills  # ensure it's imported/registered in sys.modules
-        sys.modules['event.skills']._runtime_activated.clear()
         reset_items.append('skills')
 
     if req.restart_services:
