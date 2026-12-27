@@ -13,11 +13,11 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from channel.adapter import KIND_IMAGE, ChannelAdapter, InboundMessage, PartialSendError
+from channel.media import limit_for
 
 
-FANSHI_WEBHOOK_PREFIX = '/api/channel/webhook/fanshi/'
 MAX_CALLBACK_BYTES = 256 * 1024
-MAX_IMAGE_BYTES = 749_997  # Encoded payload must be under 1,000,000 bytes.
+MAX_IMAGE_BYTES = limit_for('fanshi', KIND_IMAGE)
 MAX_IMAGE_ITEMS = 10
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 _PATH_KEY = re.compile(r'[A-Za-z0-9_-]{32,128}')
@@ -28,7 +28,7 @@ def _decode_base64(value: bytes) -> bytes:
     return base64.b64decode(value + b'=' * (-len(value) % 4), altchars=b'-_', validate=True)
 
 
-def normalize_config(channel_id: str, config: dict) -> dict:
+def _normalize_config(channel_id: str, config: dict) -> dict:
     """Validate before persisting channel configuration, without echoing credentials."""
     account = config.get('robot_account')
     key = config.get('callback_key')
@@ -66,10 +66,6 @@ def normalize_config(channel_id: str, config: dict) -> dict:
     }
 
 
-def public_config(config: dict) -> dict:
-    return {field: config.get(field, '') for field in ('robot_account', 'group_id')}
-
-
 def echo_value(params: str) -> str | None:
     values = parse_qs(params, keep_blank_values=True, max_num_fields=32,
                       errors='strict').get('echostr')
@@ -94,7 +90,7 @@ def _decode_event(body: bytes, key: bytes) -> dict:
 
 def _image_content(raw: bytes) -> str:
     if not raw or len(raw) > MAX_IMAGE_BYTES:
-        raise ValueError('范式+ 图片大小须为 1–749997 字节。')
+        raise ValueError(f'范式+ 图片大小须为 1–{MAX_IMAGE_BYTES} 字节。')
     if not raw.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff')):
         raise ValueError('范式+ 图片须为 PNG 或 JPEG。')
     return base64.b64encode(raw).decode('ascii')
@@ -110,6 +106,15 @@ def _read_image(path: str) -> str:
 
 class FanshiAdapter(ChannelAdapter):
     SUPPORTED_FILE_KINDS = (KIND_IMAGE,)
+    STATUS_CONFIG_FIELDS = ('robot_account', 'group_id')
+
+    @classmethod
+    def normalize_config(cls, channel_id: str, config: dict) -> dict:
+        return _normalize_config(channel_id, config)
+
+    @classmethod
+    def public_config(cls, config: dict) -> dict:
+        return {field: config.get(field, '') for field in cls.STATUS_CONFIG_FIELDS}
 
     def __init__(self, channel_id, platform, config, on_message):
         super().__init__(channel_id, platform, config, on_message)
@@ -117,7 +122,7 @@ class FanshiAdapter(ChannelAdapter):
         self._aes_key = b''
 
     async def start(self):
-        self.config = normalize_config(self.channel_id, self.config)
+        self.config = self.normalize_config(self.channel_id, self.config)
         self._aes_key = _decode_base64(self.config['encoding_aes_key'].encode('ascii'))
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=True)
         self._running = True

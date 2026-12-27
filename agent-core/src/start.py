@@ -1133,6 +1133,9 @@ if __name__ == '__main__':
         'POST /api/hooks/fire ',
     )
 
+    # Webhook paths can contain credentials, including on rejected requests.
+    _REDACT_PREFIXES = ('/api/channel/webhook/',)
+
     # How often to report what was suppressed, and from where.
     _SUPPRESSED_REPORT_S = 600.0
 
@@ -1170,12 +1173,13 @@ if __name__ == '__main__':
                   f'{window / 60:.0f} min ({total / window:.1f}/s): {detail}')
 
         def filter(self, record):
-            prefix = api.channel.fanshi.FANSHI_WEBHOOK_PREFIX
             if isinstance(record.args, tuple) and len(record.args) == 5:
                 client, method, path, version, status = record.args
-                if isinstance(path, str) and path.startswith(prefix):
-                    record.args = (client, method, prefix + '[redacted]', version, status)
-                    return True
+                if isinstance(path, str):
+                    for prefix in _REDACT_PREFIXES:
+                        if path.startswith(prefix):
+                            record.args = (client, method, prefix + '[redacted]', version, status)
+                            return True
             msg = record.getMessage()
             if '" 2' not in msg and '" 3' not in msg:
                 return True          # not a 2xx/3xx — always keep

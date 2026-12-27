@@ -122,6 +122,19 @@ class ChannelAdapter(ABC):
     # 所以 lan channel 不该出现 trusted_bots 字段。
     USES_TRUSTED_BOTS: bool = False
 
+    # Only explicitly selected public fields may be flattened into /list.
+    STATUS_CONFIG_FIELDS: tuple[str, ...] = ()
+
+    @classmethod
+    def normalize_config(cls, channel_id: str, config: dict) -> dict:
+        """Validate and normalize the configuration before saving it."""
+        return config
+
+    @classmethod
+    def public_config(cls, config: dict) -> dict:
+        """Return the configuration exposed by the add and update endpoints."""
+        return config
+
     def __init__(self, channel_id: str, platform: str, config: dict,
                  on_message: OnMessageCallback):
         self.channel_id = channel_id

@@ -27,7 +27,6 @@ from channel.manager import (
     supports_bot_to_bot, uses_trusted_bots,
 )
 from channel import acl
-from channel.adapters import fanshi
 import config
 import auth
 
@@ -35,12 +34,6 @@ router = fastapi.APIRouter(prefix='/channel', tags=['channel'])
 
 
 # ── Channel CRUD ─────────────────────────────────────────────────────────────
-
-
-def _public_channel(entry):
-    if entry and entry['platform'] == 'fanshi':
-        return {**entry, 'config': fanshi.public_config(entry['config'])}
-    return entry
 
 
 @router.get('/list')
@@ -87,7 +80,7 @@ async def add_channel(req: AddChannelReq):
     # 如果 enabled，立即启动
     if req.enabled:
         await manager.restart_adapter(req.id)
-    return {'channel': _public_channel(entry)}
+    return {'channel': entry}
 
 
 class UpdateChannelReq(BaseModel):
@@ -126,7 +119,7 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
         raise fastapi.HTTPException(400, str(e))
     # 重启 adapter 以应用新配置
     await manager.restart_adapter(channel_id)
-    return {'channel': _public_channel(result)}
+    return {'channel': result}
 
 
 @router.delete('/{channel_id}')
@@ -267,10 +260,10 @@ async def qr_session(platform: str, action: str, req: QRSessionRef, response: fa
 # ── Fanshi+ inbound ───────────────────────────────────────────────────────────
 
 
-async def _fanshi_body(request: fastapi.Request) -> bytes:
+async def _fanshi_body(request: fastapi.Request, limit: int) -> bytes:
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > fanshi.MAX_CALLBACK_BYTES:
+        if len(body) + len(chunk) > limit:
             raise fastapi.HTTPException(413)
         body.extend(chunk)
     return bytes(body)
@@ -284,7 +277,11 @@ async def fanshi_webhook(request: fastapi.Request, channel_id: str, account: str
     def reply(status, content=''):
         return PlainTextResponse(content, status_code=status, headers={'Cache-Control': 'no-store'})
 
-    adapter = manager._adapters.get(channel_id)
+    try:
+        from channel.adapters import fanshi
+    except ImportError:
+        return reply(404)
+    adapter = manager.get_adapter(channel_id)
     if not isinstance(adapter, fanshi.FanshiAdapter) or not adapter.matches_callback(account, key):
         return reply(404)
     try:
@@ -299,8 +296,8 @@ async def fanshi_webhook(request: fastapi.Request, channel_id: str, account: str
                 return reply(400)
             if int(size) > fanshi.MAX_CALLBACK_BYTES:
                 return reply(413)
-        body = await asyncio.wait_for(_fanshi_body(request), timeout=5)
-        if manager._adapters.get(channel_id) is not adapter or not adapter.is_running:
+        body = await asyncio.wait_for(_fanshi_body(request, fanshi.MAX_CALLBACK_BYTES), timeout=5)
+        if manager.get_adapter(channel_id) is not adapter or not adapter.is_running:
             return reply(404)
         if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() == (
                 'application/x-www-form-urlencoded'):

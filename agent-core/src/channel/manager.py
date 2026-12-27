@@ -18,7 +18,6 @@ import time
 import config
 from channel.adapter import ChannelAdapter, InboundMessage, OutboundMessage, PartialSendError
 from channel import acl, chat_only
-from channel.adapters import fanshi
 
 
 # ── Channel Config 持久化 ────────────────────────────────────────────────────
@@ -139,8 +138,7 @@ def add_channel_config(channel_id: str, platform: str, cfg: dict,
     # 检查 ID 唯一
     if any(c['id'] == channel_id for c in configs):
         raise ValueError(f'Channel ID already exists: {channel_id}')
-    if platform == 'fanshi':
-        cfg = fanshi.normalize_config(channel_id, cfg)
+    cfg = _normalize_config(platform, channel_id, cfg)
     entry = {
         'id': channel_id,
         'platform': platform,
@@ -154,7 +152,7 @@ def add_channel_config(channel_id: str, platform: str, cfg: dict,
     }
     configs.append(entry)
     _save_channel_configs(configs)
-    return entry
+    return _public_channel(entry)
 
 
 def update_channel_config(channel_id: str, **updates) -> dict | None:
@@ -162,9 +160,11 @@ def update_channel_config(channel_id: str, **updates) -> dict | None:
     for ch in configs:
         if ch['id'] == channel_id:
             target_platform = updates.get('platform', ch['platform'])
-            if target_platform == 'fanshi' and ('config' in updates or ch['platform'] != target_platform):
-                updates['config'] = fanshi.normalize_config(
-                    channel_id, updates.get('config', ch['config']))
+            # Never reinterpret saved credentials through a different adapter's public_config.
+            if target_platform != ch['platform'] and 'config' not in updates:
+                raise ValueError('Changing platform requires a new config')
+            if 'config' in updates:
+                updates['config'] = _normalize_config(target_platform, channel_id, updates['config'])
             if not uses_trusted_bots(target_platform):
                 updates['trusted_bots'] = []
             elif 'trusted_bots' in updates:
@@ -177,7 +177,7 @@ def update_channel_config(channel_id: str, **updates) -> dict | None:
                     ch[k] = v
             ch['updated_at'] = time.time()
             _save_channel_configs(configs)
-            return ch
+            return _public_channel(ch)
     return None
 
 
@@ -192,12 +192,26 @@ def delete_channel_config(channel_id: str) -> bool:
 
 # ── Adapter Registry ─────────────────────────────────────────────────────────
 
-_ADAPTER_CLASSES: dict[str, type] = {}
+_ADAPTER_CLASSES: dict[str, type[ChannelAdapter]] = {}
 
 
-def register_adapter(platform: str, cls: type):
+def register_adapter(platform: str, cls: type[ChannelAdapter]):
     """注册平台适配器类。"""
     _ADAPTER_CLASSES[platform] = cls
+
+
+def _normalize_config(platform: str, channel_id: str, cfg: dict) -> dict:
+    cls = _ADAPTER_CLASSES.get(platform)
+    if cls is None:
+        raise ValueError(f'Channel adapter unavailable: {platform}')
+    return cls.normalize_config(channel_id, cfg)
+
+
+def _public_channel(entry: dict) -> dict:
+    cls = _ADAPTER_CLASSES.get(entry['platform'])
+    # A missing SDK must never cause stored credentials to be returned verbatim.
+    public = cls.public_config(entry['config']) if cls else {}
+    return {**entry, 'config': public}
 
 
 # 适配器 import 失败时（缺 SDK）的能力兜底。
@@ -243,6 +257,9 @@ class ChannelManager:
         self._chat_only_pending: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._starting: set[str] = set()
         self._mention_rate: dict[tuple, list[float]] = {}
+
+    def get_adapter(self, channel_id: str) -> ChannelAdapter | None:
+        return self._adapters.get(channel_id)
 
     def _trusted_bot_id(self, msg: InboundMessage) -> str:
         """Return the configured alias for an exact Feishu bot/group principal."""
@@ -1063,13 +1080,16 @@ class ChannelManager:
             channel_id = ch_cfg['id']
             adapter = self._adapters.get(channel_id)
             health = self._health.get(channel_id)
+            cls = _ADAPTER_CLASSES.get(ch_cfg['platform'])
+            fields = cls.STATUS_CONFIG_FIELDS if cls else ()
+            public = cls.public_config(ch_cfg['config']) if fields else {}
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
-                **(fanshi.public_config(ch_cfg['config']) if ch_cfg['platform'] == 'fanshi' else {}),
+                **{key: public[key] for key in fields if key in public},
                 'enabled': ch_cfg.get('enabled', False),
                 'bot_to_bot_enabled': ch_cfg.get('bot_to_bot_enabled', False),
                 'trusted_bots': ch_cfg.get('trusted_bots', []),

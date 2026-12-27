@@ -19,8 +19,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 from api import channel  # noqa: E402
+from channel import media  # noqa: E402
 from channel.adapter import OutboundMessage, PartialSendError  # noqa: E402
 from channel.adapters.fanshi import FanshiAdapter, MAX_CALLBACK_BYTES  # noqa: E402
+from channel.manager import _ADAPTER_CLASSES  # noqa: E402
 
 
 AES_KEY = bytes(range(24))
@@ -88,11 +90,39 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [entry['group_id'] for entry in response.json()['channels']], ['31', '32'],
             )
+            for secret in ('webhook_url', 'callback_key', 'encoding_aes_key'):
+                self.assertNotIn(secret, response.text)
             response = await self.client.put('/api/channel/group-31', json={
                 'config': {**_settings(), 'webhook_url': 'https://wrong.example/private'},
             })
             self.assertEqual(response.status_code, 400)
             self.assertEqual(channel.get_channel_config('group-31')['config']['group_id'], '31')
+
+    async def test_update_uses_registered_adapter_and_keeps_credentials_private(self):
+        with mock.patch.object(channel.config, 'main', {}), mock.patch.dict(
+            _ADAPTER_CLASSES, {'another': FanshiAdapter},
+        ):
+            channel.add_channel_config('group', 'another', _settings())
+            response = await self.client.put('/api/channel/group', json={
+                'config': {**_settings(), 'group_id': '0031'},
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['channel']['config'],
+                             {'robot_account': 'test-robot', 'group_id': '31'})
+            self.assertEqual(channel.get_channel_config('group')['config']['callback_key'], PATH_KEY)
+            response = await self.client.put('/api/channel/group', json={'platform': 'telegram'})
+            self.assertEqual(response.status_code, 400)
+            self.assertNotIn(PATH_KEY, response.text)
+
+    async def test_missing_adapter_never_exposes_saved_config(self):
+        with mock.patch.object(channel.config, 'main', {}), mock.patch.dict(_ADAPTER_CLASSES):
+            channel.add_channel_config('group', 'fanshi', _settings())
+            del _ADAPTER_CLASSES['fanshi']
+            response = await self.client.put('/api/channel/group', json={'enabled': False})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['channel']['config'], {})
+            self.assertNotIn(PATH_KEY, (await self.client.get('/api/channel/list')).text)
+            self.assertEqual(channel.get_channel_config('group')['config'], _settings())
 
     async def test_challenge_echo_requires_matching_account_and_key(self):
         for method, kwargs in (
@@ -131,6 +161,19 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
 
 
 class FanshiReplyTest(unittest.IsolatedAsyncioTestCase):
+    def test_image_limit_is_checked_before_sending(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            'event.desktop._ALLOWED_DIRS', [str(pathlib.Path(directory).resolve())],
+        ):
+            path = pathlib.Path(directory) / 'image.png'
+            path.write_bytes(b'x' * 749_997)
+            files, errors = media.resolve_outbound([str(path)], 'fanshi')
+            self.assertEqual((len(files), errors), (1, []))
+            path.write_bytes(b'x' * 749_998)
+            files, errors = media.resolve_outbound([str(path)], 'fanshi')
+            self.assertEqual(files, [])
+            self.assertIn('749997 bytes', errors[0])
+
     async def test_reply_targets_saved_group_and_reports_partial_delivery(self):
         adapter = FanshiAdapter('qa', 'fanshi', _settings(), mock.AsyncMock())
         await adapter.start()
