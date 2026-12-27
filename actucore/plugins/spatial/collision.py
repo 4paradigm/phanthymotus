@@ -320,7 +320,7 @@ class CollisionChecker:
         self._rebuild_pairs()
 
     def _rebuild_pairs(self) -> None:
-        self.check_pairs.clear()
+        new_check_pairs: list[tuple[int, int]] = []
         fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
         # Sample 5 full-range joint configurations in addition to q_nom.
         # A non-adjacent pair is pruned ONLY if its capsules overlap (< 0.0 m)
@@ -386,7 +386,8 @@ class CollisionChecker:
                     if always_overlapping:
                         pruned_pairs.append(key)
                         continue
-                self.check_pairs.append((i, j))
+                new_check_pairs.append((i, j))
+        self.check_pairs = new_check_pairs
         self.pruned_pairs = [[a, b] for a, b in sorted(set(pruned_pairs))]
         if pruned_pairs:
             log.warning(

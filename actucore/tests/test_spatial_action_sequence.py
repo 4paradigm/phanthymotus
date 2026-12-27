@@ -1713,3 +1713,13 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     })
     assert loop_pp["ok"] is True and loop_pp["ping_pong"] is True
     assert "torso" in p_clean.get_tools()[0]["inputSchema"]["properties"]["parent"]["enum"]
+
+    # 10. movej exceeding ACP_COMPLETION_TIMEOUT_S is rejected, and urdf_neutral home matches tree.q_nom
+    p_clean._q_startup = None
+    st_neu = p_clean.dispatch("action_sequence", {"action": "get_state"})
+    assert st_neu["parts"]["right_arm"]["home_source"] == "urdf_neutral"
+    r_idx = p_clean._tree.parts["right_arm"].act_indices
+    assert st_neu["parts"]["right_arm"]["home_joints"] == pytest.approx([float(p_clean._tree.q_nom[i]) for i in r_idx], abs=1e-4)
+    p_clean._tree.act_max_vel[:] = 0.05  # slow velocity so a 1.0 rad movej at speed=0.05 exceeds 120s
+    slow_mj = p_clean.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 1.0}, "speed": 0.05})
+    assert slow_mj["ok"] is False and slow_mj["error_code"] == "duration_exceeds_timeout"

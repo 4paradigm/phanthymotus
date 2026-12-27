@@ -735,24 +735,12 @@ class SpatialActionSequencePlugin:
             running = self._running
             startup_q = self._q_startup.copy() if self._q_startup is not None else None
 
-        # 2-tier embodiment-agnostic home pose: startup_measured > urdf_neutral (never hard-coded 0)
+        # 2-tier embodiment-agnostic home pose: startup_measured > tree.q_nom (never hard-coded 0)
         if startup_q is not None:
             q_home_full = startup_q
             home_source = "startup_measured"
         else:
-            q_home_full = np.array(
-                [
-                    0.0
-                    if tree.act_types[i] == "continuous"
-                    else (
-                        0.0
-                        if float(tree.act_lower[i]) <= 0.0 <= float(tree.act_upper[i])
-                        else 0.5 * (float(tree.act_lower[i]) + float(tree.act_upper[i]))
-                    )
-                    for i in range(tree.dof)
-                ],
-                dtype=float,
-            )
+            q_home_full = tree.q_nom.copy()
             home_source = "urdf_neutral"
 
         parts_out: dict[str, Any] = {}
@@ -853,6 +841,17 @@ class SpatialActionSequencePlugin:
                 **plan.meta,
             }
 
+        if plan.duration_s > float(ACP_COMPLETION_TIMEOUT_S):
+            return {
+                "ok": False,
+                "error_code": "duration_exceeds_timeout",
+                "error": (
+                    f"planned move duration ({plan.duration_s:.1f}s) exceeds "
+                    f"ACP completion timeout ({ACP_COMPLETION_TIMEOUT_S}s); increase speed or split the move"
+                ),
+                "expected_duration_s": round(plan.duration_s, 3),
+                "max_duration_s": float(ACP_COMPLETION_TIMEOUT_S),
+            }
         action_id = f"sas_move_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {
@@ -889,6 +888,17 @@ class SpatialActionSequencePlugin:
                 "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
             }
 
+        if plan.duration_s > float(ACP_COMPLETION_TIMEOUT_S):
+            return {
+                "ok": False,
+                "error_code": "duration_exceeds_timeout",
+                "error": (
+                    f"planned movej duration ({plan.duration_s:.1f}s) exceeds "
+                    f"ACP completion timeout ({ACP_COMPLETION_TIMEOUT_S}s); increase speed or split the move"
+                ),
+                "expected_duration_s": round(plan.duration_s, 3),
+                "max_duration_s": float(ACP_COMPLETION_TIMEOUT_S),
+            }
         action_id = f"sas_movej_{uuid.uuid4().hex[:8]}"
         engine.start_trajectory(action_id, plan, q_meas)
         return {

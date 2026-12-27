@@ -45,7 +45,6 @@ class TaskTarget:
     aperture_value: float | None = None
     joint_values: np.ndarray | None = None
     joint_mask: np.ndarray | None = None
-    weight: float = 1.0
 
 
 @dataclass
@@ -368,7 +367,7 @@ class WholeBodyQPSolver:
             if task.part not in self.tree.parts:
                 continue
             pspec = self.tree.parts[task.part]
-            wt = max(1e-4, float(task.weight))
+            wt = 1.0
 
             if task.mode == "aperture":
                 if task.aperture_value is not None and pspec.act_indices:
