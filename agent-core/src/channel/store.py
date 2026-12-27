@@ -2,7 +2,6 @@
 channel/store.py — 入站媒体文件的持久化存储。
 
 落盘位置：`./resource/channel_files/{channel_id}/{YYYYMMDD}/{ts}_{rand}_{name}`
-按资源键复用的附件保存在同一渠道的 cache 目录，沿用统一清理策略。
 `./resource` 在部署时挂载为宿主持久卷（deploy/docker-compose.yml:
 `/opt/phanthy-motus/data:/work/resource`），因此容器重建后文件仍在。
 
@@ -68,31 +67,41 @@ def is_inbound_media(path: str | pathlib.Path) -> bool:
         return False
 
 
-def cached_attachment(channel_id: str, key: str, kind: str, name: str,
-                      fallback_ext: str) -> tuple[pathlib.Path, Attachment | None]:
-    """返回渠道内的稳定路径和未过期的缓存，沿用入站附件的清理策略。"""
+def _cache_path(channel_id, key, name, fallback_ext):
     filename = f'{_safe_name(key)}_{_safe_name(name, fallback_ext)}'
-    path = (_ROOT / _safe_name(channel_id) / 'cache' / filename).resolve()
+    return (_ROOT / _safe_name(channel_id) / 'cache' / filename).resolve()
+
+
+def cached_attachment(channel_id, key, kind, name, fallback_ext) -> Attachment | None:
+    path = _cache_path(channel_id, key, name, fallback_ext)
     try:
         stat = path.stat()
-        if stat.st_size and path.is_file() and stat.st_mtime >= time.time() - _MAX_AGE_DAYS * 86400:
-            return path, Attachment(kind=kind, path=str(path), name=name or path.name, size=stat.st_size)
     except FileNotFoundError:
-        pass
-    return path, None
+        return None
+    if stat.st_size and path.is_file() and stat.st_mtime >= time.time() - _MAX_AGE_DAYS * 86400:
+        return Attachment(kind=kind, path=str(path), name=_safe_name(name, fallback_ext), size=stat.st_size)
 
 
 def save_bytes(channel_id: str, data: bytes, *, kind: str, name: str = '',
-               mime: str = '', fallback_ext: str = '', path: pathlib.Path | None = None) -> Attachment:
+               mime: str = '', fallback_ext: str = '', cache_key: str = '') -> Attachment:
     """把入站媒体写入持久化目录，返回带绝对路径的 Attachment。"""
-    if path is None:
-        fname = f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
-        path = (dir_for(channel_id) / fname).resolve()
+    if cache_key:
+        p = _cache_path(channel_id, cache_key, name, fallback_ext)
+        p.parent.mkdir(parents=True, exist_ok=True)
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+        d = dir_for(channel_id)
+        fname = f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
+        p = (d / fname).resolve()
+    with open(p, 'wb') as f:
+        f.write(data)
     maybe_prune()
-    return Attachment(kind=kind, path=str(path), name=_safe_name(name, fallback_ext), mime=mime, size=len(data))
+    return Attachment(
+        kind=kind,
+        path=str(p),
+        name=_safe_name(name, fallback_ext),
+        mime=mime,
+        size=len(data),
+    )
 
 
 def maybe_prune() -> None:

@@ -1371,11 +1371,10 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   // capability is baked in at build time — vop runs a TensorRT engine with a
   // frozen class list, so "confidence and fps" is the complete set of knobs and
   // the dialog read as though the tool had simply lost its configuration.
-  const configDescription = configSchema?.description || description;
-  if (configDescription) {
+  if (description) {
     const note = document.createElement('p');
     note.className = 'tool-config-desc';
-    note.textContent = configDescription;
+    note.textContent = description;
     bodyEl.appendChild(note);
   }
 

@@ -425,21 +425,21 @@ def get_available_sources() -> list[str]:
     return list(_source_ring.keys())
 
 
-def _channel_payload(ev: dict) -> dict | None:
-    if '/channel/request/' not in str(ev.get('source', '')):
-        return None
-    text = ev.get('text', '')
-    if not isinstance(text, str) or not text.startswith('{'):
-        return None
-    try:
-        payload = _json.loads(text)
-    except (ValueError, TypeError):
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
 def _channel_payloads(events: list[dict]) -> list[dict]:
-    return [payload for ev in events if (payload := _channel_payload(ev)) is not None]
+    payloads = []
+    for ev in events:
+        if '/channel/request/' not in str(ev.get('source', '')):
+            continue
+        text = ev.get('text', '')
+        if not isinstance(text, str) or not text.startswith('{'):
+            continue
+        try:
+            payload = _json.loads(text)
+            if isinstance(payload, dict):
+                payloads.append(payload)
+        except (ValueError, TypeError):
+            continue
+    return payloads
 
 
 def _bot_channel_payloads(events: list[dict]) -> list[dict]:
@@ -549,10 +549,8 @@ def _chat_history_blocks(batch: list[dict]) -> str:
 
 def _build_trigger(batch: list[dict], urgent: bool) -> dict:
     channel_ids = []
-    payloads = [_channel_payload(ev) for ev in batch]
+    payloads = _channel_payloads(batch)
     for payload in payloads:
-        if payload is None:
-            continue
         channel_id = payload.get('channel_id')
         if isinstance(channel_id, str) and channel_id and channel_id not in channel_ids:
             channel_ids.append(channel_id)
@@ -578,10 +576,13 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
         '_bot_channel_message_ids': [p['message_id'] for p in bot_payloads
                                      if isinstance(p.get('message_id'), str) and p['message_id']],
     }
-    if any(p and 'message_context' in p for p in payloads):
-        # 仅展示用户文字，同时保留同批次的语音等其他事件。
-        trigger['_activity_text'] = '\n'.join(
-            str((p if p is not None else ev).get('text', '')) for ev, p in zip(batch, payloads))
+    if any('message_context' in payload for payload in payloads):
+        # 活动流只展示渠道原文，保留同批次的语音等事件。
+        activity = []
+        for ev in batch:
+            channel = _channel_payloads([ev])
+            activity.append(str((channel[0] if channel else ev).get('text', '')))
+        trigger['_activity_text'] = '\n'.join(activity)
     if batch[0].get('_chat_only_key'):
         trigger['_chat_only_channel'] = batch[0]['_chat_only_key'][0]
     from channel.manager import manager as channel_manager

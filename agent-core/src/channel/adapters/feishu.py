@@ -331,23 +331,16 @@ class FeishuAdapter(ChannelAdapter):
         needs_identity = self._images.enabled or self.config.get('bot_to_bot_enabled')
         try:
             body = await self._request('GET', '/open-apis/bot/v3/info', return_body=True)
-            # 同一适配器的应用身份固定。探测返回缺字段时保留已核实的 ID。
             open_id = (body.get('bot') or {}).get('open_id')
             if open_id:
                 self._bot_open_id = open_id
                 self._missing_bot_id_drops = 0
                 self._missing_bot_id_log_ts = 0.0
-            if needs_identity and not open_id:
-                # 避免一次不完整的周期探测就触发 watchdog 拆掉正常的长连接。
+            elif needs_identity:
                 if self._bot_open_id and not force:
                     return await self._probe(force=True)
-                self._probe_ok = False
-                self._probe_err = (
-                    '/bot/v3/info returned no bot.open_id; group message handling '
-                    'requires the bot identity. Enable the bot and publish the app.'
-                )
-            else:
-                self._probe_ok, self._probe_err = True, ''
+                raise RuntimeError('/bot/v3/info returned no bot.open_id. Enable the bot and publish the app.')
+            self._probe_ok, self._probe_err = True, ''
         except FeishuError as e:
             if e.code == 99991672 and not needs_identity:
                 self._probe_ok, self._probe_err = True, ''
@@ -582,9 +575,18 @@ class FeishuAdapter(ChannelAdapter):
                     'mentioned_type': getattr(mention, 'mentioned_type', '') or '',
                 })
 
-            fields = ('message_id', 'parent_id', 'message_type', 'create_time', 'content', 'chat_id', 'chat_type')
-            raw = {name: getattr(message, name, '') or '' for name in fields}
-            raw.update(sender_id=sender_id, sender_type=getattr(sender, 'sender_type', '') or '', mentions=mentions)
+            raw = {
+                'message_id': getattr(message, 'message_id', '') or '',
+                'parent_id': getattr(message, 'parent_id', '') or '',
+                'create_time': getattr(message, 'create_time', '') or '',
+                'message_type': getattr(message, 'message_type', '') or '',
+                'content': getattr(message, 'content', '') or '',
+                'chat_id': getattr(message, 'chat_id', '') or '',
+                'chat_type': getattr(message, 'chat_type', '') or '',
+                'sender_id': sender_id,
+                'sender_type': getattr(sender, 'sender_type', '') or '',
+                'mentions': mentions,
+            }
 
             self._last_event_ts = time.time()
 
@@ -645,24 +647,20 @@ class FeishuAdapter(ChannelAdapter):
                 {**m, 'is_self': bool(self._bot_open_id) and m.get('open_id') == self._bot_open_id}
                 for m in raw.get('mentions', [])
             ]
-            early = None
-            if raw.get('chat_type') == 'group' and not any(m['is_self'] for m in mentions):
-                if not is_bot and raw['message_type'] in ('image', 'post') and not mentions:
+            group = raw.get('chat_type') == 'group'
+            group_text = group and not is_bot and raw['message_type'] == 'text'
+            mentioned = any(m['is_self'] for m in mentions)
+            if group and not mentioned:
+                if not is_bot and not mentions and raw['message_type'] in ('image', 'post'):
                     self._images.receive(raw)
                     return
-                incomplete = (any(not m.get('open_id') for m in mentions)
-                              or (not mentions and '@_user_' in raw.get('content', '')))
-                if is_bot or raw['message_type'] != 'text' or not incomplete:
+                incomplete = any(not m.get('open_id') for m in mentions) or (not mentions and '@_user_' in raw['content'])
+                if not group_text or not incomplete:
                     return
-                with self._images.verifying(raw) as early:
-                    mentions = await self._verify_mention(raw)
-                if not any(m['is_self'] for m in mentions):
-                    print(f"[feishu] group mention unverified id={raw['message_id'][:64]!r}")
-                    return
-
-            # 未通过 @ 校验的群消息不能占用去重记录。下载附件前先去重。
-            if self._is_duplicate(raw['message_id']):
+            # 群文字在核验 @ 后去重，附件仍在下载前去重。
+            if not group_text and self._is_duplicate(raw['message_id']):
                 return
+
             text, attachments = await self._parse_content(raw)
 
             expect_reply = None
@@ -691,9 +689,15 @@ class FeishuAdapter(ChannelAdapter):
                 mentions=mentions,
                 expect_reply=expect_reply,
             )
-            if not is_bot and msg.chat_type == 'group' and not self._images.bind(msg, raw, early):
-                return
-            if msg.text or msg.attachments or msg.prepare_context is not None:
+            if group_text:
+                with self._images.listen(raw, text) as request:
+                    if not mentioned:
+                        msg.mentions = await self._verify_mention(raw)
+                        if not any(m['is_self'] for m in msg.mentions):
+                            return
+                    if not self._is_duplicate(msg.message_id) and self._images.bind(msg, request):
+                        await self._on_message(msg)
+            elif text or attachments:
                 await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')
@@ -710,10 +714,13 @@ class FeishuAdapter(ChannelAdapter):
 
         if msg_type == 'sticker':
             return '[表情]', []
-
         if msg_type == 'image':
-            att = await self._download_image(message_id, content.get('image_key', ''))
-            return ('[图片]', [att]) if att else ('[图片]（下载失败，未获得图片内容）', [])
+            key = content.get('image_key', '')
+            att = await self._download(message_id, key, 'image', KIND_IMAGE,
+                                       name='image.jpg', fallback_ext='.jpg')
+            if att:
+                return '[图片]', [att]
+            return '[图片]（下载失败，未获得图片内容）', []
 
         if msg_type in ('file', 'media', 'audio'):
             key = content.get('file_key', '')
@@ -738,12 +745,12 @@ class FeishuAdapter(ChannelAdapter):
                     elif tag == 'a':
                         parts.append(f'{el.get("text", "")}({el.get("href", "")})')
                     elif tag == 'img':
-                        att = await self._download_image(message_id, el.get('image_key', ''))
+                        att = await self._download(message_id, el.get('image_key', ''),
+                                                   'image', KIND_IMAGE,
+                                                   name='image.jpg', fallback_ext='.jpg')
                         if att:
                             attachments.append(att)
-                            parts.append('[图片]')
-                        else:
-                            parts.append('[图片下载失败，未获得图片内容]')
+                        parts.append('[图片]' if att else '[图片下载失败，未获得图片内容]')
                     elif tag == 'media':
                         att = await self._download(message_id, el.get('file_key', ''),
                                                    'file', KIND_VIDEO,
@@ -759,42 +766,43 @@ class FeishuAdapter(ChannelAdapter):
         # 其它类型（分享、位置…）：给出可读占位，不静默丢弃
         return f'[{msg_type}]', []
 
-    async def _download_image(self, message_id: str, key: str, max_bytes: int | None = None) -> Attachment | None:
-        return await self._download(message_id, key, 'image', KIND_IMAGE, name='image.jpg',
-                                    fallback_ext='.jpg', max_bytes=max_bytes)
-
     async def _download(self, message_id: str, key: str, res_type: str,
                         kind: str, *, name: str = '', fallback_ext: str = '',
                         max_bytes: int | None = None) -> Attachment | None:
-        """同一渠道内的同一资源共用缓存；锁仅在有请求持有时存在。"""
+        """下载消息资源并落盘。res_type: 'image' 用于图片，'file' 用于文件/视频/语音。"""
         if not message_id or not key:
             return None
         from channel import store
 
-        identity = f'{self.channel_id}\0{res_type}\0{message_id}\0{key}'
-        resource_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
-        async with self._resource_locks.setdefault(resource_id, asyncio.Lock()):
-            path, cached = store.cached_attachment(self.channel_id, resource_id, kind, name, fallback_ext)
+        resource = f'{self.channel_id}\0{res_type}\0{message_id}\0{key}'
+        cache_key = hashlib.sha256(resource.encode()).hexdigest()[:32]
+        async with self._resource_locks.setdefault(cache_key, asyncio.Lock()):
+            cached = store.cached_attachment(self.channel_id, cache_key, kind, name, fallback_ext)
             if cached:
                 if max_bytes is not None and cached.size > max_bytes:
                     raise ValueError('图片超过本次读取大小限制')
                 return cached
-            try:
-                result = await self._request(
-                    'GET', f'/open-apis/im/v1/messages/{message_id}/resources/{key}',
-                    params={'type': res_type}, raw=True, max_bytes=max_bytes,
-                )
-            except ValueError:
-                raise
-            except Exception as e:
-                print(f'[feishu] resource download failed: {e}')
-                return None
-            if not isinstance(result, tuple) or not result[0] or not isinstance(result[0], (bytes, bytearray)):
+            result = await self._fetch_resource(message_id, key, res_type, max_bytes)
+            if not result:
                 return None
             payload, headers = result
             mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
-            return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
-                                    name=name, mime=mime, fallback_ext=fallback_ext, path=path)
+            return store.save_bytes(self.channel_id, payload, kind=kind, name=name, mime=mime,
+                                    fallback_ext=fallback_ext, cache_key=cache_key)
+
+    async def _fetch_resource(self, message_id, key, res_type, max_bytes):
+        try:
+            result = await self._request(
+                'GET', f'/open-apis/im/v1/messages/{message_id}/resources/{key}',
+                params={'type': res_type}, raw=True, max_bytes=max_bytes,
+            )
+        except ValueError:
+            raise
+        except Exception as e:
+            print(f'[feishu] resource download failed: {e}')
+            return None
+        if isinstance(result, tuple) and isinstance(result[0], (bytes, bytearray)) and result[0]:
+            return result
 
 
 def _chunks(text: str, size: int):
