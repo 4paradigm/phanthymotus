@@ -54,12 +54,11 @@ from utils.ros_lifecycle import dispose_node
 
 from plugins.image_input import BadInput, load_image_bytes
 from plugins.vop_3d import (
-    BASE_FRAME,
     DEFAULT_SYNC_TOLERANCE_MS,
     DEPTH_FORMAT,
     DepthDecodeError,
     MountBuffer,
-    TFBuffer,
+    check_depth_alignment,
     decode_depth_zlib,
     extract_mount_spec,
     localize_object_3d,
@@ -467,9 +466,6 @@ def _split_input_topics(args: dict, camera_info=None) -> tuple[str, str]:
     single = args.get("input_topic")
     if isinstance(single, str) and single and single not in topics:
         topics.insert(0, single)
-    explicit_depth = args.get("depth_topic")
-    if isinstance(explicit_depth, str) and explicit_depth and explicit_depth not in topics:
-        topics.append(explicit_depth)
     if not topics:
         return "", ""
 
@@ -490,9 +486,6 @@ def _split_input_topics(args: dict, camera_info=None) -> tuple[str, str]:
         else:
             unclassified.append(topic)
 
-    if explicit_depth and not depth_topic and explicit_depth in unclassified:
-        depth_topic = explicit_depth
-        unclassified.remove(explicit_depth)
     for topic in unclassified:
         if not rgb_topic:
             rgb_topic = topic
@@ -532,23 +525,20 @@ class _VOPNode(Node):
 
         self._rgb_camera_info = dict(rgb_camera_info or {})
         self._depth_camera_info = dict(depth_camera_info or {})
-        self._sync_tolerance_ns = int(max(1.0, float(sync_tolerance_ms)) * 1_000_000)
+        self._sync_tolerance_ns = int(DEFAULT_SYNC_TOLERANCE_MS * 1_000_000)
         self._depth_sub: Optional[object] = None
         self._mount_sub: Optional[object] = None
-        self._tf_sub: Optional[object] = None
-        self._tf_static_sub: Optional[object] = None
         self._depth_lock = threading.Lock()
-        self._depth_buffer: deque[tuple[int, bytes, str]] = deque(maxlen=10)
+        self._depth_buffer: deque[tuple[int, bytes]] = deque(maxlen=10)
         self._saw_unstamped_depth = False
+        self._decoded_depth_cache: Optional[tuple[int, int, np.ndarray]] = None
         self._mount_spec = (
             extract_mount_spec(self._rgb_camera_info, self._depth_camera_info)
             if self._depth_topic else {"kind": "none"}
         )
         self._mount_buffer = (
-            MountBuffer() if self._mount_spec.get("kind") == "mount_topic" else None
-        )
-        self._tf_buffer = (
-            TFBuffer() if self._mount_spec.get("kind") == "tf" else None
+            MountBuffer(expected=self._mount_spec.get("expected"))
+            if self._mount_spec.get("kind") == "mount_topic" else None
         )
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
@@ -636,27 +626,9 @@ class _VOPNode(Node):
             return self._status()
 
     def _start_mount_subscriptions(self) -> None:
-        kind = self._mount_spec.get("kind")
-        if kind == "mount_topic" and self._mount_sub is None:
+        if self._mount_spec.get("kind") == "mount_topic" and self._mount_sub is None:
             self._mount_sub = self.create_subscription(
                 String, self._mount_spec["topic"], self._mount_cb, _LOW_LAT_QOS
-            )
-        elif kind == "tf" and self._tf_sub is None and self._tf_buffer is not None:
-            try:
-                from tf2_msgs.msg import TFMessage
-            except ImportError:
-                return
-            static_qos = QoSProfile(
-                reliability=ReliabilityPolicy.RELIABLE,
-                history=HistoryPolicy.KEEP_LAST,
-                depth=10,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            )
-            self._tf_sub = self.create_subscription(
-                TFMessage, "/tf", self._tf_cb, _LOW_LAT_QOS
-            )
-            self._tf_static_sub = self.create_subscription(
-                TFMessage, "/tf_static", self._tf_static_cb, static_qos
             )
 
     def _depth_cb(self, msg: CompressedImage):
@@ -665,28 +637,31 @@ class _VOPNode(Node):
             with self._depth_lock:
                 self._saw_unstamped_depth = True
             return
-        frame_id = str(getattr(msg.header, "frame_id", "") or "").strip().lstrip("/")
         with self._depth_lock:
-            self._depth_buffer.append((stamp_ns, bytes(msg.data), frame_id))
+            self._depth_buffer.append((stamp_ns, bytes(msg.data)))
 
     def _mount_cb(self, msg: String):
         if self._mount_buffer is not None:
             self._mount_buffer.push_json(msg.data)
 
-    def _tf_cb(self, msg):
-        if self._tf_buffer is not None:
-            self._tf_buffer.push_tf_message(msg, is_static=False)
-
-    def _tf_static_cb(self, msg):
-        if self._tf_buffer is not None:
-            self._tf_buffer.push_tf_message(msg, is_static=True)
+    def _decode_depth_cached(self, depth_stamp_ns: int, payload: bytes) -> np.ndarray:
+        cached = self._decoded_depth_cache
+        if cached is not None and cached[0] == depth_stamp_ns and cached[1] == len(payload):
+            return cached[2]
+        depth_m = decode_depth_zlib(payload)
+        self._decoded_depth_cache = (depth_stamp_ns, len(payload), depth_m)
+        return depth_m
 
     def _resolve_3d_context(
         self, header
-    ) -> tuple[Optional[tuple[np.ndarray, int, tuple[float, float, float, float], np.ndarray, str]], Optional[str]]:
+    ) -> tuple[Optional[tuple[np.ndarray, int, tuple[float, float, float, float], np.ndarray, str, str, Optional[str]]], Optional[str]]:
         rgb_stamp_ns = stamp_to_ns(header)
         if rgb_stamp_ns is None:
             return None, "missing_timestamp"
+
+        align_err = check_depth_alignment(self._rgb_camera_info, self._depth_camera_info)
+        if align_err is not None:
+            return None, align_err
 
         with self._depth_lock:
             depth_samples = list(self._depth_buffer)
@@ -694,14 +669,14 @@ class _VOPNode(Node):
         if not depth_samples:
             return None, "missing_timestamp" if saw_unstamped else "missing_depth"
 
-        depth_stamp_ns, depth_payload, depth_frame_id = min(
+        depth_stamp_ns, depth_payload = min(
             depth_samples, key=lambda item: abs(item[0] - rgb_stamp_ns)
         )
         if abs(depth_stamp_ns - rgb_stamp_ns) > self._sync_tolerance_ns:
             return None, "depth_timestamp_mismatch"
 
         try:
-            depth_m = decode_depth_zlib(depth_payload)
+            depth_m = self._decode_depth_cached(depth_stamp_ns, depth_payload)
         except DepthDecodeError:
             return None, "invalid_depth_payload"
 
@@ -712,6 +687,8 @@ class _VOPNode(Node):
             return None, intr_err or "missing_intrinsics"
 
         kind = self._mount_spec.get("kind")
+        parent_frame = self._mount_spec.get("parent_frame") or "base_link"
+        frame_origin = self._mount_spec.get("frame_origin")
         if kind == "mount_topic" and self._mount_buffer is not None:
             mode = self._mount_spec.get("mode", "dynamic")
             mat, mount_err = self._mount_buffer.lookup(
@@ -726,22 +703,12 @@ class _VOPNode(Node):
             mount_tag = self._mount_spec.get("tag", "static")
         elif kind == "invalid_static":
             mat, mount_err, mount_tag = None, self._mount_spec.get("reason", "invalid_mount_matrix"), "static"
-        elif kind == "tf" and self._tf_buffer is not None:
-            cam_frame = (
-                self._mount_spec.get("camera_frame")
-                or depth_frame_id
-                or str(getattr(header, "frame_id", "") or "").strip().lstrip("/")
-            )
-            mat, mount_err = self._tf_buffer.lookup(
-                BASE_FRAME, cam_frame, depth_stamp_ns, tolerance_ns=self._sync_tolerance_ns
-            )
-            mount_tag = "tf"
         else:
             mat, mount_err, mount_tag = None, "missing_mount", "mount"
 
         if mount_err is not None or mat is None:
             return None, mount_err or "missing_mount"
-        return (depth_m, depth_stamp_ns, intrinsics, mat, mount_tag), None
+        return (depth_m, depth_stamp_ns, intrinsics, mat, mount_tag, parent_frame, frame_origin), None
 
     def _enrich_objects_3d(self, objects: list, boxes, mask_logits, rgb_shape: tuple[int, int], header) -> None:
         if not objects:
@@ -752,7 +719,7 @@ class _VOPNode(Node):
                 obj["pose_3d_status"] = err or "pose_3d_unavailable"
             return
 
-        depth_m, depth_stamp_ns, intrinsics, body_from_camera, mount_tag = ctx
+        depth_m, depth_stamp_ns, intrinsics, body_from_camera, mount_tag, parent_frame, frame_origin = ctx
         for idx, (obj, box) in enumerate(zip(objects, boxes)):
             logit = mask_logits[idx] if mask_logits is not None and idx < len(mask_logits) else None
             pose, status = localize_object_3d(
@@ -764,6 +731,8 @@ class _VOPNode(Node):
                 depth_stamp_ns,
                 mask_logit=logit,
                 mount_tag=mount_tag,
+                parent_frame=parent_frame,
+                frame_origin=frame_origin,
             )
             if pose is not None:
                 obj.update(pose)
@@ -959,9 +928,6 @@ class VideoObjectPerceptionPlugin:
         # declaration on is what makes it an angle. Guarded by `_nodes_lock`.
         self._upstream_camera: dict[str, dict] = {}
         self._upstream_depth_camera: dict[str, dict] = {}
-        self._sync_tolerance_ms = float(
-            plugin_cfg.get("sync_tolerance_ms", DEFAULT_SYNC_TOLERANCE_MS)
-        )
         # Guards _nodes and _instance_configs. Every dispatch() runs on its own
         # ThreadingHTTPServer thread, so an unguarded read-modify-write of
         # _nodes can leave a started node unreachable — see
@@ -1329,7 +1295,6 @@ class VideoObjectPerceptionPlugin:
             publish_color = (_color_level(icfg["publish_color"])
                              if "publish_color" in icfg else self._publish_color)
             publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
-            sync_tolerance_ms = float(icfg.get("sync_tolerance_ms", self._sync_tolerance_ms))
             rgb_cam = self._upstream_camera.get(node_key) or {}
             depth_cam = self._upstream_depth_camera.get(node_key) or {}
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
@@ -1340,8 +1305,7 @@ class VideoObjectPerceptionPlugin:
                             publish_overlay=publish_overlay,
                             depth_topic=depth_topic or None,
                             rgb_camera_info=rgb_cam,
-                            depth_camera_info=depth_cam,
-                            sync_tolerance_ms=sync_tolerance_ms)
+                            depth_camera_info=depth_cam)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()

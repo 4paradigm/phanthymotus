@@ -3,14 +3,14 @@
 plugins/vop_3d.py — Pure-NumPy 3D localization helpers for VOP.
 
 Decodes aligned `image/depth-zlib` maps (640x480 little-endian uint16 mm),
-validates `motus.camera/1` intrinsics (with `_rescale_K` when resolutions
-differ), resolves `base_link <- camera_optical_frame` transforms from dynamic
-`motus.camera_mount/1` topics, static `extrinsic` declarations, or ROS 2 `/tf`,
-and back-projects eroded segmentation masks into `base_link` coordinates.
+verifies RGB↔depth pixel alignment and `motus.camera/1` intrinsics (with
+`_rescale_K` when resolutions differ), resolves `body_from_camera` transforms
+from `motus.camera_mount/1` topics or static `extrinsic` declarations, and
+back-projects eroded segmentation masks into the robot base frame.
 
-Strictly fail-closed: any missing or stale input, invalid matrix, missing K,
-mismatched camera ID, or insufficient valid depth returns an explicit status
-reason and no 3D pose.
+Strictly fail-closed: any missing or stale input, unregistered depth, invalid
+matrix, missing K, mismatched camera ID / epoch / clock domain, or insufficient
+valid depth returns an explicit status reason and no 3D pose.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ DEPTH_BYTES = DEPTH_WIDTH * DEPTH_HEIGHT * 2
 DEPTH_FORMAT = "image/depth-zlib"
 
 MOUNT_SCHEMA = "motus.camera_mount/1"
-BASE_FRAME = "base_link"
+SUPPORTED_PARENT_FRAMES = ("base_link", "base_footprint")
 
 DEFAULT_SYNC_TOLERANCE_MS = 100.0
 MIN_DEPTH_M = 0.1
@@ -133,12 +133,45 @@ def matrix_from_translation_quat(translation, quat_xyzw) -> Optional[np.ndarray]
     return validate_rigid_matrix(mat)
 
 
-def _invert_rigid(mat: np.ndarray) -> np.ndarray:
-    inv = np.eye(4, dtype=np.float64)
-    rot_t = mat[:3, :3].T
-    inv[:3, :3] = rot_t
-    inv[:3, 3] = -(rot_t @ mat[:3, 3])
-    return inv
+def check_depth_alignment(rgb_cam: dict, depth_cam: dict) -> Optional[str]:
+    """Verify RGB↔depth pixel registration is explicitly declared; fail-closed otherwise."""
+    if not isinstance(depth_cam, dict) or not depth_cam:
+        return "depth_not_registered_to_color"
+
+    vendor = depth_cam.get("vendor") if isinstance(depth_cam.get("vendor"), dict) else {}
+
+    # Reject explicit non-registration or unverified flags first.
+    if vendor.get("aligned_to_rgb") is False or vendor.get("depth_aligned_to_rgb") is False:
+        return "depth_not_registered_to_color"
+    reg_to_color = vendor.get("registration_to_color")
+    if reg_to_color is not None and reg_to_color != "registered":
+        return "depth_not_registered_to_color"
+    if vendor.get("registration") == "unverified":
+        return "depth_not_registered_to_color"
+
+    # Reject non-zero pixel offset mappings (e.g. cropped/shifted RGB-to-depth)
+    # rather than silently applying a scale-only ratio.
+    mapping = vendor.get("rgb_pixel_mapping")
+    if mapping is not None:
+        if not isinstance(mapping, dict):
+            return "unsupported_rgb_pixel_mapping"
+        offset = mapping.get("offset")
+        if offset is not None:
+            try:
+                if any(abs(float(v)) > 1e-6 for v in offset):
+                    return "unsupported_rgb_pixel_mapping"
+            except (TypeError, ValueError):
+                return "unsupported_rgb_pixel_mapping"
+
+    # Require positive proof of pixel alignment to color.
+    pipeline = depth_cam.get("pipeline") or ()
+    is_visual_depth = any("visual_depth" in str(stage) for stage in pipeline)
+    if (vendor.get("aligned_to_rgb") is True
+            or vendor.get("depth_aligned_to_rgb") is True
+            or reg_to_color == "registered"
+            or is_visual_depth):
+        return None
+    return "depth_not_registered_to_color"
 
 
 def resolve_intrinsics(
@@ -191,29 +224,38 @@ def resolve_intrinsics(
     return (fx, fy, cx, cy), None
 
 
-def _parse_static_extrinsic(ext: dict) -> Optional[np.ndarray]:
-    """Parse a static extrinsic dict declaring `base_link <- camera`."""
-    if not isinstance(ext, dict):
-        return None
-    parent = ext.get("parent_frame")
-    if parent and parent != BASE_FRAME:
-        return None
-    direction = ext.get("transform_direction")
-    if direction and direction != "body_from_camera":
-        return None
-    unit = ext.get("length_unit")
-    if unit and unit != "m":
-        return None
-    if "matrix" in ext and ext["matrix"] is not None:
-        return validate_rigid_matrix(ext["matrix"])
-    if "translation" in ext and ("rotation_xyzw" in ext or "quaternion" in ext):
-        quat = ext.get("rotation_xyzw", ext.get("quaternion"))
-        return matrix_from_translation_quat(ext["translation"], quat)
+def _frame_origin(parent_frame: str, origin: Optional[str]) -> Optional[str]:
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    if parent_frame == "base_footprint":
+        return "ground_projected"
     return None
 
 
+def _parse_static_extrinsic(ext: dict) -> tuple[Optional[np.ndarray], str, Optional[str]]:
+    """Parse a static extrinsic dict declaring `body_from_camera`."""
+    if not isinstance(ext, dict):
+        return None, "", None
+    parent = ext.get("parent_frame") or "base_link"
+    if parent not in SUPPORTED_PARENT_FRAMES:
+        return None, "", None
+    direction = ext.get("transform_direction")
+    if direction and direction != "body_from_camera":
+        return None, "", None
+    unit = ext.get("length_unit")
+    if unit and unit != "m":
+        return None, "", None
+    mat = None
+    if "matrix" in ext and ext["matrix"] is not None:
+        mat = validate_rigid_matrix(ext["matrix"])
+    elif "translation" in ext and ("rotation_xyzw" in ext or "quaternion" in ext):
+        quat = ext.get("rotation_xyzw", ext.get("quaternion"))
+        mat = matrix_from_translation_quat(ext["translation"], quat)
+    return mat, parent, _frame_origin(parent, ext.get("origin"))
+
+
 def extract_mount_spec(rgb_cam: dict, depth_cam: dict) -> dict:
-    """Inspect camera_info declarations for dynamic mount, static extrinsic, or TF frame."""
+    """Inspect camera_info declarations for dynamic/static mount or static extrinsic."""
     cams = [c for c in (depth_cam, rgb_cam) if isinstance(c, dict) and c]
 
     # 1. Dynamic or static `motus.camera_mount/1` declaration.
@@ -222,18 +264,46 @@ def extract_mount_spec(rgb_cam: dict, depth_cam: dict) -> dict:
         mount = vendor.get("body_mount") or cam.get("body_mount")
         if not isinstance(mount, dict) or mount.get("schema") != MOUNT_SCHEMA:
             continue
-        if (mount.get("parent_frame") != BASE_FRAME
+        parent = mount.get("parent_frame")
+        if (parent not in SUPPORTED_PARENT_FRAMES
                 or mount.get("transform_direction") != "body_from_camera"
                 or mount.get("length_unit", "m") != "m"):
             continue
+        vendor_frame = vendor.get("frame_id") or cam.get("frame_id")
+        child_frame = mount.get("child_frame")
+        if vendor_frame and child_frame and child_frame != vendor_frame:
+            continue
+
+        origin = _frame_origin(parent, mount.get("origin"))
         topic = mount.get("topic")
         mode = mount.get("mode") or "dynamic"
         if isinstance(topic, str) and topic.startswith("/"):
-            return {"kind": "mount_topic", "topic": topic, "mode": mode, "spec": dict(mount)}
+            expected = {
+                "parent_frame": parent,
+                "child_frame": child_frame or vendor_frame or "",
+                "epoch": mount.get("epoch") or "",
+                "version": mount.get("version") or "",
+                "clock_id": vendor.get("clock_id") or "",
+                "mode": mode,
+            }
+            return {
+                "kind": "mount_topic",
+                "topic": topic,
+                "mode": mode,
+                "parent_frame": parent,
+                "frame_origin": origin,
+                "expected": expected,
+            }
         if mode == "static" and mount.get("matrix") is not None:
             mat = validate_rigid_matrix(mount["matrix"])
             if mat is not None:
-                return {"kind": "static_matrix", "matrix": mat, "tag": "static"}
+                return {
+                    "kind": "static_matrix",
+                    "matrix": mat,
+                    "tag": "static",
+                    "parent_frame": parent,
+                    "frame_origin": origin,
+                }
             return {"kind": "invalid_static", "reason": "invalid_mount_matrix"}
 
     # 2. Static `extrinsic` declaration.
@@ -241,26 +311,26 @@ def extract_mount_spec(rgb_cam: dict, depth_cam: dict) -> dict:
         vendor = cam.get("vendor") if isinstance(cam.get("vendor"), dict) else {}
         ext = cam.get("extrinsic") or vendor.get("extrinsic")
         if isinstance(ext, dict):
-            mat = _parse_static_extrinsic(ext)
+            mat, parent, origin = _parse_static_extrinsic(ext)
             if mat is not None:
-                return {"kind": "static_matrix", "matrix": mat, "tag": "static"}
+                return {
+                    "kind": "static_matrix",
+                    "matrix": mat,
+                    "tag": "static",
+                    "parent_frame": parent,
+                    "frame_origin": origin,
+                }
             return {"kind": "invalid_static", "reason": "invalid_mount_matrix"}
 
-    # 3. Optical frame ID for ROS 2 `/tf` / `/tf_static` fallback.
-    for cam in cams:
-        vendor = cam.get("vendor") if isinstance(cam.get("vendor"), dict) else {}
-        frame_id = vendor.get("frame_id") or cam.get("frame_id")
-        if isinstance(frame_id, str) and frame_id.strip():
-            return {"kind": "tf", "camera_frame": frame_id.strip().lstrip("/")}
-
-    return {"kind": "tf", "camera_frame": ""}
+    return {"kind": "none"}
 
 
 class MountBuffer:
-    """Thread-safe buffer of `motus.camera_mount/1` packets."""
+    """Thread-safe buffer of `motus.camera_mount/1` packets validated against expected provenance."""
 
-    def __init__(self, maxlen: int = 64):
+    def __init__(self, expected: Optional[dict] = None, maxlen: int = 64):
         self._lock = threading.Lock()
+        self._expected = dict(expected or {})
         self._samples: deque[tuple[int, str, Optional[np.ndarray], Optional[str]]] = deque(maxlen=maxlen)
 
     def push_json(self, raw_json: str) -> None:
@@ -270,11 +340,21 @@ class MountBuffer:
             return
         if not isinstance(packet, dict) or packet.get("schema") != MOUNT_SCHEMA:
             return
-        if (packet.get("parent_frame") != BASE_FRAME
+        if (packet.get("parent_frame") not in SUPPORTED_PARENT_FRAMES
                 or packet.get("transform_direction") != "body_from_camera"
                 or packet.get("length_unit", "m") != "m"):
             return
-        mode = packet.get("mode", "dynamic")
+
+        # Enforce provenance identity against the declared mount contract.
+        for key in ("parent_frame", "child_frame", "epoch", "version"):
+            exp_val = self._expected.get(key)
+            if exp_val and packet.get(key) != exp_val:
+                return
+        exp_clock = self._expected.get("clock_id")
+        if exp_clock and "clock_id" in packet and packet.get("clock_id") != exp_clock:
+            return
+
+        mode = packet.get("mode", self._expected.get("mode", "dynamic"))
         stamp_ns = packet.get("stamp_ns")
         if mode == "static":
             if stamp_ns is None:
@@ -283,6 +363,8 @@ class MountBuffer:
                 return
         else:
             if type(stamp_ns) is not int or stamp_ns <= 0:
+                return
+            if exp_clock and packet.get("clock_id") != exp_clock:
                 return
 
         status = str(packet.get("status") or "unavailable")
@@ -326,117 +408,6 @@ class MountBuffer:
         return mat, None
 
 
-class TFBuffer:
-    """Lightweight pure-Python `/tf` and `/tf_static` buffer for `base_link <- camera`."""
-
-    def __init__(self, per_edge_maxlen: int = 32):
-        self._lock = threading.Lock()
-        self._per_edge_maxlen = per_edge_maxlen
-        self._static: dict[tuple[str, str], np.ndarray] = {}
-        self._dynamic: dict[tuple[str, str], deque[tuple[int, np.ndarray]]] = {}
-
-    def push_tf_message(self, msg, *, is_static: bool = False) -> None:
-        transforms = getattr(msg, "transforms", None) or ()
-        for tf in transforms:
-            header = getattr(tf, "header", None)
-            parent = str(getattr(header, "frame_id", "") or "").strip().lstrip("/")
-            child = str(getattr(tf, "child_frame_id", "") or "").strip().lstrip("/")
-            if not parent or not child or parent == child:
-                continue
-            tr = getattr(tf, "transform", None)
-            if tr is None:
-                continue
-            t = getattr(tr, "translation", None)
-            r = getattr(tr, "rotation", None)
-            if t is None or r is None:
-                continue
-            mat = matrix_from_translation_quat(
-                (t.x, t.y, t.z), (r.x, r.y, r.z, r.w)
-            )
-            if mat is None:
-                continue
-            with self._lock:
-                if is_static:
-                    self._static[(parent, child)] = mat
-                else:
-                    stamp_ns = stamp_to_ns(header)
-                    if stamp_ns is None:
-                        continue
-                    buf = self._dynamic.get((parent, child))
-                    if buf is None:
-                        buf = deque(maxlen=self._per_edge_maxlen)
-                        self._dynamic[(parent, child)] = buf
-                    buf.append((stamp_ns, mat))
-
-    def lookup(
-        self,
-        parent_frame: str,
-        child_frame: str,
-        target_stamp_ns: int,
-        tolerance_ns: int = int(DEFAULT_SYNC_TOLERANCE_MS * 1_000_000),
-    ) -> tuple[Optional[np.ndarray], Optional[str]]:
-        parent = parent_frame.strip().lstrip("/")
-        child = child_frame.strip().lstrip("/")
-        if not parent or not child:
-            return None, "missing_mount"
-        if parent == child:
-            return np.eye(4, dtype=np.float64), None
-
-        with self._lock:
-            static_edges = dict(self._static)
-            dynamic_edges = {k: list(v) for k, v in self._dynamic.items()}
-
-        # Build adjacency list: frame -> [(neighbor, is_static, forward_key, invert)]
-        adj: dict[str, list[tuple[str, bool, tuple[str, str], bool]]] = {}
-        for (p, c) in static_edges:
-            adj.setdefault(p, []).append((c, True, (p, c), False))
-            adj.setdefault(c, []).append((p, True, (p, c), True))
-        for (p, c) in dynamic_edges:
-            adj.setdefault(p, []).append((c, False, (p, c), False))
-            adj.setdefault(c, []).append((p, False, (p, c), True))
-
-        # BFS from parent to child.
-        visited = {parent}
-        queue_bfs: deque[tuple[str, list[tuple[bool, tuple[str, str], bool]]]] = deque([(parent, [])])
-        path = None
-        while queue_bfs:
-            cur, steps = queue_bfs.popleft()
-            for nxt, is_static, key, invert in adj.get(cur, ()):
-                if nxt in visited:
-                    continue
-                new_steps = steps + [(is_static, key, invert)]
-                if nxt == child:
-                    path = new_steps
-                    break
-                visited.add(nxt)
-                queue_bfs.append((nxt, new_steps))
-            if path is not None:
-                break
-
-        if path is None:
-            return None, "missing_mount"
-
-        total = np.eye(4, dtype=np.float64)
-        for is_static, key, invert in path:
-            if is_static:
-                edge_mat = static_edges[key]
-            else:
-                samples = dynamic_edges.get(key) or []
-                if not samples:
-                    return None, "missing_mount"
-                best_ns, edge_mat = min(samples, key=lambda item: abs(item[0] - target_stamp_ns))
-                if abs(best_ns - target_stamp_ns) > tolerance_ns:
-                    return None, "mount_timestamp_mismatch"
-            if invert:
-                edge_mat = _invert_rigid(edge_mat)
-            total = total @ edge_mat
-
-        valid = validate_rigid_matrix(total)
-        if valid is None:
-            return None, "invalid_mount_matrix"
-        return valid, None
-
-
 def erode_mask_cross(mask: np.ndarray) -> np.ndarray:
     """1-pixel 4-connected binary erosion in pure NumPy to strip edge flying points."""
     if mask.ndim != 2 or mask.shape[0] < 3 or mask.shape[1] < 3:
@@ -463,11 +434,13 @@ def localize_object_3d(
     *,
     mask_logit: Optional[np.ndarray] = None,
     mount_tag: str = "mount",
+    parent_frame: str = "base_link",
+    frame_origin: Optional[str] = None,
     min_depth_m: float = MIN_DEPTH_M,
     max_depth_m: float = MAX_DEPTH_M,
     min_valid_pixels: int = MIN_VALID_DEPTH_PIXELS,
 ) -> tuple[Optional[dict], str]:
-    """Compute robust 3D position and bounding size in `base_link`, fail-closed."""
+    """Compute robust 3D position and bounding size in robot base frame, fail-closed."""
     rgb_h, rgb_w = int(rgb_shape[0]), int(rgb_shape[1])
     depth_h, depth_w = int(depth_m.shape[0]), int(depth_m.shape[1])
     if rgb_h <= 0 or rgb_w <= 0 or depth_h <= 0 or depth_w <= 0:
@@ -535,11 +508,15 @@ def localize_object_3d(
     if not (np.isfinite(center_base).all() and np.isfinite(size_base).all()):
         return None, "non_finite_pose"
 
-    return {
+    result = {
         "position_in_base_m": [round(float(val), 4) for val in center_base],
         "size_m": [round(float(max(0.0, val)), 4) for val in size_base],
         "frame": "base",
+        "parent_frame": parent_frame,
         "depth_stamp_ms": int(depth_stamp_ns // 1_000_000),
         "pose_3d_source": f"depth_{mask_tag}_{mount_tag}",
         "pose_3d_status": "ok",
-    }, "ok"
+    }
+    if frame_origin:
+        result["frame_origin"] = frame_origin
+    return result, "ok"

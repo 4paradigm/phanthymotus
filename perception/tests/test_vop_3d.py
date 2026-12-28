@@ -4,11 +4,14 @@ tests/test_vop_3d.py — Offline tests for VOP optional depth input & 3D localiz
 Covers:
   - 100% 2D fallback when no depth port is wired
   - Seg mask decoding (both TRT output orders) + depth + dynamic motus.camera_mount/1 accuracy
+  - Detection-only engine (no seg masks) bbox-interior fallback
   - RGB/Depth resolution mismatch with camera_info._rescale_K
-  - Static extrinsic and multi-hop /tf + /tf_static fallback
-  - Fail-closed guarantees (missing depth, timestamp mismatch, missing K,
-    camera_id mismatch, mount unavailable, mount timestamp mismatch, invalid
-    matrix, insufficient depth pixels, unstamped frame)
+  - Static extrinsic and base_footprint ground-projected mount support
+  - Fail-closed guarantees (unregistered depth, non-zero pixel offset, missing depth,
+    timestamp mismatch, missing K, camera_id mismatch, mount unavailable, mount
+    epoch/child_frame/clock_id/timestamp mismatch, invalid matrix, insufficient
+    depth pixels, unstamped frame)
+  - Cached depth decompression for repeated frames with same depth stamp
 """
 
 from __future__ import annotations
@@ -36,9 +39,9 @@ from plugins.vop_3d import (  # noqa: E402
     DEPTH_HEIGHT,
     DEPTH_WIDTH,
     MOUNT_SCHEMA,
-    TFBuffer,
     decode_depth_zlib,
     resolve_intrinsics,
+    validate_rigid_matrix,
 )
 
 
@@ -59,7 +62,7 @@ def _encode_depth_mm(depth_mm: np.ndarray) -> bytes:
 
 
 def _optical_to_base_matrix(tx: float = 0.1, ty: float = 0.0, tz: float = 1.2) -> np.ndarray:
-    """Standard camera optical frame (X right, Y down, Z forward) -> base_link (X fwd, Y left, Z up)."""
+    """Standard camera optical frame (X right, Y down, Z forward) -> base (X fwd, Y left, Z up)."""
     return np.array([
         [0.0,  0.0, 1.0, tx],
         [-1.0, 0.0, 0.0, ty],
@@ -117,6 +120,21 @@ class _FakeSegModel:
         return outputs, meta
 
 
+class _FakeDetOnlyModel:
+    """Mimics detection-only engine (e.g. ovdeim-m-768): (1, K, 6) with no mask prototypes."""
+
+    def __init__(self, rows):
+        self._det = np.array(list(rows), dtype=np.float32).reshape(1, -1, 6)
+
+    @property
+    def input_size(self):
+        return (640, 640)
+
+    def infer(self, frame):
+        h, w = frame.shape[:2]
+        return [self._det], LetterboxMeta(1.0, 0.0, 0.0, w, h)
+
+
 def _make_plugin(model, cfg=None):
     executor = _FakeExecutor()
     plugin = vop_plugin.VideoObjectPerceptionPlugin(cfg or {}, "testns", executor)
@@ -136,21 +154,36 @@ def _camera_info_pair(
     rgb_id="robot/head_cam",
     depth_id="robot/head_cam",
     mount_topic="/rig/head/body_mount",
+    parent_frame="base_link",
+    mount_origin=None,
+    epoch="ep1",
+    version="v1",
+    clock_id="cam_sys_clock",
     extrinsic=None,
     frame_id="cam_optical",
+    aligned_to_rgb=True,
+    depth_vendor_extra=None,
 ):
-    rgb_vendor = {"frame_id": frame_id}
-    depth_vendor = {"frame_id": frame_id}
+    rgb_vendor = {"frame_id": frame_id, "clock_id": clock_id}
+    depth_vendor = {"frame_id": frame_id, "clock_id": clock_id}
+    if aligned_to_rgb is not None:
+        depth_vendor["aligned_to_rgb"] = aligned_to_rgb
+    if depth_vendor_extra:
+        depth_vendor.update(depth_vendor_extra)
     if mount_topic:
         mount_decl = {
             "schema": MOUNT_SCHEMA,
             "topic": mount_topic,
-            "parent_frame": "base_link",
+            "parent_frame": parent_frame,
             "child_frame": frame_id,
             "mode": "dynamic",
             "length_unit": "m",
             "transform_direction": "body_from_camera",
+            "epoch": epoch,
+            "version": version,
         }
+        if mount_origin is not None:
+            mount_decl["origin"] = mount_origin
         rgb_vendor["body_mount"] = mount_decl
         depth_vendor["body_mount"] = mount_decl
 
@@ -179,15 +212,29 @@ def _camera_info_pair(
     return {rgb_topic: rgb_entry, depth_topic: depth_entry}
 
 
-def _mount_msg(stamp_ns: int, matrix, *, status: str = "available", reason=None):
+def _mount_msg(
+    stamp_ns: int,
+    matrix,
+    *,
+    status: str = "available",
+    reason=None,
+    parent_frame: str = "base_link",
+    child_frame: str = "cam_optical",
+    epoch: str = "ep1",
+    version: str = "v1",
+    clock_id: str = "cam_sys_clock",
+):
     msg = _FakeString()
     msg.data = json.dumps({
         "schema": MOUNT_SCHEMA,
-        "parent_frame": "base_link",
-        "child_frame": "cam_optical",
+        "parent_frame": parent_frame,
+        "child_frame": child_frame,
         "mode": "dynamic",
         "length_unit": "m",
         "transform_direction": "body_from_camera",
+        "epoch": epoch,
+        "version": version,
+        "clock_id": clock_id,
         "stamp_ns": stamp_ns,
         "status": status,
         "reason": reason,
@@ -226,7 +273,6 @@ def test_start_routes_reversed_input_topics_by_camera_info_format():
     model = _FakeSegModel(rows=[], mask_boxes_norm=[])
     plugin, executor = _make_plugin(model)
     cam_info = _camera_info_pair(rgb_topic="/a/stream0", depth_topic="/a/stream1")
-    # Pass depth FIRST in input_topics to verify classification uses format, never topic name.
     plugin.dispatch("vop", {
         "action": "start",
         "input_topics": ["/a/stream1", "/a/stream0"],
@@ -248,15 +294,6 @@ def test_start_routes_reversed_input_topics_by_camera_info_format():
 @pytest.mark.parametrize("reverse_outputs", [False, True])
 def test_seg_mask_depth_dynamic_mount_backprojection_accuracy(reverse_outputs):
     """Verify 3D center, size_m, erosion of edge flying points, and TRT output ordering."""
-    # Object occupies pixels u in [260, 380), v in [180, 300) at depth Z = 1.0 m.
-    # With K: fx=fy=600, cx=320, cy=240:
-    #   u in [260, 380) -> x_cam in [-0.10, +0.10] m, median ~ 0.0 m
-    #   v in [180, 300) -> y_cam in [-0.10, +0.10] m, median ~ 0.0 m
-    #   Z = 1.0 m
-    # With optical->base (tx=0.1, ty=0.0, tz=1.2):
-    #   base_x = Z + 0.1 = 1.1 m
-    #   base_y = -x_cam + 0.0 = 0.0 m
-    #   base_z = -y_cam + 1.2 = 1.2 m
     model = _FakeSegModel(
         rows=[[260.0, 180.0, 380.0, 300.0, 0.92, 0]],
         mask_boxes_norm=[(260 / 640, 180 / 480, 380 / 640, 300 / 480)],
@@ -271,8 +308,8 @@ def test_seg_mask_depth_dynamic_mount_backprojection_accuracy(reverse_outputs):
     })
     node = executor.nodes[0]
 
-    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 5000, dtype=np.uint16)  # 5m background
-    depth_mm[180:300, 260:380] = 1000  # 1.0m object
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 5000, dtype=np.uint16)
+    depth_mm[180:300, 260:380] = 1000
     # Inject edge flying points right on the 1-px mask border to verify erosion strips them.
     depth_mm[180, 260:380] = 4500
     depth_mm[299, 260:380] = 4500
@@ -290,22 +327,60 @@ def test_seg_mask_depth_dynamic_mount_backprojection_accuracy(reverse_outputs):
 
     assert obj["pose_3d_status"] == "ok"
     assert obj["frame"] == "base"
+    assert obj["parent_frame"] == "base_link"
     assert obj["pose_3d_source"] == "depth_mask_mount"
     assert obj["depth_stamp_ms"] == (t0 + 15_000_000) // 1_000_000
     assert np.allclose(obj["position_in_base_m"], [1.1, 0.0, 1.2], atol=0.01)
-    # 120 px at 1m with f=600 -> 0.20 m width & height (5th-95th percentile ~ 0.18 m).
     dx, dy, dz = obj["size_m"]
     assert dx < 0.02
     assert 0.14 <= dy <= 0.21
     assert 0.14 <= dz <= 0.21
 
 
+def test_detection_only_model_uses_bbox_interior_fallback():
+    """Detection-only engines (no mask prototypes) fall back to eroded bbox interior."""
+    model = _FakeDetOnlyModel(rows=[[260.0, 180.0, 380.0, 300.0, 0.9, 1]])
+    plugin, executor = _make_plugin(model)
+    plugin.dispatch("vop", {
+        "action": "start",
+        "input_topics": ["/rig/head/rgb", "/rig/head/depth"],
+        "camera_info": _camera_info_pair(),
+    })
+    node = executor.nodes[0]
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    node._mount_cb(_mount_msg(t0, _optical_to_base_matrix(0.1, 0.0, 1.2)))
+    node._depth_cb(_stamped_image(_encode_depth_mm(depth_mm), t0, fmt=DEPTH_FORMAT))
+    node._image_cb(_stamped_image(frame_bytes(640, 480), t0))
+
+    pub = node.publishers[0]
+    assert _wait_until(lambda: bool(pub.messages))
+    obj = json.loads(pub.messages[0])["objects"][0]
+    assert obj["pose_3d_status"] == "ok"
+    assert obj["pose_3d_source"] == "depth_bbox_mount"
+    assert np.allclose(obj["position_in_base_m"], [1.1, 0.0, 1.2], atol=0.01)
+
+
+def test_base_footprint_mount_is_accepted_with_ground_projected_origin():
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    obj = _run_one_frame(
+        _camera_info_pair(parent_frame="base_footprint"),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix(0.1, 0.0, 1.4), parent_frame="base_footprint"),
+        rgb_stamp_ns=t0,
+    )
+    assert obj["pose_3d_status"] == "ok"
+    assert obj["parent_frame"] == "base_footprint"
+    assert obj["frame_origin"] == "ground_projected"
+    assert np.allclose(obj["position_in_base_m"], [1.1, 0.0, 1.4], atol=0.01)
+
+
 # ── RGB / Depth resolution mismatch (_rescale_K) ─────────────────────────────
 
 def test_resolution_mismatch_rescales_intrinsics_and_maps_bbox():
     """RGB is 1280x720 with K at 1280x720; depth is 640x480. K must be rescaled."""
-    # Declare K ONLY on RGB at 1280x720: fx=1200, fy=900, cx=640, cy=360.
-    # Rescaled to 640x480: fx=600, fy=600, cx=320, cy=240.
     rgb_K = (1200.0, 0.0, 640.0, 0.0, 900.0, 360.0, 0.0, 0.0, 1.0)
     cam_info = _camera_info_pair(
         rgb_size=(1280, 720),
@@ -319,14 +394,12 @@ def test_resolution_mismatch_rescales_intrinsics_and_maps_bbox():
             "matrix": _optical_to_base_matrix(0.2, -0.1, 1.0).tolist(),
         },
     )
-    # Verify resolve_intrinsics directly.
     intr, err = resolve_intrinsics(
         cam_info["/rig/head/rgb"], cam_info["/rig/head/depth"], (480, 640)
     )
     assert err is None
     assert np.allclose(intr, (600.0, 600.0, 320.0, 240.0), atol=1e-6)
 
-    # Box in 1280x720: [520, 270, 760, 450] -> in 640x480: [260, 180, 380, 300].
     model = _FakeSegModel(
         rows=[[520.0, 270.0, 760.0, 450.0, 0.9, 1]],
         mask_boxes_norm=[(520 / 1280, 270 / 720, 760 / 1280, 450 / 720)],
@@ -340,7 +413,7 @@ def test_resolution_mismatch_rescales_intrinsics_and_maps_bbox():
     node = executor.nodes[0]
 
     depth_mm = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype=np.uint16)
-    depth_mm[180:300, 260:380] = 1500  # 1.5 m
+    depth_mm[180:300, 260:380] = 1500
     t0 = 20_000_000_000
     node._depth_cb(_stamped_image(_encode_depth_mm(depth_mm), t0, fmt=DEPTH_FORMAT))
     node._image_cb(_stamped_image(frame_bytes(1280, 720), t0))
@@ -350,44 +423,7 @@ def test_resolution_mismatch_rescales_intrinsics_and_maps_bbox():
     obj = json.loads(pub.messages[0])["objects"][0]
     assert obj["pose_3d_status"] == "ok"
     assert obj["pose_3d_source"] == "depth_mask_static"
-    # Z=1.5, x_cam=0, y_cam=0 -> base = [1.5+0.2, 0-0.1, 0+1.0] = [1.7, -0.1, 1.0]
     assert np.allclose(obj["position_in_base_m"], [1.7, -0.1, 1.0], atol=0.01)
-
-
-# ── TF fallback ──────────────────────────────────────────────────────────────
-
-def test_tf_buffer_resolves_multihop_static_and_dynamic_chain():
-    buf = TFBuffer()
-
-    def _tf(parent, child, trans, quat, stamp_ns=0):
-        return types.SimpleNamespace(
-            header=types.SimpleNamespace(frame_id=parent, stamp=_stamp(stamp_ns)),
-            child_frame_id=child,
-            transform=types.SimpleNamespace(
-                translation=types.SimpleNamespace(x=trans[0], y=trans[1], z=trans[2]),
-                rotation=types.SimpleNamespace(x=quat[0], y=quat[1], z=quat[2], w=quat[3]),
-            ),
-        )
-
-    # Static: base_link -> head_link (+0.1, 0, +1.0)
-    buf.push_tf_message(
-        types.SimpleNamespace(transforms=[_tf("base_link", "head_link", (0.1, 0.0, 1.0), (0, 0, 0, 1))]),
-        is_static=True,
-    )
-    # Dynamic: head_link -> cam_optical (+0.0, 0.0, +0.2) at t=5s
-    t0 = 5_000_000_000
-    buf.push_tf_message(
-        types.SimpleNamespace(transforms=[_tf("head_link", "cam_optical", (0.0, 0.0, 0.2), (0, 0, 0, 1), t0)]),
-        is_static=False,
-    )
-    mat, err = buf.lookup("base_link", "cam_optical", t0 + 20_000_000)
-    assert err is None
-    assert np.allclose(mat[:3, 3], [0.1, 0.0, 1.2], atol=1e-6)
-
-    # Stale timestamp fails closed.
-    mat2, err2 = buf.lookup("base_link", "cam_optical", t0 + 500_000_000)
-    assert mat2 is None
-    assert err2 == "mount_timestamp_mismatch"
 
 
 # ── strict fail-closed scenarios ─────────────────────────────────────────────
@@ -417,6 +453,66 @@ def _run_one_frame(cam_info, *, depth_mm=None, depth_stamp_ns=None, mount_packet
     return json.loads(pub.messages[0])["objects"][0]
 
 
+@pytest.mark.parametrize("aligned_to_rgb,extra", [
+    (False, None),
+    (None, None),
+    (None, {"registration_to_color": "unknown"}),
+    (True, {"registration": "unverified"}),
+])
+def test_fail_closed_unregistered_depth(aligned_to_rgb, extra):
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    obj = _run_one_frame(
+        _camera_info_pair(aligned_to_rgb=aligned_to_rgb, depth_vendor_extra=extra),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix()),
+        rgb_stamp_ns=t0,
+    )
+    assert "position_in_base_m" not in obj
+    assert obj["pose_3d_status"] == "depth_not_registered_to_color"
+
+
+def test_fail_closed_nonzero_rgb_pixel_mapping_offset():
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    obj = _run_one_frame(
+        _camera_info_pair(
+            depth_vendor_extra={"rgb_pixel_mapping": {"scale": [1.0, 4.0 / 3.0], "offset": [0.0, 1.0 / 6.0]}}
+        ),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix()),
+        rgb_stamp_ns=t0,
+    )
+    assert "position_in_base_m" not in obj
+    assert obj["pose_3d_status"] == "unsupported_rgb_pixel_mapping"
+
+
+def test_fail_closed_mount_epoch_or_clock_mismatch():
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    obj = _run_one_frame(
+        _camera_info_pair(epoch="ep1", clock_id="cam_sys_clock"),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix(), epoch="ep_other"),
+        rgb_stamp_ns=t0,
+    )
+    assert "position_in_base_m" not in obj
+    assert obj["pose_3d_status"] == "missing_mount"
+
+    obj2 = _run_one_frame(
+        _camera_info_pair(epoch="ep1", clock_id="cam_sys_clock"),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix(), clock_id="other_clock"),
+        rgb_stamp_ns=t0,
+    )
+    assert "position_in_base_m" not in obj2
+    assert obj2["pose_3d_status"] == "missing_mount"
+
+
 def test_fail_closed_missing_depth():
     obj = _run_one_frame(_camera_info_pair())
     assert obj["name"] == "cup"
@@ -430,7 +526,7 @@ def test_fail_closed_depth_timestamp_mismatch():
     obj = _run_one_frame(
         _camera_info_pair(),
         depth_mm=depth_mm,
-        depth_stamp_ns=t0 + 250_000_000,  # 250 ms > 100 ms tolerance
+        depth_stamp_ns=t0 + 250_000_000,
         mount_packet=_mount_msg(t0, _optical_to_base_matrix()),
         rgb_stamp_ns=t0,
     )
@@ -495,8 +591,6 @@ def test_fail_closed_mount_timestamp_mismatch():
 
 
 def test_fail_closed_non_finite_mount_matrix():
-    from plugins.vop_3d import validate_rigid_matrix
-
     bad = _optical_to_base_matrix()
     bad[0, 3] = float("nan")
     assert validate_rigid_matrix(bad) is None
@@ -516,8 +610,8 @@ def test_fail_closed_non_finite_mount_matrix():
 
 
 def test_fail_closed_insufficient_valid_depth_pixels():
-    depth_mm = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype=np.uint16)  # all invalid (0)
-    depth_mm[240:242, 320:322] = 1000  # only 4 pixels (< 15)
+    depth_mm = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype=np.uint16)
+    depth_mm[240:242, 320:322] = 1000
     t0 = 10_000_000_000
     obj = _run_one_frame(
         _camera_info_pair(),
@@ -553,8 +647,6 @@ def test_decode_depth_zlib_rejects_bad_payload():
 
 def test_decode_detections_with_masks_letterbox_crop():
     """Verify letterbox padding is cropped out of mask prototypes accurately."""
-    # Original 640x480 fitted into 640x640 -> scale=1.0, pad_x=0, pad_y=80.
-    # In 160x160 proto space, pad_y maps to 20..140 (height 120).
     meta = LetterboxMeta(1.0, 0.0, 80.0, 640, 480)
     protos = np.zeros((1, 4, 160, 160), dtype=np.float32)
     protos[0, 0, 20:140, :] = 1.0

@@ -3439,6 +3439,31 @@ drawn on it, on `{output}/overlay_img` (`sensor_msgs/CompressedImage`, JPEG,
 carrying the source frame's header). It costs a draw and a JPEG encode per
 frame.
 
+#### Optional depth input & 3D localization (`image/depth-zlib`)
+
+VOP exposes an optional second `topic_in` port (`image/depth-zlib`, 640×480
+little-endian `uint16` millimetres). When unwired, VOP runs the 2D path with
+zero extra subscriptions or payload bytes. Saved VOP cards on an existing canvas
+keep their older `topicIn` list and must be removed and re-added to expose the
+second port.
+
+When depth is wired, VOP requires explicit RGB↔depth pixel-alignment proof in
+`camera_info` (`vendor.aligned_to_rgb: true`, `vendor.depth_aligned_to_rgb: true`,
+`vendor.registration_to_color: "registered"`, or a `visual_depth` pipeline) with
+no non-zero `rgb_pixel_mapping.offset`, matching camera IDs, valid intrinsics `K`
+(rescaled via `camera_info._rescale_K` if RGB and depth resolutions differ), and
+a `motus.camera_mount/1` topic or static `extrinsic` declaring `body_from_camera`
+into `base_link` or `base_footprint`. RGB, depth, and dynamic mount stamps must
+agree within 100 ms. On success each object gains `position_in_base_m`, `size_m`,
+`frame: "base"`, `parent_frame`, optional `frame_origin`, `depth_stamp_ms`,
+`pose_3d_source`, and `pose_3d_status: "ok"`. Any unmet precondition fails closed:
+2D fields are still published, `position_in_base_m` is omitted, and
+`pose_3d_status` reports the reason (`missing_depth`, `missing_timestamp`,
+`depth_not_registered_to_color`, `unsupported_rgb_pixel_mapping`,
+`depth_timestamp_mismatch`, `missing_intrinsics`, `camera_id_mismatch`,
+`missing_mount`, `mount_unavailable`, `mount_timestamp_mismatch`,
+`invalid_mount_matrix`, `insufficient_depth_pixels`).
+
 Defaults give 118 B per object, against 329 B for everything.
 
 **Why trimming the stream is worth anything at all.** agent-core's topic
