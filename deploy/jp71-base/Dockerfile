@@ -31,6 +31,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_INDEX_URL=${PYPI_MIRROR}
 
 # ── APT mirror (Noble uses deb822 sources; ports.ubuntu.com is arm64) ───────
+# build-essential / cmake / python3-dev are required by `colcon build
+# --packages-select audio_msgs` in both downstream Dockerfiles
+# (perception/Dockerfile.jp71, actucore/Dockerfile.jp71), matching
+# deploy/driveos-base/Dockerfile.
 RUN if [ -n "${APT_MIRROR}" ]; then \
         sed -i "s|http://ports.ubuntu.com|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources; \
     fi && \

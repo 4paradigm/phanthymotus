@@ -169,6 +169,16 @@ def test_shared_thor_tooling_is_consolidated_without_per_line_duplicates():
         assert not (line_dir / "tools").exists(), line_dir
         assert not (line_dir / "merge_config.py").exists(), line_dir
         assert not (line_dir / "share_onnxruntime.py").exists(), line_dir
+    for doc in (
+        PERCEPTION / "deploy" / "driveos" / "README.md",
+        JP71 / "README.md",
+        *(REPO_ROOT / "deploy" / "driveos-builder").glob("*"),
+        *(REPO_ROOT / "deploy" / "jp71-builder").glob("*"),
+    ):
+        if doc.is_file():
+            text = doc.read_text()
+            assert "deploy/driveos/tools" not in text, doc
+            assert "deploy/jp71/tools" not in text, doc
 
 
 def test_share_onnxruntime_links_matching_files_and_rejects_version_mismatch(tmp_path):

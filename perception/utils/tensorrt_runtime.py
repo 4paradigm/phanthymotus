@@ -68,7 +68,6 @@ _FAMILY_ALIASES = {
     "511": "jp511", "jp511": "jp511", "jp5": "jp511",
     "61": "jp61", "jp61": "jp61", "jp6": "jp61",
     "71": "jp71", "jp71": "jp71", "jp7.1": "jp71", "jetson-jp7.1": "jp71",
-    "72": "jp72", "jp72": "jp72", "jp7.2": "jp72", "jetson-jp7.2": "jp72",
     "dos70": "dos70", "driveos7": "dos70", "driveos-7": "dos70",
 }
 
@@ -86,10 +85,10 @@ _DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
 # which do not load on Thor (sm_110) or a different TensorRT minor. Same
 # runtime host signal as agent-core/src/hostarch.py: a 6.8.x-tegra kernel,
 # split by NVIDIA GPU driver major (<= 580 or unreadable → jp71 / CUDA 13.0;
-# > 580 → jp72 / CUDA 13.2) so a JP7.2 host never silently downloads jp71 plans.
-# Read at runtime from the host, never from an image ENV or build argument.
+# > 580 → JetPack 7.2 / CUDA 13.2, refused explicitly until jp72 bundles exist
+# so it never silently loads incompatible jp71 plans). Read at runtime from the
+# host, never from an image ENV or build argument.
 _JP71_FAMILY = "jp71"
-_JP72_FAMILY = "jp72"
 _JP7_KERNEL_RE = re.compile(r"\b6\.8\.\d+\S*-tegra\b")
 _JP71_MAX_DRIVER = 580
 _NVIDIA_DRIVER_VERSION = "/sys/module/nvidia/version"
@@ -139,7 +138,7 @@ def tensorrt_version() -> str:
 
 
 def tensorrt_family(version: str | None = None) -> str:
-    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"jp72"/"dos70").
+    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"dos70").
 
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
@@ -158,12 +157,17 @@ def tensorrt_family(version: str | None = None) -> str:
         raise TensorRTError(f"Unsupported TensorRT version: {text or 'unknown'}") from error
     newest_major = max(_TRT_FAMILIES)
     if major > newest_major:
-        newest = (
-            _DRIVEOS_FAMILY if on_driveos()
-            else _JP71_FAMILY if on_jp71()
-            else _JP72_FAMILY if on_jp7()
-            else _TRT_FAMILIES[newest_major]
-        )
+        if on_driveos():
+            newest = _DRIVEOS_FAMILY
+        elif on_jp71():
+            newest = _JP71_FAMILY
+        elif on_jp7():
+            raise TensorRTError(
+                f"JetPack 7.2 (NVIDIA driver > {_JP71_MAX_DRIVER}, TensorRT {text}) "
+                f"has no TensorRT engine bundle yet; refusing to load jp71 plans."
+            )
+        else:
+            newest = _TRT_FAMILIES[newest_major]
         log.warning(
             "[tensorrt] TensorRT %s is newer than any engine family we ship; "
             "using '%s' engines, which were built for TensorRT %d. Plans are not "
@@ -180,7 +184,10 @@ def tensorrt_family(version: str | None = None) -> str:
         if on_jp71():
             return _JP71_FAMILY
         if on_jp7():
-            return _JP72_FAMILY
+            raise TensorRTError(
+                f"JetPack 7.2 (NVIDIA driver > {_JP71_MAX_DRIVER}, TensorRT {text}) "
+                f"has no TensorRT engine bundle yet; refusing to load jp71 plans."
+            )
     return family
 
 
@@ -260,6 +267,9 @@ _TRT_SUPPRESSED = (
 # lock + async logger).
 _TRT_INIT_LOCK = threading.Lock()
 _TRT_LOGGERS_BY_MODULE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Soft cap + best-effort drop counter (kept lock-free so ILogger.log() never
+# blocks or releases the GIL; minor overshoot/under-count only affects the
+# warning count).
 _TRT_LOG_MAX_QUEUED = 4096
 _TRT_LOG_QUEUE: queue.SimpleQueue[tuple[int, str]] = queue.SimpleQueue()
 _TRT_LOG_DROPPED = 0
@@ -271,7 +281,6 @@ def _ensure_trt_log_drain() -> None:
     pid = os.getpid()
     if _TRT_LOG_DRAIN_PID == pid:
         return
-    _TRT_LOG_DRAIN_PID = pid
 
     def _drain() -> None:
         global _TRT_LOG_DROPPED
@@ -282,7 +291,7 @@ def _ensure_trt_log_drain() -> None:
                 _TRT_LOG_DROPPED -= dropped
                 try:
                     log.warning(
-                        "[TRT] dropped %d log message(s) (queue full at %d)",
+                        "[TRT] dropped ~%d log message(s) (queue full at %d)",
                         dropped,
                         _TRT_LOG_MAX_QUEUED,
                     )
@@ -294,6 +303,7 @@ def _ensure_trt_log_drain() -> None:
                 pass
 
     threading.Thread(target=_drain, name="trt-log-drain", daemon=True).start()
+    _TRT_LOG_DRAIN_PID = pid
 
 
 def _make_logger(trt):

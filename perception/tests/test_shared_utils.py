@@ -78,8 +78,6 @@ def test_tensorrt_family_is_quiet_for_a_known_major(version, caplog):
     # JetPack 7.1 (L4T R38.x, Jetson Thor): 6.8.x-tegra + driver <= 580 (or unreadable) → jp71.
     ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 580, "10.14.1", "jp71"),
     ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", None, "10.13.1", "jp71"),
-    # JetPack 7.2 (L4T R39.x, CUDA 13.2): driver > 580 must resolve to jp72, never jp71.
-    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", 595, "10.14.1", "jp72"),
     ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", 540, "10.3.0", "jp61"),
     ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", 540, "8.5.2.2", "jp511"),
     # A TensorRT 8 runtime is never DRIVE OS 7's or JetPack 7's, whatever the kernel says
@@ -93,18 +91,22 @@ def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, driver_
     assert trt_rt.tensorrt_family(version) == family
 
 
-@pytest.mark.parametrize("driver_major, expected_family", [
-    (580, "jp71"),
-    (None, "jp71"),
-    (595, "jp72"),
-])
-def test_tensorrt_family_newer_major_on_jp7_warns_and_picks_minor_family(
-    monkeypatch, caplog, driver_major, expected_family
-):
+@pytest.mark.parametrize("version", ["10.14.1", "11.0.0"])
+def test_tensorrt_family_rejects_jp72_instead_of_loading_jp71(monkeypatch, version):
+    """JetPack 7.2 (driver > 580) has no engine bundle yet and must fail closed
+    rather than silently loading incompatible jp71 TRT 10.13 plans."""
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-1021-tegra (builder)")
+    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: 595)
+    with pytest.raises(trt_rt.TensorRTError, match="JetPack 7.2"):
+        trt_rt.tensorrt_family(version)
+
+
+@pytest.mark.parametrize("driver_major", [580, None])
+def test_tensorrt_family_newer_major_on_jp71_warns_and_picks_jp71(monkeypatch, caplog, driver_major):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-rt-tegra (root@builder)")
     monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
     with caplog.at_level("WARNING"):
-        assert trt_rt.tensorrt_family("11.0.0") == expected_family
+        assert trt_rt.tensorrt_family("11.0.0") == "jp71"
     assert any("not portable across majors" in r.getMessage() for r in caplog.records)
 
 
@@ -130,9 +132,6 @@ def test_normalize_family_aliases():
     assert trt_rt.normalize_family("JP71") == "jp71"
     assert trt_rt.normalize_family("jp7.1") == "jp71"
     assert trt_rt.normalize_family("jetson-jp7.1") == "jp71"
-    assert trt_rt.normalize_family("72") == "jp72"
-    assert trt_rt.normalize_family("jp7.2") == "jp72"
-    assert trt_rt.normalize_family("jetson-jp7.2") == "jp72"
     assert trt_rt.normalize_family("driveos-7") == "dos70"
     assert trt_rt.normalize_family("bogus") is None
     assert trt_rt.normalize_family(None) is None

@@ -80,6 +80,11 @@ Recommended team COS paths (matching `jp511`, `jp61` and `dos70` conventions):
 - `public/sherpa-onnx/jp71/sherpa_onnx-1.13.6+cuda-cp312-cp312-linux_aarch64.whl`
 - `public/whisper-turbo/jp71-v1.8.3-<YYYYMMDD>/jp71/{bin,lib}/...` (optional)
 
+> **Patched ORT note:** the pinned COS `onnxruntime_gpu-1.23.2` wheel carries
+> `deploy/jp71-builder/patches/ort-pad-fusion-null-shape.patch` (fixes a SIGSEGV in
+> FP16 `Pad -> Cast -> Conv` fusion). Before re-pinning to an upstream 1.23.3+ wheel,
+> confirm whether that null-shape fix has landed upstream.
+
 ## Step 3: Build Perception & ActuCore Images
 
 ```bash

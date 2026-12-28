@@ -73,9 +73,9 @@ def verify_bundle(root: Path, *, family: str | None = None) -> None:
     manifest = json.loads((engine_dir / "manifest.json").read_text())
     if (
         manifest.get("target") != target
-        or not str(manifest.get("trtexec_version", "")).startswith("10.")
+        or not str(manifest.get("trtexec_version", "")).startswith("10.13.")
     ):
-        raise ValueError(f"VITS2 engines must target {target!r} with TensorRT 10.x")
+        raise ValueError(f"VITS2 engines must target {target!r} with TensorRT 10.13")
     for name in MODEL_NAMES:
         path = engine_dir / f"{name}.plan"
         entry = manifest["engines"][name]
