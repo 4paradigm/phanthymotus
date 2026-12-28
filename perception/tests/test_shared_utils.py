@@ -993,8 +993,8 @@ def test_tensorrt_shared_logger_reuses_instance_and_filters_asynchronously(monke
     module.Logger.INFO = 3
     module.Logger.VERBOSE = 4
 
-    l1 = trt_rt._shared_logger(module)
-    l2 = trt_rt._shared_logger(module)
+    l1 = trt_rt.shared_trt_logger(module)
+    l2 = trt_rt.shared_trt_logger(module)
     assert l1 is l2
 
     with caplog.at_level("WARNING", logger=trt_rt.log.name):
@@ -1070,17 +1070,17 @@ def test_tensorrt_log_drain_restarts_after_fork_pid_change(monkeypatch):
     monkeypatch.setattr(trt_rt.threading, "Thread", _FakeThread)
     monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", None)
     monkeypatch.setattr(trt_rt.os, "getpid", lambda: 1001)
-    logger_parent = trt_rt._shared_logger(module)
+    logger_parent = trt_rt.shared_trt_logger(module)
     assert started == ["trt-log-drain"]
     assert trt_rt._TRT_LOG_DRAIN_PID == 1001
 
     # Same PID with cached logger: no second thread started.
-    assert trt_rt._shared_logger(module) is logger_parent
+    assert trt_rt.shared_trt_logger(module) is logger_parent
     assert started == ["trt-log-drain"]
 
     # Simulated fork() child: cached logger is reused AND drain thread restarts.
     monkeypatch.setattr(trt_rt.os, "getpid", lambda: 2002)
-    assert trt_rt._shared_logger(module) is logger_parent
+    assert trt_rt.shared_trt_logger(module) is logger_parent
     assert started == ["trt-log-drain", "trt-log-drain"]
     assert trt_rt._TRT_LOG_DRAIN_PID == 2002
 

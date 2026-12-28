@@ -156,12 +156,12 @@ def tensorrt_family(version: str | None = None) -> str:
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
 
-    A major newer than any family we ship engines for is treated as the newest
-    family and warned about, rather than refused: refusing would take a device
-    down on a JetPack upgrade, and the engines may well still load. But plans are
-    not guaranteed portable across TensorRT majors, so the warning is the only
-    thing standing between a silent mismatch and a confusing runtime failure —
-    when it appears, build engines for that major.
+    On known JetPack 5/6/7.1 and DRIVE OS 7 hosts, a major newer than any
+    family we ship is treated as that host's newest family and warned about,
+    rather than refused, so a TensorRT upgrade surfaces loudly instead of
+    mismatched silently. On JetPack 7.2 (6.8.x-tegra with NVIDIA driver > 580),
+    where no engine bundle exists yet, this raises `TensorRTError` explicitly
+    rather than handing out incompatible `jp71` plans.
     """
     text = tensorrt_version() if version is None else str(version)
     try:
@@ -397,9 +397,6 @@ def shared_trt_logger(trt):
         except TypeError:
             pass
         return logger
-
-
-_shared_logger = shared_trt_logger
 
 
 def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
