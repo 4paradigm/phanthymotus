@@ -1178,6 +1178,9 @@ if __name__ == '__main__':
                 if isinstance(path, str):
                     for prefix in _REDACT_PREFIXES:
                         if path.startswith(prefix):
+                            # Keep webhook access lines visible after redacting
+                            # credentials. Callback traffic is operationally
+                            # useful, so it intentionally bypasses poll suppression.
                             record.args = (client, method, prefix + '[redacted]', version, status)
                             return True
             msg = record.getMessage()

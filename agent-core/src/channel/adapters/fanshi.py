@@ -5,6 +5,7 @@ import base64
 import hmac
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,6 +23,10 @@ MAX_IMAGE_ITEMS = 10
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 _PATH_KEY = re.compile(r'[A-Za-z0-9_-]{32,128}')
 _GROUP_ID = re.compile(r'[0-9]{1,20}')
+
+
+class FanshiEventError(ValueError):
+    """Invalid Fanshi+ message envelope; safe to report as HTTP 400."""
 
 
 def _decode_base64(value: bytes) -> bytes:
@@ -116,10 +121,27 @@ class FanshiAdapter(ChannelAdapter):
     def public_config(cls, config: dict) -> dict:
         return {field: config.get(field, '') for field in cls.STATUS_CONFIG_FIELDS}
 
+    async def health_check(self) -> tuple[bool, str]:
+        # A webhook adapter can verify only its local listener here. External
+        # platform reachability requires a real callback, so "connected" means
+        # "listening" rather than end-to-end webhook connectivity.
+        return (self._running, 'webhook listener; inbound reachability unverified'
+                if self._running else 'webhook listener not running')
+
+    def status(self) -> str:
+        return 'connected' if self._running else 'disconnected'
+
     def __init__(self, channel_id, platform, config, on_message):
         super().__init__(channel_id, platform, config, on_message)
         self._session = None
         self._aes_key = b''
+        self._drop_counts = Counter()
+
+    def _sample_drop(self, reason: str):
+        self._drop_counts[reason] += 1
+        count = self._drop_counts[reason]
+        if count == 1 or count % 100 == 0:
+            print(f'[fanshi] {reason} discarded: channel={self.channel_id} count={count}')
 
     async def start(self):
         self.config = self.normalize_config(self.channel_id, self.config)
@@ -143,19 +165,25 @@ class FanshiAdapter(ChannelAdapter):
             return
         message = event.get('message')
         if not isinstance(message, dict):
-            raise ValueError('Missing Fanshi+ message')
+            raise FanshiEventError('Missing Fanshi+ message')
         header, body = message.get('header'), message.get('body')
         if not isinstance(header, dict) or not isinstance(body, list):
-            raise ValueError('Invalid Fanshi+ message')
+            raise FanshiEventError('Invalid Fanshi+ message')
         if header.get('totype') != 'GROUP' or str(header.get('toid')) != self.config['group_id']:
             return
         sender, message_id = header.get('fromuserid'), header.get('messageid')
         if (not isinstance(sender, str) or not 1 <= len(sender) <= 128
                 or type(message_id) not in (int, str) or not 1 <= len(str(message_id)) <= 128):
-            raise ValueError('Missing Fanshi+ message identity')
+            raise FanshiEventError('Missing Fanshi+ message identity')
         text = ''.join(item['content'] for item in body if isinstance(item, dict)
                        and item.get('type') == 'TEXT' and isinstance(item.get('content'), str))[:8192]
-        if not text.strip() or self._is_duplicate(str(message_id)):
+        if sender == self.config['robot_account']:
+            self._sample_drop('own message')
+            return
+        if self._is_duplicate(str(message_id)):
+            return
+        if not text.strip():
+            self._sample_drop('non-text message')
             return
         sender_type = 'bot' if header.get('fromtype') in ('BOT', 'ROBOT', 'APP') else 'user'
         try:

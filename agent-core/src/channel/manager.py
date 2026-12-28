@@ -202,9 +202,9 @@ def register_adapter(platform: str, cls: type[ChannelAdapter]):
 
 def _normalize_config(platform: str, channel_id: str, cfg: dict) -> dict:
     cls = _ADAPTER_CLASSES.get(platform)
-    if cls is None:
-        raise ValueError(f'Channel adapter unavailable: {platform}')
-    return cls.normalize_config(channel_id, cfg)
+    # Keep stored configs editable when an optional SDK failed to import. The
+    # public view still uses an empty redacted config for an unavailable adapter.
+    return cls.normalize_config(channel_id, cfg) if cls else cfg
 
 
 def _public_channel(entry: dict) -> dict:

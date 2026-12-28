@@ -58,7 +58,8 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         app = FastAPI()
         app.include_router(channel.router, prefix='/api')
-        self.client = AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
+        self.client = AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url='http://test')
         self.addAsyncCleanup(self.client.aclose)
         self.received = mock.AsyncMock(return_value=True)
         self.secondary = mock.AsyncMock(return_value=True)
@@ -97,6 +98,13 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(response.status_code, 400)
             self.assertEqual(channel.get_channel_config('group-31')['config']['group_id'], '31')
+
+            response = await self.client.post('/api/channel/add', json={
+                'id': 'bad-webhook', 'platform': 'fanshi',
+                'config': {**_settings(), 'webhook_url': 'https://attacker.example/hook'},
+            })
+            self.assertEqual(response.status_code, 400)
+            self.assertNotIn(PATH_KEY, response.text)
 
     async def test_update_uses_registered_adapter_and_keeps_credentials_private(self):
         with mock.patch.object(channel.config, 'main', {}), mock.patch.dict(
@@ -147,6 +155,17 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
         self.secondary.assert_not_awaited()
 
     async def test_group_and_message_identity_survive_native_routing(self):
+        await self.adapter.accept_event({
+            'eventtype': 'MESSAGE_RECEIVE', 'groupid': int(GROUP_ID), 'message': {
+                'header': {
+                    'totype': 'GROUP', 'toid': int(GROUP_ID), 'fromuserid': 'test-robot',
+                    'fromtype': 'BOT', 'messageid': 'self-message',
+                },
+                'body': [{'type': 'TEXT', 'content': 'robot reply'}],
+            },
+        })
+        self.received.assert_not_awaited()
+
         body = _encrypted_event(GROUP_ID, 9007199254740997)
         for payload in (body, body, _encrypted_event('31', 2)):
             response = await self.client.post(self.url, content=payload)
@@ -158,6 +177,11 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
                          ('qa', GROUP_ID, '9007199254740997'))
         self.assertEqual((message.user_id, message.text), ('alice', '你好'))
         self.secondary.assert_not_awaited()
+
+    async def test_internal_value_error_is_not_reported_as_bad_request(self):
+        self.received.side_effect = ValueError('inbound processing failed')
+        response = await self.client.post(self.url, content=_encrypted_event(GROUP_ID, 7))
+        self.assertEqual(response.status_code, 500)
 
 
 class FanshiReplyTest(unittest.IsolatedAsyncioTestCase):

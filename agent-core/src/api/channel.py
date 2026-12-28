@@ -310,7 +310,7 @@ async def fanshi_webhook(request: fastapi.Request, channel_id: str, account: str
         return reply(400)
     try:
         await adapter.accept_event(event)
-    except ValueError:
+    except fanshi.FanshiEventError:
         return reply(400)
     return reply(200, 'ok')
 
