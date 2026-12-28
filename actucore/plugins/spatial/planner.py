@@ -162,11 +162,14 @@ class TrajectoryPlanner:
         # step while outside to be monotone non-worsening toward the safe set AND require the
         # final sample to strictly improve (or enter the safe set) so a path cannot linger at
         # the violation.
+        moved_joints = np.flatnonzero(np.max(np.abs(path - path[0]), axis=0) > 1e-6)
+        moved_links = self._moved_links_for_joints(moved_joints) if moved_joints.size > 0 else None
         running_tilt_cap = max(tilt_limit, start_tilt)
         running_com_cap = max(float(self.tree.support_radius_m), start_com_r) if check_com else float("inf")
         start_clear = float("inf")
+        last_close: list[Any] = []
         if check_col:
-            _, start_clear, _ = self.collision.evaluate(fk0)
+            _, start_clear, last_close = self.collision.evaluate(fk0, moved_links=moved_links)
         running_clear_floor = min(self.collision.margin_m, start_clear) if check_col else -float("inf")
         last_tilt = start_tilt
         last_com_r = start_com_r
@@ -206,8 +209,9 @@ class TrajectoryPlanner:
                         )
                     running_com_cap = max(float(self.tree.support_radius_m), min(running_com_cap, rk))
             if check_col:
-                safe, clear, close = self.collision.evaluate(fk)
+                safe, clear, close = self.collision.evaluate(fk, moved_links=moved_links)
                 last_clear = clear
+                last_close = close
                 if clear < min_clear:
                     min_clear = clear
                 # Allow strictly monotone recovery toward margin_m when starting inside margin_m
@@ -244,14 +248,35 @@ class TrajectoryPlanner:
                     support_radius_m=round(float(self.tree.support_radius_m), 4),
                 )
             if check_col and start_clear < self.collision.margin_m - 1e-4 and last_clear < self.collision.margin_m - 1e-4 and last_clear <= start_clear + 1e-4:
+                worst = min(last_close, key=lambda c: c.clearance_m) if last_close else None
+                pair = [worst.link_a, worst.link_b] if worst else ["unknown", "unknown"]
                 raise PlanError(
                     "self_collision",
-                    f"planned path stays inside collision margin ({last_clear:.4f} m < {self.collision.margin_m:.4f} m) without recovering",
+                    f"planned path stays inside collision margin ({last_clear:.4f} m < {self.collision.margin_m:.4f} m) on {pair} without recovering",
+                    pair=pair,
                     clearance_m=round(float(last_clear), 4),
                     margin_m=round(float(self.collision.margin_m), 4),
-                    hint="move away from the obstacle or use motion='avoid'",
+                    hint="move away from the obstacle or adjust waypoint",
                 )
         return min_clear
+
+    def _moved_links_for_joints(self, joint_indices: Iterable[int]) -> frozenset[str]:
+        """Return all URDF link names whose pose depends on any joint in ``joint_indices``."""
+        stack: list[str] = []
+        for idx in joint_indices:
+            jname = self.tree.act_joint_names[int(idx)]
+            uj = self.tree.joints.get(jname)
+            if uj is not None:
+                stack.append(uj.child)
+        visited: set[str] = set()
+        while stack:
+            link = stack.pop()
+            if link in visited:
+                continue
+            visited.add(link)
+            for cj in self.tree.children_by_link.get(link, []):
+                stack.append(cj.child)
+        return frozenset(visited)
 
     def _time_sync_joint_path(
         self,
@@ -403,12 +428,14 @@ class TrajectoryPlanner:
                 "motion='avoid' requires self_collision_check=True in deploy config (refusing silent straight-line fallback)",
             )
 
+        moved_links = self._moved_links_for_joints(allowed) if allowed else None
+
         def edge_free(qa: np.ndarray, qb: np.ndarray) -> bool:
             dist = float(np.linalg.norm(qb - qa))
             steps = max(3, int(math.ceil(dist / 0.06)))
             for s in range(1, steps + 1):
                 qm = qa + (s / float(steps)) * (qb - qa)
-                safe, _, _ = self.collision.evaluate(self.tree.forward_kinematics(qm, q_obs))
+                safe, _, _ = self.collision.evaluate(self.tree.forward_kinematics(qm, q_obs), moved_links=moved_links)
                 if not safe:
                     return False
             return True

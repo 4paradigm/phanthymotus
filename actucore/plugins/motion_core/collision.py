@@ -260,22 +260,40 @@ class CollisionChecker:
                 elif cyl is not None:
                     r = float(cyl.attrib.get("radius", "0.03"))
                     length = float(cyl.attrib.get("length", "0.05"))
-                    # Outer-bounding capsule for limb cylinders (length >= 2*r: half = 0.5*length);
-                    # flat chassis disks (length < 2*r) collapse to a sphere (half = 0) to avoid
-                    # sprouting a phantom dome above their top face.
-                    half = 0.5 * length if length >= 2.0 * r else 0.0
-                    p1 = (T @ np.array([0.0, 0.0, -half, 1.0]))[:3]
-                    p2 = (T @ np.array([0.0, 0.0, half, 1.0]))[:3]
-                    caps.append(Capsule(lname, p1, p2, r))
-                    covered_links.add(lname)
+                    if r > 1e-4 and length > 1e-4:
+                        if length >= 2.0 * r:
+                            # Standard inscribed-endcap capsule: total height == length, radial width == r.
+                            half = 0.5 * length - r
+                            p1 = (T @ np.array([0.0, 0.0, -half, 1.0]))[:3]
+                            p2 = (T @ np.array([0.0, 0.0, half, 1.0]))[:3]
+                            caps.append(Capsule(lname, p1, p2, r))
+                        else:
+                            # Flat disk (e.g. wheeled base, turntable, lidar puck): keep exact vertical
+                            # thickness (r_cap = 0.5 * length) to avoid a phantom dome above the top face,
+                            # and cover the XY disk footprint with a 4-capsule inscribed square perimeter.
+                            r_cap = 0.5 * length
+                            if r <= 1.2 * r_cap:
+                                caps.append(Capsule(lname, xyz.copy(), xyz.copy(), r_cap))
+                            else:
+                                a = (r - r_cap) / math.sqrt(2.0)
+                                corners = [
+                                    (T @ np.array([sx * a, sy * a, 0.0, 1.0]))[:3]
+                                    for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
+                                ]
+                                for k_c in range(4):
+                                    caps.append(Capsule(lname, corners[k_c], corners[(k_c + 1) % 4], r_cap))
+                                if a > r_cap:
+                                    # Very thin pancake disk: add a center diagonal so the interior is solid.
+                                    caps.append(Capsule(lname, corners[0], corners[2], r_cap))
+                        covered_links.add(lname)
                 elif box is not None:
                     sx, sy, sz = [float(x) for x in box.attrib.get("size", "0.05 0.05 0.05").split()[:3]]
                     dims = [sx, sy, sz]
                     long_ax = int(np.argmax(dims))
                     other = [dims[k] for k in range(3) if k != long_ax]
-                    # Strict outer-bounding capsule: r = 0.5*hypot, half = 0.5*L encloses all 8 box corners
                     r = 0.5 * math.hypot(other[0], other[1])
-                    half = 0.5 * dims[long_ax]
+                    # Subtract end-cap radius so boxes/cubes do not bloat by 2*r along their long axis
+                    half = max(0.0, 0.5 * dims[long_ax] - r)
                     v = np.zeros(3, dtype=float)
                     v[long_ax] = half
                     p1 = (T @ np.array([-v[0], -v[1], -v[2], 1.0]))[:3]
@@ -476,8 +494,13 @@ class CollisionChecker:
         fk: dict[str, np.ndarray],
         *,
         activation_dist_m: float = 0.08,
+        moved_links: set[str] | frozenset[str] | None = None,
     ) -> tuple[bool, float, list[CollisionPairInfo]]:
-        """Evaluate all active self-collision pairs + explicit floor plane.
+        """Evaluate all active self-collision pairs + explicit workspace boundary planes.
+
+        When ``moved_links`` is provided (e.g. kinematic descendants of a single moving limb),
+        pairs where neither link is in ``moved_links`` and workspace planes for stationary links
+        are skipped so an unrelated stationary pair cannot deadlock other limbs.
 
         Returns ``(is_safe, min_clearance_m, active_close_pairs)``.
         """
@@ -493,6 +516,7 @@ class CollisionChecker:
         p1_arr = np.zeros((n_cap, 3), dtype=float)
         p2_arr = np.zeros((n_cap, 3), dtype=float)
         present = np.zeros(n_cap, dtype=bool)
+        moved_mask = np.ones(n_cap, dtype=bool) if moved_links is None else np.zeros(n_cap, dtype=bool)
         for idx, cap in enumerate(self.capsules):
             T = fk.get(cap.link)
             if T is not None:
@@ -501,6 +525,8 @@ class CollisionChecker:
                 p1_arr[idx] = p + R @ cap.p1_local
                 p2_arr[idx] = p + R @ cap.p2_local
                 present[idx] = True
+                if moved_links is not None and cap.link in moved_links:
+                    moved_mask[idx] = True
 
         # 1. Self-collision pairs with vectorized NumPy AABB broad-phase rejection
         if self.enabled:
@@ -512,6 +538,7 @@ class CollisionChecker:
                 active_mask = (
                     present[pi]
                     & present[pj]
+                    & (moved_mask[pi] | moved_mask[pj])
                     & np.all(aabb_max[pi] + pad >= aabb_min[pj], axis=1)
                     & np.all(aabb_max[pj] + pad >= aabb_min[pi], axis=1)
                 )
@@ -538,7 +565,7 @@ class CollisionChecker:
             nrm = np.zeros(3, dtype=float)
             nrm[axis_idx] = inward_sign
             for idx, cap in enumerate(self.capsules):
-                if not present[idx] or cap.link not in self._upper_movable_links:
+                if not present[idx] or not moved_mask[idx] or cap.link not in self._upper_movable_links:
                     continue
                 if use_floor_excl and cap.link in self._floor_excluded_links:
                     continue

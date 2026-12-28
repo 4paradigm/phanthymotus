@@ -1866,3 +1866,78 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     assert plugin._collision is not None and plugin._collision.margin_m == pytest.approx(0.05)
     assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.05)
 
+
+def test_cylinder_disk_capsule_geometry_and_stationary_pair_isolation():
+    """Flat disks and limb cylinders must not sprout phantom end-cap domes, and stationary pairs must not block unrelated limbs."""
+    # 1. Flat wheeled chassis disk (r=0.37, L=0.32 at z=0.18 -> top z=0.34) vs torso cylinder
+    #    (r=0.15, L=0.60 at z=0.97 -> bottom z=0.67): true physical air gap is +0.33 m.
+    wheeled_urdf = """<?xml version="1.0"?>
+<robot name="wheeled_humanoid">
+  <link name="base_link">
+    <collision><origin xyz="0 0 0.18"/><geometry><cylinder radius="0.37" length="0.32"/></geometry></collision>
+  </link>
+  <link name="leg_link"/>
+  <joint name="leg_j" type="revolute">
+    <parent link="base_link"/><child link="leg_link"/>
+    <origin xyz="0 0 0.45"/><axis xyz="0 1 0"/><limit lower="-1.0" upper="1.0" velocity="1.0"/>
+  </joint>
+  <link name="torso_link">
+    <collision><origin xyz="0 0 0"/><geometry><cylinder radius="0.15" length="0.60"/></geometry></collision>
+  </link>
+  <joint name="waist_j" type="revolute">
+    <parent link="leg_link"/><child link="torso_link"/>
+    <origin xyz="0.11 0 0.52"/><axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5" velocity="1.0"/>
+  </joint>
+  <link name="probe_link">
+    <collision><origin xyz="0 0 0"/><geometry><sphere radius="0.02"/></geometry></collision>
+  </link>
+  <joint name="probe_j" type="prismatic">
+    <parent link="torso_link"/><child link="probe_link"/>
+    <origin xyz="0.22 0.22 -0.79"/><axis xyz="0 0 1"/><limit lower="-0.5" upper="0.5" velocity="1.0"/>
+  </joint>
+</robot>
+"""
+    w_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 3,
+        "joint_names": ["leg_j", "waist_j", "probe_j"],
+        "groups": [
+            {"name": "torso", "offset": 0, "count": 2, "unit": "rad", "resource": "torso", "cost_tier": 1},
+            {"name": "arm", "offset": 2, "count": 1, "unit": "m", "resource": "arm", "cost_tier": 0},
+        ],
+    }
+    w_tree = KinematicTree(wheeled_urdf, w_desc)
+    w_chk = CollisionChecker(w_tree, margin_m=0.02)
+    fk0 = w_tree.forward_kinematics(np.zeros(3))
+    # Verify base_link <-> torso_link has ~0.33 m clearance (NOT negative phantom dome overlap)
+    safe_bt, min_bt, close_bt = w_chk.evaluate(fk0, moved_links={"torso_link"})
+    assert safe_bt is True and min_bt > 0.08
+    # Verify 45-degree diagonal footprint of base_link disk is actually covered (probe at x=0.33, y=0.22, z=0.18 -> r_xy=0.396)
+    # Moving probe inward to (0.26, 0.26, 0.18) -> r_xy=0.368 < 0.37 must collide with base_link (no 45-deg notch)
+    base_caps = [c for c in w_chk.capsules if c.link == "base_link"]
+    assert len(base_caps) == 4
+    for c in base_caps:
+        p1, p2 = w_chk._world_seg(c, fk0)
+        assert max(p1[2], p2[2]) + c.radius == pytest.approx(0.34, abs=1e-4)
+        assert min(p1[2], p2[2]) - c.radius == pytest.approx(0.02, abs=1e-4)
+
+    # 2. Stationary unrelated pair does not deadlock another limb, while unrecovered error includes 'pair'
+    plugin = _make_loaded_plugin()
+    # Evaluate moving left_arm only: moved_links contains left_arm links, excludes right_arm/torso
+    moved_l = plugin._planner._moved_links_for_joints(plugin._tree.parts["left_arm"].act_indices)
+    assert "l_eef" in moved_l and "r_eef" not in moved_l and "prismatic_link" not in moved_l
+    # Park right_arm close to torso inside margin: left_arm movej still succeeds, right_arm non-recovering fails with 'pair'
+    q_parked = np.zeros(plugin._tree.dof, dtype=float)
+    q_parked[plugin._tree.act_joint_names.index("r_j2")] = 2.45  # swing right_arm inward into prismatic_link torso
+    fk_p = plugin._tree.forward_kinematics(q_parked)
+    safe_p, _, _ = plugin._collision.evaluate(fk_p)
+    assert safe_p is False
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_parked.tolist(), stamp_ms=int(time.time() * 1000))
+    res_l = plugin.dispatch("action_sequence", {"action": "movej", "part": "left_arm", "mode": "relative", "target": {"l_j1": 0.1}, "dry_run": True})
+    assert res_l["ok"] is True, res_l
+    res_r_bad = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "mode": "relative", "target": {"r_j1": -0.05}, "dry_run": True})
+    assert res_r_bad["ok"] is False and res_r_bad["error_code"] == "self_collision"
+    assert isinstance(res_r_bad.get("pair"), list) and len(res_r_bad["pair"]) == 2
+
+
