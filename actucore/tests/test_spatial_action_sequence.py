@@ -613,14 +613,14 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
-    # move exposes 6 core params; dry_run lives in execute/movej
+    # move/movej/execute expose clean core params without dry_run clutter
     tool_schema = plugin.get_tools()[0]["inputSchema"]
-    assert "dry_run" in tool_schema["properties"] and "stop_on_contact" in tool_schema["properties"]
+    assert "dry_run" not in tool_schema["properties"]
     assert tool_schema["x-action-params"]["move"]["params"] == [
         "part", "frame", "motion", "position", "quat_xyzw", "speed",
     ]
-    assert "dry_run" in tool_schema["x-action-params"]["movej"]["params"]
-    assert "dry_run" in tool_schema["x-action-params"]["execute"]["params"]
+    assert tool_schema["x-action-params"]["movej"]["params"] == ["part", "target", "mode", "speed"]
+    assert tool_schema["x-action-params"]["execute"]["params"] == ["steps", "repeat", "ping_pong", "speed"]
     # Restart with incidental extra descriptor key (e.g. rate metadata) preserves loaded _tree
     desc_with_extra = dict(PRISMATIC_DESC, rate={"expected_hz": 50.0, "watchdog_ms": 200})
     r_same = plugin.dispatch("action_sequence", {

@@ -155,16 +155,6 @@ def build_tool_schema(
                     "maximum": MAX_SPEED_SCALE,
                     "description": f"可选速度倍率（默认 0.5，范围 0.05~{MAX_SPEED_SCALE}，保证自由空间伺服滞后低于接触守护阈值）",
                 },
-                "dry_run": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "仅规划预检不驱动真机（返回可达性/碰撞余量/预计耗时）",
-                },
-                "stop_on_contact": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "接触探测模式（仅 move 与 execute 单步生效，movej 不适用）：true 时跟踪误差超限按探测到位正常完成，false 报 blocked_by_contact",
-                },
             },
             "x-action-params": {
                 "get_state": {
@@ -173,15 +163,15 @@ def build_tool_schema(
                 },
                 "move": {
                     "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；受限轴部件对不可控轴传 null（如 [null,null,z]）；part='all' 仅限 frame='relative'；如需 dry_run 预检或 stop_on_contact 接触探测请使用 execute。",
+                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；受限轴部件对不可控轴传 null（如 [null,null,z]）；part='all' 仅限 frame='relative'。",
                 },
                 "movej": {
-                    "params": ["part", "target", "mode", "speed", "dry_run"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 joints.axis_in_base 做精确关节微调；传 dry_run=true 可只预检。",
+                    "params": ["part", "target", "mode", "speed"],
+                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 joints.axis_in_base 做精确关节微调。",
                 },
                 "execute": {
-                    "params": ["steps", "repeat", "ping_pong", "speed", "dry_run"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact，顶层支持 dry_run=true 预检。",
+                    "params": ["steps", "repeat", "ping_pong", "speed"],
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact。",
                 },
                 "stop_motion": {
                     "params": ["part"],
