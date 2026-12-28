@@ -1440,7 +1440,8 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
                 stop_evt: multiprocessing.Event,
                 backend: str, threshold: float, silence_ms: int,
                 save_vad_segments: bool = False, max_saved_segments: int = 1000,
-                pre_roll_ms: int = 500, log_level: int = logging.INFO):
+                pre_roll_ms: int = 500, log_level: int = logging.INFO,
+                heartbeat=None):
     """Runs in a child process — sherpa-onnx ONNX VAD.
 
     Pipeline: Audio → VAD → utterance output. Every completed utterance is
@@ -1584,6 +1585,8 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         _enforce_retention()
 
     while not stop_evt.is_set():
+        if heartbeat is not None:
+            heartbeat.value = time.monotonic()
         try:
             audio_item = pcm_q.get(timeout=1)
             pcm, ts = audio_item[:2]
@@ -1698,6 +1701,16 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
 
 # ── ROS2 Node ─────────────────────────────────────────────────────────────────
 
+# The VAD worker beats at least once a second, audio or not. Silence is how a
+# crash is noticed: a process that aborted is still "alive" until the kernel has
+# finished dumping its core, which took 24 minutes on a U1 (2.4 GB via apport).
+VAD_HEARTBEAT_LIMIT_S = 10.0
+# The first restart is immediate; repeated ones back off up to this.
+VAD_RESTART_MAX_DELAY_S = 60.0
+# A worker that lasted this long clears the count of earlier failures.
+VAD_HEALTHY_S = 60.0
+
+
 class _ASRNode(Node):
     def __init__(self, input_topic: str, adapter: Optional[ASRAdapter], language: str,
                  vad_backend: str = 'sherpa_onnx', vad_threshold: float = SPEECH_THRESH, vad_silence_ms: int = 400,
@@ -1773,6 +1786,7 @@ class _ASRNode(Node):
         self._utterance_queue: Optional[multiprocessing.Queue] = None
         self._vad_stop: Optional[multiprocessing.Event] = None
         self._vad_proc: Optional[multiprocessing.Process] = None
+        self._vad_heartbeat = None
         self._worker_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._first_chunk_event = threading.Event()
@@ -1834,26 +1848,7 @@ class _ASRNode(Node):
         if self._control_sub is None and self._robot_voice_sub is not None:
             self._control_sub = self.create_subscription(
                 String, self._control_topic, self._dialogue_control_cb, _ASR_CONTROL_QOS)
-        # A fresh event, not .clear(): the previous worker thread and _audio_cb
-        # closures still hold a reference to the old one.
-        self._stop_event = threading.Event()
-        # Start VAD in a child process
-        self._pcm_queue = multiprocessing.Queue(maxsize=1000)
-        self._utterance_queue = multiprocessing.Queue(maxsize=100)
-        self._vad_stop = multiprocessing.Event()
-        self._vad_proc = multiprocessing.Process(
-            target=_vad_worker,
-            args=(self._pcm_queue, self._utterance_queue, self._vad_stop,
-                  self._vad_backend, self._vad_threshold, self._vad_silence_ms,
-                  self._save_vad_segments, self._max_saved_segments,
-                  self._vad_pre_roll_ms, log.getEffectiveLevel()),
-            daemon=True, name="vad_worker",
-        )
-        self._vad_proc.start()
-        log.info(f"[asr] VAD worker process started (pid={self._vad_proc.pid})")
-        # Transcription worker thread (reads from utterance_queue)
-        self._worker_thread = threading.Thread(target=self._worker, daemon=True)
-        self._worker_thread.start()
+        self._start_pipeline()
         self.state = "starting"
         log.info("[asr] waiting for first audio chunk...")
         # Block until first audio chunk arrives or stop() cancels (timeout to avoid infinite hang)
@@ -1868,8 +1863,94 @@ class _ASRNode(Node):
         if self.state == "error":
             return {"state": "error", "message": "ASR worker failed to initialize (check logs)"}
         self.state = "running"
+        threading.Thread(target=self._watch_vad, args=(self._stop_event,),
+                         daemon=True, name="asr_vad_watch").start()
         log.info("[asr] started, receiving audio data")
         return self._status_dict()
+
+    def _start_pipeline(self) -> None:
+        """Start the VAD process, the transcription thread and their queues.
+
+        Shared by start() and by _watch_vad(). The ROS subscription is not part
+        of it: recreating one on a spinning node can wedge it.
+        """
+        # A fresh event, not .clear(): the previous worker thread still holds a
+        # reference to the old one.
+        self._stop_event = threading.Event()
+        self._pcm_queue = multiprocessing.Queue(maxsize=1000)
+        self._utterance_queue = multiprocessing.Queue(maxsize=100)
+        self._vad_stop = multiprocessing.Event()
+        # 0 until the worker enters its loop: loading the model does not count.
+        self._vad_heartbeat = multiprocessing.Value('d', 0.0, lock=False)
+        proc = multiprocessing.Process(
+            target=_vad_worker,
+            args=(self._pcm_queue, self._utterance_queue, self._vad_stop,
+                  self._vad_backend, self._vad_threshold, self._vad_silence_ms,
+                  self._save_vad_segments, self._max_saved_segments,
+                  self._vad_pre_roll_ms, log.getEffectiveLevel(),
+                  self._vad_heartbeat),
+            daemon=True, name="vad_worker",
+        )
+        proc.start()
+        self._vad_proc = proc
+        log.info(f"[asr] VAD worker process started (pid={proc.pid})")
+        # Transcription worker thread (reads from utterance_queue)
+        self._worker_thread = threading.Thread(target=self._worker, daemon=True)
+        self._worker_thread.start()
+
+    def _vad_fault(self) -> Optional[str]:
+        """Why the VAD worker needs replacing, or None. Call under _lifecycle_lock."""
+        if self._vad_proc is None:
+            return "is not running"
+        if self._vad_proc.exitcode is not None:
+            return f"died (exitcode={self._vad_proc.exitcode})"
+        beat = self._vad_heartbeat.value
+        silent = time.monotonic() - beat
+        if beat and silent > VAD_HEARTBEAT_LIMIT_S:
+            return f"has not responded for {silent:.0f}s"
+        return None
+
+    def _watch_vad(self, stop_event: threading.Event) -> None:
+        """Replace the VAD worker whenever it dies or hangs, until stop().
+
+        Never gives up: without it the robot looks healthy but hears nothing,
+        and nobody is told. `state` is "error" for as long as it is down.
+        """
+        failures, started = 0, time.monotonic()
+        while not stop_event.wait(1.0):
+            with self._lifecycle_lock:
+                if stop_event.is_set():
+                    return
+                fault = self._vad_fault()
+                if fault:
+                    self.state = "error"
+            if not fault:
+                if time.monotonic() - started >= VAD_HEALTHY_S:
+                    failures = 0
+                continue
+            delay = min(VAD_RESTART_MAX_DELAY_S, 2.0 ** failures) if failures else 0.0
+            failures += 1
+            log.error(f"[asr] VAD worker {fault}; restart #{failures} in {delay:.0f}s")
+            # Wait on the still-unset event, so a stop() during the back-off
+            # ends the watch instead of being undone by the restart.
+            if stop_event.wait(delay):
+                return
+            with self._lifecycle_lock:
+                if stop_event.is_set():
+                    return
+                if self._vad_proc is not None and self._vad_proc.is_alive():
+                    # Hung or still dumping core: only SIGKILL ends either.
+                    self._vad_proc.kill()
+                self._stop_pipeline()
+                # Before the start: a worker thread that fails to initialise sets
+                # "error" itself, and that must stick.
+                self.state = "running"
+                try:
+                    self._start_pipeline()
+                except Exception as e:
+                    self.state = "error"
+                    log.error(f"[asr] VAD worker restart failed: {e}", exc_info=True)
+                stop_event, started = self._stop_event, time.monotonic()
 
     def request_stop(self) -> None:
         """Signal cancellation without blocking. Safe from any thread, idempotent.
@@ -1912,6 +1993,10 @@ class _ASRNode(Node):
             self._direction_sub = None
         with self._direction_lock:
             self._direction_windows.clear()
+        self._stop_pipeline()
+
+    def _stop_pipeline(self) -> None:
+        """Undo _start_pipeline(). Idempotent."""
         self.request_stop()
         # Cancel feeder threads immediately — avoids BrokenPipeError spam
         for q in (self._pcm_queue, self._utterance_queue):
@@ -1975,23 +2060,6 @@ class _ASRNode(Node):
         # Signal first chunk arrival to unblock start()
         if not self._first_chunk_event.is_set():
             self._first_chunk_event.set()
-        # Detect dead VAD subprocess to avoid BrokenPipeError in queue feeder.
-        # `exitcode`, not `not is_alive()`: the subscription exists before the
-        # worker is started, and a chunk arriving in that window must not read
-        # a not-yet-started process as a dead one.
-        if self._vad_proc is not None and self._vad_proc.exitcode is not None:
-            log.warning(f"[asr] VAD worker died (exitcode={self._vad_proc.exitcode}), stopping ASR")
-            self._stop_event.set()
-            # Clean up queues to suppress feeder thread errors
-            for q in (self._pcm_queue, self._utterance_queue):
-                if q:
-                    try:
-                        q.cancel_join_thread()
-                        q.close()
-                    except Exception:
-                        pass
-            self.state = "error"
-            return
         pcm = self._check_audio_contract(getattr(msg, 'format', '') or '', bytes(msg.data))
         if not pcm:
             return
@@ -2330,6 +2398,9 @@ class _ASRNode(Node):
             self._worker_ready.set()
 
     def _worker_inner(self):
+        # Held locally: _watch_vad replaces both, and a thread still busy with
+        # its last utterance must then finish and exit, not join the new pipeline.
+        stop_event, utterances = self._stop_event, self._utterance_queue
         # Pre-compute keyword IPA if in asr_kws mode
         _kws_triggered = False  # track whether current utterance was KWS-triggered
         trigger_mode = resolve_trigger_mode(
@@ -2364,7 +2435,7 @@ class _ASRNode(Node):
         # Signal that worker init is complete
         self._worker_ready.set()
 
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             if in_dialogue and self._utterance_queue_drained():
                 # Expiry and the wake-only grace must be noticed with nothing
                 # said, so they are checked on every idle pass, and the queue
@@ -2375,7 +2446,7 @@ class _ASRNode(Node):
                 # to (or flush the wake word it follows) on the wall clock.
                 self._dialogue_tick()
             try:
-                item = self._utterance_queue.get(
+                item = utterances.get(
                     timeout=self._dialogue_wait_s() if in_dialogue else 1)
                 # Handle speech onset signal from VAD worker
                 if len(item) >= 2 and item[0] == "speech_start":

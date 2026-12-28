@@ -516,17 +516,3 @@ def test_audio_before_the_vad_worker_starts_is_not_a_dead_worker():
     node._audio_cb(msg)
 
     assert not node._stop_event.is_set() and len(queued) == 1
-
-
-def test_an_exited_vad_worker_stops_asr():
-    node = asr._ASRNode.__new__(asr._ASRNode)
-    node._stop_event = asr.threading.Event()
-    node._first_chunk_event = asr.threading.Event()
-    node._vad_proc = SimpleNamespace(exitcode=1, is_alive=lambda: False)
-    node._pcm_queue = node._utterance_queue = None
-    msg = SimpleNamespace(format='audio/pcm-16k', data=b'\0\0',
-        header=SimpleNamespace(stamp=SimpleNamespace(sec=1700000000, nanosec=0)))
-
-    node._audio_cb(msg)
-
-    assert node._stop_event.is_set() and node.state == "error"
