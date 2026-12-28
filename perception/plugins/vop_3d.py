@@ -186,7 +186,7 @@ def resolve_intrinsics(
     """
     rgb_id = camera_id(rgb_cam)
     depth_id = camera_id(depth_cam)
-    if rgb_id and depth_id and rgb_id != depth_id:
+    if not rgb_id or not depth_id or rgb_id != depth_id:
         return None, "camera_id_mismatch"
 
     depth_h, depth_w = int(depth_shape[0]), int(depth_shape[1])
@@ -278,13 +278,20 @@ def extract_mount_spec(rgb_cam: dict, depth_cam: dict) -> dict:
         topic = mount.get("topic")
         mode = mount.get("mode") or "dynamic"
         if isinstance(topic, str) and topic.startswith("/"):
+            epoch = mount.get("epoch") or ""
+            version = mount.get("version") or ""
+            clock_id = vendor.get("clock_id") or ""
+            resolved_child = child_frame or vendor_frame or ""
+            if mode != "static" and not all((resolved_child, epoch, version, clock_id)):
+                continue
             expected = {
                 "parent_frame": parent,
-                "child_frame": child_frame or vendor_frame or "",
-                "epoch": mount.get("epoch") or "",
-                "version": mount.get("version") or "",
-                "clock_id": vendor.get("clock_id") or "",
+                "child_frame": resolved_child,
+                "epoch": epoch,
+                "version": version,
+                "clock_id": clock_id,
                 "mode": mode,
+                "accuracy_validated": mount.get("accuracy_validated") is True,
             }
             return {
                 "kind": "mount_topic",
@@ -303,6 +310,7 @@ def extract_mount_spec(rgb_cam: dict, depth_cam: dict) -> dict:
                     "tag": "static",
                     "parent_frame": parent,
                     "frame_origin": origin,
+                    "accuracy_validated": mount.get("accuracy_validated") is True,
                 }
             return {"kind": "invalid_static", "reason": "invalid_mount_matrix"}
 
@@ -319,6 +327,7 @@ def extract_mount_spec(rgb_cam: dict, depth_cam: dict) -> dict:
                     "tag": "static",
                     "parent_frame": parent,
                     "frame_origin": origin,
+                    "accuracy_validated": ext.get("accuracy_validated") is True,
                 }
             return {"kind": "invalid_static", "reason": "invalid_mount_matrix"}
 
@@ -331,7 +340,7 @@ class MountBuffer:
     def __init__(self, expected: Optional[dict] = None, maxlen: int = 64):
         self._lock = threading.Lock()
         self._expected = dict(expected or {})
-        self._samples: deque[tuple[int, str, Optional[np.ndarray], Optional[str]]] = deque(maxlen=maxlen)
+        self._samples: deque[tuple[int, str, Optional[np.ndarray], Optional[str], bool]] = deque(maxlen=maxlen)
 
     def push_json(self, raw_json: str) -> None:
         try:
@@ -345,16 +354,23 @@ class MountBuffer:
                 or packet.get("length_unit", "m") != "m"):
             return
 
+        mode = packet.get("mode", self._expected.get("mode", "dynamic"))
         # Enforce provenance identity against the declared mount contract.
         for key in ("parent_frame", "child_frame", "epoch", "version"):
             exp_val = self._expected.get(key)
+            if mode != "static" and not exp_val:
+                return
             if exp_val and packet.get(key) != exp_val:
                 return
         exp_clock = self._expected.get("clock_id")
-        if exp_clock and "clock_id" in packet and packet.get("clock_id") != exp_clock:
+        if mode != "static":
+            if not exp_clock or packet.get("clock_id") != exp_clock:
+                return
+            if packet.get("stamp_source") != "measurement":
+                return
+        elif exp_clock and "clock_id" in packet and packet.get("clock_id") != exp_clock:
             return
 
-        mode = packet.get("mode", self._expected.get("mode", "dynamic"))
         stamp_ns = packet.get("stamp_ns")
         if mode == "static":
             if stamp_ns is None:
@@ -364,16 +380,18 @@ class MountBuffer:
         else:
             if type(stamp_ns) is not int or stamp_ns <= 0:
                 return
-            if exp_clock and packet.get("clock_id") != exp_clock:
-                return
 
         status = str(packet.get("status") or "unavailable")
         mat = validate_rigid_matrix(packet.get("matrix")) if status == "available" else None
         reason = packet.get("reason")
+        validated = (
+            self._expected.get("accuracy_validated") is True
+            and packet.get("accuracy_validated") is True
+        )
         if status == "available" and mat is None:
             status = "invalid_matrix"
         with self._lock:
-            self._samples.append((stamp_ns, status, mat, reason))
+            self._samples.append((stamp_ns, status, mat, reason, validated))
 
     def lookup(
         self,
@@ -382,30 +400,30 @@ class MountBuffer:
         mode: str = "dynamic",
         tolerance_ns: int = int(DEFAULT_SYNC_TOLERANCE_MS * 1_000_000),
         extra_stamp_ns: Optional[int] = None,
-    ) -> tuple[Optional[np.ndarray], Optional[str]]:
+    ) -> tuple[Optional[np.ndarray], bool, Optional[str]]:
         with self._lock:
             samples = list(self._samples)
         if not samples:
-            return None, "missing_mount"
+            return None, False, "missing_mount"
         if mode == "static":
-            _, status, mat, _ = samples[-1]
+            _, status, mat, _, validated = samples[-1]
             if status == "invalid_matrix":
-                return None, "invalid_mount_matrix"
+                return None, False, "invalid_mount_matrix"
             if status != "available" or mat is None:
-                return None, "mount_unavailable"
-            return mat, None
+                return None, False, "mount_unavailable"
+            return mat, validated, None
 
         best = min(samples, key=lambda item: abs(item[0] - target_stamp_ns))
-        stamp_ns, status, mat, _ = best
+        stamp_ns, status, mat, _, validated = best
         if abs(stamp_ns - target_stamp_ns) > tolerance_ns:
-            return None, "mount_timestamp_mismatch"
+            return None, False, "mount_timestamp_mismatch"
         if extra_stamp_ns is not None and abs(stamp_ns - extra_stamp_ns) > tolerance_ns:
-            return None, "mount_timestamp_mismatch"
+            return None, False, "mount_timestamp_mismatch"
         if status == "invalid_matrix":
-            return None, "invalid_mount_matrix"
+            return None, False, "invalid_mount_matrix"
         if status != "available" or mat is None:
-            return None, "mount_unavailable"
-        return mat, None
+            return None, False, "mount_unavailable"
+        return mat, validated, None
 
 
 def erode_mask_cross(mask: np.ndarray) -> np.ndarray:
@@ -429,18 +447,26 @@ def localize_object_3d(
     rgb_shape: tuple[int, int],
     depth_m: np.ndarray,
     intrinsics: tuple[float, float, float, float],
-    body_from_camera: np.ndarray,
+    body_from_camera: Optional[np.ndarray],
     depth_stamp_ns: int,
     *,
     mask_logit: Optional[np.ndarray] = None,
     mount_tag: str = "mount",
     parent_frame: str = "base_link",
     frame_origin: Optional[str] = None,
+    camera_frame_id: str = "",
+    mount_accuracy_validated: Optional[bool] = None,
     min_depth_m: float = MIN_DEPTH_M,
     max_depth_m: float = MAX_DEPTH_M,
     min_valid_pixels: int = MIN_VALID_DEPTH_PIXELS,
 ) -> tuple[Optional[dict], str]:
-    """Compute robust 3D position and bounding size in robot base frame, fail-closed."""
+    """Compute robust 3D position and bounding size in base or camera frame, fail-closed.
+
+    When `body_from_camera` is provided, transforms points into the robot base
+    frame (`position_in_base_m`, `frame: "base"`). When `body_from_camera` is
+    `None`, stays in the camera optical frame (`position_in_camera_m`,
+    `frame: "camera"`).
+    """
     rgb_h, rgb_w = int(rgb_shape[0]), int(rgb_shape[1])
     depth_h, depth_w = int(depth_m.shape[0]), int(depth_m.shape[1])
     if rgb_h <= 0 or rgb_w <= 0 or depth_h <= 0 or depth_w <= 0:
@@ -497,8 +523,24 @@ def localize_object_3d(
     x_cam = (u - cx) * z / fx
     y_cam = (v - cy) * z / fy
     pts_cam = np.column_stack((x_cam, y_cam, z))
-
     center_cam = np.median(pts_cam, axis=0)
+
+    if body_from_camera is None:
+        size_cam = np.percentile(pts_cam, 95.0, axis=0) - np.percentile(pts_cam, 5.0, axis=0)
+        if not (np.isfinite(center_cam).all() and np.isfinite(size_cam).all()):
+            return None, "non_finite_pose"
+        result = {
+            "position_in_camera_m": [round(float(val), 4) for val in center_cam],
+            "size_m": [round(float(max(0.0, val)), 4) for val in size_cam],
+            "frame": "camera",
+            "depth_stamp_ms": int(depth_stamp_ns // 1_000_000),
+            "pose_3d_source": f"depth_{mask_tag}_camera",
+            "pose_3d_status": "ok",
+        }
+        if camera_frame_id:
+            result["camera_frame_id"] = camera_frame_id
+        return result, "ok"
+
     rot = body_from_camera[:3, :3]
     trans = body_from_camera[:3, 3]
     center_base = rot @ center_cam + trans
@@ -519,4 +561,6 @@ def localize_object_3d(
     }
     if frame_origin:
         result["frame_origin"] = frame_origin
+    if mount_accuracy_validated is not None:
+        result["mount_accuracy_validated"] = bool(mount_accuracy_validated)
     return result, "ok"

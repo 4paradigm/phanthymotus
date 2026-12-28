@@ -443,6 +443,7 @@ TOOLS = [
                 "publish_bbox":  {"type": "boolean", "description": "在流式结果里带上像素框 [x1,y1,x2,y2]。关掉只剩中心点，下游想按目标区域采样另一张对齐的图（如深度图）就只能取一小块", "default": True, "scope": "instance"},
                 "publish_color": {"type": "string", "enum": list(COLOR_LEVELS), "description": "流式结果里的颜色详略：name=三元组+亮度（默认），full=全部 16 个字段，off=不发。每个对象每帧的差别是 27 B 与 239 B", "default": "name", "scope": "instance"},
                 "publish_overlay": {"type": "boolean", "title": "Draw detections on the video", "description": "另发一路把检测框、类别和置信度画在画面上的视频流（{output}/overlay_img）。每帧多一次绘制和 JPEG 编码，所以默认关闭，要看或录像时再开", "default": False, "scope": "instance"},
+                "transform_to_base": {"type": "boolean", "title": "变换到 base_link 坐标系", "description": "接入深度图后，是否将 3D 坐标通过相机外参（motus.camera_mount/1 或静态 extrinsic）变换到 base_link/base_footprint（输出 position_in_base_m）。关闭则直接输出相机光学系 position_in_camera_m（无需外参）", "default": True, "scope": "instance"},
             },
         },
         "topic_in": [
@@ -506,7 +507,7 @@ class _VOPNode(Node):
                  depth_topic: Optional[str] = None,
                  rgb_camera_info: Optional[dict] = None,
                  depth_camera_info: Optional[dict] = None,
-                 sync_tolerance_ms: float = DEFAULT_SYNC_TOLERANCE_MS):
+                 transform_to_base: bool = True):
         super().__init__(f"vop_{node_suffix}" if node_suffix else "vop")
         # Topic-less is a supported mode, as in plugins/tts.py: a card driven
         # only by recognize_by_photo has no camera to subscribe to, but still
@@ -521,6 +522,7 @@ class _VOPNode(Node):
         self._fps = fps
         self._publish_bbox = bool(publish_bbox)
         self._publish_color = publish_color if publish_color in COLOR_LEVELS else "name"
+        self._transform_to_base = bool(transform_to_base)
         self._frame_interval = 1.0 / max(fps, 0.1)
 
         self._rgb_camera_info = dict(rgb_camera_info or {})
@@ -529,12 +531,13 @@ class _VOPNode(Node):
         self._depth_sub: Optional[object] = None
         self._mount_sub: Optional[object] = None
         self._depth_lock = threading.Lock()
-        self._depth_buffer: deque[tuple[int, bytes]] = deque(maxlen=10)
+        self._depth_seq = 0
+        self._depth_buffer: deque[tuple[int, int, bytes]] = deque(maxlen=10)
         self._saw_unstamped_depth = False
-        self._decoded_depth_cache: Optional[tuple[int, int, np.ndarray]] = None
+        self._decoded_depth_cache: Optional[tuple[int, np.ndarray]] = None
         self._mount_spec = (
             extract_mount_spec(self._rgb_camera_info, self._depth_camera_info)
-            if self._depth_topic else {"kind": "none"}
+            if (self._depth_topic and self._transform_to_base) else {"kind": "none"}
         )
         self._mount_buffer = (
             MountBuffer(expected=self._mount_spec.get("expected"))
@@ -638,23 +641,24 @@ class _VOPNode(Node):
                 self._saw_unstamped_depth = True
             return
         with self._depth_lock:
-            self._depth_buffer.append((stamp_ns, bytes(msg.data)))
+            self._depth_seq += 1
+            self._depth_buffer.append((self._depth_seq, stamp_ns, bytes(msg.data)))
 
     def _mount_cb(self, msg: String):
         if self._mount_buffer is not None:
             self._mount_buffer.push_json(msg.data)
 
-    def _decode_depth_cached(self, depth_stamp_ns: int, payload: bytes) -> np.ndarray:
+    def _decode_depth_cached(self, seq: int, payload: bytes) -> np.ndarray:
         cached = self._decoded_depth_cache
-        if cached is not None and cached[0] == depth_stamp_ns and cached[1] == len(payload):
-            return cached[2]
+        if cached is not None and cached[0] == seq:
+            return cached[1]
         depth_m = decode_depth_zlib(payload)
-        self._decoded_depth_cache = (depth_stamp_ns, len(payload), depth_m)
+        self._decoded_depth_cache = (seq, depth_m)
         return depth_m
 
     def _resolve_3d_context(
         self, header
-    ) -> tuple[Optional[tuple[np.ndarray, int, tuple[float, float, float, float], np.ndarray, str, str, Optional[str]]], Optional[str]]:
+    ) -> tuple[Optional[tuple[np.ndarray, int, tuple[float, float, float, float], Optional[np.ndarray], str, str, Optional[str], Optional[bool], str]], Optional[str]]:
         rgb_stamp_ns = stamp_to_ns(header)
         if rgb_stamp_ns is None:
             return None, "missing_timestamp"
@@ -669,14 +673,14 @@ class _VOPNode(Node):
         if not depth_samples:
             return None, "missing_timestamp" if saw_unstamped else "missing_depth"
 
-        depth_stamp_ns, depth_payload = min(
-            depth_samples, key=lambda item: abs(item[0] - rgb_stamp_ns)
+        depth_seq, depth_stamp_ns, depth_payload = min(
+            depth_samples, key=lambda item: abs(item[1] - rgb_stamp_ns)
         )
         if abs(depth_stamp_ns - rgb_stamp_ns) > self._sync_tolerance_ns:
             return None, "depth_timestamp_mismatch"
 
         try:
-            depth_m = self._decode_depth_cached(depth_stamp_ns, depth_payload)
+            depth_m = self._decode_depth_cached(depth_seq, depth_payload)
         except DepthDecodeError:
             return None, "invalid_depth_payload"
 
@@ -686,12 +690,25 @@ class _VOPNode(Node):
         if intr_err is not None or intrinsics is None:
             return None, intr_err or "missing_intrinsics"
 
+        depth_vendor = self._depth_camera_info.get("vendor") if isinstance(self._depth_camera_info.get("vendor"), dict) else {}
+        rgb_vendor = self._rgb_camera_info.get("vendor") if isinstance(self._rgb_camera_info.get("vendor"), dict) else {}
+        cam_frame_id = str(
+            depth_vendor.get("frame_id")
+            or rgb_vendor.get("frame_id")
+            or getattr(header, "frame_id", "")
+            or ""
+        ).strip().lstrip("/")
+
+        if not self._transform_to_base:
+            return (depth_m, depth_stamp_ns, intrinsics, None, "camera", "", None, None, cam_frame_id), None
+
         kind = self._mount_spec.get("kind")
         parent_frame = self._mount_spec.get("parent_frame") or "base_link"
         frame_origin = self._mount_spec.get("frame_origin")
+        accuracy_validated: Optional[bool] = None
         if kind == "mount_topic" and self._mount_buffer is not None:
             mode = self._mount_spec.get("mode", "dynamic")
-            mat, mount_err = self._mount_buffer.lookup(
+            mat, accuracy_validated, mount_err = self._mount_buffer.lookup(
                 depth_stamp_ns,
                 mode=mode,
                 tolerance_ns=self._sync_tolerance_ns,
@@ -700,6 +717,7 @@ class _VOPNode(Node):
             mount_tag = "mount"
         elif kind == "static_matrix":
             mat, mount_err = self._mount_spec["matrix"], None
+            accuracy_validated = bool(self._mount_spec.get("accuracy_validated", False))
             mount_tag = self._mount_spec.get("tag", "static")
         elif kind == "invalid_static":
             mat, mount_err, mount_tag = None, self._mount_spec.get("reason", "invalid_mount_matrix"), "static"
@@ -708,7 +726,10 @@ class _VOPNode(Node):
 
         if mount_err is not None or mat is None:
             return None, mount_err or "missing_mount"
-        return (depth_m, depth_stamp_ns, intrinsics, mat, mount_tag, parent_frame, frame_origin), None
+        return (
+            depth_m, depth_stamp_ns, intrinsics, mat, mount_tag,
+            parent_frame, frame_origin, accuracy_validated, cam_frame_id,
+        ), None
 
     def _enrich_objects_3d(self, objects: list, boxes, mask_logits, rgb_shape: tuple[int, int], header) -> None:
         if not objects:
@@ -719,7 +740,10 @@ class _VOPNode(Node):
                 obj["pose_3d_status"] = err or "pose_3d_unavailable"
             return
 
-        depth_m, depth_stamp_ns, intrinsics, body_from_camera, mount_tag, parent_frame, frame_origin = ctx
+        (
+            depth_m, depth_stamp_ns, intrinsics, body_from_camera, mount_tag,
+            parent_frame, frame_origin, accuracy_validated, cam_frame_id,
+        ) = ctx
         for idx, (obj, box) in enumerate(zip(objects, boxes)):
             logit = mask_logits[idx] if mask_logits is not None and idx < len(mask_logits) else None
             pose, status = localize_object_3d(
@@ -733,6 +757,8 @@ class _VOPNode(Node):
                 mount_tag=mount_tag,
                 parent_frame=parent_frame,
                 frame_origin=frame_origin,
+                camera_frame_id=cam_frame_id,
+                mount_accuracy_validated=accuracy_validated,
             )
             if pose is not None:
                 obj.update(pose)
@@ -908,6 +934,7 @@ class VideoObjectPerceptionPlugin:
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
         self._publish_overlay = bool(plugin_cfg.get("publish_overlay", False))
+        self._transform_to_base = bool(plugin_cfg.get("transform_to_base", True))
         self._configured_model = (plugin_cfg.get("model") or DEFAULT_MODEL).strip()
         self._model_name = canonical_model_name(self._configured_model)
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
@@ -1295,6 +1322,7 @@ class VideoObjectPerceptionPlugin:
             publish_color = (_color_level(icfg["publish_color"])
                              if "publish_color" in icfg else self._publish_color)
             publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
+            transform_to_base = bool(icfg.get("transform_to_base", self._transform_to_base))
             rgb_cam = self._upstream_camera.get(node_key) or {}
             depth_cam = self._upstream_depth_camera.get(node_key) or {}
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
@@ -1305,7 +1333,8 @@ class VideoObjectPerceptionPlugin:
                             publish_overlay=publish_overlay,
                             depth_topic=depth_topic or None,
                             rgb_camera_info=rgb_cam,
-                            depth_camera_info=depth_cam)
+                            depth_camera_info=depth_cam,
+                            transform_to_base=transform_to_base)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()
@@ -1417,6 +1446,7 @@ class VideoObjectPerceptionPlugin:
                     "fps": node._fps,
                     "publish_bbox": node._publish_bbox,
                     "publish_color": node._publish_color,
+                    "transform_to_base": node._transform_to_base,
                     "overlay_output": (node._overlay_topic
                                        if node._pub_overlay is not None else None),
                     "detect_count": node._detect_count,
@@ -1633,6 +1663,8 @@ class VideoObjectPerceptionPlugin:
                     self._publish_color = _color_level(cfg["publish_color"])
                 if "publish_overlay" in cfg:
                     self._publish_overlay = bool(cfg["publish_overlay"])
+                if "transform_to_base" in cfg:
+                    self._transform_to_base = bool(cfg["transform_to_base"])
                 return {"status": "configured", "config": cfg}
 
         return None

@@ -223,6 +223,8 @@ def _mount_msg(
     epoch: str = "ep1",
     version: str = "v1",
     clock_id: str = "cam_sys_clock",
+    stamp_source: str = "measurement",
+    accuracy_validated: bool = False,
 ):
     msg = _FakeString()
     msg.data = json.dumps({
@@ -235,6 +237,8 @@ def _mount_msg(
         "epoch": epoch,
         "version": version,
         "clock_id": clock_id,
+        "stamp_source": stamp_source,
+        "accuracy_validated": accuracy_validated,
         "stamp_ns": stamp_ns,
         "status": status,
         "reason": reason,
@@ -249,6 +253,51 @@ def test_topic_in_appends_optional_depth_port_after_rgb():
     ports = vop_plugin.TOOLS[0]["topic_in"]
     assert ports[0]["format"] == "image/jpeg"
     assert ports[1]["format"] == DEPTH_FORMAT
+    cfg_props = vop_plugin.TOOLS[0]["configSchema"]["properties"]
+    assert cfg_props["transform_to_base"]["type"] == "boolean"
+    assert cfg_props["transform_to_base"]["default"] is True
+    assert cfg_props["transform_to_base"]["scope"] == "instance"
+
+
+def test_transform_to_base_false_outputs_camera_frame_without_mount():
+    """With transform_to_base=False, VOP skips mount subscription and outputs camera optical coords."""
+    model = _FakeSegModel(
+        rows=[[260.0, 180.0, 380.0, 300.0, 0.92, 0]],
+        mask_boxes_norm=[(260 / 640, 180 / 480, 380 / 640, 300 / 480)],
+    )
+    plugin, executor = _make_plugin(model)
+    plugin.dispatch("vop", {
+        "action": "config",
+        "instance_id": "vop-cam",
+        "transform_to_base": False,
+    })
+    cam_info = _camera_info_pair(mount_topic=None, extrinsic=None)
+    plugin.dispatch("vop", {
+        "action": "start",
+        "instance_id": "vop-cam",
+        "input_topics": ["/rig/head/rgb", "/rig/head/depth"],
+        "camera_info": cam_info,
+    })
+    node = executor.nodes[0]
+    # Only RGB + Depth subscriptions (no mount subscription).
+    assert len(node.subscriptions) == 2
+    info = plugin.dispatch("vop", {"action": "info", "instance_id": "vop-cam"})
+    assert info["instances"]["vop-cam"]["transform_to_base"] is False
+
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    node._depth_cb(_stamped_image(_encode_depth_mm(depth_mm), t0, fmt=DEPTH_FORMAT))
+    node._image_cb(_stamped_image(frame_bytes(640, 480), t0))
+
+    pub = node.publishers[0]
+    assert _wait_until(lambda: bool(pub.messages))
+    obj = json.loads(pub.messages[0])["objects"][0]
+    assert obj["pose_3d_status"] == "ok"
+    assert obj["frame"] == "camera"
+    assert obj["camera_frame_id"] == "cam_optical"
+    assert obj["pose_3d_source"] == "depth_mask_camera"
+    assert "position_in_base_m" not in obj
+    assert np.allclose(obj["position_in_camera_m"], [0.0, 0.0, 1.0], atol=0.01)
 
 
 def test_no_depth_wired_keeps_exact_2d_behavior():
@@ -328,6 +377,7 @@ def test_seg_mask_depth_dynamic_mount_backprojection_accuracy(reverse_outputs):
     assert obj["pose_3d_status"] == "ok"
     assert obj["frame"] == "base"
     assert obj["parent_frame"] == "base_link"
+    assert obj["mount_accuracy_validated"] is False
     assert obj["pose_3d_source"] == "depth_mask_mount"
     assert obj["depth_stamp_ms"] == (t0 + 15_000_000) // 1_000_000
     assert np.allclose(obj["position_in_base_m"], [1.1, 0.0, 1.2], atol=0.01)
@@ -511,6 +561,28 @@ def test_fail_closed_mount_epoch_or_clock_mismatch():
     )
     assert "position_in_base_m" not in obj2
     assert obj2["pose_3d_status"] == "missing_mount"
+
+    # Non-measurement stamp_source rejected.
+    obj3 = _run_one_frame(
+        _camera_info_pair(epoch="ep1", clock_id="cam_sys_clock"),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix(), stamp_source="publication_clock"),
+        rgb_stamp_ns=t0,
+    )
+    assert "position_in_base_m" not in obj3
+    assert obj3["pose_3d_status"] == "missing_mount"
+
+    # Dynamic mount declaration omitting epoch rejected.
+    obj4 = _run_one_frame(
+        _camera_info_pair(epoch="", clock_id="cam_sys_clock"),
+        depth_mm=depth_mm,
+        depth_stamp_ns=t0,
+        mount_packet=_mount_msg(t0, _optical_to_base_matrix(), epoch=""),
+        rgb_stamp_ns=t0,
+    )
+    assert "position_in_base_m" not in obj4
+    assert obj4["pose_3d_status"] == "missing_mount"
 
 
 def test_fail_closed_missing_depth():
