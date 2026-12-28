@@ -521,11 +521,16 @@ def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
 def test_restart_config_validation_and_movej_torso_tilt_guard():
     plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": REVOLUTE_DESC})
-    # Deploy-YAML-only safety guards and model source rejected via LLM config
-    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
-    assert plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})["ok"] is False
+    # Restart-scoped configSchema keys validate inputs, report restart_required while running,
+    # and do NOT mutate active CollisionChecker until next start/load_model.
+    r_sc = plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})
+    assert r_sc["ok"] is True and r_sc["restart_required"] is True
+    r_cm = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})
+    assert r_cm["ok"] is True and r_cm["restart_required"] is True
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.08})["ok"] is False
-    assert plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "/robot/urdf_alt"})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "relative_bad_topic"})["ok"] is False
+    r_ut = plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "/robot/urdf_alt"})
+    assert r_ut["ok"] is True and r_ut["restart_required"] is True
     assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.02
 
     # Fresh joint observation after restart before movej
@@ -560,8 +565,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
     cfg_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     yaml_default = cfg_raw["plugins"]["spatial"]["following_error_rad"]
-    schema_default = build_tool_schema()["configSchema"]["properties"]["following_error_rad"]["default"]
-    assert yaml_default == DEFAULT_FOLLOWING_ERROR_RAD == schema_default == 0.26
+    assert yaml_default == DEFAULT_FOLLOWING_ERROR_RAD == 0.26
 
     plugin = _make_loaded_plugin()
     # Runtime config cannot loosen following_error_rad above DEFAULT_FOLLOWING_ERROR_RAD
@@ -576,19 +580,29 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
         "following_error_m": 0.08,
     })
     assert too_loose_m["ok"] is False
-    # Runtime config cannot touch collision_margin_m (deploy-YAML-only)
-    zero_margin = plugin.dispatch("action_sequence", {
+    # Out-of-range collision_margin_m (>0.2 or <0.0) is rejected
+    bad_margin = plugin.dispatch("action_sequence", {
         "action": "config",
-        "collision_margin_m": 0.005,
+        "collision_margin_m": 0.5,
     })
-    assert zero_margin["ok"] is False
+    assert bad_margin["ok"] is False
     # MotionEngine default matches single source of truth
     assert MotionEngine.__init__.__kwdefaults__["following_error_rad"] == DEFAULT_FOLLOWING_ERROR_RAD
     # Every key advertised in configSchema must be accepted by _handle_config (no dead/rejected fields)
-    from plugins.spatial.plugin import _HOT_CONFIG_KEYS
     cfg_props = build_tool_schema()["configSchema"]["properties"]
-    assert set(cfg_props.keys()) == set(_HOT_CONFIG_KEYS)
-    sample_vals = {"following_error_rad": 0.2, "following_error_m": 0.04}
+    assert "following_error_rad" not in cfg_props and "following_error_m" not in cfg_props
+    sample_vals = {
+        "workspace_x_min_m": -0.5,
+        "workspace_x_max_m": 0.8,
+        "workspace_y_min_m": -0.6,
+        "workspace_y_max_m": 0.6,
+        "workspace_z_min_m": 0.0,
+        "workspace_z_max_m": 1.8,
+        "self_collision_check": True,
+        "collision_margin_m": 0.02,
+        "urdf_topic": "/robot_description",
+    }
+    assert set(cfg_props.keys()) == set(sample_vals.keys())
     for key in cfg_props:
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
     # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
@@ -598,21 +612,18 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
     assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
-    # Deploy-YAML-tightened following_error_rad cannot be raised back to 0.26 via LLM config
-    # AND get_tools() configSchema advertises the tightened deploy default (not hard-coded 0.26).
+    # Deploy-YAML-tightened following_error_rad cannot be raised back to 0.26 via config
     tight = SpatialActionSequencePlugin({"following_error_rad": 0.04, "following_error_m": 0.02})
-    tight_schema = tight.get_tools()[0]["configSchema"]["properties"]
-    assert tight_schema["following_error_rad"]["default"] == 0.04
-    assert tight_schema["following_error_m"]["default"] == 0.02
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.26})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
-    # dry_run & stop_on_contact are declared in inputSchema and x-action-params
+    # move exposes 6 core params; dry_run lives in execute/movej
     tool_schema = plugin.get_tools()[0]["inputSchema"]
     assert "dry_run" in tool_schema["properties"] and "stop_on_contact" in tool_schema["properties"]
-    assert "dry_run" in tool_schema["x-action-params"]["move"]["params"]
-    assert "stop_on_contact" in tool_schema["x-action-params"]["move"]["params"]
+    assert tool_schema["x-action-params"]["move"]["params"] == [
+        "part", "frame", "motion", "position", "quat_xyzw", "speed",
+    ]
     assert "dry_run" in tool_schema["x-action-params"]["movej"]["params"]
     assert "dry_run" in tool_schema["x-action-params"]["execute"]["params"]
     # Restart with incidental extra descriptor key (e.g. rate metadata) preserves loaded _tree
@@ -1027,9 +1038,9 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     )
     assert res_loop["ok"] is True and res_loop["status"] == "looping"
     assert "action_id" not in res_loop
-    # LLM-callable config must reject disabling self_collision_check / workspace_z_min_m
-    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
-    assert plugin.dispatch("action_sequence", {"action": "config", "workspace_z_min_m": None})["ok"] is False
+    # Invalid config values must be rejected
+    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": "yes"})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "workspace_x_min_m": 1.0, "workspace_x_max_m": 0.5})["ok"] is False
 
     # 5. Rotational torso movej rejects >30 deg backward tilt while allowing recovery toward upright
     p_rot = SpatialActionSequencePlugin({"control_hz": 50.0})
@@ -1492,12 +1503,12 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     dip_res = p_floor.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 1.2}, "dry_run": True})
     assert dip_res["ok"] is False and dip_res["error_code"] == "self_collision"
 
-    # 8. collision_margin_m is deploy-YAML-only (rejected even when stopped),
+    # 8. Restart-scoped collision_margin_m does not mutate active CollisionChecker until next load_model,
     #    and start() with a changed descriptor invalidates the stale kinematic model (never drives stale joint order).
     p5 = _make_loaded_plugin()
     p5.dispatch("action_sequence", {"action": "stop"})
     cfg_m = p5.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.09})
-    assert cfg_m["ok"] is False
+    assert cfg_m["ok"] is True
     assert p5._collision.margin_m == pytest.approx(0.02)
     assert p5.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.02)
     swapped_desc = copy.deepcopy(PRISMATIC_DESC)
@@ -1544,8 +1555,9 @@ def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
     assert info["workspace_bounds_m"]["x"] == [-0.5, 0.75]
     assert info["workspace_bounds_m"]["y"] == [-0.45, 0.45]
     assert info["workspace_bounds_m"]["z"] == [0.0, 1.55]
-    # LLM-callable config cannot weaken workspace_bounds_m
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [None, None]}})["ok"] is False
+    # Hot-updating workspace bounds via configSchema keys validates min < max and updates CollisionChecker live
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_x_min_m": 0.9, "workspace_x_max_m": 0.5})["ok"] is False
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_x_max_m": 0.75})["ok"] is True
     fk0 = p_wb._tree.forward_kinematics(np.zeros(p_wb._tree.dof))
     safe0, _, _ = p_wb._collision.evaluate(fk0)
     assert safe0 is True

@@ -31,9 +31,21 @@ from .stream import (
 
 log = logging.getLogger(__name__)
 
-_HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m"))
-# Safety guards and model source (self_collision_check, workspace_z_min_m, collision_margin_m,
-# urdf_topic) are deploy-YAML-only and cannot be changed via the LLM-callable config action.
+_WORKSPACE_BOUND_KEYS = (
+    ("workspace_x_min_m", "x", 0),
+    ("workspace_x_max_m", "x", 1),
+    ("workspace_y_min_m", "y", 0),
+    ("workspace_y_max_m", "y", 1),
+    ("workspace_z_min_m", "z", 0),
+    ("workspace_z_max_m", "z", 1),
+)
+_RESTART_CONFIG_KEYS = frozenset(("self_collision_check", "collision_margin_m", "urdf_topic"))
+_HOT_CONFIG_KEYS = frozenset((
+    "following_error_rad",
+    "following_error_m",
+    *(k for k, _, _ in _WORKSPACE_BOUND_KEYS),
+))
+_ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 
 # Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
 # 1.5 * 333.0 ms = 500 ms local staleness window, matching navi's 500 ms default.
@@ -191,8 +203,10 @@ class SpatialActionSequencePlugin:
                 frame_enum=self._frames.list_names(),
                 resources=resources,
                 cmd_topic=self._cmd_topic,
-                following_error_rad=self._configured_following_error_rad,
-                following_error_m=self._configured_following_error_m,
+                self_collision_check=self._self_collision_check,
+                collision_margin_m=self._collision_margin_m,
+                urdf_topic=self._urdf_topic_override,
+                workspace_bounds_m=self._workspace_bounds_m,
             )
         ]
 
@@ -513,12 +527,16 @@ class SpatialActionSequencePlugin:
     def _handle_config(self, args: dict) -> dict:
         # Ignore framework-injected metadata/trace keys (e.g. instance_id, _trace_id)
         _META_KEYS = {"action", "instance_id", "card_id"}
-        unknown = [k for k in args if k not in _META_KEYS and not str(k).startswith("_") and k not in _HOT_CONFIG_KEYS]
+        unknown = [k for k in args if k not in _META_KEYS and not str(k).startswith("_") and k not in _ALL_CONFIG_KEYS]
         if unknown:
             return {"ok": False, "error": f"unknown config keys: {unknown}"}
 
         # Validate & coerce before mutating any state
         parsed_hot: dict[str, Any] = {}
+        parsed_restart: dict[str, Any] = {}
+        wb_updated = False
+        with self._lock:
+            new_wb = {k: [v[0], v[1]] for k, v in self._workspace_bounds_m.items()}
         try:
             if "following_error_rad" in args:
                 raw_v = args["following_error_rad"]
@@ -538,12 +556,61 @@ class SpatialActionSequencePlugin:
                 if not math.isfinite(v) or v < 0.002 or v > cap_m:
                     return {"ok": False, "error": f"following_error_m must be in [0.002, {cap_m}]"}
                 parsed_hot["following_error_m"] = v
+            for key, axis, slot in _WORKSPACE_BOUND_KEYS:
+                if key in args:
+                    raw_v = args[key]
+                    if raw_v is None or raw_v == "":
+                        new_wb[axis][slot] = None
+                    else:
+                        if isinstance(raw_v, bool):
+                            return {"ok": False, "error": f"{key} must be a number or null, not bool"}
+                        v = float(raw_v)
+                        if not math.isfinite(v):
+                            return {"ok": False, "error": f"{key} must be finite"}
+                        new_wb[axis][slot] = v
+                    wb_updated = True
+            if wb_updated:
+                for axis in ("x", "y", "z"):
+                    lo_v, hi_v = new_wb[axis]
+                    if lo_v is not None and hi_v is not None and lo_v >= hi_v:
+                        return {"ok": False, "error": f"workspace_{axis}_min_m ({lo_v}) must be < workspace_{axis}_max_m ({hi_v})"}
+            if "self_collision_check" in args:
+                raw_sc = args["self_collision_check"]
+                if not isinstance(raw_sc, bool):
+                    return {"ok": False, "error": "self_collision_check must be a boolean"}
+                parsed_restart["self_collision_check"] = raw_sc
+            if "collision_margin_m" in args:
+                raw_cm = args["collision_margin_m"]
+                if isinstance(raw_cm, bool):
+                    return {"ok": False, "error": "collision_margin_m must be a number, not bool"}
+                cm = float(raw_cm)
+                if not math.isfinite(cm) or cm < 0.0 or cm > 0.2:
+                    return {"ok": False, "error": "collision_margin_m must be in [0.0, 0.2]"}
+                parsed_restart["collision_margin_m"] = cm
+            if "urdf_topic" in args:
+                raw_ut = str(args["urdf_topic"] or "").strip()
+                if raw_ut and not _is_abs_topic(raw_ut):
+                    return {"ok": False, "error": f"invalid urdf_topic {raw_ut!r}; must be empty or absolute ROS topic"}
+                parsed_restart["urdf_topic_override"] = raw_ut
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 
         with self._lock:
             for k, v in parsed_hot.items():
                 setattr(self, f"_{k}", v)
+            for k, v in parsed_restart.items():
+                setattr(self, f"_{k}", v)
+            if wb_updated:
+                wb_tuples = {k: (v[0], v[1]) for k, v in new_wb.items()}
+                self._workspace_bounds_m = wb_tuples
+                self._workspace_z_min_m = wb_tuples["z"][0]
+                if self._collision is not None:
+                    self._collision.set_workspace_bounds(wb_tuples)
+                    self._eff_workspace_bounds_m = dict(self._collision.workspace_bounds_m)
+                    self._eff_workspace_z_min_m = self._collision.floor_z_m
+                else:
+                    self._eff_workspace_bounds_m = dict(wb_tuples)
+                    self._eff_workspace_z_min_m = wb_tuples["z"][0]
             if self._engine is not None:
                 self._engine.configure(
                     following_error_rad=self._following_error_rad,
@@ -552,6 +619,11 @@ class SpatialActionSequencePlugin:
             applied = {
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
+                "workspace_bounds_m": {k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()},
+                "self_collision_check": self._self_collision_check,
+                "collision_margin_m": self._collision_margin_m,
+                "urdf_topic": self._urdf_topic_override,
+                "restart_required": bool(parsed_restart) and self._running,
             }
         return {"ok": True, **applied}
 

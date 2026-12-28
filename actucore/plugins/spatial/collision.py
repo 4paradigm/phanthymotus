@@ -150,6 +150,35 @@ class CollisionChecker:
     def workspace_guard_active(self) -> bool:
         return bool(self._workspace_planes)
 
+    def set_workspace_bounds(
+        self,
+        workspace_bounds_m: dict[str, tuple[float | None, float | None]] | None,
+    ) -> None:
+        """Hot-update 3D workspace bounds (x/y/z min/max) while preserving descriptor floor_z_m fallback."""
+        raw_wb = workspace_bounds_m or {}
+        x_lo, x_hi = raw_wb.get("x", (None, None))
+        y_lo, y_hi = raw_wb.get("y", (None, None))
+        z_lo, z_hi = raw_wb.get("z", (None, None))
+        self.workspace_z_min_m = float(z_lo) if z_lo is not None else None
+        eff_z_lo = self.workspace_z_min_m if self.workspace_z_min_m is not None else self.descriptor_floor_z_m
+        self.floor_z_m = eff_z_lo
+        bounds: dict[str, tuple[float | None, float | None]] = {
+            "x": (float(x_lo) if x_lo is not None else None, float(x_hi) if x_hi is not None else None),
+            "y": (float(y_lo) if y_lo is not None else None, float(y_hi) if y_hi is not None else None),
+            "z": (eff_z_lo, float(z_hi) if z_hi is not None else None),
+        }
+        planes: list[tuple[int, float, float, str, bool]] = []
+        for axis_idx, axis_name in ((0, "x"), (1, "y"), (2, "z")):
+            lo_val, hi_val = bounds[axis_name]
+            if lo_val is not None:
+                pname = "workspace_table" if axis_idx == 2 else f"workspace_{axis_name}_min"
+                planes.append((axis_idx, 1.0, lo_val, pname, axis_idx == 2))
+            if hi_val is not None:
+                planes.append((axis_idx, -1.0, hi_val, f"workspace_{axis_name}_max", False))
+        self.workspace_bounds_m = bounds
+        self._workspace_planes = planes
+        self._floor_excluded_links = self._build_floor_exclusions()
+
     def _find_actuated_descendants(self) -> set[str]:
         act_set = set(self.tree.act_joint_names)
         descendants: set[str] = set()
