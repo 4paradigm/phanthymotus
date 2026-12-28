@@ -2629,7 +2629,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
 
 def _update_visual_track(detections, depth, config, state, ego, ego_measured, dt):
     avoid = state.reactive
-    if avoid.last_target_yaw is not None:
+    if avoid.target_pos is not None and math.hypot(*avoid.target_pos) > 0.15:
+        avoid.last_target_yaw = math.atan2(avoid.target_pos[1], avoid.target_pos[0])
+    elif avoid.last_target_yaw is not None:
         avoid.last_target_yaw -= ego[2] * dt
     reacquire_yaw = avoid.target_heading if avoid.target_heading is not None else avoid.last_target_yaw
     target_depth = depth
@@ -2670,12 +2672,16 @@ def _update_visual_track(detections, depth, config, state, ego, ego_measured, dt
 
     point = state.tracker.last_measured_point
     if point is not None:
+        avoid.target_pos = (float(point[0]), float(point[1]))
         avoid.last_target_yaw = math.atan2(point[1], point[0])
         if avoid.target_heading is not None:
             avoid.target_heading = avoid.last_target_yaw
     if (track is not None and track.observed and track.since_obs_s == 0.
             and not state.tracker.bearing_only_on_reused_depth):
         avoid.last_target_yaw = -track.bearing_rad
+        if point is None and track.range_known and track.range_m > 0.15:
+            yaw_t = -track.bearing_rad
+            avoid.target_pos = (track.range_m * math.cos(yaw_t), track.range_m * math.sin(yaw_t))
         if avoid.target_heading is None:
             avoid.target_hue = getattr(track, "hue", "")
         state.last_seen_side = math.copysign(1., track.bearing_rad)

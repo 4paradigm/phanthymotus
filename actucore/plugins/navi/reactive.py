@@ -26,6 +26,7 @@ class Avoidance:
     remaining: float = 0.
     target_room: float = 0.
     target_heading: float | None = None
+    target_pos: tuple[float, float] | None = None
     target_hue: str = ""
     side_limited: bool = False
     near_front: tuple[float, float] | None = None
@@ -129,7 +130,14 @@ def advance_detour(state, measured, dt, rear, *, preserve_still=False):
         pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + age))
         state.near_points = pts
     state.near_still_s = 0. if moving else state.near_still_s + age
-    if state.target_heading is not None:
+    if state.target_pos is not None:
+        tx, ty = state.target_pos
+        dx, dy = tx - vx * dt, ty - vy * dt
+        nx, ny = c * dx + s * dy, c * dy - s * dx
+        state.target_pos = (nx, ny)
+        if state.target_heading is not None and math.hypot(nx, ny) > 0.15:
+            state.target_heading = math.atan2(ny, nx)
+    elif state.target_heading is not None:
         state.target_heading = math.remainder(state.target_heading - turn, math.tau)
 
 
@@ -479,6 +487,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             state.target_heading = desired_yaw
     elif target_observed:
         state.target_heading = None
+        state.target_pos = None
 
     # Compute forward clearance along the straight strip and along the chosen heading
     tf, tr = points.T if len(points) else (np.empty(0), np.empty(0))

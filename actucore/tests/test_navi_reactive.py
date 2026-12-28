@@ -986,3 +986,21 @@ def test_lateral_sidestep_below_pivot_floor_and_no_blind_reverse_without_lidar()
         )
     assert d_l.values[0] == pytest.approx(-0.25)
     assert 0.03 <= state_lidar.reverse_escape_m <= 0.08  # 2 reverse ticks * 0.025 m, not 0.50 m!
+
+
+def test_advance_detour_propagates_2d_target_pos_through_translation_and_rotation():
+    """Bypassing an obstacle by turning left +45 deg, walking 1.5 m, and turning
+    back -45 deg must shift target_heading to the true right-hand bearing (~-48 deg)
+    instead of returning to 0 deg and losing the person outside the camera FOV."""
+    state = reactive.Avoidance(target_heading=0.0, target_pos=(2.0, 0.0))
+    # Turn left +45 deg in place
+    reactive.advance_detour(state, (0.0, 0.0, math.radians(45)), dt=1.0, rear=0.55)
+    # Walk forward 1.5 m along +45 deg (world delta: dx=+1.06, dy=+1.06)
+    for _ in range(15):
+        reactive.advance_detour(state, (1.0, 0.0, 0.0), dt=0.1, rear=0.55)
+    # Turn back -45 deg to face original world +X
+    reactive.advance_detour(state, (0.0, 0.0, -math.radians(45)), dt=1.0, rear=0.55)
+    # True target relative position: (2.0 - 1.0607, 0.0 - 1.0607) = (0.9393, -1.0607) -> -48.5 deg
+    expected = math.atan2(-1.5 * math.sin(math.radians(45)), 2.0 - 1.5 * math.cos(math.radians(45)))
+    assert state.target_heading == pytest.approx(expected, abs=0.03)
+    assert state.target_heading < -math.radians(40)
