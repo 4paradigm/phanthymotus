@@ -18,7 +18,6 @@ import asyncio
 
 import fastapi
 from fastapi.responses import PlainTextResponse
-from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, Field
 
 from channel.manager import (
@@ -257,62 +256,19 @@ async def qr_session(platform: str, action: str, req: QRSessionRef, response: fa
     return await asyncio.to_thread(session.snapshot)
 
 
-# ── Fanshi+ inbound ───────────────────────────────────────────────────────────
+# ── Webhook dispatch ─────────────────────────────────────────────────────────
 
 
-async def _fanshi_body(request: fastapi.Request, limit: int) -> bytes:
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > limit:
-            raise fastapi.HTTPException(413)
-        body.extend(chunk)
-    return bytes(body)
-
-
-@router.api_route('/webhook/fanshi/{channel_id}/{account}/{key}',
+@router.api_route('/webhook/{platform}/{channel_id}/{callback_path:path}',
                   methods=['GET', 'POST'], include_in_schema=False)
-async def fanshi_webhook(request: fastapi.Request, channel_id: str, account: str, key: str):
-    # /api/channel/webhook/ is exempt from dashboard auth. Verify the
-    # per-channel path key before echoing or reading any request body.
-    def reply(status, content=''):
-        return PlainTextResponse(content, status_code=status, headers={'Cache-Control': 'no-store'})
-
-    try:
-        from channel.adapters import fanshi
-    except ImportError:
-        return reply(404)
+async def channel_webhook(request: fastapi.Request, platform: str,
+                          channel_id: str, callback_path: str):
+    # This prefix is exempt from dashboard auth. Each adapter must authenticate
+    # its callback before reading the body or returning a verification challenge.
     adapter = manager.get_adapter(channel_id)
-    if not isinstance(adapter, fanshi.FanshiAdapter) or not adapter.matches_callback(account, key):
-        return reply(404)
-    try:
-        echo = fanshi.echo_value(request.url.query)
-        if echo is not None:
-            return reply(200, echo)
-        if request.method != 'POST':
-            return reply(400)
-        size = request.headers.get('content-length')
-        if size is not None:
-            if len(size) > 12 or not size.isdecimal():
-                return reply(400)
-            if int(size) > fanshi.MAX_CALLBACK_BYTES:
-                return reply(413)
-        body = await asyncio.wait_for(_fanshi_body(request, fanshi.MAX_CALLBACK_BYTES), timeout=5)
-        if manager.get_adapter(channel_id) is not adapter or not adapter.is_running:
-            return reply(404)
-        if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() == (
-                'application/x-www-form-urlencoded'):
-            echo = fanshi.echo_value(body.decode('ascii'))
-            return reply(200, echo) if echo is not None else reply(400)
-        event = adapter.decode_callback(body)
-    except fastapi.HTTPException as exc:
-        return reply(exc.status_code)
-    except (ValueError, RecursionError, asyncio.TimeoutError, ClientDisconnect):
-        return reply(400)
-    try:
-        await adapter.accept_event(event)
-    except fanshi.FanshiEventError:
-        return reply(400)
-    return reply(200, 'ok')
+    if adapter is None or adapter.platform != platform or not adapter.is_running:
+        return PlainTextResponse('', status_code=404, headers={'Cache-Control': 'no-store'})
+    return await adapter.handle_callback(request, callback_path)
 
 
 # ── User Management ──────────────────────────────────────────────────────────

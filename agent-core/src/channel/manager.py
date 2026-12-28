@@ -613,7 +613,7 @@ class ChannelManager:
                     ok, reason = False, f'health check raised: {e}'
                 self._health[channel_id] = (ok, reason)
                 if ok:
-                    return True, ''
+                    return True, reason
                 last_reason = reason or last_reason
             if time.time() >= deadline:
                 return False, f'channel "{channel_id}" not connected: {last_reason}'
@@ -667,7 +667,8 @@ class ChannelManager:
                 _update_status(channel_id, 'connected')
                 return
             except Exception as e:
-                if attempt < retries - 1:
+                from channel.adapter import ChannelConfigError
+                if attempt < retries - 1 and not isinstance(e, ChannelConfigError):
                     print(f'[channel] {channel_id} start failed (attempt {attempt + 1}/{retries}), '
                           f'retrying in {delay}s: {e}')
                     await asyncio.sleep(delay)
@@ -677,6 +678,7 @@ class ChannelManager:
                     await self._push_error(error_msg)
                     self._health[channel_id] = (False, str(e))
                     _update_status(channel_id, 'error')
+                    return
 
     async def _start_chat_adapter(self, adapter, channel) -> bool:
         channel_id = channel['id']
@@ -985,11 +987,14 @@ class ChannelManager:
         if files:
             from channel import media
             attachments, file_errors = media.resolve_outbound(files, adapter.platform)
-            unsupported = [a for a in attachments
-                           if a.kind not in adapter.SUPPORTED_FILE_KINDS]
-            for a in unsupported:
-                file_errors.append(f'{a.path}: {adapter.platform} adapter cannot send {a.kind}')
-            attachments = [a for a in attachments if a.kind in adapter.SUPPORTED_FILE_KINDS]
+            valid_attachments = []
+            for attachment in attachments:
+                error = adapter.attachment_error(attachment)
+                if error:
+                    file_errors.append(f'{attachment.path}: {error}')
+                else:
+                    valid_attachments.append(attachment)
+            attachments = valid_attachments
             if not attachments and not text:
                 return 'Error: nothing sent.\n' + '\n'.join(file_errors)
 
@@ -1035,7 +1040,7 @@ class ChannelManager:
             if 'not initialized' in error_msg or 'not running' in error_msg:
                 result = (
                     f'Error: Channel adapter is not connected.\n'
-                    f'Cause: The WebSocket connection may have dropped silently.\n'
+                    f'Cause: The adapter was stopped or its transport is unavailable.\n'
                     f'Solution: Go to Settings → Channels and click Restart.'
                 )
             else:
@@ -1095,7 +1100,7 @@ class ChannelManager:
                 'trusted_bots': ch_cfg.get('trusted_bots', []),
                 'chat_only': chat_only.enabled(ch_cfg),
                 'status': adapter.status() if adapter else 'disconnected',
-                'health_error': '' if not health or health[0] else health[1],
+                'health_error': health[1] if health else '',
                 'active_input': channel_id in self.active_input_channels,
                 'active_output': channel_id in self.active_output_channels,
             })

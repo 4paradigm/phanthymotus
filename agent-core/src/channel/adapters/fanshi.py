@@ -12,8 +12,13 @@ from urllib.parse import parse_qs, urlsplit
 import aiohttp
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import PlainTextResponse
 
-from channel.adapter import KIND_IMAGE, ChannelAdapter, InboundMessage, PartialSendError
+from channel.adapter import (
+    KIND_IMAGE, ChannelAdapter, ChannelConfigError, InboundMessage, PartialSendError,
+)
 from channel.media import limit_for
 
 
@@ -115,7 +120,18 @@ class FanshiAdapter(ChannelAdapter):
 
     @classmethod
     def normalize_config(cls, channel_id: str, config: dict) -> dict:
-        return _normalize_config(channel_id, config)
+        try:
+            return _normalize_config(channel_id, config)
+        except ValueError as exc:
+            raise ChannelConfigError(str(exc)) from None
+
+    def attachment_error(self, attachment) -> str:
+        error = super().attachment_error(attachment)
+        if error:
+            return error
+        if attachment.mime not in ('image/png', 'image/jpeg'):
+            return '范式+ 回复图片仅支持 PNG 或 JPEG；请先转换格式。'
+        return ''
 
     @classmethod
     def public_config(cls, config: dict) -> dict:
@@ -125,17 +141,24 @@ class FanshiAdapter(ChannelAdapter):
         # A webhook adapter can verify only its local listener here. External
         # platform reachability requires a real callback, so "connected" means
         # "listening" rather than end-to-end webhook connectivity.
-        return (self._running, 'webhook listener; inbound reachability unverified'
-                if self._running else 'webhook listener not running')
+        if not self._running:
+            return False, 'webhook listener not running'
+        return True, ('' if self._inbound_verified else
+                      'webhook listener; inbound reachability unverified')
 
     def status(self) -> str:
-        return 'connected' if self._running else 'disconnected'
+        # Listening is operational, but is not proof of platform reachability.
+        # Keep this distinction visible without triggering watchdog reconnects.
+        if not self._running:
+            return 'disconnected'
+        return 'connected' if self._inbound_verified else 'degraded'
 
     def __init__(self, channel_id, platform, config, on_message):
         super().__init__(channel_id, platform, config, on_message)
         self._session = None
         self._aes_key = b''
         self._drop_counts = Counter()
+        self._inbound_verified = False
 
     def _sample_drop(self, reason: str):
         self._drop_counts[reason] += 1
@@ -145,6 +168,7 @@ class FanshiAdapter(ChannelAdapter):
 
     async def start(self):
         self.config = self.normalize_config(self.channel_id, self.config)
+        self._inbound_verified = False
         self._aes_key = _decode_base64(self.config['encoding_aes_key'].encode('ascii'))
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=True)
         self._running = True
@@ -159,6 +183,56 @@ class FanshiAdapter(ChannelAdapter):
         return (self.is_running and account == self.config['robot_account']
                 and bool(_PATH_KEY.fullmatch(key))
                 and hmac.compare_digest(key, self.config['callback_key']))
+
+    async def handle_callback(self, request: Request, path: str) -> PlainTextResponse:
+        def reply(status, content=''):
+            return PlainTextResponse(content, status_code=status,
+                                     headers={'Cache-Control': 'no-store'})
+
+        credentials = path.split('/')
+        if len(credentials) != 2 or not self.matches_callback(*credentials):
+            return reply(404)
+
+        async def read_body():
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_CALLBACK_BYTES:
+                    raise HTTPException(413)
+                body.extend(chunk)
+            return bytes(body)
+
+        try:
+            echo = echo_value(request.url.query)
+            if echo is not None:
+                return reply(200, echo)
+            if request.method != 'POST':
+                return reply(400)
+            size = request.headers.get('content-length')
+            if size is not None:
+                if len(size) > 12 or not size.isdecimal():
+                    return reply(400)
+                if int(size) > MAX_CALLBACK_BYTES:
+                    return reply(413)
+            body = await asyncio.wait_for(read_body(), timeout=5)
+            # Restart/stop can run while a slow client is streaming its body.
+            if not self.is_running:
+                return reply(404)
+            if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() == (
+                    'application/x-www-form-urlencoded'):
+                echo = echo_value(body.decode('ascii'))
+                return reply(200, echo) if echo is not None else reply(400)
+            event = self.decode_callback(body)
+        except HTTPException as exc:
+            return reply(exc.status_code)
+        except (ValueError, RecursionError, asyncio.TimeoutError, ClientDisconnect):
+            return reply(400)
+        try:
+            await self.accept_event(event)
+        except FanshiEventError:
+            return reply(400)
+        # A challenge alone does not prove that the gateway forwards POST bodies.
+        self._inbound_verified = True
+        return reply(200, 'ok')
 
     async def accept_event(self, event: dict):
         if event.get('eventtype') != 'MESSAGE_RECEIVE' or str(event.get('groupid')) != self.config['group_id']:
@@ -208,6 +282,8 @@ class FanshiAdapter(ChannelAdapter):
         if len(msg.files) + (msg.image_bytes is not None) > MAX_IMAGE_ITEMS:
             raise ValueError('范式+ 单次回复最多支持 10 张图片。')
 
+        # Validate every part before the first POST: a later invalid image must
+        # never leave a text-only partial delivery that a caller might resend.
         parts = []
         text = msg.text or msg.image_caption
         if text.strip():

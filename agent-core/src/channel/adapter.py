@@ -21,6 +21,9 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Awaitable
 
+from starlette.requests import Request
+from starlette.responses import Response
+
 
 # 附件类别 → 各平台据此选择上传/发送接口
 KIND_IMAGE = 'image'
@@ -106,6 +109,10 @@ class PartialSendError(RuntimeError):
         super().__init__('\n'.join(parts))
 
 
+class ChannelConfigError(ValueError):
+    """Invalid local configuration; retrying startup cannot repair it."""
+
+
 class ChannelAdapter(ABC):
     """消息平台适配器基类。"""
 
@@ -133,7 +140,14 @@ class ChannelAdapter(ABC):
     @classmethod
     def public_config(cls, config: dict) -> dict:
         """Return the configuration exposed by the add and update endpoints."""
-        return config
+        # Opt in to individual public fields rather than exposing bot credentials.
+        return {}
+
+    def attachment_error(self, attachment: Attachment) -> str:
+        """Return a pre-send validation error, or an empty string if supported."""
+        if attachment.kind not in self.SUPPORTED_FILE_KINDS:
+            return f'{self.platform} adapter cannot send {attachment.kind}'
+        return ''
 
     def __init__(self, channel_id: str, platform: str, config: dict,
                  on_message: OnMessageCallback):
@@ -163,6 +177,14 @@ class ChannelAdapter(ABC):
     @property
     def is_running(self) -> bool:
         return self._running
+
+    async def handle_callback(self, request: Request, path: str) -> Response:
+        """Handle a webhook's opaque path and request, including authentication.
+
+        Adapters own their callback credentials, protocol and response codes.
+        Platforms without HTTP callbacks reject the route by default.
+        """
+        return Response(status_code=404, headers={'Cache-Control': 'no-store'})
 
     @abstractmethod
     async def start(self) -> None:

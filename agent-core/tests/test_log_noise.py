@@ -77,7 +77,7 @@ class TestAccessFilter(unittest.TestCase):
                 self.assertTrue(self.filt.filter(record))
                 self.assertNotIn(key, record.getMessage())
                 self.assertEqual(record.getMessage(),
-                                 f'127.0.0.1:1 - "POST /api/channel/webhook/[redacted] HTTP/1.1" {status}')
+                                  f'127.0.0.1:1 - "POST /api/channel/webhook/{platform}/qa/[redacted] HTTP/1.1" {status}')
 
     def test_a_failing_poll_is_always_kept(self):
         """最重要的一条：把失败也滤掉，等于把故障变成沉默。"""

@@ -1181,7 +1181,15 @@ if __name__ == '__main__':
                             # Keep webhook access lines visible after redacting
                             # credentials. Callback traffic is operationally
                             # useful, so it intentionally bypasses poll suppression.
-                            record.args = (client, method, prefix + '[redacted]', version, status)
+                            # Platform/channel are public routing identifiers;
+                            # the adapter-owned suffix and query may be secrets.
+                            parts = path[len(prefix):].split('?', 1)[0].split('/')
+                            public = parts[:2] if len(parts) >= 3 else []
+                            safe = all(part and len(part) <= 64 and all(
+                                c.isascii() and (c.isalnum() or c in '_.-') for c in part
+                            ) for part in public)
+                            route = '/'.join(public) + '/' if public and safe else ''
+                            record.args = (client, method, prefix + route + '[redacted]', version, status)
                             return True
             msg = record.getMessage()
             if '" 2' not in msg and '" 3' not in msg:
