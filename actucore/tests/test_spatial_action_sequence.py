@@ -1940,4 +1940,16 @@ def test_cylinder_disk_capsule_geometry_and_stationary_pair_isolation():
     assert res_r_bad["ok"] is False and res_r_bad["error_code"] == "self_collision"
     assert isinstance(res_r_bad.get("pair"), list) and len(res_r_bad["pair"]) == 2
 
+    # 3. _command_ttl_ms prevents 50 ms jitter-induced hold_on_expiry stutter while respecting watchdog caps
+    from plugins.spatial.plugin import _command_ttl_ms
+    assert _command_ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 300}}) == 180
+    assert _command_ttl_ms(50.0, {"rate": {"watchdog_ms": 120, "max_command_ttl_ms": 300}}) == 120
+    # 4. wait step accepts both duration_s and duration alias
+    w_res = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "wait", "duration": 1.5}],
+    })
+    assert w_res["ok"] is True and w_res["duration_s"] == pytest.approx(1.5, abs=0.05)
+
 

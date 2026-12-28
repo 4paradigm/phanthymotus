@@ -46,6 +46,30 @@ def _joint_staleness_limit_s(rate_cfg: dict[str, Any]) -> float:
     return max(0.2, 1.5 * obs_age_ms / 1000.0)
 
 
+def _command_ttl_ms(rate_hz: float, descriptor: dict | None) -> int:
+    """Compute per-frame command ttl_ms bounded strictly by downstream watchdog & max_command_ttl_ms.
+
+    At 50 Hz (20 ms period), ``ctrl_negotiate.ttl_ms`` floors at 50 ms (~2.5 ticks), which causes
+    spurious ``hold_on_expiry`` brakes on normal 30-60 ms Python/ROS2 scheduling jitter. Targeting
+    up to 180 ms while staying strictly ``<= min(watchdog_ms, max_command_ttl_ms)`` preserves the
+    driver's watchdog safety bound without stop-go stutter.
+    """
+    period_ms = 1000.0 / max(10.0, float(rate_hz))
+    if not descriptor:
+        return max(120, int(period_ms * 6))
+    base_ttl = ctrl_negotiate.ttl_ms(rate_hz, descriptor)
+    rate_cfg = descriptor.get("rate") if isinstance(descriptor.get("rate"), dict) else {}
+    caps: list[float] = []
+    for key in ("watchdog_ms", "max_command_ttl_ms"):
+        v = rate_cfg.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            caps.append(float(v))
+    if not caps:
+        return max(base_ttl, 120)
+    ceiling = min(caps)
+    return int(min(ceiling, max(float(base_ttl), min(ceiling, 180.0))))
+
+
 def _is_abs_topic(topic: Any) -> bool:
     return isinstance(topic, str) and topic.startswith("/") and len(topic) > 1
 
@@ -1348,7 +1372,7 @@ class SpatialActionSequencePlugin:
                         raise ValueError("non-finite joint command produced by motion engine")
                     self._seq += 1
                     now_ms = int(time.time() * 1000)
-                    ttl = ctrl_negotiate.ttl_ms(self._control_hz, downstream_desc) if downstream_desc else max(120, int(period * 1000 * 6))
+                    ttl = _command_ttl_ms(self._control_hz, downstream_desc)
                     wire = ctrl_msg.build(
                         seq=self._seq,
                         values=q_cmd.tolist(),

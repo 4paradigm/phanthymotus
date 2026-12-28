@@ -1185,7 +1185,8 @@ class TrajectoryPlanner:
         else:
             step_soc = bool(raw_soc)
         if stype == "wait":
-            dur = max(0.0, _opt_float(step.get("duration_s"), 0.0, "wait.duration_s"))
+            raw_dur = step.get("duration_s") if step.get("duration_s") is not None else step.get("duration")
+            dur = max(0.0, _opt_float(raw_dur, 0.0, "wait.duration_s"))
             n = max(1, int(math.ceil(dur * self.control_hz)))
             pts = np.repeat(q_cur.reshape(1, -1), n, axis=0)
             return PlannedTrajectory(segments=[TrajectorySegment(waypoints=pts, label="wait")], duration_s=dur)
