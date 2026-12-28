@@ -138,7 +138,9 @@ class SpatialActionSequencePlugin:
         self._stop_ev = threading.Event()
         self._cmd_pub = None
         self._subs: list[Any] = []
-        self._seq = 0
+        # Seed seq from wall-clock ms so recreating the actucore container while a driver
+        # ControlSink stays running never drops commands with "seq not newer".
+        self._seq = int(time.time() * 1000)
         self._error: str | None = None
         self._eef_reject_count: int = 0
         self._skeleton_err_count: int = 0
