@@ -100,6 +100,7 @@ def build_tool_schema(
                         "movej",
                         "execute",
                         "stop_motion",
+                        "interrupt",
                     ],
                 },
                 "include_joints": {
@@ -180,8 +181,8 @@ def build_tool_schema(
             },
             "x-completion": {"actions": ["move", "movej", "execute"], "timeout": ACP_COMPLETION_TIMEOUT_S},
             "x-hooks": {
-                "on_interrupt_motion": {"action": "stop_motion"},
-                "on_interrupt_all": {"action": "stop_motion"},
+                "on_interrupt_motion": {"action": "interrupt"},
+                "on_interrupt_all": {"action": "interrupt"},
             },
             "x-is-dangerous": True,
             "x-resource": x_resources,

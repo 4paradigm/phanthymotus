@@ -495,6 +495,8 @@ class SpatialActionSequencePlugin:
             return self._handle_execute(args)
         if action == "stop_motion":
             return self._handle_stop_motion(args)
+        if action == "interrupt":
+            return self._handle_stop_motion({"part": "all"})
         return {"ok": False, "error": f"unknown action {action!r}"}
 
     # ── Lifecycle & Config Handlers ──────────────────────────────────────────

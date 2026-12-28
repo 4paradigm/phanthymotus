@@ -560,11 +560,17 @@ def test_schema_declares_completion_hooks_and_interrupt():
     plugin = _make_loaded_plugin()
     tool = plugin.get_tools()[0]
     schema = tool["inputSchema"]
-    assert "interrupt" not in schema["properties"]["action"]["enum"]
+    # 'interrupt' is a system-only hook action (not in x-action-params) so LLM calls to
+    # stop_motion do NOT broadcast on_interrupt_all and pause whole_body_servo / base.
+    assert "interrupt" in schema["properties"]["action"]["enum"]
+    assert "interrupt" not in schema["x-action-params"]
     assert "stop_motion" in schema["properties"]["action"]["enum"]
     assert "move" in schema["x-completion"]["actions"]
-    assert schema["x-hooks"]["on_interrupt_all"]["action"] == "stop_motion"
+    assert schema["x-hooks"]["on_interrupt_all"]["action"] == "interrupt"
+    assert schema["x-hooks"]["on_interrupt_motion"]["action"] == "interrupt"
     assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head", "gripper"]
+    res_int = plugin.dispatch("action_sequence", {"action": "interrupt"})
+    assert res_int["ok"] is True and res_int["stopped"] is True
 
 
 def test_following_error_rad_defaults_and_safety_bounds_consistent():
