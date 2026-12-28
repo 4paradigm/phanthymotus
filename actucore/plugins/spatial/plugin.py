@@ -188,7 +188,6 @@ class SpatialActionSequencePlugin:
             build_tool_schema(
                 part_enum=part_names,
                 frame_enum=self._frames.list_names(),
-                custom_frame_enum=self._frames.custom_names(),
                 resources=resources,
                 cmd_topic=self._cmd_topic,
                 following_error_rad=self._configured_following_error_rad,
@@ -461,10 +460,6 @@ class SpatialActionSequencePlugin:
             return self._handle_execute(args)
         if action == "stop_motion":
             return self._handle_stop_motion(args)
-        if action == "set_frame":
-            return self._handle_set_frame(args)
-        if action == "remove_frame":
-            return self._handle_remove_frame(args)
         return {"ok": False, "error": f"unknown action {action!r}"}
 
     # ── Lifecycle & Config Handlers ──────────────────────────────────────────
@@ -610,9 +605,6 @@ class SpatialActionSequencePlugin:
         if self._running or self._node is not None or self._worker is not None:
             self._handle_stop()
 
-        # Clear session-scoped external frames on fresh start (fail-closed)
-        self._frames.clear()
-
         descriptor = args.get("downstream_descriptor") or args.get("control_interface") or {}
         if not (isinstance(descriptor, dict) and descriptor):
             return {
@@ -746,7 +738,6 @@ class SpatialActionSequencePlugin:
                 node.destroy_node()
             except Exception:
                 pass
-        self._frames.clear()
         self._urdf_event.clear()
         return {"ok": True, "running": False}
 
@@ -858,7 +849,6 @@ class SpatialActionSequencePlugin:
                 for k, v in self._eff_workspace_bounds_m.items()
             },
             "frames": self._frames.list_names(),
-            "custom_frames": self._frames.list_custom_dicts(),
             "body_landmarks_m": tree.body_landmarks_m(fk),
             "parts": parts_out,
         }
@@ -1032,25 +1022,6 @@ class SpatialActionSequencePlugin:
         if engine is None:
             return {"ok": True, "stopped": True, "part": part, "global_estop": False}
         return engine.stop_motion(part)
-
-    def _handle_set_frame(self, args: dict) -> dict:
-        try:
-            entry = self._frames.set_frame(
-                name=str(args.get("name") or ""),
-                translation_m=args.get("translation_m") or [0.0, 0.0, 0.0],
-                rotation_quat_xyzw=args.get("rotation_quat_xyzw") or [0.0, 0.0, 0.0, 1.0],
-                parent=str(args.get("parent") or "base"),
-            )
-            return {"ok": True, "frame": entry, "frames": self._frames.list_names()}
-        except (ValueError, KeyError) as exc:
-            return {"ok": False, "error": str(exc)}
-
-    def _handle_remove_frame(self, args: dict) -> dict:
-        try:
-            res = self._frames.remove_frame(str(args.get("frame_name") or ""))
-            return {"ok": True, **res}
-        except (ValueError, KeyError) as exc:
-            return {"ok": False, "error": str(exc)}
 
     # ── ROS 2 Runtime Loop (optional in host unit tests) ─────────────────────
 

@@ -383,21 +383,13 @@ def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
     assert res["segments"] == 3
 
 
-def test_frames_session_scoped_clear_on_restart():
+def test_frames_builtin_and_dynamic_only():
     plugin = _make_loaded_plugin()
-    r = plugin.dispatch("action_sequence", {
-        "action": "set_frame",
-        "name": "ext_cam",
-        "parent": "base",
-        "translation_m": [0.5, 0.0, 1.0],
-        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
-    })
-    assert r["ok"] is True and "ext_cam" in r["frames"]
-    # Restart clears session memory frames (fail-closed)
-    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
-    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    actions = plugin.get_tools()[0]["inputSchema"]["properties"]["action"]["enum"]
+    assert "set_frame" not in actions and "remove_frame" not in actions
     st = plugin.dispatch("action_sequence", {"action": "get_state"})
-    assert "ext_cam" not in st["frames"]
+    assert "base" in st["frames"] and "relative" in st["frames"] and "torso" in st["frames"]
+    assert "custom_frames" not in st
 
 
 # ── 3. Multi-Part control/eef Stream & Unit-Separated Contact Guard ──────────
@@ -1048,7 +1040,7 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     q0 = {n: 0.0 for n in p_rot._tree.act_joint_names}
     p_rot.update_joint_state(list(q0.keys()), list(q0.values()), stamp_ms=int(time.time() * 1000))
     st0 = p_rot.dispatch("action_sequence", {"action": "get_state"})
-    assert st0["running"] is True and "torso_tilt_deg" in st0 and "custom_frames" in st0
+    assert st0["running"] is True and "torso_tilt_deg" in st0 and "workspace_bounds_m" in st0
     # 0.75 rad (~43 deg) waist pitch must be rejected by movej posture guard
     bad_tilt = p_rot.dispatch(
         "action_sequence",
@@ -1668,22 +1660,18 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     })
     assert too_long["ok"] is False and too_long["error_code"] == "duration_exceeds_timeout"
 
-    # 6. look_at honors custom frame, move(part='head', position=None) rejects missing_target,
+    # 6. look_at honors dynamic frame ('torso'), move(part='head', position=None) rejects missing_target,
     #    and non-numeric speed returns structured error instead of raising TypeError.
-    plugin.dispatch("action_sequence", {
-        "action": "set_frame",
-        "name": "shifted",
-        "parent": "base",
-        "translation_m": [0.0, 0.5, 0.0],
-        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
-    })
+    T_torso_shifted = np.eye(4, dtype=float)
+    T_torso_shifted[:3, 3] = [0.0, 0.5, 0.9]
+    plugin._frames.update_dynamic_frame("torso", T_torso_shifted)
     p_base = plugin._planner.plan_execute(
         plugin._q_meas,
         steps=[{"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]}],
     )
     p_shifted = plugin._planner.plan_execute(
         plugin._q_meas,
-        steps=[{"type": "look_at", "part": "head", "frame": "shifted", "target_m": [1.0, 0.0, 1.4]}],
+        steps=[{"type": "look_at", "part": "head", "frame": "torso", "target_m": [1.0, 0.0, 0.5]}],
     )
     head_yaw_i = plugin._tree.act_joint_names.index("head_yaw")
     assert abs(p_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
@@ -1721,16 +1709,12 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     partial_stale = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.1}})
     assert partial_stale["ok"] is False and partial_stale["error_code"] == "stale_joint_observation"
 
-    # 9. Parallel look_at honors custom frame, loop(repeat=-1) inherits top-level ping_pong,
-    #    move(part='torso') reports recruited_shared_torso=True, and schema parent enum includes 'torso'.
+    # 9. Parallel look_at honors dynamic frame ('torso'), loop(repeat=-1) inherits top-level ping_pong,
+    #    and move(part='torso') reports recruited_shared_torso=True.
     p_clean = _make_loaded_plugin()
-    p_clean.dispatch("action_sequence", {
-        "action": "set_frame",
-        "name": "shifted",
-        "parent": "base",
-        "translation_m": [0.0, 0.5, 0.0],
-        "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
-    })
+    T_torso_par = np.eye(4, dtype=float)
+    T_torso_par[:3, 3] = [0.0, 0.5, 0.9]
+    p_clean._frames.update_dynamic_frame("torso", T_torso_par)
     mv_torso = p_clean.dispatch("action_sequence", {"action": "move", "part": "torso", "frame": "base", "position": [None, None, 1.05], "dry_run": True})
     assert mv_torso["ok"] is True and mv_torso["recruited_shared_torso"] is True
     p_par_base = p_clean._planner.plan_execute(
@@ -1743,7 +1727,7 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     p_par_shifted = p_clean._planner.plan_execute(
         p_clean._q_meas,
         steps=[{"parallel": [
-            {"type": "look_at", "part": "head", "frame": "shifted", "target_m": [1.0, 0.0, 1.4]},
+            {"type": "look_at", "part": "head", "frame": "torso", "target_m": [1.0, 0.0, 0.5]},
             {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
         ]}],
     )
@@ -1754,7 +1738,6 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
         "ping_pong": True,
     })
     assert loop_pp["ok"] is True and loop_pp["ping_pong"] is True
-    assert "torso" in p_clean.get_tools()[0]["inputSchema"]["properties"]["parent"]["enum"]
 
     # 10. movej exceeding ACP_COMPLETION_TIMEOUT_S is rejected, and urdf_neutral home matches tree.q_nom
     p_clean._q_startup = None

@@ -14,7 +14,6 @@ def build_tool_schema(
     *,
     part_enum: Iterable[str] = ("all",),
     frame_enum: Iterable[str] = ("base", "relative"),
-    custom_frame_enum: Iterable[str] = (),
     resources: Iterable[str] = (),
     cmd_topic: str = "/actucore/spatial_action_sequence/cmd",
     following_error_rad: float = DEFAULT_FOLLOWING_ERROR_RAD,
@@ -22,8 +21,6 @@ def build_tool_schema(
 ) -> dict:
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
-    parents = list(dict.fromkeys(["base", *[str(f) for f in frames if f and str(f) != "relative"]]))
-    removable = list(dict.fromkeys([str(f) for f in custom_frame_enum if f]))
     x_resources = list(dict.fromkeys([str(r) for r in resources if r]))
 
     return {
@@ -85,8 +82,6 @@ def build_tool_schema(
                         "movej",
                         "execute",
                         "stop_motion",
-                        "set_frame",
-                        "remove_frame",
                     ],
                 },
                 "part": {
@@ -97,7 +92,7 @@ def build_tool_schema(
                 "frame": {
                     "type": "string",
                     "enum": frames,
-                    "description": f"参考系（{', '.join(frames)} 或 set_frame 注册的外部系）",
+                    "description": f"参考系（当前可选：{', '.join(frames)}）",
                 },
                 "motion": {
                     "type": "string",
@@ -152,29 +147,6 @@ def build_tool_schema(
                     "default": False,
                     "description": "接触探测模式（仅 move 与 execute 单步生效，movej 不适用）：true 时跟踪误差超限按探测到位正常完成，false 报 blocked_by_contact",
                 },
-                "name": {
-                    "type": "string",
-                    "description": "新外部参考系名（会话内存态，重启自动清空）",
-                },
-                "parent": {
-                    "type": "string",
-                    "enum": parents,
-                    "description": f"父参考系（默认 base，可选：{', '.join(parents)}）",
-                },
-                "translation_m": {
-                    "type": "array",
-                    "description": "平移 [x, y, z]（米）",
-                },
-                "rotation_quat_xyzw": {
-                    "type": "array",
-                    "default": [0.0, 0.0, 0.0, 1.0],
-                    "description": "单位四元数 [qx, qy, qz, qw]",
-                },
-                "frame_name": {
-                    "type": "string",
-                    **({"enum": removable} if removable else {}),
-                    "description": f"要删除的自定义外部参考系名（当前：{', '.join(removable) if removable else '无'}）",
-                },
             },
             "x-action-params": {
                 "get_state": {
@@ -196,14 +168,6 @@ def build_tool_schema(
                 "stop_motion": {
                     "params": ["part"],
                     "description": "平滑停止当前序列/循环/跟随并保持当前姿态；part 默认 'all'，不触发全机急停。",
-                },
-                "set_frame": {
-                    "params": ["name", "parent", "translation_m", "rotation_quat_xyzw"],
-                    "description": "注册或更新当前会话外部参考系（内存态，重启自动清空防过期外参）。",
-                },
-                "remove_frame": {
-                    "params": ["frame_name"],
-                    "description": "删除自定义外部参考系（内置 base 与 relative 不可删除）。",
                 },
             },
             "x-completion": {"actions": ["move", "movej", "execute"], "timeout": ACP_COMPLETION_TIMEOUT_S},
