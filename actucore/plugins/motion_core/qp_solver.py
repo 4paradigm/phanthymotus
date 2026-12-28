@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import time
 from typing import Iterable
 
 import numpy as np
@@ -217,8 +218,8 @@ class WholeBodyQPSolver:
         tree: KinematicTree,
         collision: CollisionChecker | None = None,
         *,
-        damping: float = 1e-3,
-        posture_weight: float = 0.002,
+        damping: float = 2e-3,
+        posture_weight: float = 0.003,
         upright_weight: float = 0.03,
         com_xy_limit_m: float | None = None,
     ):
@@ -238,8 +239,18 @@ class WholeBodyQPSolver:
     ) -> np.ndarray:
         """Parameter-free physical weighting: URDF kinetic-energy inertia M_ii(q)
         multiplied by a smooth logarithmic joint-limit barrier 1 / (4 u (1 - u)).
+        Floors distal joint inertia within each part (>= 15% of part median) so
+        ultra-light distal wrist joints do not whip wildly in 3-DoF null space.
         """
         w = base_inertia.copy() if base_inertia is not None else self.tree.joint_effective_inertia(fk)
+        for pspec in self.tree.parts.values():
+            if len(pspec.act_indices) >= 3:
+                p_vals = np.array([w[idx] for idx in pspec.act_indices], dtype=float)
+                p_floor = 0.15 * float(np.median(p_vals))
+                if p_floor > 0.0:
+                    for idx in pspec.act_indices:
+                        if w[idx] < p_floor:
+                            w[idx] = p_floor
         for i in range(self.tree.dof):
             if self.tree.act_types[i] == "continuous" or self.tree.act_locked[i]:
                 continue
@@ -596,15 +607,17 @@ class WholeBodyQPSolver:
         rot_tol_rad: float = 0.03,
         dt: float = 0.05,
         lock_relative_pair: tuple[str, str, np.ndarray, np.ndarray] | None = None,
-        restarts: int = 2,
+        restarts: int = 3,
+        time_budget_s: float = 1.5,
     ) -> QPSolveResult:
-        """Iterative whole-body IK with generic singularity-escape multi-start."""
+        """Iterative whole-body IK with bounded singularity-escape multi-start."""
+        t0 = time.monotonic()
         q0 = np.asarray(q_seed, dtype=float).copy()
         best = self._run_ik_from_seed(
             q0, tasks, q_obs=q_obs, allow_shared_ancestors=allow_shared_ancestors, max_iters=max_iters,
             pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, dt=dt, lock_relative_pair=lock_relative_pair,
         )
-        if best.converged or restarts <= 0:
+        if best.converged or restarts <= 0 or (time.monotonic() - t0) >= time_budget_s:
             return best
 
         # Build generic interior-escape seeds strictly on active joints
@@ -643,13 +656,17 @@ class WholeBodyQPSolver:
             escape_seeds.append(q_rand)
 
         converged_candidates: list[QPSolveResult] = []
-        for seed in escape_seeds:
+        for seed in escape_seeds[: max(0, int(restarts))]:
+            if (time.monotonic() - t0) >= time_budget_s:
+                break
             cand = self._run_ik_from_seed(
                 seed, tasks, q_obs=q_obs, allow_shared_ancestors=allow_shared_ancestors, max_iters=max_iters,
                 pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, dt=dt, lock_relative_pair=lock_relative_pair,
             )
             if cand.converged:
                 converged_candidates.append(cand)
+                if len(converged_candidates) >= 2:
+                    break
             elif (cand.max_pos_err_m + cand.max_rot_err_rad) < (best.max_pos_err_m + best.max_rot_err_rad):
                 best = cand
 

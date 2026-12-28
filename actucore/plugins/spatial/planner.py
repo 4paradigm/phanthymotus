@@ -607,7 +607,7 @@ class TrajectoryPlanner:
             ancestor_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
             if self.tree.shared_ancestor_indices and not any(pn in ancestor_parts for pn in target_parts):
                 probe = self.solver.solve_ik(
-                    q_start, tasks, q_obs=q_obs, allow_shared_ancestors=True, max_iters=50
+                    q_start, tasks, q_obs=q_obs, allow_shared_ancestors=True, max_iters=45, restarts=1, time_budget_s=0.8
                 )
                 if probe.converged:
                     fk_probe = self.tree.forward_kinematics(probe.q_next, q_obs)

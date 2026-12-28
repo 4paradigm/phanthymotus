@@ -136,7 +136,7 @@ def build_tool_schema(
                 },
                 "steps": {
                     "type": "array",
-                    "description": "动作序列 JSON（每步必填 type；双臂同步用 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}；仅循环部分动作时前面放抬手入场步，循环体用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹，避免把入场路径也重复）",
+                    "description": "动作序列 JSON（每步必填 type；双臂同步用 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}；仅循环部分动作时前面放抬手入场步，循环体用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹；注意 execute 内每步的 frame='relative' 都是相对【上一步终点】累加，不是相对序列起点，抬手后循环摆动只写摆动增量勿重复写抬高量）",
                 },
                 "repeat": {
                     "type": "integer",
@@ -171,7 +171,7 @@ def build_tool_schema(
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at(position 或 target_m)/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact，精细直线操作可在 move 步骤显式传 \"motion\":\"linear\"。",
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at(position 或 target_m)/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；注意每步 frame='relative' 均相对【上一步终点】增量叠加（例如先 relative 抬手 [0,0,0.3] 后，循环左右摆应写 [0,-0.1,0]/[0,0.1,0] 而不是重复写 0.3）；精细直线操作可在 move 步骤显式传 \"motion\":\"linear\"。",
                 },
                 "stop_motion": {
                     "params": ["part"],
