@@ -49,6 +49,47 @@ def _is_abs_topic(topic: Any) -> bool:
     return isinstance(topic, str) and topic.startswith("/") and len(topic) > 1
 
 
+def _parse_workspace_bounds(cfg: dict) -> dict[str, tuple[float | None, float | None]]:
+    """Parse deploy-YAML workspace_bounds_m ({x/y/z: [min, max]}) and legacy workspace_z_min_m."""
+    out: dict[str, tuple[float | None, float | None]] = {
+        "x": (None, None),
+        "y": (None, None),
+        "z": (None, None),
+    }
+    raw = cfg.get("workspace_bounds_m")
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError("workspace_bounds_m must be a mapping with optional x/y/z [min, max] pairs")
+        unknown = set(raw.keys()) - {"x", "y", "z"}
+        if unknown:
+            raise ValueError(f"workspace_bounds_m has unknown axis keys: {sorted(unknown)}")
+        for axis in ("x", "y", "z"):
+            pair = raw.get(axis)
+            if pair is None:
+                continue
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"workspace_bounds_m.{axis} must be a [min, max] list of length 2")
+            lo_raw, hi_raw = pair
+            lo = None if lo_raw is None else float(lo_raw)
+            hi = None if hi_raw is None else float(hi_raw)
+            if lo is not None and not math.isfinite(lo):
+                raise ValueError(f"workspace_bounds_m.{axis}[0] must be finite")
+            if hi is not None and not math.isfinite(hi):
+                raise ValueError(f"workspace_bounds_m.{axis}[1] must be finite")
+            if lo is not None and hi is not None and lo >= hi:
+                raise ValueError(f"workspace_bounds_m.{axis} requires min < max (got [{lo}, {hi}])")
+            out[axis] = (lo, hi)
+    legacy_z_min = cfg.get("workspace_z_min_m")
+    if legacy_z_min is not None and out["z"][0] is None:
+        z_lo = float(legacy_z_min)
+        if not math.isfinite(z_lo):
+            raise ValueError("workspace_z_min_m must be finite")
+        if out["z"][1] is not None and z_lo >= out["z"][1]:
+            raise ValueError(f"workspace_z_min_m ({z_lo}) must be < workspace_bounds_m.z[1] ({out['z'][1]})")
+        out["z"] = (z_lo, out["z"][1])
+    return out
+
+
 class SpatialActionSequencePlugin:
     """Thin lifecycle, ROS 2 I/O & MCP dispatch shell for ``spatial_action_sequence``."""
 
@@ -100,11 +141,13 @@ class SpatialActionSequencePlugin:
         )
         self._max_joint_age_s: float = 0.5
         self._part_z_ranges: dict[str, list[float]] = {}
-        self._workspace_z_min_m = self._cfg.get("workspace_z_min_m")
+        self._workspace_bounds_m = _parse_workspace_bounds(self._cfg)
+        self._workspace_z_min_m = self._workspace_bounds_m["z"][0]
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
         self._collision_margin_m = float(self._cfg.get("collision_margin_m") or 0.02)
         self._urdf_topic_override = str(self._cfg.get("urdf_topic") or "")
         # Effective restart-scoped values (only updated when model is rebuilt / restarted)
+        self._eff_workspace_bounds_m = dict(self._workspace_bounds_m)
         self._eff_workspace_z_min_m = self._workspace_z_min_m
         self._eff_self_collision_check = self._self_collision_check
         self._eff_collision_margin_m = self._collision_margin_m
@@ -185,7 +228,7 @@ class SpatialActionSequencePlugin:
         collision = CollisionChecker(
             tree,
             margin_m=self._collision_margin_m,
-            workspace_z_min_m=self._workspace_z_min_m,
+            workspace_bounds_m=self._workspace_bounds_m,
             descriptor_floor_z_m=float(desc_floor) if desc_floor is not None else None,
             enabled=self._self_collision_check,
         )
@@ -263,7 +306,8 @@ class SpatialActionSequencePlugin:
             self._max_joint_age_s = max_joint_age_s
             self._part_z_ranges = z_ranges
             self._q_startup = None
-            self._eff_workspace_z_min_m = self._workspace_z_min_m
+            self._eff_workspace_bounds_m = dict(collision.workspace_bounds_m)
+            self._eff_workspace_z_min_m = collision.floor_z_m
             self._eff_self_collision_check = self._self_collision_check
             self._eff_collision_margin_m = self._collision_margin_m
             self._eff_urdf_topic_override = self._urdf_topic_override
@@ -439,6 +483,10 @@ class SpatialActionSequencePlugin:
                 "control_hz": self._control_hz,
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
+                "workspace_bounds_m": {
+                    k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()
+                },
+                "workspace_guard_active": bool(self._collision._workspace_planes) if self._collision is not None else False,
                 "workspace_z_min_m": self._eff_workspace_z_min_m,
                 "floor_guard_active": self._collision.floor_z_m is not None if self._collision is not None else False,
                 "com_guard_active": self._tree.support_radius_m is not None if self._tree is not None else False,
@@ -805,6 +853,10 @@ class SpatialActionSequencePlugin:
             "running": running,
             "base_frame": tree.base_frame_info,
             "floor_z_m": round(float(floor_z), 4) if floor_z is not None else None,
+            "workspace_bounds_m": {
+                k: [round(float(v[0]), 4) if v[0] is not None else None, round(float(v[1]), 4) if v[1] is not None else None]
+                for k, v in self._eff_workspace_bounds_m.items()
+            },
             "frames": self._frames.list_names(),
             "custom_frames": self._frames.list_custom_dicts(),
             "body_landmarks_m": tree.body_landmarks_m(fk),

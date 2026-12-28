@@ -1527,6 +1527,48 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
         p7.load_model(PRISMATIC_DUAL_ARM_URDF, bad_dof_desc)
 
 
+def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
+    """3D workspace_bounds_m (x/y/z min/max) validates config, enforces planner & CBF, and blocks LLM override."""
+    # Invalid min >= max rejected at init
+    with pytest.raises(ValueError):
+        SpatialActionSequencePlugin({"workspace_bounds_m": {"x": [0.5, 0.2]}})
+    with pytest.raises(ValueError):
+        SpatialActionSequencePlugin({"workspace_bounds_m": {"w": [0.0, 1.0]}})
+
+    # Active X/Y/Z bounds pass at neutral pose, reject violating extension, and produce CBF rows
+    wb = {"x": [-0.5, 0.75], "y": [-0.45, 0.45], "z": [0.0, 1.55]}
+    p_wb = SpatialActionSequencePlugin({"self_collision_check": False, "workspace_bounds_m": wb})
+    p_wb.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    p_wb.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    p_wb.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
+    info = p_wb.dispatch("action_sequence", {"action": "info"})
+    assert info["workspace_guard_active"] is True
+    assert info["workspace_bounds_m"]["x"] == [-0.5, 0.75]
+    assert info["workspace_bounds_m"]["y"] == [-0.45, 0.45]
+    assert info["workspace_bounds_m"]["z"] == [0.0, 1.55]
+    # LLM-callable config cannot weaken workspace_bounds_m
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [None, None]}})["ok"] is False
+    fk0 = p_wb._tree.forward_kinematics(np.zeros(p_wb._tree.dof))
+    safe0, _, _ = p_wb._collision.evaluate(fk0)
+    assert safe0 is True
+    # Swinging right arm outward (-Y) past y_min=-0.45 m triggers workspace_y_min and CBF row
+    q_out = np.zeros(p_wb._tree.dof)
+    q_out[PRISMATIC_DESC["joint_names"].index("r_j2")] = -0.9
+    fk_out = p_wb._tree.forward_kinematics(q_out)
+    safe_out, _, close_out = p_wb._collision.evaluate(fk_out)
+    assert safe_out is False
+    assert any(c.link_a == "workspace_y_min" for c in close_out)
+    A_cbf, b_cbf = p_wb._collision.cbf_inequalities(fk_out, close_pairs=close_out)
+    assert A_cbf.shape[0] >= 1 and b_cbf.shape[0] == A_cbf.shape[0]
+    # Raising right arm above z_max=1.55 m triggers workspace_z_max
+    q_up = np.zeros(p_wb._tree.dof)
+    q_up[PRISMATIC_DESC["joint_names"].index("r_j1")] = -1.2
+    fk_up = p_wb._tree.forward_kinematics(q_up)
+    safe_up, _, close_up = p_wb._collision.evaluate(fk_up)
+    assert safe_up is False
+    assert any(c.link_a == "workspace_z_max" for c in close_up)
+
+
 def test_contact_guard_ignores_uncommanded_joints_in_trajectory_and_stream():
     """Uncommanded joints driven by another card (e.g. head_servo) must not trip blocked_by_contact."""
     plugin = _make_loaded_plugin()

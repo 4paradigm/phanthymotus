@@ -96,7 +96,7 @@ def segment_segment_closest_points(
 
 
 class CollisionChecker:
-    """Whole-body self-collision and explicit floor/table plane checker."""
+    """Whole-body self-collision and explicit 3D workspace bounds (x/y/z) checker."""
 
     def __init__(
         self,
@@ -104,17 +104,37 @@ class CollisionChecker:
         *,
         margin_m: float = 0.02,
         workspace_z_min_m: float | None = None,
+        workspace_bounds_m: dict[str, tuple[float | None, float | None]] | None = None,
         descriptor_floor_z_m: float | None = None,
         enabled: bool = True,
     ):
         self.tree = tree
         self.margin_m = max(0.0, float(margin_m))
-        self.workspace_z_min_m = float(workspace_z_min_m) if workspace_z_min_m is not None else None
         self.descriptor_floor_z_m = float(descriptor_floor_z_m) if descriptor_floor_z_m is not None else None
+        raw_wb = workspace_bounds_m or {}
+        x_lo, x_hi = raw_wb.get("x", (None, None))
+        y_lo, y_hi = raw_wb.get("y", (None, None))
+        z_lo, z_hi = raw_wb.get("z", (None, None))
+        if z_lo is None and workspace_z_min_m is not None:
+            z_lo = float(workspace_z_min_m)
+        self.workspace_z_min_m = float(z_lo) if z_lo is not None else None
         # Explicit-only floor Z: never inferred heuristically from root names or disabled on penetration.
-        self.floor_z_m: float | None = (
-            self.workspace_z_min_m if self.workspace_z_min_m is not None else self.descriptor_floor_z_m
-        )
+        eff_z_lo = self.workspace_z_min_m if self.workspace_z_min_m is not None else self.descriptor_floor_z_m
+        self.floor_z_m: float | None = eff_z_lo
+        self.workspace_bounds_m: dict[str, tuple[float | None, float | None]] = {
+            "x": (float(x_lo) if x_lo is not None else None, float(x_hi) if x_hi is not None else None),
+            "y": (float(y_lo) if y_lo is not None else None, float(y_hi) if y_hi is not None else None),
+            "z": (eff_z_lo, float(z_hi) if z_hi is not None else None),
+        }
+        # Precomputed active boundary planes: (axis_idx, inward_sign, bound_val, plane_name, apply_floor_exclusions)
+        self._workspace_planes: list[tuple[int, float, float, str, bool]] = []
+        for axis_idx, axis_name in ((0, "x"), (1, "y"), (2, "z")):
+            lo_val, hi_val = self.workspace_bounds_m[axis_name]
+            if lo_val is not None:
+                pname = "workspace_table" if axis_idx == 2 else f"workspace_{axis_name}_min"
+                self._workspace_planes.append((axis_idx, 1.0, lo_val, pname, axis_idx == 2))
+            if hi_val is not None:
+                self._workspace_planes.append((axis_idx, -1.0, hi_val, f"workspace_{axis_name}_max", False))
         self.enabled = bool(enabled)
 
         self.capsules: list[Capsule] = self._parse_capsules(tree.urdf_xml)
@@ -428,7 +448,7 @@ class CollisionChecker:
 
         Returns ``(is_safe, min_clearance_m, active_close_pairs)``.
         """
-        if not self.enabled and self.floor_z_m is None:
+        if not self.enabled and not self._workspace_planes:
             return True, float("inf"), []
 
         min_clear = float("inf")
@@ -480,20 +500,28 @@ class CollisionChecker:
                     # report the window threshold as a conservative lower bound instead of inf/null.
                     min_clear = thresh
 
-        # 2. Explicit floor/table plane for ALL actuated-movable links
-        if self.floor_z_m is not None:
-            z_min = self.floor_z_m
+        # 2. Explicit 3D workspace boundary planes (x/y/z min/max) for ALL actuated-movable links
+        for axis_idx, inward_sign, bound_val, plane_name, use_floor_excl in self._workspace_planes:
+            nrm = np.zeros(3, dtype=float)
+            nrm[axis_idx] = inward_sign
             for idx, cap in enumerate(self.capsules):
-                if not present[idx] or cap.link not in self._upper_movable_links or cap.link in self._floor_excluded_links:
+                if not present[idx] or cap.link not in self._upper_movable_links:
+                    continue
+                if use_floor_excl and cap.link in self._floor_excluded_links:
                     continue
                 pa1, pa2 = p1_arr[idx], p2_arr[idx]
-                low_pt = pa1 if pa1[2] <= pa2[2] else pa2
-                clear = float(low_pt[2]) - cap.radius - z_min
+                if inward_sign > 0.0:
+                    ext_pt = pa1 if pa1[axis_idx] <= pa2[axis_idx] else pa2
+                    clear = float(ext_pt[axis_idx]) - cap.radius - bound_val
+                else:
+                    ext_pt = pa1 if pa1[axis_idx] >= pa2[axis_idx] else pa2
+                    clear = bound_val - (float(ext_pt[axis_idx]) + cap.radius)
                 if clear < min_clear:
                     min_clear = clear
                 if clear < thresh:
-                    table_pt = np.array([low_pt[0], low_pt[1], z_min], dtype=float)
-                    close.append(CollisionPairInfo("workspace_table", cap.link, clear, table_pt, low_pt, np.array([0.0, 0.0, 1.0])))
+                    wall_pt = ext_pt.copy()
+                    wall_pt[axis_idx] = bound_val
+                    close.append(CollisionPairInfo(plane_name, cap.link, clear, wall_pt, ext_pt, nrm))
 
         is_safe = min_clear >= self.margin_m
         return is_safe, min_clear, close

@@ -416,5 +416,11 @@ plugins:
     max_torso_tilt_deg: 20.0
     self_collision_check: true
     collision_margin_m: 0.02
-    workspace_z_min_m: null
+    # 三维工作空间安全围栏（base_link 坐标系，单位 m，null 表示该方向不限）：
+    # 规划期（碰撞校验 / Bi-RRT）与 50 Hz 伺服期（CBF 屏障）均生效；
+    # z[0] 为 null 时自动回退使用驱动 descriptor 声明的 floor_z_m（如有）。
+    workspace_bounds_m:
+      x: [null, null]
+      y: [null, null]
+      z: [null, null]
     urdf_topic: ""

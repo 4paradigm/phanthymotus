@@ -217,7 +217,7 @@ class TrajectoryPlanner:
                         clearance_m=round(float(clear), 4),
                         margin_m=round(float(self.collision.margin_m), 4),
                         sample_index=idx,
-                        hint="try motion='avoid', adjust waypoint, or raise workspace_z_min_m clearance",
+                        hint="try motion='avoid', adjust waypoint, or stay within workspace_bounds_m",
                     )
                 if idx > 0:
                     running_clear_floor = min(self.collision.margin_m, max(running_clear_floor, clear))
