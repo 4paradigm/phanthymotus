@@ -32,6 +32,7 @@ reports and what the engine can actually detect cannot drift apart.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import os
@@ -52,6 +53,19 @@ from utils.model_downloader import VOP_MODEL_BUNDLES
 from utils.ros_lifecycle import dispose_node
 
 from plugins.image_input import BadInput, load_image_bytes
+from plugins.vop_3d import (
+    BASE_FRAME,
+    DEFAULT_SYNC_TOLERANCE_MS,
+    DEPTH_FORMAT,
+    DepthDecodeError,
+    MountBuffer,
+    TFBuffer,
+    decode_depth_zlib,
+    extract_mount_spec,
+    localize_object_3d,
+    resolve_intrinsics,
+    stamp_to_ns,
+)
 
 log = logging.getLogger(__name__)
 
@@ -432,13 +446,59 @@ TOOLS = [
                 "publish_overlay": {"type": "boolean", "title": "Draw detections on the video", "description": "另发一路把检测框、类别和置信度画在画面上的视频流（{output}/overlay_img）。每帧多一次绘制和 JPEG 编码，所以默认关闭，要看或录像时再开", "default": False, "scope": "instance"},
             },
         },
-        "topic_in":  [{"format": "image/jpeg", "desc": "camera image input"}],
+        "topic_in": [
+            {"format": "image/jpeg", "desc": "camera image input"},
+            {"format": DEPTH_FORMAT, "desc": "aligned depth map (optional, 640x480 uint16 mm zlib, enables 3D localization in base_link)"},
+        ],
         "topic_out": [
             {"format": "data/json",  "desc": "detected objects with positions"},
             {"format": "image/jpeg", "desc": "detections drawn on the frame (publish_overlay)"},
         ],
     }
 ]
+
+
+def _split_input_topics(args: dict, camera_info=None) -> tuple[str, str]:
+    """Split wired input topics into (rgb_topic, depth_topic) without hardcoding names."""
+    topics: list[str] = []
+    for topic in (args.get("input_topics") or ()):
+        if isinstance(topic, str) and topic and topic not in topics:
+            topics.append(topic)
+    single = args.get("input_topic")
+    if isinstance(single, str) and single and single not in topics:
+        topics.insert(0, single)
+    explicit_depth = args.get("depth_topic")
+    if isinstance(explicit_depth, str) and explicit_depth and explicit_depth not in topics:
+        topics.append(explicit_depth)
+    if not topics:
+        return "", ""
+
+    from plugins.camera_info import for_topic as _camera_for_topic
+
+    rgb_topic = ""
+    depth_topic = ""
+    unclassified: list[str] = []
+    for topic in topics:
+        decl = _camera_for_topic(camera_info, topic)
+        fmt = decl.get("format") if isinstance(decl, dict) else ""
+        if fmt == DEPTH_FORMAT:
+            if not depth_topic:
+                depth_topic = topic
+        elif fmt == "image/jpeg":
+            if not rgb_topic:
+                rgb_topic = topic
+        else:
+            unclassified.append(topic)
+
+    if explicit_depth and not depth_topic and explicit_depth in unclassified:
+        depth_topic = explicit_depth
+        unclassified.remove(explicit_depth)
+    for topic in unclassified:
+        if not rgb_topic:
+            rgb_topic = topic
+        elif not depth_topic:
+            depth_topic = topic
+    return rgb_topic, depth_topic
 
 
 # ── ROS2 Node (one per instance/topic) ────────────────────────────────────────
@@ -449,13 +509,18 @@ class _VOPNode(Node):
     def __init__(self, input_topic: Optional[str], model, confidence: float, fps: float,
                  node_suffix: str, vocabulary: Optional[list] = None,
                  publish_bbox: bool = True, publish_color: str = "name",
-                 publish_overlay: bool = False):
+                 publish_overlay: bool = False,
+                 depth_topic: Optional[str] = None,
+                 rgb_camera_info: Optional[dict] = None,
+                 depth_camera_info: Optional[dict] = None,
+                 sync_tolerance_ms: float = DEFAULT_SYNC_TOLERANCE_MS):
         super().__init__(f"vop_{node_suffix}" if node_suffix else "vop")
         # Topic-less is a supported mode, as in plugins/tts.py: a card driven
         # only by recognize_by_photo has no camera to subscribe to, but still
         # wants somewhere to publish so the canvas shows the flow. The fallback
         # output is fixed because there is no input topic to derive it from.
         self._input_topic = input_topic or ''
+        self._depth_topic = depth_topic or ''
         self._output_topic = output_topic_for(input_topic)
         self._model = model
         self._vocabulary = list(vocabulary or [])
@@ -464,6 +529,27 @@ class _VOPNode(Node):
         self._publish_bbox = bool(publish_bbox)
         self._publish_color = publish_color if publish_color in COLOR_LEVELS else "name"
         self._frame_interval = 1.0 / max(fps, 0.1)
+
+        self._rgb_camera_info = dict(rgb_camera_info or {})
+        self._depth_camera_info = dict(depth_camera_info or {})
+        self._sync_tolerance_ns = int(max(1.0, float(sync_tolerance_ms)) * 1_000_000)
+        self._depth_sub: Optional[object] = None
+        self._mount_sub: Optional[object] = None
+        self._tf_sub: Optional[object] = None
+        self._tf_static_sub: Optional[object] = None
+        self._depth_lock = threading.Lock()
+        self._depth_buffer: deque[tuple[int, bytes, str]] = deque(maxlen=10)
+        self._saw_unstamped_depth = False
+        self._mount_spec = (
+            extract_mount_spec(self._rgb_camera_info, self._depth_camera_info)
+            if self._depth_topic else {"kind": "none"}
+        )
+        self._mount_buffer = (
+            MountBuffer() if self._mount_spec.get("kind") == "mount_topic" else None
+        )
+        self._tf_buffer = (
+            TFBuffer() if self._mount_spec.get("kind") == "tf" else None
+        )
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
         # Only for a camera stream, and only when asked for: an idle publisher
@@ -511,6 +597,11 @@ class _VOPNode(Node):
                 self._sub = self.create_subscription(
                     CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
                 )
+                if self._depth_topic and self._depth_sub is None:
+                    self._depth_sub = self.create_subscription(
+                        CompressedImage, self._depth_topic, self._depth_cb, _LOW_LAT_QOS
+                    )
+                    self._start_mount_subscriptions()
                 self._worker = threading.Thread(target=self._inference_worker, daemon=True,
                                                 name=f"vop_worker_{self._input_topic}")
                 self._worker.start()
@@ -544,6 +635,141 @@ class _VOPNode(Node):
             log.info(f"[vop] stopped: {self._input_topic or '(no topic)'}")
             return self._status()
 
+    def _start_mount_subscriptions(self) -> None:
+        kind = self._mount_spec.get("kind")
+        if kind == "mount_topic" and self._mount_sub is None:
+            self._mount_sub = self.create_subscription(
+                String, self._mount_spec["topic"], self._mount_cb, _LOW_LAT_QOS
+            )
+        elif kind == "tf" and self._tf_sub is None and self._tf_buffer is not None:
+            try:
+                from tf2_msgs.msg import TFMessage
+            except ImportError:
+                return
+            static_qos = QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=10,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self._tf_sub = self.create_subscription(
+                TFMessage, "/tf", self._tf_cb, _LOW_LAT_QOS
+            )
+            self._tf_static_sub = self.create_subscription(
+                TFMessage, "/tf_static", self._tf_static_cb, static_qos
+            )
+
+    def _depth_cb(self, msg: CompressedImage):
+        stamp_ns = stamp_to_ns(msg.header)
+        if stamp_ns is None:
+            with self._depth_lock:
+                self._saw_unstamped_depth = True
+            return
+        frame_id = str(getattr(msg.header, "frame_id", "") or "").strip().lstrip("/")
+        with self._depth_lock:
+            self._depth_buffer.append((stamp_ns, bytes(msg.data), frame_id))
+
+    def _mount_cb(self, msg: String):
+        if self._mount_buffer is not None:
+            self._mount_buffer.push_json(msg.data)
+
+    def _tf_cb(self, msg):
+        if self._tf_buffer is not None:
+            self._tf_buffer.push_tf_message(msg, is_static=False)
+
+    def _tf_static_cb(self, msg):
+        if self._tf_buffer is not None:
+            self._tf_buffer.push_tf_message(msg, is_static=True)
+
+    def _resolve_3d_context(
+        self, header
+    ) -> tuple[Optional[tuple[np.ndarray, int, tuple[float, float, float, float], np.ndarray, str]], Optional[str]]:
+        rgb_stamp_ns = stamp_to_ns(header)
+        if rgb_stamp_ns is None:
+            return None, "missing_timestamp"
+
+        with self._depth_lock:
+            depth_samples = list(self._depth_buffer)
+            saw_unstamped = self._saw_unstamped_depth
+        if not depth_samples:
+            return None, "missing_timestamp" if saw_unstamped else "missing_depth"
+
+        depth_stamp_ns, depth_payload, depth_frame_id = min(
+            depth_samples, key=lambda item: abs(item[0] - rgb_stamp_ns)
+        )
+        if abs(depth_stamp_ns - rgb_stamp_ns) > self._sync_tolerance_ns:
+            return None, "depth_timestamp_mismatch"
+
+        try:
+            depth_m = decode_depth_zlib(depth_payload)
+        except DepthDecodeError:
+            return None, "invalid_depth_payload"
+
+        intrinsics, intr_err = resolve_intrinsics(
+            self._rgb_camera_info, self._depth_camera_info, depth_m.shape
+        )
+        if intr_err is not None or intrinsics is None:
+            return None, intr_err or "missing_intrinsics"
+
+        kind = self._mount_spec.get("kind")
+        if kind == "mount_topic" and self._mount_buffer is not None:
+            mode = self._mount_spec.get("mode", "dynamic")
+            mat, mount_err = self._mount_buffer.lookup(
+                depth_stamp_ns,
+                mode=mode,
+                tolerance_ns=self._sync_tolerance_ns,
+                extra_stamp_ns=rgb_stamp_ns,
+            )
+            mount_tag = "mount"
+        elif kind == "static_matrix":
+            mat, mount_err = self._mount_spec["matrix"], None
+            mount_tag = self._mount_spec.get("tag", "static")
+        elif kind == "invalid_static":
+            mat, mount_err, mount_tag = None, self._mount_spec.get("reason", "invalid_mount_matrix"), "static"
+        elif kind == "tf" and self._tf_buffer is not None:
+            cam_frame = (
+                self._mount_spec.get("camera_frame")
+                or depth_frame_id
+                or str(getattr(header, "frame_id", "") or "").strip().lstrip("/")
+            )
+            mat, mount_err = self._tf_buffer.lookup(
+                BASE_FRAME, cam_frame, depth_stamp_ns, tolerance_ns=self._sync_tolerance_ns
+            )
+            mount_tag = "tf"
+        else:
+            mat, mount_err, mount_tag = None, "missing_mount", "mount"
+
+        if mount_err is not None or mat is None:
+            return None, mount_err or "missing_mount"
+        return (depth_m, depth_stamp_ns, intrinsics, mat, mount_tag), None
+
+    def _enrich_objects_3d(self, objects: list, boxes, mask_logits, rgb_shape: tuple[int, int], header) -> None:
+        if not objects:
+            return
+        ctx, err = self._resolve_3d_context(header)
+        if err is not None or ctx is None:
+            for obj in objects:
+                obj["pose_3d_status"] = err or "pose_3d_unavailable"
+            return
+
+        depth_m, depth_stamp_ns, intrinsics, body_from_camera, mount_tag = ctx
+        for idx, (obj, box) in enumerate(zip(objects, boxes)):
+            logit = mask_logits[idx] if mask_logits is not None and idx < len(mask_logits) else None
+            pose, status = localize_object_3d(
+                box,
+                rgb_shape,
+                depth_m,
+                intrinsics,
+                body_from_camera,
+                depth_stamp_ns,
+                mask_logit=logit,
+                mount_tag=mount_tag,
+            )
+            if pose is not None:
+                obj.update(pose)
+            else:
+                obj["pose_3d_status"] = status
+
     def _image_cb(self, msg: CompressedImage):
         now = time.monotonic()
         if now - self._last_inference_time < self._frame_interval:
@@ -567,7 +793,7 @@ class _VOPNode(Node):
 
     def _inference_worker(self):
         import cv2
-        from plugins.vision_runtime import decode_detections
+        from plugins.vision_runtime import decode_detections, decode_detections_with_masks
 
         while not self._stop_event.is_set():
             try:
@@ -582,13 +808,29 @@ class _VOPNode(Node):
                 if frame is None:
                     continue
                 outputs, meta = self._model.infer(frame)
-                boxes, scores, classes = decode_detections(
-                    outputs, meta, self._confidence
-                )
+                mask_logits = None
+                if self._depth_topic:
+                    boxes, scores, classes, mask_logits = decode_detections_with_masks(
+                        outputs,
+                        meta,
+                        self._confidence,
+                        input_size=getattr(self._model, "input_size", None),
+                    )
+                else:
+                    boxes, scores, classes = decode_detections(
+                        outputs, meta, self._confidence
+                    )
                 objects = self._extract_objects(boxes, scores, classes, frame)
+                if self._depth_topic:
+                    self._enrich_objects_3d(
+                        objects, boxes, mask_logits, frame.shape[:2], header
+                    )
                 stamp = header.stamp
                 # Zero means the camera driver left the header unstamped; several do.
-                image_stamp = stamp.sec + stamp.nanosec / 1_000_000_000 or None
+                image_stamp = (
+                    (stamp.sec + stamp.nanosec / 1_000_000_000 or None)
+                    if stamp is not None else None
+                )
                 self._publish_objects(objects, started, image_stamp=image_stamp)
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes, scores, classes, header)
@@ -716,6 +958,10 @@ class VideoObjectPerceptionPlugin:
         # view it is a dimensionless number to everyone downstream; passing the
         # declaration on is what makes it an angle. Guarded by `_nodes_lock`.
         self._upstream_camera: dict[str, dict] = {}
+        self._upstream_depth_camera: dict[str, dict] = {}
+        self._sync_tolerance_ms = float(
+            plugin_cfg.get("sync_tolerance_ms", DEFAULT_SYNC_TOLERANCE_MS)
+        )
         # Guards _nodes and _instance_configs. Every dispatch() runs on its own
         # ThreadingHTTPServer thread, so an unguarded read-modify-write of
         # _nodes can leave a started node unreachable — see
@@ -1063,7 +1309,7 @@ class VideoObjectPerceptionPlugin:
             log.warning(f"[vop] could not echo one-shot result: {error}")
             return None
 
-    def _start_node(self, node_key: str, input_topic: str):
+    def _start_node(self, node_key: str, input_topic: str, depth_topic: str = ""):
         """Create and start a VOPNode for the given topic.
 
         Registers the node before starting it so a concurrent stop can always
@@ -1083,16 +1329,24 @@ class VideoObjectPerceptionPlugin:
             publish_color = (_color_level(icfg["publish_color"])
                              if "publish_color" in icfg else self._publish_color)
             publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
+            sync_tolerance_ms = float(icfg.get("sync_tolerance_ms", self._sync_tolerance_ms))
+            rgb_cam = self._upstream_camera.get(node_key) or {}
+            depth_cam = self._upstream_depth_camera.get(node_key) or {}
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             input_for_node = input_topic or None
             node = _VOPNode(input_for_node, self._model, confidence, fps,
                             node_suffix=suffix, vocabulary=self._vocabulary,
                             publish_bbox=publish_bbox, publish_color=publish_color,
-                            publish_overlay=publish_overlay)
+                            publish_overlay=publish_overlay,
+                            depth_topic=depth_topic or None,
+                            rgb_camera_info=rgb_cam,
+                            depth_camera_info=depth_cam,
+                            sync_tolerance_ms=sync_tolerance_ms)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()
-        log.info(f"[vop] node started (background): {input_topic}")
+        log.info(f"[vop] node started (background): {input_topic}"
+                 + (f" + depth={depth_topic}" if depth_topic else ""))
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
         """`{"camera_info": [...]}` for an `info()` answered while loading.
@@ -1103,10 +1357,7 @@ class VideoObjectPerceptionPlugin:
         """
         from plugins.camera_info import inherit
 
-        topic = args.get("input_topic") or ""
-        if not topic:
-            topics = args.get("input_topics") or []
-            topic = topics[0] if topics else ""
+        topic, _ = _split_input_topics(args, args.get("camera_info"))
         key = instance_id or topic or _DEFAULT_INSTANCE
         with self._nodes_lock:
             upstream = self._upstream_camera.get(key) or {}
@@ -1122,6 +1373,7 @@ class VideoObjectPerceptionPlugin:
             # optics of a camera it is no longer fed by is worse than answering
             # with nothing, because downstream cannot tell the difference.
             self._upstream_camera.pop(node_key, None)
+            self._upstream_depth_camera.pop(node_key, None)
         if node is None:
             return None
         node.request_stop()
@@ -1195,6 +1447,7 @@ class VideoObjectPerceptionPlugin:
             for key, node in nodes.items():
                 instances[key] = {
                     "input": node._input_topic,
+                    "depth_input": node._depth_topic or None,
                     "output": node._output_topic,
                     "confidence": node._confidence,
                     "fps": node._fps,
@@ -1205,18 +1458,19 @@ class VideoObjectPerceptionPlugin:
                     "detect_count": node._detect_count,
                 }
             # Determine topic info: from running instance, args, or empty
-            input_topic = args.get("input_topic", "")
-            if not input_topic:
-                topics_list = args.get("input_topics") or []
-                if topics_list:
-                    input_topic = topics_list[0]
+            input_topic, depth_topic = _split_input_topics(args, args.get("camera_info"))
             # If instance_id specified and running, use its topics
             if instance_id and instance_id in nodes:
                 input_topic = nodes[instance_id]._input_topic
+                depth_topic = nodes[instance_id]._depth_topic
             # If no explicit topic but there are running instances, use first one
             elif not input_topic and nodes:
-                input_topic = next(iter(nodes.values()))._input_topic
+                first_node = next(iter(nodes.values()))
+                input_topic = first_node._input_topic
+                depth_topic = first_node._depth_topic
             topics_in = [{"topic": input_topic, "format": "image/jpeg"}] if input_topic else []
+            if depth_topic:
+                topics_in.append({"topic": depth_topic, "format": DEPTH_FORMAT})
             topics_out = ([{"topic": output_topic_for(input_topic), "format": "data/json"}]
                           if (input_topic or nodes) else [])
             if input_topic and (any(n._pub_overlay is not None for n in nodes.values())
@@ -1279,11 +1533,7 @@ class VideoObjectPerceptionPlugin:
             return info
 
         elif action == "start":
-            input_topic = args.get("input_topic")
-            if not input_topic:
-                topics_list = args.get("input_topics") or []
-                if topics_list:
-                    input_topic = topics_list[0]
+            input_topic, depth_topic = _split_input_topics(args, args.get("camera_info"))
             # No topic is a supported mode, as in plugins/tts.py: the card comes
             # up on-demand, loads the engine and owns a publisher, and answers
             # recognize_by_photo / recognize_by_url. It just has nothing to
@@ -1297,6 +1547,10 @@ class VideoObjectPerceptionPlugin:
                 with self._nodes_lock:
                     self._upstream_camera[node_key] = _camera_for_topic(
                         args.get("camera_info"), input_topic)
+                    self._upstream_depth_camera[node_key] = (
+                        _camera_for_topic(args.get("camera_info"), depth_topic)
+                        if depth_topic else {}
+                    )
             with self._nodes_lock:
                 running = self._nodes.get(node_key)
             if running is None:
@@ -1316,7 +1570,7 @@ class VideoObjectPerceptionPlugin:
                             self._ensure_model()
                             self._model_loading = False
                             self._model_load_status = None
-                            self._start_node(node_key, input_topic)
+                            self._start_node(node_key, input_topic, depth_topic)
                         except Exception as e:
                             self._model_loading = False
                             self._model_load_error = str(e)
@@ -1325,7 +1579,7 @@ class VideoObjectPerceptionPlugin:
                     return {"state": "loading", "input": input_topic or "",
                             "output": output_topic_for(input_topic),
                             "message": "Model loading in background, will start automatically"}
-                self._start_node(node_key, input_topic)
+                self._start_node(node_key, input_topic, depth_topic)
                 with self._nodes_lock:
                     running = self._nodes.get(node_key)
                 if running is None:
