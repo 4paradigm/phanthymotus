@@ -452,6 +452,18 @@ def test_string_list_input_topics_and_info_topic_in():
     assert ("sensor/skeleton", "/robot/state/joints") in topics
     assert ("control/eef", "/upstream/control/eef") in topics
 
+    # 1b. Starting with only sensor/skeleton must still keep control/eef in info().topic_in
+    #     so the canvas never hides the optional control/eef input port.
+    plugin_one = SpatialActionSequencePlugin({})
+    assert plugin_one.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/state/joints",
+        "downstream_descriptor": PRISMATIC_DESC,
+    })["ok"] is True
+    info_one = plugin_one.dispatch("action_sequence", {"action": "info"})
+    assert [t["format"] for t in info_one["topic_in"]] == ["sensor/skeleton", "control/eef"]
+    assert info_one["topic_in"][1]["topic"] == ""
+
     # 2. Reversed plain-string list binds both topics without substring heuristics;
     #    _on_auto_input_ros routes strictly by JSON payload schema.
     plugin_rev = SpatialActionSequencePlugin({})

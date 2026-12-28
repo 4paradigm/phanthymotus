@@ -501,11 +501,13 @@ class SpatialActionSequencePlugin:
 
     def _handle_info(self) -> dict:
         with self._lock:
-            topic_in = []
-            if self._bound_skeleton_topic:
-                topic_in.append({"format": "sensor/skeleton", "topic": self._bound_skeleton_topic})
-            if self._bound_eef_topic:
-                topic_in.append({"format": "control/eef", "topic": self._bound_eef_topic})
+            # Always advertise both declared input ports so canvas.js (which replaces card
+            # topicIn with info.topic_in whenever any entry has a bound topic) never hides
+            # the optional control/eef port after start().
+            topic_in = [
+                {"format": "sensor/skeleton", "topic": self._bound_skeleton_topic},
+                {"format": "control/eef", "topic": self._bound_eef_topic},
+            ]
             out = {
                 "ok": True,
                 "running": self._running,
