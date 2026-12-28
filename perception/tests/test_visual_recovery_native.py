@@ -1824,7 +1824,7 @@ def native_visual_recovery(tmp_path_factory):
         '-I', str(inc),
         '-I', str(ROOT / 'native/rtabmap'),
         str(driver), '-o', str(binary),
-    ], capture_output=True, text=True, timeout=30)
+    ], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     return binary
 

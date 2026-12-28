@@ -1311,9 +1311,10 @@ class SavedMapNavigation:
             for sc, me, _, vm_c, cand_pose in checks:
                 if sc < .72 or me > .12:
                     continue
-                if any(_near(cand_pose, existing[4]) for existing in hyps):
+                cand_latest = cand_pose @ relative[-1]
+                if any(_near(cand_latest, existing[4]) for existing in hyps):
                     continue
-                hyps.append([cand_pose @ inv, float(sc), int(vm_c), 1, cand_pose.copy()])
+                hyps.append([cand_pose @ inv, float(sc), int(vm_c), 1, cand_latest.copy()])
                 if len(hyps) == 3:
                     break
             if len(hyps) >= 2:
