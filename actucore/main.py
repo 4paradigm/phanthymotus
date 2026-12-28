@@ -68,6 +68,8 @@ REGISTER_ALIVE_INTERVAL_S = 1800.0
 
 def _brief(obj) -> str:
     """One-line, length-capped repr for logging an MCP payload."""
+    if isinstance(obj, dict) and "operator_token" in obj:
+        return "<operator payload omitted>"
     text = repr(obj)
     if len(text) <= _LOG_ARG_CHARS:
         return text
@@ -143,6 +145,11 @@ class ActuCoreBundle:
             self._plugins.append(NaviPlugin(plugins_cfg["navi"], executor))
             log.info("NaviPlugin loaded")
 
+        if plugins_cfg.get("solver_runner", {}).get("enabled", False):
+            from plugins.solver_runner import SolverRunnerPlugin
+            self._plugins.append(SolverRunnerPlugin(plugins_cfg["solver_runner"], executor))
+            log.info("SolverRunnerPlugin loaded")
+
         if not self._plugins:
             log.info("no cards enabled — ActuCore is running as an empty MCP host")
 
@@ -180,6 +187,15 @@ class ActuCoreBundle:
             if p.PREFIX == prefix:
                 return p.dispatch(name, args)
         return None
+
+    def shutdown(self) -> None:
+        for plugin in self._plugins:
+            shutdown = getattr(plugin, "shutdown", None)
+            if shutdown is not None:
+                try:
+                    shutdown()
+                except Exception:
+                    log.exception("plugin shutdown failed: %s", plugin.PREFIX)
 
 
 # ── MCP HTTP server ───────────────────────────────────────────────────────────
@@ -453,6 +469,7 @@ def main():
     try:
         server.serve_forever()
     finally:
+        _bundle.shutdown()
         # 关机顺序是有讲究的：spin 线程还停在 `executor.spin()` 里面（rclpy 的 C++
         # 代码里）时，解释器一旦开始 finalize，就会 `terminate called without an
         # active exception` → `Fatal Python error: Aborted`，容器退出码 134。

@@ -1,0 +1,69 @@
+{
+  "name": "tron2_bottle_locator",
+  "version": "v2",
+  "kind": "perception",
+  "entrypoint": "solver:solve",
+  "timeout_s": 8,
+  "schema": {
+    "type": "object",
+    "required": [
+      "frame",
+      "calibration"
+    ],
+    "properties": {
+      "frame": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "depth_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Optional aligned rectified floating point optical Z in metres (.npy)."
+          }
+        }
+      },
+      "calibration": {
+        "type": "object",
+        "required": [
+          "K"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "T_base_from_cam"
+            ]
+          },
+          {
+            "required": [
+              "head_q",
+              "T_head_from_cam"
+            ]
+          }
+        ]
+      },
+      "low_table_z_m": {
+        "type": "number",
+        "default": -0.435
+      },
+      "roi_xy_m": {
+        "type": "array",
+        "description": "Base-frame table ROI in metres: [xmin, ymin, xmax, ymax] or [[xmin, xmax], [ymin, ymax]]."
+      },
+      "depth_stats": {
+        "type": [
+          "object",
+          "null"
+        ]
+      }
+    }
+  }
+}

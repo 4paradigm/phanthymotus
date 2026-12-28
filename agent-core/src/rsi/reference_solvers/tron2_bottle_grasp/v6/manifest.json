@@ -1,0 +1,91 @@
+{
+  "name": "tron2_bottle_grasp",
+  "version": "v6",
+  "kind": "control",
+  "entrypoint": "solver:solve",
+  "timeout_s": 8,
+  "schema": {
+    "type": "object",
+    "required": [
+      "target_pose",
+      "place_pose",
+      "bottle_radius_m",
+      "bottle_height_m"
+    ],
+    "properties": {
+      "arm": {
+        "const": "left"
+      },
+      "target_pose": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      },
+      "place_pose": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      },
+      "bottle_radius_m": {
+        "type": "number",
+        "minimum": 0.026,
+        "maximum": 0.036
+      },
+      "bottle_height_m": {
+        "type": "number",
+        "minimum": 0.155,
+        "maximum": 0.245
+      },
+      "table_z_m": {
+        "type": "number"
+      },
+      "upper_z_m": {
+        "type": "number"
+      },
+      "overhang_x_m": {
+        "type": "number"
+      },
+      "overhang_bottom_z_m": {
+        "type": "number"
+      },
+      "q_start": {
+        "type": "array",
+        "minItems": 16,
+        "maxItems": 16,
+        "items": {
+          "type": "number"
+        }
+      },
+      "pose_type": {
+        "enum": [
+          "upright",
+          "fallen"
+        ]
+      },
+      "bottle_yaw_rad": {
+        "type": "number"
+      }
+    },
+    "if": {
+      "required": [
+        "pose_type"
+      ],
+      "properties": {
+        "pose_type": {
+          "const": "fallen"
+        }
+      }
+    },
+    "then": {
+      "required": [
+        "bottle_yaw_rad"
+      ]
+    }
+  }
+}

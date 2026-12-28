@@ -11,6 +11,7 @@ dependencies = [
     "html2text>=2024.2.26",
     "jsonschema>=4.0",
     "numpy>=1.24",
+    "pillow>=10.4",
     "openai>=2.31.0",
     "pyyaml>=6.0.2",
     "lark-oapi>=1.4.0",

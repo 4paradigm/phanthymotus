@@ -1,0 +1,52 @@
+{
+  "name": "tron2_bottle_grasp",
+  "version": "v1",
+  "kind": "control",
+  "entrypoint": "solver:solve",
+  "timeout_s": 8,
+  "schema": {
+    "type": "object",
+    "required": [
+      "arm",
+      "target_pose",
+      "place_pose",
+      "bottle_radius_m",
+      "bottle_height_m"
+    ],
+    "properties": {
+      "arm": {
+        "const": "left"
+      },
+      "target_pose": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      },
+      "place_pose": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      },
+      "bottle_radius_m": {
+        "type": "number"
+      },
+      "bottle_height_m": {
+        "type": "number"
+      },
+      "gripper_obs": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 1
+      }
+    }
+  }
+}
