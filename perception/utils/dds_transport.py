@@ -1,8 +1,10 @@
 """Process-private DDS receive buffers for fragmented camera messages."""
+import atexit
 from contextlib import contextmanager
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import shutil
+from tempfile import mkdtemp
 import xml.etree.ElementTree as ET
 
 
@@ -55,17 +57,18 @@ def receive_environment(directory):
 
 @contextmanager
 def receive_buffer_profile():
-    """Keep the profile alive until every participant in this process stops."""
+    """Keep the profile file alive for the process lifetime (including child workers)."""
     key = 'FASTRTPS_DEFAULT_PROFILES_FILE'
     original = os.environ.get(key)
-    with TemporaryDirectory(prefix='motus-dds-') as directory:
-        env = receive_environment(directory)
-        try:
-            if key in env:
-                os.environ[key] = env[key]
-            yield
-        finally:
-            if original is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = original
+    directory = mkdtemp(prefix='motus-dds-')
+    atexit.register(shutil.rmtree, directory, True)
+    env = receive_environment(directory)
+    try:
+        if key in env:
+            os.environ[key] = env[key]
+        yield
+    finally:
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original

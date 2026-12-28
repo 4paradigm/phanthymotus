@@ -50,8 +50,6 @@ from .place_controller import PlaceNavigationMixin, PlaceRoute
 from .sensor_ingress import SensorIngressMixin
 from . import policy as policy_mod
 from . import reactive as reactive_mod
-from .local_esdf import LocalEsdf
-from .map_planner import NavigationMap
 
 log = logging.getLogger(__name__)
 
@@ -68,8 +66,6 @@ _ACP_CALLBACK_TIMEOUT_S = 10
 # non-zero place-navigation motion, leaving transport margin so downstream
 # ControlSink does not silently drop near-expiry packets and trip watchdog.
 _PLACE_MIN_FRESHNESS_MS = 50
-# Maximum total reverse backoff (m) permitted under static-map-only guard (no LiDAR).
-_PLACE_STATIC_REVERSE_MAX_M = 0.20
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.

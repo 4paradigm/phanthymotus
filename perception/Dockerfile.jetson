@@ -875,17 +875,11 @@ COPY --from=rtabmap-builder /opt/rtabmap_ros/ /opt/rtabmap_ros/
 RUN set -e; \
     mv /usr/sbin/ldconfig /usr/sbin/ldconfig.motus-real; \
     printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig; chmod +x /usr/sbin/ldconfig; \
-    apt-get update; apt-get install -y --no-install-recommends --no-upgrade \
-      libpcl-common* libpcl-io* libpcl-filters* libpcl-kdtree* libpcl-octree* \
-      libpcl-registration* libpcl-sample-consensus* libpcl-search* libpcl-segmentation* \
-      libpcl-surface* libpcl-features* \
-      libsqlite3-0 zlib1g libssl3 || \
+    apt-get update; \
+    SSL_PKG=$(apt-cache show libssl3 >/dev/null 2>&1 && echo libssl3 || echo libssl1.1); \
+    PCL_PKGS=$(apt-cache pkgnames libpcl- | grep -E '^libpcl-(common|io|filters|kdtree|octree|registration|sample-consensus|search|segmentation|surface|features)[0-9]' | sort -u); \
     apt-get install -y --no-install-recommends --no-upgrade \
-      libpcl-common* libpcl-io* libpcl-filters* libpcl-kdtree* libpcl-octree* \
-      libpcl-registration* libpcl-sample-consensus* libpcl-search* libpcl-segmentation* \
-      libpcl-surface* libpcl-features* \
-      libsqlite3-0 zlib1g libssl1.1; \
-    apt-get install -y --no-install-recommends --no-upgrade libcholmod3 libcxsparse3; \
+      ${PCL_PKGS} libsqlite3-0 zlib1g "${SSL_PKG}" libcholmod3 libcxsparse3; \
     mv -f /usr/sbin/ldconfig.motus-real /usr/sbin/ldconfig; \
     ldconfig || echo '[build] ldconfig skipped under emulation'; \
     apt-get clean; \
