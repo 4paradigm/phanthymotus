@@ -1334,7 +1334,11 @@ function _formatCandidateDetail(detail) {
   if (!detail) return '';
   if (typeof detail === 'string') return detail;
   if (typeof detail === 'object') {
-    return [detail.sn, detail.model, detail.robot_type].filter(Boolean).join(' · ');
+    return [
+      detail.sn || detail.serial || detail.accid,
+      detail.model || detail.robot_type || detail.configuration,
+      detail.simulation ? '仿真' : '',
+    ].filter(Boolean).join(' · ');
   }
   return '';
 }

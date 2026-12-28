@@ -434,8 +434,12 @@ async def _identity(client, ip):
     info = body.get('data', body) if isinstance(body, dict) else None
     if not isinstance(info, dict):
         return {}
-    return {k: v for k, v in info.items() if k in ('sn', 'robot_type', 'model')
-            and (type(v) is int or (isinstance(v, str) and v.strip() and len(v) <= 128 and v.isprintable()))}
+    fields = ('sn', 'serial', 'accid', 'robot_type', 'model', 'configuration')
+    detail = {k: v for k, v in info.items() if k in fields
+              and (type(v) is int or (isinstance(v, str) and v.strip() and len(v) <= 128 and v.isprintable()))}
+    if type(info.get('simulation')) is bool:
+        detail['simulation'] = info['simulation']
+    return detail
 
 
 async def _probe(client, var, url, item):

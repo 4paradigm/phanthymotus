@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import stat
 import subprocess
 import tarfile
@@ -287,7 +288,12 @@ def test_detect_bounded_offline_and_host_without_guessed_ports(api, probes):
     session.head.assert_not_called()
 
 
-def test_detect_read_only_handshakes_identity_filter_and_ranking(api, probes):
+@pytest.mark.parametrize('detail', [
+    {'sn': 'S1', 'model': 'M', 'robot_type': 'T'},
+    {'accid': 'DACH_TRON2_SIM_FRONTDESK_01', 'serial': 'DACH_TRON2_SIM_FRONTDESK_01',
+     'configuration': 'upper_limb', 'simulation': True},
+], ids=['legacy', 'limx'])
+def test_detect_read_only_handshakes_identity_filter_and_ranking(api, probes, detail):
     tcp, session = probes
     api.env.write_text(f'{URL}={CURRENT}\n')
     manual = 'https://192.168.1.8:8443/health'
@@ -308,8 +314,8 @@ def test_detect_read_only_handshakes_identity_filter_and_ranking(api, probes):
 
     def get(url, **kwargs):
         if url == identity:
-            return reply(200, {'Content-Type': 'application/json'},
-                         b'{"data":{"sn":"S1","model":"M","robot_type":"T","extra":"private"}}')
+            info = {**detail, 'extra': 'private', 'working_mode': 'idle', 'token': SECRET}
+            return reply(200, {'Content-Type': 'application/json'}, json.dumps({'data': info}).encode())
         if url == 'http://192.168.1.2:5000/control':
             key = kwargs['headers']['Sec-WebSocket-Key']
             digest = hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()
@@ -330,12 +336,14 @@ def test_detect_read_only_handshakes_identity_filter_and_ranking(api, probes):
     assert tcp.await_count == len(candidates) == 5
     assert by_source['current']['is_current'] and by_source['current']['verified']
     assert by_source['lan']['url'] == 'ws://192.168.1.9:5000/control'
-    assert by_source['lan']['detail'] == {'sn': 'S1', 'model': 'M', 'robot_type': 'T'}
-    assert by_source['lan']['verified'] and by_source['manual']['verified']
+    assert by_source['lan']['verified'] is True  # Its WebSocket upgrade returned 404.
+    assert by_source['lan']['detail'] == detail
+    assert by_source['manual']['verified']
     assert by_source['localhost']['reachable'] and not by_source['localhost']['verified']
     assert not by_source['official_default']['reachable']
     assert candidates == sorted(candidates, key=lambda c: (
         not c['reachable'], not c['verified'], not c['is_default'], c['latency_ms'] or 0))
+    session.head.assert_called_once()
     assert session.head.call_args.args[0] == manual
     calls = session.get.call_args_list + session.head.call_args_list
     assert all(c.kwargs['allow_redirects'] is False for c in calls)
