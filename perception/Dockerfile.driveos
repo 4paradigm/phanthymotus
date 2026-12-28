@@ -48,8 +48,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
 # what they import comes from apt above. Shared cp312 PyPI lock + dos70 CUDA lock.
+# The shared lock pins name==version (not file URLs), so pip goes through an
+# index: use the one build_common.sh picked (--mirror), not the base's baked-in
+# PIP_INDEX_URL, which only resolves inside the Tencent VPC.
 COPY perception/deploy/requirements.cp312.lock perception/deploy/driveos/requirements.cuda.lock perception/deploy/share_onnxruntime.py /tmp/
-RUN pip3 install --require-hashes --no-deps --no-build-isolation \
+RUN pip3 install ${PYPI_MIRROR:+-i "${PYPI_MIRROR}"} \
+        --require-hashes --no-deps --no-build-isolation \
         -r /tmp/requirements.cp312.lock -r /tmp/requirements.cuda.lock && \
     # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
     # onnxruntime-gpu's files. In this RUN, or the copies stay in the layer.
