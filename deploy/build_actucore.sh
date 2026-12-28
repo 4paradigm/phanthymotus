@@ -102,6 +102,14 @@ elif [ "${JP_VERSION}" = "7.1" ]; then
     echo "       如需本机推理（provider: smolvla），请先准备携带 CUDA 13 torch + lerobot 的"
     echo "       base 并通过 BASE_IMAGE_OVERRIDE 指定。"
     echo ""
+    # Physical-safety gate: hold back both TCR push and resource-center
+    # registration until a Thor base-motion (`navigate_to`) run is recorded.
+    if ${PUSH_ENABLED} && [ "${ALLOW_JP71_ACTUCORE_PUBLISH:-0}" != "1" ]; then
+        echo "[note] Holding back TCR push & resource-center registration for JetPack 7.1 ActuCore"
+        echo "       until Thor base-motion (navigate_to) verification is recorded"
+        echo "       (building locally only; set ALLOW_JP71_ACTUCORE_PUBLISH=1 to push & register)."
+        PUSH_ENABLED=false
+    fi
 else
     # ── 根据 jp_version 选择 base image  ────────────────────────
     # 表在 build_common.sh 的 jetpack_vars 里，build_perception.sh 共用同一份。
@@ -158,10 +166,7 @@ else
 fi
 
 # ── 注册到 resource-center（可选）────────────────────────────────────────────
-if [ -z "${DRIVEOS_VERSION}" ] && [ "${JP_VERSION}" = "7.1" ] && [ "${ALLOW_JP71_ACTUCORE_REGISTER:-0}" != "1" ]; then
-    echo "[note] Skipping resource-center registration for JetPack 7.1 ActuCore until Thor"
-    echo "       base-motion (navigate_to) verification is recorded (set ALLOW_JP71_ACTUCORE_REGISTER=1 to override)."
-elif ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
+if ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
     # Ask only if there is a terminal to ask on; otherwise sync (the key being
     # set is the opt-in). Test by opening /dev/tty, not with `[ -e ]`: the device
     # node exists in any container, but opening it without a controlling

@@ -45,6 +45,8 @@ __all__ = [
     "trt_dtype_to_numpy",
     "read_engine_file",
     "load_cuda_runtime",
+    "shared_trt_logger",
+    "trt_init_lock",
     "CudaRuntime",
     "TensorRTEngine",
 ]
@@ -90,6 +92,7 @@ _DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
 # host, never from an image ENV or build argument.
 _JP71_FAMILY = "jp71"
 _JP7_KERNEL_RE = re.compile(r"\b6\.8\.\d+\S*-tegra\b")
+# Must stay in sync with agent-core/src/hostarch.py:_JP71_MAX_DRIVER (<= 580 → jp7.1, > 580 → jp7.2).
 _JP71_MAX_DRIVER = 580
 _NVIDIA_DRIVER_VERSION = "/sys/module/nvidia/version"
 
@@ -266,6 +269,9 @@ _TRT_SUPPRESSED = (
 # in 2,298 ms with zero deadlocks (reproducing the hang reliably without this
 # lock + async logger).
 _TRT_INIT_LOCK = threading.Lock()
+# WeakKeyDictionary avoids leaking per-test fake `tensorrt` modules; the real
+# `sys.modules["tensorrt"]` module is never collected and each engine also keeps
+# a strong reference to `self._logger`.
 _TRT_LOGGERS_BY_MODULE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 # Soft cap + best-effort drop counter (kept lock-free so ILogger.log() never
 # blocks or releases the GIL; minor overshoot/under-count only affects the
@@ -359,9 +365,22 @@ def _make_logger(trt):
     return _FilteredLogger()
 
 
-def _shared_logger(trt):
-    """Return one process-wide TensorRT logger for `trt` (thread-safe)."""
-    with _TRT_INIT_LOCK:
+def trt_init_lock() -> threading.Lock:
+    """Return the live process-wide lock serializing TensorRT runtime/engine init.
+
+    Always fetch through this accessor rather than caching `_TRT_INIT_LOCK` at
+    import time, so callers see the fresh lock installed after `fork()`.
+    """
+    return _TRT_INIT_LOCK
+
+
+def shared_trt_logger(trt):
+    """Return one process-wide TensorRT logger for `trt` (thread-safe).
+
+    Shared across all TensorRT call sites (`TensorRTEngine`, `KokoroTRT`,
+    `TensorRTCudaSession`) to uphold TensorRT 10's single-logger invariant.
+    """
+    with trt_init_lock():
         # Always verify the drain thread belongs to the current PID even when
         # returning a cached logger (a fork()ed child inherits the cache dict
         # without the parent's background drain thread).
@@ -378,6 +397,9 @@ def _shared_logger(trt):
         except TypeError:
             pass
         return logger
+
+
+_shared_logger = shared_trt_logger
 
 
 def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
@@ -590,8 +612,8 @@ class TensorRTEngine:
             # Reuse one process-wide logger and serialize runtime creation /
             # deserialization so concurrent plugin starts cannot race on
             # TensorRT 10's internal global logger mutex.
-            self._logger = _shared_logger(trt)
-            with _TRT_INIT_LOCK:
+            self._logger = shared_trt_logger(trt)
+            with trt_init_lock():
                 self._runtime = trt.Runtime(self._logger)
                 self._engine = self._runtime.deserialize_cuda_engine(serialized)
                 del serialized

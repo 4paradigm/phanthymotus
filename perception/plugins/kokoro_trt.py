@@ -149,31 +149,37 @@ class SequenceTooLong(ValueError):
 class KokoroTRT:
     def __init__(self, encoder_plan, acoustic_plan, *, vocoder_plan, device_id=0):
         import tensorrt as trt
-        from utils.tensorrt_runtime import CudaRuntime, trt_dtype_to_numpy
+        from utils.tensorrt_runtime import (
+            CudaRuntime,
+            shared_trt_logger,
+            trt_dtype_to_numpy,
+            trt_init_lock,
+        )
 
         self._lock = threading.RLock()
         self._trt, self._numpy_dtype = trt, trt_dtype_to_numpy
         self._buffers, self._engines, self._contexts = {}, [], []
         paths = (encoder_plan, acoustic_plan, vocoder_plan)
         self._profiles = [None] * len(paths)
-        self._logger = trt.Logger(trt.Logger.WARNING)
+        self._logger = shared_trt_logger(trt)
         self._cuda = CudaRuntime(device_id)
         try:
             self._dynamic_activation = hasattr(trt, 'ExecutionContextAllocationStrategy')
-            if not self._dynamic_activation:
-                trt.init_libnvinfer_plugins(self._logger, '')
-            self._runtime = trt.Runtime(self._logger)
-            for path in paths:
-                engine = self._runtime.deserialize_cuda_engine(Path(path).read_bytes())
-                if engine is None:
-                    raise RuntimeError(f"Cannot deserialize TensorRT plan: {path}")
-                self._engines.append(engine)
-                context = (engine.create_execution_context(
-                    strategy=trt.ExecutionContextAllocationStrategy.USER_MANAGED)
-                    if self._dynamic_activation else engine.create_execution_context_without_device_memory())
-                if context is None:
-                    raise RuntimeError(f"Cannot create TensorRT context: {path}")
-                self._contexts.append(context)
+            with trt_init_lock():
+                if not self._dynamic_activation:
+                    trt.init_libnvinfer_plugins(self._logger, '')
+                self._runtime = trt.Runtime(self._logger)
+                for path in paths:
+                    engine = self._runtime.deserialize_cuda_engine(Path(path).read_bytes())
+                    if engine is None:
+                        raise RuntimeError(f"Cannot deserialize TensorRT plan: {path}")
+                    self._engines.append(engine)
+                    context = (engine.create_execution_context(
+                        strategy=trt.ExecutionContextAllocationStrategy.USER_MANAGED)
+                        if self._dynamic_activation else engine.create_execution_context_without_device_memory())
+                    if context is None:
+                        raise RuntimeError(f"Cannot create TensorRT context: {path}")
+                    self._contexts.append(context)
             # TRT8 uses one shared engine-sized arena. TRT10 sizes it on demand.
             self._activation_bytes = 0
             if not self._dynamic_activation:

@@ -28,7 +28,7 @@
 
 ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy-r2
 FROM ${BASE_IMAGE}
-ARG PYPI_MIRROR APT_MIRROR
+ARG PYPI_MIRROR=""
 
 # ── System packages. OpenCV comes from apt: Ubuntu 24.04's 4.6 has the aruco
 # module the aruco card needs, and it is built against the apt numpy the base
@@ -49,7 +49,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
 # what they import comes from apt above. Shared cp312 PyPI lock + dos70 CUDA lock.
 COPY perception/deploy/requirements.cp312.lock perception/deploy/driveos/requirements.cuda.lock perception/deploy/share_onnxruntime.py /tmp/
-RUN pip3 install --require-hashes --no-deps --no-build-isolation \
+RUN pip3 install ${PYPI_MIRROR:+-i "${PYPI_MIRROR}"} \
+        --require-hashes --no-deps --no-build-isolation \
         -r /tmp/requirements.cp312.lock -r /tmp/requirements.cuda.lock && \
     # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
     # onnxruntime-gpu's files. In this RUN, or the copies stay in the layer.
