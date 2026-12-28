@@ -764,7 +764,7 @@ class SpatialActionSequencePlugin:
 
     def _handle_get_state(self) -> dict:
         try:
-            tree, _, _, q_meas, q_obs = self._require_ready(require_running=False)
+            tree, _, engine, q_meas, q_obs = self._require_ready(require_running=False)
         except PlanError as exc:
             return exc.to_dict()
         fk = tree.forward_kinematics(q_meas, q_obs)
@@ -782,17 +782,34 @@ class SpatialActionSequencePlugin:
             q_home_full = tree.q_nom.copy()
             home_source = "urdf_neutral"
 
+        dyn_frames = self._frames.dynamic_names()
+        dyn_inv_mats: dict[str, np.ndarray] = {}
+        for df in dyn_frames:
+            try:
+                T_df = self._frames.frame_to_base_matrix(df)
+                R_df = T_df[:3, :3]
+                t_df = T_df[:3, 3]
+                T_inv = np.eye(4, dtype=float)
+                T_inv[:3, :3] = R_df.T
+                T_inv[:3, 3] = -(R_df.T @ t_df)
+                dyn_inv_mats[df] = T_inv
+            except Exception:
+                pass
+
         parts_out: dict[str, Any] = {}
         for pname, spec in tree.parts.items():
             p, R = tree.part_pose(pname, fk) if spec.tip_link in fk else (np.zeros(3), np.eye(3))
-            # Apply ONLY this part's local home_joints while keeping all other joints (e.g. current torso)
-            # at q_meas, so resetting any part never pulls the torso or other limbs.
+            # Apply ONLY this part's local home_joints while keeping all other joints at q_meas
             q_part_home = q_meas.copy()
             for idx_z in spec.act_indices:
                 q_part_home[idx_z] = float(q_home_full[idx_z])
             fk_part_home = tree.forward_kinematics(q_part_home, q_obs)
             p_home = tree.part_pose(pname, fk_part_home)[0] if spec.tip_link in fk_part_home else p
             part_home_joints = [round(float(q_home_full[idx_z]), 5) for idx_z in spec.act_indices]
+            max_home_err = max(
+                (abs(float(q_meas[idx_z]) - float(q_home_full[idx_z])) for idx_z in spec.act_indices),
+                default=0.0,
+            )
             q_xyzw = matrix_to_quat_xyzw(R)
             joints_info = []
             for i in spec.act_indices:
@@ -818,16 +835,39 @@ class SpatialActionSequencePlugin:
             part_entry: dict[str, Any] = {
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
+                "parent_part": spec.parent_part,
                 "position_m": [round(float(v), 4) for v in p],
                 "home_position_m": [round(float(v), 4) for v in p_home],
                 "home_joints": part_home_joints,
                 "home_source": home_source,
+                "at_home": max_home_err < 0.05,
                 "quat_xyzw": [round(float(v), 4) for v in q_xyzw],
                 "pointing_dir_in_base": pointing_dir,
                 "joint_types": list(spec.joint_types),
                 "controllable_axes": list(spec.controllable_axes),
                 "joints": joints_info,
             }
+            if spec.task_kind == "pose":
+                part_entry["offset_from_home_m"] = [round(float(p[k] - p_home[k]), 4) for k in range(3)]
+                if dyn_inv_mats:
+                    part_entry["position_in_frames"] = {
+                        df: [round(float(v), 4) for v in (T_inv[:3, :3] @ p + T_inv[:3, 3])]
+                        for df, T_inv in dyn_inv_mats.items()
+                    }
+            elif spec.task_kind == "look_at":
+                ux, uy, uz = float(R[0, 0]), float(R[1, 0]), float(R[2, 0])
+                part_entry["aim_azimuth_deg"] = round(math.degrees(math.atan2(uy, ux)), 1)
+                part_entry["aim_elevation_deg"] = round(math.degrees(math.atan2(uz, math.hypot(ux, uy))), 1)
+            elif spec.task_kind == "aperture" and spec.act_indices:
+                vals_norm = []
+                for idx_a in spec.act_indices:
+                    span_a = float(tree.act_upper[idx_a] - tree.act_lower[idx_a])
+                    if span_a > 1e-6:
+                        vals_norm.append(
+                            max(0.0, min(1.0, (float(q_meas[idx_a]) - float(tree.act_lower[idx_a])) / span_a))
+                        )
+                if vals_norm:
+                    part_entry["normalized_value"] = round(sum(vals_norm) / len(vals_norm), 3)
             if pname in z_ranges:
                 part_entry["z_range_m"] = list(z_ranges[pname])
             if spec.task_kind == "pose" and len(spec.act_indices) >= 3:
@@ -842,6 +882,7 @@ class SpatialActionSequencePlugin:
         out: dict[str, Any] = {
             "ok": True,
             "running": running,
+            "motion_status": engine.motion_status(),
             "base_frame": tree.base_frame_info,
             "floor_z_m": round(float(floor_z), 4) if floor_z is not None else None,
             "workspace_bounds_m": {
@@ -849,11 +890,11 @@ class SpatialActionSequencePlugin:
                 for k, v in self._eff_workspace_bounds_m.items()
             },
             "frames": self._frames.list_names(),
-            "body_landmarks_m": tree.body_landmarks_m(fk),
+            "chain_landmarks_m": tree.chain_landmarks_m(fk),
             "parts": parts_out,
         }
         if tree.has_rotational_torso_pitch:
-            out["torso_tilt_deg"] = round(math.degrees(tree.torso_tilt_rad(fk)), 2)
+            out["ancestor_tilt_deg"] = round(math.degrees(tree.torso_tilt_rad(fk)), 2)
         return out
 
     def _handle_move(self, args: dict) -> dict:
@@ -879,7 +920,7 @@ class SpatialActionSequencePlugin:
                 "dry_run": True,
                 "duration_s": round(plan.duration_s, 3),
                 "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
-                "recruited_shared_torso": plan.recruited_shared_torso,
+                "recruited_shared_ancestor": plan.recruited_shared_ancestor,
                 **plan.meta,
             }
 
@@ -902,7 +943,7 @@ class SpatialActionSequencePlugin:
             "action_id": action_id,
             "duration_s": round(plan.duration_s, 3),
             "expected_duration_s": round(plan.duration_s, 3),
-            "recruited_shared_torso": plan.recruited_shared_torso,
+            "recruited_shared_ancestor": plan.recruited_shared_ancestor,
             **plan.meta,
         }
 
@@ -950,7 +991,7 @@ class SpatialActionSequencePlugin:
             "duration_s": round(plan.duration_s, 3),
             "expected_duration_s": round(plan.duration_s, 3),
             "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
-            "recruited_shared_torso": plan.recruited_shared_torso,
+            "recruited_shared_ancestor": plan.recruited_shared_ancestor,
         }
 
     def _handle_execute(self, args: dict) -> dict:
@@ -974,7 +1015,7 @@ class SpatialActionSequencePlugin:
                 "segments": len(plan.segments),
                 "duration_s": round(plan.duration_s, 3),
                 "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
-                "recruited_shared_torso": plan.recruited_shared_torso,
+                "recruited_shared_ancestor": plan.recruited_shared_ancestor,
             }
 
         if plan.repeat == -1:

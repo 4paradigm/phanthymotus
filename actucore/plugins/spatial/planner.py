@@ -8,7 +8,8 @@ Supports:
 - ``execute``: serial + ``[a, b]`` / ``{"parallel": [...], "lock_relative_pose": true}``
   + ``blend_radius_m`` + ``stop_on_contact`` + ``wait`` + ``repeat`` / ``ping_pong``
 - ``dry_run`` + structured actionable diagnostics (``out_of_reach`` with
-  ``suggested_base_pose``, ``self_collision`` with ``pair`` and ``clearance_m``).
+  ``shortfall_m`` and ``shortfall_vec_m``, ``parent_part_adjustment_required`` with
+  ``suggested_parent_adjustment``, ``self_collision`` with ``pair`` and ``clearance_m``).
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ class PlannedTrajectory:
     segments: list[TrajectorySegment] = field(default_factory=list)
     duration_s: float = 0.0
     min_clearance_m: float = float("inf")
-    recruited_shared_torso: bool = False
+    recruited_shared_ancestor: bool = False
     repeat: int = 1
     ping_pong: bool = False
     loop_start_seg: int = 0
@@ -177,13 +178,16 @@ class TrajectoryPlanner:
                 tilt = self.tree.torso_tilt_rad(fk)
                 last_tilt = tilt
                 if tilt > running_tilt_cap + 1e-4:
+                    shared_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
+                    sp = shared_parts[0] if shared_parts else "shared_ancestor"
                     raise PlanError(
-                        "torso_tilt_exceeded",
-                        f"planned path tilts torso to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(tilt_limit):.1f} deg)",
+                        "ancestor_tilt_exceeded",
+                        f"planned path tilts {sp} to {math.degrees(tilt):.1f} deg (safe limit {math.degrees(tilt_limit):.1f} deg)",
+                        part=sp,
                         tilt_deg=round(math.degrees(tilt), 2),
                         limit_deg=round(math.degrees(tilt_limit), 1),
                         sample_index=idx,
-                        hint="Use move(part='torso', position=[null, null, z]) so IK keeps multi-link torsos upright.",
+                        hint=f"Use move(part='{sp}', position=[null, null, z]) so IK keeps the shared ancestor chain upright.",
                     )
                 running_tilt_cap = max(tilt_limit, min(running_tilt_cap, tilt))
             if check_com and idx > 0:
@@ -223,9 +227,12 @@ class TrajectoryPlanner:
                     running_clear_floor = min(self.collision.margin_m, max(running_clear_floor, clear))
         if len(check_indices) > 1:
             if check_tilt and start_tilt > tilt_limit + 1e-4 and last_tilt > tilt_limit + 1e-4 and last_tilt >= start_tilt - 1e-4:
+                shared_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
+                sp = shared_parts[0] if shared_parts else "shared_ancestor"
                 raise PlanError(
-                    "torso_tilt_exceeded",
-                    f"planned path stays at torso tilt {math.degrees(last_tilt):.1f} deg without recovering toward {math.degrees(tilt_limit):.1f} deg",
+                    "ancestor_tilt_exceeded",
+                    f"planned path stays at {sp} tilt {math.degrees(last_tilt):.1f} deg without recovering toward {math.degrees(tilt_limit):.1f} deg",
+                    part=sp,
                     tilt_deg=round(math.degrees(last_tilt), 2),
                     limit_deg=round(math.degrees(tilt_limit), 1),
                 )
@@ -379,17 +386,6 @@ class TrajectoryPlanner:
             if self.tree.act_types[j] != "continuous":
                 samples[:, j] = np.clip(samples[:, j], self.tree.act_lower[j], self.tree.act_upper[j])
         return samples, total_dur
-
-    def _suggest_base_pose(self, p_cur: np.ndarray, p_des: np.ndarray) -> list[float]:
-        dx = float(p_des[0] - p_cur[0])
-        dy = float(p_des[1] - p_cur[1])
-        dist = math.hypot(dx, dy)
-        if dist < 1e-4:
-            return [0.0, 0.0, 0.0]
-        comfort = 0.4 * self.tree.max_reach_m
-        step = max(0.0, dist - comfort)
-        yaw = math.atan2(dy, dx)
-        return [round(dx * (step / dist), 3), round(dy * (step / dist), 3), round(yaw, 3)]
 
     def _birrt_avoid(
         self,
@@ -580,9 +576,9 @@ class TrajectoryPlanner:
             first_p = target_parts[0]
             p0 = p_starts[first_p][0]
             p_des = p_goals[first_p][0]
-            # Tier-2 read-only diagnostic probe: check if adjusting shared torso/lift makes target reachable
-            torso_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
-            if self.tree.shared_ancestor_indices and not any(pn in torso_parts for pn in target_parts):
+            # Tier-2 read-only diagnostic probe: check if adjusting upstream shared ancestor makes target reachable
+            ancestor_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
+            if self.tree.shared_ancestor_indices and not any(pn in ancestor_parts for pn in target_parts):
                 probe = self.solver.solve_ik(
                     q_start, tasks, q_obs=q_obs, allow_shared_ancestors=True, max_iters=50
                 )
@@ -595,31 +591,38 @@ class TrajectoryPlanner:
                         not self.tree.has_rotational_torso_pitch
                         or self.tree.torso_tilt_rad(fk_probe) <= self.max_torso_tilt_rad
                     ):
-                        t_part = torso_parts[0] if torso_parts else "torso"
-                        t_joints = {
+                        parent_p = (
+                            self.tree.parts[first_p].parent_part
+                            or (ancestor_parts[0] if ancestor_parts else "shared_ancestor")
+                        )
+                        parent_joints = {
                             self.tree.act_joint_names[i]: round(float(probe.q_next[i]), 4)
                             for i in self.tree.shared_ancestor_indices
                         }
-                        suggested_torso: dict[str, Any] = {"part": t_part, "joints": t_joints}
-                        if t_part in self.tree.parts and self.tree.parts[t_part].tip_link in fk_probe:
-                            tp, _ = self.tree.part_pose(t_part, fk_probe)
-                            suggested_torso["position_m"] = [round(float(v), 4) for v in tp]
+                        suggested_parent: dict[str, Any] = {"part": parent_p, "joints": parent_joints}
+                        if parent_p in self.tree.parts and self.tree.parts[parent_p].tip_link in fk_probe:
+                            tp, _ = self.tree.part_pose(parent_p, fk_probe)
+                            suggested_parent["position_m"] = [round(float(v), 4) for v in tp]
                         raise PlanError(
-                            "torso_adjustment_required",
-                            f"{part} cannot reach target at current torso pose (shortfall={ik_res.max_pos_err_m:.4f} m), "
-                            f"but CAN reach it after adjusting {t_part}",
+                            "parent_part_adjustment_required",
+                            f"{part} cannot reach target at current {parent_p} pose (shortfall={ik_res.max_pos_err_m:.4f} m), "
+                            f"but CAN reach it after adjusting {parent_p}",
                             part=part,
+                            parent_part=parent_p,
                             shortfall_m=round(float(ik_res.max_pos_err_m), 4),
-                            suggested_torso=suggested_torso,
-                            hint=f"Adjust {t_part} first (move/movej to suggested_torso), or execute [{t_part}, {part}] in parallel.",
+                            suggested_parent_adjustment=suggested_parent,
+                            hint=f"Adjust upstream part '{parent_p}' first (move/movej to suggested_parent_adjustment), or execute ['{parent_p}', '{part}'] in parallel.",
                         )
+            fk_best = self.tree.forward_kinematics(ik_res.q_next, q_obs)
+            p_best = self.tree.part_pose(first_p, fk_best)[0] if self.tree.parts[first_p].tip_link in fk_best else p0
+            shortfall_vec = [round(float(v), 4) for v in (p_des - p_best)]
             raise PlanError(
                 "out_of_reach",
                 f"target unreachable (pos_err={ik_res.max_pos_err_m:.4f} m, rot_err={ik_res.max_rot_err_rad:.3f} rad)",
                 part=part,
                 shortfall_m=round(float(ik_res.max_pos_err_m), 4),
-                suggested_base_pose=self._suggest_base_pose(p0, p_des),
-                hint="target is outside workspace; move robot base closer using suggested_base_pose",
+                shortfall_vec_m=shortfall_vec,
+                hint="target is outside current workspace; choose a closer target (or reposition robot base along shortfall_vec_m if mobile)",
             )
 
         q_goal = ik_res.q_next
@@ -684,7 +687,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=recruited_torso,
+            recruited_shared_ancestor=recruited_torso,
             meta=meta,
         )
 
@@ -772,7 +775,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, label=f"movej:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=any(
+            recruited_shared_ancestor=any(
                 abs(float(q_goal[i] - q_start[i])) > 1e-4 for i in self.tree.shared_ancestor_indices
             ),
             meta={"mode": jmode},
@@ -843,7 +846,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=recruited_torso,
+            recruited_shared_ancestor=recruited_torso,
         )
 
     def plan_spline(
@@ -913,7 +916,7 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, label=f"spline:{part}")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=recruited_torso,
+            recruited_shared_ancestor=recruited_torso,
         )
 
     # ── Sequence Planner (execute) ───────────────────────────────────────────
@@ -969,12 +972,12 @@ class TrajectoryPlanner:
                             q_cur = seg.waypoints[-1].copy()
                     total_dur += sub_plan.duration_s
                     min_clear = min(min_clear, sub_plan.min_clearance_m)
-                    any_torso = any_torso or sub_plan.recruited_shared_torso
+                    any_torso = any_torso or sub_plan.recruited_shared_ancestor
                     return PlannedTrajectory(
                         segments=segments,
                         duration_s=total_dur,
                         min_clearance_m=min_clear,
-                        recruited_shared_torso=any_torso,
+                        recruited_shared_ancestor=any_torso,
                         repeat=-1,
                         ping_pong=sub_pp,
                         loop_start_seg=prefix_count + sub_plan.loop_start_seg,
@@ -993,7 +996,7 @@ class TrajectoryPlanner:
                                 q_cur = rev.waypoints[-1].copy()
                 total_dur += sub_plan.duration_s * int(sub_rep) * (2 if sub_pp else 1)
                 min_clear = min(min_clear, sub_plan.min_clearance_m)
-                any_torso = any_torso or sub_plan.recruited_shared_torso
+                any_torso = any_torso or sub_plan.recruited_shared_ancestor
                 continue
 
             # Parallel group: either [stepA, stepB] or {"parallel": [stepA, stepB], "lock_relative_pose": true}
@@ -1029,7 +1032,7 @@ class TrajectoryPlanner:
                     q_cur = seg.waypoints[-1].copy()
             total_dur += seg_plan.duration_s
             min_clear = min(min_clear, seg_plan.min_clearance_m)
-            any_torso = any_torso or seg_plan.recruited_shared_torso
+            any_torso = any_torso or seg_plan.recruited_shared_ancestor
 
         # Ensure C0-continuous loop wrap and merge consecutive motion segments so multi-step
         # trajectories and repeat=-1 loops run continuously without stop-and-go pauses between edges.
@@ -1118,7 +1121,7 @@ class TrajectoryPlanner:
             segments=segments,
             duration_s=total_dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=any_torso,
+            recruited_shared_ancestor=any_torso,
             repeat=int(repeat),
             ping_pong=bool(ping_pong),
             loop_start_seg=loop_start_seg,
@@ -1419,7 +1422,7 @@ class TrajectoryPlanner:
                 fail_msg = f"coupled parallel step failed at {s}/{n_steps} (pos_err={sr.max_pos_err_m:.4f} m, rot_err={sr.max_rot_err_rad:.3f} rad)"
                 break
             q_iter = sr.q_next
-            any_torso = any_torso or sr.recruited_shared_torso
+            any_torso = any_torso or sr.recruited_shared_ancestor
             knots.append(q_iter.copy())
 
         if not cartesian_ok:
@@ -1436,7 +1439,7 @@ class TrajectoryPlanner:
                     f"{fail_msg}; joint-space fallback also unreachable (pos_err={sr_goal.max_pos_err_m:.4f} m, rot_err={sr_goal.max_rot_err_rad:.3f} rad)",
                 )
             knots = [q_cur.copy(), sr_goal.q_next]
-            any_torso = sr_goal.recruited_shared_torso
+            any_torso = sr_goal.recruited_shared_ancestor
 
         samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
         min_clear = self._check_path_collision(samples, q_obs)
@@ -1445,5 +1448,5 @@ class TrajectoryPlanner:
             segments=[TrajectorySegment(waypoints=samples, stop_on_contact=any_soc, label="parallel")],
             duration_s=dur,
             min_clearance_m=min_clear,
-            recruited_shared_torso=any_torso,
+            recruited_shared_ancestor=any_torso,
         )

@@ -27,13 +27,13 @@ def build_tool_schema(
         "name": "action_sequence",
         "type": "processor",
         "description": (
-            "通用全身空间动作控制卡片（Space → Control，自动适配单/双臂、垂直滑轨/旋转腰腿/头部/夹爪等 URDF 构型，"
-            "内置 PCHIP C1 平滑、Task-Space QP、严格分体隔离与 URDF 全链 CBF 自碰撞避让）。"
-            "【调用原则】1) 先调 get_state 读当前位姿（position_m、home_joints/home_position_m、pointing_dir_in_base、z_range_m、body_landmarks_m、reach_m、frames）；"
-            "2) 任意部件（手臂/头/腰/夹爪）自然复位/放下时**不要硬写 0，也不要用 base 绝对坐标**，直接用 movej(part, target=该部件的 home_joints, mode='absolute')，严格只动该部件绝不带动腰部或其他关节；"
-            "3) 空间移动优先用 move 且**不要随意编造 quat_xyzw**（留空即 3-DoF）；若 frames 中存在动态躯干系（如 torso），在蹲姿/转腰状态下做胸前相对动作优先选 frame='torso' 与腰部解耦；"
-            "4) 双臂同时动作（如左手画圆、右手画方）必须放进 execute 的 parallel 块（支持混用 move/arc/movej/look_at），仅循环局部图案时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；"
-            "5) 调躯干/升降高度用 move 传 position:[null, null, z]（z 在 z_range_m 内）；抬头/低头/转头用 look_at（target_m/target 传前方三维点，z 大=抬头、z 小=低头）。"
+            "通用空间动作控制卡片（Space → Control，基于 URDF 自动适配任意串联/多链构型，"
+            "内置 PCHIP C1 平滑、Task-Space QP、分链隔离与全链 CBF 自碰撞/三维围栏保护）。"
+            "【调用原则】1) 先调 get_state 读当前运动状态（motion_status）、坐标系（base_frame.axes、frames、workspace_bounds_m）、链锚点（chain_landmarks_m）及各 part 状态（parent_part、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、reach_m、z_range_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、joints.axis_in_base/limits）；"
+            "2) 任意部件复位到自然姿态时**不要硬写 0，也不要用 base 绝对坐标**，直接用 movej(part, target=该部件的 home_joints, mode='absolute')，严格只动该部件绝不带动上游共享链；"
+            "3) 空间移动优先用 move 且**一般留空 quat_xyzw 走 3-DoF**（勿编造四元数）；若 frames 含动态参考系，可在对应参考系下直接参考 position_in_frames[frame] 下发相对坐标；"
+            "4) 多部件同时动作放进 execute 的 parallel 块（支持混用 move/arc/movej/look_at/aperture），仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；"
+            "5) 单轴/受限轴部件（查看 controllable_axes）对不可控轴传 null；task_kind='look_at' 部件用 look_at 传三维目标点（方向对照 aim_azimuth_deg 左正、aim_elevation_deg 上正）；task_kind='aperture' 部件用 aperture。"
         ),
         "topic_in": [
             {"format": "sensor/skeleton", "desc": "接 joints 全身实时关节状态（必需，通过连线传入绝对话题）"},
@@ -151,15 +151,15 @@ def build_tool_schema(
             "x-action-params": {
                 "get_state": {
                     "params": [],
-                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、base_frame.axes、floor_z_m、frames（含动态躯干系如 torso）、body_landmarks_m（含各臂肩/肘/末端），以及各 part 的 position_m、home_joints/home_source/home_position_m（按驱动声明 > 上电实测 > URDF 兜底自动解析，绝非硬编码 0）、pointing_dir_in_base、z_range_m、reach_m、关节当前值/axis_in_base/limits。",
+                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、motion_status（当前 idle/trajectory/looping/stream 及活动部件）、base_frame.axes、workspace_bounds_m、frames（含动态参考系）、chain_landmarks_m，以及各 part 的 parent_part、task_kind、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、z_range_m、reach_m、controllable_axes 及关节状态。",
                 },
                 "move": {
                     "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed", "dry_run", "stop_on_contact"],
-                    "description": "单步空间移动（严格只动所选 part，永不擅自动其他部件；不可达时返回 torso_adjustment_required+suggested_torso 或 out_of_reach+suggested_base_pose）：**一般动作留空 quat_xyzw 走 3-DoF**（勿编造四元数）；调躯干/升降高度传 [null,null,z]；part='all' 仅限 frame='relative'；传 dry_run=true 可只预检不运动。",
+                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；受限轴部件对不可控轴传 null（如 [null,null,z]）；part='all' 仅限 frame='relative'；传 dry_run=true 可只预检不运动。",
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed", "dry_run"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、躯干倾角与 CoM 稳定性预检）：仅在明确关节方向（对照 get_state() 的 axis_in_base 右手定则）或按 suggested_torso 调整时使用；调躯干高度优先用 move([null,null,z])，抬头/低头优先用 execute 的 look_at；传 dry_run=true 可只预检。",
+                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 joints.axis_in_base 做精确关节微调；传 dry_run=true 可只预检。",
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed", "dry_run"],

@@ -268,7 +268,7 @@ def test_move_part_all_fail_closed_on_base_allowed_on_relative():
 
 def test_strict_part_isolation_and_torso_adjustment_diagnostic():
     """move(part='right_arm') NEVER silently moves torso; when out of solo arm reach
-    but reachable by adjusting torso/lift, returns torso_adjustment_required + suggested_torso."""
+    but reachable by adjusting upstream shared ancestor, returns parent_part_adjustment_required."""
     plugin = _make_loaded_plugin()
     # 1. Reachable by right_arm alone -> torso stays strictly at 0.0
     st0 = plugin.dispatch("action_sequence", {"action": "get_state"})
@@ -281,7 +281,7 @@ def test_strict_part_isolation_and_torso_adjustment_diagnostic():
         "dry_run": True,
     })
     assert ok["ok"] is True
-    assert ok["recruited_shared_torso"] is False
+    assert ok["recruited_shared_ancestor"] is False
 
     # 2. Target requires raising prismatic torso lift (keeping full X extension while z + 0.30 m)
     diag = plugin.dispatch("action_sequence", {
@@ -292,11 +292,11 @@ def test_strict_part_isolation_and_torso_adjustment_diagnostic():
         "dry_run": True,
     })
     assert diag["ok"] is False
-    assert diag["error_code"] == "torso_adjustment_required"
-    assert "suggested_torso" in diag
-    assert diag["suggested_torso"]["joints"]["prismatic_joint"] > 0.1
+    assert diag["error_code"] == "parent_part_adjustment_required"
+    assert "suggested_parent_adjustment" in diag
+    assert diag["suggested_parent_adjustment"]["joints"]["prismatic_joint"] > 0.1
 
-    # 3. Target way beyond even torso+arm reach -> out_of_reach with suggested_base_pose
+    # 3. Target way beyond even ancestor+arm reach -> out_of_reach with shortfall_vec_m
     far = plugin.dispatch("action_sequence", {
         "action": "move",
         "part": "right_arm",
@@ -306,7 +306,7 @@ def test_strict_part_isolation_and_torso_adjustment_diagnostic():
     })
     assert far["ok"] is False
     assert far["error_code"] == "out_of_reach"
-    assert "suggested_base_pose" in far
+    assert "shortfall_vec_m" in far and len(far["shortfall_vec_m"]) == 3
 
 
 def test_movej_pure_targets_and_magic_string_rejected():
@@ -537,7 +537,7 @@ def test_restart_config_validation_and_movej_torso_tilt_guard():
         "target": {"waist_pitch": 0.8},  # 45.8 deg > 45 deg
     })
     assert bad_tilt["ok"] is False
-    assert bad_tilt["error_code"] == "torso_tilt_exceeded"
+    assert bad_tilt["error_code"] == "ancestor_tilt_exceeded"
 
 
 def test_schema_declares_completion_hooks_and_interrupt():
@@ -1040,13 +1040,19 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     q0 = {n: 0.0 for n in p_rot._tree.act_joint_names}
     p_rot.update_joint_state(list(q0.keys()), list(q0.values()), stamp_ms=int(time.time() * 1000))
     st0 = p_rot.dispatch("action_sequence", {"action": "get_state"})
-    assert st0["running"] is True and "torso_tilt_deg" in st0 and "workspace_bounds_m" in st0
+    assert st0["running"] is True and "ancestor_tilt_deg" in st0 and "workspace_bounds_m" in st0
+    assert st0["motion_status"]["mode"] == "idle"
+    assert "chain_landmarks_m" in st0 and "right_arm" in st0["chain_landmarks_m"]
+    assert st0["parts"]["right_arm"]["parent_part"] == "torso"
+    assert st0["parts"]["right_arm"]["at_home"] is True
+    assert "offset_from_home_m" in st0["parts"]["right_arm"]
+    assert "torso" in st0["parts"]["right_arm"]["position_in_frames"]
     # 0.75 rad (~43 deg) waist pitch must be rejected by movej posture guard
     bad_tilt = p_rot.dispatch(
         "action_sequence",
         {"action": "movej", "part": "torso", "mode": "absolute", "target": {"waist_pitch": 0.75}},
     )
-    assert bad_tilt["ok"] is False and bad_tilt["error_code"] == "torso_tilt_exceeded"
+    assert bad_tilt["ok"] is False and bad_tilt["error_code"] == "ancestor_tilt_exceeded"
     # Recovery from a tilted start back to 0.0 rad must be allowed
     q_tilted = dict(q0)
     q_tilted["waist_pitch"] = 0.70
@@ -1710,13 +1716,17 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     assert partial_stale["ok"] is False and partial_stale["error_code"] == "stale_joint_observation"
 
     # 9. Parallel look_at honors dynamic frame ('torso'), loop(repeat=-1) inherits top-level ping_pong,
-    #    and move(part='torso') reports recruited_shared_torso=True.
+    #    and move(part='torso') reports recruited_shared_ancestor=True.
     p_clean = _make_loaded_plugin()
     T_torso_par = np.eye(4, dtype=float)
     T_torso_par[:3, 3] = [0.0, 0.5, 0.9]
     p_clean._frames.update_dynamic_frame("torso", T_torso_par)
     mv_torso = p_clean.dispatch("action_sequence", {"action": "move", "part": "torso", "frame": "base", "position": [None, None, 1.05], "dry_run": True})
-    assert mv_torso["ok"] is True and mv_torso["recruited_shared_torso"] is True
+    assert mv_torso["ok"] is True and mv_torso["recruited_shared_ancestor"] is True
+    st_pr = p_clean.dispatch("action_sequence", {"action": "get_state"})
+    assert "right_arm_root" in st_pr["chain_landmarks_m"] and "right_arm_mid" in st_pr["chain_landmarks_m"]
+    assert "aim_azimuth_deg" in st_pr["parts"]["head"] and "aim_elevation_deg" in st_pr["parts"]["head"]
+    assert "normalized_value" in st_pr["parts"]["right_gripper"]
     p_par_base = p_clean._planner.plan_execute(
         p_clean._q_meas,
         steps=[{"parallel": [

@@ -96,6 +96,32 @@ class MotionEngine:
             self._stopped_latch = False
             self._stopped_parts.clear()
 
+    def motion_status(self) -> dict[str, Any]:
+        """Thread-safe snapshot of current motion execution state (morphology-agnostic)."""
+        with self._lock:
+            mode = self._mode
+            action_id = self._active_action_id
+            active_parts: list[str] = []
+            if mode == "trajectory" and self._traj is not None:
+                is_looping = (
+                    self._traj.repeat < 0
+                    or any(seg.repeat < 0 for seg in self._traj.segments)
+                )
+                if is_looping:
+                    mode = "looping"
+                active_parts = [
+                    pname
+                    for pname, pspec in self.tree.parts.items()
+                    if any(i in self._traj_active_indices for i in pspec.act_indices)
+                ]
+            elif mode == "stream":
+                active_parts = sorted({t.part for t in self._stream_tasks if t.part})
+            return {
+                "mode": mode,
+                "active_action_id": action_id,
+                "active_parts": active_parts,
+            }
+
     def configure(
         self,
         *,

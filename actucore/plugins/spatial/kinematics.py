@@ -176,10 +176,11 @@ class PartSpec:
     joint_names: tuple[str, ...]
     act_indices: tuple[int, ...]
     tip_link: str
-    task_kind: str  # pose | look_at | aperture | planar
-    cost_tier: int  # 0=local arm/head/gripper, 1=shared torso/lift, 2=mobile base
+    task_kind: str  # pose | look_at | aperture
+    cost_tier: int  # 0=local chain, 1=shared ancestor chain, 2=mobile base
     controllable_axes: tuple[str, ...] = ()
     joint_types: tuple[str, ...] = ()
+    parent_part: str | None = None
 
 
 # ── Unified URDF Kinematic Tree ──────────────────────────────────────────────
@@ -535,6 +536,25 @@ class KinematicTree:
                     self.act_cost_tier[i] = 1
         self.shared_ancestor_indices = tuple(sorted(shared))
 
+        # Derive parent_part purely from URDF ancestor topology (nearest upstream actuated part)
+        owner_by_act_idx: dict[int, str] = {}
+        for pname, spec in self.parts.items():
+            for idx in spec.act_indices:
+                owner_by_act_idx[idx] = pname
+        for pname, spec in self.parts.items():
+            if not spec.act_indices or spec.tip_link not in self.links:
+                continue
+            own_set = set(spec.act_indices)
+            chain = self._chain_to_root(spec.tip_link)
+            nearest_parent: str | None = None
+            for uj in reversed(chain):
+                idx = self.act_index_by_name.get(uj.name)
+                if idx is not None and idx not in own_set:
+                    nearest_parent = owner_by_act_idx.get(idx)
+                    if nearest_parent is not None:
+                        break
+            spec.parent_part = nearest_parent
+
         # Compute controllable_axes as the union across nominal + deterministic
         # interior poses so arms whose q_nom is a straight-up singularity (e.g.
         # 6/7-DoF tabletop arms like CR3/RM75) still report all 6 controllable axes.
@@ -884,12 +904,12 @@ class KinematicTree:
         J_full = self.link_jacobian(torso_link, fk)
         return w_err[:2], J_full[3:5, :]
 
-    def body_landmarks_m(self, fk: dict[str, np.ndarray]) -> dict[str, list[float]]:
-        """Extract human/Agent-readable 3D landmarks from the URDF tree (100% generic across embodiments)."""
+    def chain_landmarks_m(self, fk: dict[str, np.ndarray]) -> dict[str, list[float]]:
+        """Embodiment-agnostic 3D kinematic chain landmarks in base_link frame."""
         out: dict[str, list[float]] = {
             "base": [0.0, 0.0, 0.0],
         }
-        # Lowest structural link (when base_link is elevated, e.g. at waist/pelvis, shows where ground/base sits)
+        # Lowest structural link (when base_link is elevated above support surface)
         if fk:
             low_lk = min(fk.keys(), key=lambda lk: float(fk[lk][2, 3]))
             if float(fk[low_lk][2, 3]) < -0.15:
@@ -899,23 +919,15 @@ class KinematicTree:
             if spec.tip_link in fk:
                 p, _ = self.part_pose(pname, fk)
                 out[pname] = [round(float(v), 4) for v in p]
-            # For multi-joint limb chains (>=3 DoF, cost_tier==0, e.g. arms), expose chain root (shoulder/mount)
-            # and midpoint (elbow) 3D positions so the Agent clearly understands full-body spatial layout.
+            # For multi-joint pose chains (>=3 DoF, cost_tier==0), expose chain root and
+            # midpoint 3D coordinates using standard kinematic names (never body-part labels).
             if spec.task_kind == "pose" and spec.cost_tier == 0 and len(spec.act_indices) >= 3:
                 root_j = self.joints.get(self.act_joint_names[spec.act_indices[0]])
                 mid_j = self.joints.get(self.act_joint_names[spec.act_indices[len(spec.act_indices) // 2]])
                 if root_j is not None and root_j.child in fk:
-                    out[f"{pname}_shoulder"] = [round(float(v), 4) for v in fk[root_j.child][:3, 3]]
+                    out[f"{pname}_root"] = [round(float(v), 4) for v in fk[root_j.child][:3, 3]]
                 if mid_j is not None and mid_j.child in fk:
-                    out[f"{pname}_elbow"] = [round(float(v), 4) for v in fk[mid_j.child][:3, 3]]
-
-        # Add head/torso landmarks if not already represented as parts
-        for lname, T in fk.items():
-            low = lname.lower()
-            if "head" in low and "head" not in out and not any(k in low for k in ("optical", "depth", "color", "rgb", "ir")):
-                out["head"] = [round(float(v), 4) for v in T[:3, 3]]
-            elif ("torso" in low or "chest" in low or "waist" in low or "prismatic" in low) and "torso" not in out:
-                out["torso"] = [round(float(v), 4) for v in T[:3, 3]]
+                    out[f"{pname}_mid"] = [round(float(v), 4) for v in fk[mid_j.child][:3, 3]]
         return out
 
     def active_indices_for_parts(self, part_names: Iterable[str], *, include_shared: bool = False) -> set[int]:

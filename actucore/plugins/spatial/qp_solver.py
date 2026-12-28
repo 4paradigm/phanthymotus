@@ -55,7 +55,7 @@ class QPSolveResult:
     max_pos_err_m: float
     max_rot_err_rad: float
     min_clearance_m: float
-    recruited_shared_torso: bool
+    recruited_shared_ancestor: bool
     feasible: bool = True
 
 
@@ -515,7 +515,7 @@ class WholeBodyQPSolver:
             max_pos_err_m=max_pos_err,
             max_rot_err_rad=max_rot_err,
             min_clearance_m=min_clear,
-            recruited_shared_torso=recruited,
+            recruited_shared_ancestor=recruited,
             feasible=feasible,
         )
 
@@ -552,7 +552,7 @@ class WholeBodyQPSolver:
                 base_inertia=base_inertia,
             )
             q = res.q_next
-            any_torso = any_torso or res.recruited_shared_torso
+            any_torso = any_torso or res.recruited_shared_ancestor
             if res.feasible and res.max_pos_err_m <= pos_tol_m and res.max_rot_err_rad <= rot_tol_rad:
                 return QPSolveResult(
                     qd=res.qd,
@@ -561,7 +561,7 @@ class WholeBodyQPSolver:
                     max_pos_err_m=res.max_pos_err_m,
                     max_rot_err_rad=res.max_rot_err_rad,
                     min_clearance_m=res.min_clearance_m,
-                    recruited_shared_torso=any_torso,
+                    recruited_shared_ancestor=any_torso,
                     feasible=res.feasible,
                 )
             metric = res.max_pos_err_m + 0.2 * res.max_rot_err_rad
@@ -580,7 +580,7 @@ class WholeBodyQPSolver:
             max_pos_err_m=res.max_pos_err_m,
             max_rot_err_rad=res.max_rot_err_rad,
             min_clearance_m=res.min_clearance_m,
-            recruited_shared_torso=any_torso,
+            recruited_shared_ancestor=any_torso,
             feasible=res.feasible,
         )
 
