@@ -481,7 +481,7 @@ class SpatialActionSequencePlugin:
                 "workspace_bounds_m": {
                     k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()
                 },
-                "workspace_guard_active": bool(self._collision._workspace_planes) if self._collision is not None else False,
+                "workspace_guard_active": self._collision.workspace_guard_active if self._collision is not None else False,
                 "workspace_z_min_m": self._eff_workspace_z_min_m,
                 "floor_guard_active": self._collision.floor_z_m is not None if self._collision is not None else False,
                 "com_guard_active": self._tree.support_radius_m is not None if self._tree is not None else False,
@@ -835,6 +835,7 @@ class SpatialActionSequencePlugin:
             part_entry: dict[str, Any] = {
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
+                "tip_link": spec.tip_link,
                 "parent_part": spec.parent_part,
                 "position_m": [round(float(v), 4) for v in p],
                 "home_position_m": [round(float(v), 4) for v in p_home],

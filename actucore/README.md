@@ -18,7 +18,7 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 - **输入与输出**：必选 `sensor/skeleton`（画布显式传入绝对话题，禁止飞线）、可选 `control/eef`（多部件 `tasks` 实时流，强制 `obs_stamp_ms`）；输出 `control/joint`（默认 `/actucore/spatial_action_sequence/cmd`）。启动时调用 `control_stream/negotiate.check` 与下游驱动 `control_interface` 对账。
 - **9 个动作 + 2 个中断钩子**：4 个生命周期/配置动作（`start`、`stop`、`info`、`config`）+ 5 个空间动作（`get_state`、`move`（`auto`/`joint`/`linear`/`avoid`）、`movej`、`execute`（`move`/`movej`/`arc`/`spline`/`wait`/`look_at`/`aperture`/`loop` 及 `parallel` 并发编排）、`stop_motion`），以及 `x-hooks` 中断钩子（`on_interrupt_motion` / `on_interrupt_all` → `stop_motion`）。
 - **安全与协同语义**：
-  - **严格 `part` 隔离 + 三级可达性诊断**：单步 `move` 永远只动所选 `part`（绝不静默动腰）；当目标超出单臂臂展但调整腰/升降柱可达时返回 `torso_adjustment_required` 与 `suggested_torso`（由 Agent 决定是否调腰或 `execute` 并行协同），仍不可达时返回 `out_of_reach` 与 `suggested_base_pose`。
+  - **严格 `part` 隔离 + 三级可达性诊断**：单步 `move` 永远只动所选 `part`（绝不静默动共享上游链）；当目标超出单链臂展但调整共享上游部件（如躯干/升降柱/导轨）可达时返回 `parent_part_adjustment_required` 与 `suggested_parent_adjustment`（由 Agent 决定先调上游或 `execute` 并行协同），仍不可达时返回 `out_of_reach` 与 `shortfall_m` / `shortfall_vec_m`。
   - **硬约束 QP + 碰撞复核**：`control/eef` 实时流路径每 tick 由 Task-Space QP 求解并在下发前经 `evaluate(q_next)` 复核（不可行或越界时原地保持）；离散轨迹（`move`/`movej`/`execute`）在规划阶段逐采样点校验自碰撞/地面/躯干倾角/质心约束，执行期再叠加关节限位与速度钳位。
   - **显式三维工作空间与质心保护**：仅在配置 `workspace_bounds_m`（`x`/`y`/`z` 上下界）或驱动描述符声明 `floor_z_m` / `support_radius_m` 时启用，未声明时显式关闭并在 `info()` 标明 `workspace_guard_active` / `floor_guard_active` / `com_guard_active`。
   - **接触守护**：严格按配置阈值（`following_error_rad` / `following_error_m`）检查，`stop_on_contact=false` 报 `blocked_by_contact` 并原地重锚，`stop_on_contact=true` 按探测到位返回成功。

@@ -146,6 +146,10 @@ class CollisionChecker:
         self.pruned_pairs: list[list[str]] = []
         self._rebuild_pairs()
 
+    @property
+    def workspace_guard_active(self) -> bool:
+        return bool(self._workspace_planes)
+
     def _find_actuated_descendants(self) -> set[str]:
         act_set = set(self.tree.act_joint_names)
         descendants: set[str] = set()

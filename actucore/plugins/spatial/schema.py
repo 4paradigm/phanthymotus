@@ -151,7 +151,7 @@ def build_tool_schema(
             "x-action-params": {
                 "get_state": {
                     "params": [],
-                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、motion_status（当前 idle/trajectory/looping/stream 及活动部件）、base_frame.axes、workspace_bounds_m、frames（含动态参考系）、chain_landmarks_m，以及各 part 的 parent_part、task_kind、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、z_range_m、reach_m、controllable_axes 及关节状态。",
+                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、motion_status（当前 idle/trajectory/looping/stream 及活动部件）、base_frame.axes、workspace_bounds_m、frames（含动态参考系）、chain_landmarks_m，以及各 part 的 tip_link（受控末端连杆名）、parent_part、task_kind、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、z_range_m、reach_m、controllable_axes 及关节状态。",
                 },
                 "move": {
                     "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed", "dry_run", "stop_on_contact"],

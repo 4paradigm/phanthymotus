@@ -1724,9 +1724,20 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     mv_torso = p_clean.dispatch("action_sequence", {"action": "move", "part": "torso", "frame": "base", "position": [None, None, 1.05], "dry_run": True})
     assert mv_torso["ok"] is True and mv_torso["recruited_shared_ancestor"] is True
     st_pr = p_clean.dispatch("action_sequence", {"action": "get_state"})
+    assert st_pr["parts"]["right_arm"]["tip_link"] == "r_eef"
     assert "right_arm_root" in st_pr["chain_landmarks_m"] and "right_arm_mid" in st_pr["chain_landmarks_m"]
     assert "aim_azimuth_deg" in st_pr["parts"]["head"] and "aim_elevation_deg" in st_pr["parts"]["head"]
     assert "normalized_value" in st_pr["parts"]["right_gripper"]
+    # Explicit groups[i].tip_link override is honored when valid and fails closed when absent from URDF
+    tip_desc = copy.deepcopy(PRISMATIC_DESC)
+    tip_desc["groups"][2]["tip_link"] = "r_fore"
+    p_tip = SpatialActionSequencePlugin({})
+    p_tip.load_model(PRISMATIC_DUAL_ARM_URDF, tip_desc)
+    assert p_tip._tree.parts["right_arm"].tip_link == "r_fore"
+    bad_tip_desc = copy.deepcopy(PRISMATIC_DESC)
+    bad_tip_desc["groups"][2]["tip_link"] = "nonexistent_tcp"
+    with pytest.raises(ValueError):
+        SpatialActionSequencePlugin({}).load_model(PRISMATIC_DUAL_ARM_URDF, bad_tip_desc)
     p_par_base = p_clean._planner.plan_execute(
         p_clean._q_meas,
         steps=[{"parallel": [

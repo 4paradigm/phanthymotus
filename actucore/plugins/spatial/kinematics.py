@@ -307,7 +307,7 @@ class KinematicTree:
         self._build_parts()
         self.has_rotational_torso_pitch: bool = self._detect_rotational_torso_pitch()
         self.max_reach_m: float = self._estimate_max_reach_m()
-        self.support_radius_m: float | None = self._estimate_support_radius_m()
+        self.support_radius_m: float | None = self._descriptor_support_radius_m()
         self.base_frame_info: dict = self._build_base_frame_info()
         # Precompute downstream link subtree for each actuated joint (for diagonal kinetic-energy inertia)
         self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()
@@ -493,7 +493,16 @@ class KinematicTree:
             tier = int(g.get("cost_tier")) if g.get("cost_tier") is not None else (
                 self.act_cost_tier[indices[0]] if indices else 0
             )
-            tip_link = self._deepest_link_for_joints(jnames)
+            explicit_tip = g.get("tip_link")
+            if explicit_tip is not None:
+                tip_str = str(explicit_tip).strip()
+                if not tip_str or tip_str not in self.links:
+                    raise ValueError(
+                        f"descriptor.groups[{gname!r}].tip_link {explicit_tip!r} does not exist in URDF links"
+                    )
+                tip_link = tip_str
+            else:
+                tip_link = self._deepest_link_for_joints(jnames)
 
             if res in ("gripper", "hand", "fingers") or unit in ("normalized", "ratio"):
                 task_kind = "aperture"
@@ -620,7 +629,7 @@ class KinematicTree:
                 max_r = r
         return max_r
 
-    def _estimate_support_radius_m(self) -> float | None:
+    def _descriptor_support_radius_m(self) -> float | None:
         """Return driver-declared CoM support polygon radius, or None (never invent a fail-open default)."""
         declared = self.descriptor.get("support_radius_m")
         if (
