@@ -628,11 +628,22 @@ class RtabmapNativeLocalizer:
                     data.left_camera_info = [cinfo]
                     data.local_transform = [cam_tf]
 
-                    # Multi-scale ORB + 3D-2D PnP cold-start fallback when native
-                    # single-scale GFTT/BRIEF has not locked after 3.0 s.
-                    if (not self._locked and self._started_mono > 0.0
-                            and (now - self._started_mono) >= 3.0
-                            and (now - self._last_orb_try_mono) >= 1.2):
+                    # Multi-scale ORB + 3D-2D PnP fallback:
+                    # - Cold-start (`searching` / unlocked): run every 1.2 s after 3.0 s startup grace.
+                    # - Post-lock keepalive: if native GFTT/BRIEF has not matched for >= 6.0 s,
+                    #   run every 3.0 s to refresh the anchor before the 15 s bridge window expires.
+                    orb_due = (
+                        self._started_mono > 0.0
+                        and (
+                            ((searching or not self._locked)
+                             and (now - self._started_mono) >= 3.0
+                             and (now - self._last_orb_try_mono) >= 1.2)
+                            or (self._locked
+                                and (now - self._last_hit_mono) >= 6.0
+                                and (now - self._last_orb_try_mono) >= 3.0)
+                        )
+                    )
+                    if orb_due:
                         self._last_orb_try_mono = now
                         self._try_orb_pnp_fallback(
                             stamp_ns, bgr, depth_mm, K_scaled, body_from_cam,
@@ -804,13 +815,13 @@ class RtabmapNativeLocalizer:
             try:
                 import sqlite3
                 import cv2
-                orb = cv2.ORB_create(800)
+                orb = cv2.ORB_create(1500)
                 with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True) as con:
                     rows = con.execute(
                         'SELECT n.id, n.pose, d.image FROM Node n JOIN Data d ON n.id = d.id '
                         'WHERE n.pose IS NOT NULL AND d.image IS NOT NULL ORDER BY n.id'
                     ).fetchall()
-                stride = max(1, len(rows) // 160)
+                stride = max(1, len(rows) // 350)
                 for nid, pose_blob, img_blob in rows[::stride]:
                     if not pose_blob or len(pose_blob) < 48 or not img_blob:
                         continue
@@ -846,7 +857,7 @@ class RtabmapNativeLocalizer:
         try:
             import cv2
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            orb = cv2.ORB_create(800)
+            orb = cv2.ORB_create(1500)
             kp_l, des_l = orb.detectAndCompute(gray, None)
             if des_l is None or len(des_l) < 20:
                 return
@@ -854,7 +865,7 @@ class RtabmapNativeLocalizer:
             cands = []
             for nid, pose_kf, pts_kf, des_kf in kfs:
                 ms = bf.knnMatch(des_l, des_kf, k=2)
-                good = [m for pair in ms if len(pair) == 2 for m, n in (pair,) if m.distance < 0.75 * n.distance]
+                good = [m for pair in ms if len(pair) == 2 for m, n in (pair,) if m.distance < 0.78 * n.distance]
                 if len(good) >= 16:
                     cands.append((len(good), nid, pose_kf, pts_kf, good))
             if not cands:
@@ -877,9 +888,10 @@ class RtabmapNativeLocalizer:
                     u_l, v_l = kp_l[m.queryIdx].pt
                     ix, iy = int(round(u_l)), int(round(v_l))
                     if 0 <= iy < h and 0 <= ix < w:
-                        z_mm = int(depth_mm[iy, ix])
-                        if 300 <= z_mm <= 6000:
-                            z = z_mm / 1000.0
+                        patch = depth_mm[max(0, iy - 1):min(h, iy + 2), max(0, ix - 1):min(w, ix + 2)]
+                        valid = patch[(patch >= 300) & (patch <= 6500)]
+                        if valid.size > 0:
+                            z = float(np.median(valid)) / 1000.0
                             pts3d.append([(u_l - cx) * z / fx, (v_l - cy) * z / fy, z])
                             pts2d.append(pts_kf[m.trainIdx])
                 if len(pts3d) < 12:
@@ -887,7 +899,7 @@ class RtabmapNativeLocalizer:
                 ok, rvec, tvec, inliers = cv2.solvePnPRansac(
                     np.asarray(pts3d, dtype=np.float64),
                     np.asarray(pts2d, dtype=np.float64),
-                    K, None, reprojectionError=4.0, iterationsCount=200,
+                    K, None, reprojectionError=5.0, iterationsCount=200,
                 )
                 n_inl = 0 if (not ok or inliers is None) else int(len(inliers))
                 if n_inl < 12:
@@ -911,7 +923,7 @@ class RtabmapNativeLocalizer:
             n_inl, nid, planar = best
             with self._lock:
                 cb = self._on_localized
-                if self._locked or cb is None:
+                if cb is None:
                     return
                 self._last_hit_mono = now
             diag = {

@@ -218,6 +218,9 @@ class SavedNavigationNode(Node):
                     # as a guess for the next measured scan.
                     self._pose_status('lost', self._anchor[0])
                     self._anchor = None
+                    loc = getattr(self, '_native_localizer', None)
+                    if loc is not None:
+                        loc._locked = False
 
     def _maybe_republish_grid(self):
         """Re-publish the occupancy grid snapshot whenever a new subscriber joins."""
@@ -342,6 +345,9 @@ class SavedNavigationNode(Node):
                 if self._anchor is not None:
                     self._pose_status('lost', self._anchor[0])
                     self._anchor = None
+                    loc = getattr(self, '_native_localizer', None)
+                    if loc is not None:
+                        loc._locked = False
             matrix = pose_matrix(pose)
             # Bound every measured pose to about one scan voxel and one coarse
             # search angle. Leaving the area and returning ends this witness.
@@ -561,6 +567,9 @@ class SavedNavigationNode(Node):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
                      (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))
             self._anchor = None
+            loc = getattr(self, '_native_localizer', None)
+            if loc is not None:
+                loc._locked = False
             self._pose_status('lost', matched)
             return
         current = map_from_body @ delta
@@ -835,6 +844,7 @@ class SavedNavigationNode(Node):
                         )
                         started = native_loc.start(stop_event=self._stop_event)
                     if started:
+                        self._native_localizer = native_loc
                         with self._condition:
                             if not self._inactive() and self._anchor is None:
                                 self._pose_status('searching', 0, localizer_ready=True)
