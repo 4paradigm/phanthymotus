@@ -4,28 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import ctypes
-import ctypes.util
 from pathlib import Path
 
 import numpy as np
 
-from utils.tensorrt_runtime import trt_dtype_to_numpy
-
-
-def _load_cuda_runtime():
-    # Prefer direct dlopen() to avoid ctypes.util.find_library() forking
-    # `/sbin/ldconfig -p` inside a multithreaded CUDA process.
-    last_error = None
-    for candidate in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
-        try:
-            return ctypes.CDLL(candidate)
-        except OSError as exc:
-            last_error = exc
-    library = ctypes.util.find_library("cudart") or "libcudart.so"
-    try:
-        return ctypes.CDLL(library)
-    except OSError as exc:
-        raise RuntimeError(f"Unable to load CUDA Runtime library {library!r}") from (exc or last_error)
+from utils.tensorrt_runtime import load_cuda_runtime, trt_dtype_to_numpy
 
 
 def _check_cuda(error: int, operation: str) -> None:
@@ -45,7 +28,7 @@ class CudaRuntime:
     """One CUDA stream shared by all three sequential TensorRT engines."""
 
     def __init__(self):
-        self.api = _load_cuda_runtime()
+        self.api = load_cuda_runtime()
         self._configure_api()
         stream = ctypes.c_void_p()
         _check_cuda(self.api.cudaStreamCreate(ctypes.byref(stream)), "stream creation")

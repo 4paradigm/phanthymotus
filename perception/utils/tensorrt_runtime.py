@@ -25,6 +25,7 @@ import ctypes.util
 import json
 import logging
 import math
+import os
 import queue
 import re
 import threading
@@ -43,6 +44,7 @@ __all__ = [
     "normalize_family",
     "trt_dtype_to_numpy",
     "read_engine_file",
+    "load_cuda_runtime",
     "CudaRuntime",
     "TensorRTEngine",
 ]
@@ -261,14 +263,15 @@ _TRT_LOGGERS_BY_MODULE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _TRT_LOG_MAX_QUEUED = 4096
 _TRT_LOG_QUEUE: queue.SimpleQueue[tuple[int, str]] = queue.SimpleQueue()
 _TRT_LOG_DROPPED = 0
-_TRT_LOG_DRAIN_STARTED = False
+_TRT_LOG_DRAIN_PID: int | None = None
 
 
 def _ensure_trt_log_drain() -> None:
-    global _TRT_LOG_DRAIN_STARTED
-    if _TRT_LOG_DRAIN_STARTED:
+    global _TRT_LOG_DRAIN_PID
+    pid = os.getpid()
+    if _TRT_LOG_DRAIN_PID == pid:
         return
-    _TRT_LOG_DRAIN_STARTED = True
+    _TRT_LOG_DRAIN_PID = pid
 
     def _drain() -> None:
         global _TRT_LOG_DROPPED
@@ -372,6 +375,36 @@ def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
 
 # ── CUDA runtime ─────────────────────────────────────────────────────────────
 
+_CUDART_CANDIDATES = (
+    "libcudart.so",
+    "libcudart.so.13",
+    "libcudart.so.12",
+    "libcudart.so.11.0",
+)
+
+
+def load_cuda_runtime():
+    """Load libcudart via direct dlopen() before falling back to find_library().
+
+    On Linux `ctypes.util.find_library()` forks `/sbin/ldconfig -p` over a pipe,
+    which races with concurrent multiprocessing forks (e.g. ASR's VAD worker)
+    and can hang engine startup forever waiting for EOF on an inherited fd.
+    """
+    last_error: OSError | None = None
+    for candidate in _CUDART_CANDIDATES:
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError as error:
+            last_error = error
+    library = ctypes.util.find_library("cudart")
+    if library:
+        try:
+            return ctypes.CDLL(library)
+        except OSError as error:
+            last_error = error
+    raise TensorRTError("CUDA Runtime library could not be loaded") from last_error
+
+
 class CudaRuntime:
     """Minimal checked wrapper around the CUDA Runtime C API (one stream)."""
 
@@ -381,28 +414,7 @@ class CudaRuntime:
 
     def __init__(self, device_id: int = 0):
         self._device_id = int(device_id)
-        # Prefer direct dlopen() over ctypes.util.find_library(): on Linux
-        # find_library() forks `/sbin/ldconfig -p` over a pipe, which races
-        # with concurrent multiprocessing forks (e.g. ASR's VAD worker) and
-        # can hang engine startup forever waiting for EOF on an inherited fd.
-        lib = None
-        last_error: OSError | None = None
-        for candidate in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
-            try:
-                lib = ctypes.CDLL(candidate)
-                break
-            except OSError as error:
-                last_error = error
-        if lib is None:
-            library = ctypes.util.find_library("cudart")
-            if library:
-                try:
-                    lib = ctypes.CDLL(library)
-                except OSError as error:
-                    last_error = error
-        if lib is None:
-            raise TensorRTError("CUDA Runtime library could not be loaded") from last_error
-        self._lib = lib
+        self._lib = load_cuda_runtime()
         self._bind()
         self._stream = ctypes.c_void_p()
         self._set_device()

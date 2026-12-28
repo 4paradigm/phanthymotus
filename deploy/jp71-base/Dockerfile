@@ -38,7 +38,7 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     apt-get install -y --no-install-recommends \
         ca-certificates curl gnupg locales tzdata \
         python3 python3-pip python3-dev python3-numpy \
-        build-essential cmake git && \
+        build-essential cmake && \
     rm -rf /var/lib/apt/lists/*
 
 # ── ROS 2 Jazzy (Ubuntu 24.04) ──────────────────────────────────────────────

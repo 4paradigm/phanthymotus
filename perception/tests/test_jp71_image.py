@@ -169,3 +169,53 @@ def test_shared_thor_tooling_is_consolidated_without_per_line_duplicates():
         assert not (line_dir / "tools").exists(), line_dir
         assert not (line_dir / "merge_config.py").exists(), line_dir
         assert not (line_dir / "share_onnxruntime.py").exists(), line_dir
+
+
+def test_share_onnxruntime_links_matching_files_and_rejects_version_mismatch(tmp_path):
+    """share_onnxruntime.py must link identical ORT libs and fail loudly if
+    sherpa-onnx bundles a different libonnxruntime.so.<ver> instead of silently
+    leaving duplicate copies in the image."""
+    spec = importlib.util.spec_from_file_location(
+        "share_onnxruntime", PERCEPTION / "deploy" / "share_onnxruntime.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ort_dir = tmp_path / "ort"
+    sherpa_dir = tmp_path / "sherpa"
+    ort_dir.mkdir()
+    sherpa_dir.mkdir()
+    for name, payload in (
+        ("libonnxruntime.so.1.23.2", b"ort-main"),
+        ("libonnxruntime_providers_cuda.so", b"ort-cuda"),
+        ("libonnxruntime_providers_shared.so", b"ort-shared"),
+    ):
+        (ort_dir / name).write_bytes(payload)
+    for name, payload in (
+        ("libonnxruntime.so", b"ort-main"),
+        ("libonnxruntime.so.1", b"ort-main"),
+        ("libonnxruntime.so.1.23.2", b"ort-main"),
+        ("libonnxruntime_providers_cuda.so", b"ort-cuda"),
+        ("libonnxruntime_providers_shared.so", b"ort-shared"),
+    ):
+        (sherpa_dir / name).write_bytes(payload)
+
+    linked, ort_main = mod.link_shared_onnxruntime(str(ort_dir), str(sherpa_dir))
+    assert linked == 5 and ort_main == "libonnxruntime.so.1.23.2"
+    for name in (
+        "libonnxruntime.so",
+        "libonnxruntime.so.1",
+        "libonnxruntime.so.1.23.2",
+        "libonnxruntime_providers_cuda.so",
+        "libonnxruntime_providers_shared.so",
+    ):
+        assert (sherpa_dir / name).is_symlink()
+
+    # Now plant an unexpected ORT version in a fresh sherpa dir — must fail hard.
+    bad_sherpa = tmp_path / "bad_sherpa"
+    bad_sherpa.mkdir()
+    (bad_sherpa / "libonnxruntime.so.1.22.0").write_bytes(b"old-ort")
+    (bad_sherpa / "libonnxruntime_providers_cuda.so").write_bytes(b"ort-cuda")
+    (bad_sherpa / "libonnxruntime_providers_shared.so").write_bytes(b"ort-shared")
+    with pytest.raises(SystemExit, match="unexpected libonnxruntime"):
+        mod.link_shared_onnxruntime(str(ort_dir), str(bad_sherpa))

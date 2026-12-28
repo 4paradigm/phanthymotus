@@ -1042,10 +1042,35 @@ def test_tensorrt_logger_bounds_queue_and_counts_drops(monkeypatch):
     assert trt_rt._TRT_LOG_DROPPED == 2
 
 
+def test_tensorrt_log_drain_restarts_after_fork_pid_change(monkeypatch):
+    """A forked child inherits module globals without the parent's drain thread,
+    so _ensure_trt_log_drain() must key off os.getpid() rather than a bool."""
+    started = []
+
+    class _FakeThread:
+        def __init__(self, target, name, daemon):
+            self.name = name
+            self.daemon = daemon
+
+        def start(self):
+            started.append(self.name)
+
+    monkeypatch.setattr(trt_rt.threading, "Thread", _FakeThread)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", 1001)
+    monkeypatch.setattr(trt_rt.os, "getpid", lambda: 1001)
+    trt_rt._ensure_trt_log_drain()
+    assert started == []
+
+    monkeypatch.setattr(trt_rt.os, "getpid", lambda: 2002)
+    trt_rt._ensure_trt_log_drain()
+    assert started == ["trt-log-drain"]
+    assert trt_rt._TRT_LOG_DRAIN_PID == 2002
+
+
 def test_cuda_runtime_prefers_direct_dlopen_without_forking_ldconfig(monkeypatch):
-    """CudaRuntime must not invoke ctypes.util.find_library() (which forks
-    `/sbin/ldconfig -p` over a pipe and races with concurrent multiprocessing
-    forks) when direct ctypes.CDLL('libcudart.so') succeeds."""
+    """load_cuda_runtime() must not invoke ctypes.util.find_library() (which
+    forks `/sbin/ldconfig -p` over a pipe and races with concurrent
+    multiprocessing forks) when direct ctypes.CDLL('libcudart.so') succeeds."""
     fake = _FakeCudart()
     monkeypatch.setattr(trt_rt.ctypes, "CDLL", lambda name: fake)
     monkeypatch.setattr(
@@ -1053,5 +1078,6 @@ def test_cuda_runtime_prefers_direct_dlopen_without_forking_ldconfig(monkeypatch
         "find_library",
         lambda name: pytest.fail(f"find_library({name!r}) must not run when CDLL works"),
     )
+    assert trt_rt.load_cuda_runtime() is fake
     rt = trt_rt.CudaRuntime()
     rt.close()
