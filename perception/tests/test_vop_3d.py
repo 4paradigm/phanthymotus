@@ -730,3 +730,99 @@ def test_decode_detections_with_masks_letterbox_crop():
     assert logits is not None
     assert logits.shape == (1, 120, 160)
     assert np.all(logits == 1.0)
+
+
+# ── get_latest_objects pull action ───────────────────────────────────────────
+
+def test_get_latest_objects_advertised_in_schema():
+    schema = vop_plugin.TOOLS[0]["inputSchema"]
+    assert "get_latest_objects" in schema["properties"]["action"]["enum"]
+    assert schema["x-action-params"]["get_latest_objects"]["params"] == [
+        "input_topic", "name", "max_age_ms"
+    ]
+
+
+def test_get_latest_objects_returns_latest_3d_and_filters_by_name():
+    model = _FakeSegModel(
+        rows=[
+            [260.0, 180.0, 380.0, 300.0, 0.92, 0],  # cup
+            [100.0, 100.0, 200.0, 200.0, 0.88, 1],  # bottle
+        ],
+        mask_boxes_norm=[
+            (260 / 640, 180 / 480, 380 / 640, 300 / 480),
+            (100 / 640, 100 / 480, 200 / 640, 200 / 480),
+        ],
+    )
+    plugin, executor = _make_plugin(model)
+    # Not running yet -> fail closed.
+    idle = plugin.dispatch("vop", {"action": "get_latest_objects"})
+    assert idle["ok"] is False
+    assert idle["reason"] == "not_running"
+
+    plugin.dispatch("vop", {
+        "action": "start",
+        "input_topics": ["/rig/head/rgb", "/rig/head/depth"],
+        "camera_info": _camera_info_pair(),
+    })
+    node = executor.nodes[0]
+    # Running but no frame yet -> fail closed.
+    no_frames = plugin.dispatch("vop", {"action": "get_latest_objects"})
+    assert no_frames["ok"] is False
+    assert no_frames["reason"] == "no_frames_yet"
+
+    depth_mm = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 1000, dtype=np.uint16)
+    t0 = 10_000_000_000
+    node._mount_cb(_mount_msg(t0, _optical_to_base_matrix(0.1, 0.0, 1.2)))
+    node._depth_cb(_stamped_image(_encode_depth_mm(depth_mm), t0, fmt=DEPTH_FORMAT))
+    node._image_cb(_stamped_image(frame_bytes(640, 480), t0))
+    assert _wait_until(lambda: bool(node.publishers[0].messages))
+
+    # Full pull.
+    res = plugin.dispatch("vop", {"action": "get_latest_objects"})
+    assert res["ok"] is True
+    assert res["depth_enabled"] is True
+    assert res["transform_to_base"] is True
+    assert res["count"] == 2
+    assert res["objects"][0]["name"] == "cup"
+    assert res["objects"][0]["pose_3d_status"] == "ok"
+    assert np.allclose(res["objects"][0]["position_in_base_m"], [1.1, 0.0, 1.2], atol=0.01)
+
+    # Filter by name (case-insensitive).
+    filtered = plugin.dispatch("vop", {"action": "get_latest_objects", "name": "CUP"})
+    assert filtered["ok"] is True
+    assert filtered["count"] == 1
+    assert filtered["objects"][0]["name"] == "cup"
+
+    # Filter miss reports all_visible_names.
+    miss = plugin.dispatch("vop", {"action": "get_latest_objects", "name": "box"})
+    assert miss["ok"] is True
+    assert miss["count"] == 0
+    assert miss["all_visible_names"] == ["bottle", "cup"]
+
+
+def test_get_latest_objects_fails_closed_when_stale_or_ambiguous():
+    model = _FakeSegModel(
+        rows=[[260.0, 180.0, 380.0, 300.0, 0.9, 0]],
+        mask_boxes_norm=[(260 / 640, 180 / 480, 380 / 640, 300 / 480)],
+    )
+    plugin, executor = _make_plugin(model)
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    node_a = executor.nodes[0]
+    node_a._image_cb(_stamped_image(frame_bytes(640, 480), 1_000_000_000))
+    assert _wait_until(lambda: bool(node_a.publishers[0].messages))
+
+    # Backdate snapshot by 5 seconds to trigger stale rejection.
+    with node_a._latest_lock:
+        mono_ts, payload = node_a._latest_snapshot
+        node_a._latest_snapshot = (mono_ts - 5.0, payload)
+    stale = plugin.dispatch("vop", {"action": "get_latest_objects", "max_age_ms": 1000})
+    assert stale["ok"] is False
+    assert stale["reason"] == "stale"
+    assert stale["age_ms"] >= 4500
+
+    # Two running instances without input_topic -> ambiguous_instance.
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/b"})
+    ambig = plugin.dispatch("vop", {"action": "get_latest_objects"})
+    assert ambig["ok"] is False
+    assert ambig["reason"] == "ambiguous_instance"
+    assert ambig["instances"] == ["/cam/a", "/cam/b"]

@@ -388,6 +388,7 @@ TOOLS = [
                     "type": "string",
                     "enum": [
                         "start", "stop", "info", "config",
+                        "get_latest_objects",
                         "recognize_by_photo", "recognize_by_url",
                         "list_recognizable_objects",
                     ],
@@ -405,6 +406,8 @@ TOOLS = [
                 "image_path": {"type": "string", "format": "file", "accept": "image/*", "uploadTo": "mcp", "description": "图片文件。从卡片上传，或填一个容器可读的路径（如 /uploads/scene.jpg）。常见格式都支持，过大的图会本地缩放"},
                 "url": {"type": "string", "description": "图片的 http(s) 地址，如 https://example.com/scene.jpg。下载后本地解码，格式限制同 image_path"},
                 "confidence": {"type": "number", "description": "本次识别的置信度阈值（0-1）。不填则用卡片配置的值"},
+                "name": {"type": "string", "description": "仅用于 get_latest_objects：按物体类别名过滤（不区分大小写，如 cup）；不填则返回当前帧全部物体"},
+                "max_age_ms": {"type": "integer", "description": "仅用于 get_latest_objects：允许的最大帧龄（毫秒，默认 2000），超过则返回 stale"},
             },
             "required": ["action"],
             "x-action-params": {
@@ -412,6 +415,10 @@ TOOLS = [
                 "stop":   {"params": [], "description": "Stop detection"},
                 "info":   {"params": ["input_topic"], "description": "Report state, topics and the frozen class list"},
                 "config": {"params": [], "description": "Update model / confidence / fps"},
+                "get_latest_objects": {
+                    "params": ["input_topic", "name", "max_age_ms"],
+                    "description": "按需拉取运行中 VOP 实例最近一帧检测到的物体（含 2D 及接入深度后的 3D 坐标/尺寸）。无需将检测流持续连到 Agent Core，避免刷屏上下文",
+                },
                 "recognize_by_photo": {
                     "params": ["image_path", "confidence"],
                     "description": "认出一张图片里的物体 — 一次性识别，不需要摄像头也不需要先 start。返回每个物体的名称、画面中的相对位置与置信度",
@@ -558,6 +565,8 @@ class _VOPNode(Node):
         self._last_inference_time = 0.0
         self._detect_count = 0
         self._running = False
+        self._latest_lock = threading.Lock()
+        self._latest_snapshot: Optional[tuple[float, dict]] = None
         # Serializes start/stop on this node. The plugin calls both from HTTP
         # handler threads, and the canvas routinely does config→start→stop→start
         # within seconds; without this two starts can both pass the running
@@ -913,9 +922,20 @@ class _VOPNode(Node):
             # arrival: queue wait is a function of the fps cap, not of how long
             # detection takes, and mixing them makes the number unreadable.
             payload["latency_ms"] = int((time.time() - started) * 1000)
+        snapshot = {**payload, "objects": [dict(o) for o in objects]}
+        with self._latest_lock:
+            self._latest_snapshot = (time.monotonic(), snapshot)
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False)
         self._pub.publish(msg)
+
+    def latest_snapshot(self) -> Optional[tuple[float, dict]]:
+        """Return (monotonic_time, payload_copy) for the most recent processed frame."""
+        with self._latest_lock:
+            if self._latest_snapshot is None:
+                return None
+            mono_ts, payload = self._latest_snapshot
+            return mono_ts, {**payload, "objects": [dict(o) for o in payload.get("objects") or ()]}
 
 
 # ── Plugin class ──────────────────────────────────────────────────────────────
@@ -1284,6 +1304,128 @@ class VideoObjectPerceptionPlugin:
         }
         return result
 
+    def _get_latest_objects(self, args: dict, instance_id: str) -> dict:
+        """On-demand pull of the latest detected objects (2D + optional 3D) without streaming to LLM."""
+        if self._model_loading:
+            return {
+                "ok": False,
+                "reason": "loading",
+                "detail": self._model_load_status or "Model is still loading, please wait...",
+            }
+        if self._model_load_error:
+            return {
+                "ok": False,
+                "reason": "error",
+                "detail": f"Model load failed: {self._model_load_error}",
+            }
+
+        raw_max_age = args.get("max_age_ms")
+        if raw_max_age in (None, ""):
+            max_age_ms = 2000
+        else:
+            try:
+                max_age_ms = int(raw_max_age)
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "bad_input", "detail": f"invalid max_age_ms: {raw_max_age!r}"}
+            if max_age_ms <= 0:
+                return {"ok": False, "reason": "bad_input", "detail": "max_age_ms must be > 0"}
+
+        with self._nodes_lock:
+            nodes = dict(self._nodes)
+        if not nodes:
+            return {
+                "ok": False,
+                "reason": "not_running",
+                "detail": "No running VOP instance; start the vop card first.",
+            }
+
+        req_topic = str(args.get("input_topic") or "").strip()
+        node_key: Optional[str] = None
+        node: Optional[_VOPNode] = None
+        if instance_id and instance_id in nodes:
+            node_key, node = instance_id, nodes[instance_id]
+        elif req_topic:
+            if req_topic in nodes:
+                node_key, node = req_topic, nodes[req_topic]
+            else:
+                for k, n in nodes.items():
+                    if n._input_topic == req_topic:
+                        node_key, node = k, n
+                        break
+            if node is None:
+                return {
+                    "ok": False,
+                    "reason": "instance_not_found",
+                    "instances": sorted(nodes.keys()),
+                    "detail": f"No running VOP instance matches input_topic={req_topic!r}.",
+                }
+        elif instance_id:
+            return {
+                "ok": False,
+                "reason": "instance_not_found",
+                "instances": sorted(nodes.keys()),
+                "detail": f"No running VOP instance matches instance_id={instance_id!r}.",
+            }
+        elif len(nodes) == 1:
+            node_key, node = next(iter(nodes.items()))
+        else:
+            return {
+                "ok": False,
+                "reason": "ambiguous_instance",
+                "instances": sorted(nodes.keys()),
+                "detail": "Multiple VOP instances are running; specify input_topic or instance_id.",
+            }
+
+        snap = node.latest_snapshot()
+        if snap is None:
+            return {
+                "ok": False,
+                "reason": "no_frames_yet",
+                "instance": node_key,
+                "input": node._input_topic,
+                "detail": "VOP is running but has not processed any frame yet.",
+            }
+        mono_ts, payload = snap
+        age_ms = int(round(max(0.0, (time.monotonic() - mono_ts) * 1000.0)))
+        if age_ms > max_age_ms:
+            return {
+                "ok": False,
+                "reason": "stale",
+                "instance": node_key,
+                "input": node._input_topic,
+                "age_ms": age_ms,
+                "max_age_ms": max_age_ms,
+                "detail": f"Latest frame is {age_ms} ms old (exceeds max_age_ms={max_age_ms}).",
+            }
+
+        all_objects = payload.get("objects") or []
+        filter_name = str(args.get("name") or "").strip().lower()
+        if filter_name:
+            objects = [o for o in all_objects if str(o.get("name", "")).lower() == filter_name]
+        else:
+            objects = all_objects
+
+        result = {
+            "ok": True,
+            "instance": node_key,
+            "input": node._input_topic,
+            "depth_enabled": bool(node._depth_topic),
+            "transform_to_base": node._transform_to_base,
+            "age_ms": age_ms,
+            "timestamp": payload.get("timestamp"),
+            "count": len(objects),
+            "objects": objects,
+        }
+        if "image_stamp" in payload:
+            result["image_stamp"] = payload["image_stamp"]
+        if filter_name:
+            result["filter_name"] = filter_name
+            if not objects:
+                result["all_visible_names"] = sorted(
+                    {str(o.get("name", "")) for o in all_objects if o.get("name")}
+                )
+        return result
+
     def _publish_one_shot(self, instance_id: str, objects: list,
                           started: Optional[float] = None) -> Optional[str]:
         """Publish a one-shot result on the named instance, or the default one."""
@@ -1589,6 +1731,9 @@ class VideoObjectPerceptionPlugin:
                 keys = list(self._nodes.keys())
             results = [key for key in keys if self._retire_node(key) is not None]
             return {"state": "idle", "stopped_instances": results} if results else {"state": "idle"}
+
+        elif action == "get_latest_objects":
+            return self._get_latest_objects(args, instance_id)
 
         elif action == "recognize_by_photo":
             return self._recognize_image(args, url_action="recognize_by_url")

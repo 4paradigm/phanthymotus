@@ -3517,6 +3517,12 @@ reports the reason (`missing_depth`, `missing_timestamp`,
 `invalid_mount_matrix`, `insufficient_depth_pixels`, `non_finite_pose`,
 `pose_3d_unavailable`).
 
+To avoid flooding Agent Core's event bus with per-frame JSON, use the
+`get_latest_objects` action (`input_topic`, `name`, `max_age_ms`, default
+2000 ms) to pull the most recent frame on demand instead of wiring VOP's output
+topic into `decision_core`. It fails closed (`not_running`, `no_frames_yet`,
+`stale`, `ambiguous_instance`) when no fresh frame is available.
+
 ### visual_depth outputs metres — this file used to say otherwise
 
 Every payload is in **metres**, with `"scale": "metric"` and `"unit": "m"`.
