@@ -508,6 +508,7 @@ class MapWaypoint:
     distance_m: float
     yaw_error_rad: float
     at_goal: bool
+    skip_dwa: bool = False
 
 
 @dataclass
@@ -2528,7 +2529,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
-        use_dwa=(waypoint is not None),
+        use_dwa=(waypoint is not None and not waypoint.skip_dwa),
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=side_cov,
