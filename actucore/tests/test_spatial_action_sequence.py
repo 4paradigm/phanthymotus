@@ -15,11 +15,11 @@ if str(ACTUCORE_DIR) not in sys.path:
     sys.path.insert(0, str(ACTUCORE_DIR))
 
 from plugins.spatial import SpatialActionSequencePlugin
-from plugins.spatial.collision import CollisionChecker
-from plugins.spatial.frames import FrameRegistry
-from plugins.spatial.kinematics import KinematicTree
+from plugins.motion_core.collision import CollisionChecker
+from plugins.motion_core.frames import FrameRegistry
+from plugins.motion_core.kinematics import KinematicTree
 from plugins.spatial.planner import PlanError, TrajectoryPlanner
-from plugins.spatial.qp_solver import TaskTarget, WholeBodyQPSolver
+from plugins.motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
 
 
 # ── Synthetic cross-embodiment URDFs (always available in CI without external repos) ──
@@ -591,7 +591,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     cfg_props = build_tool_schema()["configSchema"]["properties"]
     assert "following_error_rad" not in cfg_props and "following_error_m" not in cfg_props
     sample_vals = {
-        "workspace_bounds_m": "{[-0.5,0.8];[-0.6,0.6];[0,1.8]}",
+        "workspace_bounds_m": {"x": [-0.5, 0.8], "y": [-0.6, 0.6], "z": [0.0, 1.8]},
         "collision_margin_m": 0.02,
         "urdf_topic": "/robot_description",
     }
@@ -939,7 +939,7 @@ def test_tabletop_arm_singular_zero_pose_axes_and_compact_home_clearance():
 def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
     """Regression suite covering Blockers B1-B5, config instance_id, stop latch, and stopped rejection."""
     from types import SimpleNamespace
-    from plugins.spatial.qp_solver import _solve_box_ineq_qp
+    from plugins.motion_core.qp_solver import _solve_box_ineq_qp
 
     plugin = _make_loaded_plugin()
 
@@ -992,7 +992,7 @@ def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
 
 def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     import json
-    from plugins.spatial.qp_solver import TaskTarget
+    from plugins.motion_core.qp_solver import TaskTarget
 
     # 1. Prismatic following-error must follow URDF joint type, even if descriptor group unit says "rad"
     mislabeled_desc = json.loads(json.dumps(PRISMATIC_DESC))
@@ -1127,7 +1127,10 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     assert "enum" in props["part"] and "right_arm" in props["part"]["enum"]
     assert "enum" in props["frame"] and "base" in props["frame"]["enum"]
     assert "arm_r" in tools[0]["inputSchema"]["x-resource"]
-    st_ax = plugin.dispatch("action_sequence", {"action": "get_state"})
+    st_brief = plugin.dispatch("action_sequence", {"action": "get_state"})
+    assert "joints" not in st_brief["parts"]["right_arm"]
+    assert "joint_names" in st_brief["parts"]["right_arm"]
+    st_ax = plugin.dispatch("action_sequence", {"action": "get_state", "include_joints": True})
     assert "axis_in_base" in st_ax["parts"]["right_arm"]["joints"][0]
     assert "pointing_dir_in_base" in st_ax["parts"]["right_arm"]
     assert "z_range_m" in st_ax["parts"]["torso"]
@@ -1548,10 +1551,10 @@ def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
     assert info["workspace_bounds_m"]["x"] == [-0.5, 0.75]
     assert info["workspace_bounds_m"]["y"] == [-0.45, 0.45]
     assert info["workspace_bounds_m"]["z"] == [0.0, 1.55]
-    # Hot-updating single-field workspace_bounds_m validates '{[x1,x2];[y1,y2];[z1,z2]}' and updates CollisionChecker live
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": "{[0.9,0.5];[null,null];[null,null]}"})["ok"] is False
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": "{[-0.5,0.75];[,];[0.0,1.55]}"})["ok"] is True
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": "{[-0.5,0.75];[-0.45,0.45];[0.0,1.55]}"})["ok"] is True
+    # Hot-updating workspace_bounds_m validates standard dict & JSON dict string and updates CollisionChecker live
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [0.9, 0.5]}})["ok"] is False
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": '{"x":[-0.5,0.75],"y":[null,null],"z":[0.0,1.55]}'})["ok"] is True
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.5, 0.75], "y": [-0.45, 0.45], "z": [0.0, 1.55]}})["ok"] is True
     fk0 = p_wb._tree.forward_kinematics(np.zeros(p_wb._tree.dof))
     safe0, _, _ = p_wb._collision.evaluate(fk0)
     assert safe0 is True
@@ -1794,3 +1797,59 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
         "dry_run": True,
     })
     assert avoid_off["ok"] is False and avoid_off["error_code"] == "collision_check_disabled"
+
+
+def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_guard():
+    """Verify motion_core extraction, compact get_state, execute step templates, and decoupled look_at contact guard."""
+    import json
+    from plugins.motion_core import KinematicTree as CoreTree
+
+    assert CoreTree is KinematicTree
+    plugin = _make_loaded_plugin()
+
+    # 1. get_state default omits verbose joints list; include_joints=True returns full joints
+    st_compact = plugin.dispatch("action_sequence", {"action": "get_state"})
+    st_full = plugin.dispatch("action_sequence", {"action": "get_state", "include_joints": True})
+    assert st_compact["ok"] is True and st_full["ok"] is True
+    assert "joints" not in st_compact["parts"]["right_arm"]
+    assert st_compact["parts"]["right_arm"]["joint_names"] == ["r_j1", "r_j2", "r_j3"]
+    assert len(st_full["parts"]["right_arm"]["joints"]) == 3
+    assert len(json.dumps(st_compact)) < len(json.dumps(st_full))
+
+    # 2. execute look_at accepts position interchangeably with target_m; missing fields return template
+    look_pos = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "look_at", "part": "head", "frame": "base", "position": [1.0, 0.2, 1.4]}],
+    })
+    assert look_pos["ok"] is True
+    missing_arc = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "arc", "part": "right_arm"}],
+    })
+    assert missing_arc["ok"] is False and missing_arc["error_code"] == "missing_field"
+    assert "template" in missing_arc and "center" in missing_arc["template"]
+
+    # 3. Decoupled look_at contact guard: tightening following_error_rad=0.18 trips arm at 0.20 rad,
+    #    allows look_at head at 0.22 rad (< 0.18 * 1.5 = 0.27 rad), and trips head at 0.30 rad.
+    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.18})["ok"] is True
+    q0 = np.zeros(plugin._tree.dof, dtype=float)
+    r_idx = plugin._tree.act_joint_names.index("r_j1")
+    h_idx = plugin._tree.act_joint_names.index("head_yaw")
+
+    q_arm_lag = q0.copy()
+    q_arm_lag[r_idx] = 0.20
+    exceeded_arm, bad_i, _ = plugin._engine._check_following_error(q_arm_lag, q0, active_indices=frozenset({r_idx}))
+    assert exceeded_arm is True and bad_i == r_idx
+
+    q_head_ok = q0.copy()
+    q_head_ok[h_idx] = 0.22
+    exceeded_head_ok, _, _ = plugin._engine._check_following_error(q_head_ok, q0, active_indices=frozenset({h_idx}))
+    assert exceeded_head_ok is False
+
+    q_head_trip = q0.copy()
+    q_head_trip[h_idx] = 0.30
+    exceeded_head_trip, bad_hi, _ = plugin._engine._check_following_error(q_head_trip, q0, active_indices=frozenset({h_idx}))
+    assert exceeded_head_trip is True and bad_hi == h_idx
+

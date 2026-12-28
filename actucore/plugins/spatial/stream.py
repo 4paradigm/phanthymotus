@@ -27,13 +27,14 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .frames import FrameRegistry
-from .kinematics import KinematicTree
+from ..motion_core.frames import FrameRegistry
+from ..motion_core.kinematics import KinematicTree, axis_angle_to_matrix
 from .planner import PlannedTrajectory
-from .qp_solver import TaskTarget, WholeBodyQPSolver
+from ..motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import DEFAULT_FOLLOWING_ERROR_M, DEFAULT_FOLLOWING_ERROR_RAD, MAX_SPEED_SCALE
 
 DEFAULT_STREAM_WATCHDOG_MS = 350.0
+LOOK_AT_FOLLOWING_ERROR_SCALE = 1.5
 
 
 @dataclass
@@ -90,6 +91,10 @@ class MotionEngine:
         # Default part for legacy single-arm control/eef payloads
         pose_parts = [p.name for p in tree.parts.values() if p.task_kind == "pose" and p.cost_tier == 0]
         self._default_part: str = pose_parts[0] if pose_parts else (next(iter(tree.parts), ""))
+        # Decouple gaze/gimbal (look_at) revolute joints from manipulation (pose) contact-guard sensitivity
+        self._look_at_indices: frozenset[int] = frozenset(
+            idx for p in tree.parts.values() if p.task_kind == "look_at" for idx in p.act_indices
+        )
 
     def clear_stop_latch(self) -> None:
         with self._lock:
@@ -311,7 +316,6 @@ class MotionEngine:
                         dr_v = self.frames.transform_vector_to_base(frame, _vec3(dr, "delta_rot_rad"))
                         ang = float(np.linalg.norm(dr_v))
                         if ang > 1e-9:
-                            from .kinematics import axis_angle_to_matrix
                             R_des = axis_angle_to_matrix(dr_v / ang, ang) @ R0
                         else:
                             R_des = R0.copy()
@@ -400,6 +404,14 @@ class MotionEngine:
             return frozenset(idx)
         return frozenset()
 
+    def _joint_following_limit(self, idx: int) -> float:
+        """Per-joint following error limit: prismatic (m), look_at revolute (1.5x rad), pose revolute (rad)."""
+        if self.tree.act_types[idx] == "prismatic":
+            return self.following_error_m
+        if idx in self._look_at_indices:
+            return self.following_error_rad * LOOK_AT_FOLLOWING_ERROR_SCALE
+        return self.following_error_rad
+
     def _check_following_error(
         self,
         q_cmd: np.ndarray,
@@ -412,10 +424,9 @@ class MotionEngine:
         so joints driven independently by another card never falsely abort this card's motion.
 
         Threshold basis (aligned with ``actucore/config.yaml``):
-        - ``following_error_rad = 0.26`` (~15 deg): tightest safe margin (~21%) above Kuavo 5-W #026
-          measured free-space max lag at ``MAX_SPEED_SCALE = 0.8`` (``torso=0.0747 rad``,
-          ``arm=0.1160 rad``, ``head=0.2144 rad``). With threshold lowered to 0.04 rad on #026,
-          ``blocked_by_contact`` fired and re-anchored in <100 ms at 0.066 rad excursion.
+        - ``following_error_rad = 0.26`` (~15 deg) for manipulation/torso revolute joints, and
+          ``1.5x`` (``LOOK_AT_FOLLOWING_ERROR_SCALE``) for gaze/gimbal ``look_at`` joints so
+          tightening arm contact sensitivity does not cause false trips on slower pan/tilt servos.
         - ``following_error_m = 0.05`` (50 mm) for prismatic rails/grippers (checked via URDF
           ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
         Enforced strictly without silent auto-widening.
@@ -433,7 +444,7 @@ class MotionEngine:
             if not (np.isfinite(qc) and np.isfinite(qm)):
                 return True, i, float("inf")
             err = abs(qc - qm)
-            base_lim = self.following_error_m if self.tree.act_types[i] == "prismatic" else self.following_error_rad
+            base_lim = self._joint_following_limit(i)
             if err > base_lim:
                 return True, i, err
         return False, -1, 0.0
@@ -465,7 +476,7 @@ class MotionEngine:
             if exceeded:
                 bad_jname = self.tree.act_joint_names[bad_idx]
                 bad_unit = self.tree.act_units[bad_idx]
-                bad_lim = self.following_error_m if self.tree.act_types[bad_idx] == "prismatic" else self.following_error_rad
+                bad_lim = self._joint_following_limit(bad_idx)
                 # In multi-part control/eef streaming mode, isolate contact trip to the lagging
                 # part so non-lagging parts keep streaming unaffected.
                 bad_part: str | None = None

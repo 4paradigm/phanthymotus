@@ -10,22 +10,14 @@ DEFAULT_FOLLOWING_ERROR_RAD = 0.26
 DEFAULT_FOLLOWING_ERROR_M = 0.05
 
 
-def _format_workspace_bounds(
+def _workspace_bounds_default(
     workspace_bounds_m: dict[str, tuple[float | None, float | None]] | None,
-) -> str:
-    if not workspace_bounds_m:
-        return ""
-    if all(v[0] is None and v[1] is None for v in workspace_bounds_m.values()):
-        return ""
-
-    def _fmt(v: float | None) -> str:
-        return "null" if v is None else f"{v:g}"
-
-    parts = []
-    for axis in ("x", "y", "z"):
-        lo, hi = workspace_bounds_m.get(axis, (None, None))
-        parts.append(f"[{_fmt(lo)},{_fmt(hi)}]")
-    return "{" + ";".join(parts) + "}"
+) -> dict[str, list[float | None]]:
+    wb = workspace_bounds_m or {}
+    return {
+        axis: [wb.get(axis, (None, None))[0], wb.get(axis, (None, None))[1]]
+        for axis in ("x", "y", "z")
+    }
 
 
 def build_tool_schema(
@@ -41,7 +33,7 @@ def build_tool_schema(
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
     x_resources = list(dict.fromkeys([str(r) for r in resources if r]))
-    wb_default = _format_workspace_bounds(workspace_bounds_m)
+    wb_default = _workspace_bounds_default(workspace_bounds_m)
 
     return {
         "name": "action_sequence",
@@ -49,11 +41,11 @@ def build_tool_schema(
         "description": (
             "通用空间动作控制卡片（Space → Control，基于 URDF 自动适配任意串联/多链构型，"
             "内置 PCHIP C1 平滑、Task-Space QP、分链隔离与全链 CBF 自碰撞/三维围栏保护）。"
-            "【调用原则】1) 先调 get_state 读当前运动状态（motion_status）、坐标系（base_frame.axes、frames、workspace_bounds_m）、链锚点（chain_landmarks_m）及各 part 状态（parent_part、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、reach_m、z_range_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、joints.axis_in_base/limits）；"
+            "【调用原则】1) 先调 get_state 读当前运动状态（motion_status）、坐标系（base_frame.axes、frames、workspace_bounds_m）、链锚点（chain_landmarks_m）及各 part 状态（parent_part、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、reach_m、z_range_m、aim_azimuth_deg/aim_elevation_deg、normalized_value）；需要逐关节 axis_in_base/limits 做 movej 时传 include_joints=true；"
             "2) 任意部件复位到自然姿态时**不要硬写 0，也不要用 base 绝对坐标**，直接用 movej(part, target=该部件的 home_joints, mode='absolute')，严格只动该部件绝不带动上游共享链；"
-            "3) 空间移动优先用 move 且**一般留空 quat_xyzw 走 3-DoF**（勿编造四元数）；若 frames 含动态参考系，可在对应参考系下直接参考 position_in_frames[frame] 下发相对坐标；"
+            "3) 空间移动优先用 move 且**一般留空 quat_xyzw 走 3-DoF**（勿编造四元数）；task_kind='look_at' 部件单步注视可直接调 move(part, position=[x,y,z])（方向对照 aim_azimuth_deg 左正、aim_elevation_deg 上正）；若 frames 含动态参考系，可在对应参考系下直接参考 position_in_frames[frame] 下发相对坐标；"
             "4) 多部件同时动作放进 execute 的 parallel 块（支持混用 move/arc/movej/look_at/aperture），仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；"
-            "5) 单轴/受限轴部件（查看 controllable_axes）对不可控轴传 null；task_kind='look_at' 部件用 look_at 传三维目标点（方向对照 aim_azimuth_deg 左正、aim_elevation_deg 上正）；task_kind='aperture' 部件用 aperture。"
+            "5) 单轴/受限轴部件（查看 controllable_axes）对不可控轴传 null；task_kind='aperture' 部件用 execute 中的 aperture 步骤。"
         ),
         "topic_in": [
             {"format": "sensor/skeleton", "desc": "接 joints 全身实时关节状态（必需，通过连线传入绝对话题）"},
@@ -73,10 +65,10 @@ def build_tool_schema(
             "type": "object",
             "properties": {
                 "workspace_bounds_m": {
-                    "type": "string",
+                    "type": "object",
                     "default": wb_default,
                     "scope": "instance",
-                    "description": "三维安全空间（base_link 坐标系，米；格式 {[x_min,x_max];[y_min,y_max];[z_min,z_max]}，如 {[-0.5,0.8];[-0.6,0.6];[0,1.8]}，不限填 null 或留空，z_min 留空回退驱动 floor_z_m，热更新）",
+                    "description": "三维安全空间（base_link 坐标系，米；标准字典 {\"x\":[min,max],\"y\":[min,max],\"z\":[min,max]}，不限填 null，z[0] 留空回退驱动 floor_z_m，热更新）",
                 },
                 "collision_margin_m": {
                     "type": "number",
@@ -109,6 +101,11 @@ def build_tool_schema(
                         "execute",
                         "stop_motion",
                     ],
+                },
+                "include_joints": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "get_state 是否附带逐关节详情（value/unit/axis_in_base/limits）；默认 false 返回精简摘要，需 movej 关节微调时传 true",
                 },
                 "part": {
                     "type": "string",
@@ -161,20 +158,20 @@ def build_tool_schema(
             },
             "x-action-params": {
                 "get_state": {
-                    "params": [],
-                    "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、motion_status（当前 idle/trajectory/looping/stream 及活动部件）、base_frame.axes、workspace_bounds_m、frames（含动态参考系）、chain_landmarks_m，以及各 part 的 tip_link（受控末端连杆名）、parent_part、task_kind、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、z_range_m、reach_m、controllable_axes 及关节状态。",
+                    "params": ["include_joints"],
+                    "description": "只读查询全机空间状态（不动真机）：默认返回精简摘要（running、motion_status、base_frame.axes、workspace_bounds_m、frames、chain_landmarks_m 及各 part 位姿/home_joints/reach_m/aim/joint_names）；需逐关节 value/axis_in_base/limits 做 movej 微调时传 include_joints=true。",
                 },
                 "move": {
                     "params": ["part", "frame", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；自动选直线/关节路径，开启自碰撞检测时遇阻自动 Bi-RRT 绕障；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；受限轴部件对不可控轴传 null（如 [null,null,z]）；part='all' 仅限 frame='relative'。",
+                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；自动选直线/关节路径，遇自碰撞自动 Bi-RRT 绕障；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；task_kind='look_at' 部件直接传 position=[x,y,z] 即可注视目标；受限轴部件对不可控轴传 null；part='all' 仅限 frame='relative'。",
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 joints.axis_in_base 做精确关节微调。",
+                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 get_state(include_joints=true) 的 joints.axis_in_base 做精确关节微调。",
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact，精细直线操作（如端水、插拔）可在 move 步骤显式传 \"motion\":\"linear\"。",
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at(position 或 target_m)/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact，精细直线操作可在 move 步骤显式传 \"motion\":\"linear\"。",
                 },
                 "stop_motion": {
                     "params": ["part"],

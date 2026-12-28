@@ -15,11 +15,11 @@ import numpy as np
 from plugins.control_stream import message as ctrl_msg
 from plugins.control_stream import negotiate as ctrl_negotiate
 from plugins.control_stream.acp import post_acp_complete
-from .collision import CollisionChecker
-from .frames import FrameRegistry
-from .kinematics import KinematicTree, matrix_to_quat_xyzw
+from ..motion_core.collision import CollisionChecker
+from ..motion_core.frames import FrameRegistry
+from ..motion_core.kinematics import KinematicTree, matrix_to_quat_xyzw
 from .planner import PlanError, TrajectoryPlanner
-from .qp_solver import TaskTarget, WholeBodyQPSolver
+from ..motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import ACP_COMPLETION_TIMEOUT_S, build_tool_schema
 from .stream import (
     DEFAULT_FOLLOWING_ERROR_M,
@@ -50,41 +50,8 @@ def _is_abs_topic(topic: Any) -> bool:
     return isinstance(topic, str) and topic.startswith("/") and len(topic) > 1
 
 
-def _parse_workspace_bounds_str(text: str) -> dict[str, list[float | None]]:
-    """Parse compact '{[x1,x2];[y1,y2];[z1,z2]}' or JSON dict string."""
-    s = text.strip()
-    if not s:
-        return {"x": [None, None], "y": [None, None], "z": [None, None]}
-    if s.startswith("{") and s.endswith("}") and ";" in s:
-        inner = s[1:-1].strip()
-        segs = [seg.strip() for seg in inner.split(";")]
-        if len(segs) != 3:
-            raise ValueError(
-                "workspace_bounds_m must have 3 axis pairs: {[x_min,x_max];[y_min,y_max];[z_min,z_max]}"
-            )
-        parsed: dict[str, list[float | None]] = {}
-        for axis, seg in zip(("x", "y", "z"), segs):
-            if not (seg.startswith("[") and seg.endswith("]")):
-                raise ValueError(f"workspace_bounds_m {axis} segment must be [min,max], got {seg!r}")
-            parts = [p.strip() for p in seg[1:-1].split(",")]
-            if len(parts) != 2:
-                raise ValueError(f"workspace_bounds_m {axis} segment must have 2 bounds [min,max], got {seg!r}")
-            pair: list[float | None] = []
-            for tok in parts:
-                if not tok or tok.lower() in ("null", "none"):
-                    pair.append(None)
-                else:
-                    pair.append(float(tok))
-            parsed[axis] = pair
-        return parsed
-    obj = json.loads(s)
-    if not isinstance(obj, dict):
-        raise ValueError("workspace_bounds_m must be {[x1,x2];[y1,y2];[z1,z2]} or a JSON object")
-    return obj
-
-
 def _parse_workspace_bounds(cfg: dict) -> dict[str, tuple[float | None, float | None]]:
-    """Parse workspace_bounds_m (dict or '{[x1,x2];[y1,y2];[z1,z2]}' string) and legacy workspace_z_min_m."""
+    """Parse workspace_bounds_m (standard dict or JSON dict string) and legacy workspace_z_min_m."""
     out: dict[str, tuple[float | None, float | None]] = {
         "x": (None, None),
         "y": (None, None),
@@ -92,10 +59,14 @@ def _parse_workspace_bounds(cfg: dict) -> dict[str, tuple[float | None, float | 
     }
     raw = cfg.get("workspace_bounds_m")
     if isinstance(raw, str):
-        raw = _parse_workspace_bounds_str(raw)
+        s = raw.strip()
+        if not s:
+            raw = None
+        else:
+            raw = json.loads(s)
     if raw is not None:
         if not isinstance(raw, dict):
-            raise ValueError("workspace_bounds_m must be a mapping or '{[x1,x2];[y1,y2];[z1,z2]}' string")
+            raise ValueError('workspace_bounds_m must be a dict {"x":[min,max],"y":[min,max],"z":[min,max]}')
         unknown = set(raw.keys()) - {"x", "y", "z"}
         if unknown:
             raise ValueError(f"workspace_bounds_m has unknown axis keys: {sorted(unknown)}")
@@ -423,11 +394,11 @@ class SpatialActionSequencePlugin:
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
-    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps"})
+    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "workspace_bounds_m"})
     _OPT_SCALAR_FIELDS = frozenset(
         {"speed", "repeat", "following_error_rad", "following_error_m"}
     )
-    _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong"})
+    _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong", "include_joints"})
 
     @staticmethod
     def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -489,7 +460,7 @@ class SpatialActionSequencePlugin:
         if action == "stop":
             return self._handle_stop()
         if action == "get_state":
-            return self._handle_get_state()
+            return self._handle_get_state(args)
         if action == "move":
             return self._handle_move(args)
         if action == "movej":
@@ -843,7 +814,8 @@ class SpatialActionSequencePlugin:
                 )
             return self._tree, self._planner, self._engine, self._q_meas.copy(), dict(self._q_obs)
 
-    def _handle_get_state(self) -> dict:
+    def _handle_get_state(self, args: dict | None = None) -> dict:
+        include_joints = bool((args or {}).get("include_joints", False))
         try:
             tree, _, engine, q_meas, q_obs = self._require_ready(require_running=False)
         except PlanError as exc:
@@ -927,8 +899,10 @@ class SpatialActionSequencePlugin:
                 "pointing_dir_in_base": pointing_dir,
                 "joint_types": list(spec.joint_types),
                 "controllable_axes": list(spec.controllable_axes),
-                "joints": joints_info,
+                "joint_names": [tree.act_joint_names[i] for i in spec.act_indices],
             }
+            if include_joints:
+                part_entry["joints"] = joints_info
             if spec.task_kind == "pose":
                 part_entry["offset_from_home_m"] = [round(float(p[k] - p_home[k]), 4) for k in range(3)]
                 if dyn_inv_mats:
@@ -1199,17 +1173,22 @@ class SpatialActionSequencePlugin:
                 valid_stamp: int | None = None
                 if isinstance(stamp_ms, (int, float)) and not isinstance(stamp_ms, bool) and math.isfinite(float(stamp_ms)) and float(stamp_ms) > 0:
                     valid_stamp = int(stamp_ms)
-                    self._obs_stamp_degraded = False
+                    with self._lock:
+                        self._obs_stamp_degraded = False
                 else:
                     # Drivers following README_dev.md sensor/skeleton without stamp_ms:
                     # stamp at ROS arrival time, mark degraded in info(), and enforce local freshness in _control_loop.
                     valid_stamp = int(time.time() * 1000)
-                    self._obs_stamp_degraded = True
-                    if not self._missing_stamp_warned:
-                        self._missing_stamp_warned = True
+                    warn_topic: str | None = None
+                    with self._lock:
+                        self._obs_stamp_degraded = True
+                        if not self._missing_stamp_warned:
+                            self._missing_stamp_warned = True
+                            warn_topic = self._bound_skeleton_topic
+                    if warn_topic is not None:
                         log.warning(
                             "sensor/skeleton payload on %s has no stamp_ms; stamping with ROS arrival time (degraded)",
-                            self._bound_skeleton_topic,
+                            warn_topic,
                         )
                 self.update_joint_state(names, positions, stamp_ms=valid_stamp)
         except Exception as exc:

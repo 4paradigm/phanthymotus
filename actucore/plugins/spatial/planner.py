@@ -21,14 +21,14 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from .collision import CollisionChecker
-from .frames import FrameRegistry
-from .kinematics import (
+from ..motion_core.collision import CollisionChecker
+from ..motion_core.frames import FrameRegistry
+from ..motion_core.kinematics import (
     KinematicTree,
     axis_angle_to_matrix,
     rotation_error_vec,
 )
-from .qp_solver import TaskTarget, WholeBodyQPSolver
+from ..motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import MAX_SPEED_SCALE
 
 
@@ -1163,6 +1163,12 @@ class TrajectoryPlanner:
             pts = np.repeat(q_cur.reshape(1, -1), n, axis=0)
             return PlannedTrajectory(segments=[TrajectorySegment(waypoints=pts, label="wait")], duration_s=dur)
         if stype == "move":
+            if not step.get("part"):
+                raise PlanError(
+                    "missing_field",
+                    "move step requires 'part'",
+                    template={"type": "move", "part": "<part>", "frame": "base", "position": [0.4, -0.2, 1.0]},
+                )
             return self.plan_move(
                 q_cur,
                 part=str(step["part"]),
@@ -1175,6 +1181,12 @@ class TrajectoryPlanner:
                 q_obs=q_obs,
             )
         if stype == "movej":
+            if not step.get("part") or step.get("target") is None:
+                raise PlanError(
+                    "missing_field",
+                    "movej step requires 'part' and 'target'",
+                    template={"type": "movej", "part": "<part>", "mode": "absolute", "target": {"<joint>": 0.0}},
+                )
             plan = self.plan_movej(
                 q_cur,
                 part=str(step["part"]),
@@ -1188,6 +1200,12 @@ class TrajectoryPlanner:
                     seg.stop_on_contact = True
             return plan
         if stype == "arc":
+            if not step.get("part") or step.get("center") is None:
+                raise PlanError(
+                    "missing_field",
+                    "arc step requires 'part' and 'center' (plus optional radius, plane, angle_deg, pitch_m)",
+                    template={"type": "arc", "part": "<part>", "frame": "base", "center": [0.4, -0.2, 1.0], "radius": 0.1, "plane": "yz", "angle_deg": 360},
+                )
             plan = self.plan_arc(
                 q_cur,
                 part=str(step["part"]),
@@ -1205,6 +1223,12 @@ class TrajectoryPlanner:
                     seg.stop_on_contact = True
             return plan
         if stype == "spline":
+            if not step.get("part") or not step.get("waypoints"):
+                raise PlanError(
+                    "missing_field",
+                    "spline step requires 'part' and non-empty 'waypoints'",
+                    template={"type": "spline", "part": "<part>", "frame": "base", "waypoints": [[0.4, -0.2, 1.0], [0.45, -0.1, 1.05]]},
+                )
             plan = self.plan_spline(
                 q_cur,
                 part=str(step["part"]),
@@ -1218,6 +1242,12 @@ class TrajectoryPlanner:
                     seg.stop_on_contact = True
             return plan
         if stype == "look_at":
+            if not step.get("part"):
+                raise PlanError(
+                    "missing_field",
+                    "look_at step requires 'part' and 'position' (or 'target_m')",
+                    template={"type": "look_at", "part": "<look_at_part>", "frame": "base", "position": [1.0, 0.0, 1.4]},
+                )
             part = str(step["part"])
             if part not in self.tree.parts:
                 raise PlanError("unknown_part", f"unknown part {part!r}")
@@ -1227,7 +1257,11 @@ class TrajectoryPlanner:
                 else (step.get("target") if step.get("target") is not None else step.get("position"))
             )
             if raw_t is None:
-                raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
+                raise PlanError(
+                    "missing_target",
+                    "look_at step requires position (or target_m)",
+                    template={"type": "look_at", "part": part, "frame": "base", "position": [1.0, 0.0, 1.4]},
+                )
             step_frame = str(step.get("frame") or "base").strip()
             fk_cur = self.tree.forward_kinematics(q_cur, q_obs)
             p_cur_head, R_cur_head = self.tree.part_pose(part, fk_cur)
@@ -1264,6 +1298,12 @@ class TrajectoryPlanner:
                 meta=meta,
             )
         if stype == "aperture":
+            if not step.get("part") or step.get("value") is None:
+                raise PlanError(
+                    "missing_field",
+                    "aperture step requires 'part' and numeric 'value'",
+                    template={"type": "aperture", "part": "<aperture_part>", "value": 0.5},
+                )
             part = str(step["part"])
             if part not in self.tree.parts:
                 raise PlanError("unknown_part", f"unknown part {part!r}")
