@@ -64,12 +64,12 @@ def _obs(
 ) -> CorridorObservation:
     L = (
         WallFit("left", left_d, math.tan(left_ang), left_d / max(math.cos(left_ang), 0.1),
-                left_ang, 500, 500, 3.0, left_beh, 0.01)
+                left_ang, 500, left_beh)
         if left_d is not None else None
     )
     R = (
         WallFit("right", right_d, math.tan(right_ang), -right_d / max(math.cos(right_ang), 0.1),
-                right_ang, 500, 500, 3.0, right_beh, 0.01)
+                right_ang, 500, right_beh)
         if right_d is not None else None
     )
     F = FrontWallFit(front_d, 0.0, 300, 1.0) if front_d is not None else None

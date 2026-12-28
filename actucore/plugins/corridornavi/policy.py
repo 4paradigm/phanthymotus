@@ -204,21 +204,27 @@ class SegmentSpec:
 
 @dataclass
 class Config:
-    """Tunable corridor navigation parameters + adopted chassis limits."""
+    """Tunable corridor navigation parameters + adopted chassis limits.
 
-    # Point cloud & geometry (calibrated on 2026-12-28 Shanghai 009 40 m bag)
-    cloud_frame_preset: str = "g1_inverted"
-    wall_z_min_m: float = -0.65            # [measured] 0.47 m above -1.12 m G1 floor
-    wall_z_max_m: float = 0.25             # [measured] 1.37 m above floor
-    self_radius_m: float = 0.30            # [measured] G1 torso/lidar self-filter
-    obs_z_min_m: float = -0.62             # [measured] immune to ±20 deg floor roll
-    obs_z_max_m: float = 0.15              # [measured] torso/shoulder height band
-    obstacle_stop_m: float = 0.95          # [measured] clear stop margin
+    ``cloud_frame_preset`` defaults to empty ``""`` (fail-closed) so a new
+    robot model never silently inherits G1's inverted-Z transform unless
+    explicitly selected or declared via ``motus.scan/1``.
+    """
+
+    # Point cloud & geometry (Z bands calibrated on 2026-12-28 Shanghai 009 G1
+    # 40 m recording: lidar height 1.12 m above floor, fast-walk floor roll -0.66 m).
+    cloud_frame_preset: str = ""
+    wall_z_min_m: float = -0.65            # [estimated] G1 baseline: 0.47 m above -1.12 m floor
+    wall_z_max_m: float = 0.25             # [estimated] G1 baseline: 1.37 m above floor
+    self_radius_m: float = 0.30            # [estimated] torso/lidar radial self-filter
+    obs_z_min_m: float = -0.62             # [measured: G1-009] above -0.66 m fast-walk floor roll
+    obs_z_max_m: float = 0.15              # [estimated] torso/shoulder upper bound
+    obstacle_stop_m: float = 0.95          # [estimated] forward stop margin
     obstacle_slow_m: float = 1.35          # [estimated] begin slowing
-    obstacle_half_width_m: float = 0.32    # [measured] G1 half_width 0.30 + 0.02 m
-    wall_exclusion_m: float = 0.14         # [measured] excludes corridor wall edges
-    obstacle_min_points: int = 35          # [measured] 0 false stops over 20 m
-    obstacle_confirm_frames: int = 3       # [measured] 0.3 s @ 10 Hz debounce
+    obstacle_half_width_m: float = 0.32    # [derived] adopts footprint.half_width + 0.02 at start
+    wall_exclusion_m: float = 0.14         # [estimated] excludes fitted side-wall points
+    obstacle_min_points: int = 35          # [estimated] tuned for 0 false holds on 009 20 m replay
+    obstacle_confirm_frames: int = 3       # [estimated] 0.3 s @ 10 Hz debounce
     obstacle_clear_frames: int = 5         # [estimated] 0.5 s clear before resume
 
     # Wall-following control gains
@@ -227,13 +233,13 @@ class Config:
     vy_max: float = 0.15
     wz_max: float = 0.65
     turn_rate_rad_s: float = 0.40
-    use_lateral: bool = False              # default steer-only for natural gait
+    use_lateral: bool = False              # [default] steer-only for natural bipedal gait
     k_yaw_heading: float = 1.2             # rad/s per rad wall angle error
     k_yaw_lateral: float = 0.75            # rad/s per m lateral offset error
     k_vy_lateral: float = 0.35             # m/s per m lateral offset (when enabled)
     lateral_deadband_m: float = 0.12
     k_turn: float = 1.1                    # rad/s per rad remaining turn angle
-    default_wall_offset_m: float = 0.85    # fallback single-wall target distance
+    default_wall_offset_m: float = 0.85    # [estimated] fallback single-wall target distance
     min_wall_clearance_m: float = 0.50     # hard safety clamp on target offset
     slow_down_dist_m: float = 0.80         # begin decelerating before leg end
     dist_tolerance_m: float = 0.05
@@ -247,13 +253,13 @@ class Config:
     wall_lost_timeout_s: float = 2.5
     obstacle_timeout_s: float = 20.0
     sensor_timeout_s: float = 5.0
-    max_obs_age_ms: int = 500
+    max_obs_age_ms: int = 500              # [default] aligned with navi max_obs_age_ms
     stuck_window_s: float = 3.5
     stuck_speed_ratio: float = 0.20
 
-    # Odometry calibration (measured on 009: scale=1.0003, bias=+0.02 deg/s)
-    odom_scale: float = 1.0
-    wz_stationary_deadband: float = 0.01
+    # Odometry calibration (G1-009 40 m bag measured path ratio 1.0003, static bias +0.02 deg/s)
+    odom_scale: float = 1.0                # [default] unity nominal scale
+    wz_stationary_deadband: float = 0.01   # [estimated] above G1-009 measured 0.00035 rad/s bias
 
     # Adopted from downstream driver `control_interface` at start (not user-edited)
     floor_vx: float = 0.0
@@ -263,6 +269,26 @@ class Config:
     floor_vy_moving: float = 0.0
     floor_wz_moving: float = 0.0
     chassis_half_width_m: float = 0.30
+
+
+def estimate_route_duration_s(segments: list[SegmentSpec], config: Config) -> float:
+    """Rough lower-bound travel time for warning when a route nears ACP timeout."""
+    total = 0.0
+    for seg in segments:
+        if seg.action == "follow_corridor":
+            spd = min(
+                seg.speed_mps if seg.speed_mps is not None else config.cruise_vx_mps,
+                max(config.vx_max, 0.05),
+            )
+            total += seg.distance_m / max(spd, 0.05)
+        else:
+            rate = min(
+                seg.turn_rate_rad_s if seg.turn_rate_rad_s is not None else config.turn_rate_rad_s,
+                max(config.wz_max, 0.1),
+            )
+            total += math.radians(abs(seg.turn_deg)) / max(rate, 0.1) + 1.0
+        total += config.segment_settle_s
+    return round(total, 1)
 
 
 def adopt_limits(config: Config, descriptor: dict | None) -> list[str]:
@@ -399,7 +425,6 @@ class State:
     stuck_s: float = 0.0
     settle_remaining_s: float = 0.0
     last_command: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    last_obs: CorridorObservation | None = None
 
     def start_segments(self, segments: list[SegmentSpec], *, route_name: str = "", config: Config | None = None) -> None:
         if not segments:
@@ -461,7 +486,6 @@ def step(
 ) -> Decision:
     """Advance corridor navigation policy by one control tick."""
     dt = max(0.0, min(float(dt), 0.5))
-    state.last_obs = corridor
     seg = state.current_segment
     if seg is None:
         return Decision(IDLE, None, "空闲，等待导航指令")

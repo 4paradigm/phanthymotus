@@ -35,10 +35,7 @@ class WallFit:
     intercept: float        # y at x = 0
     angle_rad: float        # atan(slope); heading error vs wall is -angle_rad
     inliers: int
-    total_roi: int
-    span_x_m: float
     behind_pts: int         # raw points strictly beyond wall (> 0.30 m): glass metric
-    rmse_m: float
 
     @property
     def behind_ratio(self) -> float:
@@ -202,8 +199,6 @@ def fit_side_wall(
         return None
 
     denom = math.hypot(1.0, slope)
-    resid = np.abs(py2 - (slope * px2 + intercept)) / denom
-    rmse = float(math.sqrt(float(np.mean(resid * resid))))
     dist_origin = abs(intercept) / denom
 
     line_abs_y = np.abs(slope * xs + intercept)
@@ -216,10 +211,7 @@ def fit_side_wall(
         intercept=float(intercept),
         angle_rad=float(math.atan(slope)),
         inliers=inlier_count,
-        total_roi=total_roi,
-        span_x_m=span_x,
         behind_pts=behind_pts,
-        rmse_m=rmse,
     )
 
 

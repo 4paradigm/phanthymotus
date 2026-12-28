@@ -85,7 +85,8 @@ def _hud_lines(corridor: CorridorObservation | None, decision: Decision | None, 
     if decision and decision.segment_count > 0:
         seg_txt = f"SEG {decision.segment_index + 1}/{decision.segment_count} {decision.distance_m:.2f}/{decision.target_distance_m:.2f}m"
     else:
-        seg_txt = f"PRESET:{config.cloud_frame_preset}"
+        frame_lbl = config.cloud_frame_preset or "motus.scan/1"
+        seg_txt = f"FRAME:{frame_lbl}"
     line1 = f"{status} | {seg_txt}"
 
     l_txt = f"L:{corridor.left.dist_m:.2f}m({math.degrees(corridor.left.angle_rad):+.0f}d)" if corridor and corridor.left else "L:--"

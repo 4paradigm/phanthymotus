@@ -1,6 +1,6 @@
 """The `corridornavi` card — SLAM-free long-corridor and landmark navigation.
 
-Two required inputs (3D/2D LiDAR ``sensor/pointcloud`` and body-frame
+Two required inputs (3D LiDAR ``sensor/pointcloud`` and body-frame
 ``state/odom``), one optional input (``perception/aruco`` ``data/json``), and
 two outputs: ``control/velocity`` (``motus.control/1`` twist stream) plus a
 human-only 2D bird's-eye diagnostic ``image/jpeg`` view.
@@ -9,12 +9,15 @@ Follows the exact ActuCore contract established by ``plugins/navi/plugin.py``:
 * ``PREFIX`` has no underscore (``main.py`` routes on ``partition("_")``).
 * ``input_topic`` and ``input_topics`` are unioned; inputs are subscribed with
   ``BEST_EFFORT`` sensor QoS so they match every Motus driver publisher.
-* Downstream ``control_interface`` is strictly negotiated at ``start`` when
-  wired; starting without a downstream card is permitted for dry observation
-  of the 2D view and surfaces clearly in ``info().degraded``.
+* Fail-closed startup: refuses to start if required ``sensor/pointcloud`` or
+  ``state/odom`` inputs are missing, if upstream declares a 2D scan, if
+  neither a verified 3D ``motus.scan/1`` (`scan_info`) nor an explicit
+  ``cloud_frame_preset`` is configured, or if downstream ``control_interface``
+  is incompatible with ``twist``. Starting without a downstream control card
+  is permitted for dry observation of the 2D view and surfaces in ``degraded``.
 * ``follow_corridor``, ``turn_in_place``, and ``run_route`` are finite async
   actions declared in ``x-completion`` that mint a unique ``action_id`` and
-  deliver exactly one ACP completion callback on arrival, failure, or cancel.
+  deliver exactly one ACP completion callback via ``/api/acp/complete``.
 * ``view`` rendering runs on an isolated drop-oldest worker thread so visual
   diagnostics can never stall or crash the 10 Hz control loop.
 """
@@ -31,6 +34,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zlib
 from dataclasses import replace
 
 from ..control_stream import build as build_message
@@ -49,16 +53,15 @@ ACTION_DIM = 6
 TOPIC_FORMAT = "control/velocity"
 TWIST_AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 _DESCRIPTOR_EVERY = 50
+_ACP_TIMEOUT_S = 300
 
+# Strictly aligned with `x-action-params.config.params` and `configSchema`.
 _RUNTIME_CONFIG_FIELDS = frozenset((
     "cloud_frame_preset",
     "cruise_vx_mps",
     "obstacle_stop_m",
-    "obstacle_slow_m",
     "use_lateral",
     "default_wall_offset_m",
-    "turn_rate_rad_s",
-    "odom_scale",
 ))
 
 
@@ -90,6 +93,23 @@ def _sensor_qos(depth: int = 2):
     )
 
 
+def _declared_format(bindings, topic: str) -> str:
+    """Extract explicit wire format for `topic` from Agent Core `input_bindings` or `input_formats`."""
+    if isinstance(bindings, dict):
+        entry = bindings.get(topic)
+        if isinstance(entry, str):
+            return entry
+        if isinstance(entry, dict):
+            return str(entry.get("format") or "")
+        entries = bindings.get("bindings") or bindings.get("inputs") or ()
+    else:
+        entries = bindings or ()
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("topic") == topic:
+            return str(entry.get("format") or "")
+    return ""
+
+
 class CorridorNaviPlugin:
     PREFIX = "corridornavi"  # no underscore — main.py dispatches on partition("_")
 
@@ -108,8 +128,9 @@ class CorridorNaviPlugin:
         self._obs_lock = threading.RLock()
 
         self._descriptor: dict = {}
-        self._scan_interface: dict | None = None
+        self._scan_interface: dict = {}
         self._odom_interface: dict = {}
+        self._odom_max_age_ms: int = 500
         self._node = None
         self._publisher = None
         self._view_publisher = None
@@ -130,8 +151,10 @@ class CorridorNaviPlugin:
         self._acp_action_id = ""
         self._binding: dict = {}
         self._limit_notes: list[str] = []
+        self._odom_notes: list[str] = []
 
         self._config = self._build_config()
+        self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._state = policy_mod.State()
 
         # Latest observations (written on ROS executor thread, read on control tick)
@@ -154,9 +177,14 @@ class CorridorNaviPlugin:
         self._view_thread: threading.Thread | None = None
         self._view_stop = threading.Event()
 
-    def _build_config(self) -> policy_mod.Config:
+    def _build_config(self, overrides: dict | None = None) -> policy_mod.Config:
         valid = policy_mod.Config.__dataclass_fields__
-        kwargs = {k: v for k, v in self._cfg.items() if k in valid}
+        merged = dict(self._cfg)
+        if overrides:
+            merged.update(overrides)
+        kwargs = {k: v for k, v in merged.items() if k in valid}
+        if "cloud_frame_preset" in kwargs and kwargs["cloud_frame_preset"] is None:
+            kwargs["cloud_frame_preset"] = ""
         return policy_mod.Config(**kwargs)
 
     # ── MCP tool schema ──────────────────────────────────────────────────────
@@ -169,11 +197,12 @@ class CorridorNaviPlugin:
             "type": "processor",
             "multiInstance": False,
             "description": (
-                "无 SLAM 长走廊与拓扑地标导航：直接消费激光点云（sensor/pointcloud）"
+                "无 SLAM 长走廊与拓扑地标导航：直接消费 3D 激光点云（sensor/pointcloud）"
                 "与机身里程计（state/odom），通过抗玻璃单/双墙实时拟合居中、躯干安全盒"
                 "停障、窗口门控拐口/前方端墙与可选 ArUco 锚点执行长走廊多段导航，不依赖"
-                "3D SLAM 建图与全局重定位。首次上新机型建议在下游 dry_run=true 下打开"
-                "2D 俯视诊断图确认 cloud_frame_preset 左右朝向无误后再解锁运动。"
+                "3D SLAM 建图与全局重定位。若上游未声明 motus.scan/1，启动前须显式选择"
+                "cloud_frame_preset，并在下游 dry_run=true 下通过 2D 俯视诊断图确认左右"
+                "朝向后再解锁运动。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -282,7 +311,10 @@ class CorridorNaviPlugin:
                     "obstacle_stop_m": {"type": "number", "minimum": 0.4},
                     "use_lateral": {"type": "boolean"},
                     "default_wall_offset_m": {"type": "number", "minimum": 0.5, "maximum": 1.8},
+                    # Forwarded by agent-core at `start` (not operator-edited).
                     "control_interface": {"type": "object"},
+                    "scan_info": {"type": "object"},
+                    "odom_interfaces": {"type": "object"},
                 },
                 "required": ["action"],
                 "x-action-params": {
@@ -310,7 +342,10 @@ class CorridorNaviPlugin:
                     },
                     "run_route": {
                         "params": ["route_name", "segments"],
-                        "description": "连续执行多段走廊与转向路线（可传已保存的 route_name，或直接传 segments 列表）。异步返回 action_id。",
+                        "description": (
+                            "连续执行多段走廊与转向路线（可传已保存的 route_name 或内联 segments 列表）。"
+                            "异步返回 action_id（单次 ACP 超时上限 300 s）。"
+                        ),
                     },
                     "stop_navigation": {
                         "params": [],
@@ -325,19 +360,13 @@ class CorridorNaviPlugin:
                     "list_routes": {"params": [], "description": "列出所有已保存的走廊路线"},
                     "delete_route": {"params": ["route_name"], "description": "删除指定名称的走廊路线"},
                     "config": {
-                        "params": [
-                            "cloud_frame_preset",
-                            "cruise_vx_mps",
-                            "obstacle_stop_m",
-                            "use_lateral",
-                            "default_wall_offset_m",
-                        ],
+                        "params": sorted(_RUNTIME_CONFIG_FIELDS),
                         "description": "更新运行时导航参数（仅修改传入字段）。",
                     },
                 },
                 "x-completion": {
                     "actions": ["follow_corridor", "turn_in_place", "run_route"],
-                    "timeout": 300,
+                    "timeout": _ACP_TIMEOUT_S,
                 },
                 "x-hooks": {
                     "on_interrupt_all": {"action": "stop_navigation"},
@@ -351,10 +380,13 @@ class CorridorNaviPlugin:
                 "properties": {
                     "cloud_frame_preset": {
                         "type": "string",
-                        "enum": presets,
+                        "enum": ["", *presets],
                         "default": cfg_defaults.cloud_frame_preset,
                         "title": "点云坐标系预设 cloud_frame_preset",
-                        "description": "将驱动点云映射至机体系（+X前/+Y左/+Z上）；G1 用 g1_inverted",
+                        "description": (
+                            "留空时仅接受带 motus.scan/1 声明的上游；否则须按机型显式选择"
+                            "（G1 选 g1_inverted，Go2 选 go2_renderer，As2W 选 as2w_renderer）"
+                        ),
                         "scope": "instance",
                     },
                     "rate_hz": {
@@ -410,7 +442,7 @@ class CorridorNaviPlugin:
             "topic_in": [
                 {
                     "format": "sensor/pointcloud",
-                    "desc": "激光点云流（必需，如 G1 lidar_cloud /ubuntu/lidar/cloud）",
+                    "desc": "3D 激光点云流（必需，如 G1 lidar_cloud /ubuntu/lidar/cloud）",
                 },
                 {
                     "format": "state/odom",
@@ -496,10 +528,13 @@ class CorridorNaviPlugin:
         return {"state": "idle", "message": "启动已取消"}
 
     def _start_impl(self, args: dict):
-        # Apply instance config overrides submitted by agent-core on project start.
-        for key in _RUNTIME_CONFIG_FIELDS | {"rate_hz"}:
-            if key in args and args[key] is not None:
-                self._cfg[key] = args[key]
+        # Stage start-time overrides on a copy so a refused `start` never leaks
+        # config mutations into subsequent starts.
+        start_overrides = {
+            key: args[key]
+            for key in (_RUNTIME_CONFIG_FIELDS | {"rate_hz"})
+            if key in args and args[key] is not None
+        }
 
         descriptor = args.get("control_interface") or {}
         capabilities = self._capabilities()
@@ -514,8 +549,8 @@ class CorridorNaviPlugin:
                 )
 
         try:
-            cfg = self._build_config()
-            if cfg.cloud_frame_preset not in pc_mod.FRAME_PRESETS:
+            cfg = self._build_config(start_overrides)
+            if cfg.cloud_frame_preset and cfg.cloud_frame_preset not in pc_mod.FRAME_PRESETS:
                 return self._error(
                     f"未知的 cloud_frame_preset={cfg.cloud_frame_preset!r}，"
                     f"可选：{', '.join(pc_mod.FRAME_PRESETS)}"
@@ -524,21 +559,28 @@ class CorridorNaviPlugin:
             return self._error(f"配置参数无效：{err}")
 
         limit_notes = policy_mod.adopt_limits(cfg, descriptor)
-        rate = negotiate.effective_rate(capabilities, descriptor, self._cfg.get("rate_hz"))
+        requested_rate = start_overrides.get("rate_hz", self._cfg.get("rate_hz"))
+        rate = negotiate.effective_rate(capabilities, descriptor, requested_rate)
 
         inputs = list(args.get("input_topics") or [])
         single = args.get("input_topic")
         if single and single not in inputs:
             inputs.insert(0, single)
 
-        input_formats = args.get("input_formats") or {}
-        scan_interfaces = args.get("scan_interfaces") or {}
+        input_bindings = args.get("input_bindings")
+        input_formats = args.get("input_formats")
+        # Agent Core forwards LiDAR declarations under `scan_info` (keyed by topic).
+        scan_info = args.get("scan_info") or {}
         odom_interfaces = args.get("odom_interfaces") or {}
 
         with self._lock:
             self._config = cfg
             self._limit_notes = limit_notes
+            self._odom_notes = []
             self._descriptor = descriptor
+            self._scan_interface = {}
+            self._odom_interface = {}
+            self._odom_max_age_ms = int(cfg.max_obs_age_ms)
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
             self._seq = 0
@@ -565,20 +607,38 @@ class CorridorNaviPlugin:
             self._last_corridor = None
 
         self._open_node()
-        bound, bind_err = self._bind_inputs(inputs, input_formats, scan_interfaces, odom_interfaces)
+        bound, bind_err = self._bind_inputs(
+            inputs,
+            input_bindings=input_bindings,
+            input_formats=input_formats,
+            scan_info=scan_info,
+            odom_interfaces=odom_interfaces,
+        )
         if bind_err:
             self._stop(cancel_start=False)
             return self._error(bind_err)
 
+        # Fail closed when neither a verified 3D `motus.scan/1` declaration nor
+        # an explicit `cloud_frame_preset` was configured.
+        if not pc_mod.has_verified_scan_frame(self._scan_interface) and not cfg.cloud_frame_preset:
+            self._stop(cancel_start=False)
+            return self._error(
+                "未收到经过校验的 3D motus.scan/1（scan_info）声明，且未显式配置 "
+                "cloud_frame_preset —— 为防跨机型静默反轴，拒绝启动。请在画布配置中选择 "
+                f"cloud_frame_preset（可选：{', '.join(pc_mod.FRAME_PRESETS)}；G1 选 g1_inverted）"
+                "或接入声明 motus.scan/1 的 3D 雷达卡片"
+            )
+
         with self._lock:
+            self._cfg.update(start_overrides)
             self._binding = bound
             self._running = True
         self._activate_node()
 
         log.info(
-            "corridornavi started: rate=%.1fHz preset=%s inputs=%s",
+            "corridornavi started: rate=%.1fHz frame=%s inputs=%s",
             self._rate_hz,
-            self._config.cloud_frame_preset,
+            "motus.scan/1" if pc_mod.has_verified_scan_frame(self._scan_interface) else cfg.cloud_frame_preset,
             bound,
         )
         return {
@@ -589,6 +649,63 @@ class CorridorNaviPlugin:
             "inputs": bound,
             "degraded": self._degradations(),
         }
+
+    def _adopt_odom_interface(self, interface, *, bound_topic: str = "") -> None:
+        """Validate `motus.odom/1` timing declaration before trusting producer `stamp_ms`."""
+        self._odom_interface = dict(interface) if isinstance(interface, dict) else {}
+        self._odom_notes = []
+        fallback = int(self._config.max_obs_age_ms)
+        max_age = fallback
+        try:
+            if not self._odom_interface:
+                if bound_topic:
+                    self._odom_notes.append(
+                        f"state/odom 未声明 timing，已使用本地接收时间与 {fallback} ms 观测有效期"
+                    )
+                self._odom_max_age_ms = fallback
+                return
+            if self._odom_interface.get("schema") != odom_mod.SCHEMA:
+                raise ValueError("schema must be motus.odom/1")
+            declared_topic = self._odom_interface.get("topic")
+            if declared_topic is not None and bound_topic and declared_topic != bound_topic:
+                raise ValueError("declared topic does not match bound odom topic")
+            rate = self._odom_interface.get("rate_hz")
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+                raise TypeError("rate_hz must be a number")
+            rate = float(rate)
+            timing = self._odom_interface.get("timing")
+            if not isinstance(timing, dict):
+                raise TypeError("timing must be an object")
+            stamp_source = timing.get("stamp_source")
+            delay = timing.get("max_measurement_delay_ms")
+            if "max_measurement_delay_ms" in timing and (
+                delay is None or isinstance(delay, bool)
+            ):
+                raise ValueError("invalid measurement delay")
+            delay_ms = float(delay) if delay is not None else 0.0
+            if (
+                stamp_source not in {"robot", "received"}
+                or not math.isfinite(rate)
+                or rate <= 0.0
+                or not math.isfinite(delay_ms)
+                or delay_ms < 0.0
+            ):
+                raise ValueError("invalid rate or timing")
+            max_age = math.ceil(3000.0 / rate + delay_ms)
+            if delay is None:
+                max_age = max(max_age, fallback)
+                self._odom_notes.append(
+                    f"state/odom 未声明测量延迟，已使用 {max_age} ms 里程计有效期"
+                )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            if bound_topic:
+                self._odom_notes.append(
+                    "odom_interface 的 schema/topic/timing 声明无效，"
+                    f"已回退本地接收时间与 {fallback} ms 观测有效期"
+                )
+            self._odom_interface = {}
+            max_age = fallback
+        self._odom_max_age_ms = max(100, max_age)
 
     def _stop(self, *, cancel_start: bool = True):
         cancel_id = ""
@@ -632,7 +749,12 @@ class CorridorNaviPlugin:
                 self._stopping = False
         return {"state": "stopped"}
 
-    def _start_navigation_segments(self, segments: list[policy_mod.SegmentSpec], *, route_name: str = ""):
+    def _start_navigation_segments(
+        self,
+        segments: list[policy_mod.SegmentSpec],
+        *,
+        route_name: str = "",
+    ):
         prev_action_id = ""
         with self._lock:
             if self._starting:
@@ -645,6 +767,7 @@ class CorridorNaviPlugin:
             self._paused = False
             action_id = f"corridornavi_{uuid.uuid4().hex[:12]}"
             self._acp_action_id = action_id
+            est_s = policy_mod.estimate_route_duration_s(segments, self._config)
 
         if prev_action_id:
             self._emit_acp_async(
@@ -653,14 +776,21 @@ class CorridorNaviPlugin:
                 {"status": "cancelled", "reason": "被新走廊导航任务替换"},
             )
 
-        return {
+        out = {
             "state": "running",
             "action_id": action_id,
             "route_name": route_name,
             "segment_count": len(segments),
+            "estimated_duration_s": est_s,
             "topic": self._topic,
             "degraded": self._degradations(),
         }
+        if est_s > _ACP_TIMEOUT_S - 30:
+            out["warning"] = (
+                f"预计行程约 {est_s:.0f} s，接近或超过单次 ACP 完成超时上限 "
+                f"{_ACP_TIMEOUT_S} s；超长路线建议拆分为多段依次调用"
+            )
+        return out
 
     def _follow_corridor(self, args: dict):
         try:
@@ -848,6 +978,11 @@ class CorridorNaviPlugin:
                     "max_obs_age_ms": self._config.max_obs_age_ms,
                     "odom_scale": self._config.odom_scale,
                 },
+                "odom_timing": {
+                    "max_age_ms": self._odom_max_age_ms,
+                    "interface": dict(self._odom_interface),
+                },
+                "scan_interface": dict(self._scan_interface),
                 "sensors": {
                     "cloud_frames": cloud_frames,
                     "cloud_age_ms": cloud_age,
@@ -883,15 +1018,18 @@ class CorridorNaviPlugin:
         if not self._running:
             return []
         out: list[str] = []
-        if not self._binding.get("pointcloud"):
-            out.append("未连接激光点云（sensor/pointcloud），无法执行沿走廊行进")
-        if not self._binding.get("odom"):
-            out.append("未连接机身里程计（state/odom），无法执行计距、转向闭环与卡死保护")
+        if not pc_mod.has_verified_scan_frame(self._scan_interface):
+            out.append(
+                f"上游未声明 motus.scan/1，正使用手动坐标系预设 "
+                f"cloud_frame_preset={self._config.cloud_frame_preset!r} —— "
+                "首次上新机型请务必在 dry_run=true 下目视 2D 视图核对左右朝向"
+            )
         if self._descriptor.get("dry_run"):
             out.append("下游底盘处于 dry_run=true —— 指令将被接收检查但不驱动电机（适合首次 2D 视图核对）")
         if not self._descriptor:
             out.append("未连接下游底盘控制卡片 —— 仅输出指令与 2D 诊断图，不会驱动任何硬件")
         out.extend(self._limit_notes)
+        out.extend(self._odom_notes)
         for hint in (self._binding.get("unknown") or []):
             out.append(f"有一路未识别的输入被忽略：{hint}")
         return out
@@ -909,7 +1047,9 @@ class CorridorNaviPlugin:
         from sensor_msgs.msg import CompressedImage
         from std_msgs.msg import String
 
-        node = Node(f"corridornavi_{abs(hash(self._topic)) % 100000}")
+        # Stable deterministic node name across restarts (independent of PYTHONHASHSEED).
+        suffix = zlib.crc32(self._topic.encode("utf-8")) % 100000
+        node = Node(f"corridornavi_{suffix:05d}")
         with self._lock:
             self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
@@ -945,83 +1085,123 @@ class CorridorNaviPlugin:
     def _bind_inputs(
         self,
         inputs: list[str],
-        input_formats: dict,
-        scan_interfaces: dict,
+        *,
+        input_bindings,
+        input_formats,
+        scan_info: dict,
         odom_interfaces: dict,
     ) -> tuple[dict, str]:
         from std_msgs.msg import String, UInt8MultiArray
 
         node = self._node
         bound: dict = {"pointcloud": "", "odom": "", "aruco": "", "unknown": []}
-        qos = _sensor_qos(depth=2)
-        obs_group = _new_callback_group(node)
+        rejected_2d: list[str] = []
 
         for topic in inputs:
             if not topic:
                 continue
-            fmt = str((input_formats or {}).get(topic) or "").strip()
-            role = self._classify_topic(topic, fmt, node)
+            fmt = (
+                _declared_format(input_bindings, topic)
+                or _declared_format(input_formats, topic)
+            )
+            scan_decl = scan_info.get(topic) if isinstance(scan_info, dict) else None
+            if pc_mod.is_2d_scan_interface(scan_decl):
+                rejected_2d.append(topic)
+                continue
+            role = self._classify_topic(topic, fmt, scan_decl, node)
             if role == "pointcloud" and not bound["pointcloud"]:
                 bound["pointcloud"] = topic
-                self._scan_interface = (scan_interfaces or {}).get(topic)
-                if node is not None and hasattr(node, "create_subscription"):
-                    node.create_subscription(
-                        UInt8MultiArray,
-                        topic,
-                        lambda msg, n=node: self._on_cloud(msg, node=n),
-                        qos,
-                        **_cb_kwargs(obs_group),
-                    )
+                self._scan_interface = dict(scan_decl) if isinstance(scan_decl, dict) else {}
             elif role == "odom" and not bound["odom"]:
                 bound["odom"] = topic
-                self._odom_interface = dict((odom_interfaces or {}).get(topic) or {})
-                if node is not None and hasattr(node, "create_subscription"):
-                    node.create_subscription(
-                        String,
-                        topic,
-                        lambda msg, n=node: self._on_odom(msg, node=n),
-                        qos,
-                        **_cb_kwargs(obs_group),
-                    )
             elif role == "aruco" and not bound["aruco"]:
                 bound["aruco"] = topic
-                if node is not None and hasattr(node, "create_subscription"):
-                    node.create_subscription(
-                        String,
-                        topic,
-                        lambda msg, n=node: self._on_aruco(msg, node=n),
-                        qos,
-                        **_cb_kwargs(obs_group),
-                    )
             else:
                 bound["unknown"].append(f"{topic}({fmt or 'unknown'})")
+
+        missing: list[str] = []
+        if not bound["pointcloud"]:
+            missing.append("3D 激光点云（sensor/pointcloud）")
+        if not bound["odom"]:
+            missing.append("机身里程计（state/odom）")
+        if missing:
+            extra = ""
+            if rejected_2d:
+                extra += f"；已拒绝 2D 平面扫描话题：{', '.join(rejected_2d)}"
+            if bound["unknown"]:
+                extra += f"；未识别输入：{', '.join(bound['unknown'])}"
+            return bound, (
+                "走廊导航缺少必需输入：" + "、".join(missing)
+                + "。请在画布上将 3D 雷达卡片和里程计卡片连到本卡片输入端口" + extra
+            )
+
+        self._adopt_odom_interface(
+            (odom_interfaces or {}).get(bound["odom"]),
+            bound_topic=bound["odom"],
+        )
+
+        qos = _sensor_qos(depth=2)
+        obs_group = _new_callback_group(node)
+        if node is not None and hasattr(node, "create_subscription"):
+            node.create_subscription(
+                UInt8MultiArray,
+                bound["pointcloud"],
+                lambda msg, n=node: self._on_cloud(msg, node=n),
+                qos,
+                **_cb_kwargs(obs_group),
+            )
+            node.create_subscription(
+                String,
+                bound["odom"],
+                lambda msg, n=node: self._on_odom(msg, node=n),
+                qos,
+                **_cb_kwargs(obs_group),
+            )
+            if bound["aruco"]:
+                node.create_subscription(
+                    String,
+                    bound["aruco"],
+                    lambda msg, n=node: self._on_aruco(msg, node=n),
+                    qos,
+                    **_cb_kwargs(obs_group),
+                )
 
         return bound, ""
 
     @staticmethod
-    def _classify_topic(topic: str, declared_format: str, node) -> str:
+    def _classify_topic(topic: str, declared_format: str, scan_decl, node) -> str:
+        low = topic.lower()
+        # Reject well-known 2D laser scan topic suffixes unless a 3D `motus.scan/1`
+        # declaration explicitly identifies the stream as 3D.
+        if low.endswith(("/laser_scan", "/scan")) and not pc_mod.has_verified_scan_frame(scan_decl):
+            return ""
+
         if declared_format == "sensor/pointcloud":
             return "pointcloud"
         if declared_format == "state/odom":
             return "odom"
         if declared_format == "data/json":
-            if "odom" in topic.lower():
+            if low.endswith(("/state/odom", "/odom")):
                 return "odom"
             return "aruco"
 
-        low = topic.lower()
-        if low.endswith(("/lidar/cloud", "/pointcloud")) or "lidar" in low:
+        # Without a declared format, accept only exact standard suffixes — never
+        # match loose substrings like "lidar" that could bind a 2D scan or info topic.
+        if low.endswith(("/lidar/cloud", "/pointcloud")):
             return "pointcloud"
         if low.endswith(("/state/odom", "/odom")):
             return "odom"
-        if "aruco" in low:
+        if low.endswith("/aruco") or "/aruco/" in low:
             return "aruco"
 
-        # Fallback: inspect ROS graph topic type when available.
         if node is not None and hasattr(node, "get_topic_names_and_types"):
             try:
                 for tname, ttypes in node.get_topic_names_and_types():
-                    if tname == topic and any(t.endswith("UInt8MultiArray") for t in ttypes):
+                    if (
+                        tname == topic
+                        and any(t.endswith("UInt8MultiArray") for t in ttypes)
+                        and not low.endswith(("/laser_scan", "/scan"))
+                    ):
                         return "pointcloud"
             except Exception as err:  # noqa: BLE001
                 log.debug("corridornavi topic graph query failed for %s: %s", topic, err)
@@ -1051,16 +1231,24 @@ class CorridorNaviPlugin:
             return
         now_ms = int(time.time() * 1000)
         stamp = payload.get("stamp_ms")
-        stamp_ms = (
-            int(stamp)
-            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp) and stamp > 0
-            else now_ms
-        )
         with self._obs_lock:
             if node is not None and node is not self._node:
                 return
             self._odom = twist
-            self._odom_ms = stamp_ms if self._odom_interface else now_ms
+            if self._odom_interface:
+                # Validated interface makes producer stamp authoritative; absent/invalid
+                # stamp must not silently upgrade to receipt time.
+                if (
+                    isinstance(stamp, (int, float))
+                    and not isinstance(stamp, bool)
+                    and math.isfinite(stamp)
+                    and stamp > 0
+                ):
+                    self._odom_ms = int(stamp)
+                else:
+                    self._odom_ms = 0
+            else:
+                self._odom_ms = now_ms
             self._odom_frames += 1
 
     def _on_aruco(self, message, *, node=None):
@@ -1082,18 +1270,29 @@ class CorridorNaviPlugin:
 
     # ── control loop ─────────────────────────────────────────────────────────
 
-    def observation(self) -> tuple[wall_mod.CorridorObservation | None, dict | None, int | None, list[dict] | None]:
+    def observation(
+        self,
+    ) -> tuple[wall_mod.CorridorObservation | None, dict | None, int | None, list[dict] | None]:
         """Decode newest fresh cloud and collect fresh odom/aruco readings."""
         now_ms = int(time.time() * 1000)
         max_age = self._config.max_obs_age_ms
+        odom_max_age = self._odom_max_age_ms
 
         with self._obs_lock:
             raw = self._cloud_raw
             xyz = self._cloud_xyz
             cloud_ms = self._cloud_ms
-            odom = dict(self._odom) if self._odom is not None and 0 <= now_ms - self._odom_ms <= max_age else None
+            odom = (
+                dict(self._odom)
+                if self._odom is not None and self._odom_ms > 0 and 0 <= now_ms - self._odom_ms <= odom_max_age
+                else None
+            )
             odom_ms = self._odom_ms if odom is not None else None
-            aruco = list(self._aruco_markers) if self._aruco_ms and 0 <= now_ms - self._aruco_ms <= max_age else None
+            aruco = (
+                list(self._aruco_markers)
+                if self._aruco_ms and 0 <= now_ms - self._aruco_ms <= max_age
+                else None
+            )
 
         corridor = None
         if cloud_ms > 0 and 0 <= now_ms - cloud_ms <= max_age:
@@ -1101,7 +1300,7 @@ class CorridorNaviPlugin:
                 decoded, info = pc_mod.decode_pointcloud(
                     raw,
                     frame_preset=self._config.cloud_frame_preset,
-                    scan_interface=self._scan_interface,
+                    scan_interface=self._scan_interface or None,
                 )
                 if decoded is None:
                     with self._obs_lock:
@@ -1217,7 +1416,6 @@ class CorridorNaviPlugin:
             if publisher is None or not self._running:
                 return
             if self._paused:
-                # Still refresh corridor observation for diagnostic view while paused.
                 self.observation()
             else:
                 try:
@@ -1336,26 +1534,21 @@ class CorridorNaviPlugin:
         ).start()
 
     def _post_acp(self, action_id: str, status: str, result: dict):
-        event = {
-            "action_id": action_id,
-            "status": status,
-            "result": result,
-            "tool": self.PREFIX,
-            "ts": time.time(),
-        }
-        try:
-            import main as actucore_main
-
-            if hasattr(actucore_main, "sse_push"):
-                actucore_main.sse_push(event)
-        except Exception as err:  # noqa: BLE001
-            log.debug("corridornavi sse_push skipped: %s", err)
-
+        """POST completion event to Agent Core off the 10 Hz timer thread (matches `navi`)."""
         url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        payload = json.dumps(event, ensure_ascii=False).encode()
+        payload = json.dumps(
+            {
+                "action_id": action_id,
+                "status": status,
+                "result": result,
+                "tool": self.PREFIX,
+                "ts": time.time(),
+            },
+            ensure_ascii=False,
+        ).encode()
         req = urllib.request.Request(
             f"{url}/api/acp/complete",
             data=payload,

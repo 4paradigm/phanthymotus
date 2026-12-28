@@ -1,14 +1,13 @@
-"""Consumer-side `motus.odom/1` parsing and segment odometry integration.
+"""Segment odometry integration over the shared `motus.odom/1` reader.
 
-Mirrors the strict protocol rule from ``actucore/plugins/navi/odom.py``:
-**``None`` is not ``0.0``.** An unmeasured axis stays ``None`` so a chassis
-without odometry is never confused with a stalled robot.
+Reuses ``plugins.navi.odom`` directly for ``motus.odom/1`` parsing so the
+strict ``None != 0.0`` protocol rule stays in a single source of truth.
 
 Live 40 m calibration on Shanghai 009 G1 (2026-12-28) confirmed:
-* ``motus.odom/1`` path-length integration scale vs native position = ``1.0003``.
+* ``motus.odom/1`` integrated path length vs native position = ``1.0003``.
 * Sharp turn ``wz`` integration error = ``< 3 deg`` across 70–80 deg turns.
-* Stationary ``wz`` carries a tiny ``+0.02 deg/s`` bias; a configurable
-  stationary deadband (``0.01 rad/s``) removes drift while standing still.
+* Stationary ``wz`` carries a small ``+0.02 deg/s`` bias; a stationary
+  deadband (``0.01 rad/s``) prevents phantom yaw drift while standing still.
 """
 
 from __future__ import annotations
@@ -16,41 +15,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-SCHEMA = "motus.odom/1"
-AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
-BODY_FRAME = "body"
+from ..navi.odom import AXES, BODY_FRAME, SCHEMA, axis_of
 
-
-def axis_of(sample: dict, name: str) -> float | None:
-    """Read one finite float axis from a body-frame `motus.odom/1` sample, or None."""
-    if not isinstance(sample, dict):
-        return None
-    if sample.get("schema") != SCHEMA:
-        return None
-    if sample.get("frame") != BODY_FRAME:
-        return None
-    try:
-        index = AXES.index(name)
-    except ValueError:
-        return None
-    values = sample.get("twist")
-    if not isinstance(values, (list, tuple)) or index >= len(values):
-        return None
-    value = values[index]
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        result = float(value)
-        return result if math.isfinite(result) else None
-    return None
-
-
-def interface_provides(info: dict, name: str) -> bool:
-    """Whether a state card declared that it measures ``name``."""
-    interface = (info or {}).get("odom_interface") or {}
-    if interface.get("schema") != SCHEMA:
-        return False
-    return name in (interface.get("provides") or [])
+__all__ = ["AXES", "BODY_FRAME", "SCHEMA", "SegmentOdom", "axis_of", "parse_twist"]
 
 
 def parse_twist(sample: dict) -> dict[str, float | None] | None:
@@ -70,8 +37,6 @@ class SegmentOdom:
     wz_stationary_deadband: float = 0.01   # rad/s (~0.57 deg/s)
     max_dt_s: float = 0.5
     distance_m: float = 0.0
-    forward_m: float = 0.0
-    lateral_m: float = 0.0
     yaw_rad: float = 0.0
     last_stamp_ms: int | None = None
     last_vx: float | None = None
@@ -80,8 +45,6 @@ class SegmentOdom:
 
     def reset(self) -> None:
         self.distance_m = 0.0
-        self.forward_m = 0.0
-        self.lateral_m = 0.0
         self.yaw_rad = 0.0
         self.last_stamp_ms = None
 
@@ -121,8 +84,6 @@ class SegmentOdom:
 
         ds_fwd = vx_val * dt * self.odom_scale
         ds_lat = vy_val * dt * self.odom_scale
-        self.forward_m += ds_fwd
-        self.lateral_m += ds_lat
         self.distance_m += math.hypot(ds_fwd, ds_lat)
         self.yaw_rad += wz_val * dt
         return True

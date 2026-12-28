@@ -77,18 +77,30 @@ def test_decode_legacy_layout():
 
 
 def test_decode_fail_closed_on_truncated_and_bad_inputs():
-    assert decode_pointcloud(b"")[0] is None
-    assert decode_pointcloud(b"\x00" * 8)[0] is None
-    # Invalid step < 12
-    assert decode_pointcloud(struct.pack("<II", 8, 10) + b"\x00" * 80)[0] is None
+    assert decode_pointcloud(b"", frame_preset="g1_inverted")[0] is None
+    assert decode_pointcloud(b"\x00" * 8, frame_preset="g1_inverted")[0] is None
+    # Empty preset without verified motus.scan/1 must fail closed (never silently default to G1)
+    raw_ok = _pack_standard([(1.0, 0.5, 0.2)], step=16)
+    xyz_unset, info_unset = decode_pointcloud(raw_ok)
+    assert xyz_unset is None and "unset" in info_unset["error"]
+    # Invalid step < 12 or > 64 (e.g. 2D polar 8B stride or bogus 128B stride)
+    assert decode_pointcloud(struct.pack("<II", 8, 10) + b"\x00" * 80, frame_preset="g1_inverted")[0] is None
+    assert decode_pointcloud(struct.pack("<II", 128, 2) + b"\x00" * 256, frame_preset="g1_inverted")[0] is None
+    # Reject 2D scan_interface declarations
+    for scan_2d in (
+        {"schema": "motus.scan/1", "frame_id": "base_link", "dimensions": 2},
+        {"schema": "motus.scan/1", "frame_id": "base_link", "scan_type": "2d"},
+        {"schema": "motus.scan/1", "frame_id": "base_link", "angle_increment": 0.01},
+    ):
+        xyz_2d, info_2d = decode_pointcloud(raw_ok, frame_preset="ros_rep103", scan_interface=scan_2d)
+        assert xyz_2d is None and "2D" in info_2d["error"]
     # Truncated payload
     truncated = struct.pack("<II", 22, 100) + b"\x00" * 50
-    xyz, info = decode_pointcloud(truncated)
+    xyz, info = decode_pointcloud(truncated, frame_preset="g1_inverted")
     assert xyz is None
     assert "truncated" in info["error"]
     # Unknown preset
-    raw = _pack_standard([(1.0, 0.0, 0.0)], step=16)
-    xyz, info = decode_pointcloud(raw, frame_preset="nonexistent")
+    xyz, info = decode_pointcloud(raw_ok, frame_preset="nonexistent")
     assert xyz is None
     assert "unknown" in info["error"]
 

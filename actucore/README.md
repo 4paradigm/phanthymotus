@@ -622,7 +622,7 @@ TOOLS = [
 ```
 
 - **核心动作**：`follow_corridor`（贴墙/居中走单段）、`turn_in_place`（里程计闭环原地转向）、`run_route`（连续执行多段命名或内联路线）、`stop_navigation` / `pause` / `resume`、`save_route` / `list_routes` / `delete_route`、`config`、`info`。
-- **关键安全约束**：绝不倒车（`vx >= 0`）；点云或里程计超时静默停发交给驱动 watchdog 停车；前方躯干安全盒（剔除已拟合左右墙面）连续 3 帧防抖停等、清空 5 帧恢复；首次上新机型须在下游 `dry_run=true` 下打开 `view_topic` 2D 俯视诊断图核对 `cloud_frame_preset`（G1 用 `g1_inverted`，Go2 用 `go2_renderer`，As2W 用 `as2w_renderer`）左右朝向后再解锁运动。
+- **关键安全约束**：绝不倒车（`vx >= 0`）；点云或里程计超时静默停发交给驱动 watchdog 停车；前方躯干安全盒（剔除已拟合左右墙面）连续 3 帧防抖停等、清空 5 帧恢复；`cloud_frame_preset` 默认留空（fail-closed）—— 若上游未声明有效 3D `motus.scan/1`（`scan_info`），启动前须显式选择坐标系预设（G1 用 `g1_inverted`，Go2 用 `go2_renderer`，As2W 用 `as2w_renderer`）并在下游 `dry_run=true` 下通过 2D 俯视诊断图核对左右朝向后再解锁运动；单次异步动作受 `x-completion.timeout: 300s` 约束，预估耗时超过 270 s 的超长 `run_route` 会返回提醒，建议按段拆分执行。
 - **切段清零锚点**：除里程计计距外，支持窗口门控侧向拐口（`stop_on_gap` + `gap_window_m`）、正前方垂直端墙（`stop_on_front_wall_m`）与可选 `stop_on_aruco_id`。
 
 ## 加一张卡片

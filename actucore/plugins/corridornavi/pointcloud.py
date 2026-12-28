@@ -5,15 +5,19 @@ payload (`std_msgs/UInt8MultiArray`):
 
   Standard layout: ``<u32 point_step><u32 total_points><raw PointCloud2 bytes>``
   where the first 12 bytes of each record are little-endian ``<f32 x, y, z>``.
-  Unlike 2D scan parsers that assume ``point_step % 4 == 0``, real 3D Livox
-  PointCloud2 frames (e.g. Unitree G1 Mid-360, measured ``point_step = 22``)
-  are not 4-byte aligned, so records are sliced by raw byte stride.
+  Real 3D Livox PointCloud2 frames (e.g. Unitree G1 Mid-360, measured
+  ``point_step = 22``) are not 4-byte aligned, so records are sliced by raw
+  byte stride.
 
   Legacy fallback: when ``first_u32 >= 256``, falls back to the legacy
   ``<u32 count><N * 16B>`` layout matching ``agent-core/web/js/renderers/pointcloud.js``.
 
-All valid points are transformed into a standard right-handed body frame:
-  ``+X = forward``, ``+Y = left``, ``+Z = up`` (metres, centred at LiDAR origin).
+Fail-closed frame policy:
+  When the upstream card declares a verified 3D ``motus.scan/1`` interface
+  (via Agent Core ``scan_info``), its frame and optional ``mount_to_base``
+  transform are used directly. Otherwise an explicit ``frame_preset`` MUST be
+  selected (default is empty ``""`` so an unconfigured non-G1 robot fails
+  closed at start instead of silently inverting Z).
 """
 
 from __future__ import annotations
@@ -25,18 +29,6 @@ from collections.abc import Callable
 import numpy as np
 
 
-# Explicit frame presets for drivers whose `sensor/pointcloud` stream does not
-# carry a self-describing coordinate header. Every preset maps raw `(x, y, z)`
-# into standard body `(+X forward, +Y left, +Z up)`.
-#
-# Verified sources:
-# - `g1_inverted`: phanthymotus-driver/unitree/g1/device.py & safety_harness.py
-#   + 2026-12-28 live Shanghai 009 40 m recording (gravity-aligned, +Z down,
-#   floor at z_body ≈ -1.12 m).
-# - `go2_renderer`: unitree/go2/lidar.py & agent-core/web/js/renderers/pointcloud.js
-#   (+X back, +Y left, +Z down -> (-x, y, -z)).
-# - `as2w_renderer`: unitree/as2w/lidar.py (+X down, +Y front, +Z right -> (y, -z, -x)).
-# - `ros_rep103`: standard ROS REP-103 `base_link` (+X front, +Y left, +Z up).
 def _map_g1_inverted(x: np.ndarray, y: np.ndarray, z: np.ndarray):
     return x, y, -z
 
@@ -53,45 +45,72 @@ def _map_ros_rep103(x: np.ndarray, y: np.ndarray, z: np.ndarray):
     return x, y, z
 
 
-FRAME_PRESETS: dict[str, Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]] = {
+FRAME_PRESETS: dict[
+    str,
+    Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]],
+] = {
     "g1_inverted": _map_g1_inverted,
     "go2_renderer": _map_go2_renderer,
     "as2w_renderer": _map_as2w_renderer,
     "ros_rep103": _map_ros_rep103,
 }
 
-DEFAULT_FRAME_PRESET = "g1_inverted"
-_MAX_REASONABLE_STEP = 256
+# Empty default enforces explicit operator selection (or verified `motus.scan/1`).
+DEFAULT_FRAME_PRESET = ""
+_MIN_3D_STEP = 12
+_MAX_3D_STEP = 64
+_LEGACY_MIN_COUNT = 256
 _VERIFIED_MOUNT_SOURCES = ("measured", "chassis_sdk", "vendor-spec", "urdf")
+
+
+def is_2d_scan_interface(scan_interface: dict | None) -> bool:
+    """Return True if a `motus.scan/1` declaration describes a 2D planar/polar scan."""
+    if not isinstance(scan_interface, dict) or not scan_interface:
+        return False
+    if scan_interface.get("dimensions") == 2 or scan_interface.get("is_3d") is False:
+        return True
+    for key in ("scan_type", "kind", "format", "mode"):
+        val = str(scan_interface.get(key) or "").lower()
+        if any(tok in val for tok in ("2d", "laser_scan", "polar", "planar")):
+            return True
+    # Polar laser-scan metadata (angle_min / angle_increment without 3D Z)
+    return "angle_increment" in scan_interface and scan_interface.get("dimensions") != 3
+
+
+def has_verified_scan_frame(scan_interface: dict | None) -> bool:
+    """Whether `scan_interface` carries a verified 3D `motus.scan/1` body frame or mount."""
+    if not isinstance(scan_interface, dict) or scan_interface.get("schema") != "motus.scan/1":
+        return False
+    if is_2d_scan_interface(scan_interface):
+        return False
+    frame_id = str(scan_interface.get("frame_id") or "")
+    mount = scan_interface.get("mount_to_base")
+    if not mount and frame_id in ("base_link", "base_footprint"):
+        return True
+    if not isinstance(mount, dict):
+        return False
+    if mount.get("source") not in _VERIFIED_MOUNT_SOURCES:
+        return False
+    return all(
+        type(mount.get(k)) in (int, float) and math.isfinite(mount[k])
+        for k in ("x", "y", "yaw")
+    )
 
 
 def _apply_scan_mount(
     x: np.ndarray,
     y: np.ndarray,
     z: np.ndarray,
-    scan_interface: dict | None,
+    scan_interface: dict,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Apply optional `motus.scan/1` planar `mount_to_base` transform if declared."""
-    if not isinstance(scan_interface, dict):
-        return x, y, z
-    if scan_interface.get("schema") != "motus.scan/1":
-        return x, y, z
+    """Apply verified `motus.scan/1` planar `mount_to_base` transform into `base_link`."""
     frame_id = str(scan_interface.get("frame_id") or "")
     if frame_id in ("base_link", "base_footprint"):
         return x, y, z
-    mount = scan_interface.get("mount_to_base")
-    if not isinstance(mount, dict):
-        return x, y, z
-    if mount.get("source") not in _VERIFIED_MOUNT_SOURCES:
-        return x, y, z
-    try:
-        mx = float(mount.get("x", 0.0))
-        my = float(mount.get("y", 0.0))
-        myaw = float(mount.get("yaw", 0.0))
-    except (TypeError, ValueError):
-        return x, y, z
-    if not (math.isfinite(mx) and math.isfinite(my) and math.isfinite(myaw)):
-        return x, y, z
+    mount = scan_interface.get("mount_to_base") or {}
+    mx = float(mount.get("x", 0.0))
+    my = float(mount.get("y", 0.0))
+    myaw = float(mount.get("yaw", 0.0))
     if mx == 0.0 and my == 0.0 and myaw == 0.0:
         return x, y, z
     c, s = math.cos(myaw), math.sin(myaw)
@@ -107,13 +126,20 @@ def decode_pointcloud(
     scan_interface: dict | None = None,
     max_range_m: float = 15.0,
 ) -> tuple[np.ndarray | None, dict]:
-    """Decode `sensor/pointcloud` bytes into `(N, 3)` float32 body-frame XYZ.
+    """Decode 3D `sensor/pointcloud` bytes into `(N, 3)` float32 body-frame XYZ.
 
-    Returns ``(None, info)`` on malformed or truncated payloads (fail-closed).
+    Returns ``(None, info)`` on malformed, 2D, unconfigured, or truncated payloads.
     """
-    mapper = FRAME_PRESETS.get(frame_preset)
-    if mapper is None:
-        return None, {"error": f"unknown frame_preset: {frame_preset!r}"}
+    if is_2d_scan_interface(scan_interface):
+        return None, {"error": "2D scan_interface is not supported for 3D corridor wall fitting"}
+
+    verified_scan = has_verified_scan_frame(scan_interface)
+    mapper = FRAME_PRESETS.get(frame_preset) if frame_preset else None
+    if not verified_scan:
+        if not frame_preset:
+            return None, {"error": "cloud_frame_preset is unset and no verified motus.scan/1 was declared"}
+        if mapper is None:
+            return None, {"error": f"unknown frame_preset: {frame_preset!r}"}
 
     if not raw or len(raw) < 12:
         return None, {"error": "empty or truncated header"}
@@ -121,19 +147,23 @@ def decode_pointcloud(
     buf = memoryview(raw)
     first_u32 = struct.unpack_from("<I", buf, 0)[0]
 
-    if 12 <= first_u32 < _MAX_REASONABLE_STEP:
+    if _MIN_3D_STEP <= first_u32 <= _MAX_3D_STEP:
         point_step = int(first_u32)
         total_points = int(struct.unpack_from("<I", buf, 4)[0])
         offset = 8
         layout = "standard"
-    elif first_u32 >= _MAX_REASONABLE_STEP:
-        # Legacy `[uint32 count][N * 16B]` layout
+    elif first_u32 >= _LEGACY_MIN_COUNT:
         point_step = 16
         total_points = int(first_u32)
         offset = 4
         layout = "legacy"
     else:
-        return None, {"error": f"invalid point_step: {first_u32}"}
+        return None, {
+            "error": (
+                f"unsupported point_step={first_u32} "
+                f"(expected 3D pointcloud stride {_MIN_3D_STEP}..{_MAX_3D_STEP} bytes)"
+            )
+        }
 
     if total_points <= 0:
         return np.empty((0, 3), dtype=np.float32), {
@@ -173,15 +203,14 @@ def decode_pointcloud(
     y0 = xyz_raw[finite, 1]
     z0 = xyz_raw[finite, 2]
 
-    # When a producer explicitly declares a verified `motus.scan/1` frame,
-    # points follow ROS REP-103 and carry an optional mount transform.
-    if (
-        isinstance(scan_interface, dict)
-        and scan_interface.get("schema") == "motus.scan/1"
-    ):
+    if verified_scan:
+        assert isinstance(scan_interface, dict)
         xb, yb, zb = _apply_scan_mount(x0, y0, z0, scan_interface)
+        frame_source = "motus.scan/1"
     else:
+        assert mapper is not None
         xb, yb, zb = mapper(x0, y0, z0)
+        frame_source = frame_preset
 
     if max_range_m > 0.0:
         r2 = xb * xb + yb * yb + zb * zb
@@ -194,7 +223,7 @@ def decode_pointcloud(
         "point_step": point_step,
         "total_points": total_points,
         "valid_points": int(xyz_body.shape[0]),
-        "frame_preset": frame_preset,
+        "frame_source": frame_source,
     }
 
 
