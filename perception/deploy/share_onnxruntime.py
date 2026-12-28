@@ -1,11 +1,12 @@
 """Make sherpa-onnx use onnxruntime-gpu's library files instead of its own copies.
 
 sherpa-onnx+cuda is built against the same onnxruntime-gpu build installed in
-this image, and its wheel bundles that build again — multiple copies of
+the image, and its wheel bundles that build again — multiple copies of
 libonnxruntime.so, since a wheel cannot hold symlinks. Replace each copy with a
 symlink to onnxruntime's file: ~280 MB less on disk, and one onnxruntime shared
 library in memory. Refuses to link any file that is not byte-identical.
-Run once at image build (perception/Dockerfile.jp71).
+
+Run once at image build (perception/Dockerfile.driveos and Dockerfile.jp71).
 """
 
 import glob

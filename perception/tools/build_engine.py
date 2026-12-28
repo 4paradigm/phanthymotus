@@ -1,4 +1,4 @@
-"""Compile Perception ONNX models with JetPack 7.1's native TensorRT 10.x."""
+"""Compile Perception ONNX models with native TensorRT 10.x (JetPack 7.1 / DRIVE OS 7)."""
 
 import argparse
 import ctypes
@@ -60,7 +60,10 @@ def build_engine(
         if level is not None and hasattr(level, "AMPERE_PLUS"):
             config.hardware_compatibility_level = level.AMPERE_PLUS
         else:
-            print("Warning: HardwareCompatibilityLevel.AMPERE_PLUS unavailable; building native plan", flush=True)
+            print(
+                "Warning: HardwareCompatibilityLevel.AMPERE_PLUS unavailable; building native plan",
+                flush=True,
+            )
     if profile is not None:
         tensor = network.get_input(0)
         shapes = [
@@ -103,7 +106,9 @@ def build_engine(
 def _parse_profile(spec: str):
     parts = spec.split(":")
     if len(parts) != 3:
-        raise ValueError(f"--profile expects min:opt:max (e.g. 1x3x256x256:1x3x256x256:4x3x256x256), got {spec!r}")
+        raise ValueError(
+            f"--profile expects min:opt:max (e.g. 1x3x256x256:1x3x256x256:4x3x256x256), got {spec!r}"
+        )
     return tuple(tuple(int(d) for d in part.split("x")) for part in parts)
 
 
@@ -113,13 +118,24 @@ def main():
     parser.add_argument("vocab", type=Path, nargs="?")
     parser.add_argument("engine", type=Path)
     parser.add_argument("--ocr-profile", choices=OCR_PROFILES)
-    parser.add_argument("--profile", type=str, default=None,
-                        help="Custom dynamic input profile min:opt:max, e.g. 1x3x256x256:1x3x256x256:4x3x256x256")
-    parser.add_argument("--opt-level", type=int, default=2,
-                        help="TensorRT builder_optimization_level (default: 2; use 3 for ST-GCN++ / VITS2)")
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Custom dynamic input profile min:opt:max, e.g. 1x3x256x256:1x3x256x256:4x3x256x256",
+    )
+    parser.add_argument(
+        "--opt-level",
+        type=int,
+        default=2,
+        help="TensorRT builder_optimization_level (default: 2; use 3 for ST-GCN++ / VITS2)",
+    )
     parser.add_argument("--workspace-mb", type=int, default=768)
-    parser.add_argument("--hardware-compatible", action="store_true",
-                        help="Enable AMPERE_PLUS hardware compatibility for cross-SKU portability")
+    parser.add_argument(
+        "--hardware-compatible",
+        action="store_true",
+        help="Enable AMPERE_PLUS hardware compatibility for cross-SKU portability",
+    )
     args = parser.parse_args()
     metadata = None
     if args.vocab is not None:

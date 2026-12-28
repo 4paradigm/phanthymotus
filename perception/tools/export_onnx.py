@@ -12,18 +12,29 @@ from ultralytics import YOLOE
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("perception", type=Path)
     parser.add_argument("weights", type=Path)
     args = parser.parse_args()
-    sys.path.insert(0, str(args.perception / "tools"))
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
     from export_vision_engines import vocabulary
 
     torch.set_num_threads(4)
     classes = vocabulary()
     model = YOLOE(str(args.weights))
     model.set_classes(classes, model.get_text_pe(classes))
-    onnx_path = Path(model.export(format="onnx", imgsz=640, nms=False, batch=1,
-                                  dynamic=False, opset=17, simplify=False, device="cpu"))
+    onnx_path = Path(
+        model.export(
+            format="onnx",
+            imgsz=640,
+            nms=False,
+            batch=1,
+            dynamic=False,
+            opset=17,
+            simplify=False,
+            device="cpu",
+        )
+    )
     graph = onnx.load(onnx_path)
     onnx.checker.check_model(graph)
     vocab = {"model": "yoloe-26s-seg", "imgsz": 640, "classes": classes}

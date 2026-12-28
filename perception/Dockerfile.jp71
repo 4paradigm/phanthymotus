@@ -27,10 +27,6 @@
 ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp71-jazzy
 FROM ${BASE_IMAGE}
 ARG PYPI_MIRROR APT_MIRROR
-# Production builds (ALLOW_CPU_ORT=0) require the CUDA 13 sm_110 wheels pinned
-# in perception/deploy/jp71/requirements.cuda.lock. Set ALLOW_CPU_ORT=1 only
-# for an early bring-up build before those wheels are compiled & uploaded to COS.
-ARG ALLOW_CPU_ORT=0
 
 # ── System packages. OpenCV comes from apt (Ubuntu 24.04's 4.6 includes aruco
 # and links the apt numpy shipped in the base — avoiding a second numpy).
@@ -57,38 +53,25 @@ RUN pip3 install --require-hashes --no-deps --no-build-isolation \
         -name '*.onnx' -delete
 
 # ── ONNX Runtime + sherpa-onnx (CUDA 13 sm_110 wheels from COS) ─────────────
-COPY perception/deploy/jp71/requirements.cuda.lock perception/deploy/jp71/share_onnxruntime.py /tmp/
-RUN if [ "${ALLOW_CPU_ORT}" = "1" ]; then \
-        echo "[build] WARNING: ALLOW_CPU_ORT=1 — installing CPU onnxruntime & sherpa-onnx for early bring-up" && \
-        pip3 install --no-deps onnxruntime sherpa-onnx; \
-    else \
-        if ! grep -Eq '^[[:space:]]*[^#[:space:]]' /tmp/requirements.cuda.lock; then \
-            echo "[error] perception/deploy/jp71/requirements.cuda.lock has no pinned CUDA wheels yet." >&2; \
-            echo "        1) Build onnxruntime-gpu + sherpa-onnx for CUDA 13 / sm_110 with deploy/jp71-builder/build.sh" >&2; \
-            echo "        2) Upload both wheels to COS and add their URL + --hash=sha256:... lines to requirements.cuda.lock" >&2; \
-            echo "        (Or pass --build-arg ALLOW_CPU_ORT=1 for a temporary CPU-ORT bring-up build.)" >&2; \
-            exit 1; \
-        fi && \
-        pip3 install --require-hashes --no-deps --no-build-isolation \
-            -r /tmp/requirements.cuda.lock && \
-        # Deduplicate sherpa-onnx's bundled onnxruntime libs against onnxruntime-gpu (~280 MB saved)
-        python3 /tmp/share_onnxruntime.py; \
-    fi && \
+COPY perception/deploy/jp71/requirements.cuda.lock perception/deploy/share_onnxruntime.py /tmp/
+RUN pip3 install --require-hashes --no-deps --no-build-isolation \
+        -r /tmp/requirements.cuda.lock && \
+    # Deduplicate sherpa-onnx's bundled onnxruntime libs against onnxruntime-gpu (~280 MB saved)
+    python3 /tmp/share_onnxruntime.py && \
     rm -f /tmp/requirements.cuda.lock /tmp/share_onnxruntime.py
 
 # Fail the build, not the card, on a missing native dependency.
-RUN ALLOW_CPU_ORT="${ALLOW_CPU_ORT}" python3 - <<'PY'
-import os, pathlib, cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp
+RUN python3 - <<'PY'
+import pathlib, cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp
 import wetext, jieba, g2p_en, inflect, nltk
 import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy, fugashi, webrtcvad
 from ai_edge_litert.interpreter import Interpreter
 from rapidocr.ch_ppocr_det.utils import DBPostProcess
 cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
 print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)
-if os.environ.get("ALLOW_CPU_ORT") != "1":
-    assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers()
-    assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"
-    print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")
+assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers()
+assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"
+print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")
 PY
 
 # asr_kws matches the wake word on phonemes (verify espeak-ng cmn-latn-pinyin).
@@ -111,7 +94,7 @@ COPY perception/plugins/    /work/plugins/
 COPY perception/utils/      /work/utils/
 COPY perception/config.yaml /work/config.base.yaml
 COPY perception/deploy/jp71/config.yaml /tmp/config.jp71.yaml
-COPY perception/deploy/jp71/merge_config.py /tmp/merge_config.py
+COPY perception/deploy/merge_config.py /tmp/merge_config.py
 RUN python3 /tmp/merge_config.py /work/config.base.yaml /tmp/config.jp71.yaml /work/config.yaml && \
     rm /tmp/config.jp71.yaml /tmp/merge_config.py
 # Thai frontend self_check(): verifies pinned pythainlp/khanaa/wunsen on cp312.

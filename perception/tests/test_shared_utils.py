@@ -71,28 +71,40 @@ def test_tensorrt_family_is_quiet_for_a_known_major(version, caplog):
     assert not [r for r in caplog.records if "tensorrt" in r.getMessage().lower()]
 
 
-@pytest.mark.parametrize("kernel, version, family", [
+@pytest.mark.parametrize("kernel, driver_major, version, family", [
     # AgiBot A3 ADU: DRIVE OS 7.0.4.0, TensorRT 10.13.1. Same major as JetPack 6,
     # but Orin plans do not load on Thor — the kernel is what tells them apart.
-    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "10.13.1", "dos70"),
-    # JetPack 7.1 (L4T R38.x, Jetson Thor): 6.8.x-tegra + TensorRT 10.x.
-    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "10.14.1", "jp71"),
-    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", "10.13.1", "jp71"),
-    ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", "10.3.0", "jp61"),
-    ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", "8.5.2.2", "jp511"),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", 580, "10.13.1", "dos70"),
+    # JetPack 7.1 (L4T R38.x, Jetson Thor): 6.8.x-tegra + driver <= 580 (or unreadable) → jp71.
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 580, "10.14.1", "jp71"),
+    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", None, "10.13.1", "jp71"),
+    # JetPack 7.2 (L4T R39.x, CUDA 13.2): driver > 580 must resolve to jp72, never jp71.
+    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", 595, "10.14.1", "jp72"),
+    ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", 540, "10.3.0", "jp61"),
+    ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", 540, "8.5.2.2", "jp511"),
     # A TensorRT 8 runtime is never DRIVE OS 7's or JetPack 7's, whatever the kernel says
-    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "8.5.2.2", "jp511"),
-    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "8.5.2.2", "jp511"),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", 580, "8.5.2.2", "jp511"),
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 580, "8.5.2.2", "jp511"),
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 595, "8.5.2.2", "jp511"),
 ])
-def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, version, family):
+def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, driver_major, version, family):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
+    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
     assert trt_rt.tensorrt_family(version) == family
 
 
-def test_tensorrt_family_newer_major_on_jp7_warns_and_picks_jp71(monkeypatch, caplog):
+@pytest.mark.parametrize("driver_major, expected_family", [
+    (580, "jp71"),
+    (None, "jp71"),
+    (595, "jp72"),
+])
+def test_tensorrt_family_newer_major_on_jp7_warns_and_picks_minor_family(
+    monkeypatch, caplog, driver_major, expected_family
+):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-rt-tegra (root@builder)")
+    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
     with caplog.at_level("WARNING"):
-        assert trt_rt.tensorrt_family("11.0.0") == "jp71"
+        assert trt_rt.tensorrt_family("11.0.0") == expected_family
     assert any("not portable across majors" in r.getMessage() for r in caplog.records)
 
 
@@ -118,6 +130,9 @@ def test_normalize_family_aliases():
     assert trt_rt.normalize_family("JP71") == "jp71"
     assert trt_rt.normalize_family("jp7.1") == "jp71"
     assert trt_rt.normalize_family("jetson-jp7.1") == "jp71"
+    assert trt_rt.normalize_family("72") == "jp72"
+    assert trt_rt.normalize_family("jp7.2") == "jp72"
+    assert trt_rt.normalize_family("jetson-jp7.2") == "jp72"
     assert trt_rt.normalize_family("driveos-7") == "dos70"
     assert trt_rt.normalize_family("bogus") is None
     assert trt_rt.normalize_family(None) is None
@@ -995,6 +1010,36 @@ def test_tensorrt_shared_logger_reuses_instance_and_filters_asynchronously(monke
     messages = [r.getMessage() for r in caplog.records]
     assert any("real tensorrt warning" in m for m in messages), messages
     assert not any("is not in profile" in m for m in messages), messages
+
+
+def test_tensorrt_logger_bounds_queue_and_counts_drops(monkeypatch):
+    """If the drain thread falls behind during a TRT log burst, the logger
+    must drop excess entries instead of growing memory unboundedly."""
+    import queue
+
+    module = _install_fake_tensorrt(monkeypatch, version="10.13.3")
+
+    class _ILogger:
+        pass
+
+    module.ILogger = _ILogger
+    module.Logger.INTERNAL_ERROR = 0
+    module.Logger.ERROR = 1
+    module.Logger.WARNING = 2
+    module.Logger.INFO = 3
+    module.Logger.VERBOSE = 4
+
+    local_q: queue.SimpleQueue = queue.SimpleQueue()
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_QUEUE", local_q)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_MAX_QUEUED", 3)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DROPPED", 0)
+
+    logger = trt_rt._make_logger(module)
+    for i in range(5):
+        logger.log(module.Logger.WARNING, f"msg-{i}")
+
+    assert local_q.qsize() == 3
+    assert trt_rt._TRT_LOG_DROPPED == 2
 
 
 def test_cuda_runtime_prefers_direct_dlopen_without_forking_ldconfig(monkeypatch):

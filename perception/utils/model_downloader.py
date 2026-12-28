@@ -782,7 +782,7 @@ _OCR_KEYS = {
     "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
 }
 # DRIVE OS 7 (Thor, the AgiBot A3's ADU) engines: compiled on the ADU with its
-# native TensorRT 10.13.1 (perception/deploy/driveos/tools, from #463) and kept on
+# native TensorRT 10.13.1 (perception/tools/build_engine.py, originally #463) and kept on
 # COS, not ModelScope, like the vision bundles below.
 # (VISION_MODEL_BASE is defined further down; same value, same override.)
 DOS70_VISION_BASE = os.environ.get("VISION_MODEL_BASE_URL", f"{COS_BASE}/vision")
@@ -806,7 +806,7 @@ OCR_MODEL_BUNDLES = {
         },
     },
     # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
-    # perception/deploy/jp71/tools/build_engine.py --ocr-profile {det,rec,cls}.
+    # perception/tools/build_engine.py --ocr-profile {det,rec,cls}.
     "jp71": {
         "base_url": f"{DOS70_VISION_BASE}/ppocrv6-small/tensorrt-jp71-trt10.13-thor-batch8-cls8",
         "files": {
@@ -1141,7 +1141,7 @@ VITS2_MODEL_ARCHIVES = {
         "sha256": "317c108357788e7e9d2c227348a72268866d169d25c9c9ee49eedc47d69ed191",
     },
     # DRIVE OS 7 (A3 ADU): the v6 fp32 ONNX + the jp61 release's frontend,
-    # compiled on the ADU with deploy/driveos/tools/build_vits2_models.py at
+    # compiled on the ADU with perception/tools/build_vits2_models.py at
     # builder level 3 (verify passed). On the A3: 4.0 s of speech in 91 ms,
     # SenseVoice reads both test sentences back verbatim.
     # r2: the same files, repacked with top-level names like the jp61 archive. The
@@ -1154,7 +1154,7 @@ VITS2_MODEL_ARCHIVES = {
         "sha256": "12c25cfe64d9b2cf8d7e8732cecaec4bde213cb4ba57b6996e9b65c8c937d5ef",
     },
     # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
-    # perception/deploy/jp71/tools/build_vits2_models.py (opt-level 3, verify passed).
+    # perception/tools/build_vits2_models.py --family jp71 (opt-level 3, verify passed).
     "jp71": {
         "archive": "vits2-zh-en-male-16k-v6-tensorrt-jp71-trt10.13-thor.tar.gz",
         "size": 60855446,
@@ -1558,7 +1558,7 @@ VOP_MODEL_BUNDLES = {
         },
         # DRIVE OS 7 (A3 ADU): onnx/ovdeim-m-768-vop220-fp16safe-opset16.onnx from
         # the ModelScope repo above (master; sha256 13e294b9…), built on the ADU
-        # with TensorRT 10.13 (deploy/driveos/tools/build_engine.py, no metadata
+        # with TensorRT 10.13 (perception/tools/build_engine.py, no metadata
         # header — the jp61 plan has none either). On COS, not ModelScope.
         "dos70": {
             "base_url": f"{VISION_MODEL_BASE}/ovdeim-m-768/tensorrt-dos70-trt10.13-thor-768",
@@ -1723,7 +1723,7 @@ HAND_MODEL_BUNDLES = {
         },
     },
     # DRIVE OS 7 (A3 ADU): the same HAND_ONNX, built on the ADU with its native
-    # TensorRT 10.13 (deploy/driveos/tools/build_engine.py). The ONNX has a
+    # TensorRT 10.13 (perception/tools/build_engine.py). The ONNX has a
     # dynamic batch; the profile is fixed at 1 because HandChannel infers one
     # crop at a time.
     "dos70": {

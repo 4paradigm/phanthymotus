@@ -24,8 +24,9 @@
 #            [--tag jp71-jazzy] [--trt-bindings <pip-spec>] \
 #            [--no-push] [--mirror tuna|tencent|none]
 #
-# Keep a copy of the capture tarball on COS beside the base image so rebuilding
-# jetson-base:jp71-jazzy never depends on a single live robot being online.
+# REQUIRED FOR REPRODUCIBILITY: archive the capture tarball on COS beside the
+# base image (`public/jetson-base/jp71/jp71-runtime.tar.gz`) immediately after
+# capture — it is the base image's only input not available on the internet.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,7 +86,7 @@ capture() {
 
     # Runtime libraries only — no headers, static libs, nvcc or the TensorRT
     # builder resource (~GBs; engines are compiled ahead of time with
-    # perception/deploy/jp71/tools and only deserialized on the robot).
+    # perception/tools/build_engine.py and only deserialized on the robot).
     local cuda_libs_required=(
         libcudart.so.13
         libcublas.so.13
@@ -283,7 +284,9 @@ build() {
     local extra_args=()
     [ -n "${trt_bindings}" ] && extra_args+=(--build-arg "TRT_BINDINGS_SPEC=${trt_bindings}")
 
-    docker build "${platform_args[@]+"${platform_args[@]}"}" \
+    # deploy/jp71-base/Dockerfile uses `RUN --mount=type=bind`, which requires
+    # BuildKit even on older Docker daemons where DOCKER_BUILDKIT defaults to 0.
+    DOCKER_BUILDKIT=1 docker build "${platform_args[@]+"${platform_args[@]}"}" \
         --build-arg "UBUNTU_IMAGE=${ubuntu_image}" \
         --build-arg "APT_MIRROR=${APT_MIRROR:-}" \
         --build-arg "ROS_MIRROR=${ROS_MIRROR}" \

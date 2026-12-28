@@ -149,7 +149,9 @@ parse_mirror_arg() {
 #   JP_ARG    传给 Dockerfile 的 JP_VERSION build arg（511 / 61 / 71 / 72），它同时选定
 #             base 镜像，并在镜像内解析出 numpy pin 与 sherpa wheel
 #             （见 perception/Dockerfile.jetson 的 /etc/jetpack.env）
-#   ACC_ARCH  resource-center 的过滤依据（大版本粒度，见 resource-center/lib/arch.ts）：
+#   ACC_ARCH  resource-center 的过滤依据（见 resource-center/lib/arch.ts）：
+#             5.11/6.1 按大版本粒度（jetson-jp5 / jetson-jp6），7.x 按小版本粒度
+#             （jetson-jp7.1 / jetson-jp7.2，与 agent-core/src/hostarch.py 一致）；
 #             机器上报自己的 JetPack 线，跑不了的镜像就不会出现在驱动市场里
 #
 # build_perception.sh 与 build_actucore.sh 此前各带一份逐字节相同的 case 块。

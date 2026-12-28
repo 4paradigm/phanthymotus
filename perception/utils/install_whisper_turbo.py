@@ -87,11 +87,8 @@ DOS70_RUNTIME = {
 
 # JetPack 7.1 (Thor, L4T R38.x, CUDA 13.0, sm_110): ggml 0.9.5 + libwhisper +
 # whisper_turbo_worker built in deploy/jp71-builder (`build.sh whisper`).
-JP71_URL = os.environ.get(
-    "WHISPER_TURBO_JP71_BASE_URL",
-    "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
-    "public/whisper-turbo/jp71-v1.8.3-20261225",
-)
+JP71_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
+            "public/whisper-turbo/jp71-v1.8.3-20261225")
 JP71_RUNTIME = {
     "jp71/bin/whisper_turbo_worker": {
         "size": 262856,

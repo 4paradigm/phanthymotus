@@ -66,6 +66,7 @@ _FAMILY_ALIASES = {
     "511": "jp511", "jp511": "jp511", "jp5": "jp511",
     "61": "jp61", "jp61": "jp61", "jp6": "jp61",
     "71": "jp71", "jp71": "jp71", "jp7.1": "jp71", "jetson-jp7.1": "jp71",
+    "72": "jp72", "jp72": "jp72", "jp7.2": "jp72", "jetson-jp7.2": "jp72",
     "dos70": "dos70", "driveos7": "dos70", "driveos-7": "dos70",
 }
 
@@ -78,13 +79,15 @@ _FAMILY_ALIASES = {
 _DRIVEOS_FAMILY = "dos70"
 _DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
 
-# NVIDIA JetPack 7.1 (L4T R38.x, Jetson Thor, Ubuntu 24.04, CUDA 13.0) also
-# runs TensorRT 10, so the major alone would hand it Orin (jp61 / TRT 10.4)
-# plans, which do not load on Thor (sm_110) or a different TensorRT minor.
-# Same runtime host signal as agent-core/src/hostarch.py: a 6.8.x-tegra kernel
-# (which no JetPack 5/6 or DRIVE OS 7 release uses). Read at runtime from the
-# host, never from an image ENV or build argument.
+# NVIDIA JetPack 7.x (L4T R38.x/R39.x, Jetson Thor, Ubuntu 24.04) also runs
+# TensorRT 10, so the major alone would hand it Orin (jp61 / TRT 10.4) plans,
+# which do not load on Thor (sm_110) or a different TensorRT minor. Same
+# runtime host signal as agent-core/src/hostarch.py: a 6.8.x-tegra kernel,
+# split by NVIDIA GPU driver major (<= 580 or unreadable → jp71 / CUDA 13.0;
+# > 580 → jp72 / CUDA 13.2) so a JP7.2 host never silently downloads jp71 plans.
+# Read at runtime from the host, never from an image ENV or build argument.
 _JP71_FAMILY = "jp71"
+_JP72_FAMILY = "jp72"
 _JP7_KERNEL_RE = re.compile(r"\b6\.8\.\d+\S*-tegra\b")
 _JP71_MAX_DRIVER = 580
 _NVIDIA_DRIVER_VERSION = "/sys/module/nvidia/version"
@@ -134,7 +137,7 @@ def tensorrt_version() -> str:
 
 
 def tensorrt_family(version: str | None = None) -> str:
-    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"dos70").
+    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"jp72"/"dos70").
 
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
@@ -155,7 +158,8 @@ def tensorrt_family(version: str | None = None) -> str:
     if major > newest_major:
         newest = (
             _DRIVEOS_FAMILY if on_driveos()
-            else _JP71_FAMILY if on_jp7()
+            else _JP71_FAMILY if on_jp71()
+            else _JP72_FAMILY if on_jp7()
             else _TRT_FAMILIES[newest_major]
         )
         log.warning(
@@ -171,8 +175,10 @@ def tensorrt_family(version: str | None = None) -> str:
     if major == 10:
         if on_driveos():
             return _DRIVEOS_FAMILY
-        if on_jp7():
+        if on_jp71():
             return _JP71_FAMILY
+        if on_jp7():
+            return _JP72_FAMILY
     return family
 
 
@@ -241,13 +247,20 @@ _TRT_SUPPRESSED = (
 # `logging` directly (which releases the GIL during `write()`), concurrent
 # engine loads across vision plugins trigger an AB-BA deadlock (thread A holds
 # TRT's mutex waiting for the GIL; thread B holds the GIL waiting for TRT's
-# mutex). Enqueuing messages onto a C-backed SimpleQueue (never releases the
-# GIL, never performs I/O) and draining on a dedicated thread avoids the
-# deadlock; sharing one logger per `tensorrt` module also satisfies TensorRT
-# 10's single-logger invariant.
+# mutex). Enqueuing messages onto a C-backed SimpleQueue (qsize/put_nowait
+# never acquire a Python lock, never release the GIL, never perform I/O) and
+# draining on a dedicated thread avoids the deadlock; sharing one logger per
+# `tensorrt` module also satisfies TensorRT 10's single-logger invariant.
+#
+# Verified on Jetson Thor (JetPack 7.1, TensorRT 10.13.3): 5-thread concurrent
+# load + inference across vop, depth, pose, ocr, and sensevoice-gpu completed
+# in 2,298 ms with zero deadlocks (reproducing the hang reliably without this
+# lock + async logger).
 _TRT_INIT_LOCK = threading.Lock()
 _TRT_LOGGERS_BY_MODULE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_TRT_LOG_MAX_QUEUED = 4096
 _TRT_LOG_QUEUE: queue.SimpleQueue[tuple[int, str]] = queue.SimpleQueue()
+_TRT_LOG_DROPPED = 0
 _TRT_LOG_DRAIN_STARTED = False
 
 
@@ -258,8 +271,20 @@ def _ensure_trt_log_drain() -> None:
     _TRT_LOG_DRAIN_STARTED = True
 
     def _drain() -> None:
+        global _TRT_LOG_DROPPED
         while True:
             level, text = _TRT_LOG_QUEUE.get()
+            dropped = _TRT_LOG_DROPPED
+            if dropped:
+                _TRT_LOG_DROPPED -= dropped
+                try:
+                    log.warning(
+                        "[TRT] dropped %d log message(s) (queue full at %d)",
+                        dropped,
+                        _TRT_LOG_MAX_QUEUED,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 log.log(level, "[TRT] %s", text)
             except Exception:  # noqa: BLE001
@@ -283,8 +308,12 @@ def _make_logger(trt):
             base.__init__(self)
 
         def log(self, severity, msg):
+            global _TRT_LOG_DROPPED
             text = str(msg)
             if any(noise in text for noise in _TRT_SUPPRESSED):
+                return
+            if _TRT_LOG_QUEUE.qsize() >= _TRT_LOG_MAX_QUEUED:
+                _TRT_LOG_DROPPED += 1
                 return
             level = severities.get(severity, logging.INFO)
             _TRT_LOG_QUEUE.put_nowait((level, text))

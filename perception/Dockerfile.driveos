@@ -48,7 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
 # what they import comes from apt above. Same set #463 verified on the ADU.
-COPY perception/deploy/driveos/requirements.lock perception/deploy/driveos/share_onnxruntime.py /tmp/
+COPY perception/deploy/driveos/requirements.lock perception/deploy/share_onnxruntime.py /tmp/
 RUN pip3 install --require-hashes --no-deps --no-build-isolation \
         -r /tmp/requirements.lock && \
     # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
@@ -97,7 +97,7 @@ COPY perception/plugins/    /work/plugins/
 COPY perception/utils/      /work/utils/
 COPY perception/config.yaml /work/config.base.yaml
 COPY perception/deploy/driveos/config.yaml /tmp/config.driveos.yaml
-COPY perception/deploy/driveos/merge_config.py /tmp/merge_config.py
+COPY perception/deploy/merge_config.py /tmp/merge_config.py
 RUN python3 /tmp/merge_config.py /work/config.base.yaml /tmp/config.driveos.yaml /work/config.yaml && \
     rm /tmp/config.driveos.yaml /tmp/merge_config.py
 # Thai frontend self_check(): fails the build if the pinned pythainlp/khanaa/wunsen

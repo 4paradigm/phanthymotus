@@ -73,9 +73,6 @@ elif [ "${JP_VERSION}" = "7.1" ]; then
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
     LINE="JetPack ${JP_VERSION}"
     BUILD_ARGS+=("BASE_IMAGE=${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:${JP71_BASE_TAG}}")
-    if [ -n "${ALLOW_CPU_ORT:-}" ]; then
-        BUILD_ARGS+=("ALLOW_CPU_ORT=${ALLOW_CPU_ORT}")
-    fi
 else
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"

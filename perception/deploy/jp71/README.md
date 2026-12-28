@@ -43,8 +43,9 @@ without host library or ROS bind mounts:
 # 1) On any JetPack 7.1 (L4T R38.x) host (read-only)
 ./deploy/prepare_jp71_base.sh capture --out /tmp/jp71-runtime.tar.gz
 
-# Archive /tmp/jp71-runtime.tar.gz on team COS beside the base image so future
-# rebuilds do not require a live robot.
+# REQUIRED: archive /tmp/jp71-runtime.tar.gz on team COS at
+# public/jetson-base/jp71/jp71-runtime.tar.gz so future rebuilds are
+# reproducible without access to a live robot.
 
 # 2) On a build host with deploy/.env (native arm64 or x86_64 via qemu)
 ./deploy/prepare_jp71_base.sh build --runtime /tmp/jp71-runtime.tar.gz --mirror tuna
@@ -79,10 +80,6 @@ Recommended team COS paths (matching `jp511`, `jp61` and `dos70` conventions):
 - `public/sherpa-onnx/jp71/sherpa_onnx-1.13.6+cuda-cp312-cp312-linux_aarch64.whl`
 - `public/whisper-turbo/jp71-v1.8.3-<YYYYMMDD>/jp71/{bin,lib}/...` (optional)
 
-> **Early bring-up note:** before the CUDA wheels are uploaded to COS, you can build a
-> temporary CPU-ORT perception image with `ALLOW_CPU_ORT=1 ./deploy/build_perception.sh --jp-version 7.1 --mirror tuna`
-> to validate TensorRT vision, ROS 2 Jazzy and all non-CUDA-ORT cards immediately.
-
 ## Step 3: Build Perception & ActuCore Images
 
 ```bash
@@ -98,16 +95,16 @@ JetPack 7.1 Thor host (bind-mounting the host's `libnvinfer_builder_resource.so.
 upload to COS, re-download to verify SHA256, and add `"jp71"` rows in
 `perception/utils/model_downloader.py`:
 
-| Bundle | Source ONNX | Tool command |
+| Bundle | Source ONNX | Tool command (`perception/tools/`) |
 |---|---|---|
-| VOP (`yoloe-26s-seg`) | `export_onnx.py <perception> yoloe-26s-seg.pt` | `build_engine.py in.onnx vocab.json yoloe-26s-seg.engine` |
+| VOP (`yoloe-26s-seg`) | `export_onnx.py yoloe-26s-seg.pt` | `build_engine.py in.onnx vocab.json yoloe-26s-seg.engine` |
 | VOP (`ovdeim-m-768`) | `ovdeim-m-768-vop220-fp16safe-opset16.onnx` | `build_engine.py in.onnx ovdeim-m-768-vop220.engine` |
 | Depth (`yolo26n-depth`) | `yolo26n-depth.onnx` (640×640, batch 1, opset 17) | `build_engine.py in.onnx yolo26n-depth.engine` |
 | Pose (`yolo26s-pose`) | `yolo26s-pose.onnx` (640×640, batch 1, opset 17) | `build_engine.py in.onnx yolo26s-pose.engine` |
-| Hand (`rtmpose-m-hand5`) | `HAND_ONNX` (`rtmpose-m-hand5-256.onnx`) | `build_engine.py in.onnx rtmpose-m-hand5.engine` |
-| Action (`stgcnpp-ntu60-2d`) | `tools/stgcn_export.py` from `ACTION_CHECKPOINT` | `build_engine.py in.onnx stgcnpp-ntu60-2d.engine --opt-level 3` |
+| Hand (`rtmpose-m-hand5`) | `HAND_ONNX` (`rtmpose-m-hand5-256.onnx`) | `build_engine.py in.onnx rtmpose-m-hand5.engine --profile 1x3x256x256:1x3x256x256:4x3x256x256` |
+| Action (`stgcnpp-ntu60-2d`) | `stgcn_export.py` from `ACTION_CHECKPOINT` | `build_engine.py in.onnx stgcnpp-ntu60-2d.engine --opt-level 3` |
 | OCR (`ppocrv6-small`) | `det`/`rec`/`cls` ONNX (`prepare_ocr_classifier.py` on `cls`) | `build_engine.py in.onnx {det,rec,cls}.engine --ocr-profile {det,rec,cls}` |
-| VITS2 (`vits2-zh-en`) | VITS2 v6 fp32 ONNX + frontend archive | `build_vits2_models.py build ONNX FRONTEND OUT` then `verify OUT` |
+| VITS2 (`vits2-zh-en`) | VITS2 v6 fp32 ONNX + frontend archive | `build_vits2_models.py build --family jp71 ONNX FRONTEND OUT` then `verify OUT` |
 
 > `phanthyvoice-multi`, `phanthyvoice-zh-en` and `DepthART` already have verified `"jp71"`
 > ONNX rows in `perception/utils/model_downloader.py` and need no TensorRT compilation.
@@ -119,7 +116,16 @@ BUILDER_RES="$(ls /usr/lib/aarch64-linux-gnu/libnvinfer_builder_resource.so.10* 
 docker run --rm --runtime nvidia --cap-add SYS_NICE \
   -v "${BUILDER_RES}:${BUILDER_RES}:ro" \
   -v "$PWD:/work/build" <perception-jp71-image> \
-  python3 /work/build/perception/deploy/jp71/tools/build_engine.py ...
+  python3 /work/build/perception/tools/build_engine.py ...
+```
+
+To run the in-container smoke test:
+
+```bash
+docker run --rm --runtime nvidia --cap-add SYS_NICE --network host \
+  -e ROS_DOMAIN_ID=143 -e AGENT_CORE_URL=https://127.0.0.1:9 \
+  -v /opt/embodied/models:/models -v "$PWD/perception/tools/smoke.py:/tmp/smoke.py:ro" \
+  <perception-jp71-image> python3 /tmp/smoke.py --family jp71
 ```
 
 Upload under `public/vision/<model>/tensorrt-jp71-trt<ver>-thor-<size>/` (and

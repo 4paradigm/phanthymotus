@@ -27,7 +27,7 @@ def service():
 
 @pytest.fixture(scope="module")
 def config():
-    spec = importlib.util.spec_from_file_location("merge_config", DRIVEOS / "merge_config.py")
+    spec = importlib.util.spec_from_file_location("merge_config", PERCEPTION / "deploy" / "merge_config.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.merge(yaml.safe_load((PERCEPTION / "config.yaml").read_text()),

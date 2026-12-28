@@ -1,16 +1,16 @@
-"""In-container smoke test for the JetPack 7.1 perception image.
+"""In-container smoke test for Thor / Jazzy perception images (jp71 / dos70).
 
 Starts the real PerceptionBundle from the image's merged config, checks every
-enabled card registered, asserts tensorrt_family() resolves to `jp71`, runs one
-inference through each TensorRT model (unless --skip-trt is passed during early
-bring-up before jp71 TRT bundles are published to COS), and ends with a TTS
-synthesis. No robot I/O: run with an unused ROS_DOMAIN_ID and an unreachable
-AGENT_CORE_URL.
+enabled card registered, asserts tensorrt_family() matches the expected family
+(`jp71` or `dos70`), runs one inference through each TensorRT model (unless
+--skip-trt is passed during early bring-up before TRT bundles are published to
+COS), and ends with a TTS synthesis. No robot I/O: run with an unused
+ROS_DOMAIN_ID and an unreachable AGENT_CORE_URL.
 
     docker run --rm --runtime nvidia --cap-add SYS_NICE --network host \
       -e ROS_DOMAIN_ID=143 -e AGENT_CORE_URL=https://127.0.0.1:9 \
-      -v /opt/embodied/models:/models -v $PWD/smoke.py:/tmp/smoke.py:ro \
-      <perception-jp71-image> python3 /tmp/smoke.py [--skip-trt]
+      -v /opt/embodied/models:/models -v $PWD/perception/tools/smoke.py:/tmp/smoke.py:ro \
+      <perception-image> python3 /tmp/smoke.py --family jp71
 
 Exits non-zero on the first failure.
 """
@@ -41,26 +41,43 @@ from utils.model_downloader import (  # noqa: E402
     ensure_pose_model,
     ensure_verified_bundle,
 )
+from utils.model_progress import fetch_status  # noqa: E402
 from utils.tensorrt_runtime import tensorrt_family, tensorrt_version  # noqa: E402
+
+SUPPORTED_FAMILIES = ("jp71", "dos70")
 
 
 def step(name):
     print(f"--- {name}", flush=True)
 
 
+def _cli_progress(label: str):
+    progress_cb, _ = fetch_status(lambda text: print(f"  {text}", flush=True), label)
+    return progress_cb
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--family",
+        choices=SUPPORTED_FAMILIES,
+        default=None,
+        help="Assert tensorrt_family() resolves to this family (default: accept any of jp71, dos70)",
+    )
+    parser.add_argument(
         "--skip-trt",
         action="store_true",
-        help="Skip TensorRT engine checks (useful before jp71 TRT bundles are uploaded to COS)",
+        help="Skip TensorRT engine checks (useful before TRT bundles are uploaded to COS)",
     )
     args = parser.parse_args()
 
     cfg = yaml.safe_load(open(os.environ.get("CONFIG_PATH", "/work/config.yaml")))
     family = tensorrt_family()
     print("TENSORRT", tensorrt_version(), "family", family, flush=True)
-    assert family == "jp71", family
+    if args.family is not None:
+        assert family == args.family, f"expected family {args.family!r}, got {family!r}"
+    else:
+        assert family in SUPPORTED_FAMILIES, f"unexpected family {family!r}"
 
     rclpy.init()
     executor = MultiThreadedExecutor()
@@ -86,6 +103,7 @@ def main():
                 "/models/vop/yoloe-26s-seg",
                 entry["base_url"],
                 entry["files"],
+                progress_cb=_cli_progress("vop/yoloe-26s-seg"),
             )
             session = VisionEngineSession(paths["yoloe-26s-seg.engine"])
             try:
@@ -108,7 +126,9 @@ def main():
                 ("pose", ensure_pose_model, decode_poses),
             ]:
                 step(kind)
-                engine = next(iter(ensure(f"/models/{kind}").values()))
+                engine = next(
+                    iter(ensure(f"/models/{kind}", progress_cb=_cli_progress(kind)).values())
+                )
                 session = VisionEngineSession(engine)
                 try:
                     t = time.monotonic()

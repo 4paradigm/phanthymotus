@@ -28,7 +28,7 @@ def service():
 
 @pytest.fixture(scope="module")
 def config():
-    spec = importlib.util.spec_from_file_location("merge_config_jp71", JP71 / "merge_config.py")
+    spec = importlib.util.spec_from_file_location("merge_config_jp71", PERCEPTION / "deploy" / "merge_config.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.merge(
@@ -150,3 +150,22 @@ def test_jp71_tensorrt_and_whisper_bundles_are_complete():
     }
     for pin in wt.JP71_RUNTIME.values():
         assert pin["size"] > 0 and len(pin["sha256"]) == 64
+
+
+def test_shared_thor_tooling_is_consolidated_without_per_line_duplicates():
+    """Shared compile/smoke/build helpers live once in perception/tools/ and
+    perception/deploy/, never duplicated across driveos/ and jp71/."""
+    for name in (
+        "build_engine.py",
+        "build_vits2_models.py",
+        "export_onnx.py",
+        "prepare_ocr_classifier.py",
+        "smoke.py",
+    ):
+        assert (PERCEPTION / "tools" / name).is_file(), name
+    for name in ("merge_config.py", "share_onnxruntime.py"):
+        assert (PERCEPTION / "deploy" / name).is_file(), name
+    for line_dir in (JP71, PERCEPTION / "deploy" / "driveos"):
+        assert not (line_dir / "tools").exists(), line_dir
+        assert not (line_dir / "merge_config.py").exists(), line_dir
+        assert not (line_dir / "share_onnxruntime.py").exists(), line_dir

@@ -294,10 +294,12 @@ def test_context_pressure_threshold():
 # ── 没装 ModelHub 时怎么提示 ──────────────────────────────────────────────────
 
 @pytest.mark.parametrize('catalog, expected', [
-    ({'data': {'modelhub': [{'id': 'modelhub'}]}, 'facets': {'acc_arch': 'jetson-jp7'}},
-     {'available': True, 'acc_arch': 'jetson-jp7'}),
-    ({'data': {'modelhub': []}, 'facets': {'acc_arch': 'jetson-jp7'}},
-     {'available': False, 'acc_arch': 'jetson-jp7', 'reason': 'not_published'}),
+    ({'data': {'modelhub': [{'id': 'modelhub'}]}, 'facets': {'acc_arch': 'jetson-jp7.1'}},
+     {'available': True, 'acc_arch': 'jetson-jp7.1'}),
+    ({'data': {'modelhub': []}, 'facets': {'acc_arch': 'jetson-jp7.1'}},
+     {'available': False, 'acc_arch': 'jetson-jp7.1', 'reason': 'not_published'}),
+    ({'data': {'modelhub': []}, 'facets': {'acc_arch': 'jetson-jp7.2'}},
+     {'available': False, 'acc_arch': 'jetson-jp7.2', 'reason': 'not_published'}),
     ({'data': {'modelhub': []}, 'facets': {'acc_arch': 'jetson-jp6'}},
      {'available': False, 'acc_arch': 'jetson-jp6', 'reason': 'unsupported'}),
 ])
