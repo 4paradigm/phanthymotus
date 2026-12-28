@@ -2020,3 +2020,39 @@ def test_place_controller_unified_mppi_threads_offset_doorway_and_pivots_on_larg
         clear_live=lambda t: True, clear_static=lambda t, o: True,
     )
     assert out_blk.values[0] == 0.0 and out_blk.values[5] > 0.0
+
+
+def test_open_turn_sign_scales_probe_offsets_for_wide_agv_chassis():
+    """A wide AGV (half_width=0.55 m) must probe outside its own body width rather
+    than sampling fixed 0.35 m indoor offsets."""
+    from plugins.navi.local_esdf import LocalEsdf
+
+    esdf = LocalEsdf()
+    # Wall blocking right flank at y=-0.70 m; left flank is completely open.
+    right_wall = np.column_stack([np.linspace(0.0, 0.9, 20), np.full(20, -0.70)])
+    esdf.update(right_wall, now_s=1.0)
+    assert esdf.open_turn_sign(radius_m=0.55, safety_margin_m=0.08) == 1.0
+
+
+def test_place_navigation_binds_lidar_only_wheeled_robot_without_depth_camera(place_card):
+    """A wheeled robot with only a verified 2D/3D LiDAR (no depth camera) can
+    bind and start place navigation with data/navigation-map + sensor/pointcloud."""
+    s = place_card
+    node = s.card._node
+    bound, err = s.card._bind_inputs(
+        node,
+        ["/pointcloud_slam/navigation_map", "/base/laser_scan/points"],
+        input_bindings={
+            "/pointcloud_slam/navigation_map": "data/navigation-map",
+            "/base/laser_scan/points": "sensor/pointcloud",
+        },
+        scan_info={"/base/laser_scan/points": {
+            "schema": "motus.scan/1",
+            "frame_id": "base_link",
+            "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "measured"},
+        }},
+    )
+    assert err == ""
+    assert bound["navigation_map"] == "/pointcloud_slam/navigation_map"
+    assert bound["lidar"] == "/base/laser_scan/points"
+    assert bound["depth_map"] == ""

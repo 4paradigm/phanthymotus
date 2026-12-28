@@ -205,6 +205,7 @@ class NaviPlugin:
         # queue behind the start it is meant to cancel. Same rule as every
         # other plugin here that holds per-instance state.
         self._lock = threading.RLock()
+        self._bound_inputs: dict = {}
         self._descriptor: dict = {}
         self._head_descriptor: dict = {}
         self._node = None
@@ -705,6 +706,8 @@ class NaviPlugin:
                 self._node, inputs, args.get("camera_info"),
                 args.get("input_bindings"), args.get("scan_info"),
             )
+            if not problem:
+                self._bound_inputs = dict(binding)
         except Exception as error:                            # noqa: BLE001
             self._unwind()
             return self._error(f"启动失败：{error}")
@@ -2293,9 +2296,10 @@ class NaviPlugin:
             or (not self._descriptor and bool(self._head_descriptor))
         )
         missing = []
-        if not bound["objects"] and not (bound["navigation_map"] and bound["depth_map"]):
-            missing.append("vop 的检测结果，或地点导航所需的地图与完整深度图")
-        if not rotation_only and not bound["depth_map"] and not bound["depth_summary"]:
+        has_place_obs = bool(bound["navigation_map"] and (bound["depth_map"] or bound["lidar"]))
+        if not bound["objects"] and not has_place_obs:
+            missing.append("vop 的检测结果，或地点导航所需的地图与深度图/激光雷达")
+        if not rotation_only and not bound["depth_map"] and not bound["depth_summary"] and not has_place_obs:
             missing.append("深度（深度图或深度摘要，至少一路）")
         if missing:
             return bound, ("导航需要的观测没有连上：" + "、".join(missing)
@@ -3061,12 +3065,18 @@ class NaviPlugin:
                         )
                     depth["lidar_verified_mount"] = bool(
                         self._lidar_meta.get("verified_mount"))
+                    lidar_only_robot = (
+                        bool(self._bound_inputs.get("lidar"))
+                        and not self._bound_inputs.get("depth_map")
+                        and not self._bound_inputs.get("depth_summary")
+                    )
                     if (depth.get("map") is None and not depth.get("bands")
                             and fresh_verified_lidar
-                            and self._depth_ms > 0
-                            and 0 <= now - self._depth_ms <= lidar_only_bridge_age):
+                            and (lidar_only_robot
+                                 or (self._depth_ms > 0
+                                     and 0 <= now - self._depth_ms <= lidar_only_bridge_age))):
                         depth["depth_stale_lidar_guard"] = True
-                        depth["age_ms"] = now - self._depth_ms
+                        depth["age_ms"] = 0 if lidar_only_robot else (now - self._depth_ms)
                 return objects, depth, odom
         return None, None, None
 

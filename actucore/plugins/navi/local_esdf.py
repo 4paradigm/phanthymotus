@@ -155,8 +155,12 @@ class LocalEsdf:
     def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08, *,
                        prev_sign: int = 0, goal_yaw_rad: float | None = None) -> float | None:
         """Return +1.0 (left) or -1.0 (right) for the clearer side when front is blocked."""
-        left_pts = [(x, y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
-        right_pts = [(x, -y) for x in (0.15, 0.30, 0.45) for y in (0.35, 0.50, 0.65)]
+        r = max(0.15, float(radius_m))
+        y0 = max(0.35, r + 0.07)
+        xs = (0.15, 0.30, max(0.45, r + 0.15))
+        ys = (y0, y0 + 0.15, y0 + 0.30)
+        left_pts = [(x, y) for x in xs for y in ys]
+        right_pts = [(x, -y) for x in xs for y in ys]
         left_clr = float(np.mean(self._sample_points(left_pts)))
         right_clr = float(np.mean(self._sample_points(right_pts)))
         min_req = float(radius_m) + float(safety_margin_m)

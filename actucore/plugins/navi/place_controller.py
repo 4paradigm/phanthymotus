@@ -113,10 +113,12 @@ def refine_place_decision(
         decision.values = stop
     else:
         margin = max(0.08, config.clearance_margin_m)
+        corridor_lookahead = max(1.05, 2.0 * config.half_width_m + config.obstacle_stop_m)
+        close_goal_m = max(0.45, config.place_arrival_tolerance_m + 0.25)
         has_pts = decision.place_body_points is not None and len(decision.place_body_points) > 0
         if (live_near_pts is not None and len(live_near_pts) > 0
                 and route.local_esdf.corridor_obstacle_near(
-                    config.half_width_m, lookahead_m=1.05, margin_m=margin)):
+                    config.half_width_m, lookahead_m=corridor_lookahead, margin_m=margin)):
             route.mppi_hold_s = 0.4
         else:
             route.mppi_hold_s = max(0.0, route.mppi_hold_s - max(0.0, dt))
@@ -125,14 +127,14 @@ def refine_place_decision(
             decision.status == policy_mod.AVOIDING
             and state.reactive.front_blocked
             and not any(decision.values)
-            and distance > 0.45
+            and distance > close_goal_m
             and has_pts
         )
         forward_near_obs = (
             decision.status == policy_mod.APPROACHING
             and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
             and not state.reactive.front_blocked
-            and distance > 0.45 and abs(yaw_err) <= math.radians(75)
+            and distance > close_goal_m and abs(yaw_err) <= math.radians(75)
             and has_pts
             and route.mppi_hold_s > 0.0
         )
