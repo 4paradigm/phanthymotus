@@ -521,10 +521,9 @@ def test_trajectory_uses_real_joint_obs_stamp_and_partial_stop_motion():
 def test_restart_config_validation_and_movej_torso_tilt_guard():
     plugin = _make_loaded_plugin(REVOLUTE_TORSO_URDF, REVOLUTE_DESC)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": REVOLUTE_DESC})
-    # Restart-scoped configSchema keys validate inputs, report restart_required while running,
-    # and do NOT mutate active CollisionChecker until next start/load_model.
-    r_sc = plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})
-    assert r_sc["ok"] is True and r_sc["restart_required"] is True
+    # self_collision_check is always deploy-YAML-only (rejected via config);
+    # restart-scoped collision_margin_m & urdf_topic validate inputs and report restart_required.
+    assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
     r_cm = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})
     assert r_cm["ok"] is True and r_cm["restart_required"] is True
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.08})["ok"] is False
@@ -592,8 +591,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     cfg_props = build_tool_schema()["configSchema"]["properties"]
     assert "following_error_rad" not in cfg_props and "following_error_m" not in cfg_props
     sample_vals = {
-        "workspace_bounds_m": {"x": [-0.5, 0.8], "y": [-0.6, 0.6], "z": [0.0, 1.8]},
-        "self_collision_check": True,
+        "workspace_bounds_m": "{[-0.5,0.8];[-0.6,0.6];[0,1.8]}",
         "collision_margin_m": 0.02,
         "urdf_topic": "/robot_description",
     }
@@ -1550,9 +1548,10 @@ def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
     assert info["workspace_bounds_m"]["x"] == [-0.5, 0.75]
     assert info["workspace_bounds_m"]["y"] == [-0.45, 0.45]
     assert info["workspace_bounds_m"]["z"] == [0.0, 1.55]
-    # Hot-updating single-field workspace_bounds_m validates min < max and updates CollisionChecker live
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [0.9, 0.5]}})["ok"] is False
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.5, 0.75], "y": [-0.45, 0.45], "z": [0.0, 1.55]}})["ok"] is True
+    # Hot-updating single-field workspace_bounds_m validates '{[x1,x2];[y1,y2];[z1,z2]}' and updates CollisionChecker live
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": "{[0.9,0.5];[null,null];[null,null]}"})["ok"] is False
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": "{[-0.5,0.75];[,];[0.0,1.55]}"})["ok"] is True
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": "{[-0.5,0.75];[-0.45,0.45];[0.0,1.55]}"})["ok"] is True
     fk0 = p_wb._tree.forward_kinematics(np.zeros(p_wb._tree.dof))
     safe0, _, _ = p_wb._collision.evaluate(fk0)
     assert safe0 is True

@@ -31,9 +31,10 @@ from .stream import (
 
 log = logging.getLogger(__name__)
 
-_RESTART_CONFIG_KEYS = frozenset(("self_collision_check", "collision_margin_m", "urdf_topic"))
+_RESTART_CONFIG_KEYS = frozenset(("collision_margin_m", "urdf_topic"))
 _HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m", "workspace_bounds_m"))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
+# self_collision_check is deploy-YAML-only and always remains enabled at runtime.
 
 # Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
 # 1.5 * 333.0 ms = 500 ms local staleness window, matching navi's 500 ms default.
@@ -49,17 +50,52 @@ def _is_abs_topic(topic: Any) -> bool:
     return isinstance(topic, str) and topic.startswith("/") and len(topic) > 1
 
 
+def _parse_workspace_bounds_str(text: str) -> dict[str, list[float | None]]:
+    """Parse compact '{[x1,x2];[y1,y2];[z1,z2]}' or JSON dict string."""
+    s = text.strip()
+    if not s:
+        return {"x": [None, None], "y": [None, None], "z": [None, None]}
+    if s.startswith("{") and s.endswith("}") and ";" in s:
+        inner = s[1:-1].strip()
+        segs = [seg.strip() for seg in inner.split(";")]
+        if len(segs) != 3:
+            raise ValueError(
+                "workspace_bounds_m must have 3 axis pairs: {[x_min,x_max];[y_min,y_max];[z_min,z_max]}"
+            )
+        parsed: dict[str, list[float | None]] = {}
+        for axis, seg in zip(("x", "y", "z"), segs):
+            if not (seg.startswith("[") and seg.endswith("]")):
+                raise ValueError(f"workspace_bounds_m {axis} segment must be [min,max], got {seg!r}")
+            parts = [p.strip() for p in seg[1:-1].split(",")]
+            if len(parts) != 2:
+                raise ValueError(f"workspace_bounds_m {axis} segment must have 2 bounds [min,max], got {seg!r}")
+            pair: list[float | None] = []
+            for tok in parts:
+                if not tok or tok.lower() in ("null", "none"):
+                    pair.append(None)
+                else:
+                    pair.append(float(tok))
+            parsed[axis] = pair
+        return parsed
+    obj = json.loads(s)
+    if not isinstance(obj, dict):
+        raise ValueError("workspace_bounds_m must be {[x1,x2];[y1,y2];[z1,z2]} or a JSON object")
+    return obj
+
+
 def _parse_workspace_bounds(cfg: dict) -> dict[str, tuple[float | None, float | None]]:
-    """Parse deploy-YAML workspace_bounds_m ({x/y/z: [min, max]}) and legacy workspace_z_min_m."""
+    """Parse workspace_bounds_m (dict or '{[x1,x2];[y1,y2];[z1,z2]}' string) and legacy workspace_z_min_m."""
     out: dict[str, tuple[float | None, float | None]] = {
         "x": (None, None),
         "y": (None, None),
         "z": (None, None),
     }
     raw = cfg.get("workspace_bounds_m")
+    if isinstance(raw, str):
+        raw = _parse_workspace_bounds_str(raw)
     if raw is not None:
         if not isinstance(raw, dict):
-            raise ValueError("workspace_bounds_m must be a mapping with optional x/y/z [min, max] pairs")
+            raise ValueError("workspace_bounds_m must be a mapping or '{[x1,x2];[y1,y2];[z1,z2]}' string")
         unknown = set(raw.keys()) - {"x", "y", "z"}
         if unknown:
             raise ValueError(f"workspace_bounds_m has unknown axis keys: {sorted(unknown)}")
@@ -191,7 +227,6 @@ class SpatialActionSequencePlugin:
                 frame_enum=self._frames.list_names(),
                 resources=resources,
                 cmd_topic=self._cmd_topic,
-                self_collision_check=self._self_collision_check,
                 collision_margin_m=self._collision_margin_m,
                 urdf_topic=self._urdf_topic_override,
                 workspace_bounds_m=self._workspace_bounds_m,
@@ -549,16 +584,9 @@ class SpatialActionSequencePlugin:
                 if raw_wb is None or raw_wb == "":
                     new_wb = {"x": [None, None], "y": [None, None], "z": [None, None]}
                 else:
-                    if isinstance(raw_wb, str):
-                        raw_wb = json.loads(raw_wb)
                     parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": raw_wb})
                     new_wb = {k: [v[0], v[1]] for k, v in parsed_wb.items()}
                 wb_updated = True
-            if "self_collision_check" in args:
-                raw_sc = args["self_collision_check"]
-                if not isinstance(raw_sc, bool):
-                    return {"ok": False, "error": "self_collision_check must be a boolean"}
-                parsed_restart["self_collision_check"] = raw_sc
             if "collision_margin_m" in args:
                 raw_cm = args["collision_margin_m"]
                 if isinstance(raw_cm, bool):

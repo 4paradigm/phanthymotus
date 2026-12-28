@@ -10,13 +10,30 @@ DEFAULT_FOLLOWING_ERROR_RAD = 0.26
 DEFAULT_FOLLOWING_ERROR_M = 0.05
 
 
+def _format_workspace_bounds(
+    workspace_bounds_m: dict[str, tuple[float | None, float | None]] | None,
+) -> str:
+    if not workspace_bounds_m:
+        return ""
+    if all(v[0] is None and v[1] is None for v in workspace_bounds_m.values()):
+        return ""
+
+    def _fmt(v: float | None) -> str:
+        return "null" if v is None else f"{v:g}"
+
+    parts = []
+    for axis in ("x", "y", "z"):
+        lo, hi = workspace_bounds_m.get(axis, (None, None))
+        parts.append(f"[{_fmt(lo)},{_fmt(hi)}]")
+    return "{" + ";".join(parts) + "}"
+
+
 def build_tool_schema(
     *,
     part_enum: Iterable[str] = ("all",),
     frame_enum: Iterable[str] = ("base", "relative"),
     resources: Iterable[str] = (),
     cmd_topic: str = "/actucore/spatial_action_sequence/cmd",
-    self_collision_check: bool = True,
     collision_margin_m: float = 0.02,
     urdf_topic: str = "",
     workspace_bounds_m: dict[str, tuple[float | None, float | None]] | None = None,
@@ -24,10 +41,7 @@ def build_tool_schema(
     parts = list(dict.fromkeys(["all", *[str(p) for p in part_enum if p]]))
     frames = list(dict.fromkeys(["base", "relative", *[str(f) for f in frame_enum if f]]))
     x_resources = list(dict.fromkeys([str(r) for r in resources if r]))
-    wb = workspace_bounds_m or {}
-    x_lo, x_hi = wb.get("x", (None, None))
-    y_lo, y_hi = wb.get("y", (None, None))
-    z_lo, z_hi = wb.get("z", (None, None))
+    wb_default = _format_workspace_bounds(workspace_bounds_m)
 
     return {
         "name": "action_sequence",
@@ -59,16 +73,10 @@ def build_tool_schema(
             "type": "object",
             "properties": {
                 "workspace_bounds_m": {
-                    "type": "object",
-                    "default": {"x": [x_lo, x_hi], "y": [y_lo, y_hi], "z": [z_lo, z_hi]},
+                    "type": "string",
+                    "default": wb_default,
                     "scope": "instance",
-                    "description": "三维安全空间范围（base_link 坐标系，米；格式 {\"x\":[min,max],\"y\":[min,max],\"z\":[min,max]}，null 表示不限，z[0] 留空回退驱动 floor_z_m，热更新）",
-                },
-                "self_collision_check": {
-                    "type": "boolean",
-                    "default": self_collision_check,
-                    "scope": "instance",
-                    "description": "URDF 自碰撞预检与避让开关（仅重启生效）",
+                    "description": "三维安全空间（base_link 坐标系，米；格式 {[x_min,x_max];[y_min,y_max];[z_min,z_max]}，如 {[-0.5,0.8];[-0.6,0.6];[0,1.8]}，不限填 null 或留空，z_min 留空回退驱动 floor_z_m，热更新）",
                 },
                 "collision_margin_m": {
                     "type": "number",
@@ -166,7 +174,7 @@ def build_tool_schema(
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact。",
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/look_at/aperture/loop；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/look_at/aperture，如 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；每步支持 frame/speed/stop_on_contact，精细直线操作（如端水、插拔）可在 move 步骤显式传 \"motion\":\"linear\"。",
                 },
                 "stop_motion": {
                     "params": ["part"],
