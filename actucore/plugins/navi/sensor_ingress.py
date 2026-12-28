@@ -59,7 +59,6 @@ class SensorIngressMixin:
         ("/depth", "depth_map"),
 
         ("/pointcloud_slam/navigation_map", "navigation_map"),
-        ("/pointcloud_slam/map_pose", "map_pose"),
         ("/objects", "objects"),
         ("/state/odom", "odom"),
         ("/state/laser_scan/points", "lidar"),
@@ -119,13 +118,13 @@ class SensorIngressMixin:
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
         """
         bound = {"objects": "", "depth_map": "", "depth_summary": "", "odom": "",
-                 "image": "", "navigation_map": "", "map_pose": "", "lidar": ""}
+                 "image": "", "navigation_map": "", "lidar": ""}
         unknown = []
 
         for topic in topics:
             fmt = (self._declared_format(input_bindings, topic)
                    or self._declared_format(declarations, topic))
-            role = {"data/navigation-map": "navigation_map", "state/map-pose": "map_pose",
+            role = {"data/navigation-map": "navigation_map",
                     "image/depth-zlib": "depth_map"}.get(fmt) or self._role_of(topic)
             if not role:
                 # Older canvases only send topic names. VOP's /objects
@@ -294,18 +293,15 @@ class SensorIngressMixin:
                     lambda message, r=role: self._on_string(r, message, node=node), qos,
                     **_cb_kwargs(obs_group),
                 )
-        for role in ("map_pose", "navigation_map"):
-            if bound[role]:
-                from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        if bound["navigation_map"]:
+            from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
-                durability = (DurabilityPolicy.TRANSIENT_LOCAL if role == "navigation_map"
-                              else DurabilityPolicy.VOLATILE)
-                depth = 8 if role == "navigation_map" else 1
-                profile = QoSProfile(depth=depth, reliability=ReliabilityPolicy.RELIABLE,
-                                     durability=durability, history=HistoryPolicy.KEEP_LAST)
-                node.create_subscription(String, bound[role],
-                                         lambda msg, r=role: self._on_map_input(r, msg, node), profile,
-                                         **_cb_kwargs(obs_group))
+            profile = QoSProfile(depth=8, reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                 history=HistoryPolicy.KEEP_LAST)
+            node.create_subscription(String, bound["navigation_map"],
+                                     lambda msg: self._on_map_input("navigation_map", msg, node),
+                                     profile, **_cb_kwargs(obs_group))
         if bound["lidar"]:
             lidar_topic = bound["lidar"]
             if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):

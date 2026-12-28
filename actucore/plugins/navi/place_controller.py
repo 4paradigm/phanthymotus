@@ -163,7 +163,11 @@ def refine_place_decision(
                 floor_vx=config.floor_vx,
                 floor_wz_moving=config.floor_wz_moving,
                 radius_m=config.half_width_m,
-                half_length_m=max(config.half_width_m, 0.5 * (config.reactive_rear_m or 0.0)),
+                half_length_m=(
+                    0.5 * config.reactive_rear_m
+                    if config.reactive_rear_m is not None
+                    else 1.5 * config.half_width_m
+                ),
                 safety_margin_m=margin,
                 prev_vx=float(published_twist[0]),
                 prev_wz=float(published_twist[2]),
@@ -543,8 +547,12 @@ class PlaceNavigationMixin:
             if depth is None or (depth.get("map") is None and not lidar_ready):
                 return self._error("地点导航需要新鲜的完整深度图")
             previous_state, paused = self._state, self._paused
-            half_length = (self._config.reactive_rear_m or 2. * self._config.half_width_m) / 2.
             half_width = self._config.half_width_m
+            half_length = (
+                self._config.reactive_rear_m / 2.
+                if self._config.reactive_rear_m is not None
+                else 1.5 * half_width
+            )
             rect_radius = math.hypot(half_length, half_width)
             turn_radius = self._config.turn_radius_m
             # Only use the rounded disk-only envelope when no explicit chassis
@@ -626,14 +634,13 @@ class PlaceNavigationMixin:
 
     def _map_pose_age_limits(self, *, monotonic_ages: bool = False):
         # Monotonic mode: pose_age <= 1500 ms ensures fresh live odometry propagation;
-        # match_age <= 60000 ms aligns with Perception's _MAX_MATCH_BRIDGE_S (60 s) so
-        # 180-deg U-turns and reverse-facing corridor segments bridge continuously on
-        # odometry until the next RTAB-Map loop/proximity match.
+        # match_age <= 15000 ms aligns with Perception's _MAX_MATCH_BRIDGE_S (15 s) so
+        # brief turns and scan-outage segments bridge on odometry without drifting unboundedly.
         # Wall-clock fallback: 5000 ms pose budget absorbs cross-container clock skew.
         obs_ms = int(self._config.max_obs_age_ms)
         if monotonic_ages:
-            return max(1500, obs_ms), max(60000, obs_ms)
-        return max(5000, obs_ms), max(60000, obs_ms)
+            return max(1500, obs_ms), max(15000, obs_ms)
+        return max(5000, obs_ms), max(15000, obs_ms)
 
     def _localized_xyyaw(self, snapshot, now_ms):
         pose = self._map_pose
@@ -680,7 +687,7 @@ class PlaceNavigationMixin:
             if node is not self._node:
                 return
             schema = data.get("schema") if isinstance(data, dict) else None
-            if schema == "motus.map_pose/1" or (schema is None and role == "map_pose"):
+            if schema == "motus.map_pose/1":
                 now_ms = int(time.time() * 1000)
                 stamp = data.get("stamp_ms") if data else None
                 identity = ("map_id", "revision", "segment_id", "frame_id")

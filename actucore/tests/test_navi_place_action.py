@@ -52,12 +52,14 @@ def place_card(monkeypatch, request):
     if profile == "slow":
         descriptor["rate"] = {"expected_hz": 1}
     if profile == "step_limits":
-        descriptor["footprint"] = {"half_width": .30, "source": "estimate"}
+        descriptor["footprint"] = {"half_width": .30, "half_length": .30, "source": "estimate"}
         descriptor["rate"]["watchdog_ms"] = 500
         descriptor["limits"].update(lower=[-.5, 0., 0., 0., 0., -1.],
                                     upper=[.5, 0., 0., 0., 0., 1.],
                                     max_delta_per_step=[.03, 1e-6, 1e-6, 1e-6, 1e-6, .1],
                                     zero_immediate=True)
+    if profile == "missing_half_length":
+        descriptor["footprint"] = {"half_width": .30, "source": "estimate"}
     reply = card.dispatch("navi", {"action": "start", "input_topics": topics,
                                   "input_bindings": {topics[1]: "data/navigation-map"},
                                   "control_interface": descriptor})
@@ -334,7 +336,7 @@ def test_expired_geometry_cannot_complete_action_at_goal(place_card):
     s.depth()
     action = s.start()["action_id"]
     s.card._tick()
-    s.now[0] += (max(60000, s.card._config.max_obs_age_ms) + 10) / 1000.
+    s.now[0] += (max(15000, s.card._config.max_obs_age_ms) + 10) / 1000.
     s.depth()
     s.pose(x=3., last_match_stamp_ms=1000000)
     s.card._tick()
@@ -828,8 +830,8 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     s.pose()
     assert s.start()["action_id"]
     if older == "geometry":
-        # The propagated body pose is current, its last scan approaches the 60000 ms match budget.
-        s.now[0] += 59.95
+        # The propagated body pose is current, its last scan approaches the 15000 ms match budget.
+        s.now[0] += 14.95
         s.pose(last_match_stamp_ms=1_000_000)
         s.depth()
     else:
@@ -840,7 +842,7 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     motion = s.packets[-1]
     assert any(motion["values"])
     if older == "geometry":
-        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 60000
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 15000
     else:
         assert motion["obs_stamp_ms"] == 1_000_000
         assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 475
@@ -1158,12 +1160,11 @@ def test_place_requires_explicit_navigation_map_wire(place_card):
     node = s.card._node
     bound, err = s.card._bind_inputs(
         node,
-        ["/cam/depth", "/pointcloud_slam/map_pose"],
+        ["/cam/depth", "/pointcloud_slam/unknown_pose"],
         input_bindings={"/cam/depth": "image/depth-zlib",
-                        "/pointcloud_slam/map_pose": "state/map-pose"},
+                        "/pointcloud_slam/unknown_pose": "state/map-pose"},
     )
     assert err != ""
-    assert bound["map_pose"] == "/pointcloud_slam/map_pose"
     assert bound["navigation_map"] == ""
 
 
@@ -1172,14 +1173,12 @@ def test_place_binds_explicit_namespaced_navigation_map_via_input_bindings(place
     node = s.card._node
     bound, err = s.card._bind_inputs(
         node,
-        ["/cam/depth", "/floor2/nav_grid", "/floor2/pose"],
+        ["/cam/depth", "/floor2/nav_grid"],
         input_bindings={"/cam/depth": "image/depth-zlib",
-                        "/floor2/nav_grid": "data/navigation-map",
-                        "/floor2/pose": "state/map-pose"},
+                        "/floor2/nav_grid": "data/navigation-map"},
     )
     assert err == ""
     assert bound["navigation_map"] == "/floor2/nav_grid"
-    assert bound["map_pose"] == "/floor2/pose"
 
 
 def test_place_escapes_occupied_start_cell_under_live_depth_then_hands_over(place_card):
@@ -1251,8 +1250,8 @@ def test_place_monotonic_age_accepts_clock_skew_and_head_ignores_place_tag_vop(p
     assert stats["matching_target"] == 0
 
 
-@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
-def test_place_missing_half_length_emits_degraded_warning_and_falls_back_to_half_width(place_card):
+@pytest.mark.parametrize("place_card", ["missing_half_length"], indirect=True)
+def test_place_missing_half_length_emits_degraded_warning_and_falls_back_conservatively(place_card):
     s = place_card
     s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
     s.depth(distance=2.5)
@@ -1260,11 +1259,11 @@ def test_place_missing_half_length_emits_degraded_warning_and_falls_back_to_half
     degraded = s.card._info().get("degraded") or []
     assert any("half_length" in msg for msg in degraded)
     assert s.start()["state"] == "running"
-    # Without declared half_length, NavigationMap falls back to half_length == half_width.
+    # Without declared half_length, NavigationMap falls back conservatively to 1.5 * half_width.
     assert s.card._cached_nav_map is not None
     grid = s.card._cached_nav_map[1]
     assert grid._rect is not None
-    assert grid._rect[0] * grid.resolution == pytest.approx(s.card._config.half_width_m)
+    assert grid._rect[0] * grid.resolution == pytest.approx(1.5 * s.card._config.half_width_m)
     assert grid._rect[1] * grid.resolution == pytest.approx(s.card._config.half_width_m)
 
 

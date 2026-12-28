@@ -1,4 +1,6 @@
 """Planar global scan localization in one immutable, body-referenced RTAB-Map segment."""
+from __future__ import annotations
+
 import math
 import sqlite3
 import subprocess
@@ -1560,17 +1562,15 @@ def _read_frame(stream, *, stop_event=None, proc=None):
     return pickle.loads(data)
 
 
-def _saved_nav_worker_stdio(database_path):
-    """Run SavedMapNavigation in its own process via stdin/stdout so its GIL/CPU/CUDA work never starves rgbd_odometry."""
+def _saved_nav_worker_stdio(database_path, ipc_fd=None):
+    """Run SavedMapNavigation in its own process via stdin + a dedicated IPC pipe fd."""
     import os
     import sys
-    # Duplicate OS fd 1 for clean binary IPC, then redirect fd 1 -> fd 2 so any
-    # C/C++ stdout log (OpenCV/CUDA/SQLite) can never corrupt the binary stream.
-    ipc_fd = os.dup(1)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
     stdin = sys.stdin.buffer
-    stdout = os.fdopen(ipc_fd, 'wb', buffering=0)
+    if ipc_fd is not None:
+        stdout = os.fdopen(int(ipc_fd), 'wb', buffering=0)
+    else:
+        stdout = sys.stdout.buffer
     try:
         matcher = SavedMapNavigation(database_path)
         _write_frame(stdout, ('ready', matcher.grid, len(getattr(matcher, '_visual_keyframes', ()))))
@@ -1610,17 +1610,30 @@ class SubprocessSavedMapNavigation:
         import threading
         self._lock = threading.Lock()
         self._stop_event = stop_event
+        self._ipc_rx = None
         perception_root = str(Path(__file__).resolve().parents[1])
         env = os.environ.copy()
         prev = env.get('PYTHONPATH', '')
         env['PYTHONPATH'] = perception_root + (os.pathsep + prev if prev else '')
-        self._proc = subprocess.Popen(
-            [sys.executable, '-m', 'plugins.pointcloud_slam_navigation', str(database_path)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,
-            env=env,
-        )
+        # Dedicated IPC pipe fd (passed via pass_fds) so child stdout/stderr go
+        # untouched to the inherited container log without any fd 1/2 surgery.
+        read_fd, write_fd = os.pipe()
+        try:
+            self._proc = subprocess.Popen(
+                [sys.executable, '-m', 'plugins.pointcloud_slam_navigation',
+                 str(database_path), '--ipc-fd', str(write_fd)],
+                stdin=subprocess.PIPE,
+                stdout=None,
+                stderr=None,
+                pass_fds=(write_fd,),
+                env=env,
+            )
+        except Exception:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
+        os.close(write_fd)
+        self._ipc_rx = os.fdopen(read_fd, 'rb', buffering=0)
         try:
             reply = self._recv()
         except Exception:
@@ -1633,7 +1646,7 @@ class SubprocessSavedMapNavigation:
         self._visual_keyframes = [None] * int(reply[2])
 
     def _recv(self):
-        return _read_frame(self._proc.stdout, stop_event=self._stop_event, proc=self._proc)
+        return _read_frame(self._ipc_rx, stop_event=self._stop_event, proc=self._proc)
 
     def reset(self):
         with self._lock:
@@ -1656,7 +1669,13 @@ class SubprocessSavedMapNavigation:
     def close(self):
         with self._lock:
             proc, self._proc = self._proc, None
+            ipc_rx, self._ipc_rx = self._ipc_rx, None
         if proc is None:
+            if ipc_rx is not None:
+                try:
+                    ipc_rx.close()
+                except Exception:
+                    pass
             return
         try:
             if proc.stdin is not None:
@@ -1668,8 +1687,8 @@ class SubprocessSavedMapNavigation:
         except Exception:
             pass
         try:
-            if proc.stdout is not None:
-                proc.stdout.close()
+            if ipc_rx is not None:
+                ipc_rx.close()
         except Exception:
             pass
         try:
@@ -1827,4 +1846,7 @@ class LocalGeometryTracker:
 if __name__ == '__main__':
     import sys as _sys
     if len(_sys.argv) >= 2:
-        _saved_nav_worker_stdio(_sys.argv[1])
+        _ipc_fd = None
+        if len(_sys.argv) >= 4 and _sys.argv[2] == '--ipc-fd':
+            _ipc_fd = int(_sys.argv[3])
+        _saved_nav_worker_stdio(_sys.argv[1], ipc_fd=_ipc_fd)

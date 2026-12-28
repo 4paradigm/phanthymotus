@@ -40,7 +40,7 @@ def _publish(publisher, payload):
     publisher.publish(message)
 
 
-_MAX_MATCH_BRIDGE_S = 60.0
+_MAX_MATCH_BRIDGE_S = 15.0
 
 
 def _smooth_planar_pose(pred_pose, meas_pose, *, alpha=0.35, max_xy_m=0.12,

@@ -680,8 +680,8 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
         config.reactive_rear_m = 2. * half_length
     else:
         notes.append(
-            f"底盘 footprint 未声明 half_length 或 front/rear —— 地点导航与后悬扫掠检查按 "
-            f"half_length=half_width（±{config.half_width_m:g} m）回退，可能低估实际车长"
+            f"底盘 footprint 未声明 half_length 或 front/rear —— 地点导航与后悬扫掠检查按保守 "
+            f"half_length=1.5*half_width（±{1.5 * config.half_width_m:g} m）回退，建议底盘显式声明实测车长"
         )
     if footprint.get("source") == "estimate":
         notes.append(f"底盘的 footprint 标注为 estimate（±{declared:g} m），"
