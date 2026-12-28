@@ -15,6 +15,7 @@ FROM ${UBUNTU_IMAGE}
 
 ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG ROS_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu
+ARG ROS_KEY_URL=""
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/
 # Fallback pip spec when the host runtime capture did not include cp312
 # python3-libnvinfer bindings (e.g. "tensorrt_cu13_bindings==10.14.1.48").
@@ -47,9 +48,16 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 
 # ── ROS 2 Jazzy (Ubuntu 24.04) ──────────────────────────────────────────────
 # ros-base + Fast DDS: matches every other container on the robot
-# (ROS_DOMAIN_ID=42 + loopback DDS profile).
-RUN curl -fsSL https://mirrors.tuna.tsinghua.edu.cn/rosdistro/ros.key \
-        -o /usr/share/keyrings/ros-archive-keyring.gpg && \
+# (ROS_DOMAIN_ID=42 + loopback DDS profile). Derive the GPG key URL from
+# ROS_MIRROR so --mirror tencent / --mirror none do not hardcode TUNA.
+RUN KEY_URL="${ROS_KEY_URL}" && \
+    if [ -z "${KEY_URL}" ]; then \
+        case "${ROS_MIRROR}" in \
+            *tuna.tsinghua.edu.cn*) KEY_URL="https://mirrors.tuna.tsinghua.edu.cn/rosdistro/ros.key" ;; \
+            *) KEY_URL="https://raw.githubusercontent.com/ros/rosdistro/master/ros.key" ;; \
+        esac; \
+    fi && \
+    curl -fsSL "${KEY_URL}" -o /usr/share/keyrings/ros-archive-keyring.gpg && \
     echo "deb [arch=arm64 signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] ${ROS_MIRROR} noble main" \
         > /etc/apt/sources.list.d/ros2.list && \
     apt-get update && \

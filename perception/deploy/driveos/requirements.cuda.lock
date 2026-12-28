@@ -1,0 +1,6 @@
+# Hash-pinned CUDA 12.8 / sm_101 (DRIVE OS 7 Thor, cp312) wheels from COS.
+# Built on Thor in deploy/driveos-builder against the same onnxruntime 1.23.2
+# build so perception/deploy/share_onnxruntime.py can deduplicate sherpa-onnx's
+# bundled copy against onnxruntime-gpu.
+onnxruntime-gpu @ https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/onnxruntime/dos70/onnxruntime_gpu-1.23.2-cp312-cp312-linux_aarch64.whl --hash=sha256:f2017722355c16dc9258b34e4fe5985f6302bed720125c914a4273453e6f344a
+sherpa-onnx @ https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/sherpa-onnx/dos70/sherpa_onnx-1.13.6%2Bcuda-cp312-cp312-linux_aarch64.whl --hash=sha256:0d46c1396c7dbe5c846e9cb9394c18801baa5cbe6491030e461e37484c4b1e40

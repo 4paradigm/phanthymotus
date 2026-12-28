@@ -27,7 +27,7 @@ Every card in `perception/config.yaml` is migrated with zero functional regressi
 |---|---|
 | `face_recognition` | GPU (`auto`): `onnxruntime-gpu` built for CUDA 13 / `sm_110` |
 | `tts` | GPU (`gpu`): `phanthyvoice-multi` (default) & `phanthyvoice-zh-en` via `KokoroORT` (verified ONNX archive, works out of the box), `matcha-zh-en` / `mms-th` / `kokoro-multi` via `sherpa-onnx` CUDA, `vits2-zh-en` via `jp71` TensorRT bundle |
-| `asr`, `speaker_recognition` | CPU default (SenseVoice int8 runs faster on CPU); optional GPU ASR (`whisper-turbo-q5`) once `jp71` worker binaries are published |
+| `asr`, `speaker_recognition` | CPU default (SenseVoice int8 runs faster on CPU); optional GPU ASR (`whisper-turbo-q5`) backed by the pinned `jp71` CUDA 13 worker bundle |
 | `vop`, `visual_depth`, `pose`, `ocr` | TensorRT `jp71` bundles fetched from COS at runtime (`DepthART` uses the verified ONNX graph on ORT CUDA) |
 | `soundevent` | LiteRT (`ai-edge-litert` cp312 aarch64) |
 | `barcode`, `aruco`, `measure`, `table_db`, `stream`, `phanthy_music`, `audio_mixer`, `echo_cancellation` | Identical to JetPack 5.11 / 6.1 / DRIVE OS 7 |

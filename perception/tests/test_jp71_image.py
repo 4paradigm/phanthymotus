@@ -90,15 +90,28 @@ def test_device_defaults_match_thor_characteristics(config):
 
 
 def test_requirements_lock_is_strictly_hash_pinned_and_has_no_driveos_wheels():
+    shared_lock = PERCEPTION / "deploy" / "requirements.cp312.lock"
     lines = [
         line.strip()
-        for line in (JP71 / "requirements.lock").read_text().splitlines()
+        for line in shared_lock.read_text().splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     assert len(lines) >= 40
     for line in lines:
         assert "--hash=sha256:" in line, line
         assert "dos70" not in line, line
+    for cuda_lock, expected_tag in (
+        (JP71 / "requirements.cuda.lock", "/jp71/"),
+        (PERCEPTION / "deploy" / "driveos" / "requirements.cuda.lock", "/dos70/"),
+    ):
+        cuda_lines = [
+            line.strip()
+            for line in cuda_lock.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert len(cuda_lines) == 2, cuda_lock
+        for line in cuda_lines:
+            assert "--hash=sha256:" in line and expected_tag in line, (cuda_lock, line)
 
 
 def test_build_common_maps_jp71_to_jetson_jp7_1():
@@ -163,12 +176,13 @@ def test_shared_thor_tooling_is_consolidated_without_per_line_duplicates():
         "smoke.py",
     ):
         assert (PERCEPTION / "tools" / name).is_file(), name
-    for name in ("merge_config.py", "share_onnxruntime.py"):
+    for name in ("merge_config.py", "share_onnxruntime.py", "requirements.cp312.lock"):
         assert (PERCEPTION / "deploy" / name).is_file(), name
     for line_dir in (JP71, PERCEPTION / "deploy" / "driveos"):
         assert not (line_dir / "tools").exists(), line_dir
         assert not (line_dir / "merge_config.py").exists(), line_dir
         assert not (line_dir / "share_onnxruntime.py").exists(), line_dir
+        assert not (line_dir / "requirements.lock").exists(), line_dir
     for doc in (
         PERCEPTION / "deploy" / "driveos" / "README.md",
         JP71 / "README.md",

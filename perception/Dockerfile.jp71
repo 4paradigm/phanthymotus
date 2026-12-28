@@ -44,10 +44,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Pure-Python / PyPI cp312 wheels, hash-pinned (--no-deps; apt covers rest).
-COPY perception/deploy/jp71/requirements.lock /tmp/requirements.lock
+COPY perception/deploy/requirements.cp312.lock /tmp/requirements.cp312.lock
 RUN pip3 install --require-hashes --no-deps --no-build-isolation \
-        -r /tmp/requirements.lock && \
-    rm /tmp/requirements.lock && \
+        -r /tmp/requirements.cp312.lock && \
+    rm /tmp/requirements.cp312.lock && \
     # rapidocr ships ONNX models we never load (OCR runs the jp71 TensorRT bundle)
     find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
         -name '*.onnx' -delete

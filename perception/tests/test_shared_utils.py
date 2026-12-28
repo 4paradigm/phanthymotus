@@ -1042,8 +1042,21 @@ def test_tensorrt_logger_bounds_queue_and_counts_drops(monkeypatch):
 
 
 def test_tensorrt_log_drain_restarts_after_fork_pid_change(monkeypatch):
-    """A forked child inherits module globals without the parent's drain thread,
-    so _ensure_trt_log_drain() must key off os.getpid() rather than a bool."""
+    """A forked child inherits _TRT_LOGGERS_BY_MODULE without the parent's
+    drain thread, so _shared_logger() must check _ensure_trt_log_drain() even
+    when returning an already-cached logger."""
+    module = _install_fake_tensorrt(monkeypatch, version="10.13.3")
+
+    class _ILogger:
+        pass
+
+    module.ILogger = _ILogger
+    module.Logger.INTERNAL_ERROR = 0
+    module.Logger.ERROR = 1
+    module.Logger.WARNING = 2
+    module.Logger.INFO = 3
+    module.Logger.VERBOSE = 4
+
     started = []
 
     class _FakeThread:
@@ -1055,14 +1068,20 @@ def test_tensorrt_log_drain_restarts_after_fork_pid_change(monkeypatch):
             started.append(self.name)
 
     monkeypatch.setattr(trt_rt.threading, "Thread", _FakeThread)
-    monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", 1001)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", None)
     monkeypatch.setattr(trt_rt.os, "getpid", lambda: 1001)
-    trt_rt._ensure_trt_log_drain()
-    assert started == []
-
-    monkeypatch.setattr(trt_rt.os, "getpid", lambda: 2002)
-    trt_rt._ensure_trt_log_drain()
+    logger_parent = trt_rt._shared_logger(module)
     assert started == ["trt-log-drain"]
+    assert trt_rt._TRT_LOG_DRAIN_PID == 1001
+
+    # Same PID with cached logger: no second thread started.
+    assert trt_rt._shared_logger(module) is logger_parent
+    assert started == ["trt-log-drain"]
+
+    # Simulated fork() child: cached logger is reused AND drain thread restarts.
+    monkeypatch.setattr(trt_rt.os, "getpid", lambda: 2002)
+    assert trt_rt._shared_logger(module) is logger_parent
+    assert started == ["trt-log-drain", "trt-log-drain"]
     assert trt_rt._TRT_LOG_DRAIN_PID == 2002
 
 

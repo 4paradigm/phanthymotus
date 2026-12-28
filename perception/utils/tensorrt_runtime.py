@@ -137,6 +137,16 @@ def tensorrt_version() -> str:
     return str(getattr(tensorrt, "__version__", ""))
 
 
+def _jp7_family_or_raise(version_text: str) -> str:
+    """Return 'jp71' on JetPack 7.1 hosts, or raise clearly on JetPack 7.2."""
+    if on_jp71():
+        return _JP71_FAMILY
+    raise TensorRTError(
+        f"JetPack 7.2 (NVIDIA driver > {_JP71_MAX_DRIVER}, TensorRT {version_text}) "
+        f"has no TensorRT engine bundle yet; refusing to load jp71 plans."
+    )
+
+
 def tensorrt_family(version: str | None = None) -> str:
     """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"dos70").
 
@@ -159,13 +169,8 @@ def tensorrt_family(version: str | None = None) -> str:
     if major > newest_major:
         if on_driveos():
             newest = _DRIVEOS_FAMILY
-        elif on_jp71():
-            newest = _JP71_FAMILY
         elif on_jp7():
-            raise TensorRTError(
-                f"JetPack 7.2 (NVIDIA driver > {_JP71_MAX_DRIVER}, TensorRT {text}) "
-                f"has no TensorRT engine bundle yet; refusing to load jp71 plans."
-            )
+            newest = _jp7_family_or_raise(text)
         else:
             newest = _TRT_FAMILIES[newest_major]
         log.warning(
@@ -181,13 +186,8 @@ def tensorrt_family(version: str | None = None) -> str:
     if major == 10:
         if on_driveos():
             return _DRIVEOS_FAMILY
-        if on_jp71():
-            return _JP71_FAMILY
         if on_jp7():
-            raise TensorRTError(
-                f"JetPack 7.2 (NVIDIA driver > {_JP71_MAX_DRIVER}, TensorRT {text}) "
-                f"has no TensorRT engine bundle yet; refusing to load jp71 plans."
-            )
+            return _jp7_family_or_raise(text)
     return family
 
 
@@ -344,13 +344,16 @@ def _make_logger(trt):
 def _shared_logger(trt):
     """Return one process-wide TensorRT logger for `trt` (thread-safe)."""
     with _TRT_INIT_LOCK:
+        # Always verify the drain thread belongs to the current PID even when
+        # returning a cached logger (a fork()ed child inherits the cache dict
+        # without the parent's background drain thread).
+        _ensure_trt_log_drain()
         try:
             cached = _TRT_LOGGERS_BY_MODULE.get(trt)
         except TypeError:
             cached = None
         if cached is not None:
             return cached
-        _ensure_trt_log_drain()
         logger = _make_logger(trt)
         try:
             _TRT_LOGGERS_BY_MODULE[trt] = logger

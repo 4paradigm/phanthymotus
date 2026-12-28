@@ -47,14 +47,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
-# what they import comes from apt above. Same set #463 verified on the ADU.
-COPY perception/deploy/driveos/requirements.lock perception/deploy/share_onnxruntime.py /tmp/
+# what they import comes from apt above. Shared cp312 PyPI lock + dos70 CUDA lock.
+COPY perception/deploy/requirements.cp312.lock perception/deploy/driveos/requirements.cuda.lock perception/deploy/share_onnxruntime.py /tmp/
 RUN pip3 install --require-hashes --no-deps --no-build-isolation \
-        -r /tmp/requirements.lock && \
+        -r /tmp/requirements.cp312.lock -r /tmp/requirements.cuda.lock && \
     # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
     # onnxruntime-gpu's files. In this RUN, or the copies stay in the layer.
     python3 /tmp/share_onnxruntime.py && \
-    rm /tmp/requirements.lock /tmp/share_onnxruntime.py && \
+    rm /tmp/requirements.cp312.lock /tmp/requirements.cuda.lock /tmp/share_onnxruntime.py && \
     # rapidocr ships ONNX models we never load (OCR runs the dos70 TensorRT bundle)
     find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
         -name '*.onnx' -delete

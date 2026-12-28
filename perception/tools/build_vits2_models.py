@@ -71,6 +71,8 @@ def verify_bundle(root: Path, *, family: str | None = None) -> None:
     if sorted(checksums) != sorted(actual):
         raise ValueError(f"VITS2 bundle checksum or file list mismatch: {root}")
     manifest = json.loads((engine_dir / "manifest.json").read_text())
+    # Both dos70 (10.13.1) and jp71 (10.13.3) currently ship TensorRT 10.13.x;
+    # update this check alongside model_downloader.py if a 10.14+ line is added.
     if (
         manifest.get("target") != target
         or not str(manifest.get("trtexec_version", "")).startswith("10.13.")
