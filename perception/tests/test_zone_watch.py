@@ -381,6 +381,40 @@ def test_coming_from_the_side_counts_for_one_event_only():
     assert _walk(tracker, [[(500, h)] for h in [420] + [340] * 6 + [400] * 8], 5) == []
 
 
+ALONE = [[(700, h)] for h in (300, 400, 500, 600)] + [[STAYS]] * 4  # 4 s
+JOINS = [(x, 600) for x in (100, 100, 240, 380, 450, 450, 450, 450)]  # 4 s
+
+
+def test_joining_someone_from_the_side_is_not_a_new_arrival():
+    tracker = _desk_tracker()
+    assert len(_walk(tracker, ALONE)) == 1
+    assert _walk(tracker, [[STAYS, p] for p in JOINS], 4) == []
+    # Out beside the zone for longer than release_s and back: still the same group.
+    away = JOINS[::-1] + [(100, 600)] * 4
+    assert _walk(tracker, [[STAYS, p] for p in away + JOINS], 8) == []
+    # Nor is the one who stays behind greeted once the other has gone.
+    assert _walk(tracker, [[JOINS[-1]]] * 12, 18) == []
+    assert tracker.state == "active" and tracker.since < 1
+
+
+def test_someone_covered_for_a_moment_is_still_company():
+    tracker = _desk_tracker()
+    assert len(_walk(tracker, ALONE)) == 1
+    covered = [[STAYS, p] for p in JOINS[:4]] + [[JOINS[-1]]] * 3
+    assert _walk(tracker, covered + [[STAYS, JOINS[-1]]] * 6, 4) == []
+
+
+def test_next_visitor_from_the_side_fires_once_the_last_one_has_left():
+    tracker = _desk_tracker(roi=[0.3, 0, 0.9, 1])
+    assert len(_walk(tracker, ALONE)) == 1
+    # The first one goes off to the right while the next steps in from the left, less than
+    # release_s apart: the zone never became empty.
+    passing = [[(850, 600), (100, 600)]] + [[(950, 600), (x, 600)] for x in (240, 400)]
+    fired = _walk(tracker, passing + [[(950, 600), (500, 600)]] * 6, 4)
+    assert [now for now, _ in fired] == [6.5]
+    assert tracker.since < 1 and tracker.last_event["count"] == 1
+
+
 def test_newcomers_need_approach_to_be_told_apart():
     tracker = _approach_tracker(approach=0)
     assert len(_walk(tracker, [[STAYS]] * 12)) == 1

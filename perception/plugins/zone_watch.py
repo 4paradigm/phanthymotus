@@ -225,16 +225,17 @@ class ZoneTracker:
         if not t["told"]:
             t.update(told=True, met=True, near=(0, 0), away_at=None, beside=False)
 
+    def _grown(self, height, t: dict) -> bool:
+        return bool(t["low"]) and height / t["low"] - 1 >= self.config["approach"]
+
     def _arrived(self, height, t: dict | None, now: float) -> bool:
         """Whether a target came to the zone, rather than passing by or having been there."""
         if not self.config["approach"]:
             return True
         if not t:
             return False
-        if t["low"] and height / t["low"] - 1 >= self.config["approach"]:
-            return True
         # From the side the distance hardly changes, so the box does not grow.
-        return t["beside"] and now >= t["still_at"] + _STILL_S
+        return self._grown(height, t) or t["beside"] and now >= t["still_at"] + _STILL_S
 
     def _newcomers(self, ready: list, now: float) -> list:
         """Ready targets no event has covered yet, for a zone that is already occupied."""
@@ -244,8 +245,20 @@ class ZoneTracker:
             for hit in ready:
                 self._tell(hit[-1])  # Came with, or right behind, whoever just fired.
             return []
-        return [hit for hit in ready
-                if not hit[-1]["told"] and now >= hit[-1]["since"] + self.config["dwell_s"]]
+        newcomers = []
+        for hit in ready:
+            t = hit[-1]
+            if t["told"] or now < t["since"] + self.config["dwell_s"]:
+                continue
+            # People standing together keep stepping out of the zone and back in. Whoever joins
+            # someone there from the side is taken for one of them, not for a new arrival.
+            # Someone covered for a moment is still there: their last sighting was in the zone.
+            if not self._grown(hit[3], t) and any(
+                    other is not t and other["hit_at"] == other["at"] for other in self.targets):
+                self._tell(t)
+            else:
+                newcomers.append(hit)
+        return newcomers
 
     def tick(self, now: float) -> dict | None:
         if self.state != "idle" and now > self.last_input + self.config["release_s"]:
