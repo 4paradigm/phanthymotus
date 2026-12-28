@@ -221,7 +221,7 @@ class TrajectoryPlanner:
                         clearance_m=round(float(clear), 4),
                         margin_m=round(float(self.collision.margin_m), 4),
                         sample_index=idx,
-                        hint="try motion='avoid', adjust waypoint, or stay within workspace_bounds_m",
+                        hint="adjust waypoint or stay within workspace_bounds_m",
                     )
                 if idx > 0:
                     running_clear_floor = min(self.collision.margin_m, max(running_clear_floor, clear))
@@ -675,7 +675,22 @@ class TrajectoryPlanner:
             knots = [q_start.copy(), q_goal.copy()]
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
-        min_clear = self._check_path_collision(samples, q_obs)
+        try:
+            min_clear = self._check_path_collision(samples, q_obs)
+        except PlanError as exc:
+            if (
+                exc.error_code == "self_collision"
+                and motion_mode == "auto"
+                and self.collision is not None
+                and self.collision.enabled
+            ):
+                allowed = self.tree.active_indices_for_parts(target_parts, include_shared=False)
+                knots = self._birrt_avoid(q_start, q_goal, allowed, q_obs)
+                samples, dur = self._time_sync_joint_path(knots, speed=speed)
+                min_clear = self._check_path_collision(samples, q_obs)
+                effective_motion = "avoid"
+            else:
+                raise
         recruited_torso = any(
             float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
             for i in self.tree.shared_ancestor_indices

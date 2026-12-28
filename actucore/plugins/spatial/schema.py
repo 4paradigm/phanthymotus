@@ -112,11 +112,6 @@ def build_tool_schema(
                     "enum": frames,
                     "description": f"参考系（当前可选：{', '.join(frames)}）",
                 },
-                "motion": {
-                    "type": "string",
-                    "enum": ["auto", "joint", "linear", "avoid"],
-                    "description": "轨迹模式：auto 自动 / joint 关节插补 / linear 直线 / avoid 主动绕障",
-                },
                 "position": {
                     "type": "array",
                     "description": "空间坐标 [x,y,z]（米，支持 null 轴通配如 [null,null,1.05]）",
@@ -162,8 +157,8 @@ def build_tool_schema(
                     "description": "只读查询全机空间状态（无需参数、不动真机）：返回 running、motion_status（当前 idle/trajectory/looping/stream 及活动部件）、base_frame.axes、workspace_bounds_m、frames（含动态参考系）、chain_landmarks_m，以及各 part 的 tip_link（受控末端连杆名）、parent_part、task_kind、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、aim_azimuth_deg/aim_elevation_deg、normalized_value、z_range_m、reach_m、controllable_axes 及关节状态。",
                 },
                 "move": {
-                    "params": ["part", "frame", "motion", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；受限轴部件对不可控轴传 null（如 [null,null,z]）；part='all' 仅限 frame='relative'。",
+                    "params": ["part", "frame", "position", "quat_xyzw", "speed"],
+                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；自动选直线/关节路径，开启自碰撞检测时遇阻自动 Bi-RRT 绕障；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；受限轴部件对不可控轴传 null（如 [null,null,z]）；part='all' 仅限 frame='relative'。",
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],

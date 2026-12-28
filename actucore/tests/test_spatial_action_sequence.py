@@ -613,11 +613,11 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
-    # move/movej/execute expose clean core params without dry_run clutter
+    # move/movej/execute expose clean core params without motion/dry_run clutter
     tool_schema = plugin.get_tools()[0]["inputSchema"]
-    assert "dry_run" not in tool_schema["properties"]
+    assert "dry_run" not in tool_schema["properties"] and "motion" not in tool_schema["properties"]
     assert tool_schema["x-action-params"]["move"]["params"] == [
-        "part", "frame", "motion", "position", "quat_xyzw", "speed",
+        "part", "frame", "position", "quat_xyzw", "speed",
     ]
     assert tool_schema["x-action-params"]["movej"]["params"] == ["part", "target", "mode", "speed"]
     assert tool_schema["x-action-params"]["execute"]["params"] == ["steps", "repeat", "ping_pong", "speed"]
