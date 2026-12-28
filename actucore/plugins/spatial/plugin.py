@@ -31,20 +31,8 @@ from .stream import (
 
 log = logging.getLogger(__name__)
 
-_WORKSPACE_BOUND_KEYS = (
-    ("workspace_x_min_m", "x", 0),
-    ("workspace_x_max_m", "x", 1),
-    ("workspace_y_min_m", "y", 0),
-    ("workspace_y_max_m", "y", 1),
-    ("workspace_z_min_m", "z", 0),
-    ("workspace_z_max_m", "z", 1),
-)
 _RESTART_CONFIG_KEYS = frozenset(("self_collision_check", "collision_margin_m", "urdf_topic"))
-_HOT_CONFIG_KEYS = frozenset((
-    "following_error_rad",
-    "following_error_m",
-    *(k for k, _, _ in _WORKSPACE_BOUND_KEYS),
-))
+_HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m", "workspace_bounds_m"))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 
 # Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
@@ -556,24 +544,16 @@ class SpatialActionSequencePlugin:
                 if not math.isfinite(v) or v < 0.002 or v > cap_m:
                     return {"ok": False, "error": f"following_error_m must be in [0.002, {cap_m}]"}
                 parsed_hot["following_error_m"] = v
-            for key, axis, slot in _WORKSPACE_BOUND_KEYS:
-                if key in args:
-                    raw_v = args[key]
-                    if raw_v is None or raw_v == "":
-                        new_wb[axis][slot] = None
-                    else:
-                        if isinstance(raw_v, bool):
-                            return {"ok": False, "error": f"{key} must be a number or null, not bool"}
-                        v = float(raw_v)
-                        if not math.isfinite(v):
-                            return {"ok": False, "error": f"{key} must be finite"}
-                        new_wb[axis][slot] = v
-                    wb_updated = True
-            if wb_updated:
-                for axis in ("x", "y", "z"):
-                    lo_v, hi_v = new_wb[axis]
-                    if lo_v is not None and hi_v is not None and lo_v >= hi_v:
-                        return {"ok": False, "error": f"workspace_{axis}_min_m ({lo_v}) must be < workspace_{axis}_max_m ({hi_v})"}
+            if "workspace_bounds_m" in args:
+                raw_wb = args["workspace_bounds_m"]
+                if raw_wb is None or raw_wb == "":
+                    new_wb = {"x": [None, None], "y": [None, None], "z": [None, None]}
+                else:
+                    if isinstance(raw_wb, str):
+                        raw_wb = json.loads(raw_wb)
+                    parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": raw_wb})
+                    new_wb = {k: [v[0], v[1]] for k, v in parsed_wb.items()}
+                wb_updated = True
             if "self_collision_check" in args:
                 raw_sc = args["self_collision_check"]
                 if not isinstance(raw_sc, bool):

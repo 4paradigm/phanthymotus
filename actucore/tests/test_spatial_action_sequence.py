@@ -592,12 +592,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     cfg_props = build_tool_schema()["configSchema"]["properties"]
     assert "following_error_rad" not in cfg_props and "following_error_m" not in cfg_props
     sample_vals = {
-        "workspace_x_min_m": -0.5,
-        "workspace_x_max_m": 0.8,
-        "workspace_y_min_m": -0.6,
-        "workspace_y_max_m": 0.6,
-        "workspace_z_min_m": 0.0,
-        "workspace_z_max_m": 1.8,
+        "workspace_bounds_m": {"x": [-0.5, 0.8], "y": [-0.6, 0.6], "z": [0.0, 1.8]},
         "self_collision_check": True,
         "collision_margin_m": 0.02,
         "urdf_topic": "/robot_description",
@@ -1040,7 +1035,7 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     assert "action_id" not in res_loop
     # Invalid config values must be rejected
     assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": "yes"})["ok"] is False
-    assert plugin.dispatch("action_sequence", {"action": "config", "workspace_x_min_m": 1.0, "workspace_x_max_m": 0.5})["ok"] is False
+    assert plugin.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [1.0, 0.5]}})["ok"] is False
 
     # 5. Rotational torso movej rejects >30 deg backward tilt while allowing recovery toward upright
     p_rot = SpatialActionSequencePlugin({"control_hz": 50.0})
@@ -1555,9 +1550,9 @@ def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
     assert info["workspace_bounds_m"]["x"] == [-0.5, 0.75]
     assert info["workspace_bounds_m"]["y"] == [-0.45, 0.45]
     assert info["workspace_bounds_m"]["z"] == [0.0, 1.55]
-    # Hot-updating workspace bounds via configSchema keys validates min < max and updates CollisionChecker live
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_x_min_m": 0.9, "workspace_x_max_m": 0.5})["ok"] is False
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_x_max_m": 0.75})["ok"] is True
+    # Hot-updating single-field workspace_bounds_m validates min < max and updates CollisionChecker live
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [0.9, 0.5]}})["ok"] is False
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.5, 0.75], "y": [-0.45, 0.45], "z": [0.0, 1.55]}})["ok"] is True
     fk0 = p_wb._tree.forward_kinematics(np.zeros(p_wb._tree.dof))
     safe0, _, _ = p_wb._collision.evaluate(fk0)
     assert safe0 is True

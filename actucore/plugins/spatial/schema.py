@@ -58,41 +58,11 @@ def build_tool_schema(
         "configSchema": {
             "type": "object",
             "properties": {
-                "workspace_x_min_m": {
-                    "type": "number",
-                    "default": x_lo,
+                "workspace_bounds_m": {
+                    "type": "object",
+                    "default": {"x": [x_lo, x_hi], "y": [y_lo, y_hi], "z": [z_lo, z_hi]},
                     "scope": "instance",
-                    "description": "安全空间 X 下界（m，base_link 坐标系，留空不限）",
-                },
-                "workspace_x_max_m": {
-                    "type": "number",
-                    "default": x_hi,
-                    "scope": "instance",
-                    "description": "安全空间 X 上界（m，base_link 坐标系，留空不限）",
-                },
-                "workspace_y_min_m": {
-                    "type": "number",
-                    "default": y_lo,
-                    "scope": "instance",
-                    "description": "安全空间 Y 下界（m，base_link 坐标系，留空不限）",
-                },
-                "workspace_y_max_m": {
-                    "type": "number",
-                    "default": y_hi,
-                    "scope": "instance",
-                    "description": "安全空间 Y 上界（m，base_link 坐标系，留空不限）",
-                },
-                "workspace_z_min_m": {
-                    "type": "number",
-                    "default": z_lo,
-                    "scope": "instance",
-                    "description": "安全空间 Z 下界（m，base_link 坐标系，留空回退驱动 floor_z_m）",
-                },
-                "workspace_z_max_m": {
-                    "type": "number",
-                    "default": z_hi,
-                    "scope": "instance",
-                    "description": "安全空间 Z 上界（m，base_link 坐标系，留空不限）",
+                    "description": "三维安全空间范围（base_link 坐标系，米；格式 {\"x\":[min,max],\"y\":[min,max],\"z\":[min,max]}，null 表示不限，z[0] 留空回退驱动 floor_z_m，热更新）",
                 },
                 "self_collision_check": {
                     "type": "boolean",
