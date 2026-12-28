@@ -58,7 +58,8 @@ def test_localization_parameters_enforce_readonly_global_relocalization(tmp_path
     assert params['Reg/Strategy'] == '0'
     assert float(params['Rtabmap/LoopThr']) <= 0.10
     assert params['RGBD/ProximityBySpace'] == 'true'
-    assert params['Kp/NNStrategy'] == '1'
+    assert params['Kp/NNStrategy'] in ('3', '4')
+    assert params['Vis/CorNNType'] == params['Kp/NNStrategy']
     assert float(params['Rtabmap/DetectionRate']) >= 1.0
     assert int(params['Vis/MinInliers']) >= 15
 

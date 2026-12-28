@@ -187,7 +187,7 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'RGBD/LinearUpdate': '0',
         'RGBD/AngularUpdate': '0',
         'Rtabmap/DetectionRate': '2.0',
-        'Rtabmap/LoopThr': '0.08',
+        'Rtabmap/LoopThr': '0.04',
         'Reg/Strategy': '0' if has_rgb else '1',
         'Reg/Force3DoF': 'true',
         'Optimizer/Strategy': '1' if _g2o_available() else '0',
@@ -213,16 +213,28 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         'DbSqlite3/Synchronous': '0',
     }
     if has_rgb:
+        use_cuda = False
+        try:
+            from .pointcloud_slam_rtabmap import cuda_available
+            use_cuda = bool(cuda_available())
+        except Exception:
+            use_cuda = False
+        # Match mapping's binary Hamming matcher (GFTT/BRIEF descriptors):
+        # 4 = BruteForceGPU (CUDA), 3 = BruteForce CPU Hamming. Avoids float
+        # FLANN KD-Tree ('1') recall collapse on large binary vocabularies.
+        nn = '4' if use_cuda else '3'
+        gpu_flag = 'true' if use_cuda else 'false'
         params.update({
             'Vis/MinInliers': '15',
             'Vis/MinDepth': '0.2',
             'Vis/MaxDepth': '4.5',
             'GFTT/MinDistance': '10',
             'Kp/MaxFeatures': '800',
-            'Kp/NNStrategy': '1',
-            'GFTT/Gpu': 'false',
-            'ORB/Gpu': 'false',
-            'FAST/Gpu': 'false',
+            'Kp/NNStrategy': nn,
+            'Vis/CorNNType': nn,
+            'GFTT/Gpu': gpu_flag,
+            'ORB/Gpu': gpu_flag,
+            'FAST/Gpu': gpu_flag,
             'Mem/BadSignaturesIgnored': 'false',
         })
     return params
