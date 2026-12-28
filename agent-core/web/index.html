@@ -432,6 +432,28 @@
   </div>
 </div>
 
+<!-- ── Driver Env / Connection Config Modal ─────────────────────────────── -->
+<div class="modal-overlay hidden" id="driver-env-overlay">
+  <div class="modal driver-env-modal">
+    <div class="modal-header">
+      <div class="driver-env-header-text">
+        <span class="modal-title" id="driver-env-title">连接配置</span>
+        <span class="driver-env-subtitle">默认使用官方配置；仅在连接仿真、自定义网段或调试时需要修改。</span>
+      </div>
+      <button class="btn-icon" id="driver-env-close">✕</button>
+    </div>
+    <div class="modal-body driver-env-body" id="driver-env-body"></div>
+    <div class="driver-env-feedback hidden" id="driver-env-feedback"></div>
+    <div class="modal-footer driver-env-footer">
+      <button class="btn-secondary" id="driver-env-reset-all" disabled>恢复全部官方默认</button>
+      <div class="driver-env-footer-right">
+        <button class="btn-secondary" id="driver-env-cancel">取消</button>
+        <button class="btn-primary" id="driver-env-save">保存配置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ── Capability Modal ──────────────────────────────────────────────────── -->
 <div class="modal-overlay hidden" id="capability-overlay">
   <div class="modal capability-modal">

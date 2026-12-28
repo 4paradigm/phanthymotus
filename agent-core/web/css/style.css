@@ -3257,6 +3257,293 @@ html, body {
 .svc-btn-log { color: var(--text-dim); }
 .svc-btn-log:hover:not(:disabled) { color: var(--text); border-color: var(--border-med); }
 
+.svc-btn-env {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+}
+.svc-btn-env.is-custom {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.svc-env-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.svc-env-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-dim);
+  border-radius: 3px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ── Driver Env / Connection Config Modal ────────────────────────────────── */
+.modal.driver-env-modal {
+  width: min(560px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+}
+.driver-env-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.driver-env-subtitle {
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+.driver-env-body {
+  padding: 16px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.modal-footer.driver-env-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.driver-env-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.driver-env-feedback {
+  margin: 0 20px 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.driver-env-feedback.hidden { display: none; }
+.driver-env-feedback.success {
+  color: var(--green);
+  background: var(--green-bg);
+}
+.driver-env-feedback.error {
+  color: var(--red);
+  background: var(--red-bg);
+}
+.env-loading,
+.env-empty-err {
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 18px 0;
+  text-align: center;
+}
+.env-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.env-field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.env-field-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.env-field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.env-field-var {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 5px;
+}
+.env-field-pill {
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.env-field-pill.default {
+  color: var(--text-muted);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.env-field-pill.custom {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+.env-detect-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.env-detect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.env-detect-title {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.env-cand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.env-cand-loading,
+.env-cand-empty {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+.env-cand-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+  font-family: var(--font-ui);
+}
+.env-cand-card:hover {
+  border-color: var(--border-med);
+  background: var(--bg-hover);
+}
+.env-cand-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+.env-cand-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.env-cand-dot.online {
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-bg);
+}
+.env-cand-dot.offline {
+  background: var(--border-med);
+}
+.env-cand-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.env-cand-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.env-cand-url {
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--text);
+  word-break: break-all;
+}
+.env-cand-tag {
+  font-size: 10px;
+  color: var(--text-muted);
+  background: var(--bg);
+  border-radius: 3px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.env-cand-tag.default {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+.env-cand-verified {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--green);
+  background: var(--green-bg);
+  border-radius: 3px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.env-cand-detail {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+.env-cand-latency {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.env-cand-latency.online { color: var(--green); }
+.env-cand-latency.offline { color: var(--text-dim); }
+.env-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.env-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+.env-input:focus {
+  border-color: var(--accent);
+}
+.env-default-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.env-default-hint code {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
 /* Version switcher in My Services */
 .svc-ver-wrap { position: relative; }
 .svc-btn-ver { color: var(--text-muted); }

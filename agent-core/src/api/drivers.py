@@ -15,8 +15,10 @@ from typing import Optional
 import fastapi
 
 import config as _config
+from api import driver_env
 
 router = fastapi.APIRouter(prefix='/drivers', tags=['drivers'])
+router.include_router(driver_env.router)
 
 # Fixed service endpoints for core/perception/actucore/modelhub (not hardware drivers).
 # Keyed by registryImage — the same string the build scripts register with.
@@ -717,6 +719,7 @@ def _upsert_from_catalog(manifest: list, catalog: dict, channel: str = '') -> tu
 @router.get('')
 async def drivers_list():
     manifest = _load_manifest()
+    env = await _run_in_executor(driver_env.env_summaries, manifest)
     result = []
     try:
         self_tag = open('/work/VERSION').read().strip()
@@ -752,6 +755,7 @@ async def drivers_list():
                 'running_image': status_info.get('running_image', ''),
                 'last_deploy':   d.get('last_deploy'),
             })
+        result[-1].update(env[d['id']])
     return {'code': 200, 'data': result}
 
 

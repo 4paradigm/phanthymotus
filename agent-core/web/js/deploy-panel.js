@@ -57,6 +57,9 @@ export function initDeployPanel() {
   const channelSelect = document.getElementById('deploy-channel-select');
   channelSelect.addEventListener('change', _onChannelChange);
   _loadChannel();
+
+  // Driver env / connection config modal
+  _initDriverEnvModal();
 }
 
 // ── Channel management ────────────────────────────────────────────────────
@@ -184,14 +187,17 @@ async function _loadStatuses() {
     _statuses = {};
     for (const d of (json.data || [])) {
       _statuses[d.id] = {
-        running:       d.running,
-        status:        d.status,
-        logs:          d.logs || '',
-        running_image: d.running_image || '',
-        image:         d.image || '',
-        last_deploy:   d.last_deploy || null,
-        name:          d.name || '',
-        category:      d.category || 'driver',
+        running:            d.running,
+        status:             d.status,
+        logs:               d.logs || '',
+        running_image:      d.running_image || '',
+        image:              d.image || '',
+        last_deploy:        d.last_deploy || null,
+        name:               d.name || '',
+        category:           d.category || 'driver',
+        has_env_config:     !!d.has_env_config,
+        custom_env_count:   d.custom_env_count || 0,
+        custom_env_summary: d.custom_env_summary || '',
       };
     }
   } catch { /* keep existing */ }
@@ -207,17 +213,19 @@ let _lastServiceSig = '';
 
 function _rerenderIfServicesChanged() {
   const sig = Object.entries(_statuses).sort(([a], [b]) => a < b ? -1 : 1)
-    .map(([id, s]) => `${id}|${s.running ? 1 : 0}|${s.status}|${s.running_image}|${s.image}`)
+    .map(([id, s]) => `${id}|${s.running ? 1 : 0}|${s.status}|${s.running_image}|${s.image}|${s.has_env_config ? 1 : 0}|${s.custom_env_count}|${s.custom_env_summary}`)
     .join('\n');
   if (sig === _lastServiceSig) return;
-  const first = _lastServiceSig === '';
-  _lastServiceSig = sig;
-  if (first) return;                      // 首次加载由 _load() 自己渲染
+  if (!_lastServiceSig) {
+    _lastServiceSig = sig;
+    return;  // 首次加载由 _load() 自己渲染
+  }
 
   // 重渲染会重建整个列表，正开着的版本下拉和展开的日志会被一起换掉 —— 那比版本号
   // 晚几秒更新更烦人，所以这两种情况让给用户，下一次轮询再说。
   if (document.querySelector('.svc-ver-dropdown:not(.hidden)')) return;
   if (document.querySelector('.deploy-log:not(.hidden)')) return;
+  _lastServiceSig = sig;
   _render();
 }
 
@@ -353,6 +361,9 @@ function _renderMyServices() {
   container.querySelectorAll('[data-action="log"]').forEach(btn => {
     btn.addEventListener('click', () => _toggleLog(btn.dataset.driverId));
   });
+  container.querySelectorAll('[data-action="env-config"]').forEach(btn => {
+    btn.addEventListener('click', () => _openDriverEnvModal(btn.dataset.driverId, btn.dataset.label));
+  });
   // Version switcher dropdowns
   container.querySelectorAll('[data-action="switch-version"]').forEach(btn => {
     btn.addEventListener('click', (e) => {
@@ -405,8 +416,9 @@ function _svcGroupHTML(title, count, cls) {
     </div>`;
 }
 
-function _svcRowHTML({ item, id, s, latestTag, currentTag, installedTag, hasUpdate }) {
-  const label = item._cat === 'driver' ? (item.model || item.image) : (item.name || item.image);
+function _svcRowHTML({ item, id: driverId, s, latestTag, currentTag, installedTag, hasUpdate }) {
+  const id = _escAttr(driverId);
+  const label = _escAttr(item._cat === 'driver' ? (item.model || item.image) : (item.name || item.image));
   const isRunning = s.running || item._cat === 'core';
   const statusDot = isRunning ? 'running' : s.status === 'error' ? 'error' : 'stopped';
   const imageBase = item.full_repo || item.image;
@@ -419,8 +431,8 @@ function _svcRowHTML({ item, id, s, latestTag, currentTag, installedTag, hasUpda
       const fullImg = t.imageRef || (imageBase + ':' + t.tag);
       const isCurrent = currentTag && t.tag === currentTag;
       const ch = _channelLabel(t.channel);
-      return `<div class="svc-ver-opt${isCurrent ? ' current' : ''}" data-driver-id="${id}" data-full-image="${fullImg}" data-tag="${t.tag}" data-label="${label}" data-channel="${t.channel || ''}">
-        <span class="svc-ver-tag">${t.tag}</span>
+      return `<div class="svc-ver-opt${isCurrent ? ' current' : ''}" data-driver-id="${id}" data-full-image="${_escAttr(fullImg)}" data-tag="${_escAttr(t.tag)}" data-label="${label}" data-channel="${_escAttr(t.channel)}">
+        <span class="svc-ver-tag">${_escHTML(t.tag)}</span>
         ${ch ? `<span class="svc-ver-channel">${ch}</span>` : ''}
         ${isCurrent ? '<span class="svc-ver-badge">当前</span>' : ''}
       </div>`;
@@ -432,7 +444,7 @@ function _svcRowHTML({ item, id, s, latestTag, currentTag, installedTag, hasUpda
   }
   if (hasUpdate) {
     const latestImage = tags[0]?.imageRef || (imageBase + ':' + latestTag);
-    actions += `<button class="svc-btn svc-btn-upgrade" data-action="upgrade" data-driver-id="${id}" data-current-tag="${installedTag || ''}" data-latest-tag="${latestTag}" data-latest-image="${latestImage}" data-label="${label}">升级</button>`;
+    actions += `<button class="svc-btn svc-btn-upgrade" data-action="upgrade" data-driver-id="${id}" data-current-tag="${_escAttr(installedTag)}" data-latest-tag="${_escAttr(latestTag)}" data-latest-image="${_escAttr(latestImage)}" data-label="${label}">升级</button>`;
   }
   if (item._cat === 'core') {
     // Core cannot stop itself — no stop button
@@ -442,9 +454,15 @@ function _svcRowHTML({ item, id, s, latestTag, currentTag, installedTag, hasUpda
     // Stopped: show start + remove
     const lastImage = s.running_image || s.last_deploy?.image || s.image || '';
     if (lastImage) {
-      actions += `<button class="svc-btn svc-btn-start" data-action="start" data-driver-id="${id}" data-image="${lastImage}">启动</button>`;
+      actions += `<button class="svc-btn svc-btn-start" data-action="start" data-driver-id="${id}" data-image="${_escAttr(lastImage)}">启动</button>`;
     }
     actions += `<button class="svc-btn svc-btn-remove" data-action="remove" data-driver-id="${id}">卸载</button>`;
+  }
+
+  if (s.has_env_config) {
+    const customCls = s.custom_env_count > 0 ? ' is-custom' : '';
+    const customDot = s.custom_env_count > 0 ? '<span class="svc-env-dot"></span>' : '';
+    actions += `<button class="svc-btn svc-btn-env${customCls}" data-action="env-config" data-driver-id="${id}" data-label="${label}">连接配置${customDot}</button>`;
   }
 
   // Log button (always available)
@@ -455,6 +473,9 @@ function _svcRowHTML({ item, id, s, latestTag, currentTag, installedTag, hasUpda
   const versionText = installedTag
     || (item._orphan ? (s.image || '').split(':').pop() : '')
     || '—';
+  const customEnvBadge = s.custom_env_count > 0
+    ? `<span class="svc-env-badge" title="${_escAttr('已自定义：' + (s.custom_env_summary || `${s.custom_env_count} 项`))}">自定义连接</span>`
+    : '';
 
   return `
     <div class="svc-row" id="card-${id}">
@@ -462,9 +483,10 @@ function _svcRowHTML({ item, id, s, latestTag, currentTag, installedTag, hasUpda
       <div class="svc-row-info">
         <span class="svc-row-name">${label}</span>
         <div class="svc-row-version-line">
-          <span class="svc-row-version">${versionText}</span>
+          <span class="svc-row-version">${_escHTML(versionText)}</span>
+          ${customEnvBadge}
           ${item._orphan ? '<span class="svc-ver-channel" title="该镜像与本机架构不匹配，或已从资源中心下架">架构不匹配</span>' : ''}
-          ${hasUpdate ? `<span class="svc-row-update"><span class="svc-row-arrow">→</span><span class="svc-row-new-version">${latestTag}</span></span>` : ''}
+          ${hasUpdate ? `<span class="svc-row-update"><span class="svc-row-arrow">→</span><span class="svc-row-new-version">${_escHTML(latestTag)}</span></span>` : ''}
         </div>
       </div>
       <div class="svc-row-actions">${actions}</div>
@@ -609,8 +631,8 @@ function _mpCardHTML(item) {
     </div>`;
 }
 
-function _escAttr(s) { return s.replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
-function _escHTML(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function _escAttr(s) { return _escHTML(s).replace(/"/g, '&quot;'); }
+function _escHTML(s) { return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
 function _toggleInstallDropdown(btn) {
   const card = btn.closest('.mp-card');
@@ -931,11 +953,11 @@ export function showDeployConfirmModal(items, onConfirm) {
     const ch = it.channel ? _channelLabel(it.channel) : '';
     return `
     <div class="deploy-confirm-item">
-      <div class="deploy-confirm-item-name">${it.label}</div>
+      <div class="deploy-confirm-item-name">${_escHTML(it.label)}</div>
       <div class="deploy-confirm-item-versions">
-        <span class="deploy-confirm-tag current">${it.currentTag || '—'}</span>
+        <span class="deploy-confirm-tag current">${_escHTML(it.currentTag || '—')}</span>
         <span class="deploy-confirm-arrow">→</span>
-        <span class="deploy-confirm-tag latest">${it.newTag}</span>
+        <span class="deploy-confirm-tag latest">${_escHTML(it.newTag)}</span>
         ${ch ? `<span class="svc-ver-channel">${ch}</span>` : ''}
       </div>
     </div>`;
@@ -1199,5 +1221,381 @@ function _stopLogPolling(driverId) {
   if (_logPolls[driverId]) {
     clearInterval(_logPolls[driverId]);
     delete _logPolls[driverId];
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+//  DRIVER ENV / CONNECTION CONFIG MODAL
+// ══════════════════════════════════════════════════════════════════════════
+
+// Each opening owns its requests, including when the same driver is reopened.
+let _envState = null;
+
+function _initDriverEnvModal() {
+  const overlay = document.getElementById('driver-env-overlay');
+  if (!overlay) return;
+  document.getElementById('driver-env-close')?.addEventListener('click', _closeDriverEnvModal);
+  document.getElementById('driver-env-cancel')?.addEventListener('click', _closeDriverEnvModal);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) _closeDriverEnvModal(); });
+  document.getElementById('driver-env-reset-all')?.addEventListener('click', _resetAllDriverEnv);
+  document.getElementById('driver-env-save')?.addEventListener('click', _saveDriverEnv);
+}
+
+function _closeDriverEnvModal() {
+  document.getElementById('driver-env-overlay')?.classList.add('hidden');
+  document.getElementById('driver-env-body').innerHTML = '';
+  if (_envState) _envState.drafts = {};
+  _envState = null;
+  _setEnvFeedback('', '');
+}
+
+function _setEnvFeedback(msg, kind = '') {
+  const el = document.getElementById('driver-env-feedback');
+  if (!el) return;
+  if (!msg) {
+    el.textContent = '';
+    el.className = 'driver-env-feedback hidden';
+    return;
+  }
+  el.textContent = msg;
+  el.className = `driver-env-feedback${kind ? ' ' + kind : ''}`;
+}
+
+async function _openDriverEnvModal(driverId, label) {
+  const overlay = document.getElementById('driver-env-overlay');
+  const titleEl = document.getElementById('driver-env-title');
+  const bodyEl  = document.getElementById('driver-env-body');
+  if (!overlay || !bodyEl) return;
+
+  const state = {
+    driverId,
+    running: false,
+    saving: false,
+    fields: [],
+    drafts: Object.create(null),  // For secrets, '' means keep and null means explicitly reset.
+    candidates: Object.create(null),
+    detecting: Object.create(null),
+  };
+  _envState = state;
+
+  if (titleEl) titleEl.textContent = `${label || driverId} · 连接配置`;
+  bodyEl.innerHTML = '<div class="env-loading">加载配置中…</div>';
+  _updateEnvModalFooter();
+  _setEnvFeedback('', '');
+  overlay.classList.remove('hidden');
+
+  try {
+    const res = await fetch(`/api/drivers/${encodeURIComponent(driverId)}/env`);
+    const json = await res.json();
+    if (state !== _envState) return;
+    if (!res.ok || json.code !== 200) {
+      throw new Error(json.detail || json.message || `HTTP ${res.status}`);
+    }
+    const data = json.data || {};
+    state.running = !!data.running;
+    state.fields = data.fields || [];
+    for (const f of state.fields) {
+      state.drafts[f.env_var] = f.kind === 'secret' ? '' : (f.override ?? '');
+    }
+    _renderDriverEnvBody();
+    // Auto-detect reachable endpoints for URL fields on open
+    const urlFields = state.fields.filter(f => f.kind === 'url');
+    for (const f of urlFields) {
+      _detectDriverEnvField(f.env_var);
+    }
+  } catch (err) {
+    if (state !== _envState) return;
+    bodyEl.innerHTML = `<div class="env-empty-err">无法读取配置：${_escHTML(String(err.message || err))}</div>`;
+  }
+}
+
+function _isFieldCustomized(field) {
+  const raw = _envState.drafts[field.env_var];
+  if (field.kind === 'secret') return raw === '' ? !!field.is_custom : raw !== null;
+  const draft = field.kind === 'text' ? raw : raw.trim();
+  return !!draft && draft !== (field.default || '');
+}
+
+function _updateEnvModalFooter() {
+  const { running, saving, fields } = _envState;
+  document.getElementById('driver-env-body').inert = saving;
+  const saveBtn = document.getElementById('driver-env-save');
+  const resetAllBtn = document.getElementById('driver-env-reset-all');
+  if (saveBtn) {
+    saveBtn.textContent = saving ? (running ? '保存并重启中…' : '保存中…') : (running ? '保存并应用' : '保存配置');
+    saveBtn.disabled = saving || !fields.length;
+  }
+  if (resetAllBtn) {
+    resetAllBtn.disabled = saving || !fields.some(_isFieldCustomized);
+  }
+}
+
+function _formatCandidateDetail(detail) {
+  if (!detail) return '';
+  if (typeof detail === 'string') return detail;
+  if (typeof detail === 'object') {
+    return [
+      detail.sn || detail.serial || detail.accid,
+      detail.model || detail.robot_type || detail.configuration,
+      detail.simulation ? '仿真' : '',
+    ].filter(Boolean).join(' · ');
+  }
+  return '';
+}
+
+function _renderCandidateListHTML(field) {
+  const envVar = field.env_var;
+  const detecting = !!_envState.detecting[envVar];
+  const cands = _envState.candidates[envVar] || [];
+  const draft = (_envState.drafts[envVar] ?? '').trim();
+  const effective = draft || field.default || '';
+
+  if (detecting && cands.length === 0) {
+    return '<div class="env-cand-loading">正在检测可用地址…</div>';
+  }
+  if (cands.length === 0) {
+    return '<div class="env-cand-empty">点击「检测地址」扫描本机与局域网可用端点</div>';
+  }
+  return cands.map(c => {
+    const selected = effective === c.url;
+    const statusCls = c.reachable ? 'online' : 'offline';
+    const detailText = _formatCandidateDetail(c.detail);
+    const latency = c.reachable && c.latency_ms != null ? `${c.latency_ms} ms` : (c.reachable ? '在线' : '未检测到');
+    return `
+      <button type="button" class="env-cand-card${selected ? ' selected' : ''}${c.reachable ? ' reachable' : ''}"
+              data-env-var="${_escAttr(envVar)}"
+              data-url="${_escAttr(c.url)}"
+              data-is-default="${c.is_default ? '1' : '0'}">
+        <span class="env-cand-dot ${statusCls}"></span>
+        <div class="env-cand-main">
+          <div class="env-cand-top">
+            <span class="env-cand-url">${_escHTML(c.url)}</span>
+            <span class="env-cand-tag${c.is_default ? ' default' : ''}">${_escHTML(c.label || c.source || '')}</span>
+            ${c.verified ? '<span class="env-cand-verified">已验证</span>' : ''}
+          </div>
+          ${detailText ? `<div class="env-cand-detail">${_escHTML(detailText)}</div>` : ''}
+        </div>
+        <span class="env-cand-latency ${statusCls}">${_escHTML(latency)}</span>
+      </button>`;
+  }).join('');
+}
+
+function _renderDriverEnvBody() {
+  const bodyEl = document.getElementById('driver-env-body');
+  if (!bodyEl) return;
+
+  if (!_envState.fields.length) {
+    bodyEl.innerHTML = '<div class="env-empty-err">该驱动未声明可配置的连接环境变量。</div>';
+    _updateEnvModalFooter();
+    return;
+  }
+
+  bodyEl.innerHTML = _envState.fields.map(f => {
+    const isCustom = _isFieldCustomized(f);
+    const isSecret = f.kind === 'secret';
+    const canDetect = f.kind === 'url' || f.kind === 'host';
+    const draftVal = isSecret ? '' : _envState.drafts[f.env_var];
+    const placeholder = isSecret
+      ? (f.override_set && _envState.drafts[f.env_var] !== null ? '已设置自定义密钥（留空保持不变）' : '留空使用默认')
+      : (f.default || '未设置默认值');
+    const detecting = !!_envState.detecting[f.env_var];
+
+    return `
+      <div class="env-field" data-env-field="${_escAttr(f.env_var)}">
+        <div class="env-field-header">
+          <div class="env-field-title-wrap">
+            <span class="env-field-label">${_escHTML(f.label || f.env_var)}</span>
+            <code class="env-field-var">${_escHTML(f.env_var)}</code>
+          </div>
+          <span class="env-field-pill ${isCustom ? 'custom' : 'default'}" id="env-pill-${_escAttr(f.env_var)}">${isCustom ? '已自定义' : '官方默认'}</span>
+        </div>
+        ${canDetect ? `
+          <div class="env-detect-section">
+            <div class="env-detect-bar">
+              <span class="env-detect-title">可选地址（点击直接选用）</span>
+              <button type="button" class="svc-btn env-detect-btn" data-action="detect-env" data-env-var="${_escAttr(f.env_var)}" ${detecting ? 'disabled' : ''}>${detecting ? '检测中…' : '重新检测'}</button>
+            </div>
+            <div class="env-cand-list" id="env-cands-${_escAttr(f.env_var)}">${_renderCandidateListHTML(f)}</div>
+          </div>
+        ` : ''}
+        <div class="env-input-row">
+          <input type="${isSecret ? 'password' : 'text'}"
+                 class="env-input"
+                 data-env-input="${_escAttr(f.env_var)}"
+                 value="${_escAttr(draftVal)}"
+                 placeholder="${_escAttr(placeholder)}"
+                 autocomplete="off"
+                 spellcheck="false">
+          ${canDetect ? `<button type="button" class="svc-btn" data-action="probe-input" data-env-var="${_escAttr(f.env_var)}" ${detecting ? 'disabled' : ''}>检测</button>` : ''}
+          <button type="button" class="svc-btn" data-action="reset-field" data-env-var="${_escAttr(f.env_var)}" ${isCustom ? '' : 'disabled'}>恢复默认</button>
+        </div>
+        ${!isSecret && f.default ? `<div class="env-default-hint">官方默认：<code>${_escHTML(f.default)}</code></div>` : ''}
+      </div>`;
+  }).join('');
+
+  // Bind input changes
+  bodyEl.querySelectorAll('.env-input').forEach(input => {
+    input.addEventListener('input', () => {
+      const envVar = input.dataset.envInput;
+      const field = _envState.fields.find(f => f.env_var === envVar);
+      if (!field) return;
+      _envState.drafts[envVar] = input.value;
+      _refreshFieldVisualState(field);
+    });
+  });
+
+  // Bind candidate card clicks
+  bodyEl.querySelectorAll('.env-cand-list').forEach(list => {
+    list.addEventListener('click', e => {
+      const card = e.target.closest('.env-cand-card');
+      if (!card) return;
+      const envVar = card.dataset.envVar;
+      const url = card.dataset.url || '';
+      const isDefault = card.dataset.isDefault === '1';
+      const field = _envState.fields.find(f => f.env_var === envVar);
+      if (!field) return;
+      _envState.drafts[envVar] = isDefault ? '' : url;
+      const input = bodyEl.querySelector(`.env-input[data-env-input="${CSS.escape(envVar)}"]`);
+      if (input) input.value = _envState.drafts[envVar];
+      _refreshFieldVisualState(field);
+    });
+  });
+
+  // Bind detect buttons
+  bodyEl.querySelectorAll('[data-action="detect-env"]').forEach(btn => {
+    btn.addEventListener('click', () => _detectDriverEnvField(btn.dataset.envVar));
+  });
+  bodyEl.querySelectorAll('[data-action="probe-input"]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const envVar = btn.dataset.envVar;
+      const val = (_envState.drafts[envVar] || '').trim();
+      _detectDriverEnvField(envVar, val ? [val] : []);
+    });
+  });
+  bodyEl.querySelectorAll('[data-action="reset-field"]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const envVar = btn.dataset.envVar;
+      const field = _envState.fields.find(f => f.env_var === envVar);
+      if (!field) return;
+      _envState.drafts[envVar] = field.kind === 'secret' ? null : '';
+      const input = bodyEl.querySelector(`.env-input[data-env-input="${CSS.escape(envVar)}"]`);
+      if (input) input.value = '';
+      if (input && field.kind === 'secret') input.placeholder = '留空使用默认';
+      _refreshFieldVisualState(field);
+    });
+  });
+
+  _updateEnvModalFooter();
+}
+
+function _refreshFieldVisualState(field) {
+  const envVar = field.env_var;
+  const isCustom = _isFieldCustomized(field);
+  const pill = document.getElementById(`env-pill-${envVar}`);
+  if (pill) {
+    pill.textContent = isCustom ? '已自定义' : '官方默认';
+    pill.className = `env-field-pill ${isCustom ? 'custom' : 'default'}`;
+  }
+  const resetBtn = document.querySelector(`[data-action="reset-field"][data-env-var="${CSS.escape(envVar)}"]`);
+  if (resetBtn) resetBtn.disabled = !isCustom;
+
+  const candsEl = document.getElementById(`env-cands-${envVar}`);
+  if (candsEl) {
+    const draft = (_envState.drafts[envVar] ?? '').trim();
+    const effective = draft || field.default || '';
+    candsEl.querySelectorAll('.env-cand-card').forEach(card => {
+      card.classList.toggle('selected', card.dataset.url === effective);
+    });
+  }
+  _updateEnvModalFooter();
+}
+
+async function _detectDriverEnvField(envVar, extraUrls = []) {
+  const state = _envState;
+  if (!state || state.saving || state.detecting[envVar]) return;
+  const field = state.fields.find(f => f.env_var === envVar);
+  // Update only the list so detection doesn't replace the input being edited.
+  function showResults(detecting) {
+    state.detecting[envVar] = detecting;
+    const list = document.getElementById(`env-cands-${envVar}`);
+    list.innerHTML = _renderCandidateListHTML(field);
+    document.querySelectorAll(`[data-env-var="${CSS.escape(envVar)}"][data-action]`).forEach(btn => {
+      if (btn.dataset.action === 'reset-field') return;
+      btn.disabled = detecting;
+      if (btn.dataset.action === 'detect-env') btn.textContent = detecting ? '检测中…' : '重新检测';
+    });
+  }
+  showResults(true);
+  try {
+    const res = await fetch(`/api/drivers/${encodeURIComponent(state.driverId)}/env/detect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ env_var: envVar, extra_urls: extraUrls }),
+    });
+    const json = await res.json();
+    if (!res.ok || json.code !== 200) {
+      throw new Error(json.detail || json.message || `HTTP ${res.status}`);
+    }
+    state.candidates[envVar] = json.data?.candidates || [];
+  } catch (err) {
+    if (state === _envState && !state.saving) _setEnvFeedback(`地址检测失败：${err.message || err}`, 'error');
+  } finally {
+    if (state === _envState) showResults(false);
+  }
+}
+
+function _resetAllDriverEnv() {
+  for (const f of _envState.fields) {
+    _envState.drafts[f.env_var] = f.kind === 'secret' ? null : '';
+  }
+  _renderDriverEnvBody();
+}
+
+async function _saveDriverEnv() {
+  const state = _envState;
+  if (!state?.fields.length || state.saving) return;
+  const values = Object.create(null);
+  for (const f of state.fields) {
+    const draft = state.drafts[f.env_var];
+    if (f.kind === 'secret') {
+      if (draft !== '' && (draft !== null || f.override_set)) values[f.env_var] = draft;
+    } else {
+      if (draft === (f.override ?? '')) continue;
+      const raw = f.kind === 'text' ? draft : draft.trim();
+      const value = !raw || raw === f.default ? null : raw;
+      if (value !== f.override) values[f.env_var] = value;
+    }
+  }
+  if (Object.keys(values).length === 0) {
+    _closeDriverEnvModal();
+    return;
+  }
+
+  state.saving = true;
+  _updateEnvModalFooter();
+  _setEnvFeedback('', '');
+
+  try {
+    const res = await fetch(`/api/drivers/${encodeURIComponent(state.driverId)}/env`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ values, apply: state.running }),
+    });
+    const json = await res.json();
+    if (state !== _envState) return;
+    if (!res.ok || json.code !== 200) {
+      throw new Error(json.detail || json.message || `HTTP ${res.status}`);
+    }
+    const data = json.data || {};
+    _setEnvFeedback(data.restarted ? '配置已保存并重启生效' : '配置已保存（下次启动时生效）', 'success');
+    setTimeout(() => { if (state === _envState) _closeDriverEnvModal(); }, 700);
+  } catch (err) {
+    if (state !== _envState) return;
+    state.saving = false;
+    _updateEnvModalFooter();
+    _setEnvFeedback(`配置操作未完成：${err.message || err}`, 'error');
+  } finally {
+    // A failed recreation can still have saved the settings.
+    await _loadStatuses();
   }
 }
