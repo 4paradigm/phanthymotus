@@ -144,7 +144,8 @@ class SpatialActionSequencePlugin:
         self._workspace_bounds_m = _parse_workspace_bounds(self._cfg)
         self._workspace_z_min_m = self._workspace_bounds_m["z"][0]
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
-        self._collision_margin_m = float(self._cfg.get("collision_margin_m") or 0.02)
+        raw_margin = self._cfg.get("collision_margin_m")
+        self._collision_margin_m = max(0.0, float(raw_margin)) if raw_margin is not None else 0.02
         self._urdf_topic_override = str(self._cfg.get("urdf_topic") or "")
         # Effective restart-scoped values (only updated when model is rebuilt / restarted)
         self._eff_workspace_bounds_m = dict(self._workspace_bounds_m)

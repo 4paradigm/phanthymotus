@@ -1728,6 +1728,10 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     assert "right_arm_root" in st_pr["chain_landmarks_m"] and "right_arm_mid" in st_pr["chain_landmarks_m"]
     assert "aim_azimuth_deg" in st_pr["parts"]["head"] and "aim_elevation_deg" in st_pr["parts"]["head"]
     assert "normalized_value" in st_pr["parts"]["right_gripper"]
+    # Explicit collision_margin_m=0.0 must be preserved (never silently coerced to 0.02)
+    p_zero_m = SpatialActionSequencePlugin({"collision_margin_m": 0.0})
+    assert p_zero_m.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.0
+
     # Explicit groups[i].tip_link override is honored when valid and fails closed when absent from URDF
     tip_desc = copy.deepcopy(PRISMATIC_DESC)
     tip_desc["groups"][2]["tip_link"] = "r_fore"
