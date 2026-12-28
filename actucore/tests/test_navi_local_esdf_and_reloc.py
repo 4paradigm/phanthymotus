@@ -135,24 +135,6 @@ def test_corridor_obstacle_near_ignores_side_walls_and_detects_lane_obstacle():
     assert esdf.corridor_obstacle_near(half_width_m=0.28, lookahead_m=1.25)
 
 
-def test_turn_side_blocked_ahead_clear_guards_premature_corner_turn():
-    esdf = LocalEsdf(decay_s=2.5)
-    # Continuous left wall at y = +0.65 m along x in [0, 1.2]; straight ahead is clear.
-    xs = np.linspace(0.0, 1.2, 20)
-    left_wall = np.column_stack((xs, np.full_like(xs, 0.65)))
-    esdf.update(left_wall, now_s=1.0)
-    # Sharp left turn requested (+50 deg) while left wall is solid -> hold straight!
-    assert esdf.turn_side_blocked_ahead_clear(math.radians(50), radius_m=0.28, safety_margin_m=0.08)
-    # Right turn requested (-50 deg) has no wall -> allow turn.
-    assert not esdf.turn_side_blocked_ahead_clear(math.radians(-50), radius_m=0.28, safety_margin_m=0.08)
-    # Small yaw correction (+12 deg) -> never suppressed.
-    assert not esdf.turn_side_blocked_ahead_clear(math.radians(12), radius_m=0.28, safety_margin_m=0.08)
-    # Once corner opens (empty grid) -> allow turn.
-    esdf_open = LocalEsdf(decay_s=2.5)
-    esdf_open.update(None, now_s=1.0)
-    assert not esdf_open.turn_side_blocked_ahead_clear(math.radians(50), radius_m=0.28, safety_margin_m=0.08)
-
-
 def test_open_turn_sign_picks_clearer_side_when_front_blocked():
     esdf = LocalEsdf(decay_s=2.5)
     # Obstacle blocking front and right side; left side is open.

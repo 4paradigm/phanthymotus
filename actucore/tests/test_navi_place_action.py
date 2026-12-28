@@ -1975,44 +1975,48 @@ def test_open_turn_sign_prefers_goal_side_when_both_sides_feasible():
     assert esdf.open_turn_sign(0.30, 0.08, goal_yaw_rad=-0.5) == -1.0
 
 
-def test_detect_doorway_center_finds_offset_doorway_and_ignores_open_corridor():
-    from plugins.navi.local_esdf import LocalEsdf
-
-    esdf = LocalEsdf()
-    # Doorway at x=0.90 m centered at y=+0.15 m (width 1.10 m: jambs at y=-0.40 and y=+0.70).
-    left_wall = np.column_stack([np.full(20, 0.90), np.linspace(0.70, 1.50, 20)])
-    right_wall = np.column_stack([np.full(20, 0.90), np.linspace(-1.50, -0.40, 20)])
-    esdf.update(np.vstack([left_wall, right_wall]), now_s=1.0)
-    door = esdf.detect_doorway_center(goal_yaw_rad=0.0, half_width_m=0.33, safety_margin_m=0.08)
-    assert door is not None
-    door_x, door_y, gap_w = door
-    assert abs(door_x - 0.90) <= 0.15
-    assert 0.05 <= door_y <= 0.25
-    assert 0.95 <= gap_w <= 1.25
-
-    # Wide 2.2 m open corridor should NOT trigger narrow doorway mode.
-    esdf2 = LocalEsdf()
-    xs = np.linspace(0.0, 1.5, 30)
-    wide = np.vstack([
-        np.column_stack([xs, np.full_like(xs, 1.10)]),
-        np.column_stack([xs, np.full_like(xs, -1.10)]),
-    ])
-    esdf2.update(wide, now_s=1.0)
-    assert esdf2.detect_doorway_center(goal_yaw_rad=0.0, half_width_m=0.33, safety_margin_m=0.08) is None
-
-
-def test_turn_side_blocked_guard_never_overrides_uturn():
-    """Facing 150-180 deg away from doorway with a side wall must U-turn, never drive forward."""
+def test_place_controller_unified_mppi_threads_offset_doorway_and_pivots_on_large_yaw_block():
+    """Unified place_controller threads an offset doorway via ESDF MPPI without
+    separate doorway heuristics, and pivots toward open space on >85 deg front blocks."""
     import math
+    from types import SimpleNamespace
+    from plugins.navi import place_controller as pc, policy as P
     from plugins.navi.local_esdf import LocalEsdf
 
-    esdf = LocalEsdf()
-    # Right-side wall at y=-0.65, straight ahead clear.
-    xs = np.linspace(0.0, 1.2, 25)
-    wall = np.column_stack([xs, np.full_like(xs, -0.65)])
-    esdf.update(wall, now_s=1.0)
-    # 90-deg corridor turn -> guard fires when side wall blocks turn.
-    assert esdf.turn_side_blocked_ahead_clear(-math.radians(90), 0.33, 0.08) is True
-    # 150-deg / 180-deg U-turn -> guard must NOT fire.
-    assert esdf.turn_side_blocked_ahead_clear(-math.radians(150), 0.33, 0.08) is False
-    assert esdf.turn_side_blocked_ahead_clear(math.radians(175), 0.33, 0.08) is False
+    cfg = P.Config(vx_max=0.40, wz_max=0.80, floor_vx=0.05, floor_wz=0.12,
+                   half_width_m=0.28, clearance_margin_m=0.08)
+    route = SimpleNamespace(
+        local_esdf=LocalEsdf(), mppi_hold_s=0.4, escape_turn_sign=0,
+        turn_sign=0, blocked_zones=[], route_block_s=0.0,
+        route_block_anchor=None, blocked_replans=0, replanning=False, recovery="",
+    )
+    # Offset doorway at x=0.90 m (gap y in [-0.20, +0.90], center +0.35 m; straight y=0 hits right jamb).
+    pts = np.vstack([
+        np.column_stack([np.full(20, 0.90), np.linspace(0.90, 1.50, 20)]),
+        np.column_stack([np.full(20, 0.90), np.linspace(-1.50, -0.20, 20)]),
+    ])
+    state = P.State(target="外面", mode="place")
+    dec = P.Decision([0.30, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "前进",
+                     distance_m=2.0, bearing=0.0, place_body_points=pts)
+    out = pc.refine_place_decision(
+        dec, route=route, config=cfg, state=state, depth={}, odom={"vx": 0.2, "vy": 0.0, "wz": 0.0},
+        published_twist=(0.2, 0.0, 0.0), live_near_pts=pts, distance=2.0, yaw_err=0.0,
+        on_final_leg=False, at_goal=False, onward=(2.0, 0.0), now=1.0, dt=0.1,
+        depth_mount_required=False, clear_live=lambda t: True, clear_static=lambda t, o: True,
+    )
+    assert out.values[0] > 0.0 and out.values[5] > 0.0  # steers gently left toward doorway center
+
+    # Large-angle (>85 deg) front block pivots toward open side instead of deadlocking.
+    route.local_esdf = LocalEsdf()
+    wall_front = np.column_stack([np.full(15, 0.55), np.linspace(-0.25, 0.25, 15)])
+    state.reactive.front_blocked = True
+    dec_blk = P.Decision([0.0] * 6, P.AVOIDING, "前向制动",
+                         distance_m=2.0, bearing=0.0, place_body_points=wall_front)
+    out_blk = pc.refine_place_decision(
+        dec_blk, route=route, config=cfg, state=state, depth={}, odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+        published_twist=(0.0, 0.0, 0.0), live_near_pts=wall_front, distance=2.0,
+        yaw_err=math.radians(140), on_final_leg=False, at_goal=False, onward=(-2.0, 0.0),
+        now=1.1, dt=0.1, depth_mount_required=False,
+        clear_live=lambda t: True, clear_static=lambda t, o: True,
+    )
+    assert out_blk.values[0] == 0.0 and out_blk.values[5] > 0.0

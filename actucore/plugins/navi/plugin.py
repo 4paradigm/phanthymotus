@@ -46,6 +46,7 @@ from . import camera as camera_mod
 from . import depth as depth_mod
 from . import lidar as lidar_mod
 from . import odom as odom_mod
+from . import place_controller as place_ctrl
 from . import policy as policy_mod
 from . import reactive as reactive_mod
 from .local_esdf import LocalEsdf
@@ -1606,13 +1607,7 @@ class NaviPlugin:
                                                static_map=static_map)
                        for candidate in candidates)
 
-        live_near_pts = decision.place_body_points
-        if live_near_pts is not None and len(live_near_pts):
-            import numpy as _np
-            _arr = _np.asarray(live_near_pts, dtype=float)
-            if _arr.ndim == 2 and _arr.shape[1] >= 2:
-                _near = (_arr[:, 0] >= -0.8) & (_arr[:, 0] <= 2.2) & (_np.abs(_arr[:, 1]) <= 1.5)
-                live_near_pts = _arr[_near] if _near.any() else _arr[:0]
+        live_near_pts = place_ctrl.crop_near_body_points(decision.place_body_points)
 
         def clear_live(twist):
             # Fast live-sensor-only rear-corner/body-sweep guard (no static-map
@@ -1646,443 +1641,27 @@ class NaviPlugin:
                                        distance_m=distance, bearing=0.)
 
         onward = route.path[route.index]
-        # Update the 3 m x 3 m rolling local ESDF with live RGB-D (+ optional LiDAR)
-        # points propagated by odometry so narrow-FOV robots retain side obstacles.
-        ovx = float(odom.get("vx") or 0.0) if isinstance(odom, dict) else float(self._published_twist[0])
-        ovy = float(odom.get("vy") or 0.0) if isinstance(odom, dict) else float(self._published_twist[1])
-        owz = float(odom.get("wz") or 0.0) if isinstance(odom, dict) else float(self._published_twist[2])
-        route.local_esdf.update(
-            decision.place_body_points,
-            odom_delta=(ovx * max(0.0, dt), ovy * max(0.0, dt), owz * max(0.0, dt)),
-            now_s=now,
+        decision = place_ctrl.refine_place_decision(
+            decision,
+            route=route, config=self._config, state=self._state,
+            depth=depth, odom=odom, published_twist=self._published_twist,
+            live_near_pts=live_near_pts, distance=distance, yaw_err=yaw_err,
+            on_final_leg=on_final_leg, at_goal=at_goal, onward=onward,
+            now=now, dt=dt, depth_mount_required=self._depth_mount_required,
+            clear_live=clear_live, clear_static=clear,
         )
-        if not decision.publishes:
-            # A missing mount or another local safety veto must brake the
-            # previous packet on this tick too.
-            decision.values = stop
-        else:
-            # Unified MPPI continuous obstacle avoidance over the rolling local ESDF:
-            # engages both during normal forward approach when an obstacle is within
-            # 1.35 m AND when reactive front-braking fired despite side clearance,
-            # replacing abrupt stop-then-turn state flips with smooth curving motion.
-            front_brake_avoidable = (
-                decision.status == policy_mod.AVOIDING
-                and self._state.reactive.front_blocked
-                and not any(decision.values)
-                and distance > 0.45
-                and abs(yaw_err) <= math.radians(85)
-                and decision.place_body_points is not None and len(decision.place_body_points) > 0
-            )
-            if (live_near_pts is not None and len(live_near_pts) > 0
-                    and route.local_esdf.corridor_obstacle_near(
-                        self._config.half_width_m, lookahead_m=1.05,
-                        margin_m=max(0.08, self._config.clearance_margin_m),
-                    )):
-                route.mppi_hold_s = 0.4
-            else:
-                route.mppi_hold_s = max(0.0, route.mppi_hold_s - max(0.0, dt))
-            forward_near_obs = (
-                decision.status == policy_mod.APPROACHING
-                and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
-                and not self._state.reactive.front_blocked
-                and distance > 0.45 and abs(yaw_err) <= math.radians(75)
-                and decision.place_body_points is not None and len(decision.place_body_points) > 0
-                and route.mppi_hold_s > 0.0
-            )
-            if (not on_final_leg and distance > 0.60
-                    and math.radians(25) < abs(yaw_err) < math.radians(110)
-                    and self._published_twist[0] > 0.05
-                    and not self._state.reactive.front_blocked
-                    and decision.place_body_points is not None and len(decision.place_body_points) > 0
-                    and route.local_esdf.turn_side_blocked_ahead_clear(
-                        yaw_err, self._config.half_width_m, max(0.08, self._config.clearance_margin_m)
-                    )
-                    and not route.grid.segment_hits_occupied(
-                        (x, y), (x + 0.85 * math.cos(yaw), y + 0.85 * math.sin(yaw))
-                    )):
-                glide_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.75, 0.35))
-                if glide_vx > 0.0 and clear_live((glide_vx, 0.0, 0.0)):
-                    decision.values = [0.] * ACTION_DIM
-                    decision.values[0] = glide_vx
-                    decision.status = policy_mod.APPROACHING
-                    decision.reason = "实景转角未开：沿走廊直行待路口开启"
-            elif (not on_final_leg
-                    and not self._state.reactive.front_blocked
-                    and decision.status == policy_mod.APPROACHING
-                    and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
-                    and abs(yaw_err) <= math.radians(35)
-                    and live_near_pts is not None and len(live_near_pts) > 0
-                    and (door := route.local_esdf.detect_doorway_center(
-                        yaw_err, self._config.half_width_m,
-                        max(0.08, self._config.clearance_margin_m),
-                    )) is not None):
-                # Dedicated doorway centering mode: align cleanly to the geometric
-                # centerline of a narrow doorway (< 1.30 m) and traverse steadily
-                # without lateral wall-repulsion veering or corridor oscillation.
-                door_x, door_y, _ = door
-                door_yaw = max(-0.25, min(0.25, math.atan2(door_y, max(0.70, door_x))))
-                aligned = abs(door_y) <= 0.12 and abs(door_yaw) <= math.radians(10)
-                door_vx = max(
-                    self._config.floor_vx,
-                    min(self._config.vx_max, 0.24 if aligned else 0.20),
-                )
-                door_wz = (
-                    0.0 if aligned
-                    else max(-0.18, min(0.18, 0.65 * door_yaw))
-                )
-                if 0.0 < abs(door_wz) < self._config.floor_wz_moving:
-                    door_wz = (math.copysign(self._config.floor_wz_moving, door_wz)
-                               if abs(door_wz) >= 0.5 * self._config.floor_wz_moving else 0.0)
-                if clear_live((door_vx, 0.0, door_wz)):
-                    decision.values = [0.] * ACTION_DIM
-                    decision.values[0] = door_vx
-                    decision.values[5] = door_wz
-                    decision.status = policy_mod.APPROACHING
-                    decision.reason = ("过门对准：沿门洞中心线平稳通过"
-                                       if aligned else "过门对准：修正横向偏移对正门洞")
-                    route.mppi_hold_s = 0.0
-            elif forward_near_obs or front_brake_avoidable:
-                mppi_vx_max = (
-                    min(self._config.vx_max, float(decision.values[0]))
-                    if forward_near_obs else self._config.vx_max * 0.55
-                )
-                mppi_cmd = route.local_esdf.mppi_step(
-                    distance, yaw_err,
-                    vx_max=mppi_vx_max,
-                    wz_max=self._config.wz_max,
-                    floor_vx=self._config.floor_vx,
-                    floor_wz_moving=self._config.floor_wz_moving,
-                    radius_m=self._config.half_width_m,
-                    half_length_m=max(self._config.half_width_m, 0.5 * (self._config.reactive_rear_m or 0.0)),
-                    safety_margin_m=max(0.08, self._config.clearance_margin_m),
-                    prev_vx=float(self._published_twist[0]),
-                    prev_wz=float(self._published_twist[2]),
-                )
-                applied_mppi = None
-                if mppi_cmd is not None:
-                    if clear_live((mppi_cmd[0], 0.0, mppi_cmd[1])):
-                        applied_mppi = mppi_cmd
-                    else:
-                        slow_vx = max(self._config.floor_vx, mppi_cmd[0] * 0.6)
-                        if slow_vx > 0.0 and clear_live((slow_vx, 0.0, mppi_cmd[1])):
-                            applied_mppi = (slow_vx, mppi_cmd[1])
-                if applied_mppi is not None:
-                    if front_brake_avoidable:
-                        decision.values = [0.] * ACTION_DIM
-                        decision.status = policy_mod.APPROACHING
-                        decision.reason = "局部 MPPI 平滑绕障"
-                    decision.values[0], decision.values[5] = applied_mppi[0], applied_mppi[1]
-                elif (front_brake_avoidable and not decision.static_reverse_candidate
-                      and self._config.wz_max > 0.):
-                    turn_dir = route.local_esdf.open_turn_sign(
-                        self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
-                        prev_sign=route.escape_turn_sign, goal_yaw_rad=yaw_err,
-                    )
-                    if turn_dir is not None:
-                        wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
-                        if clear_live((0.0, 0.0, wz_esc)):
-                            route.escape_turn_sign = 1 if turn_dir > 0 else -1
-                            decision.values = [0.] * ACTION_DIM
-                            decision.values[5] = wz_esc
-                            decision.status = policy_mod.AVOIDING
-                            decision.reason = "前向受阻：朝实时开阔侧转向脱困"
-            elif (decision.status == policy_mod.AVOIDING
-                  and self._state.reactive.front_blocked
-                  and not any(decision.values)
-                  and distance > 0.45
-                  and abs(yaw_err) > math.radians(85)
-                  and not decision.static_reverse_candidate
-                  and self._config.wz_max > 0.
-                  and decision.place_body_points is not None and len(decision.place_body_points) > 0):
-                turn_dir = route.local_esdf.open_turn_sign(
-                    self._config.half_width_m, max(0.08, self._config.clearance_margin_m),
-                    prev_sign=route.escape_turn_sign, goal_yaw_rad=yaw_err,
-                )
-                if turn_dir is not None:
-                    wz_esc = turn_dir * max(self._config.floor_wz, min(0.40, self._config.wz_max * 0.6))
-                    if clear_live((0.0, 0.0, wz_esc)):
-                        route.escape_turn_sign = 1 if turn_dir > 0 else -1
-                        decision.values = [0.] * ACTION_DIM
-                        decision.values[5] = wz_esc
-                        decision.status = policy_mod.AVOIDING
-                        decision.reason = "前向受阻：朝实时开阔侧转向脱困"
-            if decision.values and decision.values[0] > 0.0:
-                route.escape_turn_sign = 0
-        if decision.publishes and any(decision.values):
-            vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
-            # Asymmetric cruise slew-rate smoother: never delay emergency braking
-            # (vx <= 0), but smooth continuous forward speed and yaw transitions
-            # across reactive/MPPI/doorway handoffs to eliminate step jerks.
-            prev_vx = float(self._published_twist[0])
-            prev_wz = float(self._published_twist[2])
-            if (vx > 0.05 and prev_vx > 0.05
-                    and not self._state.reactive.front_blocked
-                    and decision.place_body_points is not None
-                    and len(decision.place_body_points) > 0):
-                max_dvx_up = max(0.06, 0.60 * max(0.0, dt))
-                max_dvx_dn = max(0.08, 0.80 * max(0.0, dt))
-                if vx - prev_vx > max_dvx_up:
-                    cand_vx = prev_vx + max_dvx_up
-                    if clear_live((cand_vx, vy, wz)):
-                        vx = cand_vx
-                        decision.values[0] = vx
-                elif prev_vx - vx > max_dvx_dn:
-                    cand_vx = max(self._config.floor_vx, prev_vx - max_dvx_dn)
-                    if clear_live((cand_vx, vy, wz)):
-                        vx = cand_vx
-                        decision.values[0] = vx
-                max_dwz = max(0.18, 1.8 * max(0.0, dt))
-                if abs(wz - prev_wz) > max_dwz:
-                    cand_wz = prev_wz + math.copysign(max_dwz, wz - prev_wz)
-                    if clear_live((vx, vy, cand_wz)):
-                        wz = cand_wz
-                        decision.values[5] = wz
-            # Heading hysteresis for high-deadband robots: prevent small yaw errors
-            # from being silently zeroed out, and prevent chattering around 0 deg.
-            # Live RGB-D (+ optional LiDAR) inside policy_mod.decide_command governs
-            # real-time collision safety; do not veto open real-world motion on stale
-            # static-map cells here.
-            if vx > 0. and wz == 0. and self._config.floor_wz_moving > 0.:
-                enter_rad = math.radians(10)
-                exit_rad = math.radians(5)
-                if abs(yaw_err) >= enter_rad or (route.turn_sign != 0 and abs(yaw_err) >= exit_rad
-                                                 and (yaw_err > 0) == (route.turn_sign > 0)):
-                    wz_boost = math.copysign(self._config.floor_wz_moving, yaw_err)
-                    if clear_live((vx, vy, wz_boost)):
-                        wz = wz_boost
-                        decision.values[5] = wz_boost
-                        route.turn_sign = 1 if wz_boost > 0 else -1
-                elif abs(yaw_err) < exit_rad:
-                    route.turn_sign = 0
-            elif wz != 0.:
-                route.turn_sign = 1 if wz > 0 else -1
-            if not clear_live((vx, vy, wz)):
-                if (vx == 0. and wz == 0. and vy != 0.
-                        and decision.checked_alt_vy
-                        and clear_live((0., decision.checked_alt_vy, 0.))):
-                    alt_twist = [0.] * ACTION_DIM
-                    alt_twist[1] = decision.checked_alt_vy
-                    decision = policy_mod.Decision(
-                        alt_twist, policy_mod.AVOIDING, "反应式避障：侧移绕障",
-                        distance_m=decision.distance_m, bearing=decision.bearing,
-                        place_body_points=decision.place_body_points,
-                    )
-                else:
-                    pivot = decision.checked_pivot_wz
-                    found_forward = False
-                    if vx > 0.:
-                        candidates = []
-                        if wz and not vy:
-                            candidates.append((vx, 0., 0.))
-                        if wz:
-                            candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25)])
-                        candidates.extend([(vx * scale, vy * scale, wz * scale) for scale in (.75, .6, .35)])
-                        if wz:
-                            candidates.append((vx * .6, vy * .6, wz * .25))
-                        fvx = self._config.floor_vx
-                        if fvx > 0. and vx > fvx:
-                            ratio = fvx / vx
-                            candidates.append((fvx, vy * ratio, wz * ratio))
-                            if wz:
-                                candidates.append((fvx, vy * ratio, wz * .25))
-                            if not vy:
-                                candidates.append((fvx, 0., 0.))
-                        elif wz and not vy:
-                            candidates.append((vx * .5, 0., 0.))
-                        seen = set()
-                        for svx, svy, swz in candidates:
-                            if (svx, svy, swz) in seen:
-                                continue
-                            seen.add((svx, svy, swz))
-                            if (svx < self._config.floor_vx
-                                    or (svy and abs(svy) < self._config.floor_vy)
-                                    or (swz and abs(swz) < self._config.floor_wz_moving)):
-                                continue
-                            if clear_live((svx, svy, swz)):
-                                stop[0], stop[1], stop[5] = svx, svy, swz
-                                found_forward = True
-                                break
-                    if not found_forward and pivot and clear_live((0., 0., pivot)):
-                        stop[5] = pivot
-                    elif (not found_forward and vx == 0. and wz != 0.
-                          and not self._state.reactive.front_blocked
-                          and self._config.vx_max > 0.):
-                        # In-place pivot blocked by a side/rear wall: if forward space is clear,
-                        # pull forward first to gain rotational clearance instead of stalling.
-                        pull_vx = max(self._config.floor_vx, min(0.25, self._config.vx_max * 0.55))
-                        pull_wz = max(self._config.floor_wz_moving, min(0.25, self._config.wz_max * 0.4))
-                        pull_candidates = [(pull_vx, 0., 0.), (max(self._config.floor_vx, pull_vx * 0.65), 0., 0.)]
-                        if pull_wz > 0. and pull_wz <= self._config.wz_max:
-                            pull_candidates.extend([
-                                (max(self._config.floor_vx, pull_vx * 0.75), 0., math.copysign(pull_wz, wz)),
-                                (max(self._config.floor_vx, pull_vx * 0.75), 0., -math.copysign(pull_wz, wz)),
-                            ])
-                        for pvx, pvy, pwz in pull_candidates:
-                            if pvx >= self._config.floor_vx and clear_live((pvx, pvy, pwz)):
-                                stop[0], stop[1], stop[5] = pvx, pvy, pwz
-                                found_forward = True
-                                break
-                    reason_text = ("贴墙避障：先向前拉出转向净空"
-                                   if (found_forward and vx == 0. and wz != 0.)
-                                   else "近场实时障碍限制车身扫掠")
-                    decision = policy_mod.Decision(
-                        stop, policy_mod.AVOIDING, reason_text,
-                        distance_m=decision.distance_m, bearing=decision.bearing,
-                        place_body_points=decision.place_body_points,
-                        static_reverse_candidate=decision.static_reverse_candidate,
-                    )
-        if decision.values and abs(decision.values[1]) > 1e-6:
-            self._state.reverse_stuck_s = 0.0
-        # Wall-hugging pivot deadlock escape: when in-place rotation is blocked
-        # by a wall beside/behind the chassis (`not front_blocked`, `cmd == (0,0)`),
-        # pull straight forward slightly to open pivot clearance before resuming turn.
-        if (decision.status == policy_mod.AVOIDING
-                and (not decision.values or not any(decision.values))
-                and not self._state.reactive.front_blocked
-                and not on_final_leg
-                and "原地转向净空不足" in (decision.reason or "")):
-            pull_vx = max(self._config.floor_vx, min(self._config.vx_max * 0.6, 0.18))
-            if pull_vx > 0.0 and clear_live((pull_vx, 0.0, 0.0)):
-                pull_cmd = [0.] * ACTION_DIM
-                pull_cmd[0] = pull_vx
-                decision = policy_mod.Decision(
-                    pull_cmd, policy_mod.AVOIDING, "贴墙避障：先向前拉出转向净空",
-                    distance_m=decision.distance_m, bearing=decision.bearing,
-                    place_body_points=decision.place_body_points,
-                )
-        # Static-map-guarded bounded short reverse escape for place_route
-        # without LiDAR when trapped in front+pivot deadlock with no lateral
-        # escape: requires both rear blind-zone memory clear (checked in
-        # policy.py) and static NavigationMap + place_body_points clear().
-        if (decision.status == policy_mod.AVOIDING
-                and (not decision.values or not any(decision.values))
-                and decision.static_reverse_candidate
-                and (self._state.reverse_cooldown_s <= 0.0 or self._state.reverse_escaping)):
-            rev_speed = max(self._config.reverse_escape_speed, self._config.floor_vx)
-            rev_vx = max(self._config.vx_min, -rev_speed)
-            has_live_lidar = bool(depth and depth.get("lidar_verified_mount"))
-            max_static_rev_m = (
-                self._config.reverse_escape_max_m
-                if has_live_lidar
-                else min(self._config.reverse_escape_max_m, _PLACE_STATIC_REVERSE_MAX_M)
-            )
-            rev_clear = (clear_live((rev_vx, 0., 0.)) if has_live_lidar
-                         else clear((rev_vx, 0., 0.), onward))
-            if (abs(rev_vx) >= self._config.floor_vx - 1e-6 and rev_clear):
-                self._state.reverse_stuck_s += max(0.0, dt)
-                if ((self._state.reverse_stuck_s >= self._config.reverse_escape_wait_s
-                     or self._state.reverse_escaping)
-                        and self._state.reverse_escape_m < max_static_rev_m):
-                    self._state.reverse_escaping = True
-                    odom_vx = odom.get("vx") if isinstance(odom, dict) else None
-                    meas_rev = (abs(min(0.0, float(odom_vx)))
-                                if isinstance(odom_vx, (int, float)) and math.isfinite(odom_vx)
-                                else 0.0)
-                    step_m = max(meas_rev, abs(rev_vx) * 0.5) * max(0.0, dt)
-                    self._state.reverse_escape_m += step_m
-                    rev_twist = [0.] * ACTION_DIM
-                    rev_twist[0] = rev_vx
-                    decision = policy_mod.Decision(
-                        rev_twist, policy_mod.AVOIDING, "反应式避障：地图护航短距后退脱困",
-                        distance_m=decision.distance_m, bearing=decision.bearing,
-                        place_body_points=decision.place_body_points,
-                    )
-        # Final-step deadband unsticking when already close (<= 0.45 m) to the goal.
-        if (on_final_leg and distance <= .45 and not at_goal
-                and decision.status not in (policy_mod.ARRIVED, policy_mod.BLIND, policy_mod.FAILED)
-                and (not self._depth_mount_required or decision.place_body_points is not None)):
-            if not decision.values or not any(decision.values):
-                fvx = self._config.floor_vx
-                if (fvx > 0. and not self._state.reactive.front_blocked
-                        and abs(yaw_err) <= math.radians(25)
-                        and clear_live((fvx, 0., 0.))):
-                    creep = [0.] * ACTION_DIM
-                    creep[0] = fvx
-                    decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",
-                                                   distance_m=distance, bearing=decision.bearing)
-        en_route = (
-            not at_goal
-            and not was_recovering
-            and not route.recovery
-            and decision.status not in (policy_mod.BLIND, policy_mod.ARRIVED, policy_mod.FAILED)
-            and goal_dist > max(0.85, self._config.obstacle_stop_m + 0.25)
-        )
-        if not en_route:
-            route.route_block_s = 0.0
-            route.route_block_anchor = None
-        else:
-            if (route.route_block_anchor is None
-                    or math.hypot(x - route.route_block_anchor[0], y - route.route_block_anchor[1]) >= 0.35):
-                route.route_block_anchor = (x, y)
-                route.route_block_s = 0.0
-            turning_in_place = (
-                not self._state.reactive.front_blocked
-                and decision.values is not None
-                and abs(decision.values[5]) >= max(0.05, self._config.floor_wz)
-                and (decision.status == policy_mod.ALIGNING or abs(yaw_err) > math.radians(45))
-            )
-            blocked_tick = (
-                not turning_in_place
-                and (
-                    decision.status == policy_mod.AVOIDING
-                    or self._state.reactive.front_blocked
-                    or not decision.values
-                    or decision.values[0] <= 0.02
-                )
-            )
-            if blocked_tick:
-                route.route_block_s += max(0.0, dt)
-                if route.route_block_s >= 5.5 and route.blocked_replans < 5 and not route.replanning:
-                    stamp_dist = 0.75
-                    pts = decision.place_body_points
-                    if pts is not None and len(pts) > 0:
-                        import numpy as np
-                        arr = np.asarray(pts, dtype=float)
-                        if arr.ndim == 2 and arr.shape[1] >= 2:
-                            fx = arr[:, 0]
-                            fy = arr[:, 1]
-                            corridor = (
-                                np.isfinite(fx) & np.isfinite(fy)
-                                & (fx >= 0.15) & (fx <= 1.35)
-                                & (np.abs(fy) <= self._config.half_width_m + 0.15)
-                            )
-                            if corridor.any():
-                                cfx = fx[corridor]
-                                near_front = cfx <= float(np.min(cfx)) + 0.30
-                                stamp_dist = max(0.45, min(1.05, float(np.median(cfx[near_front]))))
-                    if distance > 1e-3:
-                        ux, uy = dx / distance, dy / distance
-                    else:
-                        ux, uy = math.cos(yaw), math.sin(yaw)
-                    bx = x + stamp_dist * ux
-                    by = y + stamp_dist * uy
-                    zone_radius = max(
-                        0.42,
-                        self._config.half_width_m + max(0.08, self._config.clearance_margin_m),
-                    )
-                    duplicate = any(
-                        math.hypot(bx - zx, by - zy) < max(0.45, zone_radius)
-                        for zx, zy, _ in route.blocked_zones
-                    )
-                    if not duplicate:
-                        route.blocked_zones.append((bx, by, zone_radius))
-                        if len(route.blocked_zones) > 12:
-                            route.blocked_zones.pop(0)
-                    route.blocked_replans += 1
-                    route.route_block_s = 0.0
-                    route.route_block_anchor = None
-                    log.info(
-                        "navi: passage blocked for >=5.5s near (%.2f, %.2f) (r=%.2fm); "
-                        "stamping blocked zone #%d and replanning alternate route",
-                        bx, by, zone_radius, len(route.blocked_zones),
-                    )
-                    route.replanning = True
-                    route.recovery = "planning"
-                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                     daemon=True, name="navi_place_replan").start()
-                    return wait_for_route("前方通道受阻，正在重新规划绕行路线")
-            else:
-                route.route_block_s = max(0.0, route.route_block_s - max(0.0, dt))
+        if place_ctrl.update_blocked_zone(
+            decision,
+            route=route, config=self._config, state=self._state,
+            x=x, y=y, yaw=yaw, dx=dx, dy=dy, distance=distance,
+            yaw_err=yaw_err, goal_dist=goal_dist, at_goal=at_goal,
+            was_recovering=was_recovering, dt=dt,
+        ):
+            route.replanning = True
+            route.recovery = "planning"
+            threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                             daemon=True, name="navi_place_replan").start()
+            return wait_for_route("前方通道受阻，正在重新规划绕行路线")
         if not at_goal:
             if goal_dist > near_goal_zone_m + .15:
                 route.near_goal_best_m = None
@@ -3394,7 +2973,7 @@ class NaviPlugin:
                 feedback_age = self._odom_max_age_ms
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
                 depth_age = self._config.max_depth_age_ms or max_age
-                registered_age = max(depth_age, 1050) if self._config.max_depth_age_ms is None else depth_age
+                registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
                 fresh_verified_lidar = (
                     self._lidar_points is not None
                     and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms

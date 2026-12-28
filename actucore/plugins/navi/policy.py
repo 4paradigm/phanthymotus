@@ -72,7 +72,8 @@ import numpy as np
 from . import coordination as coordination_mod, depth as depth_mod, lidar as lidar_mod, reactive
 from .camera import half_fov as _resolve_half_fov
 from .camera import half_vfov as _resolve_half_vfov
-from .track import TENTATIVE, Tracker
+from .track import (TENTATIVE, Tracker, backproject_box_to_depth,
+                    coasted_person_mask)
 
 # Status values. `arrived` and `stuck` are terminal for one `navigate_to`;
 # the rest are things that happen on the way.
@@ -1776,59 +1777,233 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
     return None
 
 
-def _backproject_box_to_depth(box, motion, range_m: float, config: Config):
-    """Map a current-frame normalized bbox back to an ego-registered depth frame."""
-    x1, y1, x2, y2 = box
-    if not (0. <= x1 < x2 <= 1. and 0. <= y1 < y2 <= 1.):
-        return None
-    forward, left, yaw = motion
-    c, s = math.cos(yaw), math.sin(yaw)
-    z = max(0.5, float(range_m))
-    intr = config.reactive_intrinsics
-    half_tan = math.tan(config.half_fov_rad)
+def _search_lost_target(
+    *, detections, depth, config, state, ego, dt, odom, rear, raw_obstacles,
+    use_body, forward_stop, paired_ms, detouring, search_view, scan_after_detour,
+):
+    """Rotate in place to reacquire a lost visual target, gated by swept turn clearance."""
+    stop = _twist(0., 0., 0.)
+    avoid = state.reactive
+    angle = avoid.last_target_yaw
+    yaw_limit = min(config.search_rate, config.wz_max)
+    initial = angle is None and not detouring
+    if initial:
+        objects = (detections or {}).get("objects")
+        if not isinstance(objects, list):
+            return Decision(None, BLIND, "首次搜索：等待有效检测")
+        if select_target(objects, state.target, config) is not None:
+            return Decision(stop if any(state.commanded) else None, SEARCHING, "首次搜索：等待目标确认")
+    if not search_view or yaw_limit <= 0 or (
+            not initial and (angle is None or state.searching_for_s >= config.search_timeout_s)):
+        return Decision(None, BLIND, "反应式避障：等待目标")
+    if yaw_limit < config.floor_wz:
+        return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
+    search_pts = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                  if len(avoid.near_points) and len(raw_obstacles)
+                  else (avoid.near_points[:, :2] if len(avoid.near_points) else raw_obstacles))
+    turn_clear = reactive.turning_clear(
+        search_pts, avoid.near_front, front=0., rear=rear,
+        half_width=config.half_width_m, padding=.10 * config.half_width_m,
+        turn_radius=config.turn_radius_m,
+    )
+    if initial or turn_clear or any(state.commanded):
+        brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+        if brake is not None:
+            return brake
+    if not turn_clear:
+        return Decision(stop if initial and any(state.commanded) else None,
+                        BLIND, "反应式避障：等待目标，原地转向净空不足")
+    if initial:
+        return _search(config, state, dt, odom, initial=True)
+    hint = None
+    if avoid.remaining <= 0. and state.target.lower().split("#", 1)[0] == "person":
+        hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
+    if hint is None:
+        if (state.tracker.track is not None and state.tracker.track.state == TENTATIVE
+                and state.tracker.track.hits >= 2):
+            return Decision(stop if any(state.commanded) else None, SEARCHING,
+                            "反应式避障：候选人可见，暂停旋转等待确认")
+        sweep = angle - state.last_seen_side * config.half_fov_rad
+        candidate = state.tracker.search_hint
+        keep_in_view = (scan_after_detour and candidate is not None
+                        and angle * candidate.border_turn > 0. and angle * sweep < 0.)
+        tolerance = reactive.return_tolerance(config.floor_wz)
+        if not keep_in_view:
+            angle = sweep
+            if -angle * state.last_seen_side <= tolerance:
+                if candidate is not None:
+                    return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
+                if state.tracker.track is not None and state.tracker.track.state == TENTATIVE:
+                    return Decision(stop if any(state.commanded) else None, SEARCHING,
+                                    "反应式避障：候选人可见，暂停旋转等待确认")
+                if state.searched_rad < min(math.pi, config.search_sweep_rad):
+                    rate = min(yaw_limit, max(config.floor_wz, config.search_rate))
+                    state.searching_for_s += dt
+                    step_rad = abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else rate * dt
+                    state.searched_rad += step_rad
+                    return Decision(_twist(0., 0., -state.last_seen_side * rate),
+                                    SEARCHING, "反应式避障：扩大范围旋转寻找目标")
+                return Decision(None, BLIND, "反应式避障：等待目标")
+    else:
+        angle = hint
+    state.searching_for_s += dt
+    centered = config.bearing_std_rad
+    if state.tracker.person_continuously_visible:
+        centered = max(centered, config.arrive_align_tol * config.half_fov_rad)
+    if hint is not None and abs(angle) <= centered:
+        return Decision(stop if any(state.commanded) else None, SEARCHING, "反应式避障：候选人居中，等待确认")
+    yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
+    state.searched_rad += abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else yaw * dt
+    reason = "反应式避障：朝候选人转向，等待确认" if hint is not None else "反应式避障：近场清晰，朝最近目标方位复探"
+    return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING, reason)
 
-    def map_x(xn: float) -> float | None:
-        t_now = (xn * intr[0] - 0.5 - intr[2]) / intr[1] if intr is not None else (2. * xn - 1.) * half_tan
-        f_old = c * z + s * (z * t_now) + forward
-        if f_old <= 0.1:
-            return None
-        r_old = -s * z + c * (z * t_now) - left
-        t_old = r_old / f_old
-        if intr is not None:
-            return (t_old * intr[1] + intr[2] + 0.5) / intr[0]
-        return 0.5 + 0.5 * t_old / max(1e-6, half_tan)
 
-    old_x1, old_x2 = map_x(x1), map_x(x2)
-    if old_x1 is None or old_x2 is None:
-        return None
-    lo, hi = max(0., min(old_x1, old_x2)), min(1., max(old_x1, old_x2))
-    if hi - lo < 1e-3:
-        return None
-    return (lo, y1, hi, y2)
+def _apply_reactive_escapes(
+    vx, wz, *, depth, odom, config, state, ego, dt, rear, raw_obstacles,
+    forward_stop, restart_margin, pivot_floor, side_cov, angle, live,
+    distance, bearing, gain, yaw_gain, place_body_points, goal_only_front_block,
+    waypoint,
+):
+    """Apply outermost front/pivot safety filter, holonomic sidestep, and bounded escapes.
 
+    Returns `(early_decision, vx, vy, wz, alt_vy, can_pivot, static_reverse_candidate)`.
+    """
+    avoid = state.reactive
+    avoid.front_blocked = (state.last_clearance is not None
+                           and state.last_clearance <= forward_stop + restart_margin)
+    if avoid.front_blocked:
+        if vx:
+            wz = avoid.standstill_wz or 0.
+        vx = 0.
+    pivot_blocked = (not avoid.turn_clear
+                     or (state.last_clearance is not None
+                         and state.last_clearance < pivot_floor - 1e-4))
+    can_pivot = not pivot_blocked
+    if not vx and pivot_blocked:
+        wz = 0.
+    vy = 0.
+    alt_vy = 0.
+    can_bypass = (not goal_only_front_block and
+                  (waypoint is not None or not live
+                   or (distance is not None and distance > config.arrival_distance_m)))
+    if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
+            and can_bypass
+            and state.last_clearance is not None and state.last_clearance > 0.02):
+        keepout = _keepout_m(config)
+        if len(avoid.near_points):
+            side_obs = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                        if len(raw_obstacles) else avoid.near_points[:, :2])
+        else:
+            side_obs = raw_obstacles
+        cand_dirs = []
+        if abs(avoid.last_heading) >= .20:
+            pref = 1. if avoid.last_heading > 0. else -1.
+            cand_dirs.append(pref)
+            if pivot_blocked:
+                cand_dirs.append(-pref)
+        elif pivot_blocked and len(side_obs):
+            if avoid.side != 0:
+                pref = float(avoid.side)
+            elif abs(angle) >= .10:
+                pref = 1. if angle > 0. else -1.
+            else:
+                pref = float(_open_escape_side(side_obs, rear, state.last_seen_side))
+            cand_dirs = [pref, -pref]
+        clear_dirs = []
+        if cand_dirs and (len(side_obs) or abs(avoid.last_heading) >= .20):
+            for cand_dir in cand_dirs:
+                cov = side_cov[0] if cand_dir > 0. else side_cov[1]
+                if cov < config.coverage_min:
+                    continue
+                if len(side_obs):
+                    rf, rr = side_obs.T
+                    beside_band = (rf >= -rear - .10) & (rf <= forward_stop + .15) & (-cand_dir * rr > 0.)
+                    side_clear = float(np.min(-cand_dir * rr[beside_band], initial=math.inf)) - keepout
+                else:
+                    side_clear = math.inf
+                if side_clear >= .08:
+                    clear_dirs.append(cand_dir)
+        if clear_dirs:
+            lat_speed = min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
+            vy = clear_dirs[0] * lat_speed
+            if len(clear_dirs) > 1:
+                alt_vy = clear_dirs[1] * lat_speed
 
-def _coasted_person_mask(obstacles: np.ndarray, track, config: Config, rear: float, use_body: bool):
-    """Mask a briefly coasted/reacquiring person from steering obstacles without masking walls or foreground blockers."""
-    pf = float(track.position[0]) - (rear / 2. if use_body else 0.)
-    pr = -float(track.position[1])
-    if pf <= 0. or not len(obstacles):
-        return None
-    f, r = obstacles.T
-    near = max(0., pf - config.stop_distance_m)
-    far = pf + max(config.stop_tolerance_m, 0.35)
-    at_goal = (f >= near) & (f <= far)
-    inside = at_goal & (np.abs(r - pr) <= 0.35)
-    if not inside.any():
-        return None
-    adjacent = (at_goal[1:] & at_goal[:-1]
-                & depth_mod._same_surface(f[1:], f[:-1])
-                & (np.abs(r[1:] - r[:-1]) <= 0.12))
-    group = np.cumsum(np.r_[False, ~adjacent])
-    support = np.bincount(group, weights=inside)
-    span = np.bincount(group)
-    associated = 2 * support > span
-    mask = at_goal & associated[group]
-    return mask if mask.any() else None
+    rev_speed = max(config.reverse_escape_speed, config.floor_vx)
+    rev_vx = max(config.vx_min, -rev_speed)
+    can_exec_reverse = (
+        config.allow_reverse_escape
+        and config.vx_min <= -0.05
+        and abs(rev_vx) >= config.floor_vx - 1e-6
+    )
+    if not state.reverse_escaping:
+        state.reverse_cooldown_s = max(0.0, state.reverse_cooldown_s - max(0.0, dt))
+    if (vx > 0.0 and not avoid.front_blocked
+            and state.last_clearance is not None
+            and state.last_clearance > forward_stop + 0.30):
+        state.reverse_cooldown_s = 0.0
+    can_start_reverse = state.reverse_cooldown_s <= 0.0 or state.reverse_escaping
+    trapped_for_reverse = (
+        avoid.front_blocked
+        and pivot_blocked
+        and not vx and not wz and not vy
+        and can_exec_reverse
+        and can_start_reverse
+        and odom is not None
+        and lidar_mod.rear_clear_for_reverse(
+            depth, rear=rear, half_width=_keepout_m(config),
+            back_stop_m=config.reverse_escape_clear_m,
+        )
+    )
+    if trapped_for_reverse:
+        state.reverse_stuck_s += max(0.0, dt)
+        if ((state.reverse_stuck_s >= config.reverse_escape_wait_s or state.reverse_escaping)
+                and state.reverse_escape_m < config.reverse_escape_max_m):
+            state.reverse_escaping = True
+            step_m = max(abs(min(0.0, float(ego[0]))), abs(rev_vx) * 0.5) * max(0.0, dt)
+            state.reverse_escape_m += step_m
+            return (Decision(_twist(rev_vx, 0.0, 0.0), AVOIDING,
+                             "反应式避障：雷达护航短距后退脱困",
+                             distance_m=distance, bearing=bearing,
+                             place_body_points=place_body_points,
+                             k_fwd_effective=gain, k_yaw_effective=yaw_gain),
+                    vx, vy, wz, alt_vy, can_pivot, False)
+    else:
+        if not pivot_blocked or not avoid.front_blocked or vx > 0.0:
+            if state.reverse_escaping and state.reverse_escape_m >= 0.05:
+                state.reverse_cooldown_s = 4.0
+            state.reverse_stuck_s = 0.0
+            state.reverse_escape_m = 0.0
+            state.reverse_escaping = False
+
+    static_reverse_candidate = (
+        waypoint is not None
+        and avoid.front_blocked
+        and pivot_blocked
+        and not vx and not wz
+        and can_bypass
+        and can_exec_reverse
+        and can_start_reverse
+        and odom is not None
+        and _rear_memory_clear(raw_obstacles, avoid.near_points, rear=rear, keepout=_keepout_m(config))
+    )
+    if avoid.front_blocked and not vx and not vy and not wz and can_bypass:
+        avoid.front_blocked_s += dt
+        esc_wz = _try_front_hold_escape(config, state, raw_obstacles, rear, forward_stop,
+                                        state.last_clearance, avoid.front_blocked_s,
+                                        pivot_floor=pivot_floor)
+        if esc_wz is not None:
+            return (Decision(_twist(0., 0., esc_wz),
+                             AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
+                             distance_m=distance, bearing=bearing,
+                             place_body_points=place_body_points,
+                             k_fwd_effective=gain, k_yaw_effective=yaw_gain),
+                    vx, vy, wz, alt_vy, can_pivot, static_reverse_candidate)
+    else:
+        avoid.front_blocked_s = 0.
+        if not avoid.front_blocked:
+            state.front_hold_escape_side = 0
+    return None, vx, vy, wz, alt_vy, can_pivot, static_reverse_candidate
 
 
 def observe_place_obstacles(depth, odom, config, state, dt):
@@ -2018,7 +2193,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                     det_cap = (detections or {}).get("capture_stamp_ns")
                     frame_ok = (det_cap is None and not det_frame) or (bool(det_frame) and det_frame == frame)
                     if frame_ok:
-                        shifted = _backproject_box_to_depth(target_box, motion, track.range_m, config)
+                        shifted = backproject_box_to_depth(target_box, motion, track.range_m, config)
                         if shifted is not None:
                             person = target_obj
                             box = shifted
@@ -2026,7 +2201,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                     det_ts = (detections or {}).get("timestamp")
                     det_ms = det_ts * 1000. if type(det_ts) in (int, float) and math.isfinite(det_ts) else None
                     if det_ms is not None and host is not None and det_ms - host > 150.:
-                        shifted = _backproject_box_to_depth(box, motion, track.range_m, config)
+                        shifted = backproject_box_to_depth(box, motion, track.range_m, config)
                         if shifted is not None:
                             box = shifted
             if box and person.get("name", "").lower() == "person":
@@ -2169,84 +2344,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                               or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
     if scan_after_detour or (waypoint is None and not available and not detouring
                              and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
-        angle = state.reactive.last_target_yaw
-        yaw_limit = min(config.search_rate, config.wz_max)
-        # Sweep towards the last sighting and up to one half-view beyond it.
-        # Both the compensated angle and the existing search timeout bound a
-        # pivot, including when a stationary base reports zero yaw.
-        initial = angle is None and not detouring
-        if initial:
-            objects = (detections or {}).get("objects")
-            if not isinstance(objects, list):
-                return Decision(None, BLIND, "首次搜索：等待有效检测")
-            if select_target(objects, state.target, config) is not None:
-                return Decision(stop if any(state.commanded) else None, SEARCHING, "首次搜索：等待目标确认")
-        if not search_view or yaw_limit <= 0 or (not initial and
-                (angle is None or state.searching_for_s >= config.search_timeout_s)):
-            return Decision(None, BLIND, "反应式避障：等待目标")
-        if yaw_limit < config.floor_wz:
-            return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
-        search_pts = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
-                      if len(avoid.near_points) and len(raw_obstacles)
-                      else (avoid.near_points[:, :2] if len(avoid.near_points) else raw_obstacles))
-        turn_clear = reactive.turning_clear(search_pts, avoid.near_front, front=0., rear=rear,
-                                            half_width=config.half_width_m, padding=.10 * config.half_width_m,
-                                            turn_radius=config.turn_radius_m)
-        if initial or turn_clear or any(state.commanded):
-            brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
-            if brake is not None:
-                return brake
-        if not turn_clear:
-            return Decision(stop if initial and any(state.commanded) else None,
-                            BLIND, "反应式避障：等待目标，原地转向净空不足")
-        if initial:
-            return _search(config, state, dt, odom, initial=True)
-        hint = None
-        if avoid.remaining <= 0. and state.target.lower().split("#", 1)[0] == "person":
-            hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
-        if hint is None:
-            if (state.tracker.track is not None and state.tracker.track.state == TENTATIVE
-                    and state.tracker.track.hits >= 2):
-                return Decision(stop if any(state.commanded) else None, SEARCHING,
-                                "反应式避障：候选人可见，暂停旋转等待确认")
-            sweep = angle - state.last_seen_side * config.half_fov_rad
-            candidate = state.tracker.search_hint
-            # After the tail clears, an outward sweep can lose an edge box
-            # before the next images arrive. Aim at the saved target while
-            # checking it, without accepting the new person's bearing.
-            keep_in_view = (scan_after_detour and candidate is not None
-                            and angle * candidate.border_turn > 0. and angle * sweep < 0.)
-            tolerance = reactive.return_tolerance(config.floor_wz)
-            if not keep_in_view:
-                angle = sweep
-                if -angle * state.last_seen_side <= tolerance:
-                    if candidate is not None:
-                        return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
-                    if state.tracker.track is not None and state.tracker.track.state == TENTATIVE:
-                        return Decision(stop if any(state.commanded) else None, SEARCHING,
-                                        "反应式避障：候选人可见，暂停旋转等待确认")
-                    if state.searched_rad < min(math.pi, config.search_sweep_rad):
-                        rate = min(yaw_limit, max(config.floor_wz, config.search_rate))
-                        state.searching_for_s += dt
-                        step_rad = abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else rate * dt
-                        state.searched_rad += step_rad
-                        return Decision(_twist(0., 0., -state.last_seen_side * rate),
-                                        SEARCHING, "反应式避障：扩大范围旋转寻找目标")
-                    return Decision(None, BLIND, "反应式避障：等待目标")
-        else:
-            angle = hint
-        state.searching_for_s += dt
-        centered = config.bearing_std_rad
-        if state.tracker.person_continuously_visible:
-            # The original is already in view. A heading acceptable on
-            # arrival needs no floor-speed pivot while its range is checked.
-            centered = max(centered, config.arrive_align_tol * config.half_fov_rad)
-        if hint is not None and abs(angle) <= centered:
-            return Decision(stop if any(state.commanded) else None, SEARCHING, "反应式避障：候选人居中，等待确认")
-        yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
-        state.searched_rad += abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else yaw * dt
-        reason = "反应式避障：朝候选人转向，等待确认" if hint is not None else "反应式避障：近场清晰，朝最近目标方位复探"
-        return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING, reason)
+        return _search_lost_target(
+            detections=detections, depth=depth, config=config, state=state,
+            ego=ego, dt=dt, odom=odom, rear=rear, raw_obstacles=raw_obstacles,
+            use_body=use_body, forward_stop=forward_stop, paired_ms=paired_ms,
+            detouring=detouring, search_view=search_view,
+            scan_after_detour=scan_after_detour,
+        )
     inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
     distance = track.range_m if available else state.reactive.target_room + inner
     angle = -track.bearing_rad if available else 0.
@@ -2287,7 +2391,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     # Only steering uses the associated surface. Braking and turn clearance
     # continue to see all measured points, including the person.
     if on_goal is None and available and not live and track.name.lower() == "person" and len(obstacles):
-        on_goal = _coasted_person_mask(obstacles, track, config, rear, use_body)
+        on_goal = coasted_person_mask(obstacles, track, config, rear, use_body)
     goal_points = obstacles[on_goal] if (on_goal is not None and on_goal.any()) else None
     goal_only_front_block = False
     front_edge_close = False
@@ -2431,147 +2535,16 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         half_fov_rad=config.half_fov_rad, turn_radius=config.turn_radius_m,
         pivot_floor=pivot_floor,
     )
-    # Outermost hard safety filter:
-    # 1. Once stopped, require room beyond the stop line before walking again.
-    # 2. Never pivot in place if turn_clear is False or clearance < pivot_floor.
-    state.reactive.front_blocked = (state.last_clearance is not None
-                                    and state.last_clearance <= forward_stop + restart_margin)
-    if state.reactive.front_blocked:
-        if vx:
-            wz = avoid.standstill_wz or 0.
-        vx = 0.
-    pivot_blocked = (not avoid.turn_clear
-                     or (state.last_clearance is not None
-                         and state.last_clearance < pivot_floor - 1e-4))
-    can_pivot = not pivot_blocked
-    if not vx and pivot_blocked:
-        wz = 0.
-    vy = 0.
-    alt_vy = 0.
-    can_bypass = (not goal_only_front_block and
-                  (waypoint is not None or not live or (distance is not None and distance > config.arrival_distance_m)))
-    # Holonomic lateral sidestep when front is blocked and no forward/pivot
-    # command is available. Pure lateral translation does not sweep the nose
-    # forward into the front obstacle, so it stays admissible even when
-    # last_clearance < pivot_floor as long as nose clearance > 2 cm and the
-    # chosen side corridor is both depth-covered and clear of obstacles.
-    if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
-            and can_bypass
-            and state.last_clearance is not None and state.last_clearance > 0.02):
-        keepout = _keepout_m(config)
-        if len(avoid.near_points):
-            side_obs = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
-                        if len(raw_obstacles) else avoid.near_points[:, :2])
-        else:
-            side_obs = raw_obstacles
-        cand_dirs = []
-        if abs(avoid.last_heading) >= .20:
-            pref = 1. if avoid.last_heading > 0. else -1.
-            cand_dirs.append(pref)
-            if pivot_blocked:
-                cand_dirs.append(-pref)
-        elif pivot_blocked and len(side_obs):
-            if avoid.side != 0:
-                pref = float(avoid.side)
-            elif abs(angle) >= .10:
-                pref = 1. if angle > 0. else -1.
-            else:
-                pref = float(_open_escape_side(side_obs, rear, state.last_seen_side))
-            cand_dirs = [pref, -pref]
-        clear_dirs = []
-        if cand_dirs and (len(side_obs) or abs(avoid.last_heading) >= .20):
-            for cand_dir in cand_dirs:
-                cov = side_cov[0] if cand_dir > 0. else side_cov[1]
-                if cov < config.coverage_min:
-                    continue
-                if len(side_obs):
-                    rf, rr = side_obs.T
-                    beside_band = (rf >= -rear - .10) & (rf <= forward_stop + .15) & (-cand_dir * rr > 0.)
-                    side_clear = float(np.min(-cand_dir * rr[beside_band], initial=math.inf)) - keepout
-                else:
-                    side_clear = math.inf
-                if side_clear >= .08:
-                    clear_dirs.append(cand_dir)
-        if clear_dirs:
-            lat_speed = min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
-            vy = clear_dirs[0] * lat_speed
-            if len(clear_dirs) > 1:
-                alt_vy = clear_dirs[1] * lat_speed
-    rev_speed = max(config.reverse_escape_speed, config.floor_vx)
-    rev_vx = max(config.vx_min, -rev_speed)
-    can_exec_reverse = (
-        config.allow_reverse_escape
-        and config.vx_min <= -0.05
-        and abs(rev_vx) >= config.floor_vx - 1e-6
+    early, vx, vy, wz, alt_vy, can_pivot, static_reverse_candidate = _apply_reactive_escapes(
+        vx, wz, depth=depth, odom=odom, config=config, state=state, ego=ego, dt=dt,
+        rear=rear, raw_obstacles=raw_obstacles, forward_stop=forward_stop,
+        restart_margin=restart_margin, pivot_floor=pivot_floor, side_cov=side_cov,
+        angle=angle, live=live, distance=distance, bearing=bearing, gain=gain,
+        yaw_gain=yaw_gain, place_body_points=place_body_points,
+        goal_only_front_block=goal_only_front_block, waypoint=waypoint,
     )
-    # LiDAR-guarded short slow reverse escape when trapped with both
-    # front_blocked and in-place pivoting blocked (turn_clear=False or
-    # clearance < pivot_floor), verified rear corridor is open, and odometry
-    # bounds total backup distance to <= reverse_escape_max_m (0.25 m).
-    if not state.reverse_escaping:
-        state.reverse_cooldown_s = max(0.0, state.reverse_cooldown_s - max(0.0, dt))
-    if (vx > 0.0 and not avoid.front_blocked
-            and state.last_clearance is not None
-            and state.last_clearance > forward_stop + 0.30):
-        state.reverse_cooldown_s = 0.0
-    can_start_reverse = state.reverse_cooldown_s <= 0.0 or state.reverse_escaping
-    trapped_for_reverse = (
-        avoid.front_blocked
-        and pivot_blocked
-        and not vx and not wz and not vy
-        and can_exec_reverse
-        and can_start_reverse
-        and odom is not None
-        and lidar_mod.rear_clear_for_reverse(
-            depth, rear=rear, half_width=_keepout_m(config),
-            back_stop_m=config.reverse_escape_clear_m,
-        )
-    )
-    if trapped_for_reverse:
-        state.reverse_stuck_s += max(0.0, dt)
-        if ((state.reverse_stuck_s >= config.reverse_escape_wait_s or state.reverse_escaping)
-                and state.reverse_escape_m < config.reverse_escape_max_m):
-            state.reverse_escaping = True
-            step_m = max(abs(min(0.0, float(ego[0]))), abs(rev_vx) * 0.5) * max(0.0, dt)
-            state.reverse_escape_m += step_m
-            return Decision(_twist(rev_vx, 0.0, 0.0), AVOIDING,
-                            "反应式避障：雷达护航短距后退脱困",
-                            distance_m=distance, bearing=bearing,
-                            place_body_points=place_body_points,
-                            k_fwd_effective=gain, k_yaw_effective=yaw_gain)
-    else:
-        if not pivot_blocked or not avoid.front_blocked or vx > 0.0:
-            if state.reverse_escaping and state.reverse_escape_m >= 0.05:
-                state.reverse_cooldown_s = 4.0
-            state.reverse_stuck_s = 0.0
-            state.reverse_escape_m = 0.0
-            state.reverse_escaping = False
-    static_reverse_candidate = (
-        waypoint is not None
-        and avoid.front_blocked
-        and pivot_blocked
-        and not vx and not wz
-        and can_bypass
-        and can_exec_reverse
-        and can_start_reverse
-        and odom is not None
-        and _rear_memory_clear(raw_obstacles, avoid.near_points, rear=rear, keepout=_keepout_m(config))
-    )
-    if avoid.front_blocked and not vx and not vy and not wz and can_bypass:
-        avoid.front_blocked_s += dt
-        esc_wz = _try_front_hold_escape(config, state, raw_obstacles, rear, forward_stop,
-                                        state.last_clearance, avoid.front_blocked_s,
-                                        pivot_floor=pivot_floor)
-        if esc_wz is not None:
-            return Decision(_twist(0., 0., esc_wz),
-                            AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
-                            distance_m=distance, bearing=bearing,
-                            place_body_points=place_body_points,
-                            k_fwd_effective=gain, k_yaw_effective=yaw_gain)
-    else:
-        avoid.front_blocked_s = 0.
-        if not avoid.front_blocked:
-            state.front_hold_escape_side = 0
+    if early is not None:
+        return early
     if not vx and not vy and not live and avoid.target_heading is not None and avoid.remaining <= 0.:
         brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
         if brake is not None:
