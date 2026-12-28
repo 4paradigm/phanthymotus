@@ -227,6 +227,19 @@ def utterance_error(item) -> bool:
     return isinstance(item, tuple) and len(item) >= 5 and item[4] is True
 
 
+def speaking_params(text: str, error: bool) -> dict:
+    """The ``on_speaking`` params of one utterance, for every engine.
+
+    ``text`` is what the caller asked to be spoken, not the engine's normalised
+    reading of it, so a card can caption the voice. ``error`` is present only
+    when it is set.
+    """
+    params: dict = {"text": text}
+    if error:
+        params["error"] = True
+    return params
+
+
 def _complete_action(action_id: str, text: str, frames_sent: int,
                      interrupted: bool) -> None:
     """Notify Agent Core that a speak action has terminated.
@@ -1774,7 +1787,7 @@ class _TTSNode(Node):
                         now = _time.monotonic()
                         t0 = now - max(0, len(prebuf) - 1) * FRAME_INTERVAL_S
                         t0_wall = _time.time()
-                        fire_hook("on_speaking", {"error": True} if _error else None)
+                        fire_hook("on_speaking", speaking_params(text, _error))
                         speaking_notified = True
                     target = t0 + frames_sent * FRAME_INTERVAL_S
                     now = _time.monotonic()

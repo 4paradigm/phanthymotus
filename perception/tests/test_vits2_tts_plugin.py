@@ -684,7 +684,7 @@ def test_speak_before_ready_keeps_its_language(monkeypatch, prepared):
     assert _installed(plugin).readings == ["en"]
     # The utterance queued while the model loaded keeps its error flag too.
     assert _wait_until(
-        lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
+        lambda: fired == [("on_speaking", {"text": "x", "error": True}), ("on_idle", None)]
     )
 
 
@@ -713,7 +713,8 @@ def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(
 
     assert _wait_until(lambda: _installed(plugin).spoken == ["<查不到了>"])
     assert _wait_until(
-        lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
+        lambda: fired == [("on_speaking", {"text": "查不到了", "error": True}),
+                          ("on_idle", None)]
     )
     # The ACP completion comes right after on_idle. Waiting for it keeps it in
     # this test: once the test is over it would go to the real _complete_action
@@ -721,8 +722,10 @@ def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(
     assert _wait_until(lambda: len(completions) == 1)
 
 
-def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared, completions):
-    """No error flag, no params: the hook body stays {"hook": "on_speaking"}."""
+def test_a_normal_speak_carries_only_its_text(monkeypatch, prepared, completions):
+    """A screen card captions the voice from `text`. It is the text that was
+    asked for, not the frontend's reading of it (`<好了>` here), and `error` is
+    absent rather than false."""
     fired = _fire_log(monkeypatch)
     plugin, executor, _ = _plugin(monkeypatch)
     plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
@@ -732,7 +735,7 @@ def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared, 
 
     assert _wait_until(lambda: _installed(plugin).spoken == ["<好了>"])
     assert _wait_until(
-        lambda: fired == [("on_speaking", None), ("on_idle", None)]
+        lambda: fired == [("on_speaking", {"text": "好了"}), ("on_idle", None)]
     )
     assert _wait_until(lambda: len(completions) == 1)
 
@@ -752,8 +755,54 @@ def test_a_topic_utterance_also_closes_with_on_idle(monkeypatch, prepared):
 
     assert _wait_until(lambda: _installed(plugin).spoken == ["<遥控说话>"])
     assert _wait_until(
-        lambda: fired == [("on_speaking", None), ("on_idle", None)]
+        lambda: fired == [("on_speaking", {"text": "遥控说话"}), ("on_idle", None)]
     )
+
+
+def test_queued_utterances_each_carry_their_own_text(monkeypatch, prepared, completions):
+    """The text goes out when its own utterance starts, not when it is queued,
+    so a caption never runs ahead to a sentence that is still waiting."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    plugin.dispatch("tts", {"action": "speak", "text": "第一句"})
+    plugin.dispatch("tts", {"action": "speak", "text": "第二句"})
+
+    assert _wait_until(lambda: len(completions) == 2)
+    assert fired == [
+        ("on_speaking", {"text": "第一句"}), ("on_idle", None),
+        ("on_speaking", {"text": "第二句"}), ("on_idle", None),
+    ]
+
+
+def test_an_interrupted_queue_never_announces_the_dropped_utterance(
+        monkeypatch, prepared, completions):
+    """Interrupting while one utterance plays and another waits closes the first
+    with on_idle; the second was never heard, so its text never goes out."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    release = threading.Event()
+
+    def held_stream(text, reading_language=None):
+        yield b"\x00" * (vits2.CHUNK_BYTES * max(1, vits2.PREBUFFER_FRAMES))
+        release.wait(5)
+
+    monkeypatch.setattr(_installed(plugin), "synthesize_stream", held_stream)
+    try:
+        plugin.dispatch("tts", {"action": "speak", "text": "正在说"})
+        plugin.dispatch("tts", {"action": "speak", "text": "还没说"})
+        assert _wait_until(lambda: fired == [("on_speaking", {"text": "正在说"})])
+        plugin.dispatch("tts", {"action": "interrupt"})
+    finally:
+        release.set()
+
+    assert _wait_until(lambda: len(completions) == 2)
+    assert fired == [("on_speaking", {"text": "正在说"}), ("on_idle", None)]
 
 
 def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared, completions):
@@ -772,7 +821,8 @@ def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared
     monkeypatch.setattr(_installed(plugin), "synthesize_stream", failing_stream)
     plugin.dispatch("tts", {"action": "speak", "text": "说话到一半失败"})
 
-    assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", {"text": "说话到一半失败"}), ("on_idle", None)])
     assert _wait_until(lambda: len(completions) == 1)
 
 

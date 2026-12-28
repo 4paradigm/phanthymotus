@@ -91,8 +91,9 @@ utterance, including one abandoned before it reached a node.
 
 This engine also fires the agent-core hooks per utterance — that is what the
 driver's face/LED cards bind to: `on_speaking` when audio starts flowing,
-carrying `{"error": true}` when the utterance was spoken with `speak`'s `error`
-flag, and `on_idle` when the utterance ends.
+carrying the utterance as `{"text": "..."}` (what was asked to be spoken, so a
+screen card can caption it) plus `"error": true` when it was spoken with
+`speak`'s `error` flag, and `on_idle` when the utterance ends.
 
 ### Reading language
 

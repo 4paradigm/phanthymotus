@@ -115,7 +115,7 @@ _SYNTH_DONE = object()
 # plugins/tts.py — this package is one implementation behind it. Importing it
 # rather than restating it is what keeps the two engines from drifting into
 # different config forms for the same tool.
-from plugins.tts import TOOLS, fire_hook, utterance_error  # noqa: E402
+from plugins.tts import TOOLS, fire_hook, speaking_params, utterance_error  # noqa: E402
 def _error_chain(error: BaseException) -> str:
     """Flatten an exception chain into one line for info/error reporting.
 
@@ -511,7 +511,7 @@ class _Vits2TTSNode(Node):
                         # Same hooks as the Sherpa engines (plugins/tts.py): the
                         # cards bound to on_speaking (A3 face, R1/G1 LEDs,
                         # Tianyi light) never heard this engine speak at all.
-                        fire_hook("on_speaking", {"error": True} if error_flag else None)
+                        fire_hook("on_speaking", speaking_params(text, error_flag))
                         speaking_notified = True
                     if frame_interval:
                         target = started + frames_sent * frame_interval

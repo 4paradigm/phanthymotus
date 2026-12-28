@@ -193,9 +193,9 @@ class _FakeSherpaAdapter:
 
 def test_sherpa_worker_carries_the_error_flag_to_the_hook(monkeypatch):
     """_TTSNode's own worker is the kokoro/phanthyvoice speaking path: its
-    on_speaking must carry {"error": true} exactly like the vits2 twin does,
-    and the utterance still closes with on_idle. A normal utterance after it
-    fires the hook without params — the flag does not leak."""
+    on_speaking must carry the utterance and {"error": true} exactly like the
+    vits2 twin does, and the utterance still closes with on_idle. A normal
+    utterance after it carries only its own text — the flag does not leak."""
     fired, completed = [], []
     monkeypatch.setattr(tts, "fire_hook",
                         lambda name, params=None: fired.append((name, params)))
@@ -211,8 +211,8 @@ def test_sherpa_worker_carries_the_error_flag_to_the_hook(monkeypatch):
     plugin.dispatch("tts", {"action": "speak", "text": "好了"})
 
     assert _wait_until(lambda: fired == [
-        ("on_speaking", {"error": True}), ("on_idle", None),
-        ("on_speaking", None), ("on_idle", None),
+        ("on_speaking", {"text": "联网查天气失败了", "error": True}), ("on_idle", None),
+        ("on_speaking", {"text": "好了"}), ("on_idle", None),
     ])
     assert len(completed) == 2, "both speak actions got their ACP completion"
 
@@ -244,9 +244,12 @@ def test_sherpa_mid_utterance_failure_still_closes_with_on_idle(monkeypatch):
 
     # >280 chars: two segments. The first fills the prebuffer and fires
     # on_speaking; the second fails afterwards.
-    plugin.dispatch("tts", {"action": "speak", "text": "甲" * 300 + "。" + "乙" * 10 + "。"})
+    text = "甲" * 300 + "。" + "乙" * 10 + "。"
+    plugin.dispatch("tts", {"action": "speak", "text": text})
 
-    assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
+    # One utterance, one hook: the text is whole, not the first segment.
+    assert _wait_until(
+        lambda: fired == [("on_speaking", {"text": text}), ("on_idle", None)])
     assert completed and completed[0][1] is True
 
 
