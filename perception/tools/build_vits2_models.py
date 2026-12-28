@@ -96,7 +96,6 @@ def compile_release(
     *,
     family: str,
     opt_level: int = 3,
-    hardware_compatible: bool = False,
 ) -> None:
     if family not in SUPPORTED_FAMILIES:
         raise ValueError(f"Unsupported VITS2 family {family!r}; expected one of {SUPPORTED_FAMILIES}")
@@ -149,7 +148,6 @@ def compile_release(
                 plan,
                 input_profiles=profiles[name],
                 opt_level=opt_level,
-                hardware_compatible=hardware_compatible,
             )
             engines[name] = {
                 "file": plan.name,
@@ -195,7 +193,6 @@ def main() -> None:
     build.add_argument("frontend_release", type=Path)
     build.add_argument("output", type=Path)
     build.add_argument("--opt-level", type=int, default=3)
-    build.add_argument("--hardware-compatible", action="store_true")
     verify = commands.add_parser("verify")
     verify.add_argument("--family", choices=SUPPORTED_FAMILIES, default=None)
     verify.add_argument("bundle", type=Path)
@@ -207,7 +204,6 @@ def main() -> None:
             args.output,
             family=args.family,
             opt_level=args.opt_level,
-            hardware_compatible=args.hardware_compatible,
         )
     else:
         verify_bundle(args.bundle, family=args.family)

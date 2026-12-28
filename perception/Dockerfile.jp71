@@ -26,7 +26,7 @@
 
 ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp71-jazzy
 FROM ${BASE_IMAGE}
-ARG PYPI_MIRROR APT_MIRROR
+ARG PYPI_MIRROR=""
 
 # ── System packages. OpenCV comes from apt (Ubuntu 24.04's 4.6 includes aruco
 # and links the apt numpy shipped in the base — avoiding a second numpy).
@@ -45,7 +45,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ── Pure-Python / PyPI cp312 wheels, hash-pinned (--no-deps; apt covers rest).
 COPY perception/deploy/requirements.cp312.lock /tmp/requirements.cp312.lock
-RUN pip3 install --require-hashes --no-deps --no-build-isolation \
+RUN pip3 install ${PYPI_MIRROR:+-i "${PYPI_MIRROR}"} \
+        --require-hashes --no-deps --no-build-isolation \
         -r /tmp/requirements.cp312.lock && \
     rm /tmp/requirements.cp312.lock && \
     # rapidocr ships ONNX models we never load (OCR runs the jp71 TensorRT bundle)

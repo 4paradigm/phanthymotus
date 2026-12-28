@@ -243,3 +243,12 @@ def test_share_onnxruntime_links_matching_files_and_rejects_version_mismatch(tmp
     (bad_sherpa / "libonnxruntime_providers_shared.so").write_bytes(b"ort-shared")
     with pytest.raises(RuntimeError, match="unexpected libonnxruntime"):
         mod.link_shared_onnxruntime(str(ort_dir), str(bad_sherpa))
+
+
+def test_jp71_dockerfiles_install_compose_fragments_at_deploy_service_yml():
+    """Guard against the historical regression where a Dockerfile omitted
+    COPY .../service.yml /deploy/service.yml and silently stripped DDS isolation."""
+    perception_df = (PERCEPTION / "Dockerfile.jp71").read_text()
+    actucore_df = (REPO_ROOT / "actucore" / "Dockerfile.jp71").read_text()
+    assert "COPY perception/deploy/jp71/service.yml /deploy/service.yml" in perception_df
+    assert "COPY actucore/deploy/jp71/service.yml /deploy/service.yml" in actucore_df

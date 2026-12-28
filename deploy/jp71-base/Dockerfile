@@ -9,6 +9,10 @@
 # (libcuda and nvgpu userland), injected by nvidia-container-runtime, so the
 # resulting image runs identically on any JetPack 7.1 Thor robot regardless of
 # whether the host has ROS 2 or TensorRT packages installed.
+#
+# Reference COS capture tarball for jetson-base:jp71-jazzy:
+#   public/jetson-base/jp71/jp71-runtime.tar.gz
+#   sha256: 4e50b78e4c27b9f5101f01438b0162b03220e1b76a99fb9b926afda15d2f9ef3
 
 ARG UBUNTU_IMAGE=local/ubuntu-base:noble-24.04.4-arm64
 FROM ${UBUNTU_IMAGE}

@@ -46,6 +46,8 @@ without host library or ROS bind mounts:
 # REQUIRED: archive /tmp/jp71-runtime.tar.gz on team COS at
 # public/jetson-base/jp71/jp71-runtime.tar.gz so future rebuilds are
 # reproducible without access to a live robot.
+# Reference COS capture sha256:
+#   4e50b78e4c27b9f5101f01438b0162b03220e1b76a99fb9b926afda15d2f9ef3
 
 # 2) On a build host with deploy/.env (native arm64 or x86_64 via qemu)
 ./deploy/prepare_jp71_base.sh build --runtime /tmp/jp71-runtime.tar.gz --mirror tuna
@@ -80,10 +82,12 @@ Recommended team COS paths (matching `jp511`, `jp61` and `dos70` conventions):
 - `public/sherpa-onnx/jp71/sherpa_onnx-1.13.6+cuda-cp312-cp312-linux_aarch64.whl`
 - `public/whisper-turbo/jp71-v1.8.3-<YYYYMMDD>/jp71/{bin,lib}/...` (optional)
 
-> **Patched ORT note:** the pinned COS `onnxruntime_gpu-1.23.2` wheel carries
+> **Patched ORT note:** the pinned COS `onnxruntime_gpu-1.23.2` wheel is built from
+> `onnxruntime` commit `a83fc4d58cb48eb68890dd689f94f28288cf2278` (`v1.23.2`) plus
 > `deploy/jp71-builder/patches/ort-pad-fusion-null-shape.patch` (fixes a SIGSEGV in
-> FP16 `Pad -> Cast -> Conv` fusion). Before re-pinning to an upstream 1.23.3+ wheel,
-> confirm whether that null-shape fix has landed upstream.
+> FP16 `Pad -> Cast -> Conv` fusion); `sherpa-onnx` is built from commit
+> `1cb484af5e69d3c7803c1eb0b3b5ab8041e0e911` (`v1.13.6`). Before re-pinning to an
+> upstream 1.23.3+ wheel, confirm whether that null-shape fix has landed upstream.
 
 ## Step 3: Build Perception & ActuCore Images
 
@@ -146,5 +150,3 @@ TensorRT 10.x, and `/deploy/service.yml` mounts **zero** host libraries, the pub
 `-jetson-jp7.1` image runs on **any** JetPack 7.1 (L4T R38.x) Thor robot whose host has
 `nvidia-container-runtime` and `/opt/phanthy-motus/dds-local.xml` configured — and is
 automatically matched by `agent-core` (`acc_arch: jetson-jp7.1`) in the deploy console.
-Pass `--hardware-compatible` to `build_engine.py` if deploying across heterogeneous Thor
-SKUs with different SM counts.

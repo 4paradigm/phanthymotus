@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-dev python3-pip python3-venv python3-setuptools python3-wheel python3-packaging \
     && curl -fsSL --retry 3 -o cuda-keyring_1.1-1_all.deb \
         https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb \
+    && echo "6ea7d2737648936820e85677177957a0f6521b840d98eb0bbae0a4f003fa7249  cuda-keyring_1.1-1_all.deb" | sha256sum -c - \
     && dpkg -i cuda-keyring_1.1-1_all.deb && rm cuda-keyring_1.1-1_all.deb && apt-get update \
     && apt-get install -y --no-install-recommends \
         cuda-nvcc-${CUDA_APT_VERSION} \

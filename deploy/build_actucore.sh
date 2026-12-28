@@ -87,7 +87,7 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.driveos"
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
-    BASE_IMAGE="${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy}"  # r1: remote providers only, no cuDNN needed
+    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"  # r1: remote providers only, no cuDNN needed
 elif [ "${JP_VERSION}" = "7.1" ]; then
     # JetPack 7.1 线（Ubuntu 24.04 / Python 3.12 / ROS 2 Jazzy / CUDA 13.0）：
     # 独立 Dockerfile.jp71。默认基于 jetson-base:jp71-jazzy 构建远端 provider 可用的薄镜像；

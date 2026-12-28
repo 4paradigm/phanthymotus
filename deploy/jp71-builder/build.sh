@@ -30,7 +30,9 @@ CUDA_VERSION=${CUDA_VERSION:-13.0}
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-13.0}
 CUDA_ARCH=${CUDA_ARCH:-110}
 ORT_TAG=${ORT_TAG:-v1.23.2}
+ORT_COMMIT=${ORT_COMMIT:-a83fc4d58cb48eb68890dd689f94f28288cf2278}
 SHERPA_TAG=${SHERPA_TAG:-v1.13.6}
+SHERPA_COMMIT=${SHERPA_COMMIT:-1cb484af5e69d3c7803c1eb0b3b5ab8041e0e911}
 
 HERE=$(dirname "$(realpath "$0")")
 REPO=$(realpath "$HERE/../..")
@@ -51,6 +53,13 @@ case "$RECIPE" in
 ort)
     [ -d "$WORK/onnxruntime" ] || git clone -q --depth 1 --branch "${ORT_TAG}" \
         --recurse-submodules --shallow-submodules https://github.com/microsoft/onnxruntime.git "$WORK/onnxruntime"
+    if [ "${ORT_TAG}" = "v1.23.2" ]; then
+        actual="$(git -C "$WORK/onnxruntime" rev-parse HEAD)"
+        [ "${actual}" = "${ORT_COMMIT}" ] || {
+            echo "[error] onnxruntime ${ORT_TAG} resolved to ${actual}, expected ${ORT_COMMIT}" >&2
+            exit 1
+        }
+    fi
     # Apply local compatibility fixes idempotently (e.g. PadFusion null-shape
     # dereference on FP16 models such as SenseVoice GPU).
     for p in "$HERE"/patches/ort-*.patch; do
@@ -71,6 +80,13 @@ sherpa)
     [ -d "$WORK/ort-build/Release" ] || { echo "build ort first (need $WORK/ort-build/Release)" >&2; exit 1; }
     [ -d "$WORK/sherpa-onnx" ] || git clone -q --depth 1 --branch "${SHERPA_TAG}" \
         https://github.com/k2-fsa/sherpa-onnx.git "$WORK/sherpa-onnx"
+    if [ "${SHERPA_TAG}" = "v1.13.6" ]; then
+        actual="$(git -C "$WORK/sherpa-onnx" rev-parse HEAD)"
+        [ "${actual}" = "${SHERPA_COMMIT}" ] || {
+            echo "[error] sherpa-onnx ${SHERPA_TAG} resolved to ${actual}, expected ${SHERPA_COMMIT}" >&2
+            exit 1
+        }
+    fi
     # Stage only the shared libraries from ort-build/Release so sherpa-onnx's
     # CMake glob (libonnxruntime*) does not sweep ~80 MB of static .a build
     # archives into the wheel.

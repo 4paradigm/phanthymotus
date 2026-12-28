@@ -30,7 +30,6 @@ def build_engine(
     metadata=None,
     opt_level: int = 2,
     workspace_mb: int = 768,
-    hardware_compatible: bool = False,
     expect_trt: str = "10.13",
 ):
     library = ctypes.CDLL("libnvinfer.so.10")
@@ -59,15 +58,6 @@ def build_engine(
     )
     config.builder_optimization_level = int(opt_level)
     config.set_flag(trt.BuilderFlag.FP16)
-    if hardware_compatible:
-        level = getattr(trt, "HardwareCompatibilityLevel", None)
-        if level is not None and hasattr(level, "AMPERE_PLUS"):
-            config.hardware_compatibility_level = level.AMPERE_PLUS
-        else:
-            print(
-                "Warning: HardwareCompatibilityLevel.AMPERE_PLUS unavailable; building native plan",
-                flush=True,
-            )
     if profile is not None:
         tensor = network.get_input(0)
         shapes = [
@@ -136,11 +126,6 @@ def main():
     )
     parser.add_argument("--workspace-mb", type=int, default=768)
     parser.add_argument(
-        "--hardware-compatible",
-        action="store_true",
-        help="Enable AMPERE_PLUS hardware compatibility for cross-SKU portability",
-    )
-    parser.add_argument(
         "--expect-trt",
         type=str,
         default="10.13",
@@ -163,7 +148,6 @@ def main():
         metadata=metadata,
         opt_level=args.opt_level,
         workspace_mb=args.workspace_mb,
-        hardware_compatible=args.hardware_compatible,
         expect_trt=args.expect_trt,
     )
 

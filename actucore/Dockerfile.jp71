@@ -17,7 +17,6 @@
 
 ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp71-jazzy
 FROM ${BASE_IMAGE}
-ARG PYPI_MIRROR APT_MIRROR
 
 # numpy is in the base; opencv for camera frames encoded by VLA providers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
