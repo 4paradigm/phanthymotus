@@ -318,15 +318,23 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     cam_yaw, cam_pitch = P._live_camera_yaw_pitch(depth)
 
     # Active head step-and-dwell relocalization: when saved-map localization has
-    # been searching/lost for >= 2.5 s, step head yaw across (0, +limit, -limit)
-    # and hold still for 2.0 s at each viewpoint so RTAB-Map gets crisp,
-    # zero-skew RGB-D frames for 3D-2D PnP without motion blur.
+    # been searching/lost for >= 2.5 s, run one bounded (+limit -> -limit -> 0)
+    # scan cycle (capped at 20 s total) with 2.0 s dwells for crisp PnP frames.
+    # On completion or timeout, always recenter to 0 rad and stop panning.
     if relocalizing and config.head_wz_max > 0.0 and cam_yaw is not None:
         sweep_limit = min(0.65, max(0.35, config.head_search_sweep_rad))
-        # relocalizing only triggers after >= 2.5 s stationary at 0 rad, so step
-        # left first, dwell 2.0 s, then right, then center.
         stops = (sweep_limit, -sweep_limit, 0.0)
-        idx = int(getattr(state, "_reloc_pan_idx", 0)) % len(stops)
+        elapsed_s = float(getattr(state, "_reloc_pan_elapsed_s", 0.0)) + max(0.0, float(dt))
+        state._reloc_pan_elapsed_s = elapsed_s
+        if bool(getattr(state, "_reloc_pan_done", False)) or elapsed_s >= 20.0:
+            state._reloc_pan_done = True
+            recenter = _recenter_level_decision(
+                config, cam_yaw, cam_pitch, "重定位扫视结束，头部回正并保持平视",
+            )
+            if recenter is not None:
+                return recenter
+            return P.HeadDecision(stop, "idle", "重定位扫视已完成，头部已回正", cam_yaw, cam_pitch, 0.0)
+        idx = min(len(stops) - 1, max(0, int(getattr(state, "_reloc_pan_idx", 0))))
         dwell_s = float(getattr(state, "_reloc_pan_dwell_s", 0.0))
         target_yaw = stops[idx]
         yaw_err = target_yaw - cam_yaw
@@ -338,7 +346,16 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         if abs(yaw_err) <= 0.06:
             dwell_s += max(0.0, float(dt))
             if dwell_s >= 2.0:
-                idx = (idx + 1) % len(stops)
+                if idx + 1 >= len(stops):
+                    state._reloc_pan_done = True
+                    state._reloc_pan_dwell_s = 0.0
+                    recenter = _recenter_level_decision(
+                        config, cam_yaw, cam_pitch, "重定位扫视结束，头部回正并保持平视",
+                    )
+                    if recenter is not None:
+                        return recenter
+                    return P.HeadDecision(stop, "idle", "重定位扫视已完成，头部已回正", cam_yaw, cam_pitch, 0.0)
+                idx += 1
                 dwell_s = 0.0
             state._reloc_pan_idx = idx
             state._reloc_pan_dwell_s = dwell_s
@@ -359,6 +376,8 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     else:
         state._reloc_pan_idx = 0
         state._reloc_pan_dwell_s = 0.0
+        state._reloc_pan_elapsed_s = 0.0
+        state._reloc_pan_done = False
 
     if decision.status in (P.IDLE, P.ARRIVED, P.FAILED) or not state.target:
         state.head_obstacle_look = False
