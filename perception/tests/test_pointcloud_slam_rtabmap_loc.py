@@ -61,7 +61,7 @@ def test_localization_parameters_enforce_readonly_global_relocalization(tmp_path
     assert params['Kp/NNStrategy'] in ('3', '4')
     assert params['Vis/CorNNType'] == params['Kp/NNStrategy']
     assert float(params['Rtabmap/DetectionRate']) >= 1.0
-    assert int(params['Vis/MinInliers']) >= 15
+    assert int(params['Vis/MinInliers']) >= 12
 
     scan_only = localization_parameters(db, '/pointcloud_slam_loc_test', has_rgb=False)
     assert scan_only['Reg/Strategy'] == '1'

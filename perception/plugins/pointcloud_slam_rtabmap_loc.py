@@ -225,9 +225,9 @@ def localization_parameters(database_path, namespace: str, *, has_rgb: bool = Tr
         nn = '4' if use_cuda else '3'
         gpu_flag = 'true' if use_cuda else 'false'
         params.update({
-            'Vis/MinInliers': '15',
+            'Vis/MinInliers': '12',
             'Vis/MinDepth': '0.2',
-            'Vis/MaxDepth': '4.5',
+            'Vis/MaxDepth': '6.0',
             'GFTT/MinDistance': '10',
             'Kp/MaxFeatures': '800',
             'Kp/NNStrategy': nn,
@@ -291,6 +291,10 @@ class RtabmapNativeLocalizer:
         self._io_executor = None
         self._io_thread = None
         self._last_rgb_err_mono = 0.0
+        self._started_mono = time.monotonic()
+        self._last_orb_try_mono = 0.0
+        self._orb_keyframes = None
+        self._orb_loading = False
 
         # Pre-parse camera intrinsics if available.
         self._K = None
@@ -348,6 +352,8 @@ class RtabmapNativeLocalizer:
             self._locked = False
             self._last_send_mono = 0.0
             self._last_hit_mono = 0.0
+            self._started_mono = time.monotonic()
+            self._last_orb_try_mono = 0.0
             if isinstance(camera_info, dict):
                 K_raw = camera_info.get('K')
                 w_raw = camera_info.get('width')
@@ -480,7 +486,7 @@ class RtabmapNativeLocalizer:
         now = time.monotonic()
         min_interval = _SEARCH_SEND_INTERVAL_S if searching else _MIN_SEND_INTERVAL_S
         with self._lock:
-            if now - self._last_send_mono < min_interval:
+            if self._last_send_mono > 0.0 and now - self._last_send_mono < min_interval:
                 return False
             self._last_send_mono = now
             self._submitted[int(stamp_ns)] = (np.asarray(odom_from_body, dtype=float).copy(), float(received_mono))
@@ -621,6 +627,17 @@ class RtabmapNativeLocalizer:
                     data.right = right
                     data.left_camera_info = [cinfo]
                     data.local_transform = [cam_tf]
+
+                    # Multi-scale ORB + 3D-2D PnP cold-start fallback when native
+                    # single-scale GFTT/BRIEF has not locked after 3.0 s.
+                    if (not self._locked and self._started_mono > 0.0
+                            and (now - self._started_mono) >= 3.0
+                            and (now - self._last_orb_try_mono) >= 1.2):
+                        self._last_orb_try_mono = now
+                        self._try_orb_pnp_fallback(
+                            stamp_ns, bgr, depth_mm, K_scaled, body_from_cam,
+                            odom_from_body, now,
+                        )
             except Exception as exc:
                 if now - self._last_rgb_err_mono >= 5.0:
                     self._last_rgb_err_mono = now
@@ -771,3 +788,141 @@ class RtabmapNativeLocalizer:
         if self._tmpdir is not None:
             shutil.rmtree(self._tmpdir, ignore_errors=True)
             self._tmpdir = None
+
+    def _ensure_orb_keyframes(self) -> list | None:
+        """Lazily build a compact multi-scale ORB keyframe index in a daemon thread."""
+        with self._lock:
+            if self._orb_keyframes is not None:
+                return self._orb_keyframes
+            if self._orb_loading or not self._source_db.is_file():
+                return None
+            self._orb_loading = True
+            db_path = self._source_db
+
+        def _build():
+            loaded = []
+            try:
+                import sqlite3
+                import cv2
+                orb = cv2.ORB_create(800)
+                with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True) as con:
+                    rows = con.execute(
+                        'SELECT n.id, n.pose, d.image FROM Node n JOIN Data d ON n.id = d.id '
+                        'WHERE n.pose IS NOT NULL AND d.image IS NOT NULL ORDER BY n.id'
+                    ).fetchall()
+                stride = max(1, len(rows) // 160)
+                for nid, pose_blob, img_blob in rows[::stride]:
+                    if not pose_blob or len(pose_blob) < 48 or not img_blob:
+                        continue
+                    im = cv2.imdecode(np.frombuffer(img_blob, np.uint8), cv2.IMREAD_GRAYSCALE)
+                    if im is None:
+                        continue
+                    kp, des = orb.detectAndCompute(im, None)
+                    if des is None or len(des) < 20:
+                        continue
+                    pts = np.array([k.pt for k in kp], dtype=np.float32)
+                    pose = np.eye(4, dtype=np.float64)
+                    pose[:3, :4] = np.frombuffer(pose_blob[:48], dtype='<f4').reshape(3, 4)
+                    loaded.append((int(nid), pose, pts, des))
+            except Exception as exc:
+                log.warning('[saved_nav] ORB keyframe index build failed: %s', exc)
+            finally:
+                with self._lock:
+                    self._orb_keyframes = loaded
+                    self._orb_loading = False
+                if loaded:
+                    log.info('[saved_nav] ORB multi-scale fallback index ready (%d keyframes)', len(loaded))
+
+        threading.Thread(target=_build, daemon=True, name='rtabmap-orb-index').start()
+        return None
+
+    def _try_orb_pnp_fallback(self, stamp_ns: int, bgr: np.ndarray, depth_mm: np.ndarray,
+                              K: np.ndarray, body_from_cam: np.ndarray,
+                              odom_from_body: np.ndarray, now: float) -> None:
+        """Multi-scale ORB + live-depth 3D-2D PnP fallback for cold-start relocalization."""
+        kfs = self._ensure_orb_keyframes()
+        if not kfs:
+            return
+        try:
+            import cv2
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            orb = cv2.ORB_create(800)
+            kp_l, des_l = orb.detectAndCompute(gray, None)
+            if des_l is None or len(des_l) < 20:
+                return
+            bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+            cands = []
+            for nid, pose_kf, pts_kf, des_kf in kfs:
+                ms = bf.knnMatch(des_l, des_kf, k=2)
+                good = [m for pair in ms if len(pair) == 2 for m, n in (pair,) if m.distance < 0.75 * n.distance]
+                if len(good) >= 16:
+                    cands.append((len(good), nid, pose_kf, pts_kf, good))
+            if not cands:
+                return
+            cands.sort(key=lambda item: item[0], reverse=True)
+            fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+            h, w = depth_mm.shape[:2]
+            # Nominal upright optical-to-base transform for saved keyframes (head level).
+            base_from_cam_kf = np.array([
+                [0.0, 0.0, 1.0, float(body_from_cam[0, 3])],
+                [-1.0, 0.0, 0.0, float(body_from_cam[1, 3])],
+                [0.0, -1.0, 0.0, float(body_from_cam[2, 3])],
+                [0.0, 0.0, 0.0, 1.0],
+            ], dtype=np.float64)
+            cam_from_body_live = np.linalg.inv(body_from_cam)
+            best = None
+            for _, nid, pose_kf, pts_kf, good in cands[:3]:
+                pts3d, pts2d = [], []
+                for m in good:
+                    u_l, v_l = kp_l[m.queryIdx].pt
+                    ix, iy = int(round(u_l)), int(round(v_l))
+                    if 0 <= iy < h and 0 <= ix < w:
+                        z_mm = int(depth_mm[iy, ix])
+                        if 300 <= z_mm <= 6000:
+                            z = z_mm / 1000.0
+                            pts3d.append([(u_l - cx) * z / fx, (v_l - cy) * z / fy, z])
+                            pts2d.append(pts_kf[m.trainIdx])
+                if len(pts3d) < 12:
+                    continue
+                ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                    np.asarray(pts3d, dtype=np.float64),
+                    np.asarray(pts2d, dtype=np.float64),
+                    K, None, reprojectionError=4.0, iterationsCount=200,
+                )
+                n_inl = 0 if (not ok or inliers is None) else int(len(inliers))
+                if n_inl < 12:
+                    continue
+                R, _ = cv2.Rodrigues(rvec)
+                T_kf_from_live = np.eye(4, dtype=np.float64)
+                T_kf_from_live[:3, :3] = R
+                T_kf_from_live[:3, 3] = tvec.ravel()
+                map_from_body_3d = pose_kf @ base_from_cam_kf @ T_kf_from_live @ cam_from_body_live
+                # Reject non-planar / tilted false PnP solutions.
+                if abs(float(map_from_body_3d[2, 3]) - float(pose_kf[2, 3])) > 0.40:
+                    continue
+                if float(map_from_body_3d[2, 2]) < 0.94:  # > ~20 deg tilt
+                    continue
+                yaw = math.atan2(float(map_from_body_3d[1, 0]), float(map_from_body_3d[0, 0]))
+                planar = _planar_matrix(float(map_from_body_3d[0, 3]), float(map_from_body_3d[1, 3]), yaw)
+                if best is None or n_inl > best[0]:
+                    best = (n_inl, nid, planar)
+            if best is None:
+                return
+            n_inl, nid, planar = best
+            with self._lock:
+                cb = self._on_localized
+                if self._locked or cb is None:
+                    return
+                self._last_hit_mono = now
+            diag = {
+                'backend': 'orb_pnp_fallback',
+                'loop_closure_id': int(nid),
+                'proximity_detection_id': 0,
+                'visual_inliers': int(n_inl),
+                'ref_id': int(nid),
+            }
+            log.info('[saved_nav] ORB+PnP cold-start candidate: kf=%d inliers=%d xy=(%.2f,%.2f)',
+                     nid, n_inl, float(planar[0, 3]), float(planar[1, 3]))
+            cb(stamp_ns, planar, np.asarray(odom_from_body, dtype=float), now, diag)
+        except Exception as exc:
+            log.debug('[saved_nav] ORB+PnP fallback error: %s', exc)

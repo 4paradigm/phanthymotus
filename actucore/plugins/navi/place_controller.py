@@ -730,6 +730,15 @@ class PlaceNavigationMixin:
             previous = self._navigation_map
             if data and (data.get("schema") != "motus.navigation_map/1" or data.get("available") is False):
                 data = None
+            # Each `load_map` republishes `motus.navigation_map/1`. Allow a fresh
+            # bounded head-scan cycle on every explicit load_map invocation.
+            if data is not None and not (
+                isinstance(self._map_pose, dict) and self._map_pose.get("status") == "localized"
+            ):
+                self._state._reloc_pan_done = False
+                self._state._reloc_pan_elapsed_s = 0.0
+                self._state._reloc_pan_idx = 0
+                self._state._reloc_pan_dwell_s = 0.0
             if data == previous:
                 return
             self._navigation_map = data

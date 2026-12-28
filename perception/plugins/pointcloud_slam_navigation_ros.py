@@ -755,6 +755,9 @@ class SavedNavigationNode(Node):
                 self._cold_candidate = None
                 applied = map_from_body
             self._anchor = (stamp_ns, applied, odom_at_match, received_mono)
+            loc = getattr(self, '_native_localizer', None)
+            if loc is not None:
+                loc._locked = True
             self._last_localized_pose = (time.monotonic(), applied.copy())
             self._last_localized_anchor = (stamp_ns, applied.copy(), odom_at_match.copy(), time.monotonic())
             self._publish_current()
