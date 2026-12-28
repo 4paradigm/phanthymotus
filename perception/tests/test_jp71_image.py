@@ -114,7 +114,21 @@ def test_requirements_lock_is_strictly_hash_pinned_and_has_no_driveos_wheels():
             assert "--hash=sha256:" in line and expected_tag in line, (cuda_lock, line)
 
 
-def test_build_common_maps_jp71_to_jetson_jp7_1():
+def test_every_pinned_hash_is_a_full_sha256():
+    # `--require-hashes` cannot match a truncated digest, so one typo fails the
+    # pip step of every image built from that lock — and nothing short of a
+    # real build would notice (a 63-digit Distance hash once did exactly that,
+    # to both the DRIVE OS 7 and the JetPack 7.1 lines at once).
+    import re
+
+    locks = sorted((PERCEPTION / "deploy").rglob("*.lock"))
+    assert locks
+    for lock in locks:
+        for digest in re.findall(r"--hash=sha256:(\S+)", lock.read_text()):
+            assert re.fullmatch(r"[0-9a-f]{64}", digest), (lock.name, digest)
+
+
+def test_build_common_registers_jp71_under_the_jp7_major():
     out = subprocess.check_output(
         [
             "bash",
@@ -123,7 +137,9 @@ def test_build_common_maps_jp71_to_jetson_jp7_1():
         ],
         text=True,
     ).strip()
-    assert out == "71|jetson-jp7.1"
+    # resource-center stores the major and reads the minor off the tag suffix
+    # (lib/arch.ts minorMatches); a minor here would only be folded away.
+    assert out == "71|jetson-jp7"
 
 
 def test_jp71_tensorrt_and_whisper_bundles_are_complete():

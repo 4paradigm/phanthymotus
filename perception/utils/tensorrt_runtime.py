@@ -84,17 +84,17 @@ _DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
 
 # NVIDIA JetPack 7.x (L4T R38.x/R39.x, Jetson Thor, Ubuntu 24.04) also runs
 # TensorRT 10, so the major alone would hand it Orin (jp61 / TRT 10.4) plans,
-# which do not load on Thor (sm_110) or a different TensorRT minor. Same
-# runtime host signal as agent-core/src/hostarch.py: a 6.8.x-tegra kernel,
-# split by NVIDIA GPU driver major (<= 580 or unreadable → jp71 / CUDA 13.0;
-# > 580 → JetPack 7.2 / CUDA 13.2, refused explicitly until jp72 bundles exist
-# so it never silently loads incompatible jp71 plans). Read at runtime from the
-# host, never from an image ENV or build argument.
-_JP71_FAMILY = "jp71"
+# which do not load on Thor (sm_110). The 6.8.x-tegra kernel says "JetPack 7";
+# which bundle then follows from the TensorRT *in this image*, not from the
+# host: the jp71 image carries its own CUDA 13.0 + TensorRT 10.13 (the nvidia
+# runtime injects only libcuda), a plan only loads on the TensorRT that built
+# it, and a newer driver runs older CUDA. So a jp7.1 image is just as valid on
+# a JetPack 7.2 host (R39, driver 595, measured on `thor`) — which is exactly
+# what resource-center serves one (lib/arch.ts keepBestMinorLine) — and keying
+# on the host driver would refuse an image that works. A TensorRT with no
+# bundle (a future jp7.2 image's 10.16) is refused by name instead.
+_JP7_FAMILIES = {"10.13": "jp71"}
 _JP7_KERNEL_RE = re.compile(r"\b6\.8\.\d+\S*-tegra\b")
-# Must stay in sync with agent-core/src/hostarch.py:_JP71_MAX_DRIVER (<= 580 → jp7.1, > 580 → jp7.2).
-_JP71_MAX_DRIVER = 580
-_NVIDIA_DRIVER_VERSION = "/sys/module/nvidia/version"
 
 
 def _kernel_string() -> str:
@@ -103,14 +103,6 @@ def _kernel_string() -> str:
             return f.read()
     except OSError:
         return ""
-
-
-def _nvidia_driver_major() -> int | None:
-    try:
-        with open(_NVIDIA_DRIVER_VERSION) as f:
-            return int(f.read().strip().split(".")[0])
-    except (OSError, ValueError):
-        return None
 
 
 def on_driveos() -> bool:
@@ -123,14 +115,6 @@ def on_jp7() -> bool:
     return bool(_JP7_KERNEL_RE.search(_kernel_string()))
 
 
-def on_jp71() -> bool:
-    """True on a JetPack 7.1 host (6.8.x-tegra with driver <= 580 or unreadable)."""
-    if not on_jp7():
-        return False
-    major = _nvidia_driver_major()
-    return major is None or major <= _JP71_MAX_DRIVER
-
-
 def tensorrt_version() -> str:
     """Return the importable TensorRT version string (raises TensorRTError)."""
     try:
@@ -140,14 +124,17 @@ def tensorrt_version() -> str:
     return str(getattr(tensorrt, "__version__", ""))
 
 
-def _jp7_family_or_raise(version_text: str) -> str:
-    """Return 'jp71' on JetPack 7.1 hosts, or raise clearly on JetPack 7.2."""
-    if on_jp71():
-        return _JP71_FAMILY
-    raise TensorRTError(
-        f"JetPack 7.2 (NVIDIA driver > {_JP71_MAX_DRIVER}, TensorRT {version_text}) "
-        f"has no TensorRT engine bundle yet; refusing to load jp71 plans."
-    )
+def _jp7_family(version_text: str) -> str:
+    """The JetPack 7 bundle family for this image's TensorRT, or raise."""
+    minor = ".".join(version_text.split(".")[:2])
+    family = _JP7_FAMILIES.get(minor)
+    if family is None:
+        known = ", ".join(f"TensorRT {v} → {f}" for v, f in _JP7_FAMILIES.items())
+        raise TensorRTError(
+            f"no JetPack 7 engine bundle for TensorRT {version_text} ({known}); "
+            f"build one with perception/tools/build_engine.py in this image"
+        )
+    return family
 
 
 def tensorrt_family(version: str | None = None) -> str:
@@ -156,12 +143,16 @@ def tensorrt_family(version: str | None = None) -> str:
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
 
-    On known JetPack 5/6/7.1 and DRIVE OS 7 hosts, a major newer than any
-    family we ship is treated as that host's newest family and warned about,
-    rather than refused, so a TensorRT upgrade surfaces loudly instead of
-    mismatched silently. On JetPack 7.2 (6.8.x-tegra with NVIDIA driver > 580),
-    where no engine bundle exists yet, this raises `TensorRTError` explicitly
-    rather than handing out incompatible `jp71` plans.
+    A major newer than any family we ship engines for is treated as the newest
+    family and warned about, rather than refused: refusing would take a device
+    down on a JetPack upgrade, and the engines may well still load. But plans are
+    not guaranteed portable across TensorRT majors, so the warning is the only
+    thing standing between a silent mismatch and a confusing runtime failure —
+    when it appears, build engines for that major.
+
+    JetPack 7 (6.8.x-tegra) is the exception: its image ships its own TensorRT,
+    so the family is looked up by that TensorRT's minor (`_JP7_FAMILIES`) and
+    one with no bundle is refused by name.
     """
     text = tensorrt_version() if version is None else str(version)
     try:
@@ -173,7 +164,7 @@ def tensorrt_family(version: str | None = None) -> str:
         if on_driveos():
             newest = _DRIVEOS_FAMILY
         elif on_jp7():
-            newest = _jp7_family_or_raise(text)
+            return _jp7_family(text)
         else:
             newest = _TRT_FAMILIES[newest_major]
         log.warning(
@@ -190,7 +181,7 @@ def tensorrt_family(version: str | None = None) -> str:
         if on_driveos():
             return _DRIVEOS_FAMILY
         if on_jp7():
-            return _jp7_family_or_raise(text)
+            return _jp7_family(text)
     return family
 
 

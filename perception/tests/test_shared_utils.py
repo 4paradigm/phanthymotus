@@ -71,57 +71,52 @@ def test_tensorrt_family_is_quiet_for_a_known_major(version, caplog):
     assert not [r for r in caplog.records if "tensorrt" in r.getMessage().lower()]
 
 
-@pytest.mark.parametrize("kernel, driver_major, version, family", [
+@pytest.mark.parametrize("kernel, version, family", [
     # AgiBot A3 ADU: DRIVE OS 7.0.4.0, TensorRT 10.13.1. Same major as JetPack 6,
     # but Orin plans do not load on Thor — the kernel is what tells them apart.
-    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", 580, "10.13.1", "dos70"),
-    # JetPack 7.1 (L4T R38.x, Jetson Thor): 6.8.x-tegra + driver <= 580 (or unreadable) → jp71.
-    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 580, "10.14.1", "jp71"),
-    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", None, "10.13.1", "jp71"),
-    ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", 540, "10.3.0", "jp61"),
-    ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", 540, "8.5.2.2", "jp511"),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "10.13.1", "dos70"),
+    # JetPack 7 (L4T R38 / R39, Jetson Thor): 6.8.x-tegra, then the image's TensorRT.
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "10.13.3.9", "jp71"),
+    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", "10.13.3.9", "jp71"),
+    ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", "10.3.0", "jp61"),
+    ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", "8.5.2.2", "jp511"),
     # A TensorRT 8 runtime is never DRIVE OS 7's or JetPack 7's, whatever the kernel says
-    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", 580, "8.5.2.2", "jp511"),
-    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 580, "8.5.2.2", "jp511"),
-    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", 595, "8.5.2.2", "jp511"),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "8.5.2.2", "jp511"),
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "8.5.2.2", "jp511"),
 ])
-def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, driver_major, version, family):
+def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, version, family):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
-    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
     assert trt_rt.tensorrt_family(version) == family
 
 
-@pytest.mark.parametrize("version", ["10.14.1", "11.0.0"])
-def test_tensorrt_family_rejects_jp72_instead_of_loading_jp71(monkeypatch, version):
-    """JetPack 7.2 (driver > 580) has no engine bundle yet and must fail closed
-    rather than silently loading incompatible jp71 TRT 10.13 plans."""
+def test_jp7_family_ignores_the_host_driver(monkeypatch, tmp_path):
+    """The jp71 image ships its own TensorRT 10.13, so its plans load on a
+    JetPack 7.2 host (R39, driver 595) as well — and resource-center serves a
+    jp7.1 image to a 7.2 host that has no 7.2 one. Nothing here may read the
+    driver version and refuse it."""
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-1021-tegra (builder)")
-    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: 595)
-    with pytest.raises(trt_rt.TensorRTError, match="JetPack 7.2"):
+    assert not hasattr(trt_rt, "_nvidia_driver_major")
+    assert trt_rt.tensorrt_family("10.13.3.9") == "jp71"
+
+
+@pytest.mark.parametrize("version", ["10.16.0", "10.4.0", "11.0.0"])
+def test_jp7_refuses_a_tensorrt_it_has_no_bundle_for(monkeypatch, version):
+    """A plan only loads on the TensorRT that built it: handing a 10.16 runtime
+    (a future jp7.2 image) the 10.13 plans would fail later, and less clearly."""
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-rt-tegra (builder)")
+    with pytest.raises(trt_rt.TensorRTError, match=f"TensorRT {version}"):
         trt_rt.tensorrt_family(version)
 
 
-@pytest.mark.parametrize("driver_major", [580, None])
-def test_tensorrt_family_newer_major_on_jp71_warns_and_picks_jp71(monkeypatch, caplog, driver_major):
-    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-rt-tegra (root@builder)")
-    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
-    with caplog.at_level("WARNING"):
-        assert trt_rt.tensorrt_family("11.0.0") == "jp71"
-    assert any("not portable across majors" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.parametrize("kernel, driver_major, expected_jp7, expected_jp71", [
-    ("Linux version 6.8.12-rt-tegra (builder)", 580, True, True),
-    ("Linux version 6.8.12-rt-tegra (builder)", None, True, True),
-    ("Linux version 6.8.12-1021-tegra (builder)", 595, True, False),
-    ("Linux version 5.15.148-tegra (builder)", 580, False, False),
-    ("Linux version 6.1.132-rt49-prod-rt-tegra (builder)", 580, False, False),
+@pytest.mark.parametrize("kernel, expected", [
+    ("Linux version 6.8.12-rt-tegra (builder)", True),
+    ("Linux version 6.8.12-1021-tegra (builder)", True),
+    ("Linux version 5.15.148-tegra (builder)", False),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (builder)", False),
 ])
-def test_on_jp7_and_on_jp71_helpers(monkeypatch, kernel, driver_major, expected_jp7, expected_jp71):
+def test_on_jp7(monkeypatch, kernel, expected):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
-    monkeypatch.setattr(trt_rt, "_nvidia_driver_major", lambda: driver_major)
-    assert trt_rt.on_jp7() is expected_jp7
-    assert trt_rt.on_jp71() is expected_jp71
+    assert trt_rt.on_jp7() is expected
 
 
 def test_normalize_family_aliases():

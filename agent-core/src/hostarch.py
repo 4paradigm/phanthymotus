@@ -52,7 +52,6 @@ _TEGRA_KERNEL_TO_ACC = {
 #
 # 读不到或不认识时按 7.1 算：新驱动能跑旧 CUDA 的镜像，所以把 7.2 的机器当成 7.1
 # 只会少看到几个镜像，反过来才会装上跑不了的。
-# Must stay in sync with perception/utils/tensorrt_runtime.py:_JP71_MAX_DRIVER.
 _JP71_MAX_DRIVER = 580      # R38.x 的驱动大版本；更新的驱动是 R39 / JetPack 7.2
 _NVIDIA_DRIVER_VERSION = '/sys/module/nvidia/version'
 

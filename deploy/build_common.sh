@@ -149,9 +149,7 @@ parse_mirror_arg() {
 #   JP_ARG    传给 Dockerfile 的 JP_VERSION build arg（511 / 61 / 71 / 72），它同时选定
 #             base 镜像，并在镜像内解析出 numpy pin 与 sherpa wheel
 #             （见 perception/Dockerfile.jetson 的 /etc/jetpack.env）
-#   ACC_ARCH  resource-center 的过滤依据（见 resource-center/lib/arch.ts）：
-#             5.11/6.1 按大版本粒度（jetson-jp5 / jetson-jp6），7.x 按小版本粒度
-#             （jetson-jp7.1 / jetson-jp7.2，与 agent-core/src/hostarch.py 一致）；
+#   ACC_ARCH  resource-center 的过滤依据（大版本粒度，见 resource-center/lib/arch.ts）：
 #             机器上报自己的 JetPack 线，跑不了的镜像就不会出现在驱动市场里
 #
 # build_perception.sh 与 build_actucore.sh 此前各带一份逐字节相同的 case 块。
@@ -160,12 +158,15 @@ jetpack_vars() {
     case "$1" in
         5.11) JP_ARG=511; ACC_ARCH="jetson-jp5" ;;
         6.1)  JP_ARG=61;  ACC_ARCH="jetson-jp6" ;;
-        # JetPack 7.1 (R38.x, CUDA 13.0) 与 7.2 (R39.x, CUDA 13.2) 在 resource-center
-        # 和 agent-core/src/hostarch.py 中均按小版本区分（hostarch.py 读取宿主
-        # /sys/module/nvidia/version：<= 580 上报 jetson-jp7.1，> 580 上报 jetson-jp7.2），
-        # 避免把 CUDA 13.2 镜像部署到 CUDA 13.0 驱动上触发驱动不兼容。
-        7.1)  JP_ARG=71;  ACC_ARCH="jetson-jp7.1" ;;
-        7.2)  JP_ARG=72;  ACC_ARCH="jetson-jp7.2" ;;
+        # 7.1 和 7.2 登记的 ACC_ARCH 相同：resource-center 只存大版本（注册时也会把
+        # jetson-jp7.1 折叠成 jetson-jp7）。但两条线的驱动 CUDA 不同（R38 是 13.0，
+        # R39 是 13.2），Jetson 的 CUDA 没有前向兼容 —— 7.2 的镜像装到 7.1 上跑不起来。
+        # 小版本靠镜像 tag 后缀 -jetson-jp7.1 / -jetson-jp7.2 区分：agent-core 的
+        # hostarch.py 按驱动大版本上报 jetson-jp7.1 / jetson-jp7.2，resource-center 的
+        # minorMatches / keepBestMinorLine 拿它和 tag 后缀比（只给 <= 主机小版本、
+        # 其中最高的那一条线）。所以这里不用、也不该写小版本。
+        7.1)  JP_ARG=71;  ACC_ARCH="jetson-jp7" ;;
+        7.2)  JP_ARG=72;  ACC_ARCH="jetson-jp7" ;;
         *)
             echo "Unknown JetPack version: $1 (support: 5.11, 6.1, 7.1, 7.2)" >&2
             return 1

@@ -1,8 +1,8 @@
 # Perception & ActuCore on NVIDIA JetPack 7.1 (Thor) — `jetson-jp7.1`
 
 NVIDIA JetPack 7.1 (L4T R38.x on Jetson Thor) runs **Ubuntu 24.04**, **Python 3.12**,
-**ROS 2 Jazzy**, **CUDA 13.0**, **cuDNN 9**, **TensorRT 10.x**, kernel `6.8.x-tegra`,
-and NVIDIA driver `<= 580`. It is distinct from both JetPack 5/6 (Orin, ROS Humble,
+**ROS 2 Jazzy**, **CUDA 13.0**, **cuDNN 9**, **TensorRT 10.13**, kernel `6.8.x-tegra`.
+It is distinct from both JetPack 5/6 (Orin, ROS Humble,
 cp38/cp310) and DRIVE OS 7 (Thor, CUDA 12.8, kernel `6.1.x-tegra`), so it ships its
 own self-contained platform line:
 
@@ -12,12 +12,20 @@ own self-contained platform line:
 | Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.driveos` | `perception/Dockerfile.jp71` |
 | build | `build_perception.sh --jp-version 6.1` | `build_perception.sh --driveos-version 7.0` | `build_perception.sh --jp-version 7.1` |
 | image tag | `release.<date>.<sha>-jetson-jp6.1` | `release.<date>.<sha>-driveos7.0` | `release.<date>.<sha>-jetson-jp7.1` |
-| `acc_arch` | `jetson-jp5` / `jetson-jp6` | `driveos-7` | `jetson-jp7.1` |
+| `acc_arch` (registered) | `jetson-jp5` / `jetson-jp6` | `driveos-7` | `jetson-jp7` (minor from the tag suffix) |
 | engine family | `jp511` / `jp61` | `dos70` | `jp71` |
 
-`agent-core/src/hostarch.py` detects a `6.8.x-tegra` kernel with driver `<= 580` as
-`jetson-jp7.1`, and `perception/utils/tensorrt_runtime.py` selects the `jp71` engine
-family from the same runtime host signal — never from a Docker build argument or ENV.
+Which hosts get the image: `agent-core/src/hostarch.py` reports a `6.8.x-tegra` host as
+`jetson-jp7.1` (driver `<= 580`) or `jetson-jp7.2` (newer), and resource-center
+(`lib/arch.ts`) serves each the highest `-jetson-jp7.N` tag not above its own minor — so
+a 7.2 host with no 7.2 image gets this one. That is safe: the image carries its own CUDA
+13.0 and TensorRT 10.13, the nvidia runtime injects only the driver, and a newer driver
+runs older CUDA.
+
+Which engines it loads: `perception/utils/tensorrt_runtime.py` sees the `6.8.x-tegra`
+kernel and maps **this image's** TensorRT minor to a bundle family (`10.13` → `jp71`),
+refusing by name a TensorRT it has no bundle for. It never reads the host driver — a plan
+is tied to the TensorRT that built it, not to the driver underneath.
 
 ## Feature Parity
 
