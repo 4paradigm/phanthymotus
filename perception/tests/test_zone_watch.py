@@ -311,6 +311,76 @@ def test_coming_back_during_the_cooldown_is_not_fired_late():
     assert _sizes(tracker, ARRIVES + [(500, 200)] * 3 + STANDS * 3) == [(1.0, False)]
 
 
+def _from_the_side(tracker, xs, start=0.0, height=900):
+    """One close person moving sideways, 0.25 s apart; return time and `returning` per event."""
+    events = [(start + i * 0.25, tracker.update(_crowd((x, height)), start + i * 0.25))
+              for i, x in enumerate(xs)]
+    return [(now, e["returning"]) for now, e in events if e and e["event"] == "zone_dwell"]
+
+
+DESK = [60] * 8  # Beside the zone, too close to grow when stepping into it.
+STEPS_IN = [200, 340, 480]
+
+
+def _desk_tracker(**settings):
+    return _approach_tracker(**{"roi": [0.3, 0, 1, 1], **settings})
+
+
+def test_stepping_in_from_the_side_fires_once_after_stopping():
+    tracker = _desk_tracker()
+    assert _from_the_side(tracker, DESK + STEPS_IN + [500] * 40) == [(3.25, False)]
+    assert tracker.last_event["growth"] == 0
+    # Back to the desk and out again: still in the picture, so known to be the same person.
+    assert _from_the_side(tracker, [340, 200] + DESK * 2, 12.75) == []
+    assert _from_the_side(tracker, STEPS_IN + [500] * 8, 17.25) == [(18.5, True)]
+
+
+@pytest.mark.parametrize("step", [60, 120, 180])
+def test_crossing_close_by_without_stopping_does_not_fire(step):
+    tracker = _desk_tracker()
+    assert _from_the_side(tracker, DESK + list(range(60, 960, step))) == []
+    assert _from_the_side(tracker, list(range(960, 60, -step)) + DESK, 10) == []
+
+
+def test_stopping_is_judged_by_body_height_not_by_picture_width():
+    # Half as tall means twice as far: the same walk covers half as much of the picture.
+    tracker = _desk_tracker()
+    assert _from_the_side(tracker, list(range(60, 960, 30)), height=450) == []
+    assert _from_the_side(tracker, [60, 200, 340, 480] + [500, 480] * 4, 10, height=450)
+
+
+def test_someone_found_again_in_the_zone_did_not_come_from_the_side():
+    # Lost by the detector for longer than release_s, in the middle of a conversation.
+    tracker = _desk_tracker()
+    _from_the_side(tracker, DESK + STEPS_IN + [500] * 20)
+    for i in range(12):
+        tracker.update({"objects": []}, 8 + i * 0.25)
+    assert _from_the_side(tracker, [500] * 20, 11) == []
+
+
+def test_growth_starts_over_for_each_visit_to_the_zone():
+    tracker = _desk_tracker()
+    assert len(_walk(tracker, [[(500, h)] for h in (300, 400, 500, 600)])) == 1
+    # Stays in view beside the zone, then only crosses it: the first approach is over.
+    away = [[(x, 600)] for x in (380, 200)] + [[(100, 600)]] * 8
+    assert _walk(tracker, away + [[(x, 600)] for x in (290, 480, 670, 860)], 2) == []
+
+
+def test_backing_off_is_not_stepping_in_from_the_side():
+    tracker = _desk_tracker()
+    _from_the_side(tracker, DESK + STEPS_IN + [500] * 20)
+    # A sway across the edge, back within release_s, then steps back and stands there.
+    assert _from_the_side(tracker, [380, 290, 380, 480] + [500] * 4, 8) == []
+    assert _sizes(tracker, [(900, 80), (700, 62), (600, 53)] + [(500, 44)] * 12, 10) == []
+
+
+def test_coming_from_the_side_counts_for_one_event_only():
+    tracker = _desk_tracker()
+    assert len(_from_the_side(tracker, DESK + STEPS_IN + [500] * 8, height=500)) == 1
+    # Below min_height for release_s, then a little closer again: never left to the side.
+    assert _walk(tracker, [[(500, h)] for h in [420] + [340] * 6 + [400] * 8], 5) == []
+
+
 def test_newcomers_need_approach_to_be_told_apart():
     tracker = _approach_tracker(approach=0)
     assert len(_walk(tracker, [[STAYS]] * 12)) == 1
