@@ -43,7 +43,7 @@ def build_tool_schema(
             "内置 PCHIP C1 平滑、Task-Space QP、分链隔离与全链 CBF 自碰撞/三维围栏保护）。"
             "【调用原则】1) 先调 get_state 读当前运动状态（motion_status）、坐标系（base_frame.axes、frames、workspace_bounds_m）、链锚点（chain_landmarks_m）及各 part 状态（parent_part、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、reach_m、z_range_m、aim_azimuth_deg/aim_elevation_deg、normalized_value）；需要逐关节 axis_in_base/limits 做 movej 时传 include_joints=true；"
             "2) 任意部件复位到自然姿态时**不要硬写 0，也不要用 base 绝对坐标**，直接用 movej(part, target=该部件的 home_joints, mode='absolute')，严格只动该部件绝不带动上游共享链；"
-            "3) 空间移动优先用 move 且**一般留空 quat_xyzw 走 3-DoF**（勿编造四元数）；task_kind='look_at' 部件单步注视可直接调 move(part, position=[x,y,z])（方向对照 aim_azimuth_deg 左正、aim_elevation_deg 上正）；若 frames 含动态参考系，可在对应参考系下直接参考 position_in_frames[frame] 下发相对坐标；"
+            "3) 空间移动优先用 move 且**一般留空 quat_xyzw 走 3-DoF**（勿编造四元数）；task_kind='look_at' 部件转向/看向任意方向或点位**一律用 move(part, frame='base', position=[x,y,z])**（按 base_frame.axes 如 +x 前/+y 左/+z 上填目标点，由 URDF 自动解算方向与限位，切勿改用 movej 猜测或复用历史关节正负号，方向对照 aim_azimuth_deg 左正、aim_elevation_deg 上正）；若 frames 含动态参考系，可在对应参考系下直接参考 position_in_frames[frame] 下发相对坐标；"
             "4) 多部件同时动作放进 execute 的 parallel 块（支持混用 move/arc/movej/look_at/aperture），仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；"
             "5) 单轴/受限轴部件（查看 controllable_axes）对不可控轴传 null；task_kind='aperture' 部件用 execute 中的 aperture 步骤。"
         ),
@@ -164,11 +164,11 @@ def build_tool_schema(
                 },
                 "move": {
                     "params": ["part", "frame", "position", "quat_xyzw", "speed"],
-                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；自动选直线/关节路径，遇自碰撞自动 Bi-RRT 绕障；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；task_kind='look_at' 部件直接传 position=[x,y,z] 即可注视目标；受限轴部件对不可控轴传 null；part='all' 仅限 frame='relative'。",
+                    "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；自动选直线/关节路径，遇自碰撞自动 Bi-RRT 绕障；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；task_kind='look_at' 部件转向或注视任意方向/点位**必须用 move(part, frame='base', position=[x,y,z])**（按 base_frame.axes 传目标点即可自动解算并限幅，勿改用 movej 猜测关节正负号）；受限轴部件对不可控轴传 null；part='all' 仅限 frame='relative'。",
                 },
                 "movej": {
                     "params": ["part", "target", "mode", "speed"],
-                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 get_state(include_joints=true) 的 joints.axis_in_base 做精确关节微调。",
+                    "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 get_state(include_joints=true) 的 joints.axis_in_base 做精确关节微调（对 task_kind='look_at' 部件仅用于 target=home_joints 复位或用户明确指定关节角，看向方向请一律用 move）。",
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
