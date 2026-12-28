@@ -1042,6 +1042,21 @@ async def _handle_agentcore_call(req: MCPCallRequest):
 @router.post('/{mcp_id}/call')
 async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                         timeout_s: typing.Optional[float] = None):
+    """`call_card`, plus keeping track of which cards are meant to be running.
+
+    Every start and stop of a canvas card passes through here — the project
+    buttons, auto-start, rollback, a single card's own button — so this is the
+    one place `card_health` can learn it from.
+    """
+    import card_health
+    card_health.note_stop(req.arguments)
+    result = await call_card(mcp_id, req, timeout_s)
+    card_health.note_start(mcp_id, req.tool, req.arguments, result)
+    return result
+
+
+async def call_card(mcp_id: str, req: MCPCallRequest,
+                    timeout_s: typing.Optional[float] = None):
     """Call a tool on an MCP server and return the result.
 
     `timeout_s` bounds the whole request. **默认仍然是不限时**，而那对 `start`

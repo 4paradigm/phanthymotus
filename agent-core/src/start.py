@@ -21,6 +21,7 @@ import auth
 import event
 import collector
 import scheduler
+import card_health
 import daily_summary
 import topic_subscriber
 import mcp_client
@@ -585,6 +586,7 @@ async def lifespan(app):
             asyncio.create_task(event.llm.run_forever()),
             asyncio.create_task(scheduler.run()),
             asyncio.create_task(daily_summary.run()),
+            asyncio.create_task(card_health.run()),
         ]
         try:
             yield
