@@ -523,7 +523,10 @@ class SpatialActionSequencePlugin:
         _META_KEYS = {"action", "instance_id", "card_id"}
         unknown = [k for k in args if k not in _META_KEYS and not str(k).startswith("_") and k not in _ALL_CONFIG_KEYS]
         if unknown:
-            return {"ok": False, "error": f"unknown config keys: {unknown}"}
+            return {
+                "ok": False,
+                "error": f"unknown config keys: {unknown}; accepted: {sorted(_ALL_CONFIG_KEYS)}",
+            }
 
         # Validate & coerce before mutating any state
         parsed_hot: dict[str, Any] = {}
@@ -697,7 +700,13 @@ class SpatialActionSequencePlugin:
                 )
             }
 
-        if self._tree is not None and _model_signature(descriptor) != _model_signature(self._downstream_descriptor):
+        eff_new_urdf = self._urdf_topic_override or str(descriptor.get("urdf_topic") or "")
+        eff_old_urdf = self._eff_urdf_topic_override or str(self._downstream_descriptor.get("urdf_topic") or "")
+        urdf_topic_changed = self._executor is not None and eff_new_urdf != eff_old_urdf
+        if self._tree is not None and (
+            _model_signature(descriptor) != _model_signature(self._downstream_descriptor)
+            or urdf_topic_changed
+        ):
             with self._lock:
                 self._tree = None
                 self._collision = None
@@ -711,6 +720,9 @@ class SpatialActionSequencePlugin:
                 self._part_z_ranges = {}
             self._frames.set_dynamic_frames({})
             self._urdf_event.clear()
+        elif self._tree is not None and self._collision_margin_m != self._eff_collision_margin_m and self._urdf_xml:
+            # Restart-only collision_margin_m changed: rebuild CollisionChecker/planner/engine from cached URDF
+            self.load_model(self._urdf_xml, descriptor)
         elif self._tree is not None:
             # Same kinematic model on restart: refresh safety timing (watchdog_ms, max_obs_age_ms,
             # ttl_ms via _downstream_descriptor) from the newly negotiated descriptor.

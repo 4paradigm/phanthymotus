@@ -1853,3 +1853,16 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     exceeded_head_trip, bad_hi, _ = plugin._engine._check_following_error(q_head_trip, q0, active_indices=frozenset({h_idx}))
     assert exceeded_head_trip is True and bad_hi == h_idx
 
+    # 4. Restart-only collision_margin_m actually rebuilds CollisionChecker on restart with same descriptor
+    cfg_m = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.05})
+    assert cfg_m["ok"] is True and cfg_m["restart_required"] is True
+    assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.02
+    st_r = plugin.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": PRISMATIC_DESC,
+    })
+    assert st_r["ok"] is True
+    assert plugin._collision is not None and plugin._collision.margin_m == pytest.approx(0.05)
+    assert plugin.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == pytest.approx(0.05)
+
