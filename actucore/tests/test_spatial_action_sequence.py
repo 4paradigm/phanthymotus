@@ -1569,9 +1569,10 @@ def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
     assert info["workspace_bounds_m"]["x"] == [-0.5, 0.75]
     assert info["workspace_bounds_m"]["y"] == [-0.45, 0.45]
     assert info["workspace_bounds_m"]["z"] == [0.0, 1.55]
-    # Hot-updating workspace_bounds_m validates standard dict & JSON dict string and updates CollisionChecker live
+    # Hot-updating workspace_bounds_m validates standard dict & JSON dict string, allows tightening, refuses loosening
     assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [0.9, 0.5]}})["ok"] is False
-    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": '{"x":[-0.5,0.75],"y":[null,null],"z":[0.0,1.55]}'})["ok"] is True
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": '{"x":[-0.5,0.75],"y":[null,null],"z":[0.0,1.55]}'})["ok"] is False
+    assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": '{"x":[-0.4,0.70],"y":[-0.40,0.40],"z":[0.05,1.50]}'})["ok"] is True
     assert p_wb.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.5, 0.75], "y": [-0.45, 0.45], "z": [0.0, 1.55]}})["ok"] is True
     fk0 = p_wb._tree.forward_kinematics(np.zeros(p_wb._tree.dof))
     safe0, _, _ = p_wb._collision.evaluate(fk0)
@@ -1700,11 +1701,11 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     plugin._frames.update_dynamic_frame("torso", T_torso_shifted)
     p_base = plugin._planner.plan_execute(
         plugin._q_meas,
-        steps=[{"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]}],
+        steps=[{"type": "move", "part": "head", "frame": "base", "position": [1.0, 0.0, 1.4]}],
     )
     p_shifted = plugin._planner.plan_execute(
         plugin._q_meas,
-        steps=[{"type": "look_at", "part": "head", "frame": "torso", "target_m": [1.0, 0.0, 0.5]}],
+        steps=[{"type": "move", "part": "head", "frame": "torso", "position": [1.0, 0.0, 0.5]}],
     )
     head_yaw_i = plugin._tree.act_joint_names.index("head_yaw")
     assert abs(p_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
@@ -1772,18 +1773,28 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     p_par_base = p_clean._planner.plan_execute(
         p_clean._q_meas,
         steps=[{"parallel": [
-            {"type": "look_at", "part": "head", "frame": "base", "target_m": [1.0, 0.0, 1.4]},
+            {"type": "move", "part": "head", "frame": "base", "position": [1.0, 0.0, 1.4]},
             {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
         ]}],
     )
     p_par_shifted = p_clean._planner.plan_execute(
         p_clean._q_meas,
         steps=[{"parallel": [
-            {"type": "look_at", "part": "head", "frame": "torso", "target_m": [1.0, 0.0, 0.5]},
+            {"type": "move", "part": "head", "frame": "torso", "position": [1.0, 0.0, 0.5]},
             {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
         ]}],
     )
     assert abs(p_par_shifted.segments[-1].waypoints[-1][head_yaw_i] - p_par_base.segments[-1].waypoints[-1][head_yaw_i]) > 0.1
+    # Parallel move on underactuated torso rejects uncontrollable X/Y axis fail-closed
+    bad_par_axis = p_clean.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"parallel": [
+            {"type": "move", "part": "torso", "frame": "base", "position": [0.5, 0.0, 1.0]},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}},
+        ]}],
+    })
+    assert bad_par_axis["ok"] is False and bad_par_axis["error_code"] == "uncontrollable_axis"
     loop_pp = p_clean.dispatch("action_sequence", {
         "action": "execute",
         "steps": [{"type": "loop", "repeat": -1, "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}]}],
@@ -1834,13 +1845,22 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     assert len(st_full["parts"]["right_arm"]["joints"]) == 3
     assert len(json.dumps(st_compact)) < len(json.dumps(st_full))
 
-    # 2. execute look_at accepts position interchangeably with target_m; missing fields return template
+    # 2. execute move dispatches look_at parts cleanly; missing fields return template
     look_pos = plugin.dispatch("action_sequence", {
         "action": "execute",
         "dry_run": True,
-        "steps": [{"type": "look_at", "part": "head", "frame": "base", "position": [1.0, 0.2, 1.4]}],
+        "steps": [{"type": "move", "part": "head", "frame": "base", "position": [1.0, 0.2, 1.4]}],
     })
     assert look_pos["ok"] is True
+    assert plugin.dispatch("action_sequence", {"action": "info"})["look_at_following_error_scale"] == 1.5
+    # Deploy-configured workspace_bounds_m can be tightened via config but never loosened
+    p_fenced = SpatialActionSequencePlugin({"workspace_bounds_m": {"x": [-0.5, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]}})
+    assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.3, 0.8], "y": [-0.8, 0.8], "z": [0.3, 1.6]}})["ok"] is True
+    assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-1.0, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]}})["ok"] is False
+    assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [None, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]}})["ok"] is False
+    # Resetting with null restores deploy-configured bounds rather than clearing them
+    assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": None})["ok"] is True
+    assert p_fenced.dispatch("action_sequence", {"action": "info"})["workspace_bounds_m"]["x"] == [-0.5, 1.0]
     missing_arc = plugin.dispatch("action_sequence", {
         "action": "execute",
         "dry_run": True,

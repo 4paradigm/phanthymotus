@@ -25,6 +25,7 @@ from .stream import (
     DEFAULT_FOLLOWING_ERROR_M,
     DEFAULT_FOLLOWING_ERROR_RAD,
     DEFAULT_STREAM_WATCHDOG_MS,
+    LOOK_AT_FOLLOWING_ERROR_SCALE,
     ActiveActionEvent,
     MotionEngine,
 )
@@ -175,6 +176,7 @@ class SpatialActionSequencePlugin:
         self._max_joint_age_s: float = 0.5
         self._part_z_ranges: dict[str, list[float]] = {}
         self._workspace_bounds_m = _parse_workspace_bounds(self._cfg)
+        self._configured_workspace_bounds_m = dict(self._workspace_bounds_m)
         self._workspace_z_min_m = self._workspace_bounds_m["z"][0]
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
         raw_margin = self._cfg.get("collision_margin_m")
@@ -516,6 +518,7 @@ class SpatialActionSequencePlugin:
                 "starting": self._starting,
                 "control_hz": self._control_hz,
                 "following_error_rad": self._following_error_rad,
+                "look_at_following_error_scale": LOOK_AT_FOLLOWING_ERROR_SCALE,
                 "following_error_m": self._following_error_m,
                 "workspace_bounds_m": {
                     k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()
@@ -586,9 +589,22 @@ class SpatialActionSequencePlugin:
             if "workspace_bounds_m" in args:
                 raw_wb = args["workspace_bounds_m"]
                 if raw_wb is None or raw_wb == "":
-                    new_wb = {"x": [None, None], "y": [None, None], "z": [None, None]}
+                    new_wb = {k: [v[0], v[1]] for k, v in self._configured_workspace_bounds_m.items()}
                 else:
                     parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": raw_wb})
+                    for axis in ("x", "y", "z"):
+                        cfg_lo, cfg_hi = self._configured_workspace_bounds_m.get(axis, (None, None))
+                        req_lo, req_hi = parsed_wb[axis]
+                        if cfg_lo is not None and (req_lo is None or req_lo < cfg_lo - 1e-9):
+                            return {
+                                "ok": False,
+                                "error": f"workspace_bounds_m.{axis}[0] cannot loosen below deploy limit {cfg_lo} (got {req_lo})",
+                            }
+                        if cfg_hi is not None and (req_hi is None or req_hi > cfg_hi + 1e-9):
+                            return {
+                                "ok": False,
+                                "error": f"workspace_bounds_m.{axis}[1] cannot loosen above deploy limit {cfg_hi} (got {req_hi})",
+                            }
                     new_wb = {k: [v[0], v[1]] for k, v in parsed_wb.items()}
                 wb_updated = True
             if "collision_margin_m" in args:
@@ -630,6 +646,7 @@ class SpatialActionSequencePlugin:
                 )
             applied = {
                 "following_error_rad": self._following_error_rad,
+                "look_at_following_error_scale": LOOK_AT_FOLLOWING_ERROR_SCALE,
                 "following_error_m": self._following_error_m,
                 "workspace_bounds_m": {k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()},
                 "self_collision_check": self._self_collision_check,
@@ -995,6 +1012,13 @@ class SpatialActionSequencePlugin:
             out["ancestor_tilt_deg"] = round(math.degrees(tree.torso_tilt_rad(fk)), 2)
         return out
 
+    def _live_q_anchor(self, fallback_q: np.ndarray) -> np.ndarray:
+        """Read the latest measured joint pose right before trajectory start so _q_cmd never anchors to a stale pre-plan snapshot."""
+        with self._lock:
+            if self._q_meas is not None:
+                return self._q_meas.copy()
+        return fallback_q
+
     def _handle_move(self, args: dict) -> dict:
         try:
             _, planner, engine, q_meas, q_obs = self._require_ready()
@@ -1034,7 +1058,7 @@ class SpatialActionSequencePlugin:
                 "max_duration_s": float(ACP_COMPLETION_TIMEOUT_S),
             }
         action_id = f"sas_move_{uuid.uuid4().hex[:8]}"
-        engine.start_trajectory(action_id, plan, q_meas)
+        engine.start_trajectory(action_id, plan, self._live_q_anchor(q_meas))
         return {
             "ok": True,
             "status": "accepted",
@@ -1081,7 +1105,7 @@ class SpatialActionSequencePlugin:
                 "max_duration_s": float(ACP_COMPLETION_TIMEOUT_S),
             }
         action_id = f"sas_movej_{uuid.uuid4().hex[:8]}"
-        engine.start_trajectory(action_id, plan, q_meas)
+        engine.start_trajectory(action_id, plan, self._live_q_anchor(q_meas))
         return {
             "ok": True,
             "status": "accepted",
@@ -1119,7 +1143,7 @@ class SpatialActionSequencePlugin:
         if plan.repeat == -1:
             # Infinite loop: x-completion.background in agent-core is tool-scoped (setting it
             # would make move/movej non-blocking too), so omit action_id only for repeat=-1.
-            engine.start_trajectory(None, plan, q_meas)
+            engine.start_trajectory(None, plan, self._live_q_anchor(q_meas))
             return {
                 "ok": True,
                 "status": "looping",
@@ -1142,7 +1166,7 @@ class SpatialActionSequencePlugin:
                 "max_duration_s": float(ACP_COMPLETION_TIMEOUT_S),
             }
         action_id = f"sas_exec_{uuid.uuid4().hex[:8]}"
-        engine.start_trajectory(action_id, plan, q_meas)
+        engine.start_trajectory(action_id, plan, self._live_q_anchor(q_meas))
         return {
             "ok": True,
             "status": "accepted",

@@ -555,17 +555,13 @@ class TrajectoryPlanner:
         if len(target_parts) == 1 and self.tree.parts[target_parts[0]].task_kind == "look_at":
             if position is None:
                 raise PlanError("missing_target", f"move on look_at part {target_parts[0]!r} requires position")
-            return self._plan_single_step(
+            return self._plan_look_at(
                 q_start,
-                {
-                    "type": "look_at",
-                    "part": target_parts[0],
-                    "frame": frame,
-                    "target_m": position,
-                    "speed": speed,
-                    "stop_on_contact": stop_on_contact,
-                },
-                default_speed=speed,
+                part=target_parts[0],
+                position=position,
+                frame=frame,
+                speed=speed,
+                stop_on_contact=stop_on_contact,
                 q_obs=q_obs,
             )
 
@@ -733,16 +729,14 @@ class TrajectoryPlanner:
             meta=meta,
         )
 
-    def plan_movej(
+    def _resolve_movej_goal(
         self,
         q_start: np.ndarray,
         *,
         part: str,
         target: dict[str, float] | Iterable[float | None],
         mode: str = "absolute",
-        speed: float = 0.5,
-        q_obs: dict[str, float] | None = None,
-    ) -> PlannedTrajectory:
+    ) -> tuple[np.ndarray, str]:
         jmode = str(mode or "absolute").strip().lower()
         if jmode not in ("absolute", "relative"):
             raise PlanError("invalid_mode", f"movej mode must be 'absolute' or 'relative', got {mode!r}")
@@ -810,6 +804,19 @@ class TrajectoryPlanner:
                     unit=self.tree.act_units[idx],
                     limits=[lo_in, hi_in],
                 )
+        return q_goal, jmode
+
+    def plan_movej(
+        self,
+        q_start: np.ndarray,
+        *,
+        part: str,
+        target: dict[str, float] | Iterable[float | None],
+        mode: str = "absolute",
+        speed: float = 0.5,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        q_goal, jmode = self._resolve_movej_goal(q_start, part=part, target=target, mode=mode)
 
         samples, dur = self._time_sync_joint_path([q_start.copy(), q_goal], speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
@@ -1169,6 +1176,55 @@ class TrajectoryPlanner:
             loop_start_seg=loop_start_seg,
         )
 
+    def _plan_look_at(
+        self,
+        q_cur: np.ndarray,
+        *,
+        part: str,
+        position: Iterable[float],
+        frame: str = "base",
+        speed: float = 0.5,
+        stop_on_contact: bool = False,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        if part not in self.tree.parts:
+            raise PlanError("unknown_part", f"unknown part {part!r}")
+        step_frame = str(frame or "base").strip()
+        fk_cur = self.tree.forward_kinematics(q_cur, q_obs)
+        p_cur_head, R_cur_head = self.tree.part_pose(part, fk_cur)
+        target_m, _, _ = self.frames.transform_pose_to_base(
+            step_frame,
+            [float(x) for x in np.asarray(position, dtype=float).reshape(3)],
+            None,
+            current_pos=p_cur_head,
+            current_R=R_cur_head,
+        )
+        sr = self.solver.solve_ik(
+            q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
+        )
+        clamped_gaze = False
+        if not sr.converged:
+            # If target is in the forward hemisphere (<75 deg residual), look as far as joint limits allow
+            # (e.g. "look up" at the ceiling) instead of refusing to move; reject targets behind the robot.
+            if sr.feasible and sr.max_rot_err_rad < math.radians(75.0):
+                clamped_gaze = True
+            else:
+                raise PlanError(
+                    "out_of_reach",
+                    f"look_at target unreachable for part {part!r} (rot_err={sr.max_rot_err_rad:.3f} rad)",
+                    part=part,
+                    hint="target lies behind the part's gaze hemisphere; turn base/torso first",
+                )
+        samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=speed)
+        min_clear = self._check_path_collision(samples, q_obs)
+        meta = {"clamped_to_gaze_limit": True, "gaze_residual_rad": round(sr.max_rot_err_rad, 3)} if clamped_gaze else {}
+        return PlannedTrajectory(
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=stop_on_contact, label=f"look_at:{part}")],
+            duration_s=dur,
+            min_clearance_m=min_clear,
+            meta=meta,
+        )
+
     def _plan_single_step(
         self,
         q_cur: np.ndarray,
@@ -1269,62 +1325,6 @@ class TrajectoryPlanner:
                 for seg in plan.segments:
                     seg.stop_on_contact = True
             return plan
-        if stype == "look_at":
-            if not step.get("part"):
-                raise PlanError(
-                    "missing_field",
-                    "look_at step requires 'part' and 'position' (or 'target_m')",
-                    template={"type": "look_at", "part": "<look_at_part>", "frame": "base", "position": [1.0, 0.0, 1.4]},
-                )
-            part = str(step["part"])
-            if part not in self.tree.parts:
-                raise PlanError("unknown_part", f"unknown part {part!r}")
-            raw_t = (
-                step.get("target_m")
-                if step.get("target_m") is not None
-                else (step.get("target") if step.get("target") is not None else step.get("position"))
-            )
-            if raw_t is None:
-                raise PlanError(
-                    "missing_target",
-                    "look_at step requires position (or target_m)",
-                    template={"type": "look_at", "part": part, "frame": "base", "position": [1.0, 0.0, 1.4]},
-                )
-            step_frame = str(step.get("frame") or "base").strip()
-            fk_cur = self.tree.forward_kinematics(q_cur, q_obs)
-            p_cur_head, R_cur_head = self.tree.part_pose(part, fk_cur)
-            target_m, _, _ = self.frames.transform_pose_to_base(
-                step_frame,
-                [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
-                None,
-                current_pos=p_cur_head,
-                current_R=R_cur_head,
-            )
-            sr = self.solver.solve_ik(
-                q_cur, [TaskTarget(part=part, mode="look_at", position=target_m)], q_obs=q_obs, allow_shared_ancestors=False
-            )
-            clamped_gaze = False
-            if not sr.converged:
-                # If target is in the forward hemisphere (<75 deg residual), look as far as joint limits allow
-                # (e.g. "look up" at the ceiling) instead of refusing to move; reject targets behind the robot.
-                if sr.feasible and sr.max_rot_err_rad < math.radians(75.0):
-                    clamped_gaze = True
-                else:
-                    raise PlanError(
-                        "out_of_reach",
-                        f"look_at target unreachable for part {part!r} (rot_err={sr.max_rot_err_rad:.3f} rad)",
-                        part=part,
-                        hint="target lies behind the part's gaze hemisphere; turn base/torso first",
-                    )
-            samples, dur = self._time_sync_joint_path([q_cur.copy(), sr.q_next], speed=step_speed)
-            min_clear = self._check_path_collision(samples, q_obs)
-            meta = {"clamped_to_gaze_limit": True, "gaze_residual_rad": round(sr.max_rot_err_rad, 3)} if clamped_gaze else {}
-            return PlannedTrajectory(
-                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"look_at:{part}")],
-                duration_s=dur,
-                min_clearance_m=min_clear,
-                meta=meta,
-            )
         if stype == "aperture":
             if not step.get("part") or step.get("value") is None:
                 raise PlanError(
@@ -1348,7 +1348,7 @@ class TrajectoryPlanner:
             )
         raise PlanError(
             "unknown_step_type",
-            f"unsupported step type {stype!r}; each step dict must set 'type' to move|movej|arc|spline|wait|look_at|aperture",
+            f"unsupported step type {stype!r}; each step dict must set 'type' to move|movej|arc|spline|wait|aperture",
             example={"type": "move", "part": "right_arm", "frame": "base", "position": [0.4, -0.2, 1.0]},
         )
 
@@ -1379,14 +1379,40 @@ class TrajectoryPlanner:
             if pname not in self.tree.parts:
                 raise PlanError("unknown_part", f"unknown part {pname!r} in parallel group")
             if stype == "move":
+                pspec = self.tree.parts[pname]
                 p0, R0 = self.tree.part_pose(pname, fk0)
-                p_des, p_mask, R_des = self.frames.transform_pose_to_base(
-                    str(sub.get("frame", "base")), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
-                )
-                starts[pname] = (p0, R0)
-                goals[pname] = (p_des, p_mask, R_des)
-                pose_parts.append(pname)
-                tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+                if pspec.task_kind == "look_at":
+                    raw_t = sub.get("position")
+                    if raw_t is None:
+                        raise PlanError("missing_target", f"parallel move on look_at part {pname!r} requires position")
+                    t_m, _, _ = self.frames.transform_pose_to_base(
+                        str(sub.get("frame", "base")),
+                        [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
+                        None,
+                        current_pos=p0,
+                        current_R=R0,
+                    )
+                    tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
+                else:
+                    p_des, p_mask, R_des = self.frames.transform_pose_to_base(
+                        str(sub.get("frame", "base")), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
+                    )
+                    if pspec.task_kind == "pose" and pspec.cost_tier == 1:
+                        axis_names = ("x", "y", "z")
+                        for ax_i in range(3):
+                            if p_mask[ax_i] and axis_names[ax_i] not in pspec.controllable_axes:
+                                if abs(float(p_des[ax_i] - p0[ax_i])) > 0.01:
+                                    raise PlanError(
+                                        "uncontrollable_axis",
+                                        f"part {pname!r} cannot control axis {axis_names[ax_i]!r} (controllable_axes={list(pspec.controllable_axes)})",
+                                        part=pname,
+                                        controllable_axes=list(pspec.controllable_axes),
+                                        hint=f"pass null for uncontrollable axes, e.g. position=[null, null, {p_des[2]:.3f}]",
+                                    )
+                    starts[pname] = (p0, R0)
+                    goals[pname] = (p_des, p_mask, R_des)
+                    pose_parts.append(pname)
+                    tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
             elif stype == "arc":
                 p0, R0 = self.tree.part_pose(pname, fk0)
                 arc_obj = sub.get("arc") if isinstance(sub.get("arc"), dict) else sub
@@ -1414,40 +1440,18 @@ class TrajectoryPlanner:
                 pose_parts.append(pname)
                 tasks.append(TaskTarget(part=pname, mode="pose", position=p_end))
             elif stype == "movej":
-                # Validate & resolve joint target via plan_movej so limits/names match identically
-                jplan = self.plan_movej(
+                q_jgoal, _ = self._resolve_movej_goal(
                     q_cur,
                     part=pname,
                     target=sub["target"],
                     mode=str(sub.get("mode", "absolute")),
-                    speed=float(sub.get("speed", default_speed)),
-                    q_obs=q_obs,
                 )
-                q_jgoal = jplan.segments[-1].waypoints[-1]
                 p_idx = list(self.tree.parts[pname].act_indices)
                 q_s_part = np.array([q_cur[i] for i in p_idx], dtype=float)
                 q_g_part = np.array([q_jgoal[i] for i in p_idx], dtype=float)
                 j_mask = np.ones(len(p_idx), dtype=bool)
                 joint_interp[pname] = (q_s_part, q_g_part, j_mask)
                 tasks.append(TaskTarget(part=pname, mode="joint", joint_values=q_g_part, joint_mask=j_mask))
-            elif stype == "look_at":
-                raw_t = (
-                    sub.get("target_m")
-                    if sub.get("target_m") is not None
-                    else (sub.get("target") if sub.get("target") is not None else sub.get("position"))
-                )
-                if raw_t is None:
-                    raise PlanError("missing_target", "look_at step requires target_m (or target/position)")
-                sub_frame = str(sub.get("frame") or "base").strip()
-                p_cur_head, R_cur_head = self.tree.part_pose(pname, fk0)
-                t_m, _, _ = self.frames.transform_pose_to_base(
-                    sub_frame,
-                    [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
-                    None,
-                    current_pos=p_cur_head,
-                    current_R=R_cur_head,
-                )
-                tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
             elif stype == "aperture":
                 tasks.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(sub["value"])))
             else:
@@ -1461,6 +1465,34 @@ class TrajectoryPlanner:
             rel_p = R_b0.T @ (p_a0 - p_b0)
             rel_R = R_b0.T @ R_a0
             lock_pair = (pa, pb, rel_p, rel_R)
+
+        # Fast end-goal reachability precheck so obviously unreachable parallel targets fail in <1s
+        # instead of burning through 12 Cartesian waypoints first.
+        has_look_at_only_clamped = False
+        sr_goal_pre: Any = None
+        if not arc_specs:
+            sr_goal_pre = self.solver.solve_ik(
+                q_cur,
+                tasks,
+                q_obs=q_obs,
+                allow_shared_ancestors=False,
+                max_iters=80,
+                pos_tol_m=0.010,
+                restarts=1,
+                time_budget_s=0.8,
+            )
+            has_look_at_only_clamped = (
+                not sr_goal_pre.converged
+                and sr_goal_pre.feasible
+                and sr_goal_pre.max_pos_err_m < 0.015
+                and any(t.mode == "look_at" for t in tasks)
+                and sr_goal_pre.max_rot_err_rad < math.radians(75.0)
+            )
+            if not sr_goal_pre.converged and not has_look_at_only_clamped:
+                raise PlanError(
+                    "parallel_ik_failed",
+                    f"parallel goal unreachable (pos_err={sr_goal_pre.max_pos_err_m:.4f} m, rot_err={sr_goal_pre.max_rot_err_rad:.3f} rad)",
+                )
 
         # Interpolate synchronously so bimanual relative pose / arcs hold throughout the path
         n_steps = 16 if arc_specs else 12
@@ -1499,7 +1531,16 @@ class TrajectoryPlanner:
                 lock_relative_pair=lock_pair,
                 restarts=0,
             )
-            tol_ok = sr.converged or (s < n_steps and sr.max_pos_err_m < 0.015 and sr.max_rot_err_rad < 0.08)
+            tol_ok = (
+                sr.converged
+                or (s < n_steps and sr.max_pos_err_m < 0.015 and sr.max_rot_err_rad < 0.08)
+                or (
+                    sr.feasible
+                    and sr.max_pos_err_m < 0.015
+                    and any(t.mode == "look_at" for t in tasks)
+                    and sr.max_rot_err_rad < math.radians(75.0)
+                )
+            )
             if not tol_ok:
                 cartesian_ok = False
                 fail_msg = f"coupled parallel step failed at {s}/{n_steps} (pos_err={sr.max_pos_err_m:.4f} m, rot_err={sr.max_rot_err_rad:.3f} rad)"
@@ -1513,10 +1554,10 @@ class TrajectoryPlanner:
             # interpolation (matching single-arm plan_move auto fallback, e.g. lifting from straight-arm zero).
             if lock_relative_pose or arc_specs:
                 raise PlanError("parallel_ik_failed", fail_msg)
-            sr_goal = self.solver.solve_ik(
+            sr_goal = sr_goal_pre if sr_goal_pre is not None else self.solver.solve_ik(
                 q_cur, tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=80, pos_tol_m=0.010, restarts=2
             )
-            if not sr_goal.converged:
+            if not sr_goal.converged and not has_look_at_only_clamped:
                 raise PlanError(
                     "parallel_ik_failed",
                     f"{fail_msg}; joint-space fallback also unreachable (pos_err={sr_goal.max_pos_err_m:.4f} m, rot_err={sr_goal.max_rot_err_rad:.3f} rad)",
