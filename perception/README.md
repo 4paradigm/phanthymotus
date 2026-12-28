@@ -11,8 +11,8 @@ the local TTS engines run on TensorRT.
 
 **Platform lines:**
 - **JetPack 5.11 / 6.1 (Orin, ROS 2 Humble):** `perception/Dockerfile.jetson` (`./deploy/build_perception.sh --jp-version 5.11|6.1`)
-- **JetPack 7.1 (Thor, L4T R38.x, ROS 2 Jazzy, CUDA 13.0):** `perception/Dockerfile.jp71` (`./deploy/build_perception.sh --jp-version 7.1`) — see [deploy/jp71/README.md](deploy/jp71/README.md)
-- **DRIVE OS 7.0 (Thor, ROS 2 Jazzy, CUDA 12.8):** `perception/Dockerfile.driveos` (`./deploy/build_perception.sh --driveos-version 7.0`) — see [deploy/driveos/README.md](deploy/driveos/README.md)
+- **JetPack 7.1 (Thor, L4T R38.x, ROS 2 Jazzy, CUDA 13.0):** `perception/Dockerfile.jazzy` (`LINE=jp71`) (`./deploy/build_perception.sh --jp-version 7.1`) — see [deploy/jp71/README.md](deploy/jp71/README.md)
+- **DRIVE OS 7.0 (Thor, ROS 2 Jazzy, CUDA 12.8):** `perception/Dockerfile.jazzy` (`LINE=driveos`) (`./deploy/build_perception.sh --driveos-version 7.0`) — see [deploy/driveos/README.md](deploy/driveos/README.md)
 
 ## Audio Requirements for ASR
 

@@ -1,7 +1,7 @@
 """Merge a platform line's overrides (config.yaml) onto perception/config.yaml.
 
 Deep merge of mappings; anything else in the override replaces the default.
-Run at image build time by perception/Dockerfile.driveos and Dockerfile.jp71.
+Run at image build time by perception/Dockerfile.jazzy (every Jazzy line).
 """
 
 import sys

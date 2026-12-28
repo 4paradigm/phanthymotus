@@ -261,10 +261,33 @@ def test_share_onnxruntime_links_matching_files_and_rejects_version_mismatch(tmp
         mod.link_shared_onnxruntime(str(ort_dir), str(bad_sherpa))
 
 
-def test_jp71_dockerfiles_install_compose_fragments_at_deploy_service_yml():
-    """Guard against the historical regression where a Dockerfile omitted
-    COPY .../service.yml /deploy/service.yml and silently stripped DDS isolation."""
-    perception_df = (PERCEPTION / "Dockerfile.jp71").read_text()
-    actucore_df = (REPO_ROOT / "actucore" / "Dockerfile.jp71").read_text()
-    assert "COPY perception/deploy/jp71/service.yml /deploy/service.yml" in perception_df
-    assert "COPY actucore/deploy/jp71/service.yml /deploy/service.yml" in actucore_df
+JAZZY_LINES = ("driveos", "jp71")
+
+
+@pytest.mark.parametrize("component", ["perception", "actucore"])
+def test_one_jazzy_dockerfile_serves_every_thor_line(component):
+    """DRIVE OS 7 and JetPack 7.1 build from one Dockerfile.jazzy, picked per
+    line by LINE, so the two can no longer drift apart. Each line must have
+    every file that Dockerfile copies out of its directory, the Dockerfile must
+    accept exactly the lines the build scripts pass, and BASE_IMAGE must have
+    no default (a build that forgot it would put one line's app on the other's
+    base). It also keeps the historical guard: the compose fragment must land
+    at /deploy/service.yml, or DDS isolation is silently stripped."""
+    import re
+
+    dockerfile = (REPO_ROOT / component / "Dockerfile.jazzy").read_text()
+    assert not (REPO_ROOT / component / "Dockerfile.driveos").exists()
+    assert not (REPO_ROOT / component / "Dockerfile.jp71").exists()
+    assert re.search(r"^ARG BASE_IMAGE$", dockerfile, re.M), "BASE_IMAGE must not have a default"
+    assert f"COPY {component}/deploy/${{LINE}}/service.yml /deploy/service.yml" in dockerfile
+    accepted = re.search(r'case "\$\{LINE\}" in ([\w|]+)\)', dockerfile).group(1).split("|")
+    assert sorted(accepted) == sorted(JAZZY_LINES)
+
+    per_line = sorted(set(re.findall(rf"{component}/deploy/\$\{{LINE\}}/(\S+)", dockerfile)))
+    for line in JAZZY_LINES:
+        for name in per_line:
+            assert (REPO_ROOT / component / "deploy" / line / name).is_file(), (line, name)
+
+    script = (REPO_ROOT / "deploy" / f"build_{component}.sh").read_text()
+    assert sorted(re.findall(r'"LINE=(\w+)"', script)) == sorted(JAZZY_LINES)
+    assert script.count(f'DOCKERFILE="${{REPO_ROOT}}/{component}/Dockerfile.jazzy"') == len(JAZZY_LINES)

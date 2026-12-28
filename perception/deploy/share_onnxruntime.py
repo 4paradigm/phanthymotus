@@ -7,7 +7,7 @@ symlink to onnxruntime's file: ~280 MB less on disk, and one onnxruntime shared
 library in memory. Refuses to leave any unlinked libonnxruntime.so* behind or
 link any file that is not byte-identical.
 
-Run once at image build (perception/Dockerfile.driveos and Dockerfile.jp71).
+Run once at image build (perception/Dockerfile.jazzy).
 """
 
 import glob

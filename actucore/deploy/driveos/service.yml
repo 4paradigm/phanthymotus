@@ -1,7 +1,7 @@
 actucore:
   image: __IMAGE__
   container_name: embodied-actucore
-  # DRIVE OS 7 line (see actucore/Dockerfile.driveos). Remote providers only for
+  # DRIVE OS 7 line (see actucore/Dockerfile.jazzy). Remote providers only for
   # now, so nothing here touches the GPU yet; the runtime and SYS_NICE are kept
   # so a later local-inference image needs no compose change. SYS_NICE: CUDA
   # init fails under the default seccomp profile on DRIVE OS 7 without it

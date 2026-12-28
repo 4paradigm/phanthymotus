@@ -1,6 +1,6 @@
 # Hash-pinned cp312 aarch64 PyPI wheels shared by Ubuntu 24.04 / ROS 2 Jazzy
 # perception lines (DRIVE OS 7 and JetPack 7.1), installed --no-deps (apt
-# covers the remaining dependencies; see Dockerfile.driveos / Dockerfile.jp71).
+# covers the remaining dependencies; see perception/Dockerfile.jazzy).
 #
 # Using name==version rather than direct files.pythonhosted.org URLs lets pip
 # pull through the selected PyPI mirror while SHA256 hashes pin the exact bytes.

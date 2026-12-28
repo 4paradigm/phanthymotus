@@ -84,18 +84,20 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     # 本地推理要 torch + lerobot，而 torch 能不能在 DRIVE OS 的 Thor（CUDA 12.8 / sm_101）
     # 上跑还没验证过；smolvla 在这条线上启动时会拒绝并说明，不会静默降到 CPU。
     driveos_vars "${DRIVEOS_VERSION}" || exit 1
-    DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.driveos"
+    DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.jazzy"
+    BUILD_ARGS+=("LINE=driveos")
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
     BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"  # r1: remote providers only, no cuDNN needed
 elif [ "${JP_VERSION}" = "7.1" ]; then
     # JetPack 7.1 线（Ubuntu 24.04 / Python 3.12 / ROS 2 Jazzy / CUDA 13.0）：
-    # 独立 Dockerfile.jp71。默认基于 jetson-base:jp71-jazzy 构建远端 provider 可用的薄镜像；
+    # 和 DRIVE OS 同一份 Dockerfile.jazzy（LINE=jp71）。默认基于 jetson-base:jp71-jazzy 构建远端 provider 可用的薄镜像；
     # 后续若准备好带 CUDA 13 torch + lerobot 的 jetson-base-actucore:jp71-jazzy，可通过
     # BASE_IMAGE_OVERRIDE 指向它直接构建本机推理版，应用层无需改动。
     jetpack_vars "${JP_VERSION}" || exit 1
     JP71_BASE_TAG="${JP71_BASE_TAG:-jp71-jazzy}"
-    DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.jp71"
+    DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.jazzy"
+    BUILD_ARGS+=("LINE=jp71")
     BASE_IMAGE="${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:${JP71_BASE_TAG}}"
     echo ""
     echo "[note] JetPack ${JP_VERSION}：默认基于 ${BASE_IMAGE} 构建远端 provider 可用的薄镜像。"

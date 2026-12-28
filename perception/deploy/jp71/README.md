@@ -9,7 +9,7 @@ own self-contained platform line:
 | | JetPack 5.11 / 6.1 | DRIVE OS 7.0 | JetPack 7.1 |
 |---|---|---|---|
 | base image | `jetson-base:jp*-torch` | `driveos-base:dos70-jazzy-r2` | `jetson-base:jp71-jazzy` (`deploy/prepare_jp71_base.sh`) |
-| Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.driveos` | `perception/Dockerfile.jp71` |
+| Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.jazzy` (`LINE=driveos`) | `perception/Dockerfile.jazzy` (`LINE=jp71`) |
 | build | `build_perception.sh --jp-version 6.1` | `build_perception.sh --driveos-version 7.0` | `build_perception.sh --jp-version 7.1` |
 | image tag | `release.<date>.<sha>-jetson-jp6.1` | `release.<date>.<sha>-driveos7.0` | `release.<date>.<sha>-jetson-jp7.1` |
 | `acc_arch` (registered) | `jetson-jp5` / `jetson-jp6` | `driveos-7` | `jetson-jp7` (minor from the tag suffix) |

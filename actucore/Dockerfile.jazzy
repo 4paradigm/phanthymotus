@@ -1,22 +1,34 @@
-# ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
-# Base: driveos-base:dos70-jazzy (r1, not r2: no onnxruntime CUDA here, so no cuDNN; see deploy/prepare_driveos_base.sh).
+# ── Ubuntu 24.04 / ROS 2 Jazzy / Python 3.12 lines — both Thor platforms ────
+#
+# One file for every Jazzy line, as perception/Dockerfile.jazzy is; LINE picks
+# the compose fragment under actucore/deploy/, BASE_IMAGE the base. Both are set
+# by deploy/build_actucore.sh and neither has a default.
+#
+#   LINE     BASE_IMAGE                platform
+#   driveos  driveos-base:dos70-jazzy  DRIVE OS 7.0 (the AgiBot A3's ADU). r1, not
+#                                      r2: no onnxruntime CUDA here, so no cuDNN
+#   jp71     jetson-base:jp71-jazzy    JetPack 7.1 (Jetson Thor, L4T R38)
 #
 # Remote providers only (vla_cloud, mock) — the same shape as the JetPack 5.11
 # image. Local inference (smolvla) needs CUDA torch + lerobot, and a torch for
-# this line's CUDA 12.8 on Thor (sm_101, cp312) has not been validated; the
-# smolvla provider refuses at start here and says so. When it has been, the
-# torch/lerobot layer belongs in a driveos-base-actucore image, as on jp6.1.
+# either line's CUDA (12.8 / 13.0) on Thor has not been validated; the smolvla
+# provider refuses at start and says so. When it has been, the torch/lerobot
+# layer belongs in a <base>-actucore image, as on jp6.1, picked with
+# build_actucore.sh's BASE_IMAGE_OVERRIDE.
 #
 # A separate file from Dockerfile.jetson for the same reason as perception's:
 # Humble paths and cp38/cp310 run all through that one. The application layout
 # (/work, /ros_ws, /deploy/service.yml) is identical.
 #
 #   ./deploy/build_actucore.sh --driveos-version 7.0 --mirror tuna
+#   ./deploy/build_actucore.sh --jp-version 7.1 --mirror tuna
 # ────────────────────────────────────────────────────────────────────────────
 
-ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy
+ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-ARG PYPI_MIRROR APT_MIRROR
+ARG LINE
+RUN case "${LINE}" in driveos|jp71) ;; \
+      *) echo "LINE must be driveos or jp71 (got '${LINE}')" >&2; exit 1 ;; esac
 
 # numpy is in the base; opencv for the camera frames the providers encode.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,7 +48,7 @@ COPY perception/utils/logsafe.py /work/logsafe.py
 COPY perception/utils/model_downloader.py /work/model_downloader.py
 COPY perception/utils/model_progress.py /work/model_progress.py
 COPY actucore/tools/      /work/tools/
-COPY actucore/deploy/driveos/service.yml /deploy/service.yml
+COPY actucore/deploy/${LINE}/service.yml /deploy/service.yml
 
 EXPOSE 15730
 

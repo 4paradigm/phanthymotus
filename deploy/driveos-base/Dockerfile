@@ -1,7 +1,7 @@
 # driveos-base — base image for the NVIDIA DRIVE OS line (Thor on DRIVE OS 7,
 # i.e. the AgiBot A3's ADU). Built by deploy/prepare_driveos_base.sh; perception
-# and actucore build FROM it (perception/Dockerfile.driveos,
-# actucore/Dockerfile.driveos). Plays the role jetson-base:jp*-torch plays for
+# and actucore build FROM it (perception/Dockerfile.jazzy,
+# actucore/Dockerfile.jazzy, LINE=driveos). Plays the role jetson-base:jp*-torch plays for
 # the JetPack lines.
 #
 # Self-contained, like jetson-base: ROS, the CUDA runtime and TensorRT live in

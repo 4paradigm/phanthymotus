@@ -1,7 +1,7 @@
 # jp71-base — base image for NVIDIA JetPack 7.1 (L4T R38.x, Jetson Thor,
 # Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA 13.0, cuDNN 9, TensorRT 10.x).
 # Built by deploy/prepare_jp71_base.sh; perception and actucore build FROM it
-# (perception/Dockerfile.jp71, actucore/Dockerfile.jp71).
+# (perception/Dockerfile.jazzy, actucore/Dockerfile.jazzy, LINE=jp71).
 #
 # Self-contained, like jetson-base:jp*-torch and driveos-base:dos70-jazzy-r2:
 # ROS 2 Jazzy, the CUDA 13 runtime, cuDNN 9, TensorRT 10.x and its Python 3.12
@@ -38,7 +38,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # ── APT mirror (Noble uses deb822 sources; ports.ubuntu.com is arm64) ───────
 # build-essential / cmake / python3-dev are required by `colcon build
 # --packages-select audio_msgs` in both downstream Dockerfiles
-# (perception/Dockerfile.jp71, actucore/Dockerfile.jp71), matching
+# (perception/Dockerfile.jazzy, actucore/Dockerfile.jazzy, LINE=jp71), matching
 # deploy/driveos-base/Dockerfile.
 RUN if [ -n "${APT_MIRROR}" ]; then \
         sed -i "s|http://ports.ubuntu.com|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources; \

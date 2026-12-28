@@ -56,20 +56,23 @@ BUILD_ARGS=()
 BASE_REGISTRY="${BASE_REGISTRY:-bj-warehouse.tencentcloudcr.com}"
 BASE_NAMESPACE="${BASE_NAMESPACE:-phanthy-motus}"
 if [ -n "${DRIVEOS_VERSION}" ]; then
-    # DRIVE OS 线：单独的 Dockerfile，FROM driveos-base（deploy/prepare_driveos_base.sh）。
+    # DRIVE OS 线：Dockerfile.jazzy（LINE=driveos），FROM driveos-base（deploy/prepare_driveos_base.sh）。
     # base 和 build_actucore.sh 一样从真实仓库拉，与「推不推」无关 —— TCR 允许匿名拉取。
     driveos_vars "${DRIVEOS_VERSION}" || exit 1
-    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.driveos"
+    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jazzy"
+    BUILD_ARGS+=("LINE=driveos")
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
     BUILD_ARGS+=("BASE_IMAGE=${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:${DOS_BASE_TAG}}")
 elif [ "${JP_VERSION}" = "7.1" ]; then
     # JetPack 7.1 线（L4T R38.x，Ubuntu 24.04 / Python 3.12 / ROS 2 Jazzy / CUDA 13.0 /
-    # TensorRT 10.x）：单独的 Dockerfile.jp71，FROM jetson-base:jp71-jazzy
-    # （deploy/prepare_jp71_base.sh）。不塞进 Dockerfile.jetson（后者是 Humble + cp38/cp310）。
+    # TensorRT 10.13）：和 DRIVE OS 同一份 Dockerfile.jazzy（LINE=jp71），FROM
+    # jetson-base:jp71-jazzy（deploy/prepare_jp71_base.sh）。不塞进 Dockerfile.jetson
+    # （后者是 Humble + cp38/cp310）。
     jetpack_vars "${JP_VERSION}" || exit 1
     JP71_BASE_TAG="${JP71_BASE_TAG:-jp71-jazzy}"
-    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jp71"
+    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jazzy"
+    BUILD_ARGS+=("LINE=jp71")
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
     LINE="JetPack ${JP_VERSION}"
     BUILD_ARGS+=("BASE_IMAGE=${BASE_IMAGE_OVERRIDE:-${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:${JP71_BASE_TAG}}")
