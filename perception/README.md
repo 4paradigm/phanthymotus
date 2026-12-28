@@ -3508,7 +3508,8 @@ downstream, so the level has to be visible from outside.
   `count` 是本帧命中数，其余字段取满足条件的目标里置信度最高的一个。
   `dwell_s` 是实际驻留时间（区域里原本有人时，按新走近的人自己的时间算），`position_norm` 是判断用的点（[0,1]，左上角为原点）。
   有框高时附 `height_norm`（框高）和 `growth`（相对该目标最小框高的增长）。
-  设了 `approach` 时附 `returning`：`true` 表示触发过的同一个人退开后又走近，`false` 是新走近的人。
+  设了 `approach` 时附 `returning`：`true` 表示触发过的同一个人退开后又走近，`false` 是新走近的人，
+  也包括之前只是跟别人一起来、自己没触发过的人。
   只在画面里连续跟住时才认得出（中断不满 `release_s`，在 ROI 外也算），走出画面更久再回来算新来的人。
 - `zone_cleared`：`priority: 0`，不唤醒主 Agent，但仍会进 agent-core 的后台事件处理。`held_s` 从首次到最后一次命中，
   `reason` 为 `departed`（离开）或 `input_timeout`（断流）。

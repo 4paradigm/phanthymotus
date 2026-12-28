@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import sys
@@ -34,6 +35,7 @@ _FIELDS = {
                       "description": "驻留事件：1 唤醒主 Agent，0 仅记录"},
 }
 _DEFAULTS = {key: field["default"] for key, field in _FIELDS.items()}
+_NODE_SEQUENCE = itertools.count()
 
 
 def _number(value) -> bool:
@@ -145,7 +147,8 @@ class ZoneTracker:
         self.since = self.last_hit = self.last_input = self.cooldown_until = 0.0
         # Per followed target: label, x, height, low (smallest uncovered height), at (last seen),
         # since / hit_at (first and last hit of this visit), told (covered by a dwell event),
-        # met (told at least once), near (largest height and width since told), away_at,
+        # met (an event was about it, not just about someone it came with),
+        # near (largest height and width since told), away_at,
         # inside_at (last seen in the zone), beside (seen outside it since the last event),
         # still_x / still_at (where and since when it has stood still).
         self.targets = []
@@ -223,7 +226,7 @@ class ZoneTracker:
     @staticmethod
     def _tell(t: dict) -> None:
         if not t["told"]:
-            t.update(told=True, met=True, near=(0, 0), away_at=None, beside=False)
+            t.update(told=True, near=(0, 0), away_at=None, beside=False)
 
     def _grown(self, height, t: dict) -> bool:
         return bool(t["low"]) and height / t["low"] - 1 >= self.config["approach"]
@@ -309,6 +312,7 @@ class ZoneTracker:
         for hit in ready:
             if hit[-1]:
                 self._tell(hit[-1])
+                hit[-1]["met"] = True
         self.dwell_count += 1
         self.last_event = {
             "event": "zone_dwell", "priority": cfg["wake_priority"], "log_type": True,
@@ -354,7 +358,7 @@ class _Instance:
         with self.lock:
             if self.retired.is_set() or self.node is not None:
                 return
-            self.node = Node(f"zone_watch_{id(self)}")
+            self.node = Node(f"zone_watch_{next(_NODE_SEQUENCE)}")
             qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, depth=10,
                              history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
             self.publisher = self.node.create_publisher(String, _output(self.topic), qos)
@@ -429,6 +433,13 @@ class ZoneWatchPlugin:
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "info", "config"]},
                     "input_topic": {"type": "string", "description": "VOP /objects，start 必填"},
+                },
+                "x-action-params": {
+                    "start": {"params": ["input_topic"], "required": ["input_topic"],
+                              "description": "开始监测"},
+                    "stop": {"params": [], "description": "停止监测"},
+                    "info": {"params": [], "description": "查看状态、配置和最近一次事件"},
+                    "config": {"params": [], "description": "更新配置"},
                 },
             },
             "configSchema": {"type": "object", "properties": {
@@ -522,19 +533,17 @@ class ZoneWatchPlugin:
             if any(t != topic for t in topics):
                 raise ValueError("input_topic and input_topics must name a single topic")
         key = args.get("instance_id") or topic
+        # Core adds wiring metadata (camera_info, control_interface, ...) to these calls.
+        changes = {k: v for k, v in args.items() if k in _FIELDS}
         if action == "info":
             return self._info(key, topic)
         if action == "stop":
             return self._stop(key)
         if action == "config":
             # ValueError must reach JSON-RPC: Core checks it before auto-starting a card.
-            return self._configure(key, {
-                k: v for k, v in args.items()
-                if k not in ("action", "instance_id", "input_topic", "input_topics",
-                             "_trace_id", "camera_info", "input_bindings")})
+            return self._configure(key, changes)
         if action == "start":
-            # Core adds wiring metadata to start (camera_info, control_interface, ...).
-            return self._start(key, topic, {k: v for k, v in args.items() if k in _FIELDS})
+            return self._start(key, topic, changes)
 
     def shutdown(self) -> None:
         self._stop("")

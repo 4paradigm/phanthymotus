@@ -397,6 +397,20 @@ def test_joining_someone_from_the_side_is_not_a_new_arrival():
     assert tracker.state == "active" and tracker.since < 1
 
 
+@pytest.mark.parametrize("joins", [
+    ALONE + [[STAYS, p] for p in JOINS],  # from the side, while the other one stands there
+    # Walks up right behind the other one, during the cooldown.
+    [[*a, (450, h)] for a, h in zip(ALONE, (300, 300, 300, 360, 430, 500, 600, 600))],
+])
+def test_someone_no_event_was_about_is_not_returning(joins):
+    tracker = _desk_tracker()
+    assert len(_walk(tracker, joins)) == 1
+    # The other one leaves; this one backs off and walks up again, twice.
+    start = len(joins) * 0.5
+    again = [(600, 240)] * 6 + [(500, 200)] + [(400, 160)] * 4 + [(500, 200), (600, 240)]
+    assert [back for _, back in _sizes(tracker, again * 2, start)] == [False, True]
+
+
 def test_someone_covered_for_a_moment_is_still_company():
     tracker = _desk_tracker()
     assert len(_walk(tracker, ALONE)) == 1
@@ -437,7 +451,7 @@ def test_malformed_or_filtered_detections_do_not_count():
     ("min_confidence", -0.1), ("min_overlap", 1.1), ("min_overlap", float("nan")),
     ("dwell_s", 0.19), ("dwell_s", 60.1), ("release_s", 0), ("release_s", 61),
     ("cooldown_s", -1), ("cooldown_s", 600.1), ("cooldown_s", float("inf")), ("cooldown_s", "1"),
-    ("wake_priority", True), ("wake_priority", 2), ("wake_priority", 0.5), ("typo", 0),
+    ("wake_priority", True), ("wake_priority", 2), ("wake_priority", 0.5),
     ("anchor", "foot"), ("anchor", None), ("min_height", 1.1), ("approach", -0.1), ("approach", 2.1),
 ])
 def test_invalid_config_is_rejected_atomically(field, bad):
@@ -475,6 +489,9 @@ def test_bundle_dispatch_wiring_and_timer(executor, monkeypatch):
     tool, = bundle.get_all_tools()
     assert (tool["name"], tool["type"], tool["multiInstance"]) == ("zone_watch", "processor", True)
     assert tool["configSchema"]["properties"]["roi"]["scope"] == "instance"
+    schema = tool["inputSchema"]
+    assert list(schema["x-action-params"]) == schema["properties"]["action"]["enum"]
+    assert schema["x-action-params"]["start"]["required"] == ["input_topic"]
     args = {"instance_id": "front", "input_topic": TOPIC}
     preview = bundle.dispatch("zone_watch", {"action": "info", **args})
     assert preview["state"] == "idle" and not _FakeNode.instances
@@ -509,13 +526,13 @@ def test_bundle_dispatch_wiring_and_timer(executor, monkeypatch):
 def test_core_canvas_metadata_is_not_configuration(executor):
     plugin = ZoneWatchPlugin({}, executor)
     args = {"_trace_id": "test", "camera_info": {TOPIC: {}}, "input_bindings": [],
+            "control_interface": {}, "control_interfaces": {}, "scan_info": {}, "added_later": 1,
             "input_topic": TOPIC, "input_topics": [TOPIC, TOPIC]}
     plugin.dispatch("config", {**args, "cooldown_s": 600})
-    wiring = {"control_interface": {}, "control_interfaces": {}, "scan_info": {}}
-    started = plugin.dispatch("start", {**args, **wiring, "dwell_s": 1})
+    started = plugin.dispatch("start", {**args, "dwell_s": 1})
     assert started["state"] == "running"
     assert started["config"]["cooldown_s"] == 600 and started["config"]["dwell_s"] == 1
-    assert (args.keys() | wiring.keys()).isdisjoint(started["config"])
+    assert args.keys().isdisjoint(started["config"])
     plugin.shutdown()
 
 
