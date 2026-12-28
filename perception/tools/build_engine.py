@@ -31,12 +31,16 @@ def build_engine(
     opt_level: int = 2,
     workspace_mb: int = 768,
     hardware_compatible: bool = False,
+    expect_trt: str = "10.13",
 ):
     library = ctypes.CDLL("libnvinfer.so.10")
     library.getInferLibVersion.restype = ctypes.c_int32
     native_version = library.getInferLibVersion()
-    if native_version // 10000 != 10:
-        raise RuntimeError(f"Expected native TensorRT 10.x, got {native_version}")
+    actual_minor = f"{native_version // 10000}.{native_version // 100 % 100}"
+    if expect_trt and actual_minor != expect_trt:
+        raise RuntimeError(
+            f"Expected native TensorRT {expect_trt}.x, got {native_version} ({actual_minor})"
+        )
     print(f"Native TensorRT {native_version}, bindings {trt.__version__}", flush=True)
 
     logger = trt.Logger(trt.Logger.INFO)
@@ -136,6 +140,12 @@ def main():
         action="store_true",
         help="Enable AMPERE_PLUS hardware compatibility for cross-SKU portability",
     )
+    parser.add_argument(
+        "--expect-trt",
+        type=str,
+        default="10.13",
+        help="Required native TensorRT major.minor (default: 10.13; matches dos70 & jp71 bundles)",
+    )
     args = parser.parse_args()
     metadata = None
     if args.vocab is not None:
@@ -154,6 +164,7 @@ def main():
         opt_level=args.opt_level,
         workspace_mb=args.workspace_mb,
         hardware_compatible=args.hardware_compatible,
+        expect_trt=args.expect_trt,
     )
 
 

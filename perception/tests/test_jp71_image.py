@@ -241,5 +241,5 @@ def test_share_onnxruntime_links_matching_files_and_rejects_version_mismatch(tmp
     (bad_sherpa / "libonnxruntime.so.1.22.0").write_bytes(b"old-ort")
     (bad_sherpa / "libonnxruntime_providers_cuda.so").write_bytes(b"ort-cuda")
     (bad_sherpa / "libonnxruntime_providers_shared.so").write_bytes(b"ort-shared")
-    with pytest.raises(SystemExit, match="unexpected libonnxruntime"):
+    with pytest.raises(RuntimeError, match="unexpected libonnxruntime"):
         mod.link_shared_onnxruntime(str(ort_dir), str(bad_sherpa))

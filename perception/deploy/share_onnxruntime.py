@@ -18,7 +18,12 @@ import sys
 
 def sha256(path: str) -> str:
     with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def link_shared_onnxruntime(ort_capi_dir: str, sherpa_lib_dir: str) -> tuple[int, str]:
@@ -28,7 +33,7 @@ def link_shared_onnxruntime(ort_capi_dir: str, sherpa_lib_dir: str) -> tuple[int
         if os.path.isfile(p) and not os.path.islink(p)
     )
     if len(versioned) != 1:
-        sys.exit(
+        raise RuntimeError(
             f"[build] expected exactly one versioned libonnxruntime.so.* in {ort_capi_dir}, got {versioned}"
         )
     ort_main = versioned[0]
@@ -39,12 +44,12 @@ def link_shared_onnxruntime(ort_capi_dir: str, sherpa_lib_dir: str) -> tuple[int
     )
     unexpected = [name for name in found_ort if name not in allowed_ort_names]
     if unexpected:
-        sys.exit(
+        raise RuntimeError(
             f"[build] sherpa-onnx ({sherpa_lib_dir}) bundles unexpected libonnxruntime files "
             f"{unexpected} (onnxruntime-gpu has {ort_main}); refusing to leave duplicate ORT copies"
         )
     if ort_main not in found_ort:
-        sys.exit(
+        raise RuntimeError(
             f"[build] expected {ort_main} in sherpa-onnx ({sherpa_lib_dir}); found {found_ort}"
         )
 
@@ -59,11 +64,13 @@ def link_shared_onnxruntime(ort_capi_dir: str, sherpa_lib_dir: str) -> tuple[int
     for name, target in links.items():
         ours, theirs = os.path.join(sherpa_lib_dir, name), os.path.join(ort_capi_dir, target)
         if not os.path.exists(ours):
-            sys.exit(f"[build] expected {name} in sherpa-onnx ({sherpa_lib_dir})")
+            raise RuntimeError(f"[build] expected {name} in sherpa-onnx ({sherpa_lib_dir})")
         if not os.path.exists(theirs):
-            sys.exit(f"[build] expected {target} in onnxruntime ({ort_capi_dir})")
+            raise RuntimeError(f"[build] expected {target} in onnxruntime ({ort_capi_dir})")
         if sha256(ours) != sha256(theirs):
-            sys.exit(f"[build] {name} in sherpa-onnx differs from onnxruntime-gpu's {target}")
+            raise RuntimeError(
+                f"[build] {name} in sherpa-onnx differs from onnxruntime-gpu's {target}"
+            )
         os.remove(ours)
         os.symlink(theirs, ours)
         linked += 1
@@ -77,7 +84,10 @@ def main() -> None:
 
     ort_capi_dir = os.path.join(os.path.dirname(onnxruntime.__file__), "capi")
     sherpa_lib_dir = os.path.join(os.path.dirname(sherpa_onnx.__file__), "lib")
-    linked, ort_main = link_shared_onnxruntime(ort_capi_dir, sherpa_lib_dir)
+    try:
+        linked, ort_main = link_shared_onnxruntime(ort_capi_dir, sherpa_lib_dir)
+    except RuntimeError as error:
+        sys.exit(str(error))
     print(f"[build] sherpa-onnx links {linked} onnxruntime files ({ort_main}) to {ort_capi_dir}")
 
 

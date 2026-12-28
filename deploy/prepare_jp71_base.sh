@@ -283,6 +283,7 @@ build() {
 
     local extra_args=()
     [ -n "${trt_bindings}" ] && extra_args+=(--build-arg "TRT_BINDINGS_SPEC=${trt_bindings}")
+    [ -n "${ROS_KEY_URL:-}" ] && extra_args+=(--build-arg "ROS_KEY_URL=${ROS_KEY_URL}")
 
     # deploy/jp71-base/Dockerfile uses `RUN --mount=type=bind`, which requires
     # BuildKit even on older Docker daemons where DOCKER_BUILDKIT defaults to 0.

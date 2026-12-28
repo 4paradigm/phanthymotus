@@ -10,7 +10,7 @@ plugins:
     # ONNX Runtime CUDA (verified platform-independent ONNX archive). All six
     # TTS engines remain enabled in available_engines — sherpa-onnx engines
     # (matcha-zh-en, mms-th, kokoro-multi) run on CUDA via the jp71 wheel, and
-    # vits2-zh-en uses the `jp71` TensorRT archive once published on COS.
+    # vits2-zh-en uses the `jp71` TensorRT archive pinned on COS.
     engine: phanthyvoice-multi
     available_engines: [phanthyvoice-multi, phanthyvoice-zh-en, matcha-zh-en,
                         vits2-zh-en, mms-th, kokoro-multi]

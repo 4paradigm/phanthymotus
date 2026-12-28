@@ -276,6 +276,24 @@ _TRT_LOG_DROPPED = 0
 _TRT_LOG_DRAIN_PID: int | None = None
 
 
+def _reset_trt_state_after_fork() -> None:
+    """Reinitialize module-global TensorRT lock/queue state in a fork()ed child.
+
+    If another thread held `_TRT_INIT_LOCK` during `fork()` (e.g. ASR forking
+    its VAD worker while a vision plugin deserializes an engine), the child
+    would inherit a permanently locked mutex and dead drain thread.
+    """
+    global _TRT_INIT_LOCK, _TRT_LOG_QUEUE, _TRT_LOG_DROPPED, _TRT_LOG_DRAIN_PID
+    _TRT_INIT_LOCK = threading.Lock()
+    _TRT_LOG_QUEUE = queue.SimpleQueue()
+    _TRT_LOG_DROPPED = 0
+    _TRT_LOG_DRAIN_PID = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_trt_state_after_fork)
+
+
 def _ensure_trt_log_drain() -> None:
     global _TRT_LOG_DRAIN_PID
     pid = os.getpid()

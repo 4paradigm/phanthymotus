@@ -158,7 +158,10 @@ else
 fi
 
 # ── 注册到 resource-center（可选）────────────────────────────────────────────
-if ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
+if [ -z "${DRIVEOS_VERSION}" ] && [ "${JP_VERSION}" = "7.1" ] && [ "${ALLOW_JP71_ACTUCORE_REGISTER:-0}" != "1" ]; then
+    echo "[note] Skipping resource-center registration for JetPack 7.1 ActuCore until Thor"
+    echo "       base-motion (navigate_to) verification is recorded (set ALLOW_JP71_ACTUCORE_REGISTER=1 to override)."
+elif ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
     # Ask only if there is a terminal to ask on; otherwise sync (the key being
     # set is the opt-in). Test by opening /dev/tty, not with `[ -e ]`: the device
     # node exists in any container, but opening it without a controlling

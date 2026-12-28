@@ -1085,6 +1085,24 @@ def test_tensorrt_log_drain_restarts_after_fork_pid_change(monkeypatch):
     assert trt_rt._TRT_LOG_DRAIN_PID == 2002
 
 
+def test_reset_trt_state_after_fork_replaces_held_lock(monkeypatch):
+    """If a thread held _TRT_INIT_LOCK during fork(), the child's at-fork
+    callback must replace it with a fresh unlocked mutex and clear drain state."""
+    held = threading.Lock()
+    held.acquire()
+    monkeypatch.setattr(trt_rt, "_TRT_INIT_LOCK", held)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", 1001)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DROPPED", 7)
+
+    trt_rt._reset_trt_state_after_fork()
+
+    assert trt_rt._TRT_INIT_LOCK is not held
+    assert trt_rt._TRT_INIT_LOCK.acquire(blocking=False)
+    trt_rt._TRT_INIT_LOCK.release()
+    assert trt_rt._TRT_LOG_DRAIN_PID is None
+    assert trt_rt._TRT_LOG_DROPPED == 0
+
+
 def test_cuda_runtime_prefers_direct_dlopen_without_forking_ldconfig(monkeypatch):
     """load_cuda_runtime() must not invoke ctypes.util.find_library() (which
     forks `/sbin/ldconfig -p` over a pipe and races with concurrent
