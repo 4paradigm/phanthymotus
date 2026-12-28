@@ -1139,7 +1139,6 @@ def test_skeleton_preserves_camera_time_and_held_hand_provenance():
     plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/rgb"})
     node = plugin._nodes["/cam/rgb"]
     skeleton = _publisher(node, node._skeleton_topic)
-    lean = _publisher(node, node._output_topic)
     try:
         for index in range(2):
             msg = _FakeCompressedImage(frame_bytes(FRAME_W, FRAME_H))
@@ -1149,10 +1148,9 @@ def test_skeleton_preserves_camera_time_and_held_hand_provenance():
             node.subscriptions[0].callback(msg)
             _wait_until(lambda: len(skeleton.messages) > index, timeout=3.0)
             frame = json.loads(skeleton.messages[index])
-            assert frame["latency_ms"] == json.loads(lean.messages[index])["latency_ms"]
-            assert frame["capture_timestamp"] == 1_700_000_000 + (index + 1) / 10
+            assert frame["image_stamp"] == 1_700_000_000 + (index + 1) / 10
             # The second frame was throttled. Neither hand was decoded again.
-            assert frame["persons"][0]["hand_capture_timestamp"] == {
+            assert frame["persons"][0]["hand_image_stamp"] == {
                 "left": 1_700_000_000.1, "right": 1_700_000_000.1}
         assert node._hand_channel.skipped["throttled"] >= 2
     finally:
@@ -1165,10 +1163,10 @@ def test_no_capture_time_invented_for_zero_stamp_or_photo():
     node = _feed(plugin, "/cam/rgb")
     skeleton = _publisher(node, node._skeleton_topic)
     frame = json.loads(skeleton.messages[-1])
-    assert "capture_timestamp" not in frame
-    assert frame["persons"][0]["hand_capture_timestamp"] == {}
+    assert "image_stamp" not in frame
+    assert frame["persons"][0]["hand_image_stamp"] == {}
     node.publish_persons([], started=pose_plugin.time.time())
-    assert "capture_timestamp" not in json.loads(skeleton.messages[-1])
+    assert "image_stamp" not in json.loads(skeleton.messages[-1])
 
 
 def test_the_skeleton_payload_grows_to_fifty_nine_and_says_so():

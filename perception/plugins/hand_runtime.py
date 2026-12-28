@@ -710,7 +710,7 @@ class HandChannel:
         self._state.clear()
 
     def update(self, persons: list, frame, now: float, *,
-               capture_timestamp: Optional[float] = None) -> None:
+               image_stamp: Optional[float] = None) -> None:
         """Attach `person["hands"]` to each record, in place.
 
         Each value is `{"left": (21,3) or None, "right": ...}`. Runs at most
@@ -723,7 +723,7 @@ class HandChannel:
         candidates = []
         for person in persons:
             person.setdefault("hands", {"left": None, "right": None})
-            person["hand_capture_timestamp"] = {}
+            person["hand_image_stamp"] = {}
             keypoints = person.get("keypoints")
             if keypoints is None:
                 continue
@@ -810,7 +810,7 @@ class HandChannel:
                         float(xs.max()), float(ys.max())],
                 "kpts": mapped,
                 "seen": now,
-                "capture_timestamp": capture_timestamp,
+                "image_stamp": image_stamp,
             })
 
         # Resolve provenance for both new and held points. Failed attempts
@@ -820,8 +820,8 @@ class HandChannel:
                 if points is None:
                     continue
                 entry = self._state.get((person.get("id"), side))
-                if entry and entry.get("kpts") is points and entry["capture_timestamp"] is not None:
-                    person["hand_capture_timestamp"][side] = entry["capture_timestamp"]
+                if entry and entry.get("kpts") is points and entry["image_stamp"] is not None:
+                    person["hand_image_stamp"][side] = entry["image_stamp"]
 
     def _hold(self, key, now: float):
         """The last known keypoints for this hand, while they are still fresh.
