@@ -237,12 +237,43 @@ def test_legacy_head_wiring_is_retired_on_stop_or_start_failure(stage):
     assert card.get_tools()[0]["inputSchema"]["x-resource"] == ["base"]
 
 
-def test_empty_group_does_not_hide_a_nonempty_conflicting_target():
+@pytest.mark.parametrize("target", ["base", "head"])
+def test_legacy_null_group_keeps_the_declared_velocity_target(target):
+    descriptor = _head_servo_descriptor() if target == "head" else _loco_servo_descriptor()
+    descriptor["groups"] = [
+        {"name": "linear", "offset": 0, "count": 3, "resource": None},
+        {"name": "angular", "offset": 3, "count": 3, "resource": target},
+    ]
+    card = _card()
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    result = card.dispatch("navi", {
+        "action": "start", "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        "control_interface": descriptor,
+    })
+    assert result["state"] == "running", result
+    assert card._command_message([0.] * 6, 1000., 1000000)["resource"] == target
+    card.dispatch("navi", {"action": "stop"})
+
+
+@pytest.mark.parametrize("field,value", [("frame", "base_link"), ("format", "control/velocity")])
+def test_null_group_does_not_hide_its_frame_or_format(field, value):
     card = _card()
     card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
     descriptor = _head_servo_descriptor()
     descriptor["groups"] = [
-        {"name": "linear", "offset": 0, "count": 3, "resource": ""},
+        {"name": "all", "offset": 0, "count": 6, "resource": None, field: value},
+    ]
+    result = card.dispatch("navi", {"action": "start", "control_interfaces": {"2": descriptor}})
+    assert result["state"] == "error" and f"groups[0].{field}" in result["message"]
+
+
+@pytest.mark.parametrize("empty", ["", None])
+def test_empty_group_does_not_hide_a_nonempty_conflicting_target(empty):
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("must refuse before opening publishers")
+    descriptor = _head_servo_descriptor()
+    descriptor["groups"] = [
+        {"name": "linear", "offset": 0, "count": 3, "resource": empty},
         {"name": "angular", "offset": 3, "count": 3, "resource": "base"},
     ]
     result = card.dispatch("navi", {"action": "start", "control_interfaces": {"2": descriptor}})

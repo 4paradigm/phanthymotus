@@ -473,11 +473,17 @@ r1_sz 上一条追人的轨迹就这样被重捕到一个灭火器/路锥上（v
 Agent Core 会在启动任何卡片前拒绝本次启动。普通实动卡临时开启 `dry_run` 仍按可实动卡处理。
 不要让其他项目或手工订阅复用这条速度话题，画布检查无法识别这些订阅。
 
-该检查适用于 `control/velocity` 和 `control/head_velocity`。旧画布的共享端口若提示缺少
+该检查适用于 `control/velocity` 和 `control/head_velocity`。如果连线和已保存的
+`topicOut` 都缺少格式，Navi 的 0、2 号和 VLA 的 0 号共享输出也会拒绝启动。
+其他输出若两处都缺少格式则无法凭画布判断是否是速度口。旧画布的共享端口若提示缺少
 `format` 或端口索引不符，请停止项目并按端口重新连线。只读预览卡通过 `info.control_interface`
 声明 `physical_output=false` 或 `limits_source=preview_policy`，旧驱动未声明时无法自动识别。
+旧版分组带有效的 `offset`、`count` 时，分组内的 `resource: null` 表示未指定资源。
+同组的坐标系、格式与其他组仍须一致。顶层显式 null、拼写错误及未知资源均拒绝。
+驱动只能声明这次使用的通道，不能用这份声明证明通道名本身有效。
 增加控制资源时，以驱动仓库 `common/control/descriptor.py` 中的 `Descriptor.twist_targets`
 为准，同步更新 `plugins/control_stream/negotiate.py` 的通道列表及双方协商测试。
+配套发版前，从 Core 仓库根目录执行 `python actucore/tools/check_control_channels.py ../phanthymotus-driver`，路径指向实际候选驱动仓库。两份声明不一致时会列出差异并返回非零退出码。
 
 ### 两档降级，`info()` 里看得见
 

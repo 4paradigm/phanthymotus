@@ -141,6 +141,18 @@ def velocity_resource(descriptor: dict, *, velocity_targets=None) -> str | None:
     return _velocity_target(descriptor, velocity_targets)[0]
 
 
+def _resource_omitted(path, part):
+    """Only a legacy axis group may carry a null resource, never the descriptor."""
+    value = part.get("resource", "")
+    if value is not None:
+        return value == ""
+    # A bare {"resource": null} does not identify any group. Leave the
+    # complete tiling check to the driver that constructs the descriptor.
+    offset, count = part.get("offset"), part.get("count")
+    return (path != "descriptor" and type(offset) is int and offset >= 0
+            and type(count) is int and count > 0)
+
+
 def _velocity_target(descriptor, allowed):
     """Resolve declarations together, including ones seen only on echo frames."""
     if descriptor.get("mode") != "twist":
@@ -162,7 +174,7 @@ def _velocity_target(descriptor, allowed):
         invalid = []
         for path, part in declarations:
             resource = part.get("resource", "")
-            if resource == "" or (path != "descriptor" and resource is None):
+            if _resource_omitted(path, part):
                 continue
             if not isinstance(resource, str) or (
                     resource not in VELOCITY_FORMATS and resource not in _OTHER_CHANNELS):
@@ -192,12 +204,9 @@ def _velocity_target(descriptor, allowed):
             value = declaration[key]
             field = f"{path}.{key}={value!r}"
             if key == "resource":
-                # The driver's default empty string means no declaration,
-                # both at top level and in a group. Only generic policies
-                # accept legacy group nulls. An explicit top-level null fails.
-                if value == "" or (allowed is None and path != "descriptor" and value is None):
+                if _resource_omitted(path, declaration):
                     continue
-                if value not in ("base", "head"):
+                if not isinstance(value, str) or value not in VELOCITY_FORMATS:
                     problems.append(f"{field}，应为 'base' 或 'head'")
                     continue
                 target = value

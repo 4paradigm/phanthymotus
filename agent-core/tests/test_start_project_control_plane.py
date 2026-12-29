@@ -466,6 +466,7 @@ def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(
 @pytest.mark.parametrize('preview_first', [True, False])
 @pytest.mark.parametrize('other', [
     'physical', 'legacy', 'offline', 'no_format', 'no_preview_format', 'old_layout', 'stale_index',
+    'no_saved_format', 'no_saved_head_format', 'no_saved_policy_format',
 ])
 def test_preview_cannot_share_velocity_output_or_start_either_target(driver, preview_first, other):
     topic = '/actucore/navi/cmd'
@@ -487,7 +488,21 @@ def test_preview_cannot_share_velocity_output_or_start_either_target(driver, pre
         del links[1]['format']
     if other in ('no_preview_format', 'old_layout'):
         del links[0]['format']
-    layout = {'cards': [_card(VLA, 'navi', driver.topic_outs[VLA]),
+    tool = 'navi'
+    if other.startswith('no_saved_'):
+        outputs = [{'topic': topic}]
+        if other == 'no_saved_policy_format':
+            tool = 'vla'
+        elif other == 'no_saved_head_format':
+            outputs = [{}, {}, {'topic': '/actucore/navi/head_cmd'}]
+            links = [_conn(VLA, dst, 'control/head_velocity', outputs[2]['topic'])
+                     for dst in (ARM, ARM2)]
+            for link in links:
+                link['fromPortIdx'] = 2
+        driver.topic_outs[VLA] = outputs
+        for link in links:
+            del link['format']
+    layout = {'cards': [_card(VLA, tool, driver.topic_outs[VLA]),
                         _card(ARM, 'preview'), _card(ARM2, 'servo')],
               'connections': links if preview_first else links[::-1]}
     assert _run(layout) is False

@@ -1003,7 +1003,11 @@ async def _do_start_project_impl():
     targets_by_port: dict[tuple[str, int], set] = {}
     velocity_formats = ('control/velocity', 'control/head_velocity')
     velocity_ports = set()
-    link_errors = {}
+    # In a legacy project both the wire and the saved output can lose
+    # their format. These ports may carry motion even in that case.
+    motion_ports = {'navi': (0, 2), 'vla': (0,)}
+    tools = {c.get('id'): c.get('toolName') for c in cards}
+    links_by_port = {}
     for conn in connections:
         source = conn.get('fromCardId')
         outputs = saved_outputs.get(source, [])
@@ -1013,15 +1017,11 @@ async def _do_start_project_impl():
         targets_by_port.setdefault(key, set()).add(conn.get('toCardId'))
         saved = outputs[idx] if 0 <= idx < len(outputs) else None
         fmt = conn.get('format')
-        if (fmt in velocity_formats
-                or isinstance(saved, dict) and saved.get('format') in velocity_formats):
+        saved_fmt = saved.get('format') if isinstance(saved, dict) else None
+        links_by_port.setdefault(key, []).append((original_idx, fmt))
+        if (fmt in velocity_formats or saved_fmt in velocity_formats
+                or (not fmt and not saved_fmt and idx in motion_ports.get(tools.get(source), ()))):
             velocity_ports.add(key)
-        if original_idx != idx:
-            link_errors[key] = '端口索引与已保存的输出不符'
-        elif not fmt:
-            link_errors[key] = '连线缺少 format 字段'
-        elif fmt not in velocity_formats:
-            link_errors[key] = '连线格式与速度端口不符'
     shared_velocity = {key: targets for key, targets in targets_by_port.items()
                        if key in velocity_ports and len(targets) > 1}
 
@@ -1092,7 +1092,14 @@ async def _do_start_project_impl():
         for (source, port), targets in shared_velocity.items():
             if source != card_id:
                 continue
-            problem = link_errors.get((source, port))
+            links = links_by_port[source, port]
+            problem = ''
+            if any(index != port for index, _ in links):
+                problem = '端口索引与已保存的输出不符'
+            elif any(not fmt for _, fmt in links):
+                problem = '连线缺少 format 字段'
+            elif any(fmt not in velocity_formats for _, fmt in links):
+                problem = '连线格式与速度端口不符'
             if problem:
                 return {}, {}, (f'{card_id} 的速度输出端口 {port} {problem}，无法核对只读预览。'
                                 f'请断开旧连线，按端口重新连接')

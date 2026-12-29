@@ -1150,6 +1150,37 @@ def test_vla_stop_while_serializing_does_not_publish_a_retired_frame(monkeypatch
     assert card._info()["state"] == "idle" and not card._info()["error"]
 
 
+def test_vla_changes_config_and_output_format_in_one_snapshot():
+    card = make_card()
+    changed, release = threading.Event(), threading.Event()
+
+    class PausingConfig(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if key == "action_space":
+                changed.set()
+                assert release.wait(3)
+
+    card._cfg = PausingConfig(card._cfg)
+    result = []
+    worker = threading.Thread(target=lambda: result.append(card.dispatch("vla", {
+        "action": "config", "resource": "base", "action_space": "twist",
+    })))
+    worker.start()
+    try:
+        assert changed.wait(3)
+        acquired = card._lock.acquire(blocking=False)
+        if acquired:
+            card._lock.release()
+        assert not acquired, "a reader could see the new resource with the old format"
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive() and result[0]["state"] == "idle"
+    info = card._info()
+    assert (info["resources"], info["format"]) == (["base"], "control/velocity")
+
+
 def test_vla_stop_during_inference_drops_retired_output_and_uses_latest_config():
     card = make_card()
     node = _Graph({})

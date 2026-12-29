@@ -690,15 +690,16 @@ class VLAPlugin:
             }
 
     def _config(self, args: dict):
-        for key, value in (args or {}).items():
-            if key in ("action", "instance_id"):
-                continue
-            self._cfg[key] = value
-        if "topic" in (args or {}):
-            self._topic = args["topic"] or DEFAULT_TOPIC
-        if "action_space" in (args or {}):
-            self._out_mode = str(args["action_space"] or "joint_position")
-        return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
+        with self._lock:
+            for key, value in (args or {}).items():
+                if key in ("action", "instance_id"):
+                    continue
+                self._cfg[key] = value
+            if "topic" in (args or {}):
+                self._topic = args["topic"] or DEFAULT_TOPIC
+            if "action_space" in (args or {}):
+                self._out_mode = str(args["action_space"] or "joint_position")
+            return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
 
     # ── publishing ───────────────────────────────────────────────────────────
 
