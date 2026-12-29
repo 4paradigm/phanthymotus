@@ -121,8 +121,9 @@ _MAX_SCALE = 1.5
 # A target covered beyond this share of its box is measured too short, and grows back when it
 # comes out again. In the entrance recordings covered people shrank to as little as 0.6.
 _MAX_COVER = 0.2
-# Someone coming in from the side has stopped once they stay within this share of their own
-# height for this long. Walking past covers nearly three times that distance, near or far.
+# Someone coming in from the side has stopped once, for this long, they stay within this share
+# of their own height sideways and their height within this share of itself. Walking past covers
+# nearly three times that distance, near or far.
 _STILL_SHIFT = 0.1
 _STILL_S = 0.7
 
@@ -150,7 +151,7 @@ class ZoneTracker:
         # met (an event was about it, not just about someone it came with),
         # near (largest height and width since told), away_at,
         # inside_at (last seen in the zone), beside (seen outside it since the last event),
-        # still_x / still_at (where and since when it has stood still).
+        # still_x / still_height / still_at (where, how tall and since when it has stood still).
         self.targets = []
         self.hit_count = self.dwell_count = 0
         self.last_event = None
@@ -191,10 +192,13 @@ class ZoneTracker:
             t = old[match[i]] if i in match else {
                 "label": label, "low": None, "since": None, "hit_at": None, "told": False,
                 "met": False, "near": (0, 0), "away_at": None, "inside_at": None,
-                "beside": False, "still_x": point[0], "still_at": now}
+                "beside": False, "still_x": point[0], "still_height": height,
+                "still_at": now}
             t.update(x=point[0], height=height, at=now)
-            if abs(t["x"] - t["still_x"]) > _STILL_SHIFT * height:
-                t.update(still_x=t["x"], still_at=now)
+            # Walking straight away hardly moves sideways either; there the height changes.
+            if (abs(t["x"] - t["still_x"]) > _STILL_SHIFT * height
+                    or abs(height - t["still_height"]) > _STILL_SHIFT * t["still_height"]):
+                t.update(still_x=t["x"], still_height=height, still_at=now)
             followed.append(t)
             if not inside:
                 t["beside"] = True

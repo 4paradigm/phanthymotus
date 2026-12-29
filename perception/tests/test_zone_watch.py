@@ -349,6 +349,16 @@ def test_stopping_is_judged_by_body_height_not_by_picture_width():
     assert _from_the_side(tracker, [60, 200, 340, 480] + [500, 480] * 4, 10, height=450)
 
 
+@pytest.mark.parametrize("stops, fired", [(0, 0), (6, 1)])
+def test_walking_straight_away_is_not_stopping(stops, fired):
+    # Away from the camera the picture hardly moves sideways; only the height tells.
+    tracker = _desk_tracker()
+    walk = [(x, 900) for x in DESK + STEPS_IN] + [(500, h) for h in range(800, 500, -100)]
+    walk += [(500, 600)] * stops or [(500, 520), (500, 440), (500, 360)]
+    events = [tracker.update(_crowd(p), i * 0.25) for i, p in enumerate(walk)]
+    assert sum(e is not None for e in events) == fired
+
+
 def test_someone_found_again_in_the_zone_did_not_come_from_the_side():
     # Lost by the detector for longer than release_s, in the middle of a conversation.
     tracker = _desk_tracker()
