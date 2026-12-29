@@ -461,3 +461,50 @@ def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(
     assert driver.starts[navi]['control_interfaces'] == {'0': loco_desc, '2': head_desc}
     assert driver.starts[loco]['input_topic'] == base_topic
     assert driver.starts[head]['input_topic'] == head_topic
+
+
+@pytest.mark.parametrize('preview_first', [True, False])
+@pytest.mark.parametrize('other', [
+    'physical', 'legacy', 'offline', 'no_format', 'no_preview_format', 'old_layout', 'stale_index',
+])
+def test_preview_cannot_share_velocity_output_or_start_either_target(driver, preview_first, other):
+    topic = '/actucore/navi/cmd'
+    desc = {'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
+            'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz']}
+    driver.descriptors[ARM] = {**desc, 'physical_output': False, 'limits_source': 'preview_policy'}
+    # A normal dry session can later be armed. It is not a preview-only card.
+    driver.descriptors[ARM2] = {**desc, 'dry_run': True}
+    if other == 'legacy':
+        del driver.descriptors[ARM2]
+    elif other == 'offline':
+        driver.offline.add(ARM2)
+    driver.topic_outs[VLA] = [{'topic': topic, 'format': 'control/velocity'}]
+    links = [_conn(VLA, dst, 'control/velocity', topic) for dst in (ARM, ARM2)]
+    links[1]['fromPortIndex'] = links[1].pop('fromPortIdx')
+    if other == 'stale_index':
+        links[1]['fromPortIndex'] = '9'
+    if other in ('no_format', 'old_layout'):
+        del links[1]['format']
+    if other in ('no_preview_format', 'old_layout'):
+        del links[0]['format']
+    layout = {'cards': [_card(VLA, 'navi', driver.topic_outs[VLA]),
+                        _card(ARM, 'preview'), _card(ARM2, 'servo')],
+              'connections': links if preview_first else links[::-1]}
+    assert _run(layout) is False
+    assert driver.starts == {}
+    assert any('只读预览' in e['message'] for e in _errors(driver.events))
+
+
+@pytest.mark.parametrize('only_preview', [True, False])
+def test_consistent_velocity_outputs_still_use_declared_limits(driver, only_preview):
+    topic = '/actucore/navi/cmd'
+    driver.topic_outs[VLA] = [{'topic': topic, 'format': 'control/velocity'}]
+    shape = {'mode': 'twist', 'dof': 6, 'limits': {'upper': [.5, .3, 0., 0., 0., .75]}}
+    if only_preview:
+        shape.update(physical_output=False, limits_source='preview_policy')
+    driver.descriptors.update({ARM: shape, ARM2: dict(shape)})
+    layout = {'cards': [_card(VLA, 'navi'), _card(ARM, 'one'), _card(ARM2, 'two')],
+              'connections': [_conn(VLA, dst, 'control/velocity', topic) for dst in (ARM, ARM2)]}
+    assert _run(layout) is True
+    assert driver.starts[VLA]['control_interface'] == shape
+    assert set(driver.starts) == {VLA, ARM, ARM2}

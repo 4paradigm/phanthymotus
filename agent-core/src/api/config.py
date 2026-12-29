@@ -995,6 +995,26 @@ async def _do_start_project_impl():
                 out[conn_topic] = decl
         return out
 
+    # A producer adopts the first descriptor. A preview's policy must never
+    # become the limits of a stream that can also reach a physical actuator.
+    # Group all links first. Topic resolution also binds old links without
+    # a format, and maps stale indices on a single-output card to port zero.
+    saved_outputs = {c.get('id'): c.get('topicOut') or [] for c in cards}
+    targets_by_port: dict[tuple[str, int], set] = {}
+    velocity_ports = set()
+    for conn in connections:
+        source = conn.get('fromCardId')
+        outputs = saved_outputs.get(source, [])
+        idx = 0 if len(outputs) == 1 else _source_port_index(conn)
+        key = (source, idx)
+        targets_by_port.setdefault(key, set()).add(conn.get('toCardId'))
+        saved = outputs[idx] if 0 <= idx < len(outputs) else None
+        if (conn.get('format') == 'control/velocity'
+                or isinstance(saved, dict) and saved.get('format') == 'control/velocity'):
+            velocity_ports.add(key)
+    shared_velocity = {key: targets for key, targets in targets_by_port.items()
+                       if key in velocity_ports and len(targets) > 1}
+
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
@@ -1017,6 +1037,7 @@ async def _do_start_project_impl():
         costs one extra `info()` per command link and nothing at all on a canvas
         without one.
         """
+        preview_only: dict[int, dict[str, bool]] = {}
         by_port: dict[int, tuple[list, list]] = {}
         unreachable = []
         for conn in connections:
@@ -1046,11 +1067,28 @@ async def _do_start_project_impl():
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
                 reachable, descriptor = False, None
             if isinstance(descriptor, dict) and descriptor:
+                if reachable and conn.get('format') == 'control/velocity':
+                    # dry_run can be turned off. Only permanent preview markers count.
+                    preview_only.setdefault(port_idx, {})[target['id']] = (
+                        descriptor.get('physical_output') is False
+                        or descriptor.get('limits_source') == 'preview_policy'
+                    )
                 descs, srcs = by_port.setdefault(port_idx, ([], []))
                 descs.append(descriptor)
                 srcs.append(tool_name)
             elif not reachable:
                 unreachable.append(tool_name)
+
+        for (source, port), targets in shared_velocity.items():
+            if source != card_id:
+                continue
+            modes = preview_only.get(port, {})
+            if modes.keys() != targets:
+                return {}, {}, (f'{card_id} 的速度输出端口 {port} 有下游未声明动作空间或未应答，'
+                                f'无法确认是否只读预览。请检查下游状态或分开连线')
+            if len(set(modes.values())) > 1:
+                return {}, {}, (f'{card_id} 的速度输出端口 {port} 混接了只读预览与可实动卡片，'
+                                f'请给只读预览使用独立的速度输出')
 
         if not by_port:
             # A consumer that cannot be reached and a consumer that simply
@@ -1087,6 +1125,27 @@ async def _do_start_project_impl():
         return (f'连线缺少 topic: {", ".join(names)} → '
                 f'{card.get("toolName", "?")}，请检查上游卡片是否能报出输出话题')
 
+    # Check shared velocity outputs before ANY start. A saved fromTopic
+    # would otherwise let a consumer start even if its producer was rejected.
+    preflight = {}
+    shared_sources = {source for source, _ in shared_velocity}
+    for card in all_ordered:
+        cid = card.get('id', '')
+        if cid not in shared_sources:
+            continue
+        preflight[cid] = await _downstream_descriptor(cid)
+        error = preflight[cid][2]
+        if error:
+            tool_name = card.get('toolName', '')
+            await push_event({'type': 'project_start_item', 'payload': {
+                'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': cid,
+                'status': 'error', 'message': error,
+            }})
+            await push_event({'type': 'project_start_done', 'payload': {
+                'has_error': True, 'errors': [f'{tool_name} ({cid})'],
+            }})
+            return False
+
     # 先确保 channel adapters 已连接（被 Stop 过 / 上次启动失败的在此拉起）。
     # 必须在卡片启动之前：channel 卡片的自检要求 adapter 真的连通，
     # 放在最后会让自检先失败触发整体回滚，永远走不到这里。
@@ -1120,7 +1179,10 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
-        descriptor, descriptors_by_port, descriptor_error = await _downstream_descriptor(card.get('id', ''))
+        cid = card.get('id', '')
+        descriptor, descriptors_by_port, descriptor_error = (
+            preflight[cid] if cid in preflight else await _downstream_descriptor(cid)
+        )
         if descriptor_error:
             tool_name = card.get('toolName', '')
             print(f'[start-project] {tool_name}: {descriptor_error}')
