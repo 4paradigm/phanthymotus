@@ -2273,6 +2273,38 @@ html, body {
 .canvas-file-drop .canvas-file-name { max-width: 100%; }
 .canvas-file-drop .canvas-file-btn:focus-visible { outline: 2px solid #6366f1; }
 
+.canvas-script-list {
+  margin: 0 10px 10px;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-input);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+.canvas-script-list table { font: inherit; width: 100%; border-collapse: collapse; margin-top: 5px; }
+.canvas-script-list th, .canvas-script-list td { padding: 5px 2px; text-align: left; }
+.canvas-script-list td { border-top: 1px solid var(--border); }
+.canvas-script-list th, .canvas-script-list small { font-size: 10px; opacity: .72; font-weight: 400; }
+.canvas-script-list small { display: block; margin-top: 3px; }
+.canvas-script-list td:first-child { overflow-wrap: anywhere; }
+.canvas-script-list :is(th, td):not(:first-child) { text-align: right; white-space: nowrap; }
+.canvas-script-list tr.selected { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.canvas-script-list button + button { margin-left: 3px; }
+.canvas-script-list .canvas-script-delete { color: var(--red); }
+.canvas-script-list td:first-child small { white-space: nowrap; }
+.canvas-script-list button:hover { text-decoration: underline; }
+.canvas-script-list button:disabled { opacity: .5; cursor: wait; }
+.canvas-script-list button {
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 4px 2px;
+  font-size: 11px;
+}
+
 .canvas-result {
   padding: 0 10px 10px;
 }

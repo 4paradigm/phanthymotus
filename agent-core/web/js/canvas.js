@@ -1395,6 +1395,8 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
     const _SYSTEM_ACTIONS = new Set(['start', 'stop', 'info', 'config']);
     const _TOPIC_KEY_RE = /input.*topic|topic.*in|output.*topic|topic.*out/i;
     const fieldsHtml = Object.entries(props).map(([key, def]) => {
+      // Manage existing uploads through their row controls only.
+      if (toolName === 'experiment_script' && ['upload_id', 'confirm', 'new_name'].includes(key)) return '';
       // Hide auto-populated topic fields for processor cards
       if ((effectiveType === 'processor' || effectiveType === 'actuator') && _TOPIC_KEY_RE.test(key)) return '';
       const isReq = required.includes(key);
@@ -1405,6 +1407,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
         let enumVals = def.enum;
         if (key === 'action') {
           enumVals = enumVals.filter(v => !_SYSTEM_ACTIONS.has(v));
+          if (toolName === 'experiment_script') enumVals = enumVals.filter(v => v !== 'delete' && v !== 'rename');
           // The page owns internal actions; the card exposes its entry and public actions.
           if (schema['x-workbench'] && schema['x-action-params']) {
             enumVals = enumVals.filter(v => v === schema['x-workbench'].entry || v in schema['x-action-params']);
@@ -1678,6 +1681,7 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
   if (toolName === 'experiment_script') {
     const title = card.querySelector('.canvas-card-tool');
     title.lastChild.textContent = ' 实验脚本';
+    const scriptName = card.querySelector('input[data-key="name"]');
     _addProjectPicker(field.closest('.canvas-field'));
     const actions = card.querySelector('select[data-key="action"]');
     const runScript = actions?.querySelector('option[value="run_script"]');
@@ -1686,6 +1690,23 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
     card.querySelector('.canvas-exec-btn').textContent = (runScript || simulation) ? '执行所选操作' : '检查上传';
     const check = actions?.querySelector('option[value="check_upload"]');
     if (check) check.textContent = '检查上传';
+    if (scriptName && runScript) {
+      const list = actions.querySelector('option[value="list"]');
+      if (list) list.textContent = '查看已有脚本（list）';
+      actions.closest('.canvas-field').querySelector('label').textContent = '操作';
+      field.closest('.canvas-field').querySelector('label').textContent = '上传脚本';
+      scriptName.closest('.canvas-field').querySelector('label').textContent = '脚本名称';
+      scriptName.closest('.canvas-field').querySelector('.canvas-field-help').textContent = '输入完整文件名（含扩展名），或从列表选用。';
+      scriptName.addEventListener('input', () => card.querySelector('.canvas-script-list .selected')?.classList.remove('selected'));
+      scriptName.placeholder = '例如：实验脚本.py';
+      scriptName.setAttribute('aria-label', '脚本名称');
+      const updateLabel = () => {
+        card.querySelector('.canvas-project-picker').style.display = actions.value === 'check_upload' ? '' : 'none';
+        card.querySelector('.canvas-exec-btn').textContent = actions.selectedOptions[0].textContent;
+      };
+      actions.addEventListener('change', updateLabel);
+      updateLabel();
+    }
     if (simulation) simulation.textContent = '执行脚本（离线模拟）';
     if (actions?.options.length === 1 && actions.value === 'check_upload') {
       // No verified instrument-side dry-run classification is available.
@@ -1704,7 +1725,7 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
   btn.type = 'button';
 
   async function upload(files) {
-    if (btn.disabled || !files.length) return;
+    if (btn.disabled || !files.length || field.closest('.canvas-field').style.display === 'none') return;
     const file = files[0];
     const count = files.length;
     btn.disabled = true;
@@ -1751,6 +1772,14 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
           throw new Error(data.message || '上传失败，请重试');
         }
         input.value = data.data.path;
+        if (toolName === 'experiment_script') {
+          const target = card.querySelector('input[data-key="name"]');
+          if (target) {
+            name = data.data.name || data.data.path.split('/').pop();
+            target.value = name;
+            card.querySelector('.canvas-script-list')?.remove();
+          }
+        }
         status.textContent = '已上传 · ' + name;
         status.title = name;
         break;
@@ -3157,6 +3186,20 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
     }
   });
 
+  if (toolName === 'experiment_script' && el.querySelector('input[data-key="name"]')) {
+    if (args.action !== 'check_upload') delete args.script_file;
+    delete args.name;
+    if (args.action === 'run_script') {
+      args.name = el.querySelector('input[data-key="name"]').value.trim();
+      if (!args.name) {
+        _showResult(el, '请输入脚本名称，或从列表中选用。', true);
+        btn.disabled = false;
+        btn.textContent = buttonLabel;
+        return;
+      }
+    }
+  }
+
   // Inject instance_id from card identity so multiInstance tools can resolve device_path
   if (instanceId && !args.instance_id) args.instance_id = instanceId;
 
@@ -3197,7 +3240,14 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
         return;
       }
       const resultText = _formatCallResult(json.data);
-      _showResult(el, resultText, false);
+      if (toolName === 'experiment_script' && args.action === 'list') {
+        let result;
+        try { result = JSON.parse(resultText); } catch { /* Show driver error below. */ }
+        if (!Array.isArray(result?.scripts)) throw new Error(resultText);
+        _showScriptList(el, result.scripts, mcpId);
+      } else {
+        _showResult(el, resultText, false);
+      }
       // The panel can afford a 144-entry list; one log line cannot.
       _logActivity('mcp_result', `${toolName} → ${_truncate(resultText, 400)}`, { manual: true });
     } else {
@@ -3210,7 +3260,8 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
     _logActivity('mcp_error', `${toolName} error: ${err}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = buttonLabel;
+    btn.textContent = toolName === 'experiment_script' && el.querySelector('input[data-key="name"]')
+      ? el.querySelector('select[data-key="action"]').selectedOptions[0].textContent : buttonLabel;
   }
 }
 
@@ -3256,6 +3307,139 @@ function _formatCallResult(data) {
   }
 
   return payload === undefined ? '' : JSON.stringify(payload, null, 2);
+}
+
+async function _updateScript(el, mcpId, script, change) {
+  const deleting = change.action === 'delete';
+  const label = deleting ? '删除' : '重命名';
+  const response = await fetch(`/api/mcp/${encodeURIComponent(mcpId)}/call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tool: 'experiment_script', arguments: {
+      name: script.name, upload_id: script.upload_id, ...change,
+    }}),
+  });
+  const json = await response.json();
+  if (json.code !== 200) throw new Error(json.message || label + '失败，请刷新列表。');
+  const text = _formatCallResult(json.data);
+  let result;
+  try { result = JSON.parse(text); } catch { throw new Error(text || '未收到操作结果，请刷新列表。'); }
+  const next = deleting ? '' : change.new_name;
+  if (result?.upload_id !== script.upload_id || (deleting ? result.deleted !== script.name : result.name !== next)) {
+    throw new Error(result?.error || '未确认' + label + '结果，请刷新列表。');
+  }
+  const name = el.querySelector('input[data-key="name"]');
+  if (name.value.trim().normalize().toLowerCase() === script.name.normalize().toLowerCase()) name.value = next;
+  const file = el.querySelector('input[data-key="script_file"]');
+  if (file.value.endsWith('/' + script.upload_id + '/' + script.name)) {
+    file.value = deleting ? '' : file.value.slice(0, -script.name.length) + next;
+    const status = el.querySelector('.canvas-file-name');
+    status.textContent = deleting ? '请重新选择文件' : '已上传 · ' + next;
+    status.title = next;
+    if (deleting) el.querySelector('.canvas-file-btn').textContent = '选择文件';
+  }
+}
+
+function _showScriptList(el, scripts, mcpId) {
+  el.querySelector('.canvas-result')?.remove();
+  el.querySelector('.canvas-script-list')?.remove();
+  const panel = document.createElement('section');
+  panel.className = 'canvas-script-list';
+  const heading = document.createElement('strong');
+  heading.textContent = '已有脚本 · ' + scripts.length;
+  panel.append(heading);
+  if (!scripts.length) {
+    const empty = document.createElement('div');
+    empty.textContent = '暂无脚本，请先上传。';
+    panel.append(empty);
+  } else {
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr><th>脚本名称</th><th>操作</th></tr></thead>';
+    const body = table.createTBody();
+    for (const script of scripts) {
+      const row = body.insertRow();
+      const cell = row.insertCell();
+      const filename = document.createElement('span');
+      filename.textContent = script.name;
+      cell.append(filename);
+      const date = document.createElement('small');
+      cell.append(date);
+      const size = script.bytes;
+      const formattedSize = size < 1024 ? size + ' B' :
+        size < 1048576 ? (size / 1024).toFixed(1) + ' KiB' : (size / 1048576).toFixed(1) + ' MiB';
+      date.append(script.date, document.createElement("br"), formattedSize);
+      const pick = document.createElement('button');
+      pick.type = 'button';
+      pick.textContent = '选用';
+      pick.addEventListener('click', async event => {
+        event.stopPropagation();
+        if (!(await _ensureEdit())) return;
+        const name = el.querySelector('input[data-key="name"]');
+        const actions = el.querySelector('select[data-key="action"]');
+        name.value = script.name;
+        actions.value = 'run_script';
+        actions.dispatchEvent(new Event('change', { bubbles: true }));
+        body.querySelector('.selected')?.classList.remove('selected');
+        row.classList.add('selected');
+      });
+      const controls = row.insertCell();
+      controls.append(pick);
+      if (!script.upload_id) continue;
+      const rename = document.createElement('button');
+      rename.type = 'button';
+      rename.textContent = '重命名';
+      rename.className = 'canvas-script-rename';
+      rename.setAttribute('aria-label', '重命名 ' + script.name);
+      rename.addEventListener('click', async event => {
+        event.stopPropagation();
+        if (!(await _ensureEdit()) || !row.isConnected || rename.disabled) return;
+        const input = window.prompt('请输入新的脚本名称（含扩展名）', script.name);
+        if (input === null) return;
+        const next = input.trim().normalize();
+        if (next === script.name) return;
+        if (!next) return _showResult(el, '脚本名称不能为空。', true);
+        rename.disabled = remove.disabled = pick.disabled = true;
+        try {
+          await _updateScript(el, mcpId, script, { action: 'rename', new_name: next });
+          script.name = next;
+          filename.textContent = next;
+          rename.setAttribute('aria-label', '重命名 ' + next);
+          remove.setAttribute('aria-label', '删除 ' + next);
+          _showResult(el, '已重命名为“' + next + '”', false);
+        } catch (err) {
+          _showResult(el, err.message || '重命名失败，请刷新列表。', true);
+        } finally {
+          rename.disabled = remove.disabled = pick.disabled = false;
+        }
+      });
+      controls.append(rename);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'canvas-script-delete';
+      remove.textContent = '删除';
+      remove.setAttribute('aria-label', '删除 ' + script.name);
+      remove.addEventListener('click', async event => {
+        event.stopPropagation();
+        if (!(await _ensureEdit()) || !row.isConnected || remove.disabled) return;
+        if (!window.confirm('确定删除已上传的脚本“' + script.name + '”吗？\n删除后无法恢复。')) return;
+        rename.disabled = remove.disabled = pick.disabled = true;
+        try {
+          await _updateScript(el, mcpId, script, { action: 'delete', confirm: true });
+          if (!panel.isConnected) return;
+          row.remove();
+          heading.textContent = '已有脚本 · ' + body.rows.length;
+          if (!body.rows.length) _showScriptList(el, [], mcpId);
+          _showResult(el, '已删除“' + script.name + '”', false);
+        } catch (err) {
+          rename.disabled = remove.disabled = pick.disabled = false;
+          _showResult(el, err.message || '删除失败，请刷新列表。', true);
+        }
+      });
+      controls.append(remove);
+    }
+    panel.append(table);
+  }
+  el.append(panel);
 }
 
 function _showResult(el, text, isError) {
