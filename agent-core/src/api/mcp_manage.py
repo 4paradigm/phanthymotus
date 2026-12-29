@@ -216,7 +216,10 @@ async def _ping_mcp_http(url: str) -> dict:
                         break
                     info_tin  = [ti for ti in result.get('topic_in',  []) if ti.get('topic')]
                     info_tout = [ti for ti in result.get('topic_out', []) if ti.get('topic')]
-                    if info_tin:
+                    # A wildcard input socket (`format: '*'`) accepts N arbitrary topics on
+                    # one port; runtime bound topics from info() must not overwrite that schema.
+                    has_wildcard_in = any(tp.get('format') == '*' for tp in (t.get('topic_in') or []))
+                    if info_tin and not has_wildcard_in:
                         t['topic_in'] = info_tin
                     if info_tout:
                         t['topic_out'] = info_tout

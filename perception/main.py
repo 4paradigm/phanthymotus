@@ -247,6 +247,11 @@ class PerceptionBundle:
             self._plugins.append(MeasurePlugin(plugins_cfg["measure"], executor))
             log.info("MeasurePlugin loaded")
 
+        if plugins_cfg.get("recorder", {}).get("enabled", False):
+            from plugins.recorder import RecorderPlugin
+            self._plugins.append(RecorderPlugin(plugins_cfg["recorder"], executor))
+            log.info("RecorderPlugin loaded")
+
         if plugins_cfg.get("pose", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["pose"].get("namespace", "").strip()
