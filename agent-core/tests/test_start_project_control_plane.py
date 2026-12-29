@@ -492,7 +492,16 @@ def test_preview_cannot_share_velocity_output_or_start_either_target(driver, pre
               'connections': links if preview_first else links[::-1]}
     assert _run(layout) is False
     assert driver.starts == {}
-    assert any('只读预览' in e['message'] for e in _errors(driver.events))
+    message, = [e['message'] for e in _errors(driver.events)]
+    if other == 'physical':
+        assert '混接了只读预览' in message
+    elif other in ('offline', 'legacy'):
+        assert '未声明动作空间或未应答' in message
+    elif other == 'stale_index':
+        assert '端口索引' in message
+    else:
+        assert '连线缺少 format' in message
+        assert '未应答' not in message
 
 
 @pytest.mark.parametrize('only_preview', [True, False])
@@ -508,3 +517,17 @@ def test_consistent_velocity_outputs_still_use_declared_limits(driver, only_prev
     assert _run(layout) is True
     assert driver.starts[VLA]['control_interface'] == shape
     assert set(driver.starts) == {VLA, ARM, ARM2}
+
+
+@pytest.mark.parametrize('marker', [{'physical_output': False}, {'limits_source': 'preview_policy'}])
+@pytest.mark.parametrize('fmt', ['control/velocity', 'control/head_velocity'])
+def test_each_permanent_preview_marker_blocks_mixed_velocity(driver, fmt, marker):
+    topic = '/actucore/navi/cmd'
+    shape = {'mode': 'twist', 'dof': 6, 'dry_run': True}
+    driver.descriptors.update({ARM: {**shape, **marker}, ARM2: dict(shape)})
+    driver.topic_outs[VLA] = [{'topic': topic, 'format': fmt}]
+    layout = {'cards': [_card(VLA, 'navi'), _card(ARM, 'preview'), _card(ARM2, 'servo')],
+              'connections': [_conn(VLA, dst, fmt, topic) for dst in (ARM, ARM2)]}
+    assert _run(layout) is False
+    assert driver.starts == {}
+    assert any('混接了只读预览' in e['message'] for e in _errors(driver.events))

@@ -1001,17 +1001,27 @@ async def _do_start_project_impl():
     # a format, and maps stale indices on a single-output card to port zero.
     saved_outputs = {c.get('id'): c.get('topicOut') or [] for c in cards}
     targets_by_port: dict[tuple[str, int], set] = {}
+    velocity_formats = ('control/velocity', 'control/head_velocity')
     velocity_ports = set()
+    link_errors = {}
     for conn in connections:
         source = conn.get('fromCardId')
         outputs = saved_outputs.get(source, [])
-        idx = 0 if len(outputs) == 1 else _source_port_index(conn)
+        original_idx = _source_port_index(conn)
+        idx = 0 if len(outputs) == 1 else original_idx
         key = (source, idx)
         targets_by_port.setdefault(key, set()).add(conn.get('toCardId'))
         saved = outputs[idx] if 0 <= idx < len(outputs) else None
-        if (conn.get('format') == 'control/velocity'
-                or isinstance(saved, dict) and saved.get('format') == 'control/velocity'):
+        fmt = conn.get('format')
+        if (fmt in velocity_formats
+                or isinstance(saved, dict) and saved.get('format') in velocity_formats):
             velocity_ports.add(key)
+        if original_idx != idx:
+            link_errors[key] = '端口索引与已保存的输出不符'
+        elif not fmt:
+            link_errors[key] = '连线缺少 format 字段'
+        elif fmt not in velocity_formats:
+            link_errors[key] = '连线格式与速度端口不符'
     shared_velocity = {key: targets for key, targets in targets_by_port.items()
                        if key in velocity_ports and len(targets) > 1}
 
@@ -1067,7 +1077,7 @@ async def _do_start_project_impl():
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
                 reachable, descriptor = False, None
             if isinstance(descriptor, dict) and descriptor:
-                if reachable and conn.get('format') == 'control/velocity':
+                if reachable and conn.get('format') in velocity_formats:
                     # dry_run can be turned off. Only permanent preview markers count.
                     preview_only.setdefault(port_idx, {})[target['id']] = (
                         descriptor.get('physical_output') is False
@@ -1082,6 +1092,10 @@ async def _do_start_project_impl():
         for (source, port), targets in shared_velocity.items():
             if source != card_id:
                 continue
+            problem = link_errors.get((source, port))
+            if problem:
+                return {}, {}, (f'{card_id} 的速度输出端口 {port} {problem}，无法核对只读预览。'
+                                f'请断开旧连线，按端口重新连接')
             modes = preview_only.get(port, {})
             if modes.keys() != targets:
                 return {}, {}, (f'{card_id} 的速度输出端口 {port} 有下游未声明动作空间或未应答，'

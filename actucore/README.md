@@ -473,6 +473,12 @@ r1_sz 上一条追人的轨迹就这样被重捕到一个灭火器/路锥上（v
 Agent Core 会在启动任何卡片前拒绝本次启动。普通实动卡临时开启 `dry_run` 仍按可实动卡处理。
 不要让其他项目或手工订阅复用这条速度话题，画布检查无法识别这些订阅。
 
+该检查适用于 `control/velocity` 和 `control/head_velocity`。旧画布的共享端口若提示缺少
+`format` 或端口索引不符，请停止项目并按端口重新连线。只读预览卡通过 `info.control_interface`
+声明 `physical_output=false` 或 `limits_source=preview_policy`，旧驱动未声明时无法自动识别。
+增加控制资源时，以驱动仓库 `common/control/descriptor.py` 中的 `Descriptor.twist_targets`
+为准，同步更新 `plugins/control_stream/negotiate.py` 的通道列表及双方协商测试。
+
 ### 两档降级，`info()` 里看得见
 
 少接一根线不会让卡片起不来，但会让它变笨，而**变笨和坏掉从下游看是一样的**。

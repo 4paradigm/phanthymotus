@@ -1754,7 +1754,8 @@ function _setupPortDrag() {
     _connSvg.classList.remove('dragging-active');
 
     // A start during the drag would bypass velocity negotiation on drop.
-    const locked = _draggingConn.format === 'control/velocity' && _refuseEdit();
+    const velocity = ['control/velocity', 'control/head_velocity'].includes(_draggingConn.format);
+    const locked = velocity && _refuseEdit();
     const target = locked ? null : document.elementFromPoint(e.clientX, e.clientY);
 
     if (_draggingConn.type === 'executor') {

@@ -225,29 +225,31 @@ test('a velocity drag cannot hot-start a target if the project starts before poi
   const start = source.indexOf("document.addEventListener('pointerup', (e) => {\n    if (!_draggingConn)");
   assert.notEqual(start, -1);
   const listener = source.slice(start, source.indexOf('\n  });', start) + 6);
-  for (const state of ['idle', 'starting', 'running', 'unknown']) {
-    const target = { id: 'servo', mcpId: 'device', toolName: 'loco_servo' };
-    const card = { dataset: { cardId: target.id }, querySelector: () => port };
-    const port = { dataset: { format: 'control/velocity', idx: '0' },
-      closest: sel => sel === '.canvas-card' ? card : port };
-    let up, saves = 0, starts = 0, removed = 0;
-    const ctx = {
-      _projectRunning: state === 'running', _projectStarting: state === 'starting',
-      _projectStateKnown: state !== 'unknown', _clearing: false,
-      _showToast() {}, _logActivity() {}, _cards: [target], _connections: [],
-      _viewport: { querySelectorAll: () => [] }, _connSvg: { classList: { remove() {} } },
-      _draggingConn: { fromCardId: 'navi', fromPortEl: { dataset: { idx: '0' } },
-        format: 'control/velocity', topic: '/cmd', tempPath: { remove() { removed++; } } },
-      document: { addEventListener: (_, cb) => { up = cb; }, elementFromPoint: () => port },
-      _inputTopicsFor: () => [], _resolveAllTopics() {}, _scheduleRedraw() {},
-      _saveLayout() { saves++; }, _triggerAction() { starts++; },
-    };
-    runInNewContext(['_projectEditLockReason', '_editLockReason', '_refuseEdit'].map(code).join('\n') + '\n' + listener, ctx);
-    up({ clientX: 1, clientY: 1 });
-    assert.equal(ctx._connections.length, state === 'idle' ? 1 : 0);
-    assert.equal(saves, state === 'idle' ? 1 : 0);
-    assert.equal(starts, 0);
-    assert.equal(removed, 1);
-    assert.equal(ctx._draggingConn, null);
+  for (const format of ['control/velocity', 'control/head_velocity']) {
+    for (const state of ['idle', 'starting', 'running', 'unknown']) {
+      const target = { id: 'servo', mcpId: 'device', toolName: 'loco_servo' };
+      const card = { dataset: { cardId: target.id }, querySelector: () => port };
+      const port = { dataset: { format, idx: '0' },
+        closest: sel => sel === '.canvas-card' ? card : port };
+      let up, saves = 0, starts = 0, removed = 0;
+      const ctx = {
+        _projectRunning: state === 'running', _projectStarting: state === 'starting',
+        _projectStateKnown: state !== 'unknown', _clearing: false,
+        _showToast() {}, _logActivity() {}, _cards: [target], _connections: [],
+        _viewport: { querySelectorAll: () => [] }, _connSvg: { classList: { remove() {} } },
+        _draggingConn: { fromCardId: 'navi', fromPortEl: { dataset: { idx: '0' } },
+          format, topic: '/cmd', tempPath: { remove() { removed++; } } },
+        document: { addEventListener: (_, cb) => { up = cb; }, elementFromPoint: () => port },
+        _inputTopicsFor: () => [], _resolveAllTopics() {}, _scheduleRedraw() {},
+        _saveLayout() { saves++; }, _triggerAction() { starts++; },
+      };
+      runInNewContext(['_projectEditLockReason', '_editLockReason', '_refuseEdit'].map(code).join('\n') + '\n' + listener, ctx);
+      up({ clientX: 1, clientY: 1 });
+      assert.equal(ctx._connections.length, state === 'idle' ? 1 : 0);
+      assert.equal(saves, state === 'idle' ? 1 : 0);
+      assert.equal(starts, 0);
+      assert.equal(removed, 1);
+      assert.equal(ctx._draggingConn, null);
+    }
   }
 });
