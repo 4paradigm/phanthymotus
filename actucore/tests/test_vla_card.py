@@ -1047,7 +1047,7 @@ def test_vla_rewiring_restores_configured_output_after_stop_or_failed_start(exit
         assert card._info()["error"] == result["message"]
     assert_output("idle", "base", "control/velocity")
     assert card._info()["control_interface"] == head  # retained for diagnosis only
-    assert card._provider is card._node is None and opened == destroyed
+    assert card._provider is card._node is card._binding is None and opened == destroyed
 
     exit_path = "retry"
     card._bind_inputs = bind_inputs
@@ -1057,7 +1057,7 @@ def test_vla_rewiring_restores_configured_output_after_stop_or_failed_start(exit
     frame = card.next_command()
     assert (frame["seq"], frame["resource"], frame["format"]) == (1, "base", "control/velocity")
     card.dispatch("vla", {"action": "stop"})
-    assert opened == destroyed
+    assert card._binding is None and opened == destroyed
 
 
 def _live_mock_vla():

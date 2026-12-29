@@ -1022,7 +1022,7 @@ async def _do_start_project_impl():
         key = (source, idx)
         targets_by_port.setdefault(key, set()).add(conn.get('toCardId'))
         fmt = conn.get('format')
-        links_by_port.setdefault(key, []).append((original_idx, fmt))
+        links_by_port.setdefault(key, []).append(conn)
         declarations = [fmt]
         for ports in (saved_ports, registered):
             if isinstance(ports, list) and 0 <= idx < len(ports) and isinstance(ports[idx], dict):
@@ -1105,18 +1105,22 @@ async def _do_start_project_impl():
             if source != card_id:
                 continue
             links = links_by_port[source, port]
-            problem = ''
+            topics = {topic for link in links if isinstance(topic := _topic_of_connection(link), str) and topic}
+            label = f'{card_id} 的共享输出端口 {port}'
+            if topics:
+                label += '（' + '、'.join(sorted(topics)) + '）'
             if (source, port) not in declared_ports:
-                return {}, {}, (f'{card_id} 的共享输出端口 {port} 连线缺少 format 字段，画布和注册表也没有格式声明，'
+                return {}, {}, (f'{label} 连线缺少 format 字段，画布和注册表也没有格式声明，'
                                 f'无法判断是否为速度输出。请检查卡片声明并重新连线')
-            if any(index != port for index, _ in links):
+            problem = ''
+            if any(_source_port_index(link) != port for link in links):
                 problem = '端口索引与已保存的输出不符'
-            elif any(not fmt for _, fmt in links):
+            elif any(not link.get('format') for link in links):
                 problem = '连线缺少 format 字段'
-            elif any(fmt not in velocity_formats for _, fmt in links):
+            elif any(link.get('format') not in velocity_formats for link in links):
                 problem = '连线格式与速度端口不符'
             if problem:
-                return {}, {}, (f'{card_id} 的速度输出端口 {port} {problem}，无法核对只读预览。'
+                return {}, {}, (f'{label} {problem}，无法核对只读预览。'
                                 f'请断开旧连线，按端口重新连接')
             modes = preview_only.get(port, {})
             if modes.keys() != targets:
@@ -1187,6 +1191,9 @@ async def _do_start_project_impl():
             await push_event({'type': 'project_start_done', 'payload': {
                 'has_error': True, 'errors': [f'{tool_name} ({cid})'],
             }})
+            # Preflight has not started or stopped any card. Report the
+            # existing project state without issuing rollback commands.
+            await push_event({'type': 'project_state', 'payload': await get_project_running()})
             return False
 
     # 先确保 channel adapters 已连接（被 Stop 过 / 上次启动失败的在此拉起）。

@@ -579,3 +579,7 @@ def test_shared_output_uses_registry_without_assuming_a_tool_name(driver, fmt, r
         message, = [e['message'] for e in _errors(driver.events)]
         assert '连线缺少 format' in message
         assert ('注册表' in message) == (not fmt)
+        assert topic in message
+        assert driver.events[-2]['type'] == 'project_start_done'
+        assert driver.events[-1] == {'type': 'project_state', 'payload': {
+            'running': bool(config.main.get('core', {}).get('project_running', False))}}

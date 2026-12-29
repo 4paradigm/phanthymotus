@@ -488,6 +488,9 @@ Agent Core 会在启动任何卡片前拒绝本次启动。普通实动卡临时
 驱动只能声明这次使用的通道，不能用这份声明证明通道名本身有效。
 增加控制资源时，以驱动仓库 `common/control/descriptor.py` 中的 `Descriptor.twist_targets`
 为准，同步更新 `plugins/control_stream/negotiate.py` 的通道列表及双方协商测试。
+在 ActuCore 目录执行 `python tools/check_control_channels.py /path/to/phanthymotus-driver`，
+指定可信的配套驱动源码目录。脚本会导入两仓的协议模块，核对资源名、格式与目标判定。
+若出现不一致，先对齐双方版本，再检查报错中列出的描述和各自的判定结果。
 配套发版前用同一组描述分别检验启动协商与驱动接收行为，包括分组、格式和坐标系冲突。
 Core 在启动时拒绝冲突，驱动也须独立拒绝目标不明确的实际帧。只比较名称列表不能替代行为验证。
 

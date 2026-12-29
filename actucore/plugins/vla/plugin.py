@@ -631,6 +631,7 @@ class VLAPlugin:
             self._last_descriptor = self._descriptor
         self._descriptor = {}
         self._velocity_resource = None
+        self._binding = None
 
     def _stop(self):
         with self._lock:
