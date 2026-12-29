@@ -166,7 +166,14 @@ class SpatialActionSequencePlugin:
         )
         self._max_joint_age_s: float = 0.5
         self._part_z_ranges: dict[str, list[float]] = {}
-        self._workspace_bounds_m = _parse_workspace_bounds(self._cfg)
+        self._config_error: str | None = None
+        try:
+            self._workspace_bounds_m = _parse_workspace_bounds(self._cfg)
+        except Exception as exc:
+            log.error("invalid deploy workspace_bounds_m (card disabled until fixed): %s", exc)
+            self._config_error = f"invalid deploy workspace_bounds_m: {exc}"
+            self._error = self._config_error
+            self._workspace_bounds_m = {"x": (None, None), "y": (None, None), "z": (None, None)}
         self._configured_workspace_bounds_m = dict(self._workspace_bounds_m)
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
         raw_margin = self._cfg.get("collision_margin_m")
@@ -534,6 +541,8 @@ class SpatialActionSequencePlugin:
                 "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
                 "pruned_collision_pairs": list(self._collision.pruned_pairs) if self._collision is not None else [],
                 "revolute_contact_guard_basis": "estimated_from_free_space_lag",
+                "max_torso_tilt_deg": self._max_torso_tilt_deg,
+                "torso_tilt_guard_basis": "estimated_conservative_default",
             }
             if self._tree is not None and any(t == "prismatic" for t in self._tree.act_types):
                 out["prismatic_contact_guard_basis"] = "estimated_uncalibrated"
@@ -686,6 +695,8 @@ class SpatialActionSequencePlugin:
         return skeleton_topic, eef_topic
 
     def _handle_start(self, args: dict) -> dict:
+        if self._config_error:
+            return {"ok": False, "error": self._config_error}
         skeleton_topic, eef_topic = self._collect_input_topics(args)
         if not _is_abs_topic(skeleton_topic):
             return {
@@ -1020,9 +1031,9 @@ class SpatialActionSequencePlugin:
                 frame=str(args.get("frame") or "base"),
                 position=args.get("position"),
                 quat_xyzw=args.get("quat_xyzw"),
-                motion=str(args.get("motion") or "auto"),
+                motion="auto",
                 speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
-                stop_on_contact=args.get("stop_on_contact") is True,
+                stop_on_contact=False,
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, TypeError, KeyError) as exc:

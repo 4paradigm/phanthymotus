@@ -1553,11 +1553,13 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
 
 def test_workspace_bounds_3d_xyz_validation_planner_and_cbf():
     """3D workspace_bounds_m (x/y/z min/max) validates config, enforces planner & CBF, and blocks LLM override."""
-    # Invalid min >= max rejected at init
-    with pytest.raises(ValueError):
-        SpatialActionSequencePlugin({"workspace_bounds_m": {"x": [0.5, 0.2]}})
-    with pytest.raises(ValueError):
-        SpatialActionSequencePlugin({"workspace_bounds_m": {"w": [0.0, 1.0]}})
+    # Invalid deploy config isolates error on this card (never crashes bundle __init__) and fails closed on start
+    p_bad1 = SpatialActionSequencePlugin({"workspace_bounds_m": {"x": [0.5, 0.2]}})
+    assert "error" in p_bad1.dispatch("action_sequence", {"action": "info"})
+    assert p_bad1.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})["ok"] is False
+    p_bad2 = SpatialActionSequencePlugin({"workspace_bounds_m": {"w": [0.0, 1.0]}})
+    assert "error" in p_bad2.dispatch("action_sequence", {"action": "info"})
+    assert p_bad2.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints"})["ok"] is False
 
     # Active X/Y/Z bounds pass at neutral pose, reject violating extension, and produce CBF rows
     wb = {"x": [-0.5, 0.75], "y": [-0.45, 0.45], "z": [0.0, 1.55]}
@@ -1819,11 +1821,14 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     p_nocol.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "control_interface": PRISMATIC_DESC})
     p_nocol.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     avoid_off = p_nocol.dispatch("action_sequence", {
-        "action": "move",
-        "part": "right_arm",
-        "frame": "base",
-        "motion": "avoid",
-        "position": [0.5675, -0.1904, 1.1755],
+        "action": "execute",
+        "steps": [{
+            "type": "move",
+            "part": "right_arm",
+            "frame": "base",
+            "motion": "avoid",
+            "position": [0.5675, -0.1904, 1.1755],
+        }],
         "dry_run": True,
     })
     assert avoid_off["ok"] is False and avoid_off["error_code"] == "collision_check_disabled"
