@@ -228,7 +228,7 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             })
             self.assertNotIn('unlisted', listing.text)
 
-    async def test_healthy_listeners_and_unpaired_lan_do_not_report_errors(self):
+    async def test_degraded_listener_reports_its_reason_and_connected_lan_stays_clear(self):
         manager = ChannelManager()
         manager._adapters['qa'] = self.adapter
         manager._health['lan'] = (True, 'no peers paired')
@@ -238,7 +238,8 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await manager.ensure_connected('qa'), (True, ''))
             listener, lan = manager.get_status()
             self.assertEqual(listener['status'], 'degraded')
-            self.assertEqual(listener['health_error'], '')
+            self.assertEqual(listener['health_error'],
+                             'webhook listener; inbound reachability unverified')
             self.assertEqual(lan['health_error'], '')
             manager._health['lan'] = (False, 'offline')
             self.assertEqual(manager.get_status()[1]['health_error'], 'offline')
@@ -301,6 +302,24 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post(self.url, content=_encrypted_event(GROUP_ID, 8))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.adapter.status(), 'degraded')
+
+    async def test_invalid_config_fails_once_without_retry(self):
+        class BadConfigAdapter(FanshiAdapter):
+            starts = 0
+
+            async def start(self):
+                type(self).starts += 1
+                raise ChannelConfigError('bad fanshi config')
+
+        manager = ChannelManager()
+        manager._push_error = mock.AsyncMock()
+        with mock.patch.object(channel.config, 'main', {}), \
+             mock.patch.dict(_ADAPTER_CLASSES, {'bad-fanshi': BadConfigAdapter}):
+            await manager._start_adapter_once(
+                {'id': 'bad', 'platform': 'bad-fanshi', 'config': {}}, retries=3, delay=0)
+        self.assertEqual(BadConfigAdapter.starts, 1)
+        self.assertEqual(manager._health['bad'], (False, 'bad fanshi config'))
+        self.assertNotIn('bad', manager._adapters)
 
     async def test_internal_value_error_is_not_reported_as_bad_request(self):
         self.received.side_effect = ValueError('inbound processing failed')

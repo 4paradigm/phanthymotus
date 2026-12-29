@@ -1133,6 +1133,7 @@ class ChannelManager:
             cls = _ADAPTER_CLASSES.get(ch_cfg['platform'])
             fields = cls.STATUS_CONFIG_FIELDS if cls else {}
             public = cls.public_config(ch_cfg['config']) if fields else {}
+            status = adapter.status() if adapter else 'disconnected'
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
@@ -1148,8 +1149,8 @@ class ChannelManager:
                 'bot_to_bot_enabled': ch_cfg.get('bot_to_bot_enabled', False),
                 'trusted_bots': ch_cfg.get('trusted_bots', []),
                 'chat_only': chat_only.enabled(ch_cfg),
-                'status': adapter.status() if adapter else 'disconnected',
-                'health_error': health[1] if health and not health[0] else '',
+                'status': status,
+                'health_error': (health[1] if health and (not health[0] or status == 'degraded') else ''),
                 'active_input': channel_id in self.active_input_channels,
                 'active_output': channel_id in self.active_output_channels,
             })
