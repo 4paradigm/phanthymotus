@@ -1,5 +1,7 @@
 """Build or verify a shared VITS2 v6 TensorRT 10.x release (jp71 / dos70)."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -17,7 +19,12 @@ MODEL_NAMES = ("encoder_duration", "flow", "decoder")
 
 def sha256(path: Path) -> str:
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(source, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def release_files(root: Path) -> list[Path]:

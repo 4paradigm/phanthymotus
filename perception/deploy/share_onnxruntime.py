@@ -10,6 +10,8 @@ link any file that is not byte-identical.
 Run once at image build (perception/Dockerfile.jazzy).
 """
 
+from __future__ import annotations
+
 import glob
 import hashlib
 import os

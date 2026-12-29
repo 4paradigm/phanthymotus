@@ -361,6 +361,7 @@ def trt_init_lock() -> threading.Lock:
 
     Always fetch through this accessor rather than caching `_TRT_INIT_LOCK` at
     import time, so callers see the fresh lock installed after `fork()`.
+    Never call `shared_trt_logger()` while holding this lock (non-reentrant).
     """
     return _TRT_INIT_LOCK
 
