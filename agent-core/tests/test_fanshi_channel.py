@@ -20,14 +20,14 @@ os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 from api import channel  # noqa: E402
 from channel import media  # noqa: E402
-from channel.adapter import OutboundMessage, PartialSendError  # noqa: E402
+from channel.adapter import ChannelConfigError, OutboundMessage, PartialSendError  # noqa: E402
 from channel.adapters.fanshi import FanshiAdapter, MAX_CALLBACK_BYTES  # noqa: E402
 from channel.manager import ChannelManager, _ADAPTER_CLASSES  # noqa: E402
 
 
 AES_KEY = bytes(range(24))
 PATH_KEY = 'x' * 48
-GROUP_ID = '9007199254740993'
+GROUP_ID = '9007199254740991'
 
 
 def _settings():
@@ -113,6 +113,40 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(response.status_code, 400)
             self.assertNotIn(PATH_KEY, response.text)
+
+    async def test_group_id_range_is_enforced_on_add_and_update(self):
+        with mock.patch.object(channel.config, 'main', {}):
+            for group_id in ('1', '1234567', GROUP_ID):
+                response = await self.client.post('/api/channel/add', json={
+                    'id': 'group-' + group_id, 'platform': 'fanshi',
+                    'config': {**_settings(), 'group_id': group_id},
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['channel']['config']['group_id'], group_id)
+
+            for group_id in ('0', '9007199254740992', '9007199254740993'):
+                with self.subTest(group_id=group_id):
+                    config = {**_settings(), 'group_id': group_id}
+                    response = await self.client.post('/api/channel/add', json={
+                        'id': 'invalid', 'platform': 'fanshi', 'config': config,
+                    })
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(GROUP_ID, response.json()['detail'])
+                    self.assertIsNone(channel.get_channel_config('invalid'))
+
+                    response = await self.client.put('/api/channel/group-1', json={'config': config})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(GROUP_ID, response.json()['detail'])
+                    self.assertEqual(channel.get_channel_config('group-1')['config']['group_id'], '1')
+
+    async def test_unsafe_stored_group_id_cannot_start(self):
+        adapter = FanshiAdapter('legacy', 'fanshi', {
+            **_settings(), 'group_id': '9007199254740993',
+        }, mock.AsyncMock())
+        with self.assertRaisesRegex(ChannelConfigError, GROUP_ID):
+            await adapter.start()
+        self.assertFalse(adapter.is_running)
+        self.assertIsNone(adapter._session)
 
     async def test_update_uses_registered_adapter_and_keeps_credentials_private(self):
         with mock.patch.object(channel.config, 'main', {}), mock.patch.dict(

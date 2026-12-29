@@ -22,7 +22,7 @@
 
 ## 协议来源与验收记录
 
-接收协议沿用 Office 接收卡 [PR #921 的回调实现](https://github.com/Lynette0117/phanthymotus-driver/blob/fc2718466b14b40ff148150b5fa00ef73ac4e022/phanthy/office/fanshi_callback.py) 中的 Base64、AES/ECB、PKCS#7 解密与群消息字段校验。发送协议沿用 [PR #634 的发送实现](https://github.com/Lynette0117/phanthymotus-driver/blob/6c4def25daa8e513abe77ec65b3d47d08abdbbf0/phanthy/office/fanshi_message_send.py) 的数值型 `toid` 数组和响应错误码判断。群 ID 在配置与 Agent Core 中按十进制字符串保留，发送时转换为 Python 整数，JSON 序列化精确保留全部数字。暂未取得平台对字符串型 `toid` 的兼容性说明，因此保持已有的数值型协议。平台内部对超出 JavaScript 安全整数范围的 ID 的解析行为仍需以实机目标群到达结果确认。
+接收协议沿用 Office 接收卡 [PR #921 的回调实现](https://github.com/Lynette0117/phanthymotus-driver/blob/fc2718466b14b40ff148150b5fa00ef73ac4e022/phanthy/office/fanshi_callback.py) 中的 Base64、AES/ECB、PKCS#7 解密与群消息字段校验。发送协议沿用 [PR #634 的发送实现](https://github.com/Lynette0117/phanthymotus-driver/blob/6c4def25daa8e513abe77ec65b3d47d08abdbbf0/phanthy/office/fanshi_message_send.py) 的数值型 `toid` 数组和响应错误码判断。群 ID 在配置与 Agent Core 中按十进制字符串保留，发送时转换为 Python 整数，JSON 序列化精确保留全部数字。暂未取得平台对字符串型 `toid` 的兼容性说明，因此保持已有的数值型协议。为防止平台解析 JSON 数值时发生精度损失，群 ID 必须在 1～9007199254740991（JavaScript 安全整数上限）范围内。新增、修改配置与渠道启动均执行此校验。消息 ID 仍以字符串保留，不受此限制。
 
 2026-12-29 优必选 U1 联调，测试人员确认群内 @ 机器人后画布收到消息，机器人文字回复回到原群。该记录证明单群文本收发链路已在实机打通。原始解密报文及平台响应未留存，最新改动后的多渠道及图片实机回归仍需验收。下例为依据上述实现及回归用例整理的脱敏协议示例，非实机抓包。
 

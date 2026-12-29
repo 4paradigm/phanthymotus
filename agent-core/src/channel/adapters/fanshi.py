@@ -28,6 +28,8 @@ MAX_IMAGE_ITEMS = 10
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 _PATH_KEY = re.compile(r'[A-Za-z0-9_-]{32,128}')
 _GROUP_ID = re.compile(r'[0-9]{1,20}')
+# Numeric webhook destinations must be exact even through IEEE 754 JSON parsers.
+_MAX_GROUP_ID = (1 << 53) - 1
 
 
 class FanshiEventError(ValueError):
@@ -48,8 +50,8 @@ def _normalize_config(channel_id: str, config: dict) -> dict:
 
     if not _ID.fullmatch(channel_id) or not isinstance(account, str) or not _ID.fullmatch(account):
         raise ValueError('范式+ 渠道 ID 和机器人账号须为 1–64 位字母、数字、点、下划线或连字符。')
-    if not _GROUP_ID.fullmatch(group) or int(group) <= 0:
-        raise ValueError('范式+ 群 ID 必须是正整数。')
+    if not _GROUP_ID.fullmatch(group) or not 1 <= int(group) <= _MAX_GROUP_ID:
+        raise ValueError(f'范式+ 群 ID 必须为 1～{_MAX_GROUP_ID} 范围内的整数。')
     if not isinstance(key, str) or not _PATH_KEY.fullmatch(key):
         raise ValueError('范式+ 回调密钥须为 32–128 位字母、数字、下划线或连字符。')
     try:
@@ -308,8 +310,8 @@ class FanshiAdapter(ChannelAdapter):
 
         sent = []
         for label, part in parts:
-            # The Office webhook sender uses a numeric toid. Python encodes the
-            # integer exactly; never pass this ID through a floating-point value.
+            # Preserve the Office numeric toid format; configuration validation
+            # keeps the destination in the interoperable safe-integer range.
             payload = {'message': {'header': {'toid': [int(msg.chat_id)]}, 'body': [part]}}
             try:
                 await self._post(session, payload)
