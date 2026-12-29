@@ -1901,6 +1901,42 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     q_head_trip[h_idx] = 0.20
     exceeded_head_trip, bad_hi, _ = plugin._engine._check_following_error(q_head_trip, q0, active_indices=frozenset({h_idx}))
     assert exceeded_head_trip is True and bad_hi == h_idx
+    assert plugin._engine._joint_following_limit(h_idx) == pytest.approx(0.18)
+
+    # 3b. sensor/skeleton accepts fleet-standard timestamp_ms as well as stamp_ms (without marking degraded)
+    class _FakeMsg:
+        def __init__(self, data: str):
+            self.data = data
+
+    plugin._on_skeleton_ros(
+        _FakeMsg(json.dumps({
+            "timestamp_ms": int(time.time() * 1000),
+            "joints": [{"name": jn, "q": 0.0} for jn in PRISMATIC_DESC["joint_names"]],
+        }))
+    )
+    assert plugin.dispatch("action_sequence", {"action": "info"})["obs_stamp_degraded"] is False
+
+    # 3c. execute preserves per-step slow speed instead of overriding it with outer sequence speed
+    slow_seq = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "speed": 0.5,
+        "steps": [
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.3}, "speed": 0.15},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.0}, "speed": 0.8},
+        ],
+    })
+    fast_seq = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "speed": 0.5,
+        "steps": [
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.3}, "speed": 0.5},
+            {"type": "movej", "part": "right_arm", "target": {"r_j1": 0.0}, "speed": 0.8},
+        ],
+    })
+    assert slow_seq["ok"] is True and fast_seq["ok"] is True
+    assert slow_seq["duration_s"] > fast_seq["duration_s"] * 1.5
 
     # 4. Restart-only collision_margin_m actually rebuilds CollisionChecker on restart with same descriptor
     cfg_m = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.05})

@@ -90,10 +90,6 @@ class MotionEngine:
         # Default part for legacy single-arm control/eef payloads
         pose_parts = [p.name for p in tree.parts.values() if p.task_kind == "pose" and p.cost_tier == 0]
         self._default_part: str = pose_parts[0] if pose_parts else (next(iter(tree.parts), ""))
-        # Decouple gaze/gimbal (look_at) revolute joints from manipulation (pose) contact-guard sensitivity
-        self._look_at_indices: frozenset[int] = frozenset(
-            idx for p in tree.parts.values() if p.task_kind == "look_at" for idx in p.act_indices
-        )
 
     def clear_stop_latch(self) -> None:
         with self._lock:
@@ -421,9 +417,8 @@ class MotionEngine:
         so joints driven independently by another card never falsely abort this card's motion.
 
         Threshold basis (aligned with ``actucore/config.yaml``):
-        - ``following_error_rad = 0.26`` (~15 deg) for manipulation/torso revolute joints, and
-          ``1.5x`` (``LOOK_AT_FOLLOWING_ERROR_SCALE``) for gaze/gimbal ``look_at`` joints so
-          tightening arm contact sensitivity does not cause false trips on slower pan/tilt servos.
+        - ``following_error_rad = 0.26`` (~15 deg) uniformly for all revolute joints (pose and
+          look_at, with look_at speed-capped at 0.5x in planner/stream).
         - ``following_error_m = 0.05`` (50 mm) for prismatic rails/grippers (checked via URDF
           ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
         Enforced strictly without silent auto-widening.

@@ -75,7 +75,7 @@ def _is_abs_topic(topic: Any) -> bool:
 
 
 def _parse_workspace_bounds(cfg: dict) -> dict[str, tuple[float | None, float | None]]:
-    """Parse workspace_bounds_m (standard dict or JSON dict string) and legacy workspace_z_min_m."""
+    """Parse workspace_bounds_m (standard dict or JSON dict string)."""
     out: dict[str, tuple[float | None, float | None]] = {
         "x": (None, None),
         "y": (None, None),
@@ -1228,6 +1228,8 @@ class SpatialActionSequencePlugin:
                     positions.append(pf)
             if names and len(names) == len(positions):
                 stamp_ms = payload.get("stamp_ms")
+                if stamp_ms is None:
+                    stamp_ms = payload.get("timestamp_ms")
                 valid_stamp: int | None = None
                 if isinstance(stamp_ms, (int, float)) and not isinstance(stamp_ms, bool) and math.isfinite(float(stamp_ms)) and float(stamp_ms) > 0:
                     valid_stamp = int(stamp_ms)

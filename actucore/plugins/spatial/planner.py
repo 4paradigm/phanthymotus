@@ -51,6 +51,7 @@ class TrajectorySegment:
     waypoints: np.ndarray  # (M, dof) sampled at control_hz
     stop_on_contact: bool = False
     label: str = ""
+    speed: float | None = None
 
 
 @dataclass
@@ -1080,6 +1081,7 @@ class TrajectoryPlanner:
                     q_obs=q_obs,
                 )
             elif isinstance(raw_step, dict):
+                step_speed = _opt_float(raw_step.get("speed"), speed, "step.speed")
                 seg_plan = self._plan_single_step(
                     q_cur,
                     raw_step,
@@ -1091,6 +1093,8 @@ class TrajectoryPlanner:
 
             for seg in seg_plan.segments:
                 if seg.waypoints.shape[0] > 0:
+                    if seg.speed is None:
+                        seg.speed = step_speed
                     segments.append(seg)
                     q_cur = seg.waypoints[-1].copy()
             total_dur += seg_plan.duration_s
@@ -1117,14 +1121,16 @@ class TrajectoryPlanner:
                         merged_knots.append(q_k.copy())
             if is_periodic and len(merged_knots) >= 2 and float(np.max(np.abs(merged_knots[-1] - merged_knots[0]))) > 1e-4:
                 merged_knots.append(merged_knots[0].copy())
+            run_speed = min((s.speed for s in run if s.speed is not None), default=speed)
             samples, dur = self._time_sync_joint_path(
                 merged_knots,
-                speed=speed,
+                speed=run_speed,
                 blend_radius_m=0.02,
                 periodic=is_periodic,
             )
+            # Re-check the subsampled/blended trajectory conservatively with _check_path_collision.
             clear = self._check_path_collision(samples, q_obs)
-            return TrajectorySegment(waypoints=samples, label="loop_periodic" if is_periodic else "blended"), dur, clear
+            return TrajectorySegment(waypoints=samples, label="loop_periodic" if is_periodic else "blended", speed=run_speed), dur, clear
 
         loop_start_seg = 0
         if int(repeat) != 1 and not ping_pong and segments:
@@ -1172,6 +1178,8 @@ class TrajectoryPlanner:
 
             for seg in segments:
                 if not seg.stop_on_contact and seg.label != "wait":
+                    if run and seg.speed is not None and run[-1].speed is not None and abs(seg.speed - run[-1].speed) > 1e-3:
+                        _flush_run()
                     run.append(seg)
                 else:
                     _flush_run()

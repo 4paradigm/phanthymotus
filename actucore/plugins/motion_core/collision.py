@@ -103,7 +103,6 @@ class CollisionChecker:
         tree: KinematicTree,
         *,
         margin_m: float = 0.02,
-        workspace_z_min_m: float | None = None,
         workspace_bounds_m: dict[str, tuple[float | None, float | None]] | None = None,
         descriptor_floor_z_m: float | None = None,
         enabled: bool = True,
@@ -115,8 +114,6 @@ class CollisionChecker:
         x_lo, x_hi = raw_wb.get("x", (None, None))
         y_lo, y_hi = raw_wb.get("y", (None, None))
         z_lo, z_hi = raw_wb.get("z", (None, None))
-        if z_lo is None and workspace_z_min_m is not None:
-            z_lo = float(workspace_z_min_m)
         self.workspace_z_min_m = float(z_lo) if z_lo is not None else None
         # Explicit-only floor Z: never inferred heuristically from root names or disabled on penetration.
         eff_z_lo = self.workspace_z_min_m if self.workspace_z_min_m is not None else self.descriptor_floor_z_m
