@@ -1522,7 +1522,17 @@ def completion_is_silent(action_id: str) -> bool:
     必须在 mark_action_complete **之前**问：一个并发的 barrier 随时可能把这一项
     回收掉，回收之后就查不到了，于是回执会按「不静默」处理并唤醒一个 turn。
     """
-    return bool(_pending_silent.get(action_id))
+    return bool(_pending_silent.get(action_id)) or action_id in _silenced_actions
+
+
+# 系统自己发起、没有登记成 pending 的动作（见 hooks.fire 的 silent_completion）。
+# 有界：回执可能永远不来。
+_silenced_actions: collections.deque = collections.deque(maxlen=64)
+
+
+def silence_completion(action_id: str) -> None:
+    """这个动作完成时不要唤醒 LLM，也不为它建立 pending —— 没有人在等它。"""
+    _silenced_actions.append(action_id)
 
 
 def has_blocking_pendings() -> bool:

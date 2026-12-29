@@ -856,6 +856,15 @@ System Event (ASR arrives / LLM starts / error)
 | `on_thinking` | LLM inference starts | LED rainbow breathe |
 | `on_error` | LLM failure | LED red flash 5s |
 | `on_interrupt_all` | User barge-in | Stop TTS + motion |
+| `on_card_fault` | A running card stays faulty and could not be restarted (`text`) | Post to a group chat |
+| `on_card_recovered` | A card reported by `on_card_fault` works again (`text`) | Post to a group chat |
+
+While the project runs, Agent Core asks every started card for `info` every 20 s.
+A card that reports `state: "error"`, or whose server stops answering, three times
+in a row is stopped and started again with its original arguments; if it is still
+faulty a minute later, `on_card_fault` fires once. Actuators, and processors that
+drive another card, are never restarted automatically — they go straight to
+`on_card_fault`. See `agent-core/src/card_health.py`.
 
 ### API
 

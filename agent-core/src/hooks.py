@@ -165,7 +165,7 @@ def get_status() -> dict:
 # ── Executor ─────────────────────────────────────────────────────────────────
 
 async def fire(hook_id: str, extra_params: dict | None = None, exclude_mcp_id: str | None = None,
-               barrier_aware: bool = False) -> list[dict]:
+               barrier_aware: bool = False, silent_completion: bool = False) -> list[dict]:
     """Fire a hook: execute all bound tool calls, bypassing the LLM.
 
     Args:
@@ -181,6 +181,9 @@ async def fire(hook_id: str, extra_params: dict | None = None, exclude_mcp_id: s
             Use this for hooks that narrate/inform rather than interrupt
             (on_notify) — otherwise they either talk over something already
             playing, or get talked over by the very next tool call themselves.
+        silent_completion: True when nobody in the conversation asked for this,
+            so an async binding finishing is not news: its action_complete must
+            not wake an LLM turn.
 
     Returns:
         List of results from each binding execution.
@@ -212,6 +215,8 @@ async def fire(hook_id: str, extra_params: dict | None = None, exclude_mcp_id: s
         else:
             results.append({'hook': hook_id, 'mcp_id': binding.mcp_id,
                            'tool': binding.tool, 'result': outcome})
+            if silent_completion and isinstance(outcome, dict) and outcome.get('action_id'):
+                mcp_client.silence_completion(outcome['action_id'])
 
     if bindings:
         print(f'[hooks] fired {hook_id}: {len(bindings)} binding(s)')
