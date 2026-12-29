@@ -237,11 +237,12 @@ def tool_config_key(mcp_id: str, tool_name: str, instance_id: str = '') -> str:
 
 
 class CanvasLayout(BaseModel):
-    cards:           list  = []
-    connections:     list  = []
-    execConnections: list  = []
-    transform:       dict  = {}
-    session_id:      Optional[str] = None
+    cards:              list  = []
+    connections:        list  = []
+    execConnections:    list  = []
+    payableConnections: list  = []
+    transform:          dict  = {}
+    session_id:         Optional[str] = None
 
 
 # ── Editor Lock Endpoints ────────────────────────────────────────────────────

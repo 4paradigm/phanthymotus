@@ -1,0 +1,637 @@
+"""Comprehensive unit & integration tests for PhanthyMotus payment & commerce engine.
+
+Covers all Phase 1 security, FSM, pricing, refund, race-condition, and external OMS requirements.
+Run:
+  cd agent-core && python -m unittest tests/test_payment_commerce.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
+
+_TMP_ROOT = pathlib.Path(tempfile.mkdtemp(prefix='pm_pay_test_'))
+os.environ['DB_PATH'] = str(_TMP_ROOT / 'data.db')
+os.environ['COMMERCE_DB_PATH'] = str(_TMP_ROOT / 'orders.db')
+os.environ['PAYMENT_CREDENTIALS_DIR'] = str(_TMP_ROOT / 'secrets')
+os.environ['COMMERCE_DATA_DIR'] = str(_TMP_ROOT / 'commerce_data')
+os.environ['ALLOW_MOCK_PAYMENT'] = '1'
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import auth
+import config
+import mcp_client
+from api import payment as payment_api
+from commerce.dispatcher import FulfillmentDispatcher
+from commerce.fsm import OrderEngine, OrderError
+from commerce.gate import is_action_payment_blocked, parse_payable_spec
+from commerce.grant import GrantIssuer, compute_quote_hash
+from commerce.pricing import PricingError, PricingService
+from commerce.reconciler import OrderReconciler
+from commerce.refund import RefundEngine, RefundError
+from commerce.store import CommerceStore
+from payment import credentials
+from payment.adapter import ProviderConfigError
+from payment.adapters.mock import MockPaymentAdapter
+from payment.manager import PaymentManager
+
+
+def _make_fake_coffee_driver():
+    """In-memory mock of an x-payable coffee_maker driver."""
+    state = {
+        'quote_calls': 0,
+        'make_calls': [],
+        'fulfill_statuses': {},
+        'next_make_response': None,
+        'raise_on_make': None,
+    }
+
+    async def caller(mcp_id: str, tool_name: str, args: dict) -> dict:
+        act = args.get('action')
+        if act == 'catalog':
+            return {
+                'ok': True,
+                'currency': 'CNY',
+                'machine_ref': 'armcafe:eq:12',
+                'items': [
+                    {'sku_id': '101', 'name': '冰美式', 'available': True, 'ref_price_fen': 1800},
+                    {'sku_id': '102', 'name': '热拿铁', 'available': True, 'ref_price_fen': 2000},
+                ],
+            }
+        if act == 'quote':
+            state['quote_calls'] += 1
+            params = args.get('params') or {}
+            raw_items = params.get('items')
+            if not raw_items:
+                gname = params.get('goods_name') or '冰美式'
+                cnt = int(params.get('count') or 1)
+                sku = '102' if '拿铁' in str(gname) else '101'
+                raw_items = [{'goodsName': gname, 'makeConfigId': int(sku), 'count': cnt}]
+            quoted = []
+            canonical_items = []
+            idx = 0
+            for it in raw_items:
+                gname = it.get('goodsName') or it.get('goods_name') or ('热拿铁' if str(it.get('makeConfigId')) == '102' else '冰美式')
+                sku = str(it.get('makeConfigId') or ('102' if '拿铁' in str(gname) else '101'))
+                for _ in range(int(it.get('count') or 1)):
+                    ik = f'item_{idx}'
+                    idx += 1
+                    quoted.append({'item_key': ik, 'sku_id': sku, 'name': gname, 'qty': 1, 'spec': {'makeConfigId': int(sku)}})
+                    canonical_items.append({'item_key': ik, 'makeConfigId': int(sku), 'goodsName': gname, 'count': 1})
+            return {
+                'ok': True,
+                'machine_ref': 'armcafe:eq:12',
+                'currency': 'CNY',
+                'expires_in_s': 180,
+                'items': quoted,
+                'canonical_request': {'action': 'make_batch', 'items': canonical_items},
+            }
+        if act == 'fulfill_status':
+            oid = args.get('order_id', '')
+            return state['fulfill_statuses'].get(oid, {'ok': True, 'order_id': oid, 'status': 'not_found', 'item_outcomes': []})
+        if act in ('make', 'make_latte_art', 'make_batch'):
+            state['make_calls'].append(dict(args))
+            if state['raise_on_make'] is not None:
+                raise state['raise_on_make']
+            if state['next_make_response'] is not None:
+                resp = state['next_make_response']
+                state['next_make_response'] = None
+                return resp
+            grant = args.get('_payment_grant') or {}
+            oid = grant.get('order_id', 'unknown')
+            action_id = f'coffee_make_{oid[-8:]}'
+            return {'state': 'running', 'action_id': action_id, 'order_id': oid}
+        return {'error': f'unexpected action: {act}'}
+
+    return caller, state
+
+
+class TestPaymentCommerceEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = pathlib.Path(tempfile.mkdtemp(prefix='pm_pay_case_'))
+        os.environ['PAYMENT_CREDENTIALS_DIR'] = str(self.tmpdir / 'secrets')
+        os.environ['ALLOW_MOCK_PAYMENT'] = '1'
+        MockPaymentAdapter.reset_state()
+
+        self.store = CommerceStore(self.tmpdir / 'orders.db')
+        self.providers = PaymentManager(self.store)
+        self.pricing = PricingService(self.store)
+        self.issuer = GrantIssuer(self.tmpdir / 'commerce_data')
+        self.driver_caller, self.driver_state = _make_fake_coffee_driver()
+        self.refunds = RefundEngine(store=self.store, providers=self.providers, driver_caller=self.driver_caller)
+        self.dispatcher = FulfillmentDispatcher(
+            store=self.store, providers=self.providers, issuer=self.issuer,
+            refunds=self.refunds, driver_caller=self.driver_caller,
+        )
+        self.engine = OrderEngine(
+            store=self.store, providers=self.providers, pricing=self.pricing,
+            dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=self.driver_caller,
+        )
+        self.reconciler = OrderReconciler(
+            store=self.store, providers=self.providers, engine=self.engine,
+            dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=self.driver_caller,
+        )
+
+        # Seed default Mock provider + Core pricebook
+        self.providers.add_provider(
+            provider_id='mock_main',
+            provider_type='mock',
+            display_name='Mock 收银台',
+            merchant_display_name='Phanthy 智能咖啡吧',
+            config={'simulate_mode': 'manual'},
+            is_default=True,
+        )
+        self.pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+                               unit_price_fen=1800, display_name='冰美式')
+        self.pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='102',
+                               unit_price_fen=2000, display_name='热拿铁')
+
+    def tearDown(self):
+        self.store.close()
+
+    # ── 1. Provider Security & Credential Isolation ──────────────────────────
+
+    def test_mock_provider_blocked_without_env_flag(self):
+        os.environ['ALLOW_MOCK_PAYMENT'] = '0'
+        try:
+            with self.assertRaises(ProviderConfigError):
+                self.providers.add_provider(
+                    provider_id='mock_forbidden',
+                    provider_type='mock',
+                    display_name='Mock',
+                    merchant_display_name='Test',
+                )
+            self.assertNotIn('mock', self.providers.list_schemas())
+        finally:
+            os.environ['ALLOW_MOCK_PAYMENT'] = '1'
+
+    def test_provider_secrets_isolated_0600_and_write_only(self):
+        item = self.providers.add_provider(
+            provider_id='cloud_prod',
+            provider_type='cloud_cashier',
+            display_name='门店云收银',
+            merchant_display_name='Phanthy 展厅咖啡吧',
+            config={'base_url': 'https://cashier.example.com', 'store_id': 's01'},
+            secrets={'api_key': 'super_secret_api_key', 'server_verify_key': 'verify_hmac_secret'},
+        )
+        # Never returned in API representation
+        serialized = json.dumps(item, ensure_ascii=False)
+        self.assertNotIn('super_secret_api_key', serialized)
+        self.assertNotIn('verify_hmac_secret', serialized)
+        self.assertEqual(item['secret_configured'], {'api_key': True, 'server_verify_key': True})
+
+        # Stored in isolated 0600 file
+        secret_file = pathlib.Path(os.environ['PAYMENT_CREDENTIALS_DIR']) / 'cloud_prod.json'
+        self.assertTrue(secret_file.exists())
+        mode = stat.S_IMODE(secret_file.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
+        # Updating non-secret field with empty secrets preserves existing secrets
+        self.providers.update_provider('cloud_prod', display_name='门店云收银V2', secrets={'api_key': ''})
+        loaded = credentials.load_secrets('cloud_prod')
+        self.assertEqual(loaded['api_key'], 'super_secret_api_key')
+
+        # Plaintext HTTP URL rejected
+        with self.assertRaises(ProviderConfigError):
+            self.providers.add_provider(
+                provider_id='cloud_bad_http',
+                provider_type='cloud_cashier',
+                display_name='Bad HTTP',
+                merchant_display_name='Bad',
+                config={'base_url': 'http://cashier.example.com', 'store_id': 's01'},
+                secrets={'api_key': 'k1', 'server_verify_key': 'k2'},
+            )
+
+    def test_delete_provider_blocked_when_active_orders_exist(self):
+        asyncio.run(self.engine.create_order(
+            cashier_card_id='cashier_1', provider_id='mock_main',
+            mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+            params={'goods_name': '冰美式', 'count': 1},
+        ))
+        with self.assertRaises(RuntimeError):
+            self.providers.delete_provider('mock_main')
+
+    # ── 2. Unified Core Pricing & Fail-Closed Guards ─────────────────────────
+
+    def test_unpriced_sku_fails_closed_and_large_drop_requires_confirm(self):
+        # Catalog sync adds SKU 103 with unit_price_fen=None (must NOT overwrite 101!)
+        self.pricing.sync_catalog_items(
+            mcp_id='armcafe', tool_name='coffee_maker',
+            catalog_items=[
+                {'sku_id': '101', 'name': '冰美式', 'available': True, 'ref_price_fen': 9900},
+                {'sku_id': '103', 'name': '新品燕麦拿铁', 'available': True, 'ref_price_fen': 2200},
+            ],
+        )
+        # Operator price on 101 untouched
+        self.assertEqual(self.store.get_price_entry('armcafe', 'coffee_maker', '101')['unit_price_fen'], 1800)
+        # Unpriced 103 fails closed
+        with self.assertRaises(PricingError) as ctx:
+            self.pricing.price_quoted_items(
+                mcp_id='armcafe', tool_name='coffee_maker',
+                quoted_items=[{'item_key': 'item_0', 'sku_id': '103', 'name': '新品燕麦拿铁', 'qty': 1}],
+            )
+        self.assertEqual(ctx.exception.code, 'unpriced_sku')
+
+        # >50% price drop blocked without confirm_large_drop=True
+        with self.assertRaises(PricingError) as drop_ctx:
+            self.pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', unit_price_fen=500)
+        self.assertEqual(drop_ctx.exception.code, 'confirm_large_drop_required')
+        updated = self.pricing.set_price(
+            mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', unit_price_fen=500, confirm_large_drop=True,
+        )
+        self.assertEqual(updated['unit_price_fen'], 500)
+
+        # Menu overlay returns Core authoritative price (¥5.00), not cloud's ¥18.00
+        overlaid = self.pricing.overlay_menu_prices(
+            'armcafe', 'coffee_maker',
+            {'menu': [{'makeConfigId': 101, 'goodsName': '冰美式', 'price': 18.0}]},
+        )
+        self.assertEqual(overlaid['menu'][0]['price'], 5.0)
+        self.assertEqual(overlaid['menu'][0]['price_fen'], 500)
+
+    # ── 3. Cross-Turn Voice Two-Step Confirmation & Close-Before-Reissue ─────
+
+    def test_cross_turn_cancel_and_modify_reissue(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make_batch',
+                params={'items': [
+                    {'goodsName': '冰美式', 'makeConfigId': 101, 'count': 1},
+                    {'goodsName': '热拿铁', 'makeConfigId': 102, 'count': 1},
+                ]},
+            )
+            self.assertEqual(created['total_fen'], 3800)
+            oid = created['order_id']
+
+            # Step 1: Request modify (partial cancel: keep only 冰美式) in turn_1
+            prop = await self.engine.request_modify(
+                order_id=oid,
+                new_params={'items': [{'goodsName': '冰美式', 'makeConfigId': 101, 'count': 1}]},
+                current_turn_id='turn_1',
+            )
+            self.assertEqual(prop['status'], 'PENDING_CHANGE_CONFIRM')
+            self.assertEqual(prop['new_total_fen'], 1800)
+            token = prop['confirm_token']
+
+            # Security check: LLM trying to self-confirm in SAME turn_1 MUST fail!
+            with self.assertRaises(OrderError) as same_turn_err:
+                await self.engine.confirm_change(order_id=oid, confirm_token=token, current_turn_id='turn_1')
+            self.assertEqual(same_turn_err.exception.code, 'same_turn_confirm_forbidden')
+
+            # Abort restores AWAITING_PAYMENT
+            aborted = await self.engine.abort_change(order_id=oid, confirm_token=token, current_turn_id='turn_2')
+            self.assertEqual(aborted['status'], 'AWAITING_PAYMENT')
+
+            # Re-propose in turn_3, confirm in turn_4 -> closes old order & creates replacement order!
+            prop2 = await self.engine.request_modify(
+                order_id=oid,
+                new_params={'items': [{'goodsName': '冰美式', 'makeConfigId': 101, 'count': 1}]},
+                current_turn_id='turn_3',
+            )
+            reissued = await self.engine.confirm_change(
+                order_id=oid, confirm_token=prop2['confirm_token'], current_turn_id='turn_4',
+            )
+            self.assertTrue(reissued['ok'])
+            self.assertEqual(reissued['replaced_order_id'], oid)
+            self.assertEqual(reissued['total_fen'], 1800)
+            self.assertNotEqual(reissued['order_id'], oid)
+
+            old_ord = self.store.get_order(oid)
+            self.assertEqual(old_ord['status'], 'CANCELLED')
+            new_ord = self.store.get_order(reissued['order_id'])
+            self.assertEqual(new_ord['parent_order_id'], oid)
+            self.assertEqual(new_ord['status'], 'AWAITING_PAYMENT')
+
+        asyncio.run(run())
+
+    # ── 4. Close-Before-Reissue Race -> Late Payment Auto-Refund ─────────────
+
+    def test_close_race_already_paid_triggers_safe_auto_refund(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            ord_obj = self.store.get_order(oid)
+            out_trade_no = ord_obj['active_attempt']['out_trade_no']
+
+            prop = await self.engine.request_cancel(order_id=oid, reason='不想喝了', current_turn_id='turn_a')
+
+            # Race! Customer scans and pays old QR right before close_order lands at gateway
+            MockPaymentAdapter.simulate_pay('mock_main', out_trade_no)
+
+            res = await self.engine.confirm_change(
+                order_id=oid, confirm_token=prop['confirm_token'], current_turn_id='turn_b',
+            )
+            self.assertTrue(res.get('late_paid'))
+            self.assertEqual(res['status'], 'REFUNDED')
+            final_ord = self.store.get_order(oid)
+            self.assertEqual(final_ord['paid_fen'], 1800)
+            self.assertEqual(final_ord['refunded_fen'], 1800)
+            # Zero cups were ever brewed for the cancelled order!
+            self.assertEqual(len(self.driver_state['make_calls']), 0)
+
+        asyncio.run(run())
+
+    # ── 5. Query-as-Truth Amount Mismatch + Snapshot-at-Quote ────────────────
+
+    def test_query_amount_mismatch_rejected_and_price_change_does_not_break_inflight(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            out_trade_no = self.store.get_order(oid)['active_attempt']['out_trade_no']
+
+            # Admin changes price while customer is scanning (Snapshot-at-Quote must keep 1800 valid!)
+            self.pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', unit_price_fen=2200)
+
+            # Tampered / short payment (100 fen instead of 1800) MUST be rejected!
+            MockPaymentAdapter.simulate_pay('mock_main', out_trade_no, paid_fen=100)
+            with self.assertRaises(OrderError) as mismatch:
+                await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=out_trade_no, auto_dispatch=False)
+            self.assertEqual(mismatch.exception.code, 'amount_mismatch')
+
+            # Exact original snapshot amount (1800 fen) succeeds even though live price is now 2200!
+            MockPaymentAdapter.simulate_pay('mock_main', out_trade_no, paid_fen=1800)
+            paid = await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=out_trade_no, auto_dispatch=False)
+            self.assertTrue(paid['paid'])
+            self.assertEqual(self.store.get_order(oid)['status'], 'PAID_QUEUED')
+
+        asyncio.run(run())
+
+    # ── 6. 2-Cup Partial Failure -> Secondary Check -> Exact Partial Refund ──
+
+    def test_two_cup_partial_failure_exact_partial_refund_and_fulfilled_lock(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make_batch',
+                params={'items': [
+                    {'goodsName': '冰美式', 'makeConfigId': 101, 'count': 1},
+                    {'goodsName': '热拿铁', 'makeConfigId': 102, 'count': 1},
+                ]},
+            )
+            oid = created['order_id']
+            out_trade_no = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', out_trade_no)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=out_trade_no, auto_dispatch=False)
+
+            disp = await self.dispatcher.dispatch_order(oid)
+            self.assertTrue(disp['ok'])
+            action_id = disp['action_id']
+            ord_obj = self.store.get_order(oid)
+            self.assertEqual(ord_obj['status'], 'FULFILLING')
+            self.assertEqual(len(self.driver_state['make_calls']), 1)
+            self.assertIn('_payment_grant', self.driver_state['make_calls'][0])
+
+            # Driver reports item_0 (¥18) succeeded and item_1 (¥20) failed;
+            # fulfill_status secondary check confirms the exact same outcome!
+            outcomes = [
+                {'item_key': 'item_0', 'vendor_ref': 'otd_1', 'status': 'succeeded'},
+                {'item_key': 'item_1', 'vendor_ref': 'otd_2', 'status': 'failed', 'reason': 'milk empty'},
+            ]
+            self.driver_state['fulfill_statuses'][oid] = {
+                'ok': True, 'order_id': oid, 'status': 'partial_failed', 'item_outcomes': outcomes,
+            }
+            handled = await self.dispatcher.on_acp_complete(action_id, 'error', {
+                'order_id': oid,
+                'fulfill_nonce': ord_obj['fulfill_nonce'],
+                'item_outcomes': outcomes,
+            })
+            self.assertTrue(handled)
+
+            final_ord = self.store.get_order(oid)
+            self.assertEqual(final_ord['status'], 'PARTIAL_REFUNDED')
+            self.assertEqual(final_ord['paid_fen'], 3800)
+            self.assertEqual(final_ord['refunded_fen'], 2000)
+
+            # Now test a fully FULFILLED order is permanently locked against AUTO refund
+            created2 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid2 = created2['order_id']
+            otn2 = self.store.get_order(oid2)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn2)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn2, auto_dispatch=False)
+            disp2 = await self.dispatcher.dispatch_order(oid2)
+            ord2 = self.store.get_order(oid2)
+            await self.dispatcher.on_acp_complete(disp2['action_id'], 'completed', {
+                'order_id': oid2,
+                'fulfill_nonce': ord2['fulfill_nonce'],
+                'item_outcomes': [{'item_key': 'item_0', 'vendor_ref': 'otd_9', 'status': 'succeeded'}],
+            })
+            self.assertEqual(self.store.get_order(oid2)['status'], 'FULFILLED')
+
+            with self.assertRaises(RefundError) as lock_err:
+                await self.refunds.auto_refund(oid2, reason_code='DRIVER_CONFIRMED_ITEM_FAIL', reason_detail='spoof')
+            self.assertEqual(lock_err.exception.code, 'fulfilled_locked')
+
+            # Operator manual refund IS allowed with mandatory reason
+            man = await self.refunds.manual_refund(oid2, reason='顾客反馈口感不佳，店长同意售后退全款')
+            self.assertTrue(man['ok'])
+            self.assertEqual(self.store.get_order(oid2)['status'], 'REFUNDED')
+
+        asyncio.run(run())
+
+    # ── 7. Circuit Breaker Trips -> Pauses New Orders ────────────────────────
+
+    def test_circuit_breaker_trips_and_pauses_new_orders(self):
+        async def run():
+            # Configure tight single-refund limit (¥10.00 = 1000 fen)
+            self.providers.update_provider(
+                'mock_main',
+                risk_limits={'max_single_auto_refund_fen': 1000},
+            )
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},  # ¥18.00 > ¥10.00 limit
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+
+            # Machine offline pre-dispatch -> triggers auto_refund -> exceeds single limit -> trips breaker!
+            self.driver_state['next_make_response'] = {'error': 'device armcafe offline'}
+            await self.dispatcher.dispatch_order(oid)
+
+            ord_after = self.store.get_order(oid)
+            self.assertEqual(ord_after['status'], 'REFUND_MANUAL')
+            self.assertEqual(ord_after['refunded_fen'], 0)
+            breaker = self.store.get_circuit_breaker('armcafe', 'coffee_maker')
+            self.assertTrue(breaker['paused'])
+
+            # New orders MUST be blocked while breaker is tripped!
+            with self.assertRaises(OrderError) as paused_err:
+                await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='mock_main',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+            self.assertEqual(paused_err.exception.code, 'circuit_breaker_paused')
+
+        asyncio.run(run())
+
+    # ── 8. Ambiguous Dispatch -> Reconcile (Never Blind-Refund) ──────────────
+
+    def test_ambiguous_dispatch_reconciles_safely(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+
+            # Simulate read timeout after RPC sent -> must enter NEEDS_RECONCILIATION, NOT blind refund!
+            self.driver_state['raise_on_make'] = TimeoutError('read timed out')
+            disp = await self.dispatcher.dispatch_order(oid)
+            self.driver_state['raise_on_make'] = None
+            self.assertTrue(disp.get('needs_reconciliation'))
+            self.assertEqual(self.store.get_order(oid)['status'], 'NEEDS_RECONCILIATION')
+            self.assertEqual(self.store.get_order(oid)['refunded_fen'], 0)
+
+            # Reconciler asks driver fulfill_status -> driver confirms not_found -> safe auto-refund!
+            self.driver_state['fulfill_statuses'][oid] = {'ok': True, 'order_id': oid, 'status': 'not_found', 'item_outcomes': []}
+            rec = await self.reconciler.reconcile_order(oid)
+            self.assertEqual(rec['resolved'], 'not_found_refunded')
+            self.assertEqual(self.store.get_order(oid)['status'], 'REFUNDED')
+            self.assertEqual(self.store.get_order(oid)['refunded_fen'], 1800)
+
+        asyncio.run(run())
+
+    # ── 9. External OMS Inbound Paid Order + SKU Mapping ─────────────────────
+
+    def test_external_oms_inbound_paid_order_dedup_and_queue(self):
+        async def run():
+            self.providers.add_provider(
+                provider_id='oms_store1',
+                provider_type='external_oms',
+                display_name='门店小程序 OMS',
+                merchant_display_name='Phanthy 咖啡',
+                config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                        'refund_policy': 'auto_refund_via_oms'},
+                secrets={'api_key': 'oms_out_key', 'inbound_verify_key': 'oms_in_secret'},
+            )
+            self.store.upsert_sku_mapping(
+                provider_id='oms_store1', external_sku='MP_LATTE_HOT',
+                mcp_id='armcafe', tool_name='coffee_maker', sku_id='102', display_name='小程序热拿铁',
+            )
+            payload = {
+                'external_order_id': 'MP202612300001',
+                'currency': 'CNY',
+                'paid_fen': 1990,
+                'pickup_code': 'W01',
+                'items': [{'external_sku': 'MP_LATTE_HOT', 'qty': 1, 'unit_price_fen': 2000}],
+            }
+            res1 = await self.engine.ingest_external_order(provider_id='oms_store1', payload=payload, auto_dispatch=False)
+            self.assertTrue(res1['ok'])
+            self.assertEqual(res1['order']['status'], 'PAID_QUEUED')
+            self.assertEqual(res1['order']['paid_fen'], 1990)
+
+            # Duplicate webhook delivery with same external_order_id is idempotent!
+            res2 = await self.engine.ingest_external_order(provider_id='oms_store1', payload=payload, auto_dispatch=False)
+            self.assertTrue(res2.get('idempotent_replay'))
+            self.assertEqual(res2['order']['id'], res1['order']['id'])
+
+        asyncio.run(run())
+
+    # ── 10. Core Gate & LLM Schema Cutting + API Auth Enforcement ────────────
+
+    def test_core_gate_cuts_paid_actions_from_llm_and_blocks_bypass(self):
+        payable_spec = parse_payable_spec({
+            'x-payable': {
+                'protocol': 'motus.payable/1',
+                'actions': ['make', 'make_latte_art', 'make_batch'],
+                'catalog_action': 'catalog',
+                'quote_action': 'quote',
+                'fulfill_status_action': 'fulfill_status',
+                'require_grant': True,
+            }
+        })
+        self.assertIsNotNone(payable_spec)
+        meta = {'type': 'actuator', 'payable': payable_spec, 'mcp_id': 'armcafe', 'tool_name': 'coffee_maker'}
+
+        # Split paid subtools hidden from LLM
+        self.assertIsNone(mcp_client.present_to_llm(
+            {'name': 'mcp__armcafe__coffee_maker__make', 'parameters': {'type': 'object', 'properties': {}}},
+            meta, split_action='make',
+        ))
+        self.assertIsNone(mcp_client.present_to_llm(
+            {'name': 'mcp__armcafe__coffee_maker__quote', 'parameters': {'type': 'object', 'properties': {}}},
+            meta, split_action='quote',
+        ))
+        # Read-only menu subtool remains visible!
+        menu_presented = mcp_client.present_to_llm(
+            {'name': 'mcp__armcafe__coffee_maker__menu', 'parameters': {'type': 'object', 'properties': {}}},
+            meta, split_action='menu',
+        )
+        self.assertIsNotNone(menu_presented)
+
+        # Direct call without grant is blocked; with grant is allowed
+        blocked, msg = is_action_payment_blocked('armcafe', 'coffee_maker', 'make', payable_spec, has_grant=False)
+        self.assertTrue(blocked)
+        self.assertIn('收费动作', msg)
+        blocked_with_grant, _ = is_action_payment_blocked('armcafe', 'coffee_maker', 'make', payable_spec, has_grant=True)
+        self.assertFalse(blocked_with_grant)
+
+    def test_payment_rest_api_enforces_access_token_fail_closed(self):
+        app = FastAPI()
+        app.include_router(payment_api.router)
+        client = TestClient(app)
+
+        old_token = auth._token
+        old_enabled = auth._auth_enabled
+        try:
+            # No ACCESS_TOKEN -> write endpoints MUST fail closed with 403!
+            auth._token = ''
+            auth._auth_enabled = False
+            resp = client.post('/payment/providers', json={
+                'id': 'p1', 'provider_type': 'mock', 'display_name': 'M', 'merchant_display_name': 'M',
+            })
+            self.assertEqual(resp.status_code, 403)
+
+            # With ACCESS_TOKEN -> wrong token gets 401, right token succeeds
+            auth._token = 'secret_dash_token'
+            auth._auth_enabled = True
+            resp_bad = client.post(
+                '/payment/providers',
+                headers={'Authorization': 'Bearer wrong'},
+                json={'id': 'p1', 'provider_type': 'mock', 'display_name': 'M', 'merchant_display_name': 'M'},
+            )
+            self.assertEqual(resp_bad.status_code, 401)
+            resp_schemas = client.get('/payment/providers/schemas')
+            self.assertEqual(resp_schemas.status_code, 200)
+            self.assertIn('cloud_cashier', resp_schemas.json()['schemas'])
+        finally:
+            auth._token = old_token
+            auth._auth_enabled = old_enabled
+
+
+if __name__ == '__main__':
+    unittest.main()

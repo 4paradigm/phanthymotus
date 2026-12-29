@@ -684,13 +684,18 @@ async def _do_ping(mcp_id: str) -> dict:
     # validated against the old one until agent-core restarted. The churn this
     # repo just removed had been accidentally serving as that refresh.
     input_schemas = {}
+    from commerce.gate import parse_payable_spec
+    payable_tools_to_sync: list[tuple[str, str]] = []
     for tool in caps['tools']:
         tool_schemas = mcp_client._to_openai_schema(mcp_id, tool)
+        raw_input_schema = tool.get('inputSchema') or {}
+        payable_spec = parse_payable_spec(raw_input_schema)
+        if payable_spec and tool.get('name'):
+            payable_tools_to_sync.append((tool['name'], payable_spec.get('catalog_action', 'catalog')))
 
         if len(tool_schemas) == 1:
             schema = tool_schemas[0]
             schemas[schema['name']] = schema
-            raw_input_schema = tool.get('inputSchema') or {}
             input_schemas[schema['name']] = raw_input_schema
             action_enum = raw_input_schema.get('properties', {}).get('action', {}).get('enum')
             tool_meta_map[schema['name']] = {
@@ -699,6 +704,9 @@ async def _do_ping(mcp_id: str) -> dict:
                 'has_config_schema': bool(tool.get('configSchema')),
                 'completion': raw_input_schema.get('x-completion'),
                 'resource': mcp_client.parse_resources(raw_input_schema.get('x-resource')),
+                'payable': payable_spec,
+                'mcp_id': mcp_id,
+                'tool_name': tool.get('name', ''),
             }
         else:
             group = []
@@ -712,9 +720,11 @@ async def _do_ping(mcp_id: str) -> dict:
                     'type': tool.get('type'),
                     'action_enum': None,
                     'has_config_schema': bool(tool.get('configSchema')),
-                    'completion': (tool.get('inputSchema') or {}).get('x-completion'),
-                    'resource': mcp_client.parse_resources(
-                        (tool.get('inputSchema') or {}).get('x-resource')),
+                    'completion': raw_input_schema.get('x-completion'),
+                    'resource': mcp_client.parse_resources(raw_input_schema.get('x-resource')),
+                    'payable': payable_spec,
+                    'mcp_id': mcp_id,
+                    'tool_name': tool.get('name', ''),
                 }
                 action_name = schema['name'].split('__')[-1]
                 split_map[schema['name']] = {
@@ -770,6 +780,10 @@ async def _do_ping(mcp_id: str) -> dict:
     # Auto-restore saved configs when device comes online (first ping or after offline)
     if not was_online:
         asyncio.create_task(_restore_saved_configs(mcp_id, url, caps['tools']))
+        if payable_tools_to_sync:
+            from commerce.pricing import pricing_service
+            for _pt_name, _pt_cat in payable_tools_to_sync:
+                asyncio.create_task(pricing_service.sync_catalog_for_tool(mcp_id, _pt_name, _pt_cat))
 
     # Do a full connect the first time we see this device.
     #
@@ -1039,6 +1053,213 @@ async def _handle_agentcore_call(req: MCPCallRequest):
     return {'code': 200, 'data': None}
 
 
+async def _handle_payment_cashier_call(req: MCPCallRequest):
+    """Handle lifecycle and LLM order actions for the internal `payment_cashier` card."""
+    from commerce.fsm import OrderError, order_engine
+    from commerce.gate import (
+        cashier_bindings_from_layout,
+        cashier_card_config,
+        current_origin_channel_var,
+        current_turn_id_var,
+        find_payable_target_for_cashier,
+    )
+    from payment.manager import payment_manager
+
+    action = str(req.arguments.get('action') or 'info').strip()
+    instance_id = str(req.arguments.get('instance_id') or '').strip()
+    card_cfg = cashier_card_config(instance_id)
+    provider_id = card_cfg['payment_provider_id']
+
+    if action == 'config':
+        return {'code': 200, 'data': 'config saved'}
+
+    if action == 'stop':
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    if action == 'info':
+        bindings = cashier_bindings_from_layout()
+        targets = bindings['cashier_to_targets'].get(instance_id, [])
+        provider = await asyncio.to_thread(payment_manager.get_provider, provider_id) if provider_id else None
+        return {'code': 200, 'data': {
+            'state': 'running' if (provider and provider.get('enabled')) else 'idle',
+            'provider_id': provider_id,
+            'provider_name': (provider or {}).get('display_name', ''),
+            'is_mock': bool((provider or {}).get('is_mock')),
+            'wired_targets': [f'{t["mcp_id"]}/{t["tool_name"]}' for t in targets],
+            'order_timeout_s': card_cfg['order_timeout_s'],
+            'confirm_timeout_s': card_cfg['confirm_timeout_s'],
+            'max_queued_paid_orders': card_cfg['max_queued_paid_orders'],
+            'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
+        }}
+
+    if action == 'start':
+        if not provider_id:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': 'payment_cashier 尚未绑定支付通道：请点卡片右上角 ⚙ 选择支付通道（需先在 设置 → 支付管理 中添加）。',
+            }}
+        provider = await asyncio.to_thread(payment_manager.get_provider, provider_id)
+        if not provider:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'支付通道 "{provider_id}" 不存在，请重新选择。',
+            }}
+        if not provider.get('enabled'):
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'支付通道 "{provider["display_name"]}" 已停用，请先在 设置 → 支付管理 中启用。',
+            }}
+        return {'code': 200, 'data': {
+            'state': 'running',
+            'provider_id': provider_id,
+            'provider_name': provider['display_name'],
+            'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
+        }}
+
+    # ── Safe LLM order actions ───────────────────────────────────────────────
+    turn_id = current_turn_id_var.get() or f'turn_{int(time.time() * 1000)}'
+    origin_channel = current_origin_channel_var.get() or 'voice'
+
+    try:
+        if action == 'order_create':
+            if not provider_id:
+                provider_id = await asyncio.to_thread(payment_manager.get_default_provider_id) or ''
+            if not provider_id:
+                return {'code': 200, 'data': {'error': '收银阀门未绑定支付通道，请管理员在画布卡片 ⚙ 中配置。'}}
+
+            target_tool = str(req.arguments.get('target_tool') or '').strip()
+            if not target_tool:
+                bindings = cashier_bindings_from_layout()
+                wired = bindings['cashier_to_targets'].get(instance_id, [])
+                if len(wired) == 1:
+                    target_tool = wired[0]['tool_name']
+                elif not wired:
+                    return {'code': 200, 'data': {'error': '当前收银阀门下方未连接任何 x-payable 付费设备卡片。'}}
+                else:
+                    names = ', '.join(t['tool_name'] for t in wired)
+                    return {'code': 200, 'data': {'error': f'绑定了多个付费设备，请显式指定 target_tool：{names}'}}
+
+            resolved = find_payable_target_for_cashier(
+                instance_id, target_tool, registry=mcp_client.registry,
+            )
+            if resolved is None:
+                return {'code': 200, 'data': {
+                    'error': f'未找到连在当前收银阀门下的付费工具 "{target_tool}"（请确认画布已用金色放行线连接）。',
+                }}
+            tgt_mcp_id, tgt_tool_name, payable_spec = resolved
+            target_action = str(req.arguments.get('target_action') or '').strip()
+            if target_action not in payable_spec.get('actions', []):
+                return {'code': 200, 'data': {
+                    'error': f'不支持的收费动作 "{target_action}"，可选：{", ".join(payable_spec.get("actions", []))}',
+                }}
+            params = req.arguments.get('params')
+            if not isinstance(params, dict):
+                return {'code': 200, 'data': {'error': 'params 必须是 JSON 对象'}}
+
+            res = await order_engine.create_order(
+                cashier_card_id=instance_id or 'payment_cashier',
+                provider_id=provider_id,
+                mcp_id=tgt_mcp_id,
+                tool_name=tgt_tool_name,
+                target_action=target_action,
+                params=params,
+                origin_channel=origin_channel,
+                order_timeout_s=card_cfg['order_timeout_s'],
+                max_queued_paid_orders=card_cfg['max_queued_paid_orders'],
+                quote_action=payable_spec.get('quote_action', 'quote'),
+                currency=payable_spec.get('currency', 'CNY'),
+                actor=f'llm_turn:{turn_id}',
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_request_cancel':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            reason = str(req.arguments.get('reason') or 'customer requested cancel').strip()
+            if not order_id:
+                return {'code': 200, 'data': {'error': 'order_id is required'}}
+            res = await order_engine.request_cancel(
+                order_id=order_id,
+                reason=reason,
+                current_turn_id=turn_id,
+                confirm_timeout_s=card_cfg['confirm_timeout_s'],
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_request_modify':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            new_params = req.arguments.get('new_params')
+            target_action = req.arguments.get('target_action')
+            if not order_id or not isinstance(new_params, dict):
+                return {'code': 200, 'data': {'error': 'order_id and new_params (object) are required'}}
+            quote_action = 'quote'
+            from commerce.store import commerce_store
+            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            if existing_ord:
+                res_tgt = find_payable_target_for_cashier(
+                    existing_ord.get('cashier_card_id') or instance_id,
+                    existing_ord.get('tool_name', ''),
+                    registry=mcp_client.registry,
+                )
+                if res_tgt:
+                    quote_action = res_tgt[2].get('quote_action', 'quote')
+            res = await order_engine.request_modify(
+                order_id=order_id,
+                new_params=new_params,
+                current_turn_id=turn_id,
+                target_action=str(target_action).strip() if target_action else None,
+                quote_action=quote_action,
+                confirm_timeout_s=card_cfg['confirm_timeout_s'],
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_confirm_change':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            confirm_token = str(req.arguments.get('confirm_token') or '').strip()
+            if not order_id or not confirm_token:
+                return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
+            quote_action = 'quote'
+            from commerce.store import commerce_store
+            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            if existing_ord:
+                res_tgt = find_payable_target_for_cashier(
+                    existing_ord.get('cashier_card_id') or instance_id,
+                    existing_ord.get('tool_name', ''),
+                    registry=mcp_client.registry,
+                )
+                if res_tgt:
+                    quote_action = res_tgt[2].get('quote_action', 'quote')
+            res = await order_engine.confirm_change(
+                order_id=order_id,
+                confirm_token=confirm_token,
+                current_turn_id=turn_id,
+                order_timeout_s=card_cfg['order_timeout_s'],
+                max_queued_paid_orders=card_cfg['max_queued_paid_orders'],
+                quote_action=quote_action,
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_abort_change':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            confirm_token = str(req.arguments.get('confirm_token') or '').strip()
+            if not order_id or not confirm_token:
+                return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
+            res = await order_engine.abort_change(
+                order_id=order_id,
+                confirm_token=confirm_token,
+                current_turn_id=turn_id,
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_status':
+            order_id = str(req.arguments.get('order_id') or '').strip() or None
+            res = await order_engine.get_order_status(order_id=order_id)
+            return {'code': 200, 'data': {'result': res}}
+
+        return {'code': 200, 'data': {'error': f'Unsupported payment_cashier action: {action}'}}
+    except OrderError as exc:
+        return {'code': 200, 'data': {'error': str(exc), 'code': exc.code}}
+
+
 @router.post('/{mcp_id}/call')
 async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                         timeout_s: typing.Optional[float] = None):
@@ -1233,6 +1454,8 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             elif action == 'info':
                 return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/remote_control/image', 'format': 'image/jpeg'}]}}
             return {'code': 200, 'data': None}
+        if req.tool == 'payment_cashier':
+            return await _handle_payment_cashier_call(req)
         return await _handle_agentcore_call(req)
 
     # ── Handle internal channel MCP ──
@@ -1386,6 +1609,15 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             tool_obj = next((t for t in tools_list if isinstance(t, dict) and t.get('name') == req.tool), None)
             if tool_obj:
                 input_schema = tool_obj.get('inputSchema')
+            # Core Payment Gate on manual/HTTP card calls: block direct paid action without grant
+            from commerce.gate import is_action_payment_blocked, parse_payable_spec
+            _payable_spec = parse_payable_spec(input_schema)
+            _blocked, _block_msg = is_action_payment_blocked(
+                mcp_id, req.tool, final_args.get('action'), _payable_spec,
+                has_grant=bool(final_args.get('_payment_grant')),
+            )
+            if _blocked:
+                return {'code': 403, 'message': _block_msg, 'data': None}
             if input_schema:
                 import mcp_client as _mc
                 final_args, transfer_error = await _mc._transfer_file_args(

@@ -1,0 +1,261 @@
+"""Background reconciler: active payment polling, change-confirm TTL, order expiry, crash recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Awaitable, Callable
+
+from commerce.dispatcher import FulfillmentDispatcher, fulfillment_dispatcher
+from commerce.display import publish_order_update, publish_payment_alert
+from commerce.fsm import OrderEngine, order_engine
+from commerce.refund import RefundEngine, refund_engine
+from commerce.store import CommerceStore, commerce_store
+from payment.manager import PaymentManager, payment_manager
+
+
+class OrderReconciler:
+    """Runs periodically in Agent Core lifespan to keep payment & fulfillment state consistent."""
+
+    MAX_RECONCILE_ATTEMPTS = 5
+
+    def __init__(
+        self,
+        *,
+        store: CommerceStore | None = None,
+        providers: PaymentManager | None = None,
+        engine: OrderEngine | None = None,
+        dispatcher: FulfillmentDispatcher | None = None,
+        refunds: RefundEngine | None = None,
+        driver_caller: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        interval_s: float = 2.0,
+    ):
+        self._store = store or commerce_store
+        self._providers = providers or payment_manager
+        self._engine = engine or order_engine
+        self._dispatcher = dispatcher or fulfillment_dispatcher
+        self._refunds = refunds or refund_engine
+        self._driver_caller = driver_caller
+        self._interval_s = max(0.5, float(interval_s))
+        self._last_fulfill_poll: dict[str, float] = {}
+
+    async def _call_driver(self, mcp_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self._driver_caller is not None:
+            return await self._driver_caller(mcp_id, tool_name, args)
+        import mcp_client
+        return await mcp_client.call_tool_direct(mcp_id, tool_name, args, timeout_s=20.0)
+
+    async def reconcile_order(self, order_id: str) -> dict[str, Any]:
+        """Reconcile any stranded non-terminal order (CLOSING, LATE_PAID, REFUNDING, DISPATCHING, FULFILLING, NEEDS_RECONCILIATION)."""
+        order = await asyncio.to_thread(self._store.get_order, order_id)
+        if order is None:
+            return {'ok': False, 'error': 'order_not_found'}
+
+        status = order['status']
+        if status == 'CLOSING':
+            return await self._engine.recover_closing_order(order_id)
+        if status == 'LATE_PAID':
+            return await self._refunds.auto_refund(
+                order_id,
+                reason_code='LATE_PAYMENT_AFTER_CLOSE',
+                reason_detail='Manual/reconciler recovery for LATE_PAID order',
+            )
+        if status in ('REFUNDING', 'PARTIAL_REFUNDING'):
+            results = []
+            for rf in (order.get('refunds') or []):
+                if rf.get('status') == 'PENDING':
+                    results.append(await self._refunds.poll_pending_refund(order_id, rf['out_refund_no']))
+            return {'ok': True, 'resolved': 'polled_refunds', 'results': results}
+        if status not in ('NEEDS_RECONCILIATION', 'DISPATCHING', 'FULFILLING'):
+            return {'ok': True, 'skipped': f'status={status}'}
+
+        provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
+        try:
+            res = await self._call_driver(
+                order['mcp_id'],
+                order['tool_name'],
+                {'action': 'fulfill_status', 'order_id': order['id']},
+            )
+        except Exception as exc:
+            return await self._bump_reconcile_attempt(order, f'fulfill_status RPC error: {exc}', provider)
+
+        if not isinstance(res, dict) or res.get('error'):
+            return await self._bump_reconcile_attempt(order, f'fulfill_status error: {res}', provider)
+
+        drv_status = str(res.get('status') or '').lower()
+        outcomes = res.get('item_outcomes') or []
+
+        if drv_status == 'not_found':
+            # Driver confirms order was never accepted -> safe auto-refund!
+            rf = await self._refunds.auto_refund(
+                order['id'],
+                reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                reason_detail='Driver fulfill_status confirmed not_found during reconciliation',
+            )
+            return {'ok': True, 'resolved': 'not_found_refunded', 'refund_result': rf}
+
+        if drv_status == 'running':
+            self._last_fulfill_poll[order['id']] = time.time()
+            action_id = str(res.get('action_id') or order.get('acp_action_id') or '')
+            if status == 'FULFILLING' and (not action_id or action_id == order.get('acp_action_id')):
+                # Already legitimately brewing; avoid spamming audit log on periodic health polls.
+                return {'ok': True, 'resolved': 'running', 'order': order}
+            updated = await asyncio.to_thread(
+                self._store.transition_order,
+                order['id'],
+                expected_version=order['version'],
+                to_status='FULFILLING',
+                updates={'acp_action_id': action_id} if action_id else None,
+                actor='reconciler',
+                event_type='RECONCILED_RUNNING',
+                detail={'action_id': action_id},
+            )
+            if updated:
+                await publish_order_update(updated, provider)
+            return {'ok': True, 'resolved': 'running', 'order': updated or order}
+
+        if drv_status == 'completed':
+            self._last_fulfill_poll.pop(order['id'], None)
+            if not outcomes:
+                outcomes = [{'item_key': it['item_key'], 'status': 'succeeded'} for it in (order.get('items') or [])]
+            applied = await self._dispatcher.apply_fulfillment_outcomes(order, outcomes, provider)
+            return {'ok': applied.get('ok', True), 'resolved': 'completed', 'order': applied.get('order') or order}
+
+        if drv_status in ('partial_failed', 'failed'):
+            self._last_fulfill_poll.pop(order['id'], None)
+            if outcomes:
+                applied = await self._dispatcher.apply_fulfillment_outcomes(order, outcomes, provider)
+                return {'ok': True, 'resolved': drv_status, 'refund_result': applied.get('refund_result')}
+
+        return await self._bump_reconcile_attempt(order, f'unresolved fulfill_status={drv_status}', provider)
+
+    async def _bump_reconcile_attempt(
+        self, order: dict[str, Any], reason: str, provider: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        attempts = int(order.get('reconcile_attempts') or 0) + 1
+        if attempts >= self.MAX_RECONCILE_ATTEMPTS:
+            manual = await asyncio.to_thread(
+                self._store.transition_order,
+                order['id'],
+                expected_version=order['version'],
+                to_status='MANUAL_REVIEW',
+                updates={'reconcile_attempts': attempts},
+                actor='reconciler',
+                event_type='RECONCILE_EXHAUSTED',
+                detail={'attempts': attempts, 'reason': reason},
+            )
+            await publish_payment_alert(
+                'critical',
+                f'订单 {order["id"]} 多次对账仍无法确认制作状态，已转人工复核（禁止盲退）：{reason}',
+                {'order_id': order['id']},
+            )
+            if manual:
+                await publish_order_update(manual, provider)
+            return {'ok': False, 'escalated': 'MANUAL_REVIEW', 'reason': reason}
+
+        await asyncio.to_thread(
+            self._store.transition_order,
+            order['id'],
+            expected_version=order['version'],
+            to_status='NEEDS_RECONCILIATION',
+            updates={'reconcile_attempts': attempts},
+            actor='reconciler',
+            event_type='RECONCILE_RETRY',
+            detail={'attempts': attempts, 'reason': reason},
+        )
+        return {'ok': False, 'retrying': True, 'attempts': attempts, 'reason': reason}
+
+    async def tick(self) -> None:
+        """One reconciliation sweep (testable directly without sleeping)."""
+        now = time.time()
+        active = await asyncio.to_thread(self._store.list_active_orders, 50)
+        for order in active:
+            status = order['status']
+            try:
+                # 1. Expire stale pending voice confirmation -> lift mask, restore AWAITING_PAYMENT
+                if status == 'PENDING_CHANGE_CONFIRM':
+                    pc = order.get('pending_change')
+                    if pc and now >= float(pc['expires_at']):
+                        await self._engine.abort_change(order_id=order['id'], confirm_token=pc['confirm_token'])
+                        continue
+
+                # 2. Poll payment status + handle TTL expiry for unpaid orders
+                if status in ('AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'):
+                    attempt = order.get('active_attempt')
+                    if attempt and attempt.get('status') == 'OPEN':
+                        poll_res = await self._engine.handle_payment_hint(
+                            provider_id=order['provider_id'],
+                            out_trade_no=attempt['out_trade_no'],
+                        )
+                        if poll_res.get('paid'):
+                            continue
+                    if now >= float(order['expires_at']):
+                        await self._engine.expire_order(order['id'])
+                    continue
+
+                # 3. Recover stranded CLOSING orders & trigger refunds on LATE_PAID orders
+                if status == 'CLOSING':
+                    await self._engine.recover_closing_order(order['id'])
+                    continue
+
+                if status == 'LATE_PAID':
+                    await self._refunds.auto_refund(
+                        order['id'],
+                        reason_code='LATE_PAYMENT_AFTER_CLOSE',
+                        reason_detail='Reconciler recovery for LATE_PAID order',
+                    )
+                    continue
+
+                # 4. Settle PENDING async refunds (WeChat v3 PROCESSING / Alipay async)
+                if status in ('REFUNDING', 'PARTIAL_REFUNDING'):
+                    for rf in (order.get('refunds') or []):
+                        if rf.get('status') == 'PENDING':
+                            await self._refunds.poll_pending_refund(order['id'], rf['out_refund_no'])
+                    continue
+
+                # 5. Kick idle PAID_QUEUED orders
+                if status == 'PAID_QUEUED':
+                    self._dispatcher.schedule_dispatch(order['id'])
+                    continue
+
+                # 6. Reconcile ambiguous DISPATCHING / NEEDS_RECONCILIATION or long-running FULFILLING
+                if status == 'NEEDS_RECONCILIATION':
+                    await self.reconcile_order(order['id'])
+                    continue
+
+                if status == 'FULFILLING':
+                    last_chk = max(float(order.get('updated_at') or 0), self._last_fulfill_poll.get(order['id'], 0.0))
+                    if (now - last_chk) >= 15.0:
+                        await self.reconcile_order(order['id'])
+            except Exception as exc:
+                print(f'[commerce/reconciler] error processing order {order["id"]}: {exc}')
+
+    async def startup_recovery(self) -> None:
+        """On Agent Core restart, move stranded DISPATCHING orders to NEEDS_RECONCILIATION and kick queues."""
+        stranded = await asyncio.to_thread(self._store.list_orders, status='DISPATCHING', limit=50)
+        for order in stranded:
+            await asyncio.to_thread(
+                self._store.transition_order,
+                order['id'],
+                expected_version=order['version'],
+                to_status='NEEDS_RECONCILIATION',
+                expected_from={'DISPATCHING'},
+                actor='reconciler',
+                event_type='STARTUP_RECOVERY',
+                detail={'note': 'Process restarted while DISPATCHING'},
+            )
+        await self.tick()
+
+    async def run(self) -> None:
+        await self.startup_recovery()
+        while True:
+            await asyncio.sleep(self._interval_s)
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f'[commerce/reconciler] loop error: {exc}')
+
+
+order_reconciler = OrderReconciler()

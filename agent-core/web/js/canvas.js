@@ -104,6 +104,7 @@ function _showToast(msg) {
 // Connection state
 let _connections = [];  // [{id, fromCardId, fromPortIdx, toCardId, toPortIdx, format, fromTopic}]
 let _execConnections = []; // [{id, fromCardId, toCardId, toToolName, toMcpId}]
+let _payableConnections = []; // [{id, fromCardId, toCardId, toToolName, toMcpId}]
 let _draggingConn = null; // {fromCardId, fromPortEl, format, topic, tempPath, type?}
 
 // Live connector DOM, keyed by connection id. Connectors are updated in place
@@ -475,6 +476,9 @@ export async function initCanvas(initialMcps) {
       c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId)
     );
     _execConnections = (layoutJson.data?.execConnections || []).filter(
+      c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId)
+    );
+    _payableConnections = (layoutJson.data?.payableConnections || []).filter(
       c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId)
     );
     _resolveAllTopics();
@@ -1024,8 +1028,9 @@ async function _removeCard(id) {
   for (const conn of outgoing) {
     _autoStopOnDisconnect(conn.toCardId, conn.toPortIdx, conn.fromTopic);
   }
-  // Clean up executor connections
+  // Clean up executor & payable connections
   _execConnections = _execConnections.filter(c => c.fromCardId !== id && c.toCardId !== id);
+  _payableConnections = _payableConnections.filter(c => c.fromCardId !== id && c.toCardId !== id);
   _resolveAllTopics();
   _syncGeometryObservers();
   _scheduleRedraw();
@@ -1106,6 +1111,7 @@ async function _clearCanvas() {
       _cards = [];
       _connections = [];
       _execConnections = [];
+      if (typeof _payableConnections !== 'undefined') _payableConnections = [];
     }
     _syncGeometryObservers();
     _scheduleRedraw();
@@ -1153,8 +1159,11 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   const effectiveType = toolType || (topicIn.length && topicOut.length ? 'processor' : topicOut.length ? 'sensor' : topicIn.length ? 'actuator' : '');
 
   el.className = `canvas-card${effectiveType ? ' ' + effectiveType : ''}`;
+  const isPayableCard = !!(schema?.['x-payable'] && schema['x-payable'].protocol === 'motus.payable/1');
+  if (isPayableCard) el.dataset.payable = '1';
 
   const typeBadge = effectiveType ? `<span class="cap-type-badge ${_esc(effectiveType)}">${_esc(effectiveType)}</span>` : '';
+  const payableBadge = isPayableCard ? '<span class="cap-payable-badge" title="收费设备 (motus.payable/1)">¥ 收费</span>' : '';
 
   // Build port HTML
   const inPortsHtml = topicIn.map((t, i) => {
@@ -1203,6 +1212,56 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
           || [...el.querySelectorAll('.canvas-port.out')].map(p => ({ topic: p.dataset.topic, format: p.dataset.format }));
         _fetchInfoAndShow(liveMcp, toolObj || toolName, { topicIn: liveTopicIn, topicOut: liveTopicOut, instanceId: id });
       }
+    });
+  } else if (effectiveType === 'cashier') {
+    const cashierCfgBtn = hasInstanceFields
+      ? `<button class="canvas-card-instance-cfg-btn" title="实例配置"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-1.42 3.42 2 2 0 0 1-1.42-.58l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-3.42-1.42 2 2 0 0 1 .58-1.42l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 1.42-3.42 2 2 0 0 1 1.42.58l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1.08 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 3.42 1.42 2 2 0 0 1-.58 1.42l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.08z"/></svg></button>`
+      : '';
+    el.innerHTML = `
+      <div class="canvas-card-body-wrap">
+        <div class="canvas-card-header">
+          <div class="canvas-card-info">
+            <div class="canvas-card-tool" title="${_esc(toolName)}">${typeBadge} ${_esc(toolName)}</div>
+            <div class="canvas-card-driver" title="${_esc(driverName)}">${_esc(driverName)} · 收银阀门</div>
+          </div>
+          ${cashierCfgBtn}
+          <button class="tool-card-info-btn canvas-card-info-btn" title="详情"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button>
+          <button class="canvas-card-close" title="从画布移除">✕</button>
+        </div>
+        <div class="canvas-card-footer" style="padding:8px 10px">
+          ${topicOut.length ? '<button class="canvas-view-btn">📡 查看订单流</button>' : ''}
+        </div>
+      </div>
+      <div class="canvas-port-col left">${inPortsHtml}</div>
+      <div class="canvas-port-col right">${outPortsHtml}</div>
+      <div class="canvas-port-col bottom"><div class="canvas-port payable" data-dir="payable" data-format="payable" data-tip="放行收费设备 (x-payable)"></div></div>
+    `;
+
+    el.querySelector('.canvas-card-close').addEventListener('click', (e) => {
+      e.stopPropagation();
+      _removeCard(id);
+    });
+    el.querySelector('.canvas-card-info-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const liveMcp = _allMcps.find(m => m.id === mcpId);
+      if (liveMcp) {
+        const liveCard = _cards.find(c => c.id === id);
+        const liveTopicOut = (liveCard?.topicOut?.length ? liveCard.topicOut : null)
+          || [...el.querySelectorAll('.canvas-port.out')].map(p => ({ topic: p.dataset.topic, format: p.dataset.format }));
+        _fetchInfoAndShow(liveMcp, toolObj || toolName, { topicIn: [], topicOut: liveTopicOut, instanceId: id });
+      }
+    });
+    el.querySelector('.canvas-card-instance-cfg-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const liveMcp2 = _allMcps.find(m => m.id === mcpId);
+      const liveToolObj2 = (liveMcp2?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
+      const liveConfigSchema = typeof liveToolObj2 === 'object' ? liveToolObj2.configSchema : null;
+      openInstanceConfigModal(mcpId, toolName, id, liveConfigSchema || configSchema,
+        typeof liveToolObj2 === 'object' ? liveToolObj2.description : undefined);
+    });
+    el.querySelector('.canvas-view-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _openTopicDetailFor(el, mcpId, topicOut);
     });
   } else if (effectiveType === 'sensor') {
     // Check if sensor has callable actions beyond start/stop/info/config
@@ -1459,7 +1518,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       <div class="canvas-card-body-wrap">
         <div class="canvas-card-header">
           <div class="canvas-card-info">
-            <div class="canvas-card-tool" title="${_esc(toolName)}">${typeBadge} ${_esc(toolName)}</div>
+            <div class="canvas-card-tool" title="${_esc(toolName)}">${typeBadge} ${_esc(toolName)} ${payableBadge}</div>
             <div class="canvas-card-driver" title="${_esc(driverName)}">${_esc(driverName)}</div>
           </div>
           ${instanceCfgBtn}
@@ -1687,8 +1746,8 @@ function _setupPortDrag() {
     const x1 = parseFloat(_draggingConn.tempPath.dataset.x1);
     const y1 = parseFloat(_draggingConn.tempPath.dataset.y1);
 
-    if (_draggingConn.type === 'executor') {
-      // Vertical bezier for executor connections
+    if (_draggingConn.type === 'executor' || _draggingConn.type === 'payable') {
+      // Vertical bezier for executor & payable gate connections
       const cy = Math.max(Math.abs(y2 - y1) * 0.5, 60);
       _draggingConn.tempPath.setAttribute('d', `M${x1},${y1} C${x1},${y1+cy} ${x2},${y2-cy} ${x2},${y2}`);
     } else {
@@ -1711,6 +1770,19 @@ function _setupPortDrag() {
       if (_draggingConn.type === 'executor') {
         hoverCard.classList.remove('conn-hover-mismatch');
         hoverCard.classList.add('conn-hover-match');
+      } else if (_draggingConn.type === 'payable') {
+        const isMatch = hoverCard.dataset.payable === '1';
+        hoverCard.classList.remove('conn-hover-match', 'conn-hover-mismatch');
+        hoverCard.classList.add(isMatch ? 'conn-hover-match' : 'conn-hover-mismatch');
+        let tip = hoverCard.querySelector('.conn-hover-tip');
+        if (!tip) {
+          tip = document.createElement('div');
+          tip.className = 'conn-hover-tip';
+          hoverCard.appendChild(tip);
+        }
+        tip.textContent = isMatch ? '可接入收银放行 (x-payable)' : '非收费设备（缺少 x-payable）';
+        tip.classList.toggle('match', isMatch);
+        tip.classList.toggle('mismatch', !isMatch);
       } else {
         const hasMatch = hoverCard.querySelector(`.canvas-port.in[data-format="${_draggingConn.format}"]`);
         const isMatch = !!hasMatch;
@@ -1739,7 +1811,9 @@ function _setupPortDrag() {
 
     // Remove highlights
     _viewport.querySelectorAll('.canvas-port.port-compatible').forEach(p => p.classList.remove('port-compatible'));
-    _viewport.querySelectorAll('.canvas-card.exec-target').forEach(c => c.classList.remove('exec-target'));
+    _viewport.querySelectorAll('.canvas-card.exec-target, .canvas-card.payable-target').forEach(c => {
+      c.classList.remove('exec-target', 'payable-target');
+    });
     _viewport.querySelectorAll('.canvas-card.conn-hover-match, .canvas-card.conn-hover-mismatch').forEach(c => {
       c.classList.remove('conn-hover-match', 'conn-hover-mismatch');
       const tip = c.querySelector('.conn-hover-tip');
@@ -1768,6 +1842,27 @@ function _setupPortDrag() {
           });
           _scheduleRedraw();
           _logActivity('executor', `绑定执行器: ${toCardData?.toolName || toCardId}`);
+          _saveLayout();
+        }
+      }
+    } else if (_draggingConn.type === 'payable') {
+      // Payable gate connection: drop ONLY on x-payable cards
+      const toCard = target?.closest('.canvas-card');
+      if (toCard && toCard.dataset.cardId !== _draggingConn.fromCardId && toCard.dataset.payable === '1') {
+        const toCardId = toCard.dataset.cardId;
+        const dup = _payableConnections.some(c => c.fromCardId === _draggingConn.fromCardId && c.toCardId === toCardId);
+        if (!dup) {
+          const toCardData = _cards.find(c => c.id === toCardId);
+          const connId = 'pay-' + Date.now().toString(36);
+          _payableConnections.push({
+            id: connId,
+            fromCardId: _draggingConn.fromCardId,
+            toCardId: toCardId,
+            toToolName: toCardData?.toolName || '',
+            toMcpId: toCardData?.mcpId || '',
+          });
+          _scheduleRedraw();
+          _logActivity('payable', `收银阀门放行: ${toCardData?.toolName || toCardId}`);
           _saveLayout();
         }
       }
@@ -1828,17 +1923,18 @@ function _setupPortDrag() {
     _draggingConn = null;
   });
 
-  // Delegate pointerdown on out ports and executor ports
+  // Delegate pointerdown on out ports, executor ports, and payable gate ports
   _viewport.addEventListener('pointerdown', async (e) => {
     const outPort = e.target.closest('.canvas-port.out');
     const execPort = !outPort ? e.target.closest('.canvas-port.executor') : null;
-    if (!outPort && !execPort) return;
+    const payablePort = (!outPort && !execPort) ? e.target.closest('.canvas-port.payable') : null;
+    if (!outPort && !execPort && !payablePort) return;
     if (_refuseEdit()) return;
     if (!(await _ensureEdit())) return;
     e.preventDefault();
     e.stopPropagation();
 
-    const port = outPort || execPort;
+    const port = outPort || execPort || payablePort;
     const card = port.closest('.canvas-card');
     if (!card) return;
 
@@ -1848,9 +1944,11 @@ function _setupPortDrag() {
     const y1 = (portRect.top + portRect.height / 2 - vpRect.top) / _zoom;
 
     const isExecutor = !!execPort;
+    const isPayable = !!payablePort;
     const tempLine = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     tempLine.classList.add('connector-temp');
     if (isExecutor) tempLine.classList.add('executor-temp');
+    if (isPayable) tempLine.classList.add('payable-temp');
     tempLine.dataset.x1 = x1;
     tempLine.dataset.y1 = y1;
     tempLine.setAttribute('d', `M${x1},${y1} C${x1},${y1} ${x1},${y1} ${x1},${y1}`);
@@ -1859,10 +1957,10 @@ function _setupPortDrag() {
     _draggingConn = {
       fromCardId: card.dataset.cardId,
       fromPortEl: port,
-      format: isExecutor ? 'executor' : port.dataset.format,
-      topic: isExecutor ? '' : port.dataset.topic,
+      format: isExecutor ? 'executor' : isPayable ? 'payable' : port.dataset.format,
+      topic: (isExecutor || isPayable) ? '' : port.dataset.topic,
       tempPath: tempLine,
-      type: isExecutor ? 'executor' : 'topic',
+      type: isExecutor ? 'executor' : isPayable ? 'payable' : 'topic',
       _hoveredCard: null,
     };
 
@@ -1873,6 +1971,11 @@ function _setupPortDrag() {
       // Highlight all other cards as valid executor targets
       _viewport.querySelectorAll('.canvas-card').forEach(c => {
         if (c.dataset.cardId !== card.dataset.cardId) c.classList.add('exec-target');
+      });
+    } else if (isPayable) {
+      // Highlight ONLY x-payable cards as valid payment gate targets
+      _viewport.querySelectorAll('.canvas-card[data-payable="1"]').forEach(c => {
+        if (c.dataset.cardId !== card.dataset.cardId) c.classList.add('payable-target');
       });
     } else {
       // Highlight compatible in-ports
@@ -2121,6 +2224,42 @@ function _redrawConnections() {
     line.setAttribute('d', d);
     line.setAttribute('class', 'connector-line executor-conn');
     line.setAttribute('marker-end', 'url(#exec-arrow)');
+    btn.style.left = (x1 + x2) / 2 + 'px';
+    btn.style.top  = (y1 + y2) / 2 + 'px';
+    alive.add(conn.id);
+  }
+
+  // ── Payable gate connections (vertical, dashed terracotta/amber) ──
+  for (const conn of _payableConnections) {
+    const fromCard = _cards.find(c => c.id === conn.fromCardId);
+    const toCard = _cards.find(c => c.id === conn.toCardId);
+    if (!fromCard || !toCard) continue;
+
+    const payPort = fromCard.el.querySelector('.canvas-port.payable');
+    if (!payPort) { _warnUnresolved(conn, '收银放行端口已消失'); continue; }
+    _unresolvedWarned.delete(conn.id);
+
+    const fromRect = payPort.getBoundingClientRect();
+    const toCardRect = toCard.el.getBoundingClientRect();
+
+    const x1 = toWorldX(fromRect.left + fromRect.width / 2);
+    const y1 = toWorldY(fromRect.top + fromRect.height / 2);
+    const x2 = toWorldX(toCardRect.left + toCardRect.width / 2);
+    const y2 = toWorldY(toCardRect.top);
+    const cy = Math.max(Math.abs(y2 - y1) * 0.5, 60);
+    const d = `M${x1},${y1} C${x1},${y1+cy} ${x2},${y2-cy} ${x2},${y2}`;
+
+    const { hit, line, btn } = _connectorEls(conn, async () => {
+      if (!(await _ensureEdit())) return;
+      _payableConnections = _payableConnections.filter(c => c.id !== conn.id);
+      _logActivity('payable', `解除收银放行: ${conn.toToolName || conn.toCardId}`);
+      _scheduleRedraw();
+      _saveLayout();
+    });
+    hit.setAttribute('d', d);
+    line.setAttribute('d', d);
+    line.setAttribute('class', 'connector-line payable-conn');
+    line.setAttribute('marker-end', 'url(#payable-arrow)');
     btn.style.left = (x1 + x2) / 2 + 'px';
     btn.style.top  = (y1 + y2) / 2 + 'px';
     alive.add(conn.id);
@@ -3219,18 +3358,27 @@ function _saveLayout() {
     topicOut:   c.topicOut || [],
     topicOutFrom: c.topicOutFrom,
   }));
-  return _writeLayout(cards, _connections, _execConnections);
+  const payConns = typeof _payableConnections !== 'undefined' ? _payableConnections : [];
+  return _writeLayout(cards, _connections, _execConnections, { payableConnections: payConns });
 }
 
-function _writeLayout(cards, connections, execConnections, { timeout = 0 } = {}) {
+function _writeLayout(cards, connections, execConnections, { timeout = 0, payableConnections } = {}) {
   const pending = (async () => {
     const controller = timeout ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
+    const payload = {
+      cards, connections, execConnections,
+      transform: { zoom: _zoom, tx: _tx, ty: _ty },
+      session_id: _sessionId,
+    };
+    if (Array.isArray(payableConnections) && payableConnections.length > 0) {
+      payload.payableConnections = payableConnections;
+    }
     try {
       const resp = await fetch('/api/canvas/layout', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ cards, connections, execConnections, transform: { zoom: _zoom, tx: _tx, ty: _ty }, session_id: _sessionId }),
+        body:    JSON.stringify(payload),
         signal: controller?.signal,
       });
       if (resp.status === 403) {
@@ -3434,12 +3582,14 @@ async function _reloadLayout() {
     _cards = [];
     _connections = [];
     _execConnections = [];
+    _payableConnections = [];
     // Reload
     const saved = layoutJson.data?.cards || [];
     for (const c of saved) _addCard(c, false);
     const cardIds = new Set(_cards.map(c => c.id));
     _connections = (layoutJson.data?.connections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _execConnections = (layoutJson.data?.execConnections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
+    _payableConnections = (layoutJson.data?.payableConnections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _resolveAllTopics();
     _checkViewOnRedraw = true;
     _scheduleRedraw();

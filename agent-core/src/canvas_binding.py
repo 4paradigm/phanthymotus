@@ -26,7 +26,10 @@ def bound_tool_names() -> set[str]:
     cards = layout.get('cards', []) or []
     exec_conns = layout.get('execConnections', []) or []
 
-    core_card_ids = {c['id'] for c in cards if c.get('mcpId') == 'agentcore'}
+    core_card_ids = {
+        c['id'] for c in cards
+        if c.get('mcpId') == 'agentcore' and c.get('toolName') in (None, '', 'decision_core')
+    }
 
     names = set()
     for ec in exec_conns:
@@ -38,6 +41,16 @@ def bound_tool_names() -> set[str]:
             continue
         names.add(f'mcp__{mcp_id}__{tool_name}')
     return names
+
+
+def payable_bound_tool_names() -> set[str]:
+    """Full tool names (`mcp__<mcp_id>__<tool>`) wired under a decision_core -> payment_cashier chain."""
+    from commerce.gate import cashier_bindings_from_layout
+    bindings = cashier_bindings_from_layout()
+    return {
+        f'mcp__{mcp_id}__{tool_name}'
+        for (mcp_id, tool_name) in bindings['target_to_cashier']
+    }
 
 
 def is_peer_tool(full_tool_name: str) -> bool:

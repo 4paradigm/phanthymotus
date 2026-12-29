@@ -101,6 +101,10 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
     if path.startswith('/api/channel/webhook/'):
         return await call_next(request)
+    # Payment gateway webhooks & external OMS inbound orders authenticate via
+    # provider-specific cryptographic signatures (HMAC/platform certs), not ACCESS_TOKEN.
+    if (path.startswith('/api/payment/webhook/') or path.startswith('/api/commerce/external/')) and request.method == 'POST':
+        return await call_next(request)
     # MCP registration from driver containers
     if path == '/api/mcp' and request.method == 'POST':
         return await call_next(request)

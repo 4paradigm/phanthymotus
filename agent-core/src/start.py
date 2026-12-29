@@ -268,9 +268,139 @@ def _register_core_mcp(silent=False):
                 },
                 'topic_out': [{'topic': '/remote_control/camera',
                                'format': 'image/jpeg'}],
+            },
+            {
+                'name': 'payment_cashier',
+                'type': 'cashier',
+                'multiInstance': True,
+                'description': (
+                    '通用收银阀门 — 为任意声明了 x-payable 协议的商业设备（如咖啡机）提供'
+                    '统一报价锁价、动态收款码、语音两步改单/取消确认、核验到账后确定性放行制作及安全自动退款。'
+                    '下单后请立刻向顾客播报金额与提示扫码并结束本轮，不要等待付款；改单/取消必须等待顾客在下一轮明确确认。'
+                ),
+                'inputSchema': {
+                    'type': 'object',
+                    'properties': {
+                        'action': {
+                            'type': 'string',
+                            'enum': [
+                                'order_create',
+                                'order_request_modify',
+                                'order_request_cancel',
+                                'order_confirm_change',
+                                'order_abort_change',
+                                'order_status',
+                            ],
+                            'description': 'Order cashier action',
+                        },
+                        'target_tool': {
+                            'type': 'string',
+                            'description': '目标付费工具名（如 coffee_maker，留空自动选择唯一绑定的付费卡片）',
+                        },
+                        'target_action': {
+                            'type': 'string',
+                            'description': '目标付费动作名（如 make / make_latte_art / make_batch）',
+                        },
+                        'params': {
+                            'type': 'object',
+                            'description': '传给目标驱动的参数（如 goods_name / count / items，严禁包含价格字段）',
+                        },
+                        'order_id': {
+                            'type': 'string',
+                            'description': '订单 ID（order_status 留空查询当前活跃订单）',
+                        },
+                        'new_params': {
+                            'type': 'object',
+                            'description': '改单或部分取消后的完整新商品参数',
+                        },
+                        'reason': {
+                            'type': 'string',
+                            'description': '取消或改单原因',
+                        },
+                        'confirm_token': {
+                            'type': 'string',
+                            'description': '上一步 order_request_cancel 或 order_request_modify 返回的确认令牌',
+                        },
+                    },
+                    'required': ['action'],
+                    'x-action-params': {
+                        'order_create': {
+                            'params': ['target_tool', 'target_action', 'params'],
+                            'required': ['target_action', 'params'],
+                            'description': '创建订单并向大屏推送动态付款码（按后台统一价目表锁价，立刻返回不阻塞）',
+                        },
+                        'order_request_modify': {
+                            'params': ['order_id', 'new_params', 'target_action'],
+                            'required': ['order_id', 'new_params'],
+                            'description': '第一步：发起待付款订单改单/部分取消提案，遮罩原码并等待顾客下一轮明确确认',
+                        },
+                        'order_request_cancel': {
+                            'params': ['order_id', 'reason'],
+                            'required': ['order_id'],
+                            'description': '第一步：发起待付款订单取消提案，遮罩原码并等待顾客下一轮明确确认',
+                        },
+                        'order_confirm_change': {
+                            'params': ['order_id', 'confirm_token'],
+                            'required': ['order_id', 'confirm_token'],
+                            'description': '第二步：顾客在后续新轮次明确回答确认后执行关单（及重出新码）',
+                        },
+                        'order_abort_change': {
+                            'params': ['order_id', 'confirm_token'],
+                            'required': ['order_id', 'confirm_token'],
+                            'description': '放弃挂起的改单/取消提案，立即揭开大屏遮罩恢复原付款码',
+                        },
+                        'order_status': {
+                            'params': ['order_id'],
+                            'required': [],
+                            'description': '只读查询指定订单或当前活跃订单状态',
+                            'readOnly': True,
+                        },
+                    },
+                },
+                'configSchema': {
+                    'type': 'object',
+                    'properties': {
+                        'payment_provider_id': {
+                            'type': 'string',
+                            'title': '支付通道',
+                            'description': '选择该收银阀门绑定的支付通道（请先在 设置 → 支付管理 中添加）',
+                            'format': 'payment-provider-select',
+                            'scope': 'instance',
+                        },
+                        'order_timeout_s': {
+                            'type': 'integer',
+                            'title': '待付款超时（秒）',
+                            'minimum': 30,
+                            'maximum': 900,
+                            'default': 180,
+                            'description': '超时未付款自动向支付网关关单并关闭大屏二维码',
+                            'scope': 'instance',
+                        },
+                        'confirm_timeout_s': {
+                            'type': 'integer',
+                            'title': '语音二次确认超时（秒）',
+                            'minimum': 10,
+                            'maximum': 120,
+                            'default': 30,
+                            'description': '改单/取消遮罩等待用户确认的最长时间，超时自动恢复原付款码',
+                            'scope': 'instance',
+                        },
+                        'max_queued_paid_orders': {
+                            'type': 'integer',
+                            'title': '最大排队已付单数',
+                            'minimum': 1,
+                            'maximum': 50,
+                            'default': 5,
+                            'description': '同一设备排队制作中的已付单达到上限时暂停接新单',
+                            'scope': 'instance',
+                        },
+                    },
+                    'required': ['payment_provider_id'],
+                },
+                'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
             }
         ],
-        'topic_out': [{'topic': '/decision_core', 'format': 'data/json'}, {'topic': '/remote_control/mic', 'format': 'audio/pcm-16k'}, {'topic': '/remote_control/message', 'format': 'data/json'}, {'topic': '/remote_control/audio', 'format': 'audio/pcm-16k'}, {'topic': '/remote_control/image', 'format': 'image/jpeg'}, {'topic': '/remote_control/camera', 'format': 'image/jpeg'}],
+        'topic_out': [{'topic': '/decision_core', 'format': 'data/json'}, {'topic': '/payment/orders', 'format': 'data/json'}, {'topic': '/remote_control/mic', 'format': 'audio/pcm-16k'}, {'topic': '/remote_control/message', 'format': 'data/json'}, {'topic': '/remote_control/audio', 'format': 'audio/pcm-16k'}, {'topic': '/remote_control/image', 'format': 'image/jpeg'}, {'topic': '/remote_control/camera', 'format': 'image/jpeg'}],
         'topic_in': [{'format': 'data/json'}],
     })
 
@@ -510,9 +640,15 @@ async def lifespan(app):
     # 注册 AgentCore 自身为 MCP（含 decision_core 工具）
     await loop.run_in_executor(None, _register_core_mcp)
 
-    # 注册 /decision_core output topic 到 inspection
+    # 预先初始化支付放行凭证公钥（仅写入 commerce/public/），确保驱动容器挂载启动时即可读取
+    from commerce.grant import grant_issuer
+    _grant_info = await loop.run_in_executor(None, grant_issuer.public_info)
+    print(f'[startup] commerce payment grant ready (alg={_grant_info.get("alg")})')
+
+    # 注册 /decision_core 与 /payment/orders output topic 到 inspection
     from api.inspection import register_topic_internal
     await register_topic_internal('/decision_core', 'data/json', 'agentcore')
+    await register_topic_internal('/payment/orders', 'data/json', 'agentcore')
 
     # 启动时 ping 所有已注册 MCP，填充 tools/topics
     asyncio.create_task(_auto_ping_all_mcps())
@@ -581,10 +717,12 @@ async def lifespan(app):
                 core['project_running'] = False
                 config.main['core'] = core
 
+        from commerce.reconciler import order_reconciler
         tasks = [
             asyncio.create_task(event.llm.run_forever()),
             asyncio.create_task(scheduler.run()),
             asyncio.create_task(daily_summary.run()),
+            asyncio.create_task(order_reconciler.run()),
         ]
         try:
             yield
@@ -674,6 +812,9 @@ app_api.include_router(api.network.router)
 import api.channel
 app_api.include_router(api.channel.router)
 
+import api.payment
+app_api.include_router(api.payment.router)
+
 import api.peer
 # CRITICAL: api.peer.router MUST come after auth_middleware is installed and
 # before any catch-all. The /api/peer/inbox/* paths are exempt in auth.py so
@@ -734,6 +875,13 @@ async def acp_complete(request: fastapi.Request):
 
     # 通道1: 解锁 sync() 等待
     mcp_client.mark_action_complete(action_id, body)
+
+    # 通道1.5: 若为商业订单履约回执，交由确定性履约引擎处理（校验 fulfill_nonce + 精准部分退款）
+    try:
+        from commerce.dispatcher import fulfillment_dispatcher
+        await fulfillment_dispatcher.on_acp_complete(action_id, status, result)
+    except Exception as _ce:
+        print(f'[commerce] on_acp_complete error for {action_id}: {_ce}')
 
     # 通道2: 进 event_bus → steering 注入 LLM
     import event_bus

@@ -503,15 +503,17 @@ async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> No
 
             # 2. tools/list
             result = await _jrpc(session, url, 'tools/list', {})
+            from commerce.gate import parse_payable_spec
             for tool in result.get('tools', []):
                 tool_schemas = _to_openai_schema(mcp_id, tool)
                 tools.append(tool['name'])
+                raw_input_schema = tool.get('inputSchema') or {'type': 'object', 'properties': {}}
+                payable_spec = parse_payable_spec(raw_input_schema)
 
                 if len(tool_schemas) == 1:
                     # 未拆分：保持原有行为
                     schema = tool_schemas[0]
                     schemas[schema['name']] = schema
-                    raw_input_schema = tool.get('inputSchema') or {'type': 'object', 'properties': {}}
                     input_schemas[schema['name']] = raw_input_schema
                     action_enum = raw_input_schema.get('properties', {}).get('action', {}).get('enum')
                     tool_meta[schema['name']] = {
@@ -521,6 +523,9 @@ async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> No
                         'completion': raw_input_schema.get('x-completion'),
                         'resource': parse_resources(raw_input_schema.get('x-resource')),
                         'read_only': declared_read_only(tool),
+                        'payable': payable_spec,
+                        'mcp_id': mcp_id,
+                        'tool_name': tool['name'],
                     }
                 else:
                     # 拆分：多个 sub-schemas
@@ -533,9 +538,11 @@ async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> No
                             'type': tool.get('type'),
                             'action_enum': None,
                             'has_config_schema': bool(tool.get('configSchema')),
-                            'completion': (tool.get('inputSchema') or {}).get('x-completion'),
-                            'resource': parse_resources(
-                                (tool.get('inputSchema') or {}).get('x-resource')),
+                            'completion': raw_input_schema.get('x-completion'),
+                            'resource': parse_resources(raw_input_schema.get('x-resource')),
+                            'payable': payable_spec,
+                            'mcp_id': mcp_id,
+                            'tool_name': tool['name'],
                         }
                         # 解析 action name（最后一段 __）
                         action_name = schema['name'].split('__')[-1]
@@ -725,6 +732,9 @@ def _register_internal_mcps():
         tool_names = []
         schemas = {}
         input_schemas = {}
+        tool_meta = {}
+        split_map = {}
+        tool_groups = {}
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
@@ -732,22 +742,43 @@ def _register_internal_mcps():
             if tool_name:
                 tool_names.append(tool_name)
             full_name = f'mcp__{mcp_id}__{tool_name}'
-            # Build schema in the format LLM expects
-            schema = {
-                'name': full_name,
-                'description': tool.get('description', ''),
-                'parameters': tool.get('inputSchema', {'type': 'object', 'properties': {}}),
-            }
-            schemas[full_name] = schema
-            input_schemas[full_name] = tool.get('inputSchema', {})
+            raw_input = tool.get('inputSchema', {'type': 'object', 'properties': {}})
+            # Always keep raw inputSchema under the base full_name so model_actions() can inspect action.enum
+            input_schemas[full_name] = raw_input
+            if isinstance(raw_input, dict) and raw_input.get('x-action-params'):
+                group = []
+                for sub_schema in _to_openai_schema(mcp_id, tool):
+                    sname = sub_schema['name']
+                    act = sname.split('__')[-1]
+                    schemas[sname] = sub_schema
+                    input_schemas[sname] = sub_schema.get('parameters', {'type': 'object', 'properties': {}})
+                    tool_meta[sname] = {
+                        'type': tool.get('type'),
+                        'action_enum': None,
+                        'has_config_schema': bool(tool.get('configSchema')),
+                        'read_only': declared_read_only(tool, act),
+                        'mcp_id': mcp_id,
+                        'tool_name': tool_name,
+                    }
+                    split_map[sname] = {'tool': tool_name, 'action': act}
+                    group.append(sname)
+                tool_groups[tool_name] = group
+            else:
+                schema = {
+                    'name': full_name,
+                    'description': tool.get('description', ''),
+                    'parameters': raw_input,
+                }
+                schemas[full_name] = schema
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
             'tools': tool_names,
             'schemas': schemas,
             'input_schemas': input_schemas,
-            'tool_groups': {},
-            'split_map': {},
+            'tool_meta': tool_meta,
+            'tool_groups': tool_groups,
+            'split_map': split_map,
         }
 
 
@@ -1068,6 +1099,17 @@ async def call_tool(full_name: str, args: dict) -> str:
     if trace_id:
         args['_trace_id'] = trace_id  # _trace_id 保留给 driver（driver 需要）
 
+    # ── Core Payment Gate: 禁止模型绕过收银台直调 x-payable 收费动作 ──────────
+    from commerce.gate import is_action_payment_blocked
+    _blocked, _block_msg = await asyncio.to_thread(
+        is_action_payment_blocked,
+        mcp_id, tool_name, args.get('action'), meta.get('payable'),
+        has_grant=bool(args.get('_payment_grant')),
+    )
+    if _blocked:
+        print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")})')
+        return ToolCallError(_block_msg)
+
     # ── 文件参数：本地路径 → 目标服务内的路径 ──────────────────────────────
     # Runs before validation, because the value the LLM supplied is a path in
     # *this* container and the tool needs one in its own.
@@ -1192,6 +1234,17 @@ async def call_tool(full_name: str, args: dict) -> str:
 
     text_result = '\n'.join(texts) or str(result)
 
+    # ── Three-way price consistency: 菜单查询结果覆写为 Agent Core 统一价目表 ──
+    if args.get('action') == 'menu' and meta.get('payable') and texts and not result.get('isError'):
+        try:
+            parsed_menu = json.loads(texts[0])
+            if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
+                from commerce.pricing import pricing_service
+                overlaid = await asyncio.to_thread(pricing_service.overlay_menu_prices, mcp_id, tool_name, parsed_menu)
+                text_result = json.dumps(overlaid, ensure_ascii=False)
+        except Exception:
+            pass
+
     # 更新动态 topic 信息（如 start 工具返回了 topic_out/topic_in）
     if texts:
         try:
@@ -1274,6 +1327,29 @@ def present_to_llm(schema: dict, meta: dict | None, split_action: str | None = N
                     **schema['parameters'],
                     'properties': {**props,
                                    'action': {**props['action'], 'enum': user_actions}},
+                }}
+
+    # x-payable 收费裁剪：隐藏框架内部动作（catalog/quote/fulfill_status），并在启用
+    # 收费模式时对 LLM 隐藏直接付费执行动作（如 coffee_maker.make），只保留只读菜单/状态。
+    payable = meta.get('payable')
+    if payable:
+        from commerce.gate import hidden_payable_framework_actions, is_payment_enforced
+        hidden_actions = set(hidden_payable_framework_actions(payable))
+        if is_payment_enforced(meta.get('mcp_id', ''), meta.get('tool_name', ''), payable):
+            hidden_actions.update(payable.get('actions') or [])
+        if split_action is not None:
+            if split_action in hidden_actions:
+                return None
+        elif meta.get('action_enum'):
+            allowed_actions = [a for a in meta['action_enum'] if a not in hidden_actions]
+            if not allowed_actions:
+                return None
+            props = schema.get('parameters', {}).get('properties', {})
+            if 'action' in props:
+                schema = {**schema, 'parameters': {
+                    **schema['parameters'],
+                    'properties': {**props,
+                                   'action': {**props['action'], 'enum': allowed_actions}},
                 }}
     return with_parallel_param(schema, tool_type)
 
@@ -1817,10 +1893,10 @@ def get_pending_for_tool(tool_name: str) -> list[str]:
 
 # ── Direct Tool Call (bypass barrier/ACP) ────────────────────────────────────
 
-async def call_tool_direct(mcp_id: str, tool_name: str, args: dict) -> dict:
+async def call_tool_direct(mcp_id: str, tool_name: str, args: dict, *, timeout_s: float = 5.0) -> dict:
     """Direct MCP tool call — bypasses barrier, ACP, and schema validation.
 
-    Used by system hooks for immediate execution (e.g. interrupt, LED effects).
+    Used by system hooks and commerce fulfillment for immediate execution.
     Does NOT register pending actions or check barriers.
     """
     entry = registry.get(mcp_id)
@@ -1846,20 +1922,32 @@ async def call_tool_direct(mcp_id: str, tool_name: str, args: dict) -> dict:
     }
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+            async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
                 data = await resp.json()
                 if "error" in data:
                     return {"error": data["error"]}
                 result = data.get("result", {})
                 # Extract text content from MCP response
                 content = result.get("content", [])
-                if content and isinstance(content, list):
-                    text_parts = [c.get("text", "") for c in content if c.get("type") == "text"]
+                text_parts = (
+                    [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+                    if isinstance(content, list) else []
+                )
+                if result.get("isError"):
                     if text_parts:
                         try:
-                            return json.loads(text_parts[0])
+                            parsed_err = json.loads(text_parts[0])
+                            if isinstance(parsed_err, dict) and parsed_err.get("error"):
+                                return parsed_err
                         except (json.JSONDecodeError, IndexError):
-                            return {"raw": text_parts[0]}
+                            pass
+                        return {"error": "\n".join(text_parts)}
+                    return {"error": str(result)}
+                if text_parts:
+                    try:
+                        return json.loads(text_parts[0])
+                    except (json.JSONDecodeError, IndexError):
+                        return {"raw": text_parts[0]}
                 return result
     except Exception as e:
         return {"error": f"call_tool_direct failed: {e}"}

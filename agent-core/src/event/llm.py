@@ -1935,12 +1935,17 @@ class Event:
         cards = layout.get('cards', [])
         exec_conns = layout.get('execConnections', [])
 
-        # 找到 agentcore 卡片的 cardId
-        core_card_ids = {c['id'] for c in cards if c.get('mcpId') == 'agentcore'}
+        # 找到 agentcore 的 decision_core 卡片 cardId（排除同属 agentcore 的 payment_cashier 等）
+        core_card_ids = {
+            c['id'] for c in cards
+            if c.get('mcpId') == 'agentcore' and c.get('toolName') in (None, '', 'decision_core')
+        }
 
         # 从 executor connections 直接收集绑定的工具 schemas
         schemas = []
+        seen_schema_names = set()
         self._bound_instance_ids = {}  # full_name → card_id (for multiInstance tools)
+        wired_cashier_ids = []
         for ec in exec_conns:
             if ec.get('fromCardId') not in core_card_ids:
                 continue
@@ -1949,6 +1954,8 @@ class Event:
             card_id = ec.get('toCardId', '')
             if not mcp_id or not tool_name:
                 continue
+            if mcp_id == 'agentcore' and tool_name == 'payment_cashier' and card_id:
+                wired_cashier_ids.append(card_id)
             # 从 mcp_client registry 中取该工具的 schema
             info = mcp_client.registry.get(mcp_id)
             if not info or not info.get('online'):
@@ -1968,7 +1975,8 @@ class Event:
             schema = info.get('schemas', {}).get(full_name)
             if schema:
                 presented = mcp_client.present_to_llm(schema, _meta.get(full_name))
-                if presented is not None:
+                if presented is not None and presented['name'] not in seen_schema_names:
+                    seen_schema_names.add(presented['name'])
                     schemas.append(presented)
             else:
                 # 检查是否有拆分的子工具（x-action-params 拆分）
@@ -1979,11 +1987,50 @@ class Event:
                     presented = mcp_client.present_to_llm(
                         s, _meta.get(split_name),
                         split_action=_split.get(split_name, {}).get('action'))
-                    if presented is None:
+                    if presented is None or presented['name'] in seen_schema_names:
                         continue
+                    seen_schema_names.add(presented['name'])
                     schemas.append(presented)
                     if card_id:
                         self._bound_instance_ids[split_name] = card_id
+
+        # 经由 payment_cashier 放行的 x-payable 卡片：向 LLM 暴露其只读动作（如 menu/status），
+        # 同时由 present_to_llm 裁掉收费执行动作与内部报价动作。
+        if wired_cashier_ids:
+            payable_conns = layout.get('payableConnections', []) or []
+            card_by_id = {c.get('id'): c for c in cards if isinstance(c, dict) and c.get('id')}
+            for pc in payable_conns:
+                if pc.get('fromCardId') not in wired_cashier_ids:
+                    continue
+                to_card = card_by_id.get(pc.get('toCardId')) or {}
+                pmcp_id = pc.get('toMcpId') or to_card.get('mcpId') or ''
+                ptool = pc.get('toToolName') or to_card.get('toolName') or ''
+                if not pmcp_id or not ptool:
+                    continue
+                pinfo = mcp_client.registry.get(pmcp_id)
+                if not pinfo or not pinfo.get('online'):
+                    continue
+                pfull = f"mcp__{pmcp_id}__{ptool}"
+                pmeta = pinfo.get('tool_meta', {})
+                psplit = pinfo.get('split_map', {})
+                pschema = pinfo.get('schemas', {}).get(pfull)
+                if pschema:
+                    presented = mcp_client.present_to_llm(pschema, pmeta.get(pfull))
+                    if presented is not None and presented['name'] not in seen_schema_names:
+                        seen_schema_names.add(presented['name'])
+                        schemas.append(presented)
+                else:
+                    for split_name in pinfo.get('tool_groups', {}).get(ptool, []):
+                        s = pinfo.get('schemas', {}).get(split_name)
+                        if not s:
+                            continue
+                        presented = mcp_client.present_to_llm(
+                            s, pmeta.get(split_name),
+                            split_action=psplit.get(split_name, {}).get('action'))
+                        if presented is None or presented['name'] in seen_schema_names:
+                            continue
+                        seen_schema_names.add(presented['name'])
+                        schemas.append(presented)
 
         # Peer tools are deliberately **not** added here. They reach the model
         # through the `peer_tools` / `peer_call` pair instead (peer/delegation.py),
@@ -2746,6 +2793,15 @@ class Event:
 
         # 性能追踪（开放 span 式）
         _trace_id = str(uuid4())
+        from commerce.gate import current_origin_channel_var, current_turn_id_var
+        current_turn_id_var.set(_trace_id)
+        _chan_ids = _trigger_channel_ids(trigger_event)
+        _chan_msg_ids = trigger_event.get('_channel_message_ids') or []
+        if _chan_ids:
+            _origin_ch = f'channel:{_chan_ids[0]}' + (f':{_chan_msg_ids[0]}' if _chan_msg_ids else '')
+        else:
+            _origin_ch = str(trigger_event.get('source') or 'voice')
+        current_origin_channel_var.set(_origin_ch)
         _turn_start_ts = time.time()
         _spans = []  # 收集所有 span
         _spans_committed = 0  # 已落盘的 span 数（turn 跑到一半也提交，见 _flush_spans）

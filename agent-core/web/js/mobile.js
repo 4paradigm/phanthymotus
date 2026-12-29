@@ -174,6 +174,7 @@ function _triggerSettingsAction(action) {
     'history': 'btn-history',
     'agent-def': 'btn-agent-def',
     'channels': 'btn-channels',
+    'payments': 'btn-payments',
     'deploy': 'btn-deploy',
     'performance': 'btn-performance',
     'usage': 'btn-usage',

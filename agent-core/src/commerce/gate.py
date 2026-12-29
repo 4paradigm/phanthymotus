@@ -1,0 +1,217 @@
+"""Canvas payment wiring, x-payable security gate, and LLM turn context propagation.
+
+Enforces the Core half of the Double-Gate architecture:
+  1. Parses `canvas_layout.payableConnections` (`payment_cashier` -> `x-payable` cards).
+  2. Hides raw `x-payable.actions` AND internal framework actions (`catalog`, `quote`,
+     `fulfill_status`) from the LLM while preserving read-only actions (`menu`, `status`).
+  3. Blocks direct `mcp_client.call_tool` / peer / manual execution of gated paid actions
+     unless accompanied by a valid `_payment_grant` or `payment_mode == 'disabled'`.
+"""
+
+from __future__ import annotations
+
+import contextvars
+from typing import Any
+
+import config
+from commerce.store import commerce_store
+
+
+# Propagated by event/llm.py per turn so order_request_*/order_confirm_change
+# enforce strict cross-turn confirmation (current_turn_id != proposal_turn_id).
+current_turn_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    'commerce_current_turn_id', default=''
+)
+current_origin_channel_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    'commerce_current_origin_channel', default='voice'
+)
+
+
+def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return normalized `x-payable` spec if valid (`motus.payable/1`), else None."""
+    if not isinstance(raw_input_schema, dict):
+        return None
+    spec = raw_input_schema.get('x-payable')
+    if not isinstance(spec, dict):
+        return None
+    if spec.get('protocol') != 'motus.payable/1':
+        return None
+    actions = [str(a) for a in (spec.get('actions') or []) if isinstance(a, str) and a]
+    if not actions:
+        return None
+    return {
+        'protocol': 'motus.payable/1',
+        'actions': actions,
+        'catalog_action': str(spec.get('catalog_action') or 'catalog'),
+        'quote_action': str(spec.get('quote_action') or 'quote'),
+        'fulfill_status_action': str(spec.get('fulfill_status_action') or 'fulfill_status'),
+        'cancel_item_action': spec.get('cancel_item_action'),
+        'currency': str(spec.get('currency') or 'CNY'),
+        'cancellable_after_fulfill_start': bool(spec.get('cancellable_after_fulfill_start', False)),
+        'supports_partial_fulfill': bool(spec.get('supports_partial_fulfill', False)),
+        'require_grant': bool(spec.get('require_grant', True)),
+    }
+
+
+def hidden_payable_framework_actions(payable_spec: dict[str, Any] | None) -> set[str]:
+    """Actions reserved for Core framework orchestration — never exposed to LLM."""
+    if not payable_spec:
+        return set()
+    out = {
+        payable_spec.get('catalog_action') or 'catalog',
+        payable_spec.get('quote_action') or 'quote',
+        payable_spec.get('fulfill_status_action') or 'fulfill_status',
+    }
+    if payable_spec.get('cancel_item_action'):
+        out.add(str(payable_spec['cancel_item_action']))
+    return {a for a in out if a}
+
+
+def cashier_bindings_from_layout(layout: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Inspect canvas_layout and return active cashier chains:
+       decision_core --(execConnections)--> payment_cashier --(payableConnections)--> x-payable card.
+    """
+    if layout is None:
+        layout = config.main.get('canvas_layout', {}) or {}
+    cards = layout.get('cards', []) or []
+    exec_conns = layout.get('execConnections', []) or []
+    payable_conns = layout.get('payableConnections', []) or []
+
+    card_by_id = {c.get('id'): c for c in cards if isinstance(c, dict) and c.get('id')}
+    core_card_ids = {
+        c['id'] for c in cards
+        if isinstance(c, dict) and c.get('mcpId') == 'agentcore' and c.get('toolName') == 'decision_core'
+    }
+    if not core_card_ids:
+        # Backward-compat with layouts where decision_core was matched only by mcpId == 'agentcore'
+        core_card_ids = {
+            c['id'] for c in cards
+            if isinstance(c, dict) and c.get('mcpId') == 'agentcore' and c.get('toolName') in (None, '', 'decision_core')
+        }
+
+    wired_cashiers: set[str] = set()
+    for ec in exec_conns:
+        if ec.get('fromCardId') not in core_card_ids:
+            continue
+        if ec.get('toMcpId') == 'agentcore' and ec.get('toToolName') == 'payment_cashier':
+            cid = ec.get('toCardId')
+            if cid:
+                wired_cashiers.add(cid)
+
+    cashier_to_targets: dict[str, list[dict[str, str]]] = {cid: [] for cid in wired_cashiers}
+    target_to_cashier: dict[tuple[str, str], str] = {}
+
+    for pc in payable_conns:
+        from_id = pc.get('fromCardId')
+        to_id = pc.get('toCardId')
+        to_card = card_by_id.get(to_id) or {}
+        mcp_id = pc.get('toMcpId') or to_card.get('mcpId') or ''
+        tool_name = pc.get('toToolName') or to_card.get('toolName') or ''
+        if not from_id or not mcp_id or not tool_name:
+            continue
+        if from_id in wired_cashiers:
+            entry = {'card_id': to_id or '', 'mcp_id': mcp_id, 'tool_name': tool_name}
+            if entry not in cashier_to_targets[from_id]:
+                cashier_to_targets[from_id].append(entry)
+            target_to_cashier[(mcp_id, tool_name)] = from_id
+
+    return {
+        'wired_cashiers': wired_cashiers,
+        'cashier_to_targets': cashier_to_targets,
+        'target_to_cashier': target_to_cashier,
+    }
+
+
+def cashier_card_config(card_id: str) -> dict[str, Any]:
+    """Read local instance config for a placed payment_cashier card."""
+    saved = config.main.get(f'tool_config:agentcore:payment_cashier:{card_id}', None) or {}
+    return {
+        'payment_provider_id': str(saved.get('payment_provider_id') or '').strip(),
+        'order_timeout_s': int(saved.get('order_timeout_s') or 180),
+        'confirm_timeout_s': int(saved.get('confirm_timeout_s') or 30),
+        'max_queued_paid_orders': int(saved.get('max_queued_paid_orders') or 5),
+    }
+
+
+def is_payment_enforced(mcp_id: str, tool_name: str, payable_spec: dict[str, Any] | None) -> bool:
+    """True if paid actions on (mcp_id, tool_name) MUST go through payment_cashier."""
+    if not payable_spec:
+        return False
+    policy = commerce_store.get_price_policy(mcp_id, tool_name)
+    if policy.get('payment_mode') == 'disabled':
+        return False
+    # Enforced if wired under a payment_cashier OR if driver declares require_grant with default required mode.
+    bindings = cashier_bindings_from_layout()
+    if (mcp_id, tool_name) in bindings['target_to_cashier']:
+        return True
+    return bool(payable_spec.get('require_grant', True))
+
+
+def is_action_payment_blocked(
+    mcp_id: str,
+    tool_name: str,
+    action: str | None,
+    payable_spec: dict[str, Any] | None,
+    *,
+    has_grant: bool = False,
+) -> tuple[bool, str]:
+    """Check whether a direct call to (mcp_id, tool_name, action) must be blocked by the Core gate."""
+    if not payable_spec or not action:
+        return False, ''
+    if action in hidden_payable_framework_actions(payable_spec):
+        return True, f'[{tool_name}] 动作 "{action}" 为框架内部报价/对账接口，禁止模型直接调用。'
+    if action in payable_spec.get('actions', []):
+        if has_grant:
+            return False, ''
+        if is_payment_enforced(mcp_id, tool_name, payable_spec):
+            return (
+                True,
+                f'[{tool_name}] 动作 "{action}" 为收费动作，禁止绕过收银台直调。'
+                '请使用 payment_cashier 的 order_create 工具发起订单与收款。',
+            )
+    return False, ''
+
+
+def find_payable_target_for_cashier(
+    cashier_card_id: str,
+    target_tool: str,
+    *,
+    registry: dict[str, Any],
+    layout: dict[str, Any] | None = None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Resolve `target_tool` (short name or `mcp__id__tool`) wired under `cashier_card_id`."""
+    bindings = cashier_bindings_from_layout(layout)
+    targets = bindings['cashier_to_targets'].get(cashier_card_id, [])
+    if not targets and not cashier_card_id:
+        # Fallback if a single cashier is wired on canvas
+        all_t = [t for ts in bindings['cashier_to_targets'].values() for t in ts]
+        targets = all_t
+
+    clean = str(target_tool or '').strip()
+    for t in targets:
+        mcp_id = t['mcp_id']
+        tool_name = t['tool_name']
+        full = f'mcp__{mcp_id}__{tool_name}'
+        if clean in (tool_name, full):
+            info = registry.get(mcp_id) or {}
+            # Find payable spec from tool_meta or input_schemas
+            payable = None
+            for meta in (info.get('tool_meta') or {}).values():
+                if isinstance(meta, dict) and meta.get('payable') and meta.get('tool_name', tool_name) == tool_name:
+                    payable = meta['payable']
+                    break
+            if payable is None:
+                raw_schema = (info.get('input_schemas') or {}).get(full)
+                payable = parse_payable_spec(raw_schema)
+            if payable is None:
+                # Look up persisted MCP tool list
+                for m in config.main.get('services', {}).get('mcp', []) or []:
+                    if m.get('id') != mcp_id:
+                        continue
+                    for td in m.get('tools') or []:
+                        if isinstance(td, dict) and td.get('name') == tool_name:
+                            payable = parse_payable_spec(td.get('inputSchema'))
+                            break
+            if payable:
+                return mcp_id, tool_name, payable
+    return None
