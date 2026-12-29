@@ -105,6 +105,29 @@ class MissedChannelReplyWarningTest(unittest.TestCase):
         self.assertEqual(trigger['_channel_message_ids'], ['om_human'])
 
 
+class ChannelReplyBindingTest(unittest.TestCase):
+    def test_all_reply_cards_share_one_model_tool_schema(self):
+        name = 'mcp__channel__channel_reply'
+        cards = ['fanshi-reply', 'feishu-reply']
+        layout = {
+            'cards': [{'id': 'core', 'mcpId': 'agentcore'}],
+            'execConnections': [
+                {'fromCardId': 'core', 'toMcpId': 'channel',
+                 'toToolName': 'channel_reply', 'toCardId': card}
+                for card in cards
+            ],
+        }
+        schema = {'name': name}
+        registry = {'channel': {'online': True, 'schemas': {name: schema}}}
+        event = _llm_mod.Event()
+        with mock.patch.object(config, 'main', {'canvas_layout': layout}), \
+             mock.patch.dict(mcp_client.registry, registry, clear=True), \
+             mock.patch.object(mcp_client, 'present_to_llm', return_value=schema):
+            self.assertEqual(event._get_bound_tool_schemas(), [schema])
+        self.assertEqual(event._bound_reply_instances, cards)
+        self.assertNotIn(name, event._bound_instance_ids)
+
+
 class ChannelReplyToolCallErrorAccountingTest(unittest.TestCase):
     """Non-'Error'-prefixed `ToolCallError` (e.g. schema validation `参数校验失败: ...`)
     must not count as a delivered `channel_reply`."""
