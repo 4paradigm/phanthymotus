@@ -243,17 +243,30 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
         })
         self.received.assert_not_awaited()
 
+        response = await self.client.post(self.url, content=_encrypted_event('31', 2))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.adapter.status(), 'degraded')
+        self.assertEqual(self.adapter._drop_counts['wrong group'], 1)
+        self.received.assert_not_awaited()
+
         body = _encrypted_event(GROUP_ID, 9007199254740997)
-        for payload in (body, body, _encrypted_event('31', 2)):
+        for payload in (body, body):
             response = await self.client.post(self.url, content=payload)
             self.assertEqual(response.status_code, 200)
 
+        self.assertEqual(self.adapter.status(), 'connected')
         self.received.assert_awaited_once()
         message = self.received.await_args.args[0]
         self.assertEqual((message.channel_id, message.chat_id, message.message_id),
                          ('qa', GROUP_ID, '9007199254740997'))
         self.assertEqual((message.user_id, message.text), ('alice', '你好'))
         self.secondary.assert_not_awaited()
+
+    async def test_unadmitted_message_keeps_listener_unverified(self):
+        self.received.return_value = None
+        response = await self.client.post(self.url, content=_encrypted_event(GROUP_ID, 8))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.adapter.status(), 'degraded')
 
     async def test_internal_value_error_is_not_reported_as_bad_request(self):
         self.received.side_effect = ValueError('inbound processing failed')
@@ -380,6 +393,8 @@ class FanshiReplyTest(unittest.IsolatedAsyncioTestCase):
 
         messages = [payload['message'] for payload in posted]
         self.assertEqual([message['header']['toid'] for message in messages], [[int(GROUP_ID)]] * 2)
+        for payload in posted:
+            self.assertIn(f'"toid": [{GROUP_ID}]', json.dumps(payload))
         self.assertEqual([message['body'][0]['type'] for message in messages], ['TEXT', 'IMAGE'])
 
 

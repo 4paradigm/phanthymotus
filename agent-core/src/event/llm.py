@@ -3247,7 +3247,7 @@ class Event:
                         else:
                             result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
-                        if _dispatch_ok and not _bar_needed and mcp_client.get_pending_actions():
+                        if not route_error and not _bar_needed and mcp_client.get_pending_actions():
                             import hooks as _hooks
                             parts = name.split('__')
                             _mcp_id = parts[1] if len(parts) > 1 else ''

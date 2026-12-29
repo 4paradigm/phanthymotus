@@ -228,16 +228,21 @@ class FanshiAdapter(ChannelAdapter):
         except (ValueError, RecursionError, asyncio.TimeoutError, ClientDisconnect):
             return reply(400)
         try:
-            await self.accept_event(event)
+            admitted = await self.accept_event(event)
         except FanshiEventError:
             return reply(400)
-        # A challenge alone does not prove that the gateway forwards POST bodies.
-        self._inbound_verified = True
+        # Verify this channel only after a message was admitted by Agent Core.
+        if admitted:
+            self._inbound_verified = True
         return reply(200, 'ok')
 
-    async def accept_event(self, event: dict):
-        if event.get('eventtype') != 'MESSAGE_RECEIVE' or str(event.get('groupid')) != self.config['group_id']:
-            return
+    async def accept_event(self, event: dict) -> bool:
+        if event.get('eventtype') != 'MESSAGE_RECEIVE':
+            self._sample_drop('unhandled event')
+            return False
+        if str(event.get('groupid')) != self.config['group_id']:
+            self._sample_drop('wrong group')
+            return False
         message = event.get('message')
         if not isinstance(message, dict):
             raise FanshiEventError('Missing Fanshi+ message')
@@ -245,7 +250,8 @@ class FanshiAdapter(ChannelAdapter):
         if not isinstance(header, dict) or not isinstance(body, list):
             raise FanshiEventError('Invalid Fanshi+ message')
         if header.get('totype') != 'GROUP' or str(header.get('toid')) != self.config['group_id']:
-            return
+            self._sample_drop('wrong destination')
+            return False
         sender, message_id = header.get('fromuserid'), header.get('messageid')
         if (not isinstance(sender, str) or not 1 <= len(sender) <= 128
                 or type(message_id) not in (int, str) or not 1 <= len(str(message_id)) <= 128):
@@ -254,15 +260,15 @@ class FanshiAdapter(ChannelAdapter):
                        and item.get('type') == 'TEXT' and isinstance(item.get('content'), str))[:8192]
         if sender == self.config['robot_account']:
             self._sample_drop('own message')
-            return
+            return False
         if self._is_duplicate(str(message_id)):
-            return
+            return False
         if not text.strip():
             self._sample_drop('non-text message')
-            return
+            return False
         sender_type = 'bot' if header.get('fromtype') in ('BOT', 'ROBOT', 'APP') else 'user'
         try:
-            await self._on_message(InboundMessage(
+            admitted = await self._on_message(InboundMessage(
                 platform=self.platform, channel_id=self.channel_id, user_id=sender,
                 chat_id=self.config['group_id'], display_name=sender, text=text,
                 message_id=str(message_id), sender_type=sender_type, chat_type='group',
@@ -270,6 +276,7 @@ class FanshiAdapter(ChannelAdapter):
         except Exception:
             self._seen_ids.pop(str(message_id), None)
             raise
+        return admitted is True
 
     def decode_callback(self, body: bytes) -> dict:
         return _decode_event(body, self._aes_key)
@@ -301,6 +308,8 @@ class FanshiAdapter(ChannelAdapter):
 
         sent = []
         for label, part in parts:
+            # The Office webhook sender uses a numeric toid. Python encodes the
+            # integer exactly; never pass this ID through a floating-point value.
             payload = {'message': {'header': {'toid': [int(msg.chat_id)]}, 'body': [part]}}
             try:
                 await self._post(session, payload)
