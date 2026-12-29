@@ -1089,6 +1089,9 @@ async def _do_start_project_impl():
             if isinstance(descriptor, dict) and descriptor:
                 if reachable and conn.get('format') in velocity_formats:
                     # dry_run can be turned off. Only permanent preview markers count.
+                    # Drivers #1077 / #1103 supply these fields. Without a marker
+                    # treat the card as capable of motion. If all cards are
+                    # unmarked we cannot infer a mixed preview from legacy data.
                     preview_only.setdefault(port_idx, {})[target['id']] = (
                         descriptor.get('physical_output') is False
                         or descriptor.get('limits_source') == 'preview_policy'

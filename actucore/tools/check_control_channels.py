@@ -1,4 +1,7 @@
-"""用配套驱动的本地源码离线对照 Core 的速度通道、分组和冲突判断。"""
+"""手工运行的跨仓检查。用可信的配套驱动源码离线对照速度通道、分组和冲突判断。
+
+普通单仓测试不包含另一仓的源码。修改通道常量或解析规则后须同时核对两端。
+"""
 import argparse
 from pathlib import Path
 import sys
@@ -16,8 +19,12 @@ def main():
 
     if driver.VELOCITY_FORMATS != VELOCITY_FORMATS:
         raise SystemExit(f"速度格式不同，Core {VELOCITY_FORMATS}，驱动 {driver.VELOCITY_FORMATS}")
-    if set(negotiate._OTHER_CHANNELS) != set(driver._OTHER_CHANNELS):
-        raise SystemExit(f"控制通道不同，Core {negotiate._OTHER_CHANNELS}，驱动 {driver._OTHER_CHANNELS}")
+    core_channels = getattr(negotiate, "_OTHER_CHANNELS", None)
+    driver_channels = getattr(driver, "_OTHER_CHANNELS", None)
+    if core_channels is None or driver_channels is None:
+        raise SystemExit(f"无法读取控制通道 _OTHER_CHANNELS，Core {core_channels}，驱动 {driver_channels}")
+    if set(core_channels) != set(driver_channels):
+        raise SystemExit(f"控制通道不同，Core {core_channels}，驱动 {driver_channels}")
 
     base = dict(control_interface="motus.control/1", mode="twist", dof=6, force_torque=None,
                 joint_names="vx vy vz wx wy wz".split(),
@@ -30,7 +37,12 @@ def main():
                       ({"frame": name + "_link"}, name)])
     cases.extend([({"resource": "Base"}, "拒绝"),
                   ({"format": VELOCITY_FORMATS["base"], "frame": "head_link"}, "拒绝")])
-    for channel in driver._OTHER_CHANNELS:
+    # An omitted group format becomes an internal empty string *after*
+    # parsing. On the wire an explicitly empty format is invalid on both sides.
+    group = dict(name="twist", offset=0, count=6, unit="m/s", resource="base")
+    cases.extend([({"groups": [group]}, "base"),
+                  ({"groups": [dict(group, format="")]}, "拒绝")])
+    for channel in driver_channels:
         groups = [dict(name="other", offset=0, count=6, unit="rad/s", resource=channel)]
         cases.extend([({"groups": groups, "frame": "base_link"}, None),
                       ({"groups": groups, "resource": "head"}, "拒绝")])

@@ -162,9 +162,9 @@ class VLAPlugin:
         self._out_mode = str(self._cfg.get("action_space") or "joint_position")
 
         # start/stop/config arrive on separate threads (ThreadingHTTPServer).
-        # The lock guards bookkeeping only — never a provider construction, an
-        # inference, or a node start/stop, or a stop would queue behind the
-        # start it is meant to cancel.
+        # The lock guards bookkeeping and the final publish so stop cannot
+        # overtake it. A slow publish also delays info/config. Never hold the
+        # lock across provider construction, inference or node start/stop.
         self._lock = threading.RLock()
         self._provider = None
         self._descriptor: dict = {}
@@ -466,9 +466,7 @@ class VLAPlugin:
                 f"provider {provider_name!r} 不可用"
                 + (f"：{detail}" if detail else f"，可用的有 {sorted(providers)}"))
 
-        # Deliberately outside `_lock` — the comment on that lock says it guards
-        # bookkeeping only, never a provider construction, or a stop would queue
-        # behind the download it is meant to cancel.
+        # Keep provider construction outside the lock so stop can cancel a download.
         self._starting = True
         self._load_status = ""
         try:

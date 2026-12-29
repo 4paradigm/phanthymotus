@@ -457,6 +457,54 @@ def test_target_labels_do_not_grant_new_rotate_permissions(descriptor, actuator,
     card.dispatch("navi", {"action": "stop"})
 
 
+@pytest.mark.parametrize("limits,field", [
+    ("invalid", "limits"),
+    ({"upper": "invalid"}, "limits.upper"),
+    ({"lower": {"vx": 0}}, "limits.lower"),
+    ({"upper": [0, 0]}, "limits.upper"),
+    ({"lower": [None, 0, 0, 0, 0, 0]}, "limits.lower[0]"),
+    ({"upper": [0, False, 0, 0, 0, 0]}, "limits.upper[1]"),
+    ({"lower": [0, 0, 0, 0, "0", 0]}, "limits.lower[4]"),
+    ({"upper": [0, 0, 0, 0, float("nan"), 0]}, "limits.upper[4]"),
+    ({"lower": [0, 0, 0, 0, 0, float("-inf")]}, "limits.lower[5]"),
+    ({"upper": [0, 0, 0, 0, 0, 10**400]}, "limits.upper[5]"),
+    ({"lower": [0, 0, 0, 0, 1, 0], "upper": [0] * 6}, "limits.lower[4]"),
+    ({"min_magnitude": 1}, "limits.min_magnitude"),
+    ({"min_magnitude_moving": [0, 0, 0, 0, 0, {}]}, "limits.min_magnitude_moving[5]"),
+])
+def test_bad_primary_head_limits_refuse_before_open(limits, field):
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("invalid limits must not open a publisher")
+    descriptor = dict(_head_servo_descriptor(), limits=limits)
+    result = card.dispatch("navi", {"action": "start", "control_interface": descriptor})
+    assert result["state"] == "error"
+    assert "cmd（port 0）" in result["message"] and field in result["message"]
+    assert not card._starting and not card._running and not card._descriptor
+
+
+def test_invalid_limits_report_both_ports_and_allow_corrected_restart():
+    card = _card()
+    card._open_publisher = lambda: pytest.fail("invalid limits must not open a publisher")
+    base, head = _loco_servo_descriptor(), _head_servo_descriptor()
+    args = {"action": "start", "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+            "control_interfaces": {"0": base, "2": head}}
+    # The first vx limit already shows translation. Still validate the other axes.
+    base["limits"]["lower"][1] = {}
+    head["limits"]["upper"] = 0.
+    result = card.dispatch("navi", args)
+    assert result["state"] == "error"
+    for detail in ("cmd（port 0）", "limits.lower[1]", "head_cmd（port 2）", "limits.upper"):
+        assert detail in result["message"], result
+    assert not card._starting and not card._running and not card._head_descriptor
+    assert card._published == card._head_published == 0
+    base["limits"]["lower"][1] = 0.
+    head["limits"]["upper"] = tuple(_head_servo_descriptor()["limits"]["upper"])
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    assert card.dispatch("navi", args)["state"] == "running"
+    assert card._config.head_wy_max == .6 and card._config.vx_max == .3
+    card.dispatch("navi", {"action": "stop"})
+
+
 @pytest.mark.parametrize("limits", [None, {}])
 def test_primary_head_cannot_navigate_even_without_declared_limits(limits):
     card = _card()

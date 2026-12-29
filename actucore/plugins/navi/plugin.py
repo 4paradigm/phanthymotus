@@ -132,12 +132,36 @@ def _sensor_qos(depth=2):
                       durability=DurabilityPolicy.VOLATILE)
 
 
-def _translates(descriptor: dict) -> bool:
-    """Whether a twist action space has a non-zero vx or vy limit."""
-    limits = descriptor.get("limits") or {}
-    return any(abs(float(bound[i] or 0.0)) > 1e-6
-               for bound in (limits.get("upper") or [], limits.get("lower") or [])
-               for i in (0, 1) if i < len(bound))
+def _check_twist_limits(descriptor: dict) -> bool:
+    """Validate the rows consumed by Navi and return whether vx or vy is available."""
+    # Legacy descriptors may omit limits. Never infer a missing axis or a zero
+    # from an invalid row, even after another axis has established translation.
+    limits = descriptor.get("limits", {})
+    if not isinstance(limits, dict):
+        raise ValueError("limits 应为对象")
+    for key in ("lower", "upper", "min_magnitude", "min_magnitude_moving"):
+        if key not in limits:
+            continue
+        row = limits[key]
+        if not isinstance(row, (list, tuple)) or len(row) != ACTION_DIM:
+            raise ValueError(f"limits.{key} 应为 {ACTION_DIM} 维速度向量")
+        for i, value in enumerate(row):
+            try:
+                valid = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                         and math.isfinite(value))
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError(f"limits.{key}[{i}] 应为有限数值")
+    lower, upper = limits.get("lower", ()), limits.get("upper", ())
+    for i, (lo, hi) in enumerate(zip(lower, upper)):
+        if lo > hi:
+            raise ValueError(f"limits.lower[{i}] 不能大于 limits.upper[{i}]")
+    return any(abs(value) > 1e-6 for row in (lower, upper) for value in row[:2])
+
+
+def _pitch_without_translation(config: policy_mod.Config) -> bool:
+    return config.wy_max > 0 and config.vx_max <= 0 and config.vy_max <= 0
 
 
 class NaviPlugin:
@@ -547,22 +571,29 @@ class NaviPlugin:
 
         problems = []
         primary_targets = ("base",) if head_descriptor else ("base", "head")
-        for port, downstream, allowed in (
-            ("cmd（port 0）", descriptor, primary_targets),
-            ("head_cmd（port 2）", head_descriptor, ("head",)),
-        ):
-            if downstream:
-                issues = negotiate.check(capabilities, downstream, label="策略",
-                                         velocity_targets=allowed)
-                problems.extend(f"{port} {issue}" for issue in issues)
+
+        def check_port(port, downstream, allowed) -> bool | None:
+            if not downstream:
+                return None
+            issues = negotiate.check(capabilities, downstream, label="策略",
+                                     velocity_targets=allowed)
+            problems.extend(f"{port} {issue}" for issue in issues)
+            try:
+                return _check_twist_limits(downstream)
+            except ValueError as exc:
+                problems.append(f"{port} {exc}")
+                return None
+
+        primary_translates = check_port("cmd（port 0）", descriptor, primary_targets)
+        head_translates = check_port("head_cmd（port 2）", head_descriptor, ("head",))
         primary = negotiate.velocity_resource(descriptor, velocity_targets=primary_targets)
-        if primary == "head" and _translates(descriptor):
+        if primary == "head" and primary_translates:
             problems.append("cmd（port 0）头部执行器不能声明底盘平动自由度（vx/vy）")
         if head_descriptor:
-            if _translates(head_descriptor):
+            if head_translates:
                 problems.append("head_cmd（port 2）只能接头部/云台旋转执行器，"
                                 "检测到下游含底盘平动自由度（vx/vy），请改接到 cmd（port 0）")
-            if descriptor and not _translates(descriptor):
+            if primary_translates is False:
                 problems.append("同时连接 cmd（port 0）与 head_cmd（port 2）时，"
                                 "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
         if problems:
@@ -605,8 +636,7 @@ class NaviPlugin:
             # Legacy single-port heads may omit resource. Use the negotiated
             # pitch capability, never the current vector or rotation alone.
             self._primary_head = primary == "head" or (
-                primary is None and self._config.wy_max > 0
-                and self._config.vx_max <= 0 and self._config.vy_max <= 0)
+                primary is None and _pitch_without_translation(self._config))
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
             self._head_ttl_ms = (negotiate.ttl_ms(rate, head_descriptor)
@@ -1020,8 +1050,7 @@ class NaviPlugin:
             if self._binding and not self._binding.get("objects"):
                 return self._error("rotate_to 需要 VOP 检测结果")
             # A stream label alone cannot authorize an explicit head action.
-            primary_pitch = (self._config.wy_max > 0 and self._config.vx_max <= 0
-                             and self._config.vy_max <= 0)
+            primary_pitch = _pitch_without_translation(self._config)
             has_primary_head = self._primary_head and primary_pitch
             has_secondary_head = (self._config.head_wz_max > 0 or self._config.head_wy_max > 0)
             # If only port 2 (head_cmd) is wired with no primary chassis on port 0,
