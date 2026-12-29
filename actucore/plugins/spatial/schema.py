@@ -172,7 +172,7 @@ def build_tool_schema(
                 },
                 "execute": {
                     "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/aperture/loop（其中 move 按部件 task_kind 自动走位姿或注视）；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/aperture）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；注意每步 frame='relative' 均相对【上一步终点】增量叠加（例如先 relative 抬手 [0,0,0.3] 后，循环左右摆应写 [0,-0.1,0]/[0,0.1,0] 而不是重复写 0.3）；精细直线操作可在 move 步骤显式传 \"motion\":\"linear\"。",
+                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/aperture/loop（其中 move 按部件 task_kind 自动走位姿或注视）；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/aperture）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；相邻同速非 wait/非 stop_on_contact 步骤自动圆角平滑过渡（若需严格停驻中间点请在步骤间插 wait）；注意每步 frame='relative' 均相对【上一步终点】增量叠加（例如先 relative 抬手 [0,0,0.3] 后，循环左右摆应写 [0,-0.1,0]/[0,0.1,0] 而不是重复写 0.3）；精细直线操作可在 move 步骤显式传 \"motion\":\"linear\"。",
                 },
                 "stop_motion": {
                     "params": ["part"],

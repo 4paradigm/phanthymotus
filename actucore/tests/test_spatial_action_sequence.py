@@ -1291,9 +1291,9 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
     })
     assert mv["ok"] is True, mv
 
-    # 2. String boolean coercion (stop_on_contact="false" must stay False, never flip to True!)
-    coerced, err = SpatialActionSequencePlugin._coerce_canvas_args({"stop_on_contact": "false", "dry_run": "true"})
-    assert err is None and coerced["stop_on_contact"] is False and coerced["dry_run"] is True
+    # 2. String boolean coercion (ping_pong="false" must stay False, never flip to True!)
+    coerced, err = SpatialActionSequencePlugin._coerce_canvas_args({"ping_pong": "false", "dry_run": "true"})
+    assert err is None and coerced["ping_pong"] is False and coerced["dry_run"] is True
     # All 3 skeleton payload shapes (joints list, name/position, names/positions) must work via _on_auto_input_ros
     import json
     class _Raw:

@@ -424,7 +424,7 @@ class SpatialActionSequencePlugin:
     _OPT_SCALAR_FIELDS = frozenset(
         {"speed", "repeat", "following_error_rad", "following_error_m"}
     )
-    _BOOL_FIELDS = frozenset({"stop_on_contact", "dry_run", "ping_pong", "include_joints"})
+    _BOOL_FIELDS = frozenset({"dry_run", "ping_pong", "include_joints"})
 
     @staticmethod
     def _parse_bool(val: Any, default: bool = False) -> bool:

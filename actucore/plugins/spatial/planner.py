@@ -378,27 +378,44 @@ class TrajectoryPlanner:
             tangents[0] = t_wrap
             tangents[-1] = t_wrap
 
-        n_steps = max(2, int(math.ceil(total_dur * self.control_hz)))
-        samples = np.zeros((n_steps, self.tree.dof), dtype=float)
-        for k in range(n_steps):
-            u = (k / float(n_steps)) if periodic else (k / float(n_steps - 1))
-            s_curved = u if periodic else _min_jerk(u)
-            seg_idx = int(np.searchsorted(s_knots, s_curved, side="right")) - 1
-            seg_idx = max(0, min(m - 2, seg_idx))
-            hi = h[seg_idx]
-            tau = max(0.0, min(1.0, (s_curved - s_knots[seg_idx]) / hi))
-            t2 = tau * tau
-            t3 = t2 * tau
-            h00 = 2.0 * t3 - 3.0 * t2 + 1.0
-            h10 = t3 - 2.0 * t2 + tau
-            h01 = -2.0 * t3 + 3.0 * t2
-            h11 = t3 - t2
-            samples[k] = (
-                h00 * knots[seg_idx]
-                + h10 * hi * tangents[seg_idx]
-                + h01 * knots[seg_idx + 1]
-                + h11 * hi * tangents[seg_idx + 1]
-            )
+        def _sample_pchip(dur_s: float) -> np.ndarray:
+            n_s = max(2, int(math.ceil(dur_s * self.control_hz)))
+            out = np.zeros((n_s, self.tree.dof), dtype=float)
+            for k in range(n_s):
+                u = (k / float(n_s)) if periodic else (k / float(n_s - 1))
+                s_curved = u if periodic else _min_jerk(u)
+                seg_idx = int(np.searchsorted(s_knots, s_curved, side="right")) - 1
+                seg_idx = max(0, min(m - 2, seg_idx))
+                hi = h[seg_idx]
+                tau = max(0.0, min(1.0, (s_curved - s_knots[seg_idx]) / hi))
+                t2 = tau * tau
+                t3 = t2 * tau
+                h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+                h10 = t3 - 2.0 * t2 + tau
+                h01 = -2.0 * t3 + 3.0 * t2
+                h11 = t3 - t2
+                out[k] = (
+                    h00 * knots[seg_idx]
+                    + h10 * hi * tangents[seg_idx]
+                    + h01 * knots[seg_idx + 1]
+                    + h11 * hi * tangents[seg_idx + 1]
+                )
+            return out
+
+        samples = _sample_pchip(total_dur)
+        # Ensure PCHIP tangents (which can reach up to 3x secant slope on periodic loops)
+        # never exceed the scaled joint velocity cap speed * act_max_vel.
+        if samples.shape[0] >= 2:
+            step_dq = np.abs(np.diff(samples, axis=0))
+            if periodic:
+                wrap_dq = np.abs(samples[0] - samples[-1]).reshape(1, -1)
+                step_dq = np.vstack([step_dq, wrap_dq])
+            max_step_allowed = v_max / self.control_hz
+            peak_ratio = float(np.max(step_dq / np.maximum(max_step_allowed, 1e-9)))
+            if peak_ratio > 1.02:
+                total_dur = total_dur * peak_ratio
+                samples = _sample_pchip(total_dur)
+        n_steps = samples.shape[0]
 
         # Zero-phase binomial smoothing [0.25, 0.5, 0.25] for corner rounding without phase lag
         if periodic and n_steps >= 6:
@@ -1085,7 +1102,7 @@ class TrajectoryPlanner:
                 seg_plan = self._plan_single_step(
                     q_cur,
                     raw_step,
-                    default_speed=speed,
+                    default_speed=step_speed,
                     q_obs=q_obs,
                 )
             else:

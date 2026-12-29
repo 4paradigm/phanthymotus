@@ -177,7 +177,7 @@ class PartSpec:
     act_indices: tuple[int, ...]
     tip_link: str
     task_kind: str  # pose | look_at | aperture
-    cost_tier: int  # 0=local chain, 1=shared ancestor chain, 2=mobile base
+    cost_tier: int  # 0=local chain, 1=shared ancestor chain
     controllable_axes: tuple[str, ...] = ()
     joint_types: tuple[str, ...] = ()
     parent_part: str | None = None
