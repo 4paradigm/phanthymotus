@@ -75,20 +75,58 @@ def test_tensorrt_family_is_quiet_for_a_known_major(version, caplog):
     # AgiBot A3 ADU: DRIVE OS 7.0.4.0, TensorRT 10.13.1. Same major as JetPack 6,
     # but Orin plans do not load on Thor — the kernel is what tells them apart.
     ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "10.13.1", "dos70"),
+    # JetPack 7 (L4T R38 / R39, Jetson Thor): 6.8.x-tegra, then the image's TensorRT.
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "10.13.3.9", "jp71"),
+    ("Linux version 6.8.12-1021-tegra (buildbrain@builder)", "10.13.3.9", "jp71"),
     ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", "10.3.0", "jp61"),
     ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", "8.5.2.2", "jp511"),
-    # A TensorRT 8 runtime is never DRIVE OS 7's, whatever the kernel says
+    # A TensorRT 8 runtime is never DRIVE OS 7's or JetPack 7's, whatever the kernel says
     ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "8.5.2.2", "jp511"),
+    ("Linux version 6.8.12-rt-tegra (buildbrain@builder)", "8.5.2.2", "jp511"),
 ])
 def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, version, family):
     monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
     assert trt_rt.tensorrt_family(version) == family
 
 
+def test_jp7_family_ignores_the_host_driver(monkeypatch, tmp_path):
+    """The jp71 image ships its own TensorRT 10.13, so its plans load on a
+    JetPack 7.2 host (R39, driver 595) as well — and resource-center serves a
+    jp7.1 image to a 7.2 host that has no 7.2 one. Nothing here may read the
+    driver version and refuse it."""
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-1021-tegra (builder)")
+    assert not hasattr(trt_rt, "_nvidia_driver_major")
+    assert trt_rt.tensorrt_family("10.13.3.9") == "jp71"
+
+
+@pytest.mark.parametrize("version", ["10.16.0", "10.4.0", "11.0.0"])
+def test_jp7_refuses_a_tensorrt_it_has_no_bundle_for(monkeypatch, version):
+    """A plan only loads on the TensorRT that built it: handing a 10.16 runtime
+    (a future jp7.2 image) the 10.13 plans would fail later, and less clearly."""
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: "Linux version 6.8.12-rt-tegra (builder)")
+    with pytest.raises(trt_rt.TensorRTError, match=f"TensorRT {version}"):
+        trt_rt.tensorrt_family(version)
+
+
+@pytest.mark.parametrize("kernel, expected", [
+    ("Linux version 6.8.12-rt-tegra (builder)", True),
+    ("Linux version 6.8.12-1021-tegra (builder)", True),
+    ("Linux version 5.15.148-tegra (builder)", False),
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (builder)", False),
+])
+def test_on_jp7(monkeypatch, kernel, expected):
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
+    assert trt_rt.on_jp7() is expected
+
+
 def test_normalize_family_aliases():
     assert trt_rt.normalize_family("61") == "jp61"
     assert trt_rt.normalize_family("JP511") == "jp511"
     assert trt_rt.normalize_family("511") == "jp511"
+    assert trt_rt.normalize_family("71") == "jp71"
+    assert trt_rt.normalize_family("JP71") == "jp71"
+    assert trt_rt.normalize_family("jp7.1") == "jp71"
+    assert trt_rt.normalize_family("jetson-jp7.1") == "jp71"
     assert trt_rt.normalize_family("driveos-7") == "dos70"
     assert trt_rt.normalize_family("bogus") is None
     assert trt_rt.normalize_family(None) is None
@@ -929,3 +967,148 @@ def test_ensure_gpu_model_forwards_the_callback(monkeypatch):
     model_downloader.ensure_gpu_model("probe_gpu", "/tmp/x", progress_cb=sentinel)
 
     assert forwarded.get("progress_cb") is sentinel
+
+
+def test_tensorrt_shared_logger_reuses_instance_and_filters_asynchronously(monkeypatch, caplog):
+    """Concurrent TensorRT 10.x deserializations deadlock if every engine builds
+    its own Python ILogger doing synchronous I/O (releases GIL while TRT holds
+    its global logger mutex). Verify one shared logger per module and async
+    drain with profile-noise suppression."""
+    import time
+
+    module = _install_fake_tensorrt(monkeypatch, version="10.13.3")
+
+    class _ILogger:
+        pass
+
+    module.ILogger = _ILogger
+    module.Logger.INTERNAL_ERROR = 0
+    module.Logger.ERROR = 1
+    module.Logger.WARNING = 2
+    module.Logger.INFO = 3
+    module.Logger.VERBOSE = 4
+
+    l1 = trt_rt.shared_trt_logger(module)
+    l2 = trt_rt.shared_trt_logger(module)
+    assert l1 is l2
+
+    with caplog.at_level("WARNING", logger=trt_rt.log.name):
+        l1.log(module.Logger.WARNING, "bindingIndex 0 is not in profile 1")
+        l1.log(module.Logger.WARNING, "real tensorrt warning")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if any("real tensorrt warning" in r.getMessage() for r in caplog.records):
+                break
+            time.sleep(0.02)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("real tensorrt warning" in m for m in messages), messages
+    assert not any("is not in profile" in m for m in messages), messages
+
+
+def test_tensorrt_logger_bounds_queue_and_counts_drops(monkeypatch):
+    """If the drain thread falls behind during a TRT log burst, the logger
+    must drop excess entries instead of growing memory unboundedly."""
+    import queue
+
+    module = _install_fake_tensorrt(monkeypatch, version="10.13.3")
+
+    class _ILogger:
+        pass
+
+    module.ILogger = _ILogger
+    module.Logger.INTERNAL_ERROR = 0
+    module.Logger.ERROR = 1
+    module.Logger.WARNING = 2
+    module.Logger.INFO = 3
+    module.Logger.VERBOSE = 4
+
+    local_q: queue.SimpleQueue = queue.SimpleQueue()
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_QUEUE", local_q)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_MAX_QUEUED", 3)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DROPPED", 0)
+
+    logger = trt_rt._make_logger(module)
+    for i in range(5):
+        logger.log(module.Logger.WARNING, f"msg-{i}")
+
+    assert local_q.qsize() == 3
+    assert trt_rt._TRT_LOG_DROPPED == 2
+
+
+def test_tensorrt_log_drain_restarts_after_fork_pid_change(monkeypatch):
+    """A forked child inherits _TRT_LOGGERS_BY_MODULE without the parent's
+    drain thread, so _shared_logger() must check _ensure_trt_log_drain() even
+    when returning an already-cached logger."""
+    module = _install_fake_tensorrt(monkeypatch, version="10.13.3")
+
+    class _ILogger:
+        pass
+
+    module.ILogger = _ILogger
+    module.Logger.INTERNAL_ERROR = 0
+    module.Logger.ERROR = 1
+    module.Logger.WARNING = 2
+    module.Logger.INFO = 3
+    module.Logger.VERBOSE = 4
+
+    started = []
+
+    class _FakeThread:
+        def __init__(self, target, name, daemon):
+            self.name = name
+            self.daemon = daemon
+
+        def start(self):
+            started.append(self.name)
+
+    monkeypatch.setattr(trt_rt.threading, "Thread", _FakeThread)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", None)
+    monkeypatch.setattr(trt_rt.os, "getpid", lambda: 1001)
+    logger_parent = trt_rt.shared_trt_logger(module)
+    assert started == ["trt-log-drain"]
+    assert trt_rt._TRT_LOG_DRAIN_PID == 1001
+
+    # Same PID with cached logger: no second thread started.
+    assert trt_rt.shared_trt_logger(module) is logger_parent
+    assert started == ["trt-log-drain"]
+
+    # Simulated fork() child: cached logger is reused AND drain thread restarts.
+    monkeypatch.setattr(trt_rt.os, "getpid", lambda: 2002)
+    assert trt_rt.shared_trt_logger(module) is logger_parent
+    assert started == ["trt-log-drain", "trt-log-drain"]
+    assert trt_rt._TRT_LOG_DRAIN_PID == 2002
+
+
+def test_reset_trt_state_after_fork_replaces_held_lock(monkeypatch):
+    """If a thread held _TRT_INIT_LOCK during fork(), the child's at-fork
+    callback must replace it with a fresh unlocked mutex and clear drain state."""
+    held = threading.Lock()
+    held.acquire()
+    monkeypatch.setattr(trt_rt, "_TRT_INIT_LOCK", held)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DRAIN_PID", 1001)
+    monkeypatch.setattr(trt_rt, "_TRT_LOG_DROPPED", 7)
+
+    trt_rt._reset_trt_state_after_fork()
+
+    assert trt_rt._TRT_INIT_LOCK is not held
+    assert trt_rt._TRT_INIT_LOCK.acquire(blocking=False)
+    trt_rt._TRT_INIT_LOCK.release()
+    assert trt_rt._TRT_LOG_DRAIN_PID is None
+    assert trt_rt._TRT_LOG_DROPPED == 0
+
+
+def test_cuda_runtime_prefers_direct_dlopen_without_forking_ldconfig(monkeypatch):
+    """load_cuda_runtime() must not invoke ctypes.util.find_library() (which
+    forks `/sbin/ldconfig -p` over a pipe and races with concurrent
+    multiprocessing forks) when direct ctypes.CDLL('libcudart.so') succeeds."""
+    fake = _FakeCudart()
+    monkeypatch.setattr(trt_rt.ctypes, "CDLL", lambda name: fake)
+    monkeypatch.setattr(
+        trt_rt.ctypes.util,
+        "find_library",
+        lambda name: pytest.fail(f"find_library({name!r}) must not run when CDLL works"),
+    )
+    assert trt_rt.load_cuda_runtime() is fake
+    rt = trt_rt.CudaRuntime()
+    rt.close()

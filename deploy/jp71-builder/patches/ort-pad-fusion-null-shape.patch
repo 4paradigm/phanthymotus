@@ -1,0 +1,15 @@
+--- a/onnxruntime/core/optimizer/pad_fusion.cc
++++ b/onnxruntime/core/optimizer/pad_fusion.cc
+@@ -181,7 +181,11 @@ Status PadFusion::Apply(Graph& graph, Node& pad_node, RewriteRuleEffect& rule_ef
+   // Un-pad the output shape of Cast node
+   if (child_node.OpType() == "Cast") {
+     auto* cast_output_node_arg = child_node.MutableOutputDefs()[0];
+-    cast_output_node_arg->SetShape(*pad_node.MutableInputDefs()[0]->Shape());
++    if (const auto* input_shape = pad_node.MutableInputDefs()[0]->Shape()) {
++      cast_output_node_arg->SetShape(*input_shape);
++    } else {
++      cast_output_node_arg->ClearShape();
++    }
+   }
+   graph.RemoveNode(pad_node.Index());
+   rule_effect = RewriteRuleEffect::kRemovedCurrentNode;

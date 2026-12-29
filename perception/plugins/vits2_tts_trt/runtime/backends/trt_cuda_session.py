@@ -4,20 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import ctypes
-import ctypes.util
 from pathlib import Path
 
 import numpy as np
 
-from utils.tensorrt_runtime import trt_dtype_to_numpy
-
-
-def _load_cuda_runtime():
-    library = ctypes.util.find_library("cudart") or "libcudart.so"
-    try:
-        return ctypes.CDLL(library)
-    except OSError as exc:
-        raise RuntimeError(f"Unable to load CUDA Runtime library {library!r}") from exc
+from utils.tensorrt_runtime import (
+    load_cuda_runtime,
+    shared_trt_logger,
+    trt_dtype_to_numpy,
+    trt_init_lock,
+)
 
 
 def _check_cuda(error: int, operation: str) -> None:
@@ -37,7 +33,7 @@ class CudaRuntime:
     """One CUDA stream shared by all three sequential TensorRT engines."""
 
     def __init__(self):
-        self.api = _load_cuda_runtime()
+        self.api = load_cuda_runtime()
         self._configure_api()
         stream = ctypes.c_void_p()
         _check_cuda(self.api.cudaStreamCreate(ctypes.byref(stream)), "stream creation")
@@ -176,14 +172,15 @@ class TensorRTCudaSession:
         self.path = Path(engine_path)
         if expected_sha256 and _sha256(self.path) != expected_sha256:
             raise RuntimeError(f"TensorRT engine checksum mismatch: {self.path}")
-        self.logger = trt.Logger(trt.Logger.WARNING)
-        self.runtime = trt.Runtime(self.logger)
-        self.engine = self.runtime.deserialize_cuda_engine(self.path.read_bytes())
-        if self.engine is None:
-            raise RuntimeError(f"Failed to deserialize TensorRT engine: {self.path}")
-        self.context = self.engine.create_execution_context()
-        if self.context is None:
-            raise RuntimeError(f"Failed to create TensorRT context: {self.path}")
+        self.logger = shared_trt_logger(trt)
+        with trt_init_lock():
+            self.runtime = trt.Runtime(self.logger)
+            self.engine = self.runtime.deserialize_cuda_engine(self.path.read_bytes())
+            if self.engine is None:
+                raise RuntimeError(f"Failed to deserialize TensorRT engine: {self.path}")
+            self.context = self.engine.create_execution_context()
+            if self.context is None:
+                raise RuntimeError(f"Failed to create TensorRT context: {self.path}")
         if not hasattr(self.engine, "num_io_tensors"):
             raise RuntimeError("The CUDA/NumPy backend requires TensorRT tensor API v3")
         self._buffers: dict[str, _DeviceBuffer] = {}

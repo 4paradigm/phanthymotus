@@ -780,10 +780,11 @@ def test_a_row_without_a_backend_field_counts_as_yolo():
 
 def test_depthart_has_a_dos70_bundle_and_it_is_the_onnx():
     from utils.model_downloader import DEPTHART_MODEL_BUNDLES
-    assert set(DEPTHART_MODEL_BUNDLES) == {'jp511', 'jp61', 'dos70'}
-    files = DEPTHART_MODEL_BUNDLES['dos70']['files']
-    assert set(files) == {'depthart.onnx'}
-    assert files['depthart.onnx']['size'] > 0 and len(files['depthart.onnx']['sha256']) == 64
+    assert set(DEPTHART_MODEL_BUNDLES) == {'jp511', 'jp61', 'dos70', 'jp71'}
+    for family in ('dos70', 'jp71'):
+        files = DEPTHART_MODEL_BUNDLES[family]['files']
+        assert set(files) == {'depthart.onnx'}
+        assert files['depthart.onnx']['size'] > 0 and len(files['depthart.onnx']['sha256']) == 64
 
 
 def test_an_onnx_bundle_loads_the_onnx_runtime_session(monkeypatch):
