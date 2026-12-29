@@ -68,9 +68,9 @@ async function _loadChannels() {
 }
 
 function _statusHint(ch) {
-  const fields = Object.entries(ch.status_labels || {})
-    .filter(([key]) => ch[key] != null && ch[key] !== '')
-    .map(([key, label]) => _esc(label) + '：' + _esc(String(ch[key])));
+  const fields = Object.values(ch.detail || {})
+    .filter(({ value }) => value != null && value !== '')
+    .map(({ label, value }) => _esc(label) + '：' + _esc(String(value)));
   return fields.length ? `<div class="channel-users-hint">${fields.join(' · ')}</div>` : '';
 }
 

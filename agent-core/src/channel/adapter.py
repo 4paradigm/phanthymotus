@@ -129,7 +129,7 @@ class ChannelAdapter(ABC):
     # 所以 lan channel 不该出现 trusted_bots 字段。
     USES_TRUSTED_BOTS: bool = False
 
-    # Only explicitly labelled public fields may be flattened into /list.
+    # Only explicitly labelled public fields appear under /list detail.
     DISPLAY_NAME: str = ''
     STATUS_CONFIG_FIELDS: dict[str, str] = {}
 

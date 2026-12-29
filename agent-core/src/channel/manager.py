@@ -1140,8 +1140,10 @@ class ChannelManager:
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
                 **({'platform_label': cls.DISPLAY_NAME} if cls and cls.DISPLAY_NAME else {}),
-                **({'status_labels': fields} if fields else {}),
-                **{key: public[key] for key in fields if key in public},
+                'detail': {
+                    key: {'label': label, 'value': public[key]}
+                    for key, label in fields.items() if key in public
+                },
                 'enabled': ch_cfg.get('enabled', False),
                 'bot_to_bot_enabled': ch_cfg.get('bot_to_bot_enabled', False),
                 'trusted_bots': ch_cfg.get('trusted_bots', []),

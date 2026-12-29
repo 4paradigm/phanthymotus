@@ -89,11 +89,16 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get('/api/channel/list')
             self.assertEqual(response.status_code, 200)
             self.assertEqual(
-                [entry['group_id'] for entry in response.json()['channels']], ['31', '32'],
+                [entry['detail']['group_id']['value'] for entry in response.json()['channels']], ['31', '32'],
             )
             first = response.json()['channels'][0]
             self.assertEqual(first['platform_label'], '范式+')
-            self.assertEqual(first['status_labels'], {'group_id': '群 ID', 'robot_account': '机器人'})
+            self.assertEqual(first['detail'], {
+                'group_id': {'label': '群 ID', 'value': '31'},
+                'robot_account': {'label': '机器人', 'value': 'test-robot'},
+            })
+            self.assertNotIn('group_id', first)
+            self.assertNotIn('robot_account', first)
             for secret in ('webhook_url', 'callback_key', 'encoding_aes_key'):
                 self.assertNotIn(secret, response.text)
             response = await self.client.put('/api/channel/group-31', json={
@@ -156,8 +161,38 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             listing = await self.client.get('/api/channel/list')
             self.assertEqual(listing.status_code, 200)
             self.assertNotIn(PATH_KEY, listing.text)
-            self.assertNotIn('status_labels', listing.json()['channels'][0])
+            self.assertEqual(listing.json()['channels'][0]['detail'], {})
             self.assertEqual(channel.get_channel_config('group')['config'], _settings())
+
+    async def test_adapter_list_details_cannot_shadow_channel_status(self):
+        from channel.adapter import ChannelAdapter
+
+        class StatusAdapter(ChannelAdapter):
+            STATUS_CONFIG_FIELDS = {'id': 'Local ID', 'platform': 'Local platform',
+                                    'status': 'Local status', 'enabled': 'Local enabled'}
+
+            @classmethod
+            def public_config(cls, config):
+                return {**config, 'unlisted': 'must stay private'}
+
+        with mock.patch.object(channel.config, 'main', {}), mock.patch.dict(
+            _ADAPTER_CLASSES, {'test-status': StatusAdapter},
+        ):
+            values = {'id': 'local', 'platform': 'local-platform',
+                      'status': 'local-status', 'enabled': True}
+            channel.add_channel_config('test', 'test-status', values)
+            listing = await self.client.get('/api/channel/list')
+            self.assertEqual(listing.status_code, 200)
+            entry = listing.json()['channels'][0]
+            self.assertEqual(entry['id'], 'test')
+            self.assertEqual(entry['platform'], 'test-status')
+            self.assertEqual(entry['status'], 'disconnected')
+            self.assertFalse(entry['enabled'])
+            self.assertEqual(entry['detail'], {
+                key: {'label': label, 'value': values[key]}
+                for key, label in StatusAdapter.STATUS_CONFIG_FIELDS.items()
+            })
+            self.assertNotIn('unlisted', listing.text)
 
     async def test_healthy_listeners_and_unpaired_lan_do_not_report_errors(self):
         manager = ChannelManager()
