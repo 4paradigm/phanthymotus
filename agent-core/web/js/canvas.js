@@ -1611,6 +1611,65 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   return el;
 }
 
+// The browser can list a user-selected directory without sending files to the driver.
+// Keep this local selector out of the MCP argument collection (.canvas-field-input).
+function _addProjectPicker(field) {
+  const group = document.createElement('div');
+  group.className = 'canvas-field canvas-project-picker';
+  const row = document.createElement('div');
+  row.className = 'canvas-project-heading';
+  const label = document.createElement('span');
+  label.className = 'canvas-field-label';
+  label.textContent = '实验工程';
+  const choose = document.createElement('button');
+  choose.type = 'button';
+  choose.textContent = '选择目录';
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', '实验工程');
+  select.add(new Option('请先选择工程目录', ''));
+  select.disabled = true;
+  const note = document.createElement('div');
+  note.className = 'canvas-field-help';
+  note.setAttribute('role', 'status');
+  note.textContent = '只列出所选目录中的 .lhsprj 文件';
+  row.append(label, choose);
+  group.append(row, select, note);
+  field.before(group);
+
+  select.addEventListener('change', () => {
+    select.title = select.value;
+  });
+  choose.addEventListener('click', event => {
+    event.stopPropagation();
+    const picker = document.createElement('input');
+    picker.type = 'file';
+    picker.webkitdirectory = true;
+    picker.multiple = true;
+    picker.onchange = () => {
+      const paths = new Set();
+      for (const file of picker.files) {
+        if (/\.lhsprj$/i.test(file.name)) paths.add(file.webkitRelativePath || file.name);
+      }
+      const previous = select.value;
+      const prompt = paths.size ? '请选择实验工程' : '未找到 .lhsprj 文件';
+      select.replaceChildren(new Option(prompt, ''));
+      const collator = new Intl.Collator('zh-CN', { numeric: true });
+      for (const path of [...paths].sort(collator.compare)) {
+        const split = path.lastIndexOf('/');
+        const name = path.slice(split + 1, -7);
+        const folder = split < 0 ? '' : path.slice(0, split);
+        select.add(new Option(folder ? name + ' · ' + folder : name, path));
+      }
+      select.disabled = !paths.size;
+      select.value = paths.has(previous) ? previous : '';
+      select.title = select.value;
+      note.textContent = paths.size ? '目录内共 ' + paths.size + ' 个工程 · 仅浏览' : '请重新选择包含工程文件的目录';
+      choose.textContent = '重选目录';
+    };
+    picker.click();
+  });
+}
+
 // One file per drop target. The service owns the path returned by the proxy.
 function _bindFileDrop(card, btn, mcpId, def, toolName) {
   const field = btn.closest('.canvas-field-file');
@@ -1619,7 +1678,25 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
   if (toolName === 'experiment_script') {
     const title = card.querySelector('.canvas-card-tool');
     title.lastChild.textContent = ' 实验脚本';
-    card.querySelector('.canvas-exec-btn').textContent = '检查上传';
+    _addProjectPicker(field.closest('.canvas-field'));
+    const actions = card.querySelector('select[data-key="action"]');
+    const runScript = actions?.querySelector('option[value="run_script"]');
+    if (runScript) runScript.textContent = '执行脚本（实机）';
+    const simulation = actions?.querySelector('option[value="simulate_execution"]');
+    card.querySelector('.canvas-exec-btn').textContent = (runScript || simulation) ? '执行所选操作' : '检查上传';
+    const check = actions?.querySelector('option[value="check_upload"]');
+    if (check) check.textContent = '检查上传';
+    if (simulation) simulation.textContent = '执行脚本（离线模拟）';
+    if (actions?.options.length === 1 && actions.value === 'check_upload') {
+      // No verified instrument-side dry-run classification is available.
+      const dryRun = new Option('执行空载测试（不可用）', '');
+      dryRun.disabled = true;
+      actions.add(dryRun);
+      const help = document.createElement('div');
+      help.className = 'canvas-field-help';
+      help.textContent = '无法核实仪器内的空载工程，已禁用执行。';
+      actions.after(help);
+    }
   }
   field.classList.add('canvas-file-drop');
   status.setAttribute('role', 'status');
