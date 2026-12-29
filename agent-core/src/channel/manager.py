@@ -396,6 +396,44 @@ class ChannelManager:
             all_messages[channel_id] = channel_messages
             config.main['channel_message_contexts'] = all_messages
 
+    def _reply_contexts_for_message(self, message_id: str,
+                                    channel_id: str | None = None) -> dict[str, dict]:
+        contexts = config.main.get('channel_message_contexts', {})
+        if not isinstance(contexts, dict):
+            contexts = {}
+        last_contexts = self._get_last_context()
+        channels = (channel_id,) if channel_id is not None else contexts.keys() | last_contexts.keys()
+        found = {}
+        for candidate in channels:
+            messages = contexts.get(candidate, {})
+            ctx = messages.get(message_id) if isinstance(messages, dict) else None
+            if not _valid_reply_context(ctx) or ctx['message_id'] != message_id:
+                # Older installations may only have the most recent reply context.
+                ctx = last_contexts.get(candidate)
+            if ctx and ctx['message_id'] == message_id:
+                found[candidate] = ctx
+        return found
+
+    def resolve_reply_instance(self, instance_ids: list[str],
+                               source_message_id: str) -> tuple[str, str]:
+        """Select a wired reply card from the persisted source-message context."""
+        # Check across all channels before selecting a card. IDs can coincide
+        # across platforms, including when only one matching card is wired.
+        matches = self._reply_contexts_for_message(source_message_id)
+        if not matches:
+            return '', 'Error: unknown or expired source_message_id; no message was sent.'
+        if len(matches) > 1:
+            return '', 'Error: source_message_id matches multiple channels; no message was sent.'
+        source_channel = next(iter(matches))
+        for instance_id in instance_ids:
+            target, error = self.resolve_target_channel(instance_id, allow_fallback=False)
+            if not error and target == source_channel:
+                return instance_id, ''
+        return '', (
+            f'Error: no channel_reply card for channel "{source_channel}" is connected to '
+            'decision_core; no message was sent.'
+        )
+
     def _latest_context_channel(self) -> str:
         """返回最近有过会话的 channel_id（按 ts 最大），无则空串。"""
         ctx = self._get_last_context()
@@ -929,20 +967,7 @@ class ChannelManager:
                 'trusted_bot_id.'
             )
         else:
-            all_messages = config.main.get('channel_message_contexts', {})
-            if not isinstance(all_messages, dict):
-                all_messages = {}
-            channel_messages = all_messages.get(channel_id, {})
-            if not isinstance(channel_messages, dict):
-                channel_messages = {}
-            ctx = channel_messages.get(source_message_id)
-            if not _valid_reply_context(ctx) or ctx.get('message_id') != source_message_id:
-                ctx = None
-            if not ctx:
-                # 兼容升级前只保存的最后一条上下文。
-                last_ctx = self._get_last_context().get(channel_id)
-                if last_ctx and last_ctx.get('message_id') == source_message_id:
-                    ctx = last_ctx
+            ctx = self._reply_contexts_for_message(source_message_id, channel_id).get(channel_id)
             if not ctx:
                 return (
                     'Error: unknown or expired source_message_id; no message was sent.\n'

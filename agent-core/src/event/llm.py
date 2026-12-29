@@ -1817,6 +1817,7 @@ class Event:
         self._turn_cancel: asyncio.Event | None = None   # 正在跑的 turn 的取消信号
         self._subagent_mgr = None             # SubagentManager instance
         self._bound_instance_ids: dict = {}   # full_name → card_id (canvas binding)
+        self._bound_reply_instances: list[str] = []
 
     async def __aenter__(self):
         global _event_instance
@@ -1941,6 +1942,7 @@ class Event:
         # 从 executor connections 直接收集绑定的工具 schemas
         schemas = []
         self._bound_instance_ids = {}  # full_name → card_id (for multiInstance tools)
+        self._bound_reply_instances = []
         for ec in exec_conns:
             if ec.get('fromCardId') not in core_card_ids:
                 continue
@@ -1969,6 +1971,13 @@ class Event:
             if schema:
                 presented = mcp_client.present_to_llm(schema, _meta.get(full_name))
                 if presented is not None:
+                    if full_name == 'mcp__channel__channel_reply' and card_id:
+                        # Keep all reply bindings behind one model-facing tool schema.
+                        already_exposed = bool(self._bound_reply_instances)
+                        if card_id not in self._bound_reply_instances:
+                            self._bound_reply_instances.append(card_id)
+                        if already_exposed:
+                            continue
                     schemas.append(presented)
             else:
                 # 检查是否有拆分的子工具（x-action-params 拆分）
@@ -2828,6 +2837,7 @@ class Event:
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
+        bound_reply_instances = self._bound_reply_instances
         system_tools = list(self._sys_tools.values())
         from event.desktop import search_configured
         if not search_configured():
@@ -3214,16 +3224,29 @@ class Event:
                     else:
                         args['_trace_id'] = _trace_id
                         args['_cancel_event'] = cancel_event
-                        # Inject instance_id from canvas binding (multiInstance tools need it)
-                        if name in self._bound_instance_ids and 'instance_id' not in args:
+                        source_id = args.get('source_message_id')
+                        route_error = ''
+                        if (name == 'mcp__channel__channel_reply'
+                                and len(bound_reply_instances) > 1
+                                and isinstance(source_id, str) and source_id
+                                and not args.get('trusted_bot_id')):
+                            from channel.manager import manager as channel_manager
+                            instance_id, route_error = channel_manager.resolve_reply_instance(
+                                bound_reply_instances, source_id)
+                            args['instance_id'] = instance_id
+                        elif name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
                         if name != 'mcp__channel__channel_reply' and _is_utterance(name):
                             # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。
                             # channel_reply 是发到消息平台的字，不出声，不算。
                             collector.note_robot_speech(_utterance_text(args))
-                        result = await mcp_client.call_tool(name, args)
+                        if route_error:
+                            _dispatch_ok = False
+                            result = route_error
+                        else:
+                            result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
-                        if not _bar_needed and mcp_client.get_pending_actions():
+                        if _dispatch_ok and not _bar_needed and mcp_client.get_pending_actions():
                             import hooks as _hooks
                             parts = name.split('__')
                             _mcp_id = parts[1] if len(parts) > 1 else ''

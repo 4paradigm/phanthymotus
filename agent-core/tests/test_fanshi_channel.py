@@ -22,7 +22,7 @@ from api import channel  # noqa: E402
 from channel import media  # noqa: E402
 from channel.adapter import OutboundMessage, PartialSendError  # noqa: E402
 from channel.adapters.fanshi import FanshiAdapter, MAX_CALLBACK_BYTES  # noqa: E402
-from channel.manager import _ADAPTER_CLASSES  # noqa: E402
+from channel.manager import ChannelManager, _ADAPTER_CLASSES  # noqa: E402
 
 
 AES_KEY = bytes(range(24))
@@ -182,6 +182,51 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
         self.received.side_effect = ValueError('inbound processing failed')
         response = await self.client.post(self.url, content=_encrypted_event(GROUP_ID, 7))
         self.assertEqual(response.status_code, 500)
+
+
+class MultiChannelReplyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_route_replies_to_source_channel_in_either_binding_order(self):
+        manager = ChannelManager()
+        settings = {
+            'channel_configs': [{'id': 'fanshi', 'platform': 'fanshi'},
+                                {'id': 'feishu', 'platform': 'feishu'}],
+            'tool_config:channel:channel_reply:card-fanshi': {'channel_id': 'fanshi'},
+            'tool_config:channel:channel_reply:card-feishu': {'channel_id': 'feishu'},
+        }
+        fanshi_id = '9007199254740997'
+        feishu_id = 'om_feishu'
+        send_fanshi, send_feishu = mock.AsyncMock(), mock.AsyncMock()
+        manager._adapters = {
+            'fanshi': mock.Mock(platform='fanshi', send_message=send_fanshi),
+            'feishu': mock.Mock(platform='feishu', send_message=send_feishu),
+        }
+
+        with mock.patch.object(channel.config, 'main', settings):
+            manager._set_last_context('fanshi', '31', 'alice', message_id=fanshi_id)
+            manager._set_last_context('feishu', 'oc_group', 'bob', message_id=feishu_id)
+            cards = ['card-fanshi', 'card-feishu']
+            for order in (cards, cards[::-1]):
+                for platform, message_id in (('fanshi', fanshi_id), ('feishu', feishu_id)):
+                    card, error = manager.resolve_reply_instance(order, message_id)
+                    self.assertEqual((card, error), (f'card-{platform}', ''))
+                    result = await manager.send_reply(
+                        card, text=f'{platform} reply', source_message_id=message_id)
+                    self.assertIn(f'Reply sent to {platform}', result)
+
+            self.assertIn('no channel_reply card',
+                          manager.resolve_reply_instance(['card-feishu'], fanshi_id)[1])
+            self.assertIn('unknown or expired',
+                          manager.resolve_reply_instance(cards, 'unknown')[1])
+            manager._set_last_context('feishu', 'oc_group', 'bob', message_id=fanshi_id)
+            self.assertIn('matches multiple channels',
+                          manager.resolve_reply_instance(cards, fanshi_id)[1])
+
+        for sender, chat_id, message_id in ((send_fanshi, '31', fanshi_id),
+                                            (send_feishu, 'oc_group', feishu_id)):
+            self.assertEqual(sender.await_count, 2)
+            self.assertEqual(
+                [(call.args[0].chat_id, call.args[0].reply_to_message_id)
+                 for call in sender.await_args_list], [(chat_id, message_id)] * 2)
 
 
 class FanshiReplyTest(unittest.IsolatedAsyncioTestCase):
