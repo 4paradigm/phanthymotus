@@ -122,6 +122,27 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 400)
             self.assertNotIn(PATH_KEY, response.text)
 
+    async def test_registered_adapter_redacts_added_and_updated_config_by_default(self):
+        channel_id = 'test-telegram'
+        original_config = {'bot_token': 'test-original-token'}
+        updated_config = {'bot_token': 'test-updated-token'}
+
+        with mock.patch.object(channel.config, 'main', {}):
+            response = await self.client.post('/api/channel/add', json={
+                'id': channel_id, 'platform': 'telegram',
+                'config': original_config, 'enabled': False,
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['channel']['config'], {})
+            self.assertEqual(channel.get_channel_config(channel_id)['config'], original_config)
+
+            response = await self.client.put(f'/api/channel/{channel_id}', json={
+                'config': updated_config,
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['channel']['config'], {})
+            self.assertEqual(channel.get_channel_config(channel_id)['config'], updated_config)
+
     async def test_missing_adapter_never_exposes_saved_config(self):
         with mock.patch.object(channel.config, 'main', {}), mock.patch.dict(_ADAPTER_CLASSES):
             channel.add_channel_config('group', 'fanshi', _settings())

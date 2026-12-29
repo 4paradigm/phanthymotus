@@ -1256,8 +1256,7 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                 if not ok:
                     print(f'[channel_request] self-check failed: {reason}')
                     return {'code': 200, 'data': {'state': 'error', 'message': reason}}
-                return {'code': 200, 'data': {'state': 'running', 'channel': channel_id,
-                                            **({'message': reason} if reason else {})}}
+                return {'code': 200, 'data': {'state': 'running', 'channel': channel_id}}
             elif action == 'stop':
                 return {'code': 200, 'data': {'state': 'idle'}}
             elif action == 'info':
@@ -1277,8 +1276,7 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                 if not ok:
                     print(f'[channel_reply] self-check failed: {reason}')
                     return {'code': 200, 'data': {'state': 'error', 'message': reason}}
-                return {'code': 200, 'data': {'state': 'running', 'channel': channel_id,
-                                            **({'message': reason} if reason else {})}}
+                return {'code': 200, 'data': {'state': 'running', 'channel': channel_id}}
             elif action == 'stop':
                 return {'code': 200, 'data': {'state': 'idle'}}
             elif action == 'send':
