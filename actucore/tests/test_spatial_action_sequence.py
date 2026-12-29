@@ -536,7 +536,8 @@ def test_restart_config_validation_and_movej_torso_tilt_guard():
     # self_collision_check is always deploy-YAML-only (rejected via config);
     # restart-scoped collision_margin_m & urdf_topic validate inputs and report restart_required.
     assert plugin.dispatch("action_sequence", {"action": "config", "self_collision_check": False})["ok"] is False
-    r_cm = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})
+    assert plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.01})["ok"] is False
+    r_cm = plugin.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.04})
     assert r_cm["ok"] is True and r_cm["restart_required"] is True
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_m": 0.08})["ok"] is False
     assert plugin.dispatch("action_sequence", {"action": "config", "urdf_topic": "relative_bad_topic"})["ok"] is False
@@ -1508,7 +1509,7 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     assert safe_arm_low is False
     assert any(c.link_a == "workspace_table" and c.link_b == "arm_link" for c in close_low)
     # Discrete trajectory planner also enforces floor guard when self_collision_check=False
-    p_floor = SpatialActionSequencePlugin({"self_collision_check": False, "workspace_z_min_m": 0.95})
+    p_floor = SpatialActionSequencePlugin({"self_collision_check": False, "workspace_bounds_m": {"z": [0.95, None]}})
     p_floor.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
     p_floor.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     p_floor.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
@@ -1852,9 +1853,20 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
         "steps": [{"type": "move", "part": "head", "frame": "base", "position": [1.0, 0.2, 1.4]}],
     })
     assert look_pos["ok"] is True
-    assert plugin.dispatch("action_sequence", {"action": "info"})["look_at_following_error_scale"] == 1.5
-    # Deploy-configured workspace_bounds_m can be tightened via config but never loosened
-    p_fenced = SpatialActionSequencePlugin({"workspace_bounds_m": {"x": [-0.5, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]}})
+    # arc/spline fail-closed on non-pose parts (head/gripper)
+    bad_arc_head = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"type": "arc", "part": "head", "center": [1.0, 0.0, 1.4], "radius": 0.1}],
+    })
+    assert bad_arc_head["ok"] is False and bad_arc_head["error_code"] == "unsupported_part_task_kind"
+    # Deploy-configured workspace_bounds_m & collision_margin_m can be tightened via config but never loosened
+    p_fenced = SpatialActionSequencePlugin({
+        "workspace_bounds_m": {"x": [-0.5, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]},
+        "collision_margin_m": 0.02,
+    })
+    assert p_fenced.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.0})["ok"] is False
+    assert p_fenced.dispatch("action_sequence", {"action": "config", "collision_margin_m": 0.04})["ok"] is True
     assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.3, 0.8], "y": [-0.8, 0.8], "z": [0.3, 1.6]}})["ok"] is True
     assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-1.0, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]}})["ok"] is False
     assert p_fenced.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [None, 1.0], "y": [-1.0, 1.0], "z": [0.2, 1.8]}})["ok"] is False
@@ -1869,8 +1881,7 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     assert missing_arc["ok"] is False and missing_arc["error_code"] == "missing_field"
     assert "template" in missing_arc and "center" in missing_arc["template"]
 
-    # 3. Decoupled look_at contact guard: tightening following_error_rad=0.18 trips arm at 0.20 rad,
-    #    allows look_at head at 0.22 rad (< 0.18 * 1.5 = 0.27 rad), and trips head at 0.30 rad.
+    # 3. Uniform revolute contact guard across pose and look_at parts (no hidden 1.5x loosening)
     assert plugin.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.18})["ok"] is True
     q0 = np.zeros(plugin._tree.dof, dtype=float)
     r_idx = plugin._tree.act_joint_names.index("r_j1")
@@ -1882,12 +1893,12 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     assert exceeded_arm is True and bad_i == r_idx
 
     q_head_ok = q0.copy()
-    q_head_ok[h_idx] = 0.22
+    q_head_ok[h_idx] = 0.15
     exceeded_head_ok, _, _ = plugin._engine._check_following_error(q_head_ok, q0, active_indices=frozenset({h_idx}))
     assert exceeded_head_ok is False
 
     q_head_trip = q0.copy()
-    q_head_trip[h_idx] = 0.30
+    q_head_trip[h_idx] = 0.20
     exceeded_head_trip, bad_hi, _ = plugin._engine._check_following_error(q_head_trip, q0, active_indices=frozenset({h_idx}))
     assert exceeded_head_trip is True and bad_hi == h_idx
 

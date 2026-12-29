@@ -34,7 +34,6 @@ from ..motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
 from .schema import DEFAULT_FOLLOWING_ERROR_M, DEFAULT_FOLLOWING_ERROR_RAD, MAX_SPEED_SCALE
 
 DEFAULT_STREAM_WATCHDOG_MS = 350.0
-LOOK_AT_FOLLOWING_ERROR_SCALE = 1.5
 
 
 @dataclass
@@ -405,11 +404,9 @@ class MotionEngine:
         return frozenset()
 
     def _joint_following_limit(self, idx: int) -> float:
-        """Per-joint following error limit: prismatic (m), look_at revolute (1.5x rad), pose revolute (rad)."""
+        """Per-joint following error limit: prismatic (m) vs revolute (rad, uniform across pose and look_at)."""
         if self.tree.act_types[idx] == "prismatic":
             return self.following_error_m
-        if idx in self._look_at_indices:
-            return self.following_error_rad * LOOK_AT_FOLLOWING_ERROR_SCALE
         return self.following_error_rad
 
     def _check_following_error(

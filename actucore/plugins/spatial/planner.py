@@ -112,6 +112,8 @@ class TrajectoryPlanner:
         self.frames = frames
         self.collision = collision
         self.control_hz = max(10.0, float(control_hz))
+        # Floor clamp at 5 deg (estimated sanity bound so an accidental near-zero deploy
+        # value cannot make the standing robot fail its own start-pose upright check).
         self.max_torso_tilt_rad = max(math.radians(5.0), float(max_torso_tilt_rad))
 
     # ── Helpers ──────────────────────────────────────────────────────────────
@@ -576,9 +578,9 @@ class TrajectoryPlanner:
             p_des, p_mask, R_des = self.frames.transform_pose_to_base(
                 frame, position, quat_xyzw, current_pos=p0, current_R=R0
             )
-            # Fail-closed if user constrains an uncontrollable axis on an underactuated part (e.g. X/Y on vertical rail)
+            # Fail-closed if user constrains an uncontrollable axis on any underactuated pose part
             pspec = self.tree.parts[pname]
-            if pspec.task_kind == "pose" and pspec.cost_tier == 1:
+            if pspec.task_kind == "pose":
                 axis_names = ("x", "y", "z")
                 for ax_i in range(3):
                     if p_mask[ax_i] and axis_names[ax_i] not in pspec.controllable_axes:
@@ -846,6 +848,12 @@ class TrajectoryPlanner:
     ) -> PlannedTrajectory:
         if part not in self.tree.parts:
             raise PlanError("unknown_part", f"unknown part {part!r}")
+        if self.tree.parts[part].task_kind != "pose":
+            raise PlanError(
+                "unsupported_part_task_kind",
+                f"arc requires a pose part; {part!r} has task_kind={self.tree.parts[part].task_kind!r}",
+                part=part,
+            )
         r = float(radius)
         if r <= 1e-4:
             raise PlanError("invalid_radius", "arc radius must be > 0")
@@ -911,6 +919,12 @@ class TrajectoryPlanner:
         """C2 Catmull-Rom cubic spline through Cartesian waypoints (MoveP)."""
         if part not in self.tree.parts:
             raise PlanError("unknown_part", f"unknown part {part!r}")
+        if self.tree.parts[part].task_kind != "pose":
+            raise PlanError(
+                "unsupported_part_task_kind",
+                f"spline requires a pose part; {part!r} has task_kind={self.tree.parts[part].task_kind!r}",
+                part=part,
+            )
         if len(waypoints) < 2:
             raise PlanError("invalid_waypoints", "spline requires at least 2 waypoints")
 
@@ -1397,7 +1411,7 @@ class TrajectoryPlanner:
                     p_des, p_mask, R_des = self.frames.transform_pose_to_base(
                         str(sub.get("frame", "base")), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
                     )
-                    if pspec.task_kind == "pose" and pspec.cost_tier == 1:
+                    if pspec.task_kind == "pose":
                         axis_names = ("x", "y", "z")
                         for ax_i in range(3):
                             if p_mask[ax_i] and axis_names[ax_i] not in pspec.controllable_axes:

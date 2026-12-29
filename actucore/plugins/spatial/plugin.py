@@ -25,7 +25,6 @@ from .stream import (
     DEFAULT_FOLLOWING_ERROR_M,
     DEFAULT_FOLLOWING_ERROR_RAD,
     DEFAULT_STREAM_WATCHDOG_MS,
-    LOOK_AT_FOLLOWING_ERROR_SCALE,
     ActiveActionEvent,
     MotionEngine,
 )
@@ -111,14 +110,6 @@ def _parse_workspace_bounds(cfg: dict) -> dict[str, tuple[float | None, float | 
             if lo is not None and hi is not None and lo >= hi:
                 raise ValueError(f"workspace_bounds_m.{axis} requires min < max (got [{lo}, {hi}])")
             out[axis] = (lo, hi)
-    legacy_z_min = cfg.get("workspace_z_min_m")
-    if legacy_z_min is not None and out["z"][0] is None:
-        z_lo = float(legacy_z_min)
-        if not math.isfinite(z_lo):
-            raise ValueError("workspace_z_min_m must be finite")
-        if out["z"][1] is not None and z_lo >= out["z"][1]:
-            raise ValueError(f"workspace_z_min_m ({z_lo}) must be < workspace_bounds_m.z[1] ({out['z'][1]})")
-        out["z"] = (z_lo, out["z"][1])
     return out
 
 
@@ -177,14 +168,14 @@ class SpatialActionSequencePlugin:
         self._part_z_ranges: dict[str, list[float]] = {}
         self._workspace_bounds_m = _parse_workspace_bounds(self._cfg)
         self._configured_workspace_bounds_m = dict(self._workspace_bounds_m)
-        self._workspace_z_min_m = self._workspace_bounds_m["z"][0]
         self._self_collision_check = bool(self._cfg.get("self_collision_check", True))
         raw_margin = self._cfg.get("collision_margin_m")
         self._collision_margin_m = max(0.0, float(raw_margin)) if raw_margin is not None else 0.02
+        self._configured_collision_margin_m = self._collision_margin_m
         self._urdf_topic_override = str(self._cfg.get("urdf_topic") or "")
         # Effective restart-scoped values (only updated when model is rebuilt / restarted)
         self._eff_workspace_bounds_m = dict(self._workspace_bounds_m)
-        self._eff_workspace_z_min_m = self._workspace_z_min_m
+        self._eff_workspace_z_min_m = self._workspace_bounds_m["z"][0]
         self._eff_self_collision_check = self._self_collision_check
         self._eff_collision_margin_m = self._collision_margin_m
         self._eff_urdf_topic_override = self._urdf_topic_override
@@ -518,7 +509,6 @@ class SpatialActionSequencePlugin:
                 "starting": self._starting,
                 "control_hz": self._control_hz,
                 "following_error_rad": self._following_error_rad,
-                "look_at_following_error_scale": LOOK_AT_FOLLOWING_ERROR_SCALE,
                 "following_error_m": self._following_error_m,
                 "workspace_bounds_m": {
                     k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()
@@ -612,8 +602,12 @@ class SpatialActionSequencePlugin:
                 if isinstance(raw_cm, bool):
                     return {"ok": False, "error": "collision_margin_m must be a number, not bool"}
                 cm = float(raw_cm)
-                if not math.isfinite(cm) or cm < 0.0 or cm > 0.2:
-                    return {"ok": False, "error": "collision_margin_m must be in [0.0, 0.2]"}
+                floor_cm = self._configured_collision_margin_m
+                if not math.isfinite(cm) or cm < floor_cm or cm > 0.2:
+                    return {
+                        "ok": False,
+                        "error": f"collision_margin_m must be in [{floor_cm}, 0.2] (cannot loosen below deploy value)",
+                    }
                 parsed_restart["collision_margin_m"] = cm
             if "urdf_topic" in args:
                 raw_ut = str(args["urdf_topic"] or "").strip()
@@ -631,7 +625,6 @@ class SpatialActionSequencePlugin:
             if wb_updated:
                 wb_tuples = {k: (v[0], v[1]) for k, v in new_wb.items()}
                 self._workspace_bounds_m = wb_tuples
-                self._workspace_z_min_m = wb_tuples["z"][0]
                 if self._collision is not None:
                     self._collision.set_workspace_bounds(wb_tuples)
                     self._eff_workspace_bounds_m = dict(self._collision.workspace_bounds_m)
@@ -646,7 +639,6 @@ class SpatialActionSequencePlugin:
                 )
             applied = {
                 "following_error_rad": self._following_error_rad,
-                "look_at_following_error_scale": LOOK_AT_FOLLOWING_ERROR_SCALE,
                 "following_error_m": self._following_error_m,
                 "workspace_bounds_m": {k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()},
                 "self_collision_check": self._self_collision_check,
@@ -1344,7 +1336,7 @@ class SpatialActionSequencePlugin:
             or (isinstance(payload.get("name"), list) and isinstance(payload.get("position"), list))
         ):
             self._on_skeleton_ros(msg, payload=payload)
-        elif any(k in payload for k in ("tasks", "targets", "eef_pose", "values", "position")):
+        elif any(k in payload for k in ("tasks", "eef_pose", "values", "position")):
             self._on_eef_ros(msg, payload=payload)
 
     def _on_eef_ros(self, msg, *, payload: dict | None = None) -> None:
