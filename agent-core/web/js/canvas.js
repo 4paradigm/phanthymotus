@@ -1561,6 +1561,11 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
 
     // Generic file upload buttons (format: 'file' in schema)
     el.querySelectorAll('.canvas-file-btn').forEach(btn => {
+      const key = btn.closest('.canvas-field-file').querySelector('.canvas-field-input').dataset.key;
+      if (props[key]?.['x-drop-file'] && btn.dataset.uploadTo === 'mcp') {
+        _bindFileDrop(el, btn, mcpId, props[key], toolName);
+        return;
+      }
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         e.preventDefault();
@@ -1604,6 +1609,88 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   }
 
   return el;
+}
+
+// One file per drop target. The service owns the path returned by the proxy.
+function _bindFileDrop(card, btn, mcpId, def, toolName) {
+  const field = btn.closest('.canvas-field-file');
+  const input = field.querySelector('.canvas-field-input');
+  const status = field.querySelector('.canvas-file-name');
+  if (toolName === 'experiment_script') {
+    const title = card.querySelector('.canvas-card-tool');
+    title.lastChild.textContent = ' 实验脚本';
+    card.querySelector('.canvas-exec-btn').textContent = '检查上传';
+  }
+  field.classList.add('canvas-file-drop');
+  status.setAttribute('role', 'status');
+  status.textContent = '拖入单个文件' + (def.maxBytes ? ' · 最多 ' + def.maxBytes / 1048576 + ' MiB' : '');
+  btn.type = 'button';
+
+  async function upload(files) {
+    if (btn.disabled || !files.length) return;
+    const file = files[0];
+    const count = files.length;
+    btn.disabled = true;
+    try {
+      if (!(await _ensureEdit())) return;
+      input.value = '';
+      status.title = '';
+      btn.textContent = '选择文件';
+      if (count !== 1) throw new Error('每次只能上传一个文件');
+      if (!file.size) throw new Error('文件为空');
+      if (def.maxBytes && file.size > def.maxBytes) {
+        throw new Error('文件不能超过 ' + def.maxBytes / 1048576 + ' MiB');
+      }
+      status.textContent = '上传中…';
+      const form = new FormData();
+      form.append('file', file);
+      // A separate directory keeps same-name uploads from overwriting one another.
+      form.append('subdir', 'script-' + crypto.getRandomValues(new Uint32Array(4)).join('-'));
+      const res = await fetch('/api/mcp/' + encodeURIComponent(mcpId) + '/file/upload',
+        { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok || data.code !== 200 || !data.data?.path) {
+        throw new Error(data.message || '上传失败，请重试');
+      }
+      input.value = data.data.path;
+      status.textContent = '已上传 · ' + file.name;
+      status.title = file.name;
+      btn.textContent = '重新选择';
+    } catch (err) {
+      status.textContent = err.message || '上传失败，请重试';
+      status.title = status.textContent;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    const picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = btn.dataset.accept || '*/*';
+    picker.onchange = () => upload(picker.files);
+    picker.click();
+  });
+  card.addEventListener('dragover', e => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    _canvasEl?.classList.remove('drag-over');
+    e.dataTransfer.dropEffect = btn.disabled ? 'none' : 'copy';
+    field.classList.add('drag-over');
+  });
+  card.addEventListener('dragleave', e => {
+    if (!card.contains(e.relatedTarget)) field.classList.remove('drag-over');
+  });
+  card.addEventListener('drop', e => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    field.classList.remove('drag-over');
+    _canvasEl?.classList.remove('drag-over');
+    upload(e.dataTransfer.files);
+  });
 }
 
 function _fmtColorClass(fmt) {
@@ -2954,6 +3041,7 @@ async function _fetchInfoAndShow(mcp, toolObj, opts) {
 
 async function _executeCard(el, mcpId, toolName, instanceId) {
   const btn = el.querySelector('.canvas-exec-btn');
+  const buttonLabel = btn.textContent;
   btn.disabled = true;
   btn.textContent = '执行中…';
 
@@ -3022,7 +3110,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
     _logActivity('mcp_error', `${toolName} error: ${err}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = '▶ 执行';
+    btn.textContent = buttonLabel;
   }
 }
 

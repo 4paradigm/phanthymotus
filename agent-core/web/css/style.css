@@ -2251,6 +2251,17 @@ html, body {
 .canvas-file-btn:hover { background: rgba(99, 102, 241, 0.2); }
 .canvas-file-name { font-size: 11px; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100px; }
 
+.canvas-file-drop {
+  box-sizing: border-box;
+  flex-direction: column;
+  padding: 12px 6px;
+  border: 1px dashed rgba(99, 102, 241, .45);
+  border-radius: var(--radius-sm);
+}
+.canvas-file-drop.drag-over { border-color: #6366f1; background: rgba(99, 102, 241, .12); }
+.canvas-file-drop .canvas-file-name { max-width: 100%; }
+.canvas-file-drop .canvas-file-btn:focus-visible { outline: 2px solid #6366f1; }
+
 .canvas-result {
   padding: 0 10px 10px;
 }
