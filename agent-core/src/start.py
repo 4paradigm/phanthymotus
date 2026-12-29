@@ -419,7 +419,7 @@ def _register_core_mcp(silent=False):
                 'name': 'channel_request',
                 'type': 'sensor',
                 'description': (
-                    'Inbound gateway for messaging platforms (Feishu / Telegram / Slack / WeCom): delivers '
+                    'Inbound gateway for messaging platforms (Feishu / Telegram / Slack / WeCom / Fanshi+): delivers '
                     'messages users send from a chat app — including image and file attachments — '
                     'into the decision core. You never call this tool. The events it produces carry '
                     'channel="channel:<platform>"; reply to those with channel_reply. '
@@ -446,7 +446,7 @@ def _register_core_mcp(silent=False):
                 'name': 'channel_reply',
                 'type': 'actuator',
                 'description': (
-                    'Send a reply on a messaging platform (Feishu / Telegram / Slack / WeCom). '
+                    'Send a reply on a messaging platform (Feishu / Telegram / Slack / WeCom / Fanshi+). '
                     'This is the ONLY way those users receive anything from you — text left in '
                     '`content` reaches nobody. When the triggering event\'s channel attribute starts '
                     'with "channel:" (for example channel="channel:feishu" or '
@@ -1281,6 +1281,9 @@ if __name__ == '__main__':
         'POST /api/hooks/fire ',
     )
 
+    # Webhook paths can contain credentials, including on rejected requests.
+    _REDACT_PREFIXES = ('/api/channel/webhook/',)
+
     # How often to report what was suppressed, and from where.
     _SUPPRESSED_REPORT_S = 600.0
 
@@ -1318,6 +1321,24 @@ if __name__ == '__main__':
                   f'{window / 60:.0f} min ({total / window:.1f}/s): {detail}')
 
         def filter(self, record):
+            if isinstance(record.args, tuple) and len(record.args) == 5:
+                client, method, path, version, status = record.args
+                if isinstance(path, str):
+                    for prefix in _REDACT_PREFIXES:
+                        if path.startswith(prefix):
+                            # Keep webhook access lines visible after redacting
+                            # credentials. Callback traffic is operationally
+                            # useful, so it intentionally bypasses poll suppression.
+                            # Platform/channel are public routing identifiers;
+                            # the adapter-owned suffix and query may be secrets.
+                            parts = path[len(prefix):].split('?', 1)[0].split('/')
+                            public = parts[:2] if len(parts) >= 3 else []
+                            safe = all(part and len(part) <= 64 and all(
+                                c.isascii() and (c.isalnum() or c in '_.-') for c in part
+                            ) for part in public)
+                            route = '/'.join(public) + '/' if public and safe else ''
+                            record.args = (client, method, prefix + route + '[redacted]', version, status)
+                            return True
             msg = record.getMessage()
             if '" 2' not in msg and '" 3' not in msg:
                 return True          # not a 2xx/3xx — always keep
