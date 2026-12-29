@@ -1886,6 +1886,10 @@ fp16 weights, and the registry test rejects it.
   `_vad_segment_sync`). silero infers one 512-sample window at a time — too little
   work to amortise a kernel launch plus two copies per 32 ms of audio — and in
   `_vad_worker` it would hold a second CUDA context in a child process.
+  `_ASRNode._watch_vad` replaces that child when it exits or stops beating for
+  `VAD_HEARTBEAT_LIMIT_S`. The exit code alone is not enough: an aborted process
+  stays "alive" until its core is dumped (24 minutes on a U1). While it is down
+  the card reports `state: error`; it retries for ever, backing off to 60 s.
 - **`vits2-zh-en` TTS**, as above: TensorRT, not ONNX Runtime.
 
 ### GPU bundle distribution
