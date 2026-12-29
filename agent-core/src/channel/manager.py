@@ -618,64 +618,74 @@ class ChannelManager:
             await self._push_error(msg)
             return
 
-        adapter_config = dict(ch_cfg.get('config', {}))
-        adapter_config['bot_to_bot_enabled'] = ch_cfg.get('bot_to_bot_enabled', False)
+        def adapter_config(channel):
+            return dict(channel.get('config', {}), bot_to_bot_enabled=channel.get('bot_to_bot_enabled', False))
+
         adapter = cls(
             channel_id=channel_id,
             platform=platform,
-            config=adapter_config,
+            config=adapter_config(ch_cfg),
             on_message=self._on_inbound_message,
         )
 
-        if getattr(cls, 'SINGLE_SESSION', False):
-            if channel_id in self._starting:
-                return
-            self._starting.add(channel_id)
-            try:
-                return await self._start_chat_adapter(adapter, ch_cfg)
-            finally:
-                self._starting.discard(channel_id)
+        if not getattr(cls, 'SINGLE_SESSION', False):
+            return await self._start_with_retries(adapter, retries, delay)
+        if channel_id in self._starting:
+            return
 
-        for attempt in range(retries):
+        def is_stale():
+            current = get_channel_config(channel_id)
+            return (not current or not current.get('enabled') or current['platform'] != platform
+                    or adapter_config(current) != adapter.config)
+
+        self._starting.add(channel_id)
+        try:
+            if await self._start_with_retries(adapter, retries, delay, is_stale):
+                await adapter.stop()
+                return True
+        finally:
+            self._starting.discard(channel_id)
+
+    async def _start_with_retries(self, adapter, retries, delay, is_stale=None) -> bool:
+        """仅当单连接的配置已过期、需要停掉旧实例时返回 True。"""
+        channel_id = adapter.channel_id
+        retryable = is_stale is None or getattr(adapter, 'RETRY_START', False)
+        if not retryable:
+            retries = 1
+
+        def connected():
+            self._adapters[channel_id] = adapter
+            self._health[channel_id] = (True, '')
+            _update_status(channel_id, 'connected')
+            return False
+
+        for attempt in range(1, retries + 1):
+            startup_error = None
             try:
                 await adapter.start()
-                self._adapters[channel_id] = adapter
-                self._health[channel_id] = (True, '')
-                _update_status(channel_id, 'connected')
-                return
-            except Exception as e:
-                if attempt < retries - 1:
-                    print(f'[channel] {channel_id} start failed (attempt {attempt + 1}/{retries}), '
-                          f'retrying in {delay}s: {e}')
-                    await asyncio.sleep(delay)
-                else:
-                    error_msg = f'[channel] Failed to start {channel_id} ({platform}) after {retries} attempts: {e}'
-                    print(error_msg)
-                    await self._push_error(error_msg)
-                    self._health[channel_id] = (False, str(e))
-                    _update_status(channel_id, 'error')
-
-    async def _start_chat_adapter(self, adapter, channel) -> bool:
-        channel_id = channel['id']
-        startup_error = None
-        try:
-            await adapter.start()
-        except Exception as exc:
-            startup_error = exc
-        current = get_channel_config(channel_id)
-        if (not current or not current.get('enabled')
-                or current['platform'] != channel['platform']
-                or current['config'] != channel['config']
-                or current.get('bot_to_bot_enabled', False) != channel.get('bot_to_bot_enabled', False)):
-            await adapter.stop()
-            return True
-        if startup_error is not None:
-            self._health[channel_id] = (False, str(startup_error))
-            _update_status(channel_id, 'error')
-            return False
-        self._adapters[channel_id] = adapter
-        self._health[channel_id] = (True, '')
-        _update_status(channel_id, 'connected')
+                if is_stale is None:
+                    return connected()
+            except Exception as exc:
+                startup_error = exc
+            if is_stale and is_stale():
+                return True
+            if startup_error is None:
+                # 单连接已启动，状态写入失败也不能再次调用 start()。
+                return connected()
+            if attempt < retries:
+                print(f'[channel] {channel_id} start failed (attempt {attempt}/{retries}), '
+                      f'retrying in {delay}s: {startup_error}')
+                await asyncio.sleep(delay)
+            elif retryable:
+                error_msg = (f'[channel] Failed to start {channel_id} ({adapter.platform}) '
+                             f'after {retries} attempts: {startup_error}')
+                print(error_msg)
+                await self._push_error(error_msg)
+            if retryable and is_stale and is_stale():
+                return True
+            if attempt == retries:
+                self._health[channel_id] = (False, str(startup_error))
+                _update_status(channel_id, 'error')
         return False
 
     async def _push_error(self, message: str):

@@ -27,13 +27,11 @@ Event subscription:
 """
 
 import asyncio
-import hashlib
 import json
 import os
 import re
 import threading
 import time
-from weakref import WeakValueDictionary
 
 import aiohttp
 
@@ -116,6 +114,7 @@ class FeishuAdapter(ChannelAdapter):
 
     SUPPORTED_FILE_KINDS = (KIND_IMAGE, KIND_VIDEO, KIND_AUDIO, KIND_FILE)
     SINGLE_SESSION = True  # 同一应用的多个连接会分摊入站消息。
+    RETRY_START = True  # 凭据和网络探测在线程启动前完成，可在同一次启动中重试。
     SUPPORTS_BOT_TO_BOT = True
     USES_TRUSTED_BOTS = True
     public_settings = staticmethod(context_image_settings)
@@ -130,7 +129,6 @@ class FeishuAdapter(ChannelAdapter):
         self._token = ''
         self._token_expire = 0.0
         self._token_lock = asyncio.Lock()
-        self._resource_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._images = FeishuImages(self)
         self._probe_ok = False
         self._probe_err = ''
@@ -324,11 +322,11 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        群聊读图和 Bot @ Bot 都需要 bot.open_id。仅文字模式保留原有探测策略。
+        仅 Bot @ Bot 强制要求 bot.open_id。短暂缺失时保留本连接已核实的身份。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
             return self._probe_ok, self._probe_err
-        needs_identity = self._images.enabled or self.config.get('bot_to_bot_enabled')
+        needs_identity = self.config.get('bot_to_bot_enabled')
         try:
             body = await self._request('GET', '/open-apis/bot/v3/info', return_body=True)
             open_id = (body.get('bot') or {}).get('open_id')
@@ -337,9 +335,7 @@ class FeishuAdapter(ChannelAdapter):
                 self._missing_bot_id_drops = 0
                 self._missing_bot_id_log_ts = 0.0
             elif needs_identity:
-                if self._bot_open_id and not force:
-                    return await self._probe(force=True)
-                raise RuntimeError('/bot/v3/info returned no bot.open_id. Enable the bot and publish the app.')
+                raise RuntimeError('bot-to-bot is enabled but /bot/v3/info returned no bot.open_id')
             self._probe_ok, self._probe_err = True, ''
         except FeishuError as e:
             if e.code == 99991672 and not needs_identity:
@@ -607,9 +603,18 @@ class FeishuAdapter(ChannelAdapter):
         mid = raw['message_id']
         if not (self._bot_open_id and mid and raw['sender_id'] and raw['chat_id']):
             return []
+
+        async def lookup():
+            for attempt in range(2):
+                try:
+                    return await self._request('GET', f'/open-apis/im/v1/messages/{mid}',
+                                               params={'user_id_type': 'open_id'})
+                except (RuntimeError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if attempt or isinstance(exc, FeishuError):
+                        raise
+
         try:
-            data = await asyncio.wait_for(self._request(
-                'GET', f'/open-apis/im/v1/messages/{mid}', params={'user_id_type': 'open_id'}), 3)
+            data = await asyncio.wait_for(lookup(), 3)
             for item in data.get('items') or []:
                 if (item.get('message_id') == mid and item.get('chat_id') == raw['chat_id']
                         and (item.get('sender') or {}).get('id') == raw['sender_id']
@@ -627,27 +632,24 @@ class FeishuAdapter(ChannelAdapter):
             if sender_type not in ('user', 'bot', 'app'):
                 return
             is_bot = sender_type in ('bot', 'app')
-            if is_bot:
-                if not self.config.get('bot_to_bot_enabled'):
-                    return
-                if raw.get('chat_type') != 'group':
-                    return
-                if not self._bot_open_id:
-                    self._missing_bot_id_drops += 1
-                    now = time.time()
-                    if now - self._missing_bot_id_log_ts >= _BOT_ID_LOG_INTERVAL:
-                        print('[feishu] bot events dropped: own bot open_id unavailable '
-                              f'(count={self._missing_bot_id_drops})')
-                        self._missing_bot_id_drops = 0
-                        self._missing_bot_id_log_ts = now
-                    return
-                if raw.get('sender_id') == self._bot_open_id:
-                    return
+            group = raw.get('chat_type') == 'group'
+            if is_bot and (not group or not self.config.get('bot_to_bot_enabled')
+                           or raw.get('sender_id') == self._bot_open_id):
+                return
+            if group and not self._bot_open_id:
+                self._missing_bot_id_drops += 1
+                now = time.time()
+                if now - self._missing_bot_id_log_ts >= _BOT_ID_LOG_INTERVAL:
+                    source = 'bot' if is_bot else 'group'
+                    print(f'[feishu] {source} events dropped: own bot open_id unavailable '
+                          f'(count={self._missing_bot_id_drops})')
+                    self._missing_bot_id_drops = 0
+                    self._missing_bot_id_log_ts = now
+                return
             mentions = [
                 {**m, 'is_self': bool(self._bot_open_id) and m.get('open_id') == self._bot_open_id}
                 for m in raw.get('mentions', [])
             ]
-            group = raw.get('chat_type') == 'group'
             group_text = group and not is_bot and raw['message_type'] == 'text'
             mentioned = any(m['is_self'] for m in mentions)
             if group and not mentioned:
@@ -712,15 +714,13 @@ class FeishuAdapter(ChannelAdapter):
         if msg_type == 'text':
             return content.get('text', ''), []
 
-        if msg_type == 'sticker':
-            return '[表情]', []
-        if msg_type == 'image':
+        if msg_type in ('image', 'sticker'):
             key = content.get('image_key', '')
             att = await self._download(message_id, key, 'image', KIND_IMAGE,
                                        name='image.jpg', fallback_ext='.jpg')
             if att:
-                return '[图片]', [att]
-            return '[图片]（下载失败，未获得图片内容）', []
+                attachments.append(att)
+            return ('[表情]' if msg_type == 'sticker' else '[图片]'), attachments
 
         if msg_type in ('file', 'media', 'audio'):
             key = content.get('file_key', '')
@@ -750,7 +750,7 @@ class FeishuAdapter(ChannelAdapter):
                                                    name='image.jpg', fallback_ext='.jpg')
                         if att:
                             attachments.append(att)
-                        parts.append('[图片]' if att else '[图片下载失败，未获得图片内容]')
+                            parts.append('[图片]')
                     elif tag == 'media':
                         att = await self._download(message_id, el.get('file_key', ''),
                                                    'file', KIND_VIDEO,
@@ -768,41 +768,28 @@ class FeishuAdapter(ChannelAdapter):
 
     async def _download(self, message_id: str, key: str, res_type: str,
                         kind: str, *, name: str = '', fallback_ext: str = '',
-                        max_bytes: int | None = None) -> Attachment | None:
+                        max_bytes: int | None = None, cache_key: str = '') -> Attachment | None:
         """下载消息资源并落盘。res_type: 'image' 用于图片，'file' 用于文件/视频/语音。"""
         if not message_id or not key:
             return None
-        from channel import store
-
-        resource = f'{self.channel_id}\0{res_type}\0{message_id}\0{key}'
-        cache_key = hashlib.sha256(resource.encode()).hexdigest()[:32]
-        async with self._resource_locks.setdefault(cache_key, asyncio.Lock()):
-            cached = store.cached_attachment(self.channel_id, cache_key, kind, name, fallback_ext)
-            if cached:
-                if max_bytes is not None and cached.size > max_bytes:
-                    raise ValueError('图片超过本次读取大小限制')
-                return cached
-            result = await self._fetch_resource(message_id, key, res_type, max_bytes)
-            if not result:
-                return None
-            payload, headers = result
-            mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
-            return store.save_bytes(self.channel_id, payload, kind=kind, name=name, mime=mime,
-                                    fallback_ext=fallback_ext, cache_key=cache_key)
-
-    async def _fetch_resource(self, message_id, key, res_type, max_bytes):
         try:
             result = await self._request(
                 'GET', f'/open-apis/im/v1/messages/{message_id}/resources/{key}',
                 params={'type': res_type}, raw=True, max_bytes=max_bytes,
             )
-        except ValueError:
-            raise
         except Exception as e:
-            print(f'[feishu] resource download failed: {e}')
+            if max_bytes is not None and isinstance(e, ValueError):
+                raise
+            print(f'[feishu] resource download failed: {type(e).__name__}')
             return None
-        if isinstance(result, tuple) and isinstance(result[0], (bytes, bytearray)) and result[0]:
-            return result
+        if not (isinstance(result, tuple) and len(result) == 2
+                and isinstance(result[0], (bytes, bytearray)) and result[0]):
+            return None
+        from channel import store
+        payload, headers = result
+        mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
+        return store.save_bytes(self.channel_id, payload, kind=kind, name=name, mime=mime,
+                                fallback_ext=fallback_ext, cache_key=cache_key)
 
 
 def _chunks(text: str, size: int):
