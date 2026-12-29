@@ -607,6 +607,9 @@ print('[build] kokoro-trt frontend ok')"; \
 
 # ── Application code ───────────────────────────────────────────────
 WORKDIR /work
+# IANA timezone data and Python 3.8 support for the time engine.
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} tzdata "backports.zoneinfo==0.2.1; python_version < '3.9'"
+
 COPY perception/main.py    /work/main.py
 COPY perception/plugins/   /work/plugins/
 COPY perception/utils/     /work/utils/
