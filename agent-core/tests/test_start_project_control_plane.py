@@ -510,8 +510,11 @@ def test_preview_cannot_share_velocity_output_or_start_either_target(driver, pre
     message, = [e['message'] for e in _errors(driver.events)]
     if other == 'physical':
         assert '混接了只读预览' in message
-    elif other in ('offline', 'legacy'):
-        assert '未声明动作空间或未应答' in message
+        assert 'physical_output' in message and 'limits_source' in message
+    elif other == 'offline':
+        assert '未应答' in message and '控制接口' not in message
+    elif other == 'legacy':
+        assert '已应答' in message and 'control_interface' in message and '未应答' not in message
     elif other == 'stale_index':
         assert '端口索引' in message
     else:
@@ -546,3 +549,32 @@ def test_each_permanent_preview_marker_blocks_mixed_velocity(driver, fmt, marker
     assert _run(layout) is False
     assert driver.starts == {}
     assert any('混接了只读预览' in e['message'] for e in _errors(driver.events))
+
+
+@pytest.mark.parametrize('fmt', ['control/velocity', 'control/head_velocity', '', 'image/jpeg'])
+@pytest.mark.parametrize('reverse', [True, False])
+def test_shared_output_uses_registry_without_assuming_a_tool_name(driver, fmt, reverse):
+    tool = 'another_source'
+    src = _card(VLA, tool)
+    topic = '/other/out'
+    links = [_conn(VLA, dst, 'control/velocity', topic) for dst in (ARM, ARM2)]
+    for link in links:
+        del link['format']
+    if reverse:
+        links.reverse()
+    layout = {'cards': [src, _card(ARM, 'observer'), _card(ARM2, 'servo')], 'connections': links}
+    previous = config.main.get('services', {})
+    config.main['services'] = {**previous, 'mcp': [
+        {'id': src['mcpId'], 'tools': [{'name': tool, 'topic_out': [{'topic': topic, 'format': fmt}]}]}
+    ]}
+    try:
+        result = _run(layout)
+    finally:
+        config.main['services'] = previous
+    if fmt == 'image/jpeg':
+        assert result and set(driver.starts) == {VLA, ARM, ARM2}
+    else:
+        assert not result and not driver.starts
+        message, = [e['message'] for e in _errors(driver.events)]
+        assert '连线缺少 format' in message
+        assert ('注册表' in message) == (not fmt)

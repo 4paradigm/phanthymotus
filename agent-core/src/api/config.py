@@ -896,21 +896,25 @@ async def _do_start_project_impl():
             topic = _registry_port_topic(from_card, port_idx)
         return topic
 
-    def _registry_port_topic(from_card: dict, port_idx: int) -> str:
-        """源卡片对应的工具在 MCP 注册表里当前声明的 topic_out[port_idx]。"""
+    def _registry_outputs(from_card: dict) -> list:
+        """源卡片对应的工具在 MCP 注册表里当前声明的 topic_out。"""
         # 直接读 `config.main`，不走 `api.mcp_manage` —— 那是同一份数据，而少一个
         # 跨模块依赖（注册表本来就存在 config 里，`_get_mcp_list` 只是它的读取器）。
         mcp_id = from_card.get('mcpId') or ''
         tool_name = from_card.get('toolName') or ''
         if not mcp_id or not tool_name:
-            return ''
+            return []
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != mcp_id:
                 continue
             for tool in mcp.get('tools') or []:
                 if isinstance(tool, dict) and tool.get('name') == tool_name:
-                    return _port_topic(tool.get('topic_out') or [], port_idx)
-        return ''
+                    ports = tool.get('topic_out')
+                    return ports if isinstance(ports, list) else []
+        return []
+
+    def _registry_port_topic(from_card: dict, port_idx: int) -> str:
+        return _port_topic(_registry_outputs(from_card), port_idx)
 
     def _resolve_input_topics(card_id: str) -> tuple[str, list, list]:
         """Resolve input_topic(s) for a card from its inbound connections.
@@ -1003,27 +1007,32 @@ async def _do_start_project_impl():
     targets_by_port: dict[tuple[str, int], set] = {}
     velocity_formats = ('control/velocity', 'control/head_velocity')
     velocity_ports = set()
-    # In a legacy project both the wire and the saved output can lose
-    # their format. These ports may carry motion even in that case.
-    motion_ports = {'navi': (0, 2), 'vla': (0,)}
-    tools = {c.get('id'): c.get('toolName') for c in cards}
+    # Resolve the format independently of the producer name. A shared
+    # output with no usable declaration cannot be treated as non-motion.
+    registry_outputs = {c.get('id'): _registry_outputs(c) for c in cards}
+    declared_ports = set()
     links_by_port = {}
     for conn in connections:
         source = conn.get('fromCardId')
-        outputs = saved_outputs.get(source, [])
+        saved_ports = saved_outputs.get(source, [])
+        registered = registry_outputs.get(source, [])
+        outputs = saved_ports or registered
         original_idx = _source_port_index(conn)
         idx = 0 if len(outputs) == 1 else original_idx
         key = (source, idx)
         targets_by_port.setdefault(key, set()).add(conn.get('toCardId'))
-        saved = outputs[idx] if 0 <= idx < len(outputs) else None
         fmt = conn.get('format')
-        saved_fmt = saved.get('format') if isinstance(saved, dict) else None
         links_by_port.setdefault(key, []).append((original_idx, fmt))
-        if (fmt in velocity_formats or saved_fmt in velocity_formats
-                or (not fmt and not saved_fmt and idx in motion_ports.get(tools.get(source), ()))):
+        declarations = [fmt]
+        for ports in (saved_ports, registered):
+            if isinstance(ports, list) and 0 <= idx < len(ports) and isinstance(ports[idx], dict):
+                declarations.append(ports[idx].get('format'))
+        if any(isinstance(item, str) and item.strip() for item in declarations):
+            declared_ports.add(key)
+        if any(item in velocity_formats for item in declarations):
             velocity_ports.add(key)
     shared_velocity = {key: targets for key, targets in targets_by_port.items()
-                       if key in velocity_ports and len(targets) > 1}
+                       if len(targets) > 1 and (key in velocity_ports or key not in declared_ports)}
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
@@ -1048,6 +1057,7 @@ async def _do_start_project_impl():
         without one.
         """
         preview_only: dict[int, dict[str, bool]] = {}
+        undeclared = set()
         by_port: dict[int, tuple[list, list]] = {}
         unreachable = []
         for conn in connections:
@@ -1088,12 +1098,17 @@ async def _do_start_project_impl():
                 srcs.append(tool_name)
             elif not reachable:
                 unreachable.append(tool_name)
+            else:
+                undeclared.add((port_idx, target['id']))
 
         for (source, port), targets in shared_velocity.items():
             if source != card_id:
                 continue
             links = links_by_port[source, port]
             problem = ''
+            if (source, port) not in declared_ports:
+                return {}, {}, (f'{card_id} 的共享输出端口 {port} 连线缺少 format 字段，画布和注册表也没有格式声明，'
+                                f'无法判断是否为速度输出。请检查卡片声明并重新连线')
             if any(index != port for index, _ in links):
                 problem = '端口索引与已保存的输出不符'
             elif any(not fmt for _, fmt in links):
@@ -1105,11 +1120,18 @@ async def _do_start_project_impl():
                                 f'请断开旧连线，按端口重新连接')
             modes = preview_only.get(port, {})
             if modes.keys() != targets:
-                return {}, {}, (f'{card_id} 的速度输出端口 {port} 有下游未声明动作空间或未应答，'
-                                f'无法确认是否只读预览。请检查下游状态或分开连线')
+                absent = targets - modes.keys()
+                received = {target for target in absent if (port, target) in undeclared}
+                reasons = []
+                if received:
+                    reasons.append('下游已应答但未声明 control_interface，请检查卡片版本或分开连线')
+                if absent - received:
+                    reasons.append('下游未应答或连线无效，请检查设备和连线')
+                return {}, {}, f'{card_id} 的速度输出端口 {port} 无法确认是否只读预览。' + '。'.join(reasons)
             if len(set(modes.values())) > 1:
                 return {}, {}, (f'{card_id} 的速度输出端口 {port} 混接了只读预览与可实动卡片，'
-                                f'请给只读预览使用独立的速度输出')
+                                f'请分开连线。旧卡缺少 physical_output=false 或 limits_source=preview_policy '
+                                f'等只读标记时按可实动处理')
 
         if not by_port:
             # A consumer that cannot be reached and a consumer that simply

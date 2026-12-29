@@ -473,17 +473,23 @@ r1_sz 上一条追人的轨迹就这样被重捕到一个灭火器/路锥上（v
 Agent Core 会在启动任何卡片前拒绝本次启动。普通实动卡临时开启 `dry_run` 仍按可实动卡处理。
 不要让其他项目或手工订阅复用这条速度话题，画布检查无法识别这些订阅。
 
-该检查适用于 `control/velocity` 和 `control/head_velocity`。如果连线和已保存的
-`topicOut` 都缺少格式，Navi 的 0、2 号和 VLA 的 0 号共享输出也会拒绝启动。
-其他输出若两处都缺少格式则无法凭画布判断是否是速度口。旧画布的共享端口若提示缺少
-`format` 或端口索引不符，请停止项目并按端口重新连线。只读预览卡通过 `info.control_interface`
-声明 `physical_output=false` 或 `limits_source=preview_policy`，旧驱动未声明时无法自动识别。
+共享输出的格式取自连线、已保存的 `topicOut` 和 MCP 注册表中该工具的 `topic_out`。
+任一处声明 `control/velocity` 或 `control/head_velocity` 时检查所有连线。
+三处都没有格式时无法排除速度输出，共享端口拒绝启动。单接和已声明的普通图像分发不受影响。
+旧画布请停止项目，检查设备发送卡的声明，按真实端口重新连线。下游仅应答 `info` 却没有
+`control_interface` 时，也不能再与其他卡共享速度输出。
+
+先使用声明只读能力的配套驱动，再启用这版 Core 的预览判断。只读卡在 `info.control_interface`
+声明 `physical_output=false` 或 `limits_source=preview_policy`，未声明只读标记的卡按可实动处理。
+旧驱动即使临时启用 `dry_run` 也不能据此判定为永久只读。切换前先断开并接的连线。
+
 旧版分组带有效的 `offset`、`count` 时，分组内的 `resource: null` 表示未指定资源。
 同组的坐标系、格式与其他组仍须一致。顶层显式 null、拼写错误及未知资源均拒绝。
 驱动只能声明这次使用的通道，不能用这份声明证明通道名本身有效。
 增加控制资源时，以驱动仓库 `common/control/descriptor.py` 中的 `Descriptor.twist_targets`
 为准，同步更新 `plugins/control_stream/negotiate.py` 的通道列表及双方协商测试。
-配套发版前，从 Core 仓库根目录执行 `python actucore/tools/check_control_channels.py ../phanthymotus-driver`，路径指向实际候选驱动仓库。两份声明不一致时会列出差异并返回非零退出码。
+配套发版前用同一组描述分别检验启动协商与驱动接收行为，包括分组、格式和坐标系冲突。
+Core 在启动时拒绝冲突，驱动也须独立拒绝目标不明确的实际帧。只比较名称列表不能替代行为验证。
 
 ### 两档降级，`info()` 里看得见
 
