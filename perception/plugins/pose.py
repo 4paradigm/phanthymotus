@@ -535,16 +535,20 @@ class _PoseNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        # Keep the camera clock with the JPEG through queue replacement.
+        # Zero-stamped images and one-shot photos are display-only.
+        stamp = msg.header.stamp
+        image_stamp = stamp.sec + stamp.nanosec / 1_000_000_000 or None
         # Drop the old frame if the queue is full (no backpressure).
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait((msg.data, image_stamp))
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait((msg.data, image_stamp))
             except queue.Full:
                 pass
 
@@ -554,7 +558,7 @@ class _PoseNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, image_stamp = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
@@ -568,14 +572,15 @@ class _PoseNode(Node):
                 boxes, scores, keypoints = decode_poses(
                     outputs, meta, self._confidence
                 )
-                persons = self._describe(boxes, scores, keypoints, frame, started)
-                self._publish(persons, frame, started)
+                persons = self._describe(boxes, scores, keypoints, frame, started, image_stamp)
+                self._publish(persons, frame, started, image_stamp=image_stamp)
             except Exception as e:
                 log.error(f"[pose] inference error: {e}", exc_info=True)
 
     # ── payload construction ─────────────────────────────────────────────
 
-    def _describe(self, boxes, scores, keypoints, frame, now_wall: float) -> list:
+    def _describe(self, boxes, scores, keypoints, frame, now_wall: float,
+                  image_stamp: Optional[float] = None) -> list:
         """Associate, classify, and build one record per person.
 
         The tracker is fed in confidence order and capped at `max_persons`, so
@@ -669,7 +674,8 @@ class _PoseNode(Node):
         # cannot decide one person at a time.
         if self._hand_channel is not None:
             try:
-                self._hand_channel.update(persons, frame, now_wall)
+                self._hand_channel.update(persons, frame, now_wall,
+                                          image_stamp=image_stamp)
             except Exception as error:  # noqa: BLE001 — never lose the bodies
                 log.warning(f"[pose] hand channel failed: {error}")
 
@@ -750,6 +756,8 @@ class _PoseNode(Node):
             "activity": (verdict["activity"]["name"]
                          if verdict.get("activity") else None),
             "keypoints": _full_keypoints(self._payload_keypoints(person)),
+            **({"hand_image_stamp": person.get("hand_image_stamp", {})}
+               if self._hand_channel is not None else {}),
         }
 
     def _payload_keypoints(self, person: dict):
@@ -780,6 +788,7 @@ class _PoseNode(Node):
 
     def _publish(self, persons: list, frame=None,
                  started: Optional[float] = None, *,
+                 image_stamp: Optional[float] = None,
                  emit_gestures: bool = True) -> None:
         self._detect_count += 1
         self._person_count = len(persons)
@@ -817,6 +826,8 @@ class _PoseNode(Node):
                          else [list(edge) for edge in COCO_SKELETON]),
             "persons": [self._skeleton_record(p) for p in persons],
         }
+        if image_stamp is not None:
+            skeleton["image_stamp"] = image_stamp
         skeleton_message = String()
         skeleton_message.data = json.dumps(skeleton, ensure_ascii=False)
         self._pub_skeleton.publish(skeleton_message)

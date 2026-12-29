@@ -3690,7 +3690,7 @@ returning a plain dict.
 | topic | format | who consumes it |
 |---|---|---|
 | `{input}/poses` | `data/json` | **lean** per-frame state: action, centre, bbox |
-| `{input}/poses/skeleton` | `sensor/pose2d` | the dashboard renderer — **full** keypoints |
+| `{input}/poses/skeleton` | `sensor/pose2d` | the dashboard renderer and hand-following driver cards — **full** keypoints, source-frame stamps |
 | `{input}/poses/gesture` | `data/json` | wired to `decision_core` — **sparse**, one message per transition |
 | `{input}/poses/overlay_img` | `image/jpeg` | skeleton drawn on the frame (`publish_overlay`, off by default) |
 
@@ -3725,6 +3725,22 @@ knowing COCO-17 by heart.)
 anyway if something downstream needs them; it does not affect the skeleton topic,
 which is always full. Note `publish_keypoints: "off"` is **quoted** in
 `config.yaml` on purpose — YAML 1.1 parses a bare `off` as boolean `false`.
+
+The skeleton topic also says which camera frame its points came from, for a
+consumer that moves hardware and must not act on old ones:
+
+| field | meaning |
+|---|---|
+| `timestamp` | publication time, seconds |
+| `image_stamp` | the source `CompressedImage` header stamp in seconds, the same field and absence rule as vop's: missing when the camera leaves the stamp at zero, and for one-shot results |
+| `persons[].hand_image_stamp` | `{"left": s, "right": s}`, present when `hands` is on. The `image_stamp` of the frame each hand was actually **decoded** from. A side with no points or no camera stamp is omitted |
+
+A hand that is throttled (`hand_interval_s`) or held after a bad read
+(`hand_hold_s`) keeps its older stamp, so a side is fresh only when its
+`hand_image_stamp` equals the frame's `image_stamp`. Comparing `image_stamp` with
+the local clock is only meaningful if the camera stamps Unix time on a clock
+synchronized with the consumer's; perception passes the value through unchanged.
+These fields are not in the byte counts above, which were measured without hands.
 
 The one-shot photo actions always answer in full, like vop's: that reply is asked
 for once and read once, so trimming it saves nothing.

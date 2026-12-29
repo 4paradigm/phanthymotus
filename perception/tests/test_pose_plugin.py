@@ -1134,6 +1134,41 @@ def test_hands_on_attaches_a_channel():
     assert node._status()["hands"] is True
 
 
+def test_skeleton_preserves_camera_time_and_held_hand_provenance():
+    plugin = _hand_plugin({"hand_interval_s": 10, "hand_hold_s": 10})
+    plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/rgb"})
+    node = plugin._nodes["/cam/rgb"]
+    skeleton = _publisher(node, node._skeleton_topic)
+    try:
+        for index in range(2):
+            msg = _FakeCompressedImage(frame_bytes(FRAME_W, FRAME_H))
+            msg.header.stamp.sec = 1_700_000_000
+            msg.header.stamp.nanosec = (index + 1) * 100_000_000
+            node._last_inference_time -= 1
+            node.subscriptions[0].callback(msg)
+            _wait_until(lambda: len(skeleton.messages) > index, timeout=3.0)
+            frame = json.loads(skeleton.messages[index])
+            assert frame["image_stamp"] == 1_700_000_000 + (index + 1) / 10
+            # The second frame was throttled. Neither hand was decoded again.
+            assert frame["persons"][0]["hand_image_stamp"] == {
+                "left": 1_700_000_000.1, "right": 1_700_000_000.1}
+        assert node._hand_channel.skipped["throttled"] >= 2
+    finally:
+        plugin.dispatch("pose", {"action": "stop", "input_topic": "/cam/rgb"})
+
+
+def test_no_capture_time_invented_for_zero_stamp_or_photo():
+    plugin = _hand_plugin()
+    plugin.dispatch("pose", {"action": "start", "input_topic": "/cam/rgb"})
+    node = _feed(plugin, "/cam/rgb")
+    skeleton = _publisher(node, node._skeleton_topic)
+    frame = json.loads(skeleton.messages[-1])
+    assert "image_stamp" not in frame
+    assert frame["persons"][0]["hand_image_stamp"] == {}
+    node.publish_persons([], started=pose_plugin.time.time())
+    assert "image_stamp" not in json.loads(skeleton.messages[-1])
+
+
 def test_the_skeleton_payload_grows_to_fifty_nine_and_says_so():
     """pose2d.js prefers a payload-carried table over its own copy, so this is
     what lets the renderer draw hands with no frontend change at all."""
