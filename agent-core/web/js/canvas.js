@@ -1633,6 +1633,7 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
     btn.disabled = true;
     try {
       if (!(await _ensureEdit())) return;
+      const previous = { path: input.value, text: status.textContent, title: status.title, label: btn.textContent };
       input.value = '';
       status.title = '';
       btn.textContent = '选择文件';
@@ -1642,19 +1643,41 @@ function _bindFileDrop(card, btn, mcpId, def, toolName) {
         throw new Error('文件不能超过 ' + def.maxBytes / 1048576 + ' MiB');
       }
       status.textContent = '上传中…';
-      const form = new FormData();
-      form.append('file', file);
-      // A separate directory keeps same-name uploads from overwriting one another.
-      form.append('subdir', 'script-' + crypto.getRandomValues(new Uint32Array(4)).join('-'));
-      const res = await fetch('/api/mcp/' + encodeURIComponent(mcpId) + '/file/upload',
-        { method: 'POST', body: form });
-      const data = await res.json();
-      if (!res.ok || data.code !== 200 || !data.data?.path) {
-        throw new Error(data.message || '上传失败，请重试');
+      let name = file.name;
+      let suffix = 2;
+      const dot = file.name.lastIndexOf('.');
+      const stem = dot > 0 ? file.name.slice(0, dot) : file.name;
+      const ext = dot > 0 ? file.name.slice(dot) : '';
+      while (true) {
+        const form = new FormData();
+        form.append('file', file, name);
+        // Older drivers require a script subdirectory in their receipt.
+        form.append('subdir', 'script-' + crypto.getRandomValues(new Uint32Array(4)).join('-'));
+        const res = await fetch('/api/mcp/' + encodeURIComponent(mcpId) + '/file/upload',
+          { method: 'POST', body: form });
+        const data = await res.json();
+        if (toolName === 'experiment_script' && (data.code === 409 || res.status === 409)) {
+          const next = window.prompt('“' + name + '”已存在。请输入新文件名，或取消上传。原文件会保留。',
+            stem + '-' + suffix++ + ext);
+          if (!next?.trim()) {
+            input.value = previous.path;
+            status.textContent = previous.text;
+            status.title = previous.title;
+            btn.textContent = previous.label;
+            return;
+          }
+          name = next.trim();
+          if (/[\\/:*?"<>|]/.test(name) || name.endsWith('.')) throw new Error('文件名无效，请重新选择');
+          continue;
+        }
+        if (!res.ok || data.code !== 200 || !data.data?.path) {
+          throw new Error(data.message || '上传失败，请重试');
+        }
+        input.value = data.data.path;
+        status.textContent = '已上传 · ' + name;
+        status.title = name;
+        break;
       }
-      input.value = data.data.path;
-      status.textContent = '已上传 · ' + file.name;
-      status.title = file.name;
       btn.textContent = '重新选择';
     } catch (err) {
       status.textContent = err.message || '上传失败，请重试';
