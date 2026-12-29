@@ -692,13 +692,7 @@ class FeishuAdapter(ChannelAdapter):
                 expect_reply=expect_reply,
             )
             if group_text:
-                with self._images.listen(raw, text) as request:
-                    if not mentioned:
-                        msg.mentions = await self._verify_mention(raw)
-                        if not any(m['is_self'] for m in msg.mentions):
-                            return
-                    if not self._is_duplicate(msg.message_id) and self._images.bind(msg, request):
-                        await self._on_message(msg)
+                await self._images.dispatch(raw, msg)
             elif text or attachments:
                 await self._on_message(msg)
         except Exception as e:

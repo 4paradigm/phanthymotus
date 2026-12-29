@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakValueDictionary
@@ -221,45 +221,44 @@ class FeishuImages:
                 for req in group:
                     req.add(image)
 
-    @contextmanager
-    def listen(self, raw, text):
+    async def dispatch(self, raw, msg: InboundMessage):
+        """在核验 @ 前暂存补图，核验后绑定上下文，发布结束即清理。"""
         settings = context_image_settings(self._adapter.config)
         req = None
         if not self._closed and settings['read_context_images'] is True:
-            selection = _select(re.sub(r'@_user_\d+', '', text).strip(), raw.get('parent_id'))
+            selection = _select(re.sub(r'@_user_\d+', '', msg.text).strip(), raw.get('parent_id'))
             if selection:
                 req = _Request(raw, selection, settings['context_message_limit'])
-        if req is None or req.ready is None:
-            yield req
-            return
-        group = self._waits.setdefault(req.chat, set())
-        group.add(req)
+        group = self._waits.setdefault(req.chat, set()) if req and req.ready is not None else None
+        if group is not None:
+            group.add(req)
         try:
-            yield req
+            if not any(m['is_self'] for m in msg.mentions):
+                msg.mentions = await self._adapter._verify_mention(raw)
+            if (not any(m['is_self'] for m in msg.mentions)
+                    or self._adapter._is_duplicate(msg.message_id) or self._closed):
+                return
+            if req and (req.text or all(m['is_self'] for m in msg.mentions)):
+                if group is not None:
+                    if req.ready.cancelled():
+                        return
+                    req.verified = True
+                    # 同一人的新补图请求通过核验后，才替代旧等待。
+                    for old in group - {req}:
+                        if old.sender != req.sender or old.ready.done():
+                            continue
+                        if req.start > old.start or (req.start == old.start and old.verified):
+                            old.ready.cancel()
+                        elif old.verified:
+                            return
+                msg.prepare_context = partial(self._prepare, req)
+            if msg.text or msg.prepare_context:
+                await self._adapter._on_message(msg)
         finally:
-            group.remove(req)
-            if not group:
-                self._waits.pop(req.chat, None)
-
-    def bind(self, msg: InboundMessage, req: _Request | None) -> bool:
-        if self._closed:
-            return False
-        if req is None or (not req.text and not all(m['is_self'] for m in msg.mentions)):
-            return bool(msg.text)
-        if req.ready is not None:
-            if req.ready.cancelled():
-                return False
-            # 只有同一人新的、已核实的补图请求可以替代旧等待。
-            req.verified = True
-            for old in self._waits[req.chat]:
-                if old is req or old.sender != req.sender or old.ready.done():
-                    continue
-                if req.start > old.start or (req.start == old.start and old.verified):
-                    old.ready.cancel()
-                elif old.verified:
-                    return False
-        msg.prepare_context = partial(self._prepare, req)
-        return True
+            if group is not None:
+                group.remove(req)
+                if not group:
+                    self._waits.pop(req.chat, None)
 
     async def _history(self, req: _Request, limit, can_read, context):
         path = '/open-apis/im/v1/messages'
