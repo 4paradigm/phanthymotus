@@ -1023,6 +1023,7 @@ function _applyOptionsReply(bodyEl, reply) {
 }
 
 export async function openToolConfigModal(mcpId, toolName, configSchema) {
+  const canvasQuery = '?generation=' + encodeURIComponent(document.documentElement.dataset.canvasGeneration || '');
   // 决策核心例外：大模型、播报这些设置保存后从下一次请求起生效，不用停掉控制。
   // 以前一律要先停，于是「开了才发现大模型没配」就得停掉、配好、再开一次。
   const liveEditable = mcpId === 'agentcore' && toolName === 'decision_core';
@@ -1243,7 +1244,7 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
     // Save to per-tool API — the whole row, keeping the keys not shown here.
     const row = mergeSharedRow(_toolConfigs[configKey], values, shownKeys);
     try {
-      const resp = await fetch(`/api/canvas/tool-config/${encodeURIComponent(mcpId)}/${encodeURIComponent(toolName)}`, {
+      const resp = await fetch(`/api/canvas/tool-config/${encodeURIComponent(mcpId)}/${encodeURIComponent(toolName)}` + canvasQuery, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(row),
@@ -1354,6 +1355,7 @@ function _hideDetail() {
  * Only shows fields with scope === "instance".
  */
 export async function openInstanceConfigModal(mcpId, toolName, instanceId, configSchema, description) {
+  const canvasQuery = '?generation=' + encodeURIComponent(document.documentElement.dataset.canvasGeneration || '');
   if (isProjectRunning()) {
     alert('Stop agent before modifying');
     return;
@@ -1609,7 +1611,7 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
 
     for (const [url, body, cacheKey] of writes) {
       try {
-        const resp = await fetch(url, {
+        const resp = await fetch(url + canvasQuery, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),

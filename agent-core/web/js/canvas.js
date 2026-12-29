@@ -66,7 +66,11 @@ let _layoutGen = 0;  // bumped on every _reloadLayout; see _clearCanvas
  * Returns true if editing may proceed, false if the canvas is occupied by
  * another session (in which case a toast + locked UI state is shown).
  */
-async function _ensureEdit({ forClear = false } = {}) {
+async function _ensureEdit({ forClear = false, forLibrary = false } = {}) {
+  if (!forLibrary && document.documentElement?.dataset.canvasProtected === 'yes') {
+    _showToast('展厅原版已保护，请先另存为开发画布');
+    return false;
+  }
   if (_clearing && !forClear) {
     _showToast('正在清空画布，请稍候');
     return false;
@@ -465,6 +469,8 @@ export async function initCanvas(initialMcps) {
     const layoutRes = await fetch('/api/canvas/layout');
     const layoutJson = await layoutRes.json();
 
+    _displayLibrary(layoutJson.library);
+
     const saved = layoutJson.data?.cards || [];
     for (const c of saved) {
       _addCard(c, false);
@@ -836,6 +842,14 @@ function _setupControlButtons() {
   });
 
   document.getElementById('canvas-clear')?.addEventListener('click', _clearCanvas);
+  document.getElementById('canvas-new').onclick = () => _changeCanvas('new');
+  document.getElementById('canvas-copy').onclick = () => _changeCanvas('copy');
+  const picker = document.getElementById('canvas-library');
+  document.addEventListener('pointerdown', event => { if (!picker.contains(event.target)) picker.open = false; });
+  picker.addEventListener('focusout', event => { if (!picker.contains(event.relatedTarget)) picker.open = false; });
+  picker.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && picker.open) { picker.open = false; picker.querySelector('summary').focus(); }
+  });
 
   document.getElementById('canvas-project-toggle')?.addEventListener('click', () => {
     if (_clearing) { _showToast('正在清空画布，请稍候'); return; }
@@ -3192,6 +3206,7 @@ function _makeDraggable(el, cardData) {
 // ── Layout persistence ────────────────────────────────────────────────────────
 
 let _saveTimer = null;
+let _layoutNeedsRetry = false;
 let _saveDeferred = false;  // a save was skipped during a clear; replay it after
 const _pendingLayoutSaves = new Set();
 function _debouncedSave() {
@@ -3230,7 +3245,7 @@ function _writeLayout(cards, connections, execConnections, { timeout = 0 } = {})
       const resp = await fetch('/api/canvas/layout', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ cards, connections, execConnections, transform: { zoom: _zoom, tx: _tx, ty: _ty }, session_id: _sessionId }),
+        body:    JSON.stringify({ cards, connections, execConnections, transform: { zoom: _zoom, tx: _tx, ty: _ty }, session_id: _sessionId, generation: document.documentElement?.dataset.canvasGeneration || '' }),
         signal: controller?.signal,
       });
       if (resp.status === 403) {
@@ -3239,12 +3254,13 @@ function _writeLayout(cards, connections, execConnections, { timeout = 0 } = {})
         _updateEditorUI();
         await _reloadLayout();
       }
+      if (resp.status === 409) await _reloadLayout();
       return resp.ok;
     } catch { return false; }
     finally { if (timer) clearTimeout(timer); }
   })();
   _pendingLayoutSaves.add(pending);
-  pending.then(() => _pendingLayoutSaves.delete(pending));
+  pending.then(ok => { _pendingLayoutSaves.delete(pending); _layoutNeedsRetry = !ok; });
   return pending;
 }
 
@@ -3287,7 +3303,10 @@ function _updateEditorUI() {
   if (!bar) bar = _createEditorBar();
   bar.classList.toggle('canvas-editor-bar--locked', !_isEditor && !!_currentEditor);
 
-  if (_isEditor) {
+  if (document.documentElement.dataset.canvasProtected === 'yes') {
+    bar.textContent = '展厅原版 · 只读（可另存为）';
+    _setCanvasReadonly(true);
+  } else if (_isEditor) {
     bar.innerHTML = `${_SVG_PEN}<span class="editor-label editor-label--active">编辑中</span><button class="editor-btn" id="canvas-release-btn">释放</button>`;
     bar.querySelector('#canvas-release-btn').onclick = _releaseEdit;
     _setCanvasReadonly(false);
@@ -3370,6 +3389,10 @@ async function _checkEditStatus() {
   try {
     const resp = await fetch(`/api/canvas/edit-status?session_id=${encodeURIComponent(_sessionId)}`);
     const data = await resp.json();
+    if (_library && data.generation !== undefined && data.generation !== _library.generation) {
+      location.reload();
+      return;
+    }
     const editor = data.editor || null;
     if (editor === _currentEditor) return;   // no change — don't re-render or reload
     // The server echoes why it was freed, so a client whose WS is down (the case
@@ -3424,10 +3447,68 @@ async function _sendPing() {
 ['pointerdown', 'keydown', 'wheel'].forEach(ev =>
   document.addEventListener(ev, _pingEdit, { capture: true, passive: true }));
 
+let _library = null;
+let _changingCanvas = false;
+
+function _displayLibrary(state) {
+  if (!state) return;
+  _library = state;
+  const selector = document.getElementById('canvas-library');
+  const protectedCanvas = state.active === 'showroom' && !!state.generation;
+  document.documentElement.dataset.canvasGeneration = state.generation;
+  document.documentElement.dataset.canvasProtected = protectedCanvas ? 'yes' : 'no';
+  document.getElementById('canvas-library-name').textContent = state.names[state.active];
+  const trigger = selector.querySelector('summary');
+  trigger.setAttribute('aria-label', `当前画布：${state.names[state.active]}，切换画布`);
+  document.getElementById('canvas-library-items').replaceChildren(...Object.entries(state.names).map(([id, name]) => {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'canvas-library-item';
+    button.setAttribute('aria-current', String(id === state.active));
+    const label = document.createElement('span'); label.textContent = name; button.append(label);
+    if (id === 'showroom' && state.generation) {
+      const badge = document.createElement('small'); badge.textContent = '原版 · 只读'; button.append(badge);
+    }
+    button.onclick = () => {
+      selector.open = false; trigger.focus();
+      if (id !== state.active) _changeCanvas('switch', id);
+    };
+    return button;
+  }));
+}
+
+async function _changeCanvas(action, target = '') {
+  if (!_library || _changingCanvas || _clearing) return;
+  const state = _library;
+  if (_projectEditLockReason()) { _showToast(_projectEditLockReason()); return; }
+  const name = action === 'switch' ? '' : prompt(action === 'copy' ? '将当前画布另存为：' : '新建空白画布，名称：');
+  if (name === null || (action !== 'switch' && !name.trim())) return;
+  if (action === 'switch' && !confirm(`切换到「${state.names[target]}」？不会启动智能控制。`)) return;
+  _changingCanvas = true;
+  let reloading = false;
+  try {
+    const wasEditor = _isEditor;
+    if (!await _ensureEdit({ forLibrary: true })) return;
+    document.body.inert = true;
+    const queued = _saveTimer !== null || _pendingLayoutSaves.size > 0;
+    clearTimeout(_saveTimer);
+    _saveTimer = null;
+    await Promise.all([..._pendingLayoutSaves]);
+    if (wasEditor && document.documentElement.dataset.canvasProtected !== 'yes' && (queued || _layoutNeedsRetry) && !await _saveLayout()) throw Error('当前画布未保存，未切换');
+    const resp = await fetch('/api/canvas/library', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action, target, name, generation: state.generation, session_id: _sessionId})});
+    if (!resp.ok) throw Error((await resp.json()).detail || '未能切换画布');
+    reloading = true;
+    location.reload();
+  } catch (error) { _showToast(error.message); }
+  finally { if (!reloading) { document.body.inert = false; _changingCanvas = false; } }
+}
+
 async function _reloadLayout() {
   try {
     const layoutRes = await fetch('/api/canvas/layout');
     const layoutJson = await layoutRes.json();
+    if (_library && layoutJson.library?.generation !== _library.generation) { location.reload(); return; }
+    _displayLibrary(layoutJson.library);
     _layoutGen++;
     // Clear current cards
     for (const c of _cards) c.el.remove();

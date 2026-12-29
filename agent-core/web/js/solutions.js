@@ -516,6 +516,7 @@ async function _confirmLoad() {
       method: 'POST', headers: rcHeaders(),
       body: JSON.stringify({
         slug: _loadTarget.slug, confirm: true, session_id: _sessionId(),
+        generation: document.documentElement.dataset.canvasGeneration || '',
         align_versions: _alignVersions,
       }),
     });

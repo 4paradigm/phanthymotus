@@ -1314,6 +1314,7 @@ async def _do_stop_project_agent() -> None:
     from api.motus_stream import push_event
 
     core = config.main.get('core', {})
+    config.main['canvas_stop_pending'] = True
     core['project_running'] = False
     config.main['core'] = core
     await push_event({'type': 'project_state', 'payload': {'running': False}})
@@ -1333,6 +1334,7 @@ async def _do_stop_project_teardown() -> list[dict]:
     }})
     results = await _stop_cards(cards, progress=True)
     failed = [r for r in results if not r.get('ok')]
+    config.main['canvas_stop_pending'] = bool(failed)
     await push_event({'type': 'project_stop_done', 'payload': {
         'stopped': len(results) - len(failed),
         'total': len(results),

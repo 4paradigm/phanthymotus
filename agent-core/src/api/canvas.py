@@ -15,6 +15,8 @@ from pydantic import BaseModel
 from typing import Any, Optional
 
 import config
+import canvas_library
+from contextlib import contextmanager
 
 router = fastapi.APIRouter(prefix='/canvas', tags=['canvas'])
 
@@ -220,7 +222,9 @@ def apply_tool_config(mcp_id: str, tool_name: str, body: Any,
             }})
 
     try:
-        asyncio.create_task(_apply())
+        task = asyncio.get_running_loop().create_task(_apply())
+        _config_tasks.add(task)
+        task.add_done_callback(_config_tasks.discard)
     except RuntimeError:
         # No running loop (called from a sync context outside a request). The
         # config row is already persisted, and mcp_manage._restore_saved_configs
@@ -242,6 +246,60 @@ class CanvasLayout(BaseModel):
     execConnections: list  = []
     transform:       dict  = {}
     session_id:      Optional[str] = None
+    generation: str = ''
+
+
+def library_state():
+    return config.main.get(canvas_library.INDEX, {'active': canvas_library.SHOWROOM,
+        'generation': '', 'names': {canvas_library.SHOWROOM: '展厅'}})
+
+
+def guard_canvas_write(generation):
+    try:
+        canvas_library.check_write(library_state(), generation)
+    except canvas_library.CanvasConflict as exc:
+        raise fastapi.HTTPException(409, str(exc)) from exc
+
+
+_other_canvas_writes = 0
+_config_tasks = set()
+
+
+@contextmanager
+def writing_canvas():
+    global _other_canvas_writes
+    _other_canvas_writes += 1
+    try:
+        yield
+    finally:
+        _other_canvas_writes -= 1
+
+
+class CanvasChange(BaseModel):
+    action: str
+    generation: str
+    session_id: str
+    name: str = ''
+    target: str = ''
+
+
+@router.post('/library')
+async def change_canvas(req: CanvasChange):
+    from api import config as project
+    if not req.session_id or current_editor() != req.session_id:
+        raise fastapi.HTTPException(423, '请先取得画布编辑权')
+    starting = project._start_project_task
+    if (config.main.get('core', {}).get('project_running') or project.teardown_running()
+            or (starting and not starting.done()) or config.main.get('canvas_stop_pending', False)):
+        raise fastapi.HTTPException(409, '请先停止智能控制，并确认设备已停止后再切换')
+    if _other_canvas_writes or _config_tasks:
+        raise fastapi.HTTPException(409, '画布仍在保存，请稍后再试')
+    try:
+        state = canvas_library.change(config._get_conn(), req.generation, req.action, req.name, req.target)
+    except canvas_library.CanvasConflict as exc:
+        raise fastapi.HTTPException(409, str(exc)) from exc
+    notify_layout_changed()
+    return {'code': 200, 'library': state}
 
 
 # ── Editor Lock Endpoints ────────────────────────────────────────────────────
@@ -323,7 +381,7 @@ async def keep_edit(body: dict = fastapi.Body(...)):
 async def edit_status(session_id: str = ''):
     """Check who is currently editing. Pure query — does not renew the TTL."""
     _check_editor_expired()
-    return {'code': 200, 'editor': _editor_session,
+    return {'code': 200, 'editor': _editor_session, 'generation': library_state()['generation'],
             'reason': '' if _editor_session else _last_release_reason}
 
 
@@ -334,7 +392,7 @@ async def get_layout():
     """Return the saved canvas layout + current editor info."""
     _check_editor_expired()
     data = config.main.get('canvas_layout', {'cards': []})
-    return {'code': 200, 'data': data, 'editor': _editor_session, 'rev': _layout_rev}
+    return {'code': 200, 'data': data, 'editor': _editor_session, 'rev': _layout_rev, 'library': library_state()}
 
 
 @router.post('/layout')
@@ -344,21 +402,23 @@ async def save_layout(layout: CanvasLayout):
     _check_editor_expired()
 
     session_id = layout.session_id
-    if session_id != _editor_session:
+    if not session_id or session_id != _editor_session:
         return fastapi.responses.JSONResponse(
             status_code=403, content={'code': 403, 'message': 'Not the current editor',
                                       'editor': _editor_session})
 
     _editor_last_seen = time.monotonic()
 
-    save_data = layout.dict()
+    guard_canvas_write(layout.generation)
+    save_data = layout.dict(exclude={'generation'})
     save_data.pop('session_id', None)
     old_cards = (config.main.get('canvas_layout', {}) or {}).get('cards', [])
     config.main['canvas_layout'] = save_data
     # A card that leaves the layout is unreachable afterwards — stop-project only
     # walks the saved cards — so its plugin instance would keep running forever.
     from api.config import stop_removed_cards
-    await stop_removed_cards(old_cards, save_data.get('cards', []))
+    with writing_canvas():
+        await stop_removed_cards(old_cards, save_data.get('cards', []))
     notify_layout_changed(session_id or '')
     return {'code': 200}
 
@@ -414,16 +474,18 @@ async def get_all_tool_configs():
 
 
 @router.put('/tool-config/{mcp_id}/{tool_name}')
-async def save_tool_config(mcp_id: str, tool_name: str, body: Any = fastapi.Body(...)):
+async def save_tool_config(mcp_id: str, tool_name: str, body: Any = fastapi.Body(...), generation: str = ''):
     """Save config for a tool and apply it to the MCP plugin."""
+    guard_canvas_write(generation)
     config.main[tool_config_key(mcp_id, tool_name)] = body
     apply_tool_config(mcp_id, tool_name, body)
     return {'code': 200}
 
 
 @router.delete('/tool-config/{mcp_id}/{tool_name}')
-async def delete_tool_config(mcp_id: str, tool_name: str):
+async def delete_tool_config(mcp_id: str, tool_name: str, generation: str = ''):
     """Delete config for a tool."""
+    guard_canvas_write(generation)
     try:
         conn = config._get_conn()
         conn.execute("DELETE FROM config WHERE key = ?",
@@ -444,16 +506,18 @@ async def get_instance_config(mcp_id: str, tool_name: str, instance_id: str):
 
 
 @router.put('/tool-config/{mcp_id}/{tool_name}/{instance_id}')
-async def save_instance_config(mcp_id: str, tool_name: str, instance_id: str, body: Any = fastapi.Body(...)):
+async def save_instance_config(mcp_id: str, tool_name: str, instance_id: str, body: Any = fastapi.Body(...), generation: str = ''):
     """Save config for a specific tool instance and apply it."""
+    guard_canvas_write(generation)
     config.main[tool_config_key(mcp_id, tool_name, instance_id)] = body
     apply_tool_config(mcp_id, tool_name, body, instance_id)
     return {'code': 200}
 
 
 @router.delete('/tool-config/{mcp_id}/{tool_name}/{instance_id}')
-async def delete_instance_config(mcp_id: str, tool_name: str, instance_id: str):
+async def delete_instance_config(mcp_id: str, tool_name: str, instance_id: str, generation: str = ''):
     """Delete config for a specific tool instance."""
+    guard_canvas_write(generation)
     try:
         conn = config._get_conn()
         conn.execute("DELETE FROM config WHERE key = ?",
