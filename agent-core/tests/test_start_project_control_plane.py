@@ -563,8 +563,9 @@ def test_shared_output_uses_registry_without_assuming_a_tool_name(driver, fmt, r
     if reverse:
         links.reverse()
     layout = {'cards': [src, _card(ARM, 'observer'), _card(ARM2, 'servo')], 'connections': links}
-    previous = config.main.get('services', {})
-    config.main['services'] = {**previous, 'mcp': [
+    # An unconfigured runner can have an explicit null services section.
+    previous = config.main.get('services')
+    config.main['services'] = {**(previous or {}), 'mcp': [
         {'id': src['mcpId'], 'tools': [{'name': tool, 'topic_out': [{'topic': topic, 'format': fmt}]}]}
     ]}
     try:
