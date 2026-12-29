@@ -4,6 +4,9 @@ import asyncio
 import threading
 from unittest.mock import AsyncMock
 
+import pytest
+from fastapi import HTTPException
+
 from api import channel as channel_api
 
 
@@ -31,6 +34,20 @@ def test_group_config_io_runs_in_worker(monkeypatch):
 
     asyncio.run(run())
     assert operations == ["read", "write"]
+
+
+async def test_invalid_qq_group_update_does_not_restart(monkeypatch):
+    def reject(*args, **kwargs):
+        raise ValueError('invalid group setting')
+
+    monkeypatch.setattr(channel_api, 'get_channel_config', lambda _: {'platform': 'qq', 'config': {}})
+    monkeypatch.setattr(channel_api, 'update_channel_config', reject)
+    restart = AsyncMock()
+    monkeypatch.setattr(channel_api.manager, 'restart_adapter', restart)
+    with pytest.raises(HTTPException) as error:
+        await channel_api.qq_group('qq_test', channel_api.QQGroupSetting(group_enabled=True))
+    assert error.value.status_code == 400
+    restart.assert_not_awaited()
 
 
 def test_qq_delete_config_and_credential_io_use_worker(monkeypatch):

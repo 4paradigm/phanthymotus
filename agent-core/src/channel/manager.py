@@ -414,21 +414,41 @@ class ChannelManager:
                 found[candidate] = ctx
         return found
 
-    def resolve_reply_instance(self, instance_ids: list[str],
-                               source_message_id: str) -> tuple[str, str]:
-        """Select a wired reply card from the persisted source-message context."""
-        # Check across all channels before selecting a card. IDs can coincide
-        # across platforms, including when only one matching card is wired.
+    def resolve_reply_instance(self, instance_ids: list[str], source_message_id: str = '',
+                               *, trusted_bot_id: str = '') -> tuple[str, str]:
+        """Resolve a unique destination among wired reply cards, never by wire order."""
+        if source_message_id and trusted_bot_id:
+            return '', 'Error: provide source_message_id or trusted_bot_id, not both; no message was sent.'
+
+        cards = {}
+        for instance_id in instance_ids:
+            target, error = self.resolve_target_channel(instance_id, allow_fallback=False)
+            if not error:
+                cards.setdefault(target, instance_id)
+
+        if trusted_bot_id:
+            # Trusted IDs are local to a channel. Two cards for the same channel
+            # are equivalent, but the same ID on two wired channels is ambiguous.
+            owners = [ch['id'] for ch in _get_channel_configs()
+                      if ch['id'] in cards and uses_trusted_bots(ch['platform'])
+                      and any(bot.get('id') == trusted_bot_id for bot in ch.get('trusted_bots', []))]
+            if not owners:
+                return '', 'Error: unknown trusted_bot_id on connected cards; no message was sent.'
+            if len(owners) > 1:
+                return '', 'Error: trusted_bot_id matches multiple channels; no message was sent.'
+            return cards[owners[0]], ''
+
+        # Check across all channels: message IDs can coincide across platforms.
+        if not isinstance(source_message_id, str) or not source_message_id:
+            return '', 'Error: missing source_message_id or trusted_bot_id; no message was sent.'
         matches = self._reply_contexts_for_message(source_message_id)
         if not matches:
             return '', 'Error: unknown or expired source_message_id; no message was sent.'
         if len(matches) > 1:
             return '', 'Error: source_message_id matches multiple channels; no message was sent.'
         source_channel = next(iter(matches))
-        for instance_id in instance_ids:
-            target, error = self.resolve_target_channel(instance_id, allow_fallback=False)
-            if not error and target == source_channel:
-                return instance_id, ''
+        if source_channel in cards:
+            return cards[source_channel], ''
         return '', (
             f'Error: no channel_reply card for channel "{source_channel}" is connected to '
             'decision_core; no message was sent.'
@@ -651,7 +671,7 @@ class ChannelManager:
                     ok, reason = False, f'health check raised: {e}'
                 self._health[channel_id] = (ok, reason)
                 if ok:
-                    return True, reason
+                    return True, ''
                 last_reason = reason or last_reason
             if time.time() >= deadline:
                 return False, f'channel "{channel_id}" not connected: {last_reason}'
@@ -1111,7 +1131,7 @@ class ChannelManager:
             adapter = self._adapters.get(channel_id)
             health = self._health.get(channel_id)
             cls = _ADAPTER_CLASSES.get(ch_cfg['platform'])
-            fields = cls.STATUS_CONFIG_FIELDS if cls else ()
+            fields = cls.STATUS_CONFIG_FIELDS if cls else {}
             public = cls.public_config(ch_cfg['config']) if fields else {}
             result.append({
                 'id': channel_id,
@@ -1119,13 +1139,15 @@ class ChannelManager:
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
+                **({'platform_label': cls.DISPLAY_NAME} if cls and cls.DISPLAY_NAME else {}),
+                **({'status_labels': fields} if fields else {}),
                 **{key: public[key] for key in fields if key in public},
                 'enabled': ch_cfg.get('enabled', False),
                 'bot_to_bot_enabled': ch_cfg.get('bot_to_bot_enabled', False),
                 'trusted_bots': ch_cfg.get('trusted_bots', []),
                 'chat_only': chat_only.enabled(ch_cfg),
                 'status': adapter.status() if adapter else 'disconnected',
-                'health_error': health[1] if health else '',
+                'health_error': health[1] if health and not health[0] else '',
                 'active_input': channel_id in self.active_input_channels,
                 'active_output': channel_id in self.active_output_channels,
             })

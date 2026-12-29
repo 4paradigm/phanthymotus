@@ -116,7 +116,8 @@ def _read_image(path: str) -> str:
 
 class FanshiAdapter(ChannelAdapter):
     SUPPORTED_FILE_KINDS = (KIND_IMAGE,)
-    STATUS_CONFIG_FIELDS = ('robot_account', 'group_id')
+    DISPLAY_NAME = '范式+'
+    STATUS_CONFIG_FIELDS = {'group_id': '群 ID', 'robot_account': '机器人'}
 
     @classmethod
     def normalize_config(cls, channel_id: str, config: dict) -> dict:

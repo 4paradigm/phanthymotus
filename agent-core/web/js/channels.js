@@ -67,6 +67,13 @@ async function _loadChannels() {
   }
 }
 
+function _statusHint(ch) {
+  const fields = Object.entries(ch.status_labels || {})
+    .filter(([key]) => ch[key] != null && ch[key] !== '')
+    .map(([key, label]) => _esc(label) + '：' + _esc(String(ch[key])));
+  return fields.length ? `<div class="channel-users-hint">${fields.join(' · ')}</div>` : '';
+}
+
 function _renderChannels(channels) {
   _channels = channels;
   if (!channels.length) {
@@ -83,12 +90,11 @@ function _renderChannels(channels) {
       <div class="channel-item-header">
         <span class="channel-item-icon">${_platformIcon(ch.platform)}</span>
         <span class="channel-item-name">${_esc(ch.id)}</span>
-        <span class="channel-item-platform">${ch.platform === 'fanshi' ? '范式+' : _esc(ch.platform)}</span>
+        <span class="channel-item-platform">${_esc(ch.platform_label || ch.platform)}</span>
         <span class="channel-item-status ${ch.status === 'connected' ? 'online' : 'offline'}"
               title="${_escAttr(ch.health_error || '')}">${_esc(ch.status)}</span>
       </div>
-      ${ch.platform === 'fanshi' ? '<div class="channel-users-hint">群 ID：' +
-        _esc(ch.group_id) + ' · 机器人：' + _esc(ch.robot_account) + '</div>' : ''}
+      ${_statusHint(ch)}
       ${ch.health_error ? `<div class="channel-item-error">${_esc(ch.health_error)}</div>` : ''}
       <div class="channel-item-actions">
         ${ch.platform === 'feishu' ? `

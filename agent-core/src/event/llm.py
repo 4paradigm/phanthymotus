@@ -1956,7 +1956,7 @@ class Event:
             if not info or not info.get('online'):
                 continue
             full_name = f"mcp__{mcp_id}__{tool_name}"
-            if card_id:
+            if card_id and full_name != 'mcp__channel__channel_reply':
                 self._bound_instance_ids[full_name] = card_id
             # present_to_llm 而不是直接用生料：它负责滤掉 processor 的系统 action
             # （start/stop/config/info —— 插件生命周期归画布管，不归 LLM 管）并注入
@@ -3224,16 +3224,17 @@ class Event:
                     else:
                         args['_trace_id'] = _trace_id
                         args['_cancel_event'] = cancel_event
-                        source_id = args.get('source_message_id')
                         route_error = ''
-                        if (name == 'mcp__channel__channel_reply'
-                                and len(bound_reply_instances) > 1
-                                and isinstance(source_id, str) and source_id
-                                and not args.get('trusted_bot_id')):
-                            from channel.manager import manager as channel_manager
-                            instance_id, route_error = channel_manager.resolve_reply_instance(
-                                bound_reply_instances, source_id)
-                            args['instance_id'] = instance_id
+                        if name == 'mcp__channel__channel_reply' and bound_reply_instances:
+                            if len(bound_reply_instances) == 1:
+                                args['instance_id'] = bound_reply_instances[0]
+                            else:
+                                from channel.manager import manager as channel_manager
+                                args['instance_id'], route_error = await asyncio.to_thread(
+                                    channel_manager.resolve_reply_instance, bound_reply_instances,
+                                    source_message_id=args.get('source_message_id', ''),
+                                    trusted_bot_id=args.get('trusted_bot_id', ''),
+                                )
                         elif name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
                         if name != 'mcp__channel__channel_reply' and _is_utterance(name):

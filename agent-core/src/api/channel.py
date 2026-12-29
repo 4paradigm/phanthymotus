@@ -189,9 +189,12 @@ async def qq_group(channel_id: str, req: QQGroupSetting):
         raise fastapi.HTTPException(404, 'QQ channel not found')
     _qq_idle(channel_id)
     if entry['config'].get('group_enabled') != req.group_enabled:
-        await asyncio.to_thread(
-            update_channel_config, channel_id,
-            config={**entry['config'], 'group_enabled': req.group_enabled})
+        try:
+            await asyncio.to_thread(
+                update_channel_config, channel_id,
+                config={**entry['config'], 'group_enabled': req.group_enabled})
+        except ValueError as e:
+            raise fastapi.HTTPException(400, str(e)) from e
         await manager.restart_adapter(channel_id, retries=1)
     return {'group_enabled': req.group_enabled}
 

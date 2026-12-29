@@ -91,6 +91,9 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [entry['group_id'] for entry in response.json()['channels']], ['31', '32'],
             )
+            first = response.json()['channels'][0]
+            self.assertEqual(first['platform_label'], '范式+')
+            self.assertEqual(first['status_labels'], {'group_id': '群 ID', 'robot_account': '机器人'})
             for secret in ('webhook_url', 'callback_key', 'encoding_aes_key'):
                 self.assertNotIn(secret, response.text)
             response = await self.client.put('/api/channel/group-31', json={
@@ -150,8 +153,26 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
             response = await self.client.put('/api/channel/group', json={'enabled': False})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()['channel']['config'], {})
-            self.assertNotIn(PATH_KEY, (await self.client.get('/api/channel/list')).text)
+            listing = await self.client.get('/api/channel/list')
+            self.assertEqual(listing.status_code, 200)
+            self.assertNotIn(PATH_KEY, listing.text)
+            self.assertNotIn('status_labels', listing.json()['channels'][0])
             self.assertEqual(channel.get_channel_config('group')['config'], _settings())
+
+    async def test_healthy_listeners_and_unpaired_lan_do_not_report_errors(self):
+        manager = ChannelManager()
+        manager._adapters['qa'] = self.adapter
+        manager._health['lan'] = (True, 'no peers paired')
+        with mock.patch.object(channel.config, 'main', {}):
+            channel.add_channel_config('qa', 'fanshi', _settings(), enabled=True)
+            channel.add_channel_config('lan', 'lan', {})
+            self.assertEqual(await manager.ensure_connected('qa'), (True, ''))
+            listener, lan = manager.get_status()
+            self.assertEqual(listener['status'], 'degraded')
+            self.assertEqual(listener['health_error'], '')
+            self.assertEqual(lan['health_error'], '')
+            manager._health['lan'] = (False, 'offline')
+            self.assertEqual(manager.get_status()[1]['health_error'], 'offline')
 
     async def test_challenge_echo_requires_matching_account_and_key(self):
         for method, kwargs in (
@@ -206,6 +227,38 @@ class FanshiWebhookTest(unittest.IsolatedAsyncioTestCase):
 
 
 class MultiChannelReplyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_proactive_bot_routes_only_to_a_unique_wired_owner(self):
+        manager = ChannelManager()
+        peer = {'id': 'peer', 'chat_id': 'oc_target', 'open_id': 'ou_peer'}
+        other = {'id': 'other', 'platform': 'feishu', 'trusted_bots': [{'id': 'another'}]}
+        settings = {
+            'channel_configs': [
+                {'id': 'owner', 'platform': 'feishu', 'trusted_bots': [peer],
+                 'bot_to_bot_enabled': True},
+                {'id': 'fanshi', 'platform': 'fanshi'}, other,
+            ],
+            'tool_config:channel:channel_reply:a': {'channel_id': 'owner'},
+            'tool_config:channel:channel_reply:b': {'channel_id': 'fanshi'},
+            'tool_config:channel:channel_reply:c': {'channel_id': 'other'},
+        }
+        sender = mock.AsyncMock()
+        manager._adapters['owner'] = mock.Mock(platform='feishu', send_message=sender)
+        with mock.patch.object(channel.config, 'main', settings):
+            for cards in (['a', 'b'], ['b', 'a'], ['a', 'c'], ['c', 'a']):
+                self.assertEqual(manager.resolve_reply_instance(cards, trusted_bot_id='peer'),
+                                 ('a', ''))
+            result = await manager.send_reply('a', text='任务', trusted_bot_id='peer')
+            self.assertIn('Reply sent to owner', result)
+            self.assertEqual(sender.await_args.args[0].chat_id, 'oc_target')
+            self.assertIn('unknown trusted_bot_id', manager.resolve_reply_instance(
+                ['b', 'c'], trusted_bot_id='peer')[1])
+            self.assertIn('not both', manager.resolve_reply_instance(
+                ['a', 'b'], 'msg', trusted_bot_id='peer')[1])
+            other['trusted_bots'] = [{**peer, 'chat_id': 'oc_different'}]
+            self.assertIn('multiple channels', manager.resolve_reply_instance(
+                ['a', 'c'], trusted_bot_id='peer')[1])
+            sender.assert_awaited_once()
+
     async def test_route_replies_to_source_channel_in_either_binding_order(self):
         manager = ChannelManager()
         settings = {

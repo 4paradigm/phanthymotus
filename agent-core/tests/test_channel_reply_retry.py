@@ -125,6 +125,7 @@ class ChannelReplyBindingTest(unittest.TestCase):
              mock.patch.object(mcp_client, 'present_to_llm', return_value=schema):
             self.assertEqual(event._get_bound_tool_schemas(), [schema])
         self.assertEqual(event._bound_reply_instances, cards)
+        self.assertNotIn(name, event._bound_instance_ids)
 
 
 class ChannelReplyToolCallErrorAccountingTest(unittest.TestCase):
