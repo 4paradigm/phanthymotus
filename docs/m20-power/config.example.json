@@ -1,0 +1,20 @@
+{
+  "driver": "m20",
+  "perception": "perception",
+  "threshold_pct": 20,
+  "recovery_pct": 25,
+  "repeat_s": 300,
+  "poll_s": 1,
+  "max_age_s": 3,
+  "message": "两块电池中，较低的一块还剩百分之{soc}，请及时充电。",
+  "dock": {
+    "threshold_pct": 30,
+    "travel_pct": 12,
+    "dock_pct": 3,
+    "reserve_pct": 5,
+    "map_id": 0,
+    "x_m": 1.2,
+    "y_m": -0.4,
+    "yaw_rad": 0
+  }
+}

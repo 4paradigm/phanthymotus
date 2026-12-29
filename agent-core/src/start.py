@@ -5,6 +5,7 @@ import contextlib
 import asyncio
 import json
 import logging
+import os
 import pathlib
 import shutil
 import subprocess
@@ -587,6 +588,9 @@ async def lifespan(app):
             asyncio.create_task(daily_summary.run()),
         ]
         try:
+            if os.environ.get("M20_POWER_CONFIG"):
+                from m20_power.watch import start_if_configured
+                start_if_configured(tasks)
             yield
         finally:
             for t in tasks:
