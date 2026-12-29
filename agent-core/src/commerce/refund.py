@@ -259,7 +259,35 @@ class RefundEngine:
                 trip_breaker=True,
             )
 
-        # Transition order to REFUNDING / PARTIAL_REFUNDING
+        # Layer 3 + DB ledger reservation BEFORE transitioning order status so a failed
+        # reservation (over-refund / duplicate item) never strands the order in REFUNDING.
+        attempt = order.get('active_attempt') or {}
+        out_trade_no = attempt.get('out_trade_no') or order.get('external_order_id') or order['id']
+        out_refund_no = compute_out_refund_no(order['id'], target_keys, reason_code)
+
+        try:
+            created_new, rf_record = await asyncio.to_thread(
+                self._store.reserve_refund,
+                out_refund_no=out_refund_no,
+                order_id=order['id'],
+                out_trade_no=out_trade_no,
+                provider_id=order['provider_id'],
+                trigger_source='AUTO',
+                reason_code=reason_code,
+                reason_detail=reason_detail,
+                item_keys=target_keys,
+                refund_fen=refund_fen,
+            )
+        except (ValueError, PermissionError) as exc:
+            raise RefundError(str(exc), code='refund_rejected') from exc
+
+        if not created_new:
+            if rf_record['status'] == 'SUCCEEDED':
+                return {'ok': True, 'idempotent_replay': True, 'refund': rf_record, 'order': order}
+            if rf_record['status'] == 'PENDING':
+                return await self._poll_pending_refund_locked(order['id'], out_refund_no)
+
+        # Transition order to REFUNDING / PARTIAL_REFUNDING only after refund row is safely reserved.
         in_progress_status = 'PARTIAL_REFUNDING' if is_partial else 'REFUNDING'
         if order['status'] != in_progress_status:
             transitioned = await asyncio.to_thread(
@@ -274,26 +302,6 @@ class RefundEngine:
             if transitioned is not None:
                 order = transitioned
                 await publish_order_update(order, provider)
-
-        # Layer 3 + DB ledger reservation
-        attempt = order.get('active_attempt') or {}
-        out_trade_no = attempt.get('out_trade_no') or order.get('external_order_id') or order['id']
-        out_refund_no = compute_out_refund_no(order['id'], target_keys, reason_code)
-
-        created_new, rf_record = await asyncio.to_thread(
-            self._store.reserve_refund,
-            out_refund_no=out_refund_no,
-            order_id=order['id'],
-            out_trade_no=out_trade_no,
-            provider_id=order['provider_id'],
-            trigger_source='AUTO',
-            reason_code=reason_code,
-            reason_detail=reason_detail,
-            item_keys=target_keys,
-            refund_fen=refund_fen,
-        )
-        if not created_new and rf_record['status'] == 'SUCCEEDED':
-            return {'ok': True, 'idempotent_replay': True, 'refund': rf_record, 'order': order}
 
         # Execute refund at payment gateway
         try:
@@ -374,30 +382,33 @@ class RefundEngine:
     async def poll_pending_refund(self, order_id: str, out_refund_no: str) -> dict[str, Any]:
         """Query gateway truth for a PENDING refund and settle or escalate."""
         async with self._lock_for(order_id):
-            rf = await asyncio.to_thread(self._store.get_refund, out_refund_no)
-            if rf is None or rf['order_id'] != order_id:
-                return {'ok': False, 'error': 'refund_not_found'}
-            if rf['status'] != 'PENDING':
-                return {'ok': True, 'status': rf['status'], 'refund': rf}
+            return await self._poll_pending_refund_locked(order_id, out_refund_no)
 
-            order = await asyncio.to_thread(self._store.get_order, order_id)
-            if order is None:
-                return {'ok': False, 'error': 'order_not_found'}
+    async def _poll_pending_refund_locked(self, order_id: str, out_refund_no: str) -> dict[str, Any]:
+        rf = await asyncio.to_thread(self._store.get_refund, out_refund_no)
+        if rf is None or rf['order_id'] != order_id:
+            return {'ok': False, 'error': 'refund_not_found'}
+        if rf['status'] != 'PENDING':
+            return {'ok': True, 'status': rf['status'], 'refund': rf}
 
-            adapter = await asyncio.to_thread(self._providers.get_adapter, rf['provider_id'], require_enabled=False)
-            gw_res = await adapter.query_refund(out_trade_no=rf['out_trade_no'], out_refund_no=out_refund_no)
-            provider = await asyncio.to_thread(self._providers.get_provider, rf['provider_id'])
+        order = await asyncio.to_thread(self._store.get_order, order_id)
+        if order is None:
+            return {'ok': False, 'error': 'order_not_found'}
 
-            if gw_res.status == 'SUCCEEDED':
-                return await self._settle_refund_succeeded(order_id, out_refund_no, gw_res, provider, actor='reconciler')
-            if gw_res.status == 'FAILED':
-                return await self._escalate_manual(
-                    order,
-                    f'退款通道查询返回失败：{gw_res.detail or "FAILED"}',
-                    trip_breaker=False,
-                    out_refund_no=out_refund_no,
-                )
-            return {'ok': True, 'pending': True, 'status': gw_res.status, 'refund': rf}
+        adapter = await asyncio.to_thread(self._providers.get_adapter, rf['provider_id'], require_enabled=False)
+        gw_res = await adapter.query_refund(out_trade_no=rf['out_trade_no'], out_refund_no=out_refund_no)
+        provider = await asyncio.to_thread(self._providers.get_provider, rf['provider_id'])
+
+        if gw_res.status == 'SUCCEEDED':
+            return await self._settle_refund_succeeded(order_id, out_refund_no, gw_res, provider, actor='reconciler')
+        if gw_res.status == 'FAILED':
+            return await self._escalate_manual(
+                order,
+                f'退款通道查询返回失败：{gw_res.detail or "FAILED"}',
+                trip_breaker=False,
+                out_refund_no=out_refund_no,
+            )
+        return {'ok': True, 'pending': True, 'status': gw_res.status, 'refund': rf}
 
     async def manual_refund(
         self,
@@ -457,7 +468,16 @@ class RefundEngine:
             all_items = order.get('items') or []
             if item_keys:
                 key_set = set(item_keys)
-                target_items = [it for it in all_items if it['item_key'] in key_set]
+                matched = [it for it in all_items if it['item_key'] in key_set]
+                if not matched:
+                    raise RefundError('No matching order items found for item_keys', code='invalid_items')
+                already_done = [it['item_key'] for it in matched if it.get('refund_status') != 'NONE']
+                if already_done:
+                    raise RefundError(
+                        f'Order item(s) already refunding or refunded: {", ".join(already_done)}',
+                        code='item_already_refunded',
+                    )
+                target_items = matched
                 target_keys = [it['item_key'] for it in target_items]
                 refund_fen = int(amount_fen) if amount_fen is not None else sum(
                     int(it['allocated_paid_fen']) for it in target_items
@@ -473,19 +493,27 @@ class RefundEngine:
                     code='invalid_refund_amount',
                 )
             out_refund_no = compute_out_refund_no(order['id'], target_keys or [f'amt_{refund_fen}_{int(time.time())}'], 'MANUAL_OPS')
-            await asyncio.to_thread(
-                self._store.reserve_refund,
-                out_refund_no=out_refund_no,
-                order_id=order['id'],
-                out_trade_no=out_trade_no,
-                provider_id=order['provider_id'],
-                trigger_source='MANUAL',
-                reason_code='MANUAL_OPS',
-                reason_detail=clean_reason,
-                item_keys=target_keys,
-                refund_fen=refund_fen,
-                operator_note=operator_note or clean_reason,
-            )
+            try:
+                created_new, rf_rec = await asyncio.to_thread(
+                    self._store.reserve_refund,
+                    out_refund_no=out_refund_no,
+                    order_id=order['id'],
+                    out_trade_no=out_trade_no,
+                    provider_id=order['provider_id'],
+                    trigger_source='MANUAL',
+                    reason_code='MANUAL_OPS',
+                    reason_detail=clean_reason,
+                    item_keys=target_keys,
+                    refund_fen=refund_fen,
+                    operator_note=operator_note or clean_reason,
+                )
+            except (ValueError, PermissionError) as exc:
+                raise RefundError(str(exc), code='refund_rejected') from exc
+            if not created_new:
+                if rf_rec['status'] == 'SUCCEEDED':
+                    return {'ok': True, 'idempotent_replay': True, 'refund': rf_rec, 'order': order}
+                if rf_rec['status'] == 'PENDING':
+                    return await self._poll_pending_refund_locked(order['id'], out_refund_no)
 
         adapter = await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=False)
         provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])

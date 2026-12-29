@@ -6,12 +6,70 @@ import asyncio
 import json
 import os
 import re
+import struct
 import tempfile
 import time
-from typing import Any
+import zlib
+from typing import Any, Coroutine
 
 # Track already-dispatched channel QRs by out_trade_no to prevent duplicate chat messages
 _sent_channel_qrs: set[str] = set()
+# Strong references to background tasks so they cannot be garbage-collected mid-flight
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_bg(coro: Coroutine[Any, Any, Any], *, label: str) -> asyncio.Task:
+    task = asyncio.create_task(coro, name=f'commerce-display:{label}')
+    _bg_tasks.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _bg_tasks.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            print(f'[commerce/display] background task {label} failed: {exc}')
+
+    task.add_done_callback(_done)
+    return task
+
+
+def _encode_gray_png(matrix: list[list[bool]], *, scale: int = 8) -> bytes:
+    """Pure-stdlib 8-bit grayscale PNG encoder for a QR boolean matrix (no Pillow required)."""
+    rows = len(matrix)
+    cols = len(matrix[0]) if rows else 0
+    width = cols * scale
+    height = rows * scale
+    raw = bytearray()
+    for row in matrix:
+        scanline = bytearray(1 + width)  # filter byte 0 + pixel bytes
+        offset = 1
+        for cell in row:
+            px = 0x00 if cell else 0xFF
+            scanline[offset:offset + scale] = bytes((px,)) * scale
+            offset += scale
+        for _ in range(scale):
+            raw.extend(scanline)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', crc)
+
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
+
+
+def render_qr_png_bytes(qr_url: str) -> bytes | None:
+    """Render QR URL to PNG bytes using `qrcode` (declared in pyproject.toml) + stdlib zlib."""
+    try:
+        import qrcode  # type: ignore[import-not-found]
+        qr = qrcode.QRCode(border=4)
+        qr.add_data(qr_url)
+        qr.make(fit=True)
+        return _encode_gray_png(qr.get_matrix(), scale=8)
+    except Exception:
+        return None
 
 
 def build_order_view(order: dict[str, Any], provider: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -103,19 +161,18 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
     if len(_sent_channel_qrs) > 512:
         _sent_channel_qrs.clear()
 
-    def _render_qr_png() -> str | None:
-        try:
-            import qrcode  # type: ignore[import-not-found]
-            img = qrcode.make(qr_url)
-            safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', out_trade_no)[:64]
-            base_dir = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else tempfile.gettempdir()
-            out_path = os.path.join(base_dir, f'motus_pay_qr_{safe_id}.png')
-            img.save(out_path)
-            return out_path
-        except Exception:
+    def _write_qr_png() -> str | None:
+        png_bytes = render_qr_png_bytes(qr_url)
+        if not png_bytes:
             return None
+        safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', out_trade_no)[:64]
+        base_dir = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else tempfile.gettempdir()
+        out_path = os.path.join(base_dir, f'motus_pay_qr_{safe_id}.png')
+        with open(out_path, 'wb') as fh:
+            fh.write(png_bytes)
+        return out_path
 
-    png_path = await asyncio.to_thread(_render_qr_png)
+    png_path = await asyncio.to_thread(_write_qr_png)
     if not png_path:
         return
     try:
@@ -169,12 +226,12 @@ async def publish_order_update(order: dict[str, Any], provider: dict[str, Any] |
     try:
         import hooks
         if hooks.has_bindings('on_order_updated'):
-            asyncio.create_task(hooks.fire('on_order_updated', extra_params=view))
+            _spawn_bg(hooks.fire('on_order_updated', extra_params=view), label='hook:on_order_updated')
     except Exception:
         pass
 
     # 4. Direct chat channel QR push when ordered via Feishu/WeCom/Telegram/Slack
-    asyncio.create_task(_deliver_channel_qr_if_needed(view))
+    _spawn_bg(_deliver_channel_qr_if_needed(view), label='channel_qr')
 
     return view
 
@@ -184,7 +241,7 @@ async def publish_order_closed(order_id: str, status: str) -> None:
     try:
         import hooks
         if hooks.has_bindings('on_order_closed'):
-            asyncio.create_task(hooks.fire('on_order_closed', extra_params=payload))
+            _spawn_bg(hooks.fire('on_order_closed', extra_params=payload), label='hook:on_order_closed')
     except Exception:
         pass
 

@@ -229,11 +229,20 @@ class PricingService:
             )
         return priced_items, total_fen
 
-    def overlay_menu_prices(self, mcp_id: str, tool_name: str, menu_payload: dict[str, Any]) -> dict[str, Any]:
+    def overlay_menu_prices(
+        self,
+        mcp_id: str,
+        tool_name: str,
+        menu_payload: dict[str, Any],
+        *,
+        sku_field: str = 'sku_id',
+    ) -> dict[str, Any]:
         """Overlay Core authoritative pricebook prices onto a driver's `menu` result.
 
         Ensures fail-closed three-way price consistency: when payment_mode='required',
-        unpriced SKUs never leak raw vendor prices to the LLM.
+        unpriced SKUs never leak raw vendor prices to the LLM. Reads `sku_field` from
+        the tool's `x-payable.menu_sku_field` contract (default `sku_id`), keeping Core
+        completely device-agnostic.
         """
         if not isinstance(menu_payload, dict) or not isinstance(menu_payload.get('menu'), list):
             return menu_payload
@@ -247,7 +256,9 @@ class PricingService:
             if not isinstance(item, dict):
                 updated_menu.append(item)
                 continue
-            sku_raw = item.get('makeConfigId') if item.get('makeConfigId') is not None else item.get('sku_id', item.get('id'))
+            sku_raw = item.get(sku_field)
+            if sku_raw is None:
+                sku_raw = item.get('sku_id', item.get('id'))
             entry = by_sku.get(str(sku_raw)) if sku_raw is not None else None
             copied = dict(item)
             if entry is not None and entry.get('unit_price_fen') is not None:

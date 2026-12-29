@@ -45,6 +45,7 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
         'catalog_action': str(spec.get('catalog_action') or 'catalog'),
         'quote_action': str(spec.get('quote_action') or 'quote'),
         'fulfill_status_action': str(spec.get('fulfill_status_action') or 'fulfill_status'),
+        'menu_sku_field': str(spec.get('menu_sku_field') or 'sku_id'),
         'cancel_item_action': spec.get('cancel_item_action'),
         'currency': str(spec.get('currency') or 'CNY'),
         'cancellable_after_fulfill_start': bool(spec.get('cancellable_after_fulfill_start', False)),
@@ -133,11 +134,25 @@ def cashier_card_config(card_id: str) -> dict[str, Any]:
     }
 
 
-def is_payment_enforced(mcp_id: str, tool_name: str, payable_spec: dict[str, Any] | None) -> bool:
-    """True if paid actions on (mcp_id, tool_name) MUST go through payment_cashier."""
+def is_payment_enforced(
+    mcp_id: str,
+    tool_name: str,
+    payable_spec: dict[str, Any] | None,
+    *,
+    use_cache: bool = True,
+) -> bool:
+    """True if paid actions on (mcp_id, tool_name) MUST go through payment_cashier.
+
+    Defaults to zero-SQLite in-memory policy lookup (`use_cache=True`) so calling this
+    from synchronous `present_to_llm` on the async event loop never blocks on SQLite.
+    """
     if not payable_spec:
         return False
-    policy = commerce_store.get_price_policy(mcp_id, tool_name)
+    policy = (
+        commerce_store.get_price_policy_cached(mcp_id, tool_name)
+        if use_cache
+        else commerce_store.get_price_policy(mcp_id, tool_name)
+    )
     if policy.get('payment_mode') == 'disabled':
         return False
     # Enforced if wired under a payment_cashier OR if driver declares require_grant with default required mode.
@@ -163,7 +178,7 @@ def is_action_payment_blocked(
     if action in payable_spec.get('actions', []):
         if has_grant:
             return False, ''
-        if is_payment_enforced(mcp_id, tool_name, payable_spec):
+        if is_payment_enforced(mcp_id, tool_name, payable_spec, use_cache=False):
             return (
                 True,
                 f'[{tool_name}] 动作 "{action}" 为收费动作，禁止绕过收银台直调。'

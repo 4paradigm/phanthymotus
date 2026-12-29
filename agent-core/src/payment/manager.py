@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from payment import credentials
+from payment import secret_store
 from payment.adapter import (
     DEFAULT_RISK_LIMITS,
     PROVIDER_SCHEMAS,
@@ -78,7 +78,7 @@ class PaymentManager:
     def _present_provider(self, row: dict[str, Any]) -> dict[str, Any]:
         ptype = row['provider_type']
         sec_keys = secret_keys_for(ptype)
-        flags = credentials.configured_secret_flags(row['id'], sec_keys)
+        flags = secret_store.configured_secret_flags(row['id'], sec_keys)
         return {
             'id': row['id'],
             'provider_type': ptype,
@@ -151,7 +151,7 @@ class PaymentManager:
 
         validate_provider_fields(provider_type, clean_cfg, clean_sec)
 
-        credentials.save_secrets(pid, clean_sec, replace=True)
+        secret_store.save_secrets(pid, clean_sec, replace=True)
         try:
             row = store.insert_provider(
                 provider_id=pid,
@@ -164,7 +164,7 @@ class PaymentManager:
                 is_default=bool(is_default),
             )
         except Exception:
-            credentials.delete_secrets(pid)
+            secret_store.delete_secrets(pid)
             raise
         return self._present_provider(row)
 
@@ -199,7 +199,7 @@ class PaymentManager:
                 elif k in non_sec_keys:
                     merged_cfg[k] = v
 
-        existing_sec = credentials.load_secrets(provider_id)
+        existing_sec = secret_store.load_secrets(provider_id)
         merged_sec = dict(existing_sec)
         for k, v in incoming_sec.items():
             if k in sec_keys and v is not None and str(v).strip():
@@ -217,7 +217,7 @@ class PaymentManager:
 
         validate_provider_fields(ptype, merged_cfg, merged_sec)
         if incoming_sec:
-            credentials.save_secrets(provider_id, incoming_sec, replace=False)
+            secret_store.save_secrets(provider_id, incoming_sec, replace=False)
 
         updated = store.update_provider(
             provider_id,
@@ -242,7 +242,7 @@ class PaymentManager:
                 f'Cannot delete provider "{provider_id}": {active_count} non-terminal order(s) still reference it'
             )
         store.delete_provider(provider_id)
-        credentials.delete_secrets(provider_id)
+        secret_store.delete_secrets(provider_id)
 
     def get_adapter(self, provider_id: str, *, require_enabled: bool = True) -> PaymentAdapter:
         store = self._get_store()
@@ -257,7 +257,7 @@ class PaymentManager:
         cls = ADAPTER_CLASSES.get(ptype)
         if cls is None:
             raise ProviderConfigError(f'No adapter implementation for provider type: {ptype}')
-        secrets = credentials.load_secrets(provider_id)
+        secrets = secret_store.load_secrets(provider_id)
         return cls(provider_id, row.get('config') or {}, secrets)
 
     def get_default_provider_id(self) -> str | None:

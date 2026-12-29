@@ -240,6 +240,11 @@ CREATE TABLE IF NOT EXISTS circuit_breaker_state (
     updated_at         REAL NOT NULL,
     PRIMARY KEY (mcp_id, tool_name)
 );
+
+CREATE TABLE IF NOT EXISTS commerce_sequences (
+    name               TEXT PRIMARY KEY,
+    val                INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -254,7 +259,8 @@ class CommerceStore:
         self._db_path = pathlib.Path(db_path) if db_path else None
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
-        self._display_seq = 0
+        self._policy_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._policy_cache_warm = False
 
     @property
     def db_path(self) -> pathlib.Path:
@@ -283,13 +289,26 @@ class CommerceStore:
                 self._conn = None
 
     def next_display_code(self) -> str:
+        """Atomically allocate a monotonic pickup code (never relies on COUNT(*))."""
         with self._lock:
             conn = self._connect()
-            row = conn.execute('SELECT COUNT(*) AS cnt FROM orders').fetchone()
-            seq = (row['cnt'] if row else 0) + 1
-            letter = chr(ord('A') + ((seq - 1) // 99) % 26)
-            num = ((seq - 1) % 99) + 1
-            return f'{letter}{num:02d}'
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                conn.execute(
+                    "INSERT INTO commerce_sequences (name, val) VALUES ('display_code', 1) "
+                    "ON CONFLICT(name) DO UPDATE SET val = val + 1"
+                )
+                row = conn.execute(
+                    "SELECT val FROM commerce_sequences WHERE name = 'display_code'"
+                ).fetchone()
+                seq = int(row['val']) if row else 1
+                conn.execute('COMMIT')
+            except Exception:
+                conn.execute('ROLLBACK')
+                raise
+            letter = chr(ord('A') + ((seq - 1) // 999) % 26)
+            num = ((seq - 1) % 999) + 1
+            return f'{letter}{num:03d}'
 
     # ── Providers ─────────────────────────────────────────────────────────────
 
@@ -566,6 +585,32 @@ class CommerceStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _default_price_policy(mcp_id: str, tool_name: str) -> dict[str, Any]:
+        return {
+            'mcp_id': mcp_id,
+            'tool_name': tool_name,
+            'payment_mode': 'required',
+            'min_unit_price_fen': 100,
+            'max_unit_price_fen': 50000,
+            'max_order_total_fen': 100000,
+            'updated_at': 0.0,
+        }
+
+    def warm_policy_cache(self) -> None:
+        """Preload all persisted price policies into memory (call off event loop at startup)."""
+        with self._lock:
+            rows = self._connect().execute('SELECT * FROM price_policies').fetchall()
+            self._policy_cache = {(r['mcp_id'], r['tool_name']): dict(r) for r in rows}
+            self._policy_cache_warm = True
+
+    def get_price_policy_cached(self, mcp_id: str, tool_name: str) -> dict[str, Any]:
+        """Zero-SQLite in-memory lookup safe for synchronous prompt/schema presentation on event loop."""
+        cached = self._policy_cache.get((mcp_id, tool_name))
+        if cached is not None:
+            return dict(cached)
+        return self._default_price_policy(mcp_id, tool_name)
+
     def get_price_policy(self, mcp_id: str, tool_name: str) -> dict[str, Any]:
         with self._lock:
             row = self._connect().execute(
@@ -573,16 +618,10 @@ class CommerceStore:
                 (mcp_id, tool_name),
             ).fetchone()
             if row is not None:
-                return dict(row)
-            return {
-                'mcp_id': mcp_id,
-                'tool_name': tool_name,
-                'payment_mode': 'required',
-                'min_unit_price_fen': 100,
-                'max_unit_price_fen': 50000,
-                'max_order_total_fen': 100000,
-                'updated_at': 0.0,
-            }
+                d = dict(row)
+                self._policy_cache[(mcp_id, tool_name)] = dict(d)
+                return d
+            return self._default_price_policy(mcp_id, tool_name)
 
     def list_price_policies(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -620,7 +659,9 @@ class CommerceStore:
                 (mcp_id, tool_name, payment_mode, int(min_unit_price_fen),
                  int(max_unit_price_fen), int(max_order_total_fen), now),
             )
-            return self.get_price_policy(mcp_id, tool_name)
+            policy = self.get_price_policy(mcp_id, tool_name)
+            self._policy_cache[(mcp_id, tool_name)] = dict(policy)
+            return policy
 
     # ── SKU Mappings (External OMS) ───────────────────────────────────────────
 

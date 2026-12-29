@@ -1240,7 +1240,10 @@ async def call_tool(full_name: str, args: dict) -> str:
             parsed_menu = json.loads(texts[0])
             if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
                 from commerce.pricing import pricing_service
-                overlaid = await asyncio.to_thread(pricing_service.overlay_menu_prices, mcp_id, tool_name, parsed_menu)
+                sku_field = (meta.get('payable') or {}).get('menu_sku_field', 'sku_id')
+                overlaid = await asyncio.to_thread(
+                    pricing_service.overlay_menu_prices, mcp_id, tool_name, parsed_menu, sku_field=sku_field,
+                )
                 text_result = json.dumps(overlaid, ensure_ascii=False)
         except Exception:
             pass
@@ -1901,9 +1904,9 @@ async def call_tool_direct(mcp_id: str, tool_name: str, args: dict, *, timeout_s
     """
     entry = registry.get(mcp_id)
     if not entry:
-        return {"error": f"device {mcp_id} not registered"}
+        return {"error": f"device {mcp_id} not registered", "error_code": "PRE_DISPATCH_UNAVAILABLE"}
     if not entry.get('online'):
-        return {"error": f"device {mcp_id} offline"}
+        return {"error": f"device {mcp_id} offline", "error_code": "PRE_DISPATCH_UNAVAILABLE"}
     url = entry['url']
     if not url:
         # A peer's synthetic entry (peer/mcp_bridge.py) carries no url — its tools

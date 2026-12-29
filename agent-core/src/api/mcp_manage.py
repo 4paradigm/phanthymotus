@@ -17,6 +17,16 @@ from tool_config import (missing_required_config, plan_config_calls,
 router = fastapi.APIRouter(prefix='/mcp', tags=['mcp'])
 
 _mcp_write_lock = asyncio.Lock()  # 防止并发 ping 的 read-modify-write race condition
+_bg_sync_tasks: set[asyncio.Task] = set()
+
+
+def _on_bg_sync_done(task: asyncio.Task) -> None:
+    _bg_sync_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        print(f'[commerce/pricing] background catalog sync failed ({task.get_name()}): {exc}')
 
 
 async def _notify_inspector(mcp_id: str, topic_out: list, topic_in: list | None = None) -> None:
@@ -783,7 +793,12 @@ async def _do_ping(mcp_id: str) -> dict:
         if payable_tools_to_sync:
             from commerce.pricing import pricing_service
             for _pt_name, _pt_cat in payable_tools_to_sync:
-                asyncio.create_task(pricing_service.sync_catalog_for_tool(mcp_id, _pt_name, _pt_cat))
+                _sync_task = asyncio.create_task(
+                    pricing_service.sync_catalog_for_tool(mcp_id, _pt_name, _pt_cat),
+                    name=f'commerce-sync:{mcp_id}:{_pt_name}',
+                )
+                _bg_sync_tasks.add(_sync_task)
+                _sync_task.add_done_callback(_on_bg_sync_done)
 
     # Do a full connect the first time we see this device.
     #

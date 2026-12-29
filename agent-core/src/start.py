@@ -274,8 +274,8 @@ def _register_core_mcp(silent=False):
                 'type': 'cashier',
                 'multiInstance': True,
                 'description': (
-                    '通用收银阀门 — 为任意声明了 x-payable 协议的商业设备（如咖啡机）提供'
-                    '统一报价锁价、动态收款码、语音两步改单/取消确认、核验到账后确定性放行制作及安全自动退款。'
+                    '通用收银阀门 — 为任意声明了 x-payable 协议的商业设备提供'
+                    '统一报价锁价、动态收款码、语音两步改单/取消确认、核验到账后确定性放行履约及安全自动退款。'
                     '下单后请立刻向顾客播报金额与提示扫码并结束本轮，不要等待付款；改单/取消必须等待顾客在下一轮明确确认。'
                 ),
                 'inputSchema': {
@@ -295,15 +295,15 @@ def _register_core_mcp(silent=False):
                         },
                         'target_tool': {
                             'type': 'string',
-                            'description': '目标付费工具名（如 coffee_maker，留空自动选择唯一绑定的付费卡片）',
+                            'description': '目标付费工具名（留空自动选择唯一绑定的付费卡片）',
                         },
                         'target_action': {
                             'type': 'string',
-                            'description': '目标付费动作名（如 make / make_latte_art / make_batch）',
+                            'description': '目标付费动作名（对应目标卡片 x-payable 声明的收费动作）',
                         },
                         'params': {
                             'type': 'object',
-                            'description': '传给目标驱动的参数（如 goods_name / count / items，严禁包含价格字段）',
+                            'description': '传给目标驱动的商品与规格参数对象（严禁包含价格字段）',
                         },
                         'order_id': {
                             'type': 'string',
@@ -640,9 +640,11 @@ async def lifespan(app):
     # 注册 AgentCore 自身为 MCP（含 decision_core 工具）
     await loop.run_in_executor(None, _register_core_mcp)
 
-    # 预先初始化支付放行凭证公钥（仅写入 commerce/public/），确保驱动容器挂载启动时即可读取
+    # 预先初始化支付放行凭证公钥（仅写入 commerce/public/）并预热价目策略缓存（避免热路径同步读库）
     from commerce.grant import grant_issuer
+    from commerce.store import commerce_store
     _grant_info = await loop.run_in_executor(None, grant_issuer.public_info)
+    await loop.run_in_executor(None, commerce_store.warm_policy_cache)
     print(f'[startup] commerce payment grant ready (alg={_grant_info.get("alg")})')
 
     # 注册 /decision_core 与 /payment/orders output topic 到 inspection

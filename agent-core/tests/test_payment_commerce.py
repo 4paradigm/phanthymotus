@@ -35,6 +35,7 @@ import auth
 import config
 import mcp_client
 from api import payment as payment_api
+from commerce.display import render_qr_png_bytes
 from commerce.dispatcher import FulfillmentDispatcher
 from commerce.fsm import OrderEngine, OrderError
 from commerce.gate import is_action_payment_blocked, parse_payable_spec
@@ -43,7 +44,7 @@ from commerce.pricing import PricingError, PricingService
 from commerce.reconciler import OrderReconciler
 from commerce.refund import RefundEngine, RefundError
 from commerce.store import CommerceStore
-from payment import credentials
+from payment import secret_store
 from payment.adapter import ProviderConfigError
 from payment.adapters.mock import MockPaymentAdapter
 from payment.manager import PaymentManager
@@ -84,9 +85,9 @@ def _make_fake_coffee_driver():
             canonical_items = []
             idx = 0
             for it in raw_items:
-                gname = it.get('goodsName') or it.get('goods_name') or ('热拿铁' if str(it.get('makeConfigId')) == '102' else '冰美式')
-                sku = str(it.get('makeConfigId') or ('102' if '拿铁' in str(gname) else '101'))
-                for _ in range(int(it.get('count') or 1)):
+                sku = str(it.get('makeConfigId') or it.get('sku_id') or ('102' if '拿铁' in str(it.get('goodsName') or it.get('goods_name') or '') else '101'))
+                gname = it.get('goodsName') or it.get('goods_name') or ('热拿铁' if sku == '102' else '冰美式')
+                for _ in range(int(it.get('qty') or it.get('count') or 1)):
                     ik = f'item_{idx}'
                     idx += 1
                     quoted.append({'item_key': ik, 'sku_id': sku, 'name': gname, 'qty': 1, 'spec': {'makeConfigId': int(sku)}})
@@ -201,7 +202,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         # Updating non-secret field with empty secrets preserves existing secrets
         self.providers.update_provider('cloud_prod', display_name='门店云收银V2', secrets={'api_key': ''})
-        loaded = credentials.load_secrets('cloud_prod')
+        loaded = secret_store.load_secrets('cloud_prod')
         self.assertEqual(loaded['api_key'], 'super_secret_api_key')
 
         # Plaintext HTTP URL rejected
@@ -254,13 +255,19 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
         )
         self.assertEqual(updated['unit_price_fen'], 500)
 
-        # Menu overlay returns Core authoritative price (¥5.00), not cloud's ¥18.00
+        # Menu overlay returns Core authoritative price (¥5.00), using declared sku_field or generic sku_id
         overlaid = self.pricing.overlay_menu_prices(
             'armcafe', 'coffee_maker',
             {'menu': [{'makeConfigId': 101, 'goodsName': '冰美式', 'price': 18.0}]},
+            sku_field='makeConfigId',
         )
         self.assertEqual(overlaid['menu'][0]['price'], 5.0)
         self.assertEqual(overlaid['menu'][0]['price_fen'], 500)
+        overlaid_generic = self.pricing.overlay_menu_prices(
+            'armcafe', 'coffee_maker',
+            {'menu': [{'sku_id': '101', 'name': '冰美式', 'price': 18.0}]},
+        )
+        self.assertEqual(overlaid_generic['menu'][0]['price_fen'], 500)
 
     # ── 3. Cross-Turn Voice Two-Step Confirmation & Close-Before-Reissue ─────
 
@@ -473,8 +480,11 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             MockPaymentAdapter.simulate_pay('mock_main', otn)
             await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
 
-            # Machine offline pre-dispatch -> triggers auto_refund -> exceeds single limit -> trips breaker!
-            self.driver_state['next_make_response'] = {'error': 'device armcafe offline'}
+            # Machine offline pre-dispatch (structured error_code) -> triggers auto_refund -> exceeds single limit -> trips breaker!
+            self.driver_state['next_make_response'] = {
+                'error': 'device armcafe offline',
+                'error_code': 'PRE_DISPATCH_UNAVAILABLE',
+            }
             await self.dispatcher.dispatch_order(oid)
 
             ord_after = self.store.get_order(oid)
@@ -628,9 +638,180 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             resp_schemas = client.get('/payment/providers/schemas')
             self.assertEqual(resp_schemas.status_code, 200)
             self.assertIn('cloud_cashier', resp_schemas.json()['schemas'])
+
+            # Verify auth_middleware protects read endpoints (/api/orders, /api/orders/active, /api/orders/{id})
+            root = FastAPI()
+            root.middleware('http')(auth.auth_middleware)
+            root.mount('/api', app)
+            root_client = TestClient(root)
+            for path in ('/api/orders', '/api/orders/active', '/api/orders/ord_nonexistent'):
+                self.assertEqual(root_client.get(path).status_code, 401, path)
         finally:
             auth._token = old_token
             auth._auth_enabled = old_enabled
+
+    # ── 11. Review Regression Tests (Structured Error Codes, OMS Clamping, Refund Safety) ─
+
+    def test_dispatcher_branches_only_on_structured_error_code_never_prose(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+
+            # Unstructured error prose containing 'busy', 'invalid', 'missing', 'status=423' MUST NOT blind-refund!
+            self.driver_state['next_make_response'] = {
+                'error': 'post-pour sensor invalid/missing while arm busy (status=423)',
+            }
+            disp = await self.dispatcher.dispatch_order(oid)
+            self.assertTrue(disp.get('needs_reconciliation'))
+            self.assertEqual(self.store.get_order(oid)['status'], 'NEEDS_RECONCILIATION')
+            self.assertEqual(self.store.get_order(oid)['refunded_fen'], 0)
+
+            # Fail-closed ACP completion when expected fulfill_nonce is missing
+            ord_obj = self.store.get_order(oid)
+            self.store._connect().execute('UPDATE orders SET fulfill_nonce = NULL, acp_action_id = ? WHERE id = ?', ('act_nononce', oid))
+            await self.dispatcher.on_acp_complete('act_nononce', 'completed', {'fulfill_nonce': ''})
+            self.assertEqual(self.store.get_order(oid)['status'], 'NEEDS_RECONCILIATION')
+
+        asyncio.run(run())
+
+    def test_external_oms_enforces_policy_bounds_and_matches_prices_by_sku_id(self):
+        async def run():
+            self.providers.add_provider(
+                provider_id='oms_sec',
+                provider_type='external_oms',
+                display_name='OMS Security',
+                merchant_display_name='Phanthy',
+                config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                        'refund_policy': 'auto_refund_via_oms'},
+                secrets={'api_key': 'k1', 'inbound_verify_key': 'k2'},
+            )
+            self.store.upsert_sku_mapping(
+                provider_id='oms_sec', external_sku='EXT_AMER',
+                mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+            )
+            self.store.upsert_sku_mapping(
+                provider_id='oms_sec', external_sku='EXT_LATTE',
+                mcp_id='armcafe', tool_name='coffee_maker', sku_id='102',
+            )
+
+            # 1. Policy max_order_total_fen / min_unit_price_fen clamped!
+            self.pricing.set_policy(
+                mcp_id='armcafe', tool_name='coffee_maker',
+                min_unit_price_fen=500, max_unit_price_fen=5000, max_order_total_fen=4000,
+            )
+            with self.assertRaises(OrderError) as low_err:
+                await self.engine.ingest_external_order(provider_id='oms_sec', payload={
+                    'external_order_id': 'E_LOW', 'paid_fen': 100,
+                    'items': [{'external_sku': 'EXT_AMER', 'qty': 1, 'unit_price_fen': 100}],
+                }, auto_dispatch=False)
+            self.assertEqual(low_err.exception.code, 'price_out_of_bounds')
+
+            with self.assertRaises(OrderError) as high_err:
+                await self.engine.ingest_external_order(provider_id='oms_sec', payload={
+                    'external_order_id': 'E_HIGH', 'paid_fen': 6000,
+                    'items': [{'external_sku': 'EXT_AMER', 'qty': 3, 'unit_price_fen': 2000}],
+                }, auto_dispatch=False)
+            self.assertEqual(high_err.exception.code, 'order_total_exceeded')
+
+            # 2. Driver returns quoted_items in REVERSED order -> prices MUST match by sku_id, NOT index!
+            async def reversed_quote_caller(mcp_id, tool_name, args):
+                if args.get('action') == 'quote':
+                    return {
+                        'ok': True, 'machine_ref': 'armcafe:eq:12', 'currency': 'CNY', 'expires_in_s': 180,
+                        'items': [
+                            {'item_key': 'item_0', 'sku_id': '102', 'name': '热拿铁', 'qty': 1},
+                            {'item_key': 'item_1', 'sku_id': '101', 'name': '冰美式', 'qty': 1},
+                        ],
+                        'canonical_request': {'action': 'make_batch', 'items': []},
+                    }
+                return {'error': 'unexpected'}
+
+            eng_rev = OrderEngine(
+                store=self.store, providers=self.providers, pricing=self.pricing,
+                dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=reversed_quote_caller,
+            )
+            res = await eng_rev.ingest_external_order(provider_id='oms_sec', payload={
+                'external_order_id': 'E_REV', 'paid_fen': 3800,
+                'items': [
+                    {'external_sku': 'EXT_AMER', 'qty': 1, 'unit_price_fen': 1800},
+                    {'external_sku': 'EXT_LATTE', 'qty': 1, 'unit_price_fen': 2000},
+                ],
+            }, auto_dispatch=False)
+            by_sku = {it['sku_id']: it['allocated_paid_fen'] for it in res['order']['items']}
+            self.assertEqual(by_sku, {'101': 1800, '102': 2000})
+
+            # 3. Driver drops an out-of-stock item from quote -> fail closed (quote_item_mismatch)!
+            async def dropped_quote_caller(mcp_id, tool_name, args):
+                return {
+                    'ok': True, 'machine_ref': 'armcafe:eq:12', 'currency': 'CNY', 'expires_in_s': 180,
+                    'items': [{'item_key': 'item_0', 'sku_id': '101', 'name': '冰美式', 'qty': 1}],
+                    'canonical_request': {'action': 'make_batch', 'items': []},
+                }
+
+            eng_drop = OrderEngine(
+                store=self.store, providers=self.providers, pricing=self.pricing,
+                dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=dropped_quote_caller,
+            )
+            with self.assertRaises(OrderError) as drop_err:
+                await eng_drop.ingest_external_order(provider_id='oms_sec', payload={
+                    'external_order_id': 'E_DROP', 'paid_fen': 3800,
+                    'items': [
+                        {'external_sku': 'EXT_AMER', 'qty': 1, 'unit_price_fen': 1800},
+                        {'external_sku': 'EXT_LATTE', 'qty': 1, 'unit_price_fen': 2000},
+                    ],
+                }, auto_dispatch=False)
+            self.assertEqual(drop_err.exception.code, 'quote_item_mismatch')
+
+        asyncio.run(run())
+
+    def test_refund_reservation_never_strands_order_and_duplicate_manual_raises_refund_error(self):
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make_batch',
+                params={'items': [
+                    {'goodsName': '冰美式', 'makeConfigId': 101, 'count': 1},
+                    {'goodsName': '热拿铁', 'makeConfigId': 102, 'count': 1},
+                ]},
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+
+            # Refund item_0 via manual refund
+            man1 = await self.refunds.manual_refund(oid, reason='少做一杯', item_keys=['item_0'])
+            self.assertTrue(man1['ok'])
+            self.assertEqual(self.store.get_order(oid)['status'], 'PARTIAL_REFUNDED')
+
+            # Duplicate manual refund on ALREADY-REFUNDED item_0 raises RefundError (400 at API, not 500!)
+            with self.assertRaises(RefundError) as dup_err:
+                await self.refunds.manual_refund(oid, reason='重复点退款', item_keys=['item_0'])
+            self.assertEqual(dup_err.exception.code, 'item_already_refunded')
+
+            # Auto-refund on already-refunded item_0 raises RefundError and does NOT strand order in REFUNDING!
+            with self.assertRaises(RefundError):
+                await self.refunds.auto_refund(
+                    oid, reason_code='PRE_DISPATCH_UNAVAILABLE', reason_detail='dup', item_keys=['item_0'],
+                )
+            self.assertEqual(self.store.get_order(oid)['status'], 'PARTIAL_REFUNDED')
+
+            # Monotonic display_code & pure-stdlib QR PNG bytes
+            c1 = self.store.next_display_code()
+            c2 = self.store.next_display_code()
+            self.assertNotEqual(c1, c2)
+            png = render_qr_png_bytes('https://example.com/pay/test')
+            if png is not None:  # qrcode package installed
+                self.assertTrue(png.startswith(b'\x89PNG\r\n\x1a\n'))
+
+        asyncio.run(run())
 
 
 if __name__ == '__main__':

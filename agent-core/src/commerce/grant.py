@@ -111,9 +111,8 @@ class GrantIssuer:
                 if env_hmac:
                     self._hmac_key = env_hmac.encode('utf-8')
                 else:
-                    pub_dir = self._dir() / 'public'
-                    pub_dir.mkdir(parents=True, exist_ok=True)
-                    key_path = pub_dir / 'grant_hmac.key'
+                    # Dev-only symmetric fallback: NEVER place signing keys in commerce/public/.
+                    key_path = self._dir() / 'grant_hmac.key'
                     if key_path.exists():
                         self._hmac_key = key_path.read_text(encoding='utf-8').strip().encode('utf-8')
                     else:
@@ -169,7 +168,7 @@ class GrantIssuer:
             info['public_key_path'] = str(self._dir() / 'public' / 'grant_public.key')
         else:
             info['hmac_key_configured'] = bool(self._hmac_key)
-            info['hmac_key_path'] = str(self._dir() / 'public' / 'grant_hmac.key')
+            info['hmac_key_path'] = str(self._dir() / 'grant_hmac.key')
         return info
 
     def export_verification_material(self) -> dict[str, Any]:

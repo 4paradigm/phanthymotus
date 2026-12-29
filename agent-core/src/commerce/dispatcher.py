@@ -165,9 +165,10 @@ class FulfillmentDispatcher:
 
             if res.get('error'):
                 err_text = str(res['error'])
-                # Transient pre-dispatch busy (e.g. robot arm parking for 2-5s right after previous cup):
-                # re-queue safely without invoking hardware or prematurely refunding customer.
-                if _is_transient_pre_dispatch_busy(err_text):
+                err_code = str(res.get('error_code') or '').strip().upper()
+                # Branch ONLY on explicit structured pre-dispatch error_code from Core transport
+                # or the motus.payable/1 driver contract — NEVER guess from driver prose strings.
+                if err_code == 'PRE_DISPATCH_BUSY':
                     attempts = int(dispatching.get('reconcile_attempts') or 0) + 1
                     if attempts <= 10:
                         requeued = await asyncio.to_thread(
@@ -182,19 +183,27 @@ class FulfillmentDispatcher:
                             detail={'attempts': attempts, 'error': err_text[:200]},
                         )
                         return {'ok': True, 'requeued': True, 'attempts': attempts, 'order': requeued or dispatching}
-                # Explicit pre-dispatch refusal (device offline, machine unavailable, missing materials, persistent busy)
-                if _is_definite_pre_dispatch_refusal(err_text):
-                    reason_code = (
-                        'PRE_DISPATCH_UNAVAILABLE'
-                        if any(k in err_text.lower() for k in ('offline', 'not registered', 'not ready', 'unavailable', 'busy', 'status='))
-                        else 'DISPATCH_DEFINITELY_NOT_SENT'
-                    )
                     rf = await self._refunds.auto_refund(
                         dispatching['id'],
-                        reason_code=reason_code,
+                        reason_code='PRE_DISPATCH_UNAVAILABLE',
                         reason_detail=err_text[:200],
                     )
                     return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
+                if err_code == 'PRE_DISPATCH_UNAVAILABLE':
+                    rf = await self._refunds.auto_refund(
+                        dispatching['id'],
+                        reason_code='PRE_DISPATCH_UNAVAILABLE',
+                        reason_detail=err_text[:200],
+                    )
+                    return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
+                if err_code == 'PRE_DISPATCH_REJECTED':
+                    rf = await self._refunds.auto_refund(
+                        dispatching['id'],
+                        reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                        reason_detail=err_text[:200],
+                    )
+                    return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
+                # Missing error_code, 'AMBIGUOUS', or any unstructured error -> NEVER blind-refund!
                 return await self._mark_needs_reconciliation(dispatching, err_text, provider)
 
             action_id = str(res.get('action_id') or '').strip()
@@ -310,15 +319,15 @@ class FulfillmentDispatcher:
             return True
 
         res = result if isinstance(result, dict) else {}
-        expected_nonce = order.get('fulfill_nonce') or ''
+        expected_nonce = str(order.get('fulfill_nonce') or '')
         supplied_nonce = str(res.get('fulfill_nonce') or '')
-        if expected_nonce and supplied_nonce != expected_nonce:
+        if not expected_nonce or supplied_nonce != expected_nonce:
             await asyncio.to_thread(
                 self._store.append_audit,
                 order['id'],
                 'ACP_NONCE_MISMATCH',
                 actor='security',
-                detail={'action_id': action_id, 'nonce_present': bool(supplied_nonce)},
+                detail={'action_id': action_id, 'nonce_present': bool(supplied_nonce), 'expected_present': bool(expected_nonce)},
             )
             return True
 
@@ -372,24 +381,6 @@ class FulfillmentDispatcher:
         # list_orders returns DESC; pick oldest (FIFO)
         oldest = queued[-1]
         self.schedule_dispatch(oldest['id'])
-
-
-def _is_transient_pre_dispatch_busy(err_text: str) -> bool:
-    low = (err_text or '').lower()
-    if any(k in low for k in ('timeout', 'timed out', 'connection reset', 'broken pipe', 'eof')):
-        return False
-    return 'status=423' in low or 'already has an active order' in low or 'already has an active brew' in low
-
-
-def _is_definite_pre_dispatch_refusal(err_text: str) -> bool:
-    low = (err_text or '').lower()
-    # Timeout / broken pipe after sending is ambiguous (must reconcile, never blind refund).
-    if any(k in low for k in ('timeout', 'timed out', 'connection reset', 'broken pipe', 'eof')):
-        return False
-    return any(k in low for k in (
-        'offline', 'not registered', 'not ready', 'unavailable', 'busy',
-        'cannot connect', 'connection refused', 'missing', 'invalid', 'status=406', 'status=410', 'status=415',
-    ))
 
 
 fulfillment_dispatcher = FulfillmentDispatcher()

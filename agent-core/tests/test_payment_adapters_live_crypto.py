@@ -764,8 +764,11 @@ class TestHardeningAndKioskIsolation(unittest.TestCase):
             MockPaymentAdapter.simulate_pay('mock_h', otn)
             await self.engine.handle_payment_hint(provider_id='mock_h', out_trade_no=otn, auto_dispatch=False)
 
-            # First dispatch sees transient status=423 busy -> re-queues cleanly without refunding!
-            self.driver_script['next_make'].append({'error': 'coffee machine not ready: status=423 (busy)'})
+            # First dispatch sees structured PRE_DISPATCH_BUSY -> re-queues cleanly without refunding!
+            self.driver_script['next_make'].append({
+                'error': 'coffee machine not ready: status=423 (busy)',
+                'error_code': 'PRE_DISPATCH_BUSY',
+            })
             res1 = await self.dispatcher.dispatch_order(oid)
             self.assertTrue(res1.get('requeued'))
             self.assertEqual(self.store.get_order(oid)['status'], 'PAID_QUEUED')

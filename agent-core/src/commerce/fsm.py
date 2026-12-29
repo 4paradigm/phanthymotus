@@ -927,13 +927,16 @@ class OrderEngine:
 
         # Resolve external SKUs -> local (mcp_id, tool_name, sku_id) via sku_mappings
         mapped_target: tuple[str, str] | None = None
-        local_items_for_quote = []
-        ext_prices_by_idx: list[int] = []
+        local_items_for_quote: list[dict[str, Any]] = []
+        ext_unit_price_by_sku: dict[str, int] = {}
+        expected_qty_by_sku: dict[str, int] = {}
         for idx, it in enumerate(raw_items):
+            if not isinstance(it, dict):
+                raise OrderError(f'Invalid external item at index {idx}', code='bad_payload')
             ext_sku = str(it.get('external_sku') or it.get('sku_id') or '').strip()
             qty = int(it.get('qty') or it.get('count') or 1)
             unit_fen = int(it.get('unit_price_fen') or 0)
-            if not ext_sku or qty < 1 or unit_fen <= 0:
+            if not ext_sku or qty < 1 or qty > 50 or unit_fen <= 0:
                 raise OrderError(f'Invalid external item at index {idx}', code='bad_payload')
             mapping = await asyncio.to_thread(self._store.get_sku_mapping, provider_id, ext_sku)
             if mapping is None:
@@ -943,17 +946,50 @@ class OrderEngine:
                 mapped_target = tgt
             elif mapped_target != tgt:
                 raise OrderError('Single external order cannot span multiple target tools', code='mixed_targets')
-            local_items_for_quote.append({'makeConfigId': int(mapping['sku_id']) if mapping['sku_id'].isdigit() else mapping['sku_id'],
-                                          'sku_id': mapping['sku_id'], 'count': qty, 'qty': qty})
-            ext_prices_by_idx.append(unit_fen)
+            sku_id = str(mapping['sku_id'])
+            if sku_id in ext_unit_price_by_sku and ext_unit_price_by_sku[sku_id] != unit_fen:
+                raise OrderError(f'Conflicting unit_price_fen for mapped SKU {sku_id}', code='bad_payload')
+            ext_unit_price_by_sku[sku_id] = unit_fen
+            expected_qty_by_sku[sku_id] = expected_qty_by_sku.get(sku_id, 0) + qty
+            local_items_for_quote.append({'sku_id': sku_id, 'qty': qty, 'count': qty})
 
         assert mapped_target is not None
         mcp_id, tool_name = mapped_target
-        target_action = str(payload.get('target_action') or ('make_batch' if len(local_items_for_quote) > 1 else 'make'))
-        quote_params = {'items': local_items_for_quote} if target_action == 'make_batch' else {
-            'make_config_id': local_items_for_quote[0]['makeConfigId'],
-            'count': local_items_for_quote[0]['count'],
-        }
+
+        # Enforce Core circuit breaker, queue cap, and price policy guardrails on external OMS orders!
+        breaker = await asyncio.to_thread(self._store.get_circuit_breaker, mcp_id, tool_name)
+        if breaker.get('paused'):
+            raise OrderError(
+                f'Target tool "{tool_name}" paused by refund circuit breaker: {breaker.get("reason")}',
+                code='circuit_breaker_paused',
+            )
+        max_queued = max(1, int(payload.get('max_queued_paid_orders') or 20))
+        queued_cnt = await asyncio.to_thread(self._store.count_queued_paid_orders, mcp_id, tool_name)
+        if queued_cnt >= max_queued:
+            raise OrderError('Target fulfillment queue is full', code='queue_full')
+
+        policy = await asyncio.to_thread(self._store.get_price_policy, mcp_id, tool_name)
+        for sku_id, unit_fen in ext_unit_price_by_sku.items():
+            if unit_fen < int(policy['min_unit_price_fen']) or unit_fen > int(policy['max_unit_price_fen']):
+                raise OrderError(
+                    f'External SKU {sku_id} unit_price_fen={unit_fen} out of Core policy bounds '
+                    f'[{policy["min_unit_price_fen"]}, {policy["max_unit_price_fen"]}]',
+                    code='price_out_of_bounds',
+                )
+            entry = await asyncio.to_thread(self._store.get_price_entry, mcp_id, tool_name, sku_id)
+            if entry is not None and not entry.get('enabled', True):
+                raise OrderError(f'Mapped SKU {sku_id} is disabled in Core pricebook', code='sku_disabled')
+
+        target_action = str(payload.get('target_action') or '').strip()
+        if not target_action:
+            # Derive default payable action from target tool's x-payable declaration (device-agnostic).
+            import mcp_client
+            info = mcp_client.registry.get(mcp_id) or {}
+            tmeta = (info.get('tool_meta') or {}).get(f'mcp__{mcp_id}__{tool_name}') or {}
+            declared_actions = list(((tmeta.get('payable') or {}).get('actions')) or [])
+            target_action = declared_actions[-1] if declared_actions else 'execute'
+
+        quote_params = {'items': local_items_for_quote}
 
         # Run driver quote to verify hardware availability and obtain canonical_request
         quote_res = await self._call_driver(mcp_id, tool_name, {
@@ -970,16 +1006,22 @@ class OrderEngine:
         currency = str(payload.get('currency') or 'CNY')
         paid_fen = int(payload.get('paid_fen') or 0)
 
+        # Match external prices strictly by sku_id (never list index) and verify exact qty parity!
+        quoted_qty_by_sku: dict[str, int] = {}
         priced_items = []
         computed_total = 0
         for idx, qit in enumerate(quoted_items):
+            sku_id = str(qit.get('sku_id') or '').strip()
             qty = int(qit.get('qty') or 1)
-            unit_fen = ext_prices_by_idx[idx] if idx < len(ext_prices_by_idx) else 0
+            if sku_id not in ext_unit_price_by_sku or qty < 1:
+                raise OrderError(f'Driver quote returned unexpected SKU {sku_id!r}', code='quote_item_mismatch')
+            quoted_qty_by_sku[sku_id] = quoted_qty_by_sku.get(sku_id, 0) + qty
+            unit_fen = ext_unit_price_by_sku[sku_id]
             subtotal = unit_fen * qty
             computed_total += subtotal
             priced_items.append({
                 'item_key': str(qit.get('item_key') or f'item_{idx}'),
-                'sku_id': str(qit.get('sku_id') or ''),
+                'sku_id': sku_id,
                 'name': str(qit.get('name') or ''),
                 'qty': qty,
                 'list_price_fen': unit_fen,
@@ -988,8 +1030,25 @@ class OrderEngine:
                 'allocated_paid_fen': subtotal,
                 'spec': dict(qit.get('spec') or {}),
             })
+        if quoted_qty_by_sku != expected_qty_by_sku:
+            raise OrderError(
+                f'Driver quote quantities {quoted_qty_by_sku} do not match external order {expected_qty_by_sku}',
+                code='quote_item_mismatch',
+            )
         if paid_fen <= 0:
             paid_fen = computed_total
+        if paid_fen > int(policy['max_order_total_fen']) or computed_total > int(policy['max_order_total_fen']):
+            raise OrderError(
+                f'External order total ({max(paid_fen, computed_total)} fen) exceeds Core policy '
+                f'max_order_total_fen ({policy["max_order_total_fen"]} fen)',
+                code='order_total_exceeded',
+            )
+        min_order_floor = sum(int(policy['min_unit_price_fen']) * q for q in quoted_qty_by_sku.values())
+        if paid_fen < min_order_floor:
+            raise OrderError(
+                f'External order paid_fen ({paid_fen}) is below Core policy minimum floor ({min_order_floor} fen)',
+                code='price_out_of_bounds',
+            )
         if paid_fen != computed_total:
             # Proportionally allocate paid_fen across items if external OMS applied coupons/discounts
             allocated = 0
