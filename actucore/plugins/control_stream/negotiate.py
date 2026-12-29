@@ -14,10 +14,16 @@ code; "模型输出 32 维，下游只接受 14 维" sends them to the connectio
 
 from __future__ import annotations
 
-SCHEMA = "motus.control/1"
+from .message import SCHEMA, VELOCITY_FORMATS
+
+# Keep the names and exemptions aligned with the driver's Descriptor.twist_targets.
+# A VLA can drive these channels without using either velocity port.
+_OTHER_CHANNELS = ("arm", "arm_l", "arm_r", "hand_l", "hand_r", "gripper_l",
+                   "gripper_r", "leg", "waist", "mouth")
 
 
-def check(capabilities: dict, descriptor: dict, label: str = "模型") -> list:
+def check(capabilities: dict, descriptor: dict, label: str = "模型", *,
+          velocity_targets: tuple[str, ...] | None = None) -> list:
     """Every reason this model cannot drive this arm. Empty means it can.
 
     All reasons are collected rather than returned one at a time: an operator
@@ -28,6 +34,8 @@ def check(capabilities: dict, descriptor: dict, label: str = "模型") -> list:
     「模型」 because that is what the first caller was; a visual servo is not a
     model, and telling its operator that "模型输出 6 维" sends them looking for a
     checkpoint that does not exist.
+    `velocity_targets` restricts dedicated twist ports. A general policy can
+    also serve non-velocity actuators or several resources in a single vector.
     """
     problems = []
     capabilities = capabilities or {}
@@ -96,9 +104,9 @@ def check(capabilities: dict, descriptor: dict, label: str = "模型") -> list:
 
     # `groups` is read long after start — the card reports it as `x-resource` on
     # every schema fetch, which is a *different* code path from the one that
-    # stored it. So a malformed value costs nothing here and everything there:
-    # it is accepted at start, survives `stop` (the descriptor is not cleared),
-    # and from then on every `tools/list` raises. agent-core then has no schema
+    # stored it. Accepting malformed groups here once broke every `tools/list`
+    # call after start, even across stop while the old descriptor was still
+    # used to report resources. agent-core then has no schema
     # for any card in the bundle, and the canvas shows cards with no ports —
     # a symptom that points at the canvas, with the traceback in actucore's log.
     #
@@ -118,7 +126,109 @@ def check(capabilities: dict, descriptor: dict, label: str = "模型") -> list:
                     f"每一项应形如 {{name, offset, count, resource}}"
                 )
 
+    # A missing or non-canonical mode is also unsafe on a dedicated twist
+    # port, even when the generic comparison above found no disagreement.
+    if velocity_targets is not None and descriptor.get("mode") != "twist" and (
+            not mode or mode == declared):
+        problems.append(f"下游 mode 是 {descriptor.get('mode')!r}，速度端口只接受 'twist'")
+    _, conflicts = _velocity_target(descriptor, velocity_targets)
+    problems.extend(conflicts)
     return problems
+
+
+def velocity_resource(descriptor: dict, *, velocity_targets=None) -> str | None:
+    """Resolve a checked port with the same restrictions passed to check()."""
+    return _velocity_target(descriptor, velocity_targets)[0]
+
+
+def _resource_omitted(path, part):
+    """Only a legacy axis group may carry a null resource, never the descriptor."""
+    value = part.get("resource", "")
+    if value is not None:
+        return value == ""
+    # A bare {"resource": null} does not identify any group. Leave the
+    # complete tiling check to the driver that constructs the descriptor.
+    offset, count = part.get("offset"), part.get("count")
+    return (path != "descriptor" and type(offset) is int and offset >= 0
+            and type(count) is int and count > 0)
+
+
+def _velocity_target(descriptor, allowed):
+    """Resolve declarations together, including ones seen only on echo frames."""
+    if descriptor.get("mode") != "twist":
+        return None, []
+    groups = descriptor.get("groups") or []
+    if not isinstance(groups, (list, tuple)) or not all(isinstance(g, dict) for g in groups):
+        return None, []  # shape errors are already reported by check()
+
+    declarations = [("descriptor", descriptor)]
+    declarations.extend((f"groups[{i}]", g) for i, g in enumerate(groups))
+    # A mixed VLA vector can name a reference frame for the whole robot.
+    # Its frame does not make every component a command for that actuator.
+    if allowed is None:
+        if any(g.get("mode") not in (None, "", "twist") for g in groups):
+            return None, []
+        # Check spellings before exempting mixed vectors: base + Base is a
+        # typo, not a second actuator. Legacy null groups declare no resource.
+        resources = {}
+        invalid = []
+        for path, part in declarations:
+            resource = part.get("resource", "")
+            if _resource_omitted(path, part):
+                continue
+            if not isinstance(resource, str) or (
+                    resource not in VELOCITY_FORMATS and resource not in _OTHER_CHANNELS):
+                invalid.append(f"{path}.resource={resource!r}，未知的 twist 控制资源")
+            else:
+                resources[path] = resource
+        if invalid:
+            return None, invalid
+        if len({r for path, r in resources.items() if path != "descriptor"}) > 1:
+            return None, []
+        channels = set(resources.values())
+        if channels.intersection(_OTHER_CHANNELS):
+            fields = [f"{path}.resource={r!r}" for path, r in resources.items()]
+            velocity = [f"{path}.format={part['format']!r}" for path, part in declarations
+                        if part.get("format") in VELOCITY_FORMATS.values()]
+            if len(channels) > 1 or velocity:
+                return None, ["控制资源冲突，" + "、".join(fields + velocity)]
+            return None, []  # A non-velocity actuator owns its format and frame.
+
+    targets, fields, problems = set(), [], []
+    for path, declaration in declarations:
+        if path != "descriptor" and declaration.get("mode") not in (None, "", "twist"):
+            problems.append(f"{path}.mode={declaration['mode']!r}，应为 'twist'")
+        for key in ("resource", "format", "frame", "frame_id"):
+            if key not in declaration:
+                continue
+            value = declaration[key]
+            field = f"{path}.{key}={value!r}"
+            if key == "resource":
+                if _resource_omitted(path, declaration):
+                    continue
+                if not isinstance(value, str) or value not in VELOCITY_FORMATS:
+                    problems.append(f"{field}，应为 'base' 或 'head'")
+                    continue
+                target = value
+            elif key == "format":
+                if value not in VELOCITY_FORMATS.values():
+                    problems.append(f"{field}，应为 {list(VELOCITY_FORMATS.values())!r}")
+                    continue
+                target = "head" if value == VELOCITY_FORMATS["head"] else "base"
+            else:
+                if value in ("", "body", "world"):
+                    continue  # Legacy reference frames do not identify the target.
+                if value not in ("base_link", "head_link"):
+                    problems.append(f"{field}，未知的速度坐标系，应为 'base_link' 或 'head_link'")
+                    continue
+                target = "head" if value == "head_link" else "base"
+            targets.add(target)
+            fields.append(field)
+    if len(targets) > 1:
+        problems.append("速度目标冲突，" + "、".join(fields))
+    elif allowed is not None and targets.difference(allowed):
+        problems.append(f"速度端口仅接受 {' / '.join(allowed)}，收到 " + "、".join(fields))
+    return (next(iter(targets)) if len(targets) == 1 else None), problems
 
 
 def _group_problems(capabilities: dict, descriptor: dict, label: str = "模型") -> list:

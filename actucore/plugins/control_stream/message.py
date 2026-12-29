@@ -18,16 +18,21 @@ Spec: phanthymotus-driver/README_dev.md § "Continuous Control".
 from __future__ import annotations
 
 SCHEMA = "motus.control/1"
+VELOCITY_FORMATS = {"base": "control/velocity", "head": "control/head_velocity"}
 
 
 def build(*, seq: int, values, mode: str, dof: int, source: str,
           stamp_ms: int, obs_stamp_ms: int, ttl_ms: int, priority: int = 50,
-          gripper=None, chunk_index=None, chunk_size=None) -> dict:
+          resource: str | None = None, gripper=None, chunk_index=None, chunk_size=None) -> dict:
     """One command. Every field the receiver checks is required here.
 
     Nothing is defaulted that the receiver treats as safety-relevant: a missing
     `obs_stamp_ms` or `ttl_ms` would be rejected downstream, and a default
     invented here would only move the mistake somewhere harder to see.
+
+    Pass the negotiated resource for a single base/head twist. Derive the
+    matching format here so a producer cannot send conflicting labels. Leave
+    both absent for legacy, mixed or otherwise unclassified command streams.
     """
     message = {
         "schema": SCHEMA,
@@ -41,6 +46,11 @@ def build(*, seq: int, values, mode: str, dof: int, source: str,
         "dof": int(dof),
         "values": [float(v) for v in values],
     }
+    if resource is not None:
+        if mode != "twist" or not isinstance(resource, str) or resource not in VELOCITY_FORMATS:
+            raise ValueError(f"unsupported velocity target {mode=!r}, {resource=!r}")
+        message["format"] = VELOCITY_FORMATS[resource]
+        message["resource"] = resource
     if gripper is not None:
         message["gripper"] = float(gripper)
     if chunk_index is not None:

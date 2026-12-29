@@ -30,8 +30,7 @@ import logging
 import threading
 import time
 
-from . import negotiate
-from .message import build as build_message
+from ..control_stream import VELOCITY_FORMATS, build as build_message, negotiate
 from .providers import discover
 
 log = logging.getLogger(__name__)
@@ -47,7 +46,7 @@ DEFAULT_TOPIC = "/actucore/vla/cmd"
 FORMATS = {"joint_position": "control/joint",
            "joint_velocity": "control/joint-velocity",
            "joint_torque": "control/joint-torque",
-           "twist": "control/velocity",
+           "twist": VELOCITY_FORMATS["base"],
            # **不是 `control/waypoint`。** 那个在 agent-core 的格式表里是**导航**
            # 语义（`waypoint` / `navigate_to` / `goto`，见 `api/mcp_manage.py`）
            # —— 「去那个地方」，不是「把手放到这个位姿」。用它会让一张导航卡片
@@ -163,12 +162,14 @@ class VLAPlugin:
         self._out_mode = str(self._cfg.get("action_space") or "joint_position")
 
         # start/stop/config arrive on separate threads (ThreadingHTTPServer).
-        # The lock guards bookkeeping only — never a provider construction, an
-        # inference, or a node start/stop, or a stop would queue behind the
-        # start it is meant to cancel.
+        # The lock guards bookkeeping and the final publish so stop cannot
+        # overtake it. A slow publish also delays info/config. Never hold the
+        # lock across provider construction, inference or node start/stop.
         self._lock = threading.RLock()
         self._provider = None
         self._descriptor: dict = {}
+        self._last_descriptor: dict = {}
+        self._velocity_resource: str | None = None
         self._capabilities: dict = {}
         self._node = None
         self._publisher = None
@@ -209,6 +210,10 @@ class VLAPlugin:
     # ── tools ────────────────────────────────────────────────────────────────
 
     def get_tools(self) -> list:
+        # One snapshot: a concurrent stop must not mix a live resource with
+        # the configured format for the next connection.
+        with self._lock:
+            resources, output_format = self._resources(), self._format()
         providers = discover()
         available = sorted(providers)
         # Each provider declares what kind of model name it takes, so the form
@@ -282,7 +287,7 @@ class VLAPlugin:
                 "x-hooks": {"on_interrupt_all": {"action": "interrupt"},
                             "on_interrupt_motion": {"action": "interrupt"}},
                 "x-is-dangerous": True,
-                "x-resource": self._resources(),
+                "x-resource": resources,
             },
             "configSchema": {
                 "type": "object",
@@ -397,7 +402,7 @@ class VLAPlugin:
             # and is known here. It also makes the feedback wiring
             # (vla → servo → vla) resolvable, since in a cycle neither card can
             # learn its input from a source that has already started.
-            "topic_out": [{"topic": self._topic, "format": self._format(),
+            "topic_out": [{"topic": self._topic, "format": output_format,
                            "desc": "motus.control/1 命令流"}],
             # 观测。连哪几路由 provider 的 capabilities() 说了算 —— mock 声明
             # n_cameras=0/needs_state=false，开环，不连也能跑；smolvla 两样都要，
@@ -443,6 +448,10 @@ class VLAPlugin:
     # ── actions ──────────────────────────────────────────────────────────────
 
     def _start(self, args: dict):
+        with self._lock:
+            if not self._running:
+                # A refusal must not be diagnosed against the previous run.
+                self._last_descriptor = {}
         descriptor = args.get("control_interface") or {}
         if not descriptor:
             return self._error(
@@ -457,9 +466,7 @@ class VLAPlugin:
                 f"provider {provider_name!r} 不可用"
                 + (f"：{detail}" if detail else f"，可用的有 {sorted(providers)}"))
 
-        # Deliberately outside `_lock` — the comment on that lock says it guards
-        # bookkeeping only, never a provider construction, or a stop would queue
-        # behind the download it is meant to cancel.
+        # Keep provider construction outside the lock so stop can cancel a download.
         self._starting = True
         self._load_status = ""
         try:
@@ -503,6 +510,7 @@ class VLAPlugin:
                 return self._error("already running")
             self._provider = provider
             self._descriptor = descriptor
+            self._velocity_resource = negotiate.velocity_resource(descriptor)
             self._capabilities = capabilities
             self._task = args.get("task") or self._cfg.get("task") or ""
             self._rate_hz = rate
@@ -527,26 +535,23 @@ class VLAPlugin:
         try:
             self._open_publisher(mode)
             binding, problem = self._bind_inputs(self._node, inputs, capabilities)
+            if not problem:
+                self._binding = binding
+                # 实体都建完了，现在才开始转。
+                self._attach_node()
         except Exception as error:      # noqa: BLE001
-            with self._lock:
-                self._running = False
-                self._provider = None
-            self._close_node()
-            self._close(provider)
-            return self._error(f"publisher 启动失败：{error}")
+            problem = f"publisher 启动失败：{error}"
 
         if problem:
             with self._lock:
                 self._running = False
                 self._provider = None
+                self._reset_output()
             self._close_node()
             self._close(provider)
             # 启动就拒绝，而不是跑起来一条指令都不发：后者的原因只留在
             # info().error 里，而画布上那张卡看着是 running 的。
             return self._error(problem)
-        self._binding = binding
-        # 实体都建完了，现在才开始转。
-        self._attach_node()
 
         log.info("vla started: provider=%s topic=%s %.1f Hz ttl=%d ms task=%r",
                  provider_name, self._topic, rate, self._ttl_ms, self._task)
@@ -618,6 +623,14 @@ class VLAPlugin:
             self._paused = False
         return {"state": "running", "topic": self._topic}
 
+    def _reset_output(self):
+        """Under _lock, release live wiring while retaining info() diagnostics."""
+        if self._descriptor:
+            self._last_descriptor = self._descriptor
+        self._descriptor = {}
+        self._velocity_resource = None
+        self._binding = None
+
     def _stop(self):
         with self._lock:
             node, self._node = self._node, None
@@ -625,6 +638,7 @@ class VLAPlugin:
             provider, self._provider = self._provider, None
             was_running, self._running = self._running, False
             self._publisher = None
+            self._reset_output()
 
         if timer is not None and node is not None:
             try:
@@ -652,6 +666,7 @@ class VLAPlugin:
                 "state": self._state(),
                 "topic": self._topic,
                 "format": self._format(),
+                "resources": self._resources(),
                 "provider": self._cfg.get("provider") or "mock",
                 "providers_available": sorted(discover()),
                 "providers_unavailable": dict(discover.errors),
@@ -666,7 +681,7 @@ class VLAPlugin:
                 # showing 0 here will re-infer; one showing 9 will replay.
                 "chunk_pending": max(0, len(self._chunk) - self._chunk_index),
                 "capabilities": dict(self._capabilities),
-                "control_interface": dict(self._descriptor),
+                "control_interface": dict(self._descriptor or self._last_descriptor),
                 "error": self._last_error,
                 # Present only while something is being fetched, so a caller can
                 # tell "still loading" from "loading, 40% of 906 MB in".
@@ -674,13 +689,16 @@ class VLAPlugin:
             }
 
     def _config(self, args: dict):
-        for key, value in (args or {}).items():
-            if key in ("action", "instance_id"):
-                continue
-            self._cfg[key] = value
-        if "topic" in (args or {}):
-            self._topic = args["topic"] or DEFAULT_TOPIC
-        return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
+        with self._lock:
+            for key, value in (args or {}).items():
+                if key in ("action", "instance_id"):
+                    continue
+                self._cfg[key] = value
+            if "topic" in (args or {}):
+                self._topic = args["topic"] or DEFAULT_TOPIC
+            if "action_space" in (args or {}):
+                self._out_mode = str(args["action_space"] or "joint_position")
+            return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
 
     # ── publishing ───────────────────────────────────────────────────────────
 
@@ -939,13 +957,12 @@ class VLAPlugin:
             self._executor.add_node(node)
 
     def _tick(self):
-        publisher = self._publisher
-        if publisher is None or not self._running or self._paused:
-            # Emitting nothing is how a halt reaches the arm: the driver's
-            # watchdog holds within watchdog_ms. Nothing here needs to command
-            # a stop, and commanding one would fight the hold.
-            return
-        provider = self._provider
+        with self._lock:
+            publisher, provider = self._publisher, self._provider
+            if publisher is None or not self._running or self._paused:
+                # Silence lets the driver's watchdog hold the arm.
+                return
+            capabilities = self._capabilities or {}
         # A provider that loads its weights in the background is not an error
         # while it does so — it simply has nothing to say yet. Publishing
         # nothing keeps the receiver's watchdog holding the arm, which is the
@@ -954,37 +971,49 @@ class VLAPlugin:
             return
         # 需要观测却还没有，就什么都不发。下游的 watchdog 会 hold 住手臂，那是
         # "没有策略在驱动"的正确状态；拿上一条指令顶着才是危险的。
-        capabilities = self._capabilities or {}
         if (int(capabilities.get("n_cameras") or 0) or capabilities.get("needs_state")) \
                 and self.observation() is None:
             self._report_starvation(capabilities)
             return
         self._starved_since = 0.0
         try:
-            message = self.next_command()
+            message = self.next_command(_publisher=publisher)
         except Exception as error:      # noqa: BLE001
             with self._lock:
+                if publisher is not self._publisher or provider is not self._provider:
+                    return
                 self._last_error = f"{type(error).__name__}: {error}"
             log.warning("vla inference failed: %s", error)
             # Publishing nothing is the correct failure: the receiver's watchdog
             # brings the arm to rest, whereas a repeated last command would keep
             # driving it on a policy that is no longer running.
             return
+        if message is None:
+            return
         from std_msgs.msg import String
         payload = String()
         payload.data = json.dumps(message, ensure_ascii=False)
-        publisher.publish(payload)
+        # Stop must not retire this publisher between checking it and sending.
+        # Inference, serialization and node teardown all run outside this lock.
         with self._lock:
+            if publisher is not self._publisher or not self._running or self._paused:
+                return
+            publisher.publish(payload)
             self._published += 1
 
-    def next_command(self) -> dict:
+    def next_command(self, *, _publisher=None) -> dict | None:
         """One command, refilling the chunk when it runs out.
 
         Public and ROS-free so the whole of the wire format — sequence numbers,
-        the two timestamps, chunk indices — is testable without a node. `_tick`
-        is only this plus a publish.
+        the two timestamps, chunk indices — is testable without a node. A tick
+        retired by stop or a new plan while inference runs returns no command.
         """
-        if self._chunk_index >= len(self._chunk):
+        with self._lock:
+            if _publisher is not None and (_publisher is not self._publisher or self._paused):
+                return None
+            provider, pending = self._provider, self._chunk
+            refill = self._chunk_index >= len(pending)
+        if refill:
             # The observation timestamp belongs to the moment the chunk was
             # computed, and every command paced out of it carries that same
             # value while its own stamp advances. That is what makes an ageing
@@ -993,27 +1022,37 @@ class VLAPlugin:
             # 观测的采集时刻，不是现在 —— 这条 chunk 里每一条指令都带着它，
             # 下游据此判断指令有多陈旧。用 now() 会让一条基于 800ms 前画面算出
             # 的指令看起来永远新鲜。
-            self._chunk_obs_ms = (observation.t_capture_ms if observation
-                                  and observation.t_capture_ms
-                                  else int(time.time() * 1000))
-            self._chunk = list(self._provider.infer(observation) or [])
-            self._chunk_index = 0
-            if not self._chunk:
-                raise RuntimeError("provider returned an empty chunk")
+            captured = (observation.t_capture_ms if observation and observation.t_capture_ms
+                        else int(time.time() * 1000))
+            chunk = list(provider.infer(observation) or [])
 
-        values = self._chunk[self._chunk_index]
-        index, size = self._chunk_index, len(self._chunk)
-        self._chunk_index += 1
-        self._seq += 1
+        with self._lock:
+            # A late inference belongs to its original provider and plan only.
+            if provider is not self._provider or pending is not self._chunk:
+                return None
+            if refill:
+                if not chunk:
+                    raise RuntimeError("provider returned an empty chunk")
+                self._chunk, self._chunk_index, self._chunk_obs_ms = chunk, 0, captured
+            if _publisher is not None and self._paused:
+                return None
+            index, size = self._chunk_index, len(self._chunk)
+            values = self._chunk[index]
+            self._chunk_index += 1
+            self._seq += 1
+            # _reset_output replaces both fields under this same lock.
+            descriptor, resource = self._descriptor, self._velocity_resource
+            seq, obs_ms, ttl_ms = self._seq, self._chunk_obs_ms, self._ttl_ms
         return build_message(
-            seq=self._seq,
+            seq=seq,
             values=values,
-            mode=self._descriptor.get("mode", "joint_position"),
-            dof=int(self._descriptor.get("dof") or len(values)),
+            mode=descriptor.get("mode", "joint_position"),
+            resource=resource,
+            dof=int(descriptor.get("dof") or len(values)),
             source=f"mcp__actucore__{self.PREFIX}",
             stamp_ms=int(time.time() * 1000),
-            obs_stamp_ms=self._chunk_obs_ms,
-            ttl_ms=self._ttl_ms,
+            obs_stamp_ms=obs_ms,
+            ttl_ms=ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
             chunk_index=index,
             chunk_size=size,
@@ -1055,6 +1094,8 @@ class VLAPlugin:
         要 start 之后才有。默认 `joint_position` 是今天所有卡片的行为，所以这个
         字段不填的机器人一切照旧。
         """
+        if self._velocity_resource:
+            return VELOCITY_FORMATS[self._velocity_resource]
         mode = self._descriptor.get("mode") or self._out_mode
         return FORMATS.get(mode, "control/joint")
 
@@ -1083,6 +1124,8 @@ class VLAPlugin:
         ports. A resource that cannot be read is worth skipping; it is not worth
         that.
         """
+        if self._velocity_resource:
+            return [self._velocity_resource]
         groups = self._descriptor.get("groups") or []
         negotiated = []
         for group in groups:

@@ -461,3 +461,125 @@ def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(
     assert driver.starts[navi]['control_interfaces'] == {'0': loco_desc, '2': head_desc}
     assert driver.starts[loco]['input_topic'] == base_topic
     assert driver.starts[head]['input_topic'] == head_topic
+
+
+@pytest.mark.parametrize('preview_first', [True, False])
+@pytest.mark.parametrize('other', [
+    'physical', 'legacy', 'offline', 'no_format', 'no_preview_format', 'old_layout', 'stale_index',
+    'no_saved_format', 'no_saved_head_format', 'no_saved_policy_format',
+])
+def test_preview_cannot_share_velocity_output_or_start_either_target(driver, preview_first, other):
+    topic = '/actucore/navi/cmd'
+    desc = {'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
+            'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz']}
+    driver.descriptors[ARM] = {**desc, 'physical_output': False, 'limits_source': 'preview_policy'}
+    # A normal dry session can later be armed. It is not a preview-only card.
+    driver.descriptors[ARM2] = {**desc, 'dry_run': True}
+    if other == 'legacy':
+        del driver.descriptors[ARM2]
+    elif other == 'offline':
+        driver.offline.add(ARM2)
+    driver.topic_outs[VLA] = [{'topic': topic, 'format': 'control/velocity'}]
+    links = [_conn(VLA, dst, 'control/velocity', topic) for dst in (ARM, ARM2)]
+    links[1]['fromPortIndex'] = links[1].pop('fromPortIdx')
+    if other == 'stale_index':
+        links[1]['fromPortIndex'] = '9'
+    if other in ('no_format', 'old_layout'):
+        del links[1]['format']
+    if other in ('no_preview_format', 'old_layout'):
+        del links[0]['format']
+    tool = 'navi'
+    if other.startswith('no_saved_'):
+        outputs = [{'topic': topic}]
+        if other == 'no_saved_policy_format':
+            tool = 'vla'
+        elif other == 'no_saved_head_format':
+            outputs = [{}, {}, {'topic': '/actucore/navi/head_cmd'}]
+            links = [_conn(VLA, dst, 'control/head_velocity', outputs[2]['topic'])
+                     for dst in (ARM, ARM2)]
+            for link in links:
+                link['fromPortIdx'] = 2
+        driver.topic_outs[VLA] = outputs
+        for link in links:
+            del link['format']
+    layout = {'cards': [_card(VLA, tool, driver.topic_outs[VLA]),
+                        _card(ARM, 'preview'), _card(ARM2, 'servo')],
+              'connections': links if preview_first else links[::-1]}
+    assert _run(layout) is False
+    assert driver.starts == {}
+    message, = [e['message'] for e in _errors(driver.events)]
+    if other == 'physical':
+        assert '混接了只读预览' in message
+        assert 'physical_output' in message and 'limits_source' in message
+    elif other == 'offline':
+        assert '未应答' in message and '控制接口' not in message
+    elif other == 'legacy':
+        assert '已应答' in message and 'control_interface' in message and '未应答' not in message
+    elif other == 'stale_index':
+        assert '端口索引' in message
+    else:
+        assert '连线缺少 format' in message
+        assert '未应答' not in message
+
+
+@pytest.mark.parametrize('only_preview', [True, False])
+def test_consistent_velocity_outputs_still_use_declared_limits(driver, only_preview):
+    topic = '/actucore/navi/cmd'
+    driver.topic_outs[VLA] = [{'topic': topic, 'format': 'control/velocity'}]
+    shape = {'mode': 'twist', 'dof': 6, 'limits': {'upper': [.5, .3, 0., 0., 0., .75]}}
+    if only_preview:
+        shape.update(physical_output=False, limits_source='preview_policy')
+    driver.descriptors.update({ARM: shape, ARM2: dict(shape)})
+    layout = {'cards': [_card(VLA, 'navi'), _card(ARM, 'one'), _card(ARM2, 'two')],
+              'connections': [_conn(VLA, dst, 'control/velocity', topic) for dst in (ARM, ARM2)]}
+    assert _run(layout) is True
+    assert driver.starts[VLA]['control_interface'] == shape
+    assert set(driver.starts) == {VLA, ARM, ARM2}
+
+
+@pytest.mark.parametrize('marker', [{'physical_output': False}, {'limits_source': 'preview_policy'}])
+@pytest.mark.parametrize('fmt', ['control/velocity', 'control/head_velocity'])
+def test_each_permanent_preview_marker_blocks_mixed_velocity(driver, fmt, marker):
+    topic = '/actucore/navi/cmd'
+    shape = {'mode': 'twist', 'dof': 6, 'dry_run': True}
+    driver.descriptors.update({ARM: {**shape, **marker}, ARM2: dict(shape)})
+    driver.topic_outs[VLA] = [{'topic': topic, 'format': fmt}]
+    layout = {'cards': [_card(VLA, 'navi'), _card(ARM, 'preview'), _card(ARM2, 'servo')],
+              'connections': [_conn(VLA, dst, fmt, topic) for dst in (ARM, ARM2)]}
+    assert _run(layout) is False
+    assert driver.starts == {}
+    assert any('混接了只读预览' in e['message'] for e in _errors(driver.events))
+
+
+@pytest.mark.parametrize('fmt', ['control/velocity', 'control/head_velocity', '', 'image/jpeg'])
+@pytest.mark.parametrize('reverse', [True, False])
+def test_shared_output_uses_registry_without_assuming_a_tool_name(driver, fmt, reverse):
+    tool = 'another_source'
+    src = _card(VLA, tool)
+    topic = '/other/out'
+    links = [_conn(VLA, dst, 'control/velocity', topic) for dst in (ARM, ARM2)]
+    for link in links:
+        del link['format']
+    if reverse:
+        links.reverse()
+    layout = {'cards': [src, _card(ARM, 'observer'), _card(ARM2, 'servo')], 'connections': links}
+    # An unconfigured runner can have an explicit null services section.
+    previous = config.main.get('services')
+    config.main['services'] = {**(previous or {}), 'mcp': [
+        {'id': src['mcpId'], 'tools': [{'name': tool, 'topic_out': [{'topic': topic, 'format': fmt}]}]}
+    ]}
+    try:
+        result = _run(layout)
+    finally:
+        config.main['services'] = previous
+    if fmt == 'image/jpeg':
+        assert result and set(driver.starts) == {VLA, ARM, ARM2}
+    else:
+        assert not result and not driver.starts
+        message, = [e['message'] for e in _errors(driver.events)]
+        assert '连线缺少 format' in message
+        assert ('注册表' in message) == (not fmt)
+        assert topic in message
+        assert driver.events[-2]['type'] == 'project_start_done'
+        assert driver.events[-1] == {'type': 'project_state', 'payload': {
+            'running': bool(config.main.get('core', {}).get('project_running', False))}}

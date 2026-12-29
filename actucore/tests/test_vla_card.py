@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import threading
 
 import pytest
 
@@ -164,6 +165,25 @@ def test_message_carries_every_field_the_receiver_checks():
                   "source", "priority", "mode", "dof", "values"):
         assert field in message
     assert message["schema"] == "motus.control/1"
+
+
+@pytest.mark.parametrize("resource,fmt", [
+    ("base", "control/velocity"), ("head", "control/head_velocity"),
+])
+def test_build_derives_matching_twist_format_from_one_resource(resource, fmt):
+    frame = build_message(seq=1, values=[0.] * 6, mode="twist", dof=6,
+                          source="test", stamp_ms=1000, obs_stamp_ms=900,
+                          ttl_ms=100, resource=resource)
+    assert (frame["resource"], frame["format"]) == (resource, fmt)
+
+
+@pytest.mark.parametrize("mode,resource", [
+    ("twist", "arm"), ("joint_position", "base"), ("twist", []),
+])
+def test_build_refuses_unsupported_velocity_labels(mode, resource):
+    with pytest.raises(ValueError):
+        build_message(seq=1, values=[0.] * 6, mode=mode, dof=6, source="test",
+                      stamp_ms=1000, obs_stamp_ms=900, ttl_ms=100, resource=resource)
 
 
 def test_the_two_timestamps_are_not_the_same_number():
@@ -924,6 +944,320 @@ def test_the_negotiated_descriptor_wins_over_the_configured_guess():
     assert card._format() == "control/joint"
 
 
+def _twist_groups(*resources):
+    count = 6 // len(resources)
+    groups = [dict(name=f"axis{i}", offset=i * count, count=count, resource=r)
+              for i, r in enumerate(resources)]
+    for group in groups:
+        if group["resource"] is ...:
+            del group["resource"]
+    return groups
+
+
+@pytest.mark.parametrize("mode,fields,target", [
+    ("twist", {"groups": _twist_groups("base")}, "base"),
+    ("twist", {"groups": _twist_groups("head", "head")}, "head"),
+    ("twist", {"frame": "head_link"}, "head"),
+    ("twist", {"format": "control/velocity"}, "base"),
+    ("twist", {}, None),
+    ("twist", {"groups": _twist_groups("arm"), "frame": "base_link"}, None),
+    ("twist", {"groups": _twist_groups("head", "base")}, None),
+    ("twist", {"groups": _twist_groups("head", "arm")}, None),
+    ("twist", {"groups": [dict(_twist_groups("head")[0], mode="joint_position")]}, None),
+    ("joint_position", {"groups": _twist_groups("head")}, None),
+    ("twist", {"groups": _twist_groups("base", ...)}, "base"),
+    ("twist", {"groups": _twist_groups(..., "head"), "frame": "head_link"}, "head"),
+    ("twist", {"groups": _twist_groups("head", None, "head")}, "head"),
+    ("twist", {"groups": _twist_groups("", "base")}, "base"),
+    ("twist", {"groups": _twist_groups("base", ..., "head"), "frame": "head_link"}, None),
+    ("twist", {"groups": _twist_groups(..., ...)}, None),
+    ("twist", {"resource": "", "groups": _twist_groups("head")}, "head"),
+    ("twist", {"resource": "", "frame_id": "base_link"}, "base"),
+    ("twist", {"resource": "", "frame": "body"}, None),
+    ("twist", {"resource": "head", "frame": "world"}, "head"),
+    ("twist", {"groups": _twist_groups("arm"), "format": "control/arm"}, None),
+    ("twist", {"groups": _twist_groups("base", "arm"), "frame": "custom"}, None),
+])
+def test_vla_only_labels_single_target_twists(monkeypatch, mode, fields, target):
+    card = make_card(resource="base")
+    monkeypatch.setattr("plugins.vla.plugin._sensor_qos", lambda: None)
+    card._open_publisher = lambda mode: setattr(card, "_node", _Graph({}))
+    card._attach_node = lambda: None
+    descriptor = dict(DESCRIPTOR, mode=mode, dof=6, joint_names=list("abcdef"),
+                      limits={"lower": [-1.] * 6, "upper": [1.] * 6}, **fields)
+    result = card._start({"control_interface": descriptor})
+    assert result["state"] == "running", result
+    for seq in (1, 2):
+        frame = card.next_command()
+        assert frame["seq"] == seq and frame["chunk"]["index"] == seq - 1
+        assert frame["source"] == "mcp__actucore__vla"
+        if target:
+            fmt = "control/velocity" if target == "base" else "control/head_velocity"
+            assert (frame["resource"], frame["format"]) == (target, fmt)
+            assert card._info()["format"] == card.get_tools()[0]["topic_out"][0]["format"] == fmt
+            assert card.get_tools()[0]["inputSchema"]["x-resource"] == [target]
+        else:
+            assert "resource" not in frame and "format" not in frame
+
+
+@pytest.mark.parametrize("exit_path", ["stop", "publisher", "binding", "attach", "group-stop"])
+def test_vla_rewiring_restores_configured_output_after_stop_or_failed_start(exit_path):
+    card = make_card(action_space="twist", resource="base")
+    head = dict(DESCRIPTOR, mode="twist", frame="head_link", dof=6,
+                joint_names=list("abcdef"), limits={"lower": [-1.] * 6, "upper": [1.] * 6})
+    if exit_path == "group-stop":
+        head["groups"] = _twist_groups("head")
+    opened, destroyed = [], []
+    bind_inputs = card._bind_inputs
+
+    def open_publisher(mode):
+        if exit_path == "publisher":
+            raise RuntimeError("publisher failed")
+        node = _Graph({})
+        node.destroy_node = lambda: destroyed.append(node)
+        opened.append(node)
+        card._node = node
+
+    def attach():
+        if exit_path == "attach":
+            raise RuntimeError("attach failed")
+
+    def assert_output(state, resource, fmt):
+        info = card.dispatch("vla", {"action": "info"})
+        tool = card.get_tools()[0]
+        assert info["state"] == state
+        assert tool["inputSchema"]["x-resource"] == info["resources"] == [resource]
+        assert tool["topic_out"][0]["format"] == info["format"] == fmt
+
+    card._open_publisher = open_publisher
+    card._attach_node = attach
+    if exit_path == "binding":
+        card._bind_inputs = lambda *args: (None, "binding failed")
+    assert_output("idle", "base", "control/velocity")
+    result = card.dispatch("vla", {"action": "start", "control_interface": head})
+    if exit_path in ("stop", "group-stop"):
+        assert result["state"] == "running"
+        assert_output("running", "head", "control/head_velocity")
+        assert card.next_command()["resource"] == "head"
+        card.dispatch("vla", {"action": "pause"})
+        assert_output("paused", "head", "control/head_velocity")
+        card.dispatch("vla", {"action": "stop"})
+    else:
+        assert result["state"] == "error" and f"{exit_path} failed" in result["message"]
+        assert card._info()["error"] == result["message"]
+    assert_output("idle", "base", "control/velocity")
+    assert card._info()["control_interface"] == head  # retained for diagnosis only
+    assert card._provider is card._node is card._binding is None and opened == destroyed
+
+    exit_path = "retry"
+    card._bind_inputs = bind_inputs
+    base = dict(head, frame="base_link", groups=_twist_groups("base"))
+    assert card.dispatch("vla", {"action": "start", "control_interface": base})["state"] == "running"
+    assert_output("running", "base", "control/velocity")
+    frame = card.next_command()
+    assert (frame["seq"], frame["resource"], frame["format"]) == (1, "base", "control/velocity")
+    card.dispatch("vla", {"action": "stop"})
+    assert card._binding is None and opened == destroyed
+
+
+def _live_mock_vla():
+    card = make_card(action_space="twist", resource="base")
+    node = _Graph({})
+    node.destroy_node = lambda: None
+    card._open_publisher = lambda mode: setattr(card, "_node", node)
+    base = dict(DESCRIPTOR, mode="twist", frame="base_link", dof=6,
+                joint_names=list("abcdef"), limits={"lower": [-1.] * 6, "upper": [1.] * 6})
+    assert card._start({"control_interface": base})["state"] == "running"
+    card._publisher = _CountingPublisher()
+    return card, base
+
+
+def test_vla_active_tick_still_publishes_and_reports_its_own_inference_failure():
+    card, _ = _live_mock_vla()
+    sent = []
+    card._publisher.publish = lambda msg: sent.append(json.loads(msg.data))
+    card._tick()
+    assert len(sent) == 1 and sent[0]["seq"] == 1
+    assert (sent[0]["mode"], sent[0]["resource"], sent[0]["format"]) == (
+        "twist", "base", "control/velocity")
+    card.dispatch("vla", {"action": "interrupt"})
+    card.dispatch("vla", {"action": "resume"})
+    card._provider.infer = lambda observation: []
+    card._tick()
+    assert "empty chunk" in card._info()["error"] and len(sent) == 1
+    card._stop()
+
+
+def test_vla_refused_negotiation_does_not_report_the_previous_interface():
+    card, base = _live_mock_vla()
+    card._stop()
+    assert card._info()["control_interface"] == base
+    result = card._start({"control_interface": dict(base, groups=_twist_groups("head"))})
+    assert result["state"] == "error" and "head" in result["message"]
+    info = card._info()
+    assert info["control_interface"] == {} and info["error"] == result["message"]
+    assert info["state"] == "idle" and card._publisher is None
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_old_inference_cannot_replace_a_restarted_stream_or_its_error(late_failure):
+    card, base = _live_mock_vla()
+    publisher = card._publisher
+    entered, release = threading.Event(), threading.Event()
+    timed_out = []
+
+    def delayed(observation):
+        entered.set()
+        if not release.wait(3):
+            timed_out.append(True)
+        if late_failure:
+            raise ValueError("old inference failed")
+        return [[.25] * 6]
+
+    card._provider.infer = delayed
+    worker = threading.Thread(target=card._tick)
+    worker.start()
+    try:
+        assert entered.wait(3)
+        card._stop()
+        result = card._start({"control_interface": dict(base, frame="head_link")})
+        assert result["state"] == "running"
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive() and not timed_out
+    assert publisher.published == 0 and not card._info()["error"]
+    frame = card.next_command()
+    assert (frame["seq"], frame["resource"], frame["chunk"]["index"]) == (1, "head", 0)
+    assert frame["values"] != [.25] * 6
+    card._stop()
+
+
+def test_vla_stop_while_serializing_does_not_publish_a_retired_frame(monkeypatch):
+    from types import SimpleNamespace
+
+    card, _ = _live_mock_vla()
+    publisher = card._publisher
+    encode = json.dumps
+
+    def stop_then_encode(*args, **kwargs):
+        card._stop()
+        return encode(*args, **kwargs)
+
+    monkeypatch.setattr("plugins.vla.plugin.json", SimpleNamespace(dumps=stop_then_encode))
+    card._tick()
+    assert publisher.published == card._published == 0
+    assert card._info()["state"] == "idle" and not card._info()["error"]
+
+
+def test_vla_changes_config_and_output_format_in_one_snapshot():
+    card = make_card()
+    changed, release = threading.Event(), threading.Event()
+
+    class PausingConfig(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if key == "action_space":
+                changed.set()
+                assert release.wait(3)
+
+    card._cfg = PausingConfig(card._cfg)
+    result = []
+    worker = threading.Thread(target=lambda: result.append(card.dispatch("vla", {
+        "action": "config", "resource": "base", "action_space": "twist",
+    })))
+    worker.start()
+    try:
+        assert changed.wait(3)
+        acquired = card._lock.acquire(blocking=False)
+        if acquired:
+            card._lock.release()
+        assert not acquired, "a reader could see the new resource with the old format"
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive() and result[0]["state"] == "idle"
+    info = card._info()
+    assert (info["resources"], info["format"]) == (["base"], "control/velocity")
+
+
+def test_vla_stop_during_inference_drops_retired_output_and_uses_latest_config():
+    card = make_card()
+    node = _Graph({})
+    node.destroy_node = lambda: None
+    card._open_publisher = lambda mode: setattr(card, "_node", node)
+    descriptor = dict(DESCRIPTOR, mode="twist", frame="head_link", dof=6,
+                      joint_names=list("abcdef"), limits={"lower": [-1.] * 6, "upper": [1.] * 6})
+    assert card._start({"control_interface": descriptor})["state"] == "running"
+    card.dispatch("vla", {"action": "config", "action_space": "twist", "resource": "base"})
+    assert card._info()["format"] == "control/head_velocity"
+    publisher = card._publisher = _CountingPublisher()
+    infer = card._provider.infer
+
+    def interrupted(observation):
+        chunk = infer(observation)
+        card.dispatch("vla", {"action": "stop"})
+        return chunk
+
+    card._provider.infer = interrupted
+    card._tick()
+    assert card._info()["state"] == "idle" and not card._info()["error"]
+    assert publisher.published == card._published == 0
+    assert card._info()["format"] == "control/velocity"
+    assert card._info()["resources"] == ["base"]
+
+
+@pytest.mark.parametrize("resource,frame,omitted", [
+    ("base", "head_link", ...), ("head", "base_link", ...),
+    ("base", "head_link", ""), ("head", "base_link", None),
+])
+def test_vla_missing_group_resource_cannot_hide_frame_conflict(resource, frame, omitted):
+    card = make_card()
+    card._open_publisher = lambda mode: pytest.fail("must refuse before opening publishers")
+    descriptor = dict(DESCRIPTOR, mode="twist", frame=frame, dof=6,
+                      joint_names=list("abcdef"), limits={"lower": [-1.] * 6, "upper": [1.] * 6},
+                      groups=_twist_groups(resource, omitted))
+    result = card.dispatch("vla", {"action": "start", "control_interface": descriptor})
+    assert result["state"] == "error"
+    assert all(s in result["message"] for s in ("groups[0].resource", resource, frame))
+    assert card._provider is card._publisher is None and not card._running
+
+
+@pytest.mark.parametrize("fields,offender", [
+    ({"resource": "", "groups": _twist_groups("base"), "frame": "head_link"}, "head_link"),
+    ({"resource": "Base"}, "Base"),
+    ({"resource": None}, "resource"),
+    ({"groups": _twist_groups("base", "Base")}, "Base"),
+    ({"groups": _twist_groups("head", [])}, "resource"),
+    ({"groups": _twist_groups("arm"), "resource": "head"}, "head"),
+    ({"groups": _twist_groups("arm"), "format": "control/velocity"}, "control/velocity"),
+    ({"resource": "arm", "groups": _twist_groups("base")}, "base"),
+    ({"resource": "base", "frame_id": "base_links"}, "base_links"),
+    ({"groups": [dict(_twist_groups("head")[0], frame="head_links")]}, "head_links"),
+    ({"frame": None}, "frame"),
+])
+def test_vla_unknown_or_conflicting_twist_declarations_refused_at_start(fields, offender):
+    card = make_card()
+    card._open_publisher = lambda mode: pytest.fail("must refuse before opening publishers")
+    descriptor = dict(DESCRIPTOR, mode="twist", dof=6, joint_names=list("abcdef"),
+                      limits={"lower": [-1.] * 6, "upper": [1.] * 6}, **fields)
+    result = card.dispatch("vla", {"action": "start", "control_interface": descriptor})
+    assert result["state"] == "error" and offender in result["message"]
+    assert card._provider is card._publisher is None
+
+
+def test_vla_refuses_conflicting_single_target_twist_before_publishing():
+    card = make_card()
+    card._open_publisher = lambda mode: pytest.fail("must refuse before opening publishers")
+    descriptor = dict(DESCRIPTOR, mode="twist", dof=6, frame="head_link",
+                      limits={"lower": [-1.] * 6, "upper": [1.] * 6},
+                      groups=_twist_groups("base"), format="control/velocity")
+    result = card._start({"control_interface": descriptor})
+    assert result["state"] == "error"
+    assert all(value in result["message"] for value in
+               ("head_link", "groups[0].resource", "base", "control/velocity"))
+
+
 def test_a_model_that_needs_a_camera_refuses_to_start_without_one():
     """The providers have always declared needs_state and n_cameras honestly;
     nothing read them, so picking smolvla without wiring a camera produced a
@@ -1121,7 +1455,7 @@ def test_the_downstream_label_survives_a_sparse_descriptor():
 # `_resources()` runs on every *schema* fetch, a different code path, and there
 # it raised; `tools/list` returns the whole bundle, so agent-core got an RPC
 # error and served the cards it already knew with no ports at all. `stop` did
-# not help — the descriptor is not cleared — so only a container restart did.
+# not help at the time because the descriptor still drove the tool schema.
 #
 # Fixed in three places because each of them alone leaves the failure possible:
 # refuse it at the door, survive it if it gets in, and contain it to one card.

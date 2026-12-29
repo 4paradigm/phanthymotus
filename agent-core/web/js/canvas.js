@@ -133,6 +133,7 @@ let _mcpsPendingRefresh = false;
 // `_projectStateKnown` closes it by separating "stopped" from "not yet known"
 // and refusing edits for both.
 let _projectRunning = false;
+let _projectStarting = false;
 let _projectStateKnown = false;
 
 export function isProjectRunning() { return _projectRunning; }
@@ -153,6 +154,7 @@ export function cardsForTool(mcpId, toolName) {
 
 /** Why editing is refused right now, or '' when it is allowed. */
 function _projectEditLockReason() {
+  if (_projectStarting) return '项目正在启动，请稍候';
   if (!_projectStateKnown) return '正在确认运行状态，请稍候重试';
   if (_projectRunning) return '请停止智能控制后修改';
   return '';
@@ -847,7 +849,11 @@ function _setupControlButtons() {
     const btn = document.getElementById('canvas-project-toggle');
     if (btn?.disabled) return;
     if (btn) btn.disabled = true;
-    _startProject().finally(() => { if (btn) btn.disabled = false; });
+    _projectStarting = true;
+    _startProject().finally(() => {
+      _projectStarting = false;
+      if (btn) btn.disabled = false;
+    });
   });
   _syncProjectBtn();
 
@@ -1747,7 +1753,10 @@ function _setupPortDrag() {
     });
     _connSvg.classList.remove('dragging-active');
 
-    const target = document.elementFromPoint(e.clientX, e.clientY);
+    // A start during the drag would bypass velocity negotiation on drop.
+    const velocity = ['control/velocity', 'control/head_velocity'].includes(_draggingConn.format);
+    const locked = velocity && _refuseEdit();
+    const target = locked ? null : document.elementFromPoint(e.clientX, e.clientY);
 
     if (_draggingConn.type === 'executor') {
       // Executor connection: drop on any card (no format matching)

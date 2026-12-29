@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 // Exercise the actual canvas handlers with a small DOM and controllable network.
-const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 // By function name, as config-topic-refresh.test.mjs does — slicing between
 // comment strings broke on unrelated comment edits.
 function code(name) {
@@ -33,7 +33,7 @@ function fixture({ confirmed = true, editor = true, running = false, known = tru
     _connections: [{ fromCardId: 'card-0', toCardId: 'card-1' }],
     _execConnections: [{ fromCardId: 'card-1', toCardId: 'card-2' }],
     _isEditor: editor, _currentEditor: editor ? 'this-tab' : null,
-    _sessionId: 'this-tab', _projectRunning: running, _projectStateKnown: known,
+    _sessionId: 'this-tab', _projectRunning: running, _projectStateKnown: known, _projectStarting: false,
     _clearing: false, _layoutGen: 0, _saveTimer: null, _saveDeferred: false,
     _pendingLayoutSaves: new Set(), _zoom: 1.2, _tx: 10, _ty: 20, _emptyEl: { style: {} },
     document: { getElementById: id => id === 'canvas-clear' ? clearButton : null },
@@ -219,4 +219,37 @@ test('the clear button is disabled while read-only or running', () => {
   const f = fixture({ editor: false });  // nobody holds the lock: clicking claims it
   f.api._syncEmptyState();
   assert.equal(f.clearButton.disabled, false);
+});
+
+test('a velocity drag cannot hot-start a target if the project starts before pointerup', () => {
+  const start = source.indexOf("document.addEventListener('pointerup', (e) => {\n    if (!_draggingConn)");
+  assert.notEqual(start, -1);
+  const listener = source.slice(start, source.indexOf('\n  });', start) + 6);
+  for (const format of ['control/velocity', 'control/head_velocity']) {
+    for (const state of ['idle', 'starting', 'running', 'unknown']) {
+      const target = { id: 'servo', mcpId: 'device', toolName: 'loco_servo' };
+      const card = { dataset: { cardId: target.id }, querySelector: () => port };
+      const port = { dataset: { format, idx: '0' },
+        closest: sel => sel === '.canvas-card' ? card : port };
+      let up, saves = 0, starts = 0, removed = 0;
+      const ctx = {
+        _projectRunning: state === 'running', _projectStarting: state === 'starting',
+        _projectStateKnown: state !== 'unknown', _clearing: false,
+        _showToast() {}, _logActivity() {}, _cards: [target], _connections: [],
+        _viewport: { querySelectorAll: () => [] }, _connSvg: { classList: { remove() {} } },
+        _draggingConn: { fromCardId: 'navi', fromPortEl: { dataset: { idx: '0' } },
+          format, topic: '/cmd', tempPath: { remove() { removed++; } } },
+        document: { addEventListener: (_, cb) => { up = cb; }, elementFromPoint: () => port },
+        _inputTopicsFor: () => [], _resolveAllTopics() {}, _scheduleRedraw() {},
+        _saveLayout() { saves++; }, _triggerAction() { starts++; },
+      };
+      runInNewContext(['_projectEditLockReason', '_editLockReason', '_refuseEdit'].map(code).join('\n') + '\n' + listener, ctx);
+      up({ clientX: 1, clientY: 1 });
+      assert.equal(ctx._connections.length, state === 'idle' ? 1 : 0);
+      assert.equal(saves, state === 'idle' ? 1 : 0);
+      assert.equal(starts, 0);
+      assert.equal(removed, 1);
+      assert.equal(ctx._draggingConn, null);
+    }
+  }
 });

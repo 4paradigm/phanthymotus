@@ -692,9 +692,8 @@ def test_tracker_converts_camera_bearing_to_body_frame_when_head_yawed():
 def test_lidar_freshness_contract_prevents_loco_600ms_drop():
     """Fresh verified 360-deg LiDAR must keep obs_stamp_ms fresh across a
     transient 700 ms VOP/depth hiccup so loco_servo does not hard-brake."""
-    from plugins.navi.plugin import NaviPlugin
-
-    plugin = NaviPlugin.__new__(NaviPlugin)
+    # _command_message needs the primary target initialized by NaviPlugin.__init__.
+    plugin = _card()
     plugin._config = P.Config()
     plugin._state = P.State(target="person", mode="navigate")
     plugin._seq = 0
@@ -711,6 +710,7 @@ def test_lidar_freshness_contract_prevents_loco_600ms_drop():
     depth = {"lidar_verified_mount": True, "received_ms": now_ms - 700}
     dec = P.Decision([0.25, 0.0, 0.0, 0.0, 0.0, 0.1], P.APPROACHING, "跟随")
     msg = plugin._message_for(dec, depth, now)
+    assert (msg["format"], msg["resource"]) == ("control/velocity", "base")
     assert now_ms - msg["obs_stamp_ms"] <= 150  # uses fresh LiDAR timestamp, not 700 ms stale VOP
 
 
