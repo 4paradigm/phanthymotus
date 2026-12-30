@@ -624,7 +624,8 @@ class FeishuAdapter(ChannelAdapter):
             for item in data.get('items') or []:
                 if (item.get('message_id') == mid and item.get('chat_id') == raw['chat_id']
                         and (item.get('sender') or {}).get('id') == raw['sender_id']
-                        and item.get('msg_type') == 'text' and not item.get('deleted') and not item.get('updated')):
+                        and item.get('msg_type') == raw['message_type']
+                        and not item.get('deleted') and not item.get('updated')):
                     return [{'key': m.get('key', ''), 'open_id': m['id'], 'is_self': m['id'] == self._bot_open_id}
                             for m in item.get('mentions') or [] if m.get('id_type') == 'open_id' and m.get('id')]
         except Exception as exc:
@@ -656,13 +657,17 @@ class FeishuAdapter(ChannelAdapter):
                 {**m, 'is_self': bool(self._bot_open_id) and m.get('open_id') == self._bot_open_id}
                 for m in raw.get('mentions', [])
             ]
-            group_text = group and not is_bot and raw['message_type'] == 'text'
+            # 飞书也会用 post 承载纯文字和 @，同样需要核验并等待补图。
+            post = [el for row in message_content(raw).get('content', []) or [] if isinstance(row, list)
+                    for el in row if isinstance(el, dict)] if raw['message_type'] == 'post' else []
+            group_text = group and not is_bot and (raw['message_type'] == 'text' or (
+                raw['message_type'] == 'post' and not any(el.get('tag') in ('img', 'media') for el in post)))
             mentioned = any(m['is_self'] for m in mentions)
             if group and not mentioned:
                 if not is_bot and not mentions and raw['message_type'] in ('image', 'post'):
                     self._images.receive(raw)
-                    return
-                incomplete = any(not m.get('open_id') for m in mentions) or (not mentions and '@_user_' in raw['content'])
+                incomplete = any(not m.get('open_id') for m in mentions) or (not mentions and (
+                    '@_user_' in raw['content'] or any(el.get('tag') == 'at' for el in post)))
                 if not group_text or not incomplete:
                     return
             # 群文字在核验 @ 后去重，附件仍在下载前去重。

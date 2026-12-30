@@ -76,6 +76,40 @@ async def test_text_only(bot, text):
     bot._request.assert_not_awaited()
 
 
+@pytest.mark.parametrize('kind,mentions', [
+    ('text', [{'open_id': 'bot'}]), ('post', [{'open_id': 'bot'}]),
+    ('post', [{'open_id': ''}]), ('post', []),
+])
+@pytest.mark.parametrize('text', ['报告状态', '看我接下来发的图', ''])
+async def test_group_command_formats(bot, kind, mentions, text):
+    content = {'text': '@_user_1 ' + text} if kind == 'text' else {
+        'title': '', 'content': [[{'tag': 'at', 'user_id': 'bot'}, {'tag': 'text', 'text': text}]]}
+    bot._request.side_effect = lambda method, path, **kw: (
+        PHOTO if '/resources/' in path else {'items': [MENTION | {'msg_type': kind}]})
+    task = asyncio.create_task(bot._process_event(event(
+        'ask', text, ms=0, message_type=kind, content=json.dumps(content), mentions=mentions)))
+    try:
+        if text != '报告状态':
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), 0.02)
+            inspection.publish_to_topic.assert_not_awaited()
+            assert len(bot._images._waits) == 1
+            req, = bot._images._waits
+            assert req.verified and req.direction == 'after' and req.timeout == 30
+            await bot._process_event(event('new'))
+        await asyncio.wait_for(task, 1)
+        inspection.publish_to_topic.assert_awaited_once()
+        payload = json.loads(inspection.publish_to_topic.await_args.args[1])
+        if text != '报告状态':
+            assert [m['message_id'] for m in payload['message_context']['messages']] == ['new']
+        else:
+            assert 'message_context' not in payload
+        assert not bot._images._waits
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize('text,after,expected,error', [
     ('@_user_1 ', ['bob'], ['new1'], ''), ('比较接下来群里的所有图片', ['bob', 'carol'], ['new1', 'new2'], ''),
     ('比较我接下来发的两张图片', ['bob', 'alice', 'alice'], ['new2', 'new3'], ''),
@@ -223,18 +257,35 @@ async def test_no_image_io(bot, role, vision, fields):
     bot._request.assert_not_awaited()
 
 
+@pytest.mark.parametrize('kind', ['text', 'post'])
 @pytest.mark.parametrize('invalid', [{'deleted': True}, {'updated': True}, {'chat_id': 'other'}, {'sender': {'id': 'other'}},
-                                    {'mentions': [{'id_type': 'open_id', 'id': 'other'}]}])
-async def test_verify_before_dedup(bot, invalid):
-    command = event('ask', '@_user_1 报告状态')
+                                    {'mentions': [{'id_type': 'open_id', 'id': 'other'}]}, {'msg_type': 'image'}])
+async def test_verify_before_dedup(bot, kind, invalid):
+    command = event('ask', '@_user_1 报告状态', message_type=kind)
+    if kind == 'post':
+        command['content'] = json.dumps({'content': [[{'tag': 'text', 'text': '报告状态'}]]})
     await bot._process_event(command | {'mentions': [{'open_id': 'other'}]})
     bot._request.assert_not_awaited()
-    bot._request.return_value = {'items': [MENTION | invalid]}
+    bot._request.return_value = {'items': [MENTION | {'msg_type': kind} | invalid]}
     await bot._process_event(command | {'mentions': [{'open_id': ''}]})
     inspection.publish_to_topic.assert_not_awaited()
     await bot._process_event(command)
     await bot._process_event(command)
     inspection.publish_to_topic.assert_awaited_once()
+
+
+@pytest.mark.parametrize('elements,verified', [
+    ([{'tag': 'text', 'text': '报告状态'}], None),
+    ([{'tag': 'text', 'text': '@机器人 报告状态'}], None),
+    ([{'tag': 'at', 'user_id': 'bot'}, {'tag': 'text', 'text': '报告状态'}], 'other'),
+])
+async def test_post_mention_requires_verified_identity(bot, elements, verified):
+    bot._request.return_value = {'items': [MENTION | {
+        'msg_type': 'post', 'mentions': [{'id_type': 'open_id', 'id': verified}]}]}
+    await bot._process_event(event('ask', '报告状态', message_type='post', mentions=[],
+                                   content=json.dumps({'content': [elements]})))
+    assert bot._request.await_count == int(verified is not None)
+    inspection.publish_to_topic.assert_not_awaited()
 
 
 async def test_transient_mention_lookup(bot):
