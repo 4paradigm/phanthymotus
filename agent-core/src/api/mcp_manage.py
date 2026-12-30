@@ -1132,7 +1132,9 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
         }}
 
     # ── Safe LLM order actions ───────────────────────────────────────────────
-    turn_id = current_turn_id_var.get() or f'turn_{int(time.time() * 1000)}'
+    # Fail-closed turn_id: NEVER fabricate a per-call timestamp ID when turn context is absent,
+    # otherwise same-turn self-confirm checks would silently disable themselves outside LLM turns.
+    turn_id = current_turn_id_var.get() or ''
     origin_channel = current_origin_channel_var.get() or 'voice'
 
     try:
@@ -1183,7 +1185,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
                 max_queued_paid_orders=card_cfg['max_queued_paid_orders'],
                 quote_action=payable_spec.get('quote_action', 'quote'),
                 currency=payable_spec.get('currency', 'CNY'),
-                actor=f'llm_turn:{turn_id}',
+                actor=f'llm_turn:{turn_id or "direct"}',
             )
             return {'code': 200, 'data': {'result': res}}
 
@@ -1624,15 +1626,21 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             tool_obj = next((t for t in tools_list if isinstance(t, dict) and t.get('name') == req.tool), None)
             if tool_obj:
                 input_schema = tool_obj.get('inputSchema')
-            # Core Payment Gate on manual/HTTP card calls: strip spoofed internal keys
-            # and block direct paid actions unconditionally when payment is enforced.
+            # Core Payment Gate on manual/HTTP card calls: read live registry payable spec
+            # first (so absent/stale persisted inputSchema can never fail open), strip spoofed
+            # internal keys, and block direct paid actions unconditionally when enforced.
+            import mcp_client as _mc
             from commerce.gate import (
+                get_payable_spec_for_tool,
                 is_action_payment_blocked,
                 parse_payable_spec,
                 strip_internal_commerce_args,
             )
             strip_internal_commerce_args(final_args)
-            _payable_spec = parse_payable_spec(input_schema)
+            _payable_spec = (
+                get_payable_spec_for_tool(mcp_id, req.tool, registry=_mc.registry)
+                or parse_payable_spec(input_schema)
+            )
             _blocked, _block_msg = await asyncio.to_thread(
                 is_action_payment_blocked,
                 mcp_id, req.tool, final_args.get('action'), _payable_spec,

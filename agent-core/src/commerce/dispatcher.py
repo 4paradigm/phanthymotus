@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import time
 import uuid
 from typing import Any, Awaitable, Callable
 
@@ -36,6 +37,8 @@ class FulfillmentDispatcher:
         self._driver_caller = driver_caller
         self._device_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_tasks: set[asyncio.Task] = set()
+        self._pending_order_ids: set[str] = set()
+        self._busy_retry_not_before: dict[str, float] = {}
 
     def bind(
         self,
@@ -71,10 +74,21 @@ class FulfillmentDispatcher:
         import mcp_client
         return await mcp_client.call_tool_direct(mcp_id, tool_name, args, timeout_s=30.0)
 
-    def schedule_dispatch(self, order_id: str) -> asyncio.Task:
+    def schedule_dispatch(self, order_id: str) -> asyncio.Task | None:
+        if order_id in self._pending_order_ids:
+            return None
+        not_before = self._busy_retry_not_before.get(order_id, 0.0)
+        if not_before and time.time() < not_before:
+            return None
+        self._pending_order_ids.add(order_id)
         task = asyncio.create_task(self.dispatch_order(order_id), name=f'commerce-dispatch:{order_id}')
         self._active_tasks.add(task)
-        task.add_done_callback(self._active_tasks.discard)
+
+        def _done(t: asyncio.Task) -> None:
+            self._active_tasks.discard(t)
+            self._pending_order_ids.discard(order_id)
+
+        task.add_done_callback(_done)
         return task
 
     async def dispatch_order(self, order_id: str) -> dict[str, Any]:
@@ -171,6 +185,8 @@ class FulfillmentDispatcher:
                 if err_code == 'PRE_DISPATCH_BUSY':
                     attempts = int(dispatching.get('reconcile_attempts') or 0) + 1
                     if attempts <= 10:
+                        backoff_s = min(15.0, 2.0 * attempts)
+                        self._busy_retry_not_before[dispatching['id']] = time.time() + backoff_s
                         requeued = await asyncio.to_thread(
                             self._store.transition_order,
                             dispatching['id'],
@@ -180,9 +196,10 @@ class FulfillmentDispatcher:
                             updates={'reconcile_attempts': attempts},
                             actor='dispatcher',
                             event_type='DISPATCH_REQUEUED_BUSY',
-                            detail={'attempts': attempts, 'error': err_text[:200]},
+                            detail={'attempts': attempts, 'backoff_s': backoff_s, 'error': err_text[:200]},
                         )
                         return {'ok': True, 'requeued': True, 'attempts': attempts, 'order': requeued or dispatching}
+                    self._busy_retry_not_before.pop(dispatching['id'], None)
                     rf = await self._refunds.auto_refund(
                         dispatching['id'],
                         reason_code='PRE_DISPATCH_UNAVAILABLE',
@@ -292,11 +309,15 @@ class FulfillmentDispatcher:
             return {'ok': True, 'status': 'FULFILLED', 'order': fulfilled}
 
         if failed_keys:
+            from commerce.gate import get_payable_spec_for_tool
+            spec = get_payable_spec_for_tool(fresh['mcp_id'], fresh['tool_name']) or {}
+            fs_action = str(spec.get('fulfill_status_action') or 'fulfill_status')
             rf = await self._refunds.auto_refund(
                 fresh['id'],
                 reason_code='DRIVER_CONFIRMED_ITEM_FAIL',
                 reason_detail=f'Failed items: {", ".join(failed_keys)}',
                 item_keys=failed_keys,
+                fulfill_status_action=fs_action,
             )
             await self._notify_external_oms(fresh, 'PARTIAL_FAILED' if succeeded_keys else 'FAILED', item_outcomes)
             await self.kick_next_queued(fresh['mcp_id'], fresh['tool_name'])

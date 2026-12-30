@@ -207,6 +207,47 @@ def is_action_payment_blocked(
     return False, ''
 
 
+def get_payable_spec_for_tool(
+    mcp_id: str,
+    tool_name: str,
+    *,
+    registry: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the authoritative normalized `x-payable` spec for (mcp_id, tool_name).
+
+    Reads live `mcp_client.registry` first so freshly connected/updated tools cannot
+    diverge from persisted `config.main['services']['mcp']`, falling back to persisted
+    tool schemas only when the device is not yet in the live registry.
+    """
+    if registry is None:
+        try:
+            import mcp_client
+            registry = mcp_client.registry
+        except ImportError:
+            registry = {}
+    info = (registry or {}).get(mcp_id) or {}
+    full = f'mcp__{mcp_id}__{tool_name}'
+    meta = (info.get('tool_meta') or {}).get(full)
+    if isinstance(meta, dict) and meta.get('payable'):
+        return dict(meta['payable'])
+    for m in (info.get('tool_meta') or {}).values():
+        if isinstance(m, dict) and m.get('payable') and m.get('tool_name') == tool_name:
+            return dict(m['payable'])
+    raw_schema = (info.get('input_schemas') or {}).get(full)
+    parsed = parse_payable_spec(raw_schema)
+    if parsed:
+        return parsed
+    for m in config.main.get('services', {}).get('mcp', []) or []:
+        if m.get('id') != mcp_id:
+            continue
+        for td in m.get('tools') or []:
+            if isinstance(td, dict) and td.get('name') == tool_name:
+                parsed = parse_payable_spec(td.get('inputSchema'))
+                if parsed:
+                    return parsed
+    return None
+
+
 def find_payable_target_for_cashier(
     cashier_card_id: str,
     target_tool: str,
@@ -228,25 +269,7 @@ def find_payable_target_for_cashier(
         tool_name = t['tool_name']
         full = f'mcp__{mcp_id}__{tool_name}'
         if clean in (tool_name, full):
-            info = registry.get(mcp_id) or {}
-            # Find payable spec from tool_meta or input_schemas
-            payable = None
-            for meta in (info.get('tool_meta') or {}).values():
-                if isinstance(meta, dict) and meta.get('payable') and meta.get('tool_name', tool_name) == tool_name:
-                    payable = meta['payable']
-                    break
-            if payable is None:
-                raw_schema = (info.get('input_schemas') or {}).get(full)
-                payable = parse_payable_spec(raw_schema)
-            if payable is None:
-                # Look up persisted MCP tool list
-                for m in config.main.get('services', {}).get('mcp', []) or []:
-                    if m.get('id') != mcp_id:
-                        continue
-                    for td in m.get('tools') or []:
-                        if isinstance(td, dict) and td.get('name') == tool_name:
-                            payable = parse_payable_spec(td.get('inputSchema'))
-                            break
+            payable = get_payable_spec_for_tool(mcp_id, tool_name, registry=registry)
             if payable:
                 return mcp_id, tool_name, payable
     return None

@@ -39,6 +39,7 @@ class OrderReconciler:
         self._driver_caller = driver_caller
         self._interval_s = max(0.5, float(interval_s))
         self._last_fulfill_poll: dict[str, float] = {}
+        self._last_policy_refresh: float = 0.0
 
     async def _call_driver(self, mcp_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self._driver_caller is not None:
@@ -71,11 +72,14 @@ class OrderReconciler:
             return {'ok': True, 'skipped': f'status={status}'}
 
         provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
+        from commerce.gate import get_payable_spec_for_tool
+        spec = get_payable_spec_for_tool(order['mcp_id'], order['tool_name']) or {}
+        fulfill_status_action = str(spec.get('fulfill_status_action') or 'fulfill_status')
         try:
             res = await self._call_driver(
                 order['mcp_id'],
                 order['tool_name'],
-                {'action': 'fulfill_status', 'order_id': order['id']},
+                {'action': fulfill_status_action, 'order_id': order['id']},
             )
         except Exception as exc:
             return await self._bump_reconcile_attempt(order, f'fulfill_status RPC error: {exc}', provider)
@@ -197,6 +201,23 @@ class OrderReconciler:
     async def tick(self) -> None:
         """One reconciliation sweep (testable directly without sleeping)."""
         now = time.time()
+        # Periodically refresh in-memory price_policy cache off the event loop so cross-process
+        # DB updates propagate without blocking prompt presentation.
+        if (now - self._last_policy_refresh) >= 10.0:
+            self._last_policy_refresh = now
+            await asyncio.to_thread(self._store.warm_policy_cache)
+
+        # Poll all PENDING refunds across all orders (including duplicate-payment refunds attached
+        # to already-FULFILLED orders which are excluded from list_active_orders).
+        pending_refunds = await asyncio.to_thread(self._store.list_pending_refunds, 50)
+        polled_refund_nos: set[str] = set()
+        for rf in pending_refunds:
+            try:
+                polled_refund_nos.add(rf['out_refund_no'])
+                await self._refunds.poll_pending_refund(rf['order_id'], rf['out_refund_no'])
+            except Exception as exc:
+                print(f'[commerce/reconciler] error polling pending refund {rf.get("out_refund_no")}: {exc}')
+
         active = await asyncio.to_thread(self._store.list_active_orders, 50)
         for order in active:
             status = order['status']
@@ -235,10 +256,10 @@ class OrderReconciler:
                     )
                     continue
 
-                # 4. Settle PENDING async refunds (WeChat v3 PROCESSING / Alipay async)
+                # 4. Settle PENDING async refunds (skip ones already polled above in this sweep)
                 if status in ('REFUNDING', 'PARTIAL_REFUNDING'):
                     for rf in (order.get('refunds') or []):
-                        if rf.get('status') == 'PENDING':
+                        if rf.get('status') == 'PENDING' and rf['out_refund_no'] not in polled_refund_nos:
                             await self._refunds.poll_pending_refund(order['id'], rf['out_refund_no'])
                     continue
 

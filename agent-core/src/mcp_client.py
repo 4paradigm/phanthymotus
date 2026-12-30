@@ -1077,6 +1077,21 @@ async def call_tool(full_name: str, args: dict) -> str:
     if info.get('transport') == 'internal':
         return await _dispatch_internal(mcp_id, tool_name, args)
 
+    meta = info.get('tool_meta', {}).get(full_name, {})
+
+    # ── Core Payment Gate: 禁止模型绕过收银台直调 x-payable 收费动作（含 peer 远端工具）──
+    # Must execute BEFORE transport dispatch (including peer/mcp_bridge) so spoofed
+    # `_payment_grant` args can never pass through to local OR remote payable drivers.
+    from commerce.gate import is_action_payment_blocked, strip_internal_commerce_args
+    strip_internal_commerce_args(args)
+    _blocked, _block_msg = await asyncio.to_thread(
+        is_action_payment_blocked,
+        mcp_id, tool_name, args.get('action'), meta.get('payable'),
+    )
+    if _blocked:
+        print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")})')
+        return ToolCallError(_block_msg)
+
     # A paired peer's tools, reached over its signed link instead of local HTTP.
     # Routed here so a remote tool travels the same path as any other: same
     # schema plumbing, same history, same ACP handling. See peer/mcp_bridge.py.
@@ -1086,7 +1101,6 @@ async def call_tool(full_name: str, args: dict) -> str:
 
     url     = info['url']
     # Actuator/processor tools (e.g. load_map, navigate) may need longer than 30s
-    meta = info.get('tool_meta', {}).get(full_name, {})
     tool_type = meta.get('type', '')
     if tool_type in ('actuator', 'processor'):
         timeout = aiohttp.ClientTimeout(total=60)
@@ -1098,20 +1112,6 @@ async def call_tool(full_name: str, args: dict) -> str:
     trace_id = args.pop('_trace_id', None)
     if trace_id:
         args['_trace_id'] = trace_id  # _trace_id 保留给 driver（driver 需要）
-
-    # ── Core Payment Gate: 禁止模型绕过收银台直调 x-payable 收费动作 ──────────
-    # Strip any spoofed internal commerce keys (`_payment_grant`, etc.) unconditionally:
-    # LLM/external calls can NEVER lift the Core gate; only FulfillmentDispatcher via
-    # `call_tool_direct()` is allowed to attach Core-minted grants.
-    from commerce.gate import is_action_payment_blocked, strip_internal_commerce_args
-    strip_internal_commerce_args(args)
-    _blocked, _block_msg = await asyncio.to_thread(
-        is_action_payment_blocked,
-        mcp_id, tool_name, args.get('action'), meta.get('payable'),
-    )
-    if _blocked:
-        print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")})')
-        return ToolCallError(_block_msg)
 
     # ── 文件参数：本地路径 → 目标服务内的路径 ──────────────────────────────
     # Runs before validation, because the value the LLM supplied is a path in

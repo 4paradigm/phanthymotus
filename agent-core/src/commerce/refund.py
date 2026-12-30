@@ -412,8 +412,40 @@ class RefundEngine:
         provider = await asyncio.to_thread(self._providers.get_provider, rf['provider_id'])
 
         if gw_res.status == 'SUCCEEDED':
+            if rf['reason_code'] == 'DUPLICATE_PAYMENT':
+                settled_rf = await asyncio.to_thread(
+                    self._store.finalize_refund,
+                    out_refund_no,
+                    status='SUCCEEDED',
+                    provider_refund_id=gw_res.provider_refund_id,
+                    detail=gw_res.detail,
+                    actor='reconciler',
+                )
+                await asyncio.to_thread(
+                    self._store.append_audit,
+                    order_id,
+                    'DUPLICATE_PAYMENT_REFUNDED',
+                    actor='reconciler',
+                    detail={'out_trade_no': rf['out_trade_no'], 'out_refund_no': out_refund_no},
+                )
+                return {'ok': True, 'duplicate_payment': True, 'status': 'SUCCEEDED', 'refund': settled_rf}
             return await self._settle_refund_succeeded(order_id, out_refund_no, gw_res, provider, actor='reconciler')
         if gw_res.status == 'FAILED':
+            if rf['reason_code'] == 'DUPLICATE_PAYMENT':
+                settled_rf = await asyncio.to_thread(
+                    self._store.finalize_refund,
+                    out_refund_no,
+                    status='NEEDS_MANUAL',
+                    provider_refund_id=gw_res.provider_refund_id,
+                    detail=gw_res.detail or 'FAILED',
+                    actor='reconciler',
+                )
+                await publish_payment_alert(
+                    'critical',
+                    f'订单 {order_id} 重复支付 {rf["out_trade_no"]} 异步退款失败，请人工处理：{gw_res.detail or "FAILED"}',
+                    {'order_id': order_id, 'out_trade_no': rf['out_trade_no'], 'out_refund_no': out_refund_no},
+                )
+                return {'ok': False, 'duplicate_payment': True, 'escalated_manual': True, 'refund': settled_rf}
             return await self._escalate_manual(
                 order,
                 f'退款通道查询返回失败：{gw_res.detail or "FAILED"}',
@@ -614,12 +646,11 @@ class RefundEngine:
         paid_fen: int,
         reason_detail: str = 'Duplicate or late second payment on an order already past AWAITING_PAYMENT',
     ) -> dict[str, Any]:
-        """Auto-refund a second/duplicate paid attempt WITHOUT disturbing the primary order's status.
+        """Auto-refund a second/duplicate paid attempt via the `refunds` ledger without mutating the primary order.
 
-        Triggered when a distinct `out_trade_no` settles `PAID` on an order that has already moved
-        past `AWAITING_PAYMENT` (e.g. `DISPATCHING`, `FULFILLING`, `FULFILLED`, `REFUNDING`,
-        `NEEDS_RECONCILIATION`, `MANUAL_REVIEW`). Always emits an audit row + operator alert and
-        refunds that specific `out_trade_no` with a deterministic `out_refund_no`.
+        Records a real `refunds` row (`reason_code='DUPLICATE_PAYMENT'`, `trigger_source='AUTO'`)
+        so per-provider risk limits (`auto_refund_stats`) count these payouts AND `OrderReconciler`
+        automatically polls & settles `PENDING` duplicate refunds even on `FULFILLED` orders.
         """
         async with self._lock_for(order_id):
             order = await asyncio.to_thread(self._store.get_order, order_id)
@@ -642,9 +673,84 @@ class RefundEngine:
             await publish_payment_alert(
                 'warning',
                 f'订单 {order.get("display_code", order_id[-4:])}（当前状态 {order["status"]}）收到重复/延迟支付 '
-                f'¥{int(paid_fen) / 100:.2f}（{out_trade_no}），已自动发起原路退款',
+                f'¥{int(paid_fen) / 100:.2f}（{out_trade_no}），进入自动退款处理',
                 {'order_id': order_id, 'out_trade_no': out_trade_no, 'out_refund_no': out_refund_no, 'paid_fen': int(paid_fen)},
             )
+
+            # Enforce Layer 5 per-provider risk limits before executing duplicate auto-refund
+            provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
+            limits = {**DEFAULT_RISK_LIMITS, **((provider or {}).get('risk_limits') or {})}
+            risk_block: str | None = None
+            trip_breaker = False
+            if not limits.get('auto_refund_enabled', True):
+                risk_block = '支付通道已关闭自动退款开关'
+            elif int(paid_fen) > int(limits['max_single_auto_refund_fen']):
+                risk_block = (
+                    f'重复支付退款 ¥{int(paid_fen) / 100:.2f} 超过单笔自动退款上限 '
+                    f'¥{int(limits["max_single_auto_refund_fen"]) / 100:.2f}'
+                )
+                trip_breaker = True
+            else:
+                stats = await asyncio.to_thread(
+                    self._store.auto_refund_stats, order['provider_id'], int(limits['window_seconds']),
+                )
+                if stats['window_count'] >= int(limits['max_window_auto_refunds']):
+                    risk_block = (
+                        f'滑动窗口自动退款已达上限 ({stats["window_count"]}/{limits["max_window_auto_refunds"]} 笔)'
+                    )
+                    trip_breaker = True
+                elif stats['daily_fen'] + int(paid_fen) > int(limits['max_daily_auto_refund_fen']):
+                    risk_block = (
+                        f'24 小时自动退款总额将超上限 ¥{int(limits["max_daily_auto_refund_fen"]) / 100:.2f}'
+                    )
+                    trip_breaker = True
+
+            # Reserve row in `refunds` ledger (idempotent on out_refund_no, tracked by risk stats & reconciler)
+            try:
+                created_new, rf_record = await asyncio.to_thread(
+                    self._store.reserve_refund,
+                    out_refund_no=out_refund_no,
+                    order_id=order_id,
+                    out_trade_no=out_trade_no,
+                    provider_id=order['provider_id'],
+                    trigger_source='AUTO',
+                    reason_code='DUPLICATE_PAYMENT',
+                    reason_detail=reason_detail,
+                    item_keys=[],
+                    refund_fen=int(paid_fen),
+                    is_duplicate_attempt=True,
+                )
+            except (ValueError, PermissionError) as exc:
+                raise RefundError(str(exc), code='refund_rejected') from exc
+
+            if not created_new:
+                if rf_record['status'] == 'SUCCEEDED':
+                    return {'ok': True, 'duplicate_payment': True, 'idempotent_replay': True, 'status': 'SUCCEEDED', 'refund': rf_record}
+                if rf_record['status'] == 'PENDING':
+                    return await self._poll_pending_refund_locked(order_id, out_refund_no)
+
+            if risk_block is not None:
+                settled_rf = await asyncio.to_thread(
+                    self._store.finalize_refund,
+                    out_refund_no,
+                    status='NEEDS_MANUAL',
+                    detail=risk_block,
+                    actor='refund_engine',
+                )
+                if trip_breaker:
+                    await asyncio.to_thread(
+                        self._store.set_circuit_breaker,
+                        order['mcp_id'], order['tool_name'], paused=True, reason=risk_block,
+                    )
+                await publish_payment_alert(
+                    'critical',
+                    f'订单 {order_id} 重复支付 {out_trade_no} 触发风控拦截，请人工原路退款 ¥{int(paid_fen) / 100:.2f}：{risk_block}',
+                    {'order_id': order_id, 'out_trade_no': out_trade_no, 'out_refund_no': out_refund_no},
+                )
+                return {
+                    'ok': False, 'duplicate_payment': True, 'escalated_manual': True,
+                    'out_refund_no': out_refund_no, 'reason': risk_block, 'refund': settled_rf,
+                }
 
             try:
                 adapter = await asyncio.to_thread(
@@ -655,10 +761,17 @@ class RefundEngine:
                     out_refund_no=out_refund_no,
                     refund_fen=int(paid_fen),
                     total_fen=int(paid_fen),
-                    reason=f'LATE_PAYMENT_AFTER_CLOSE: {reason_detail}'[:120],
+                    reason=f'DUPLICATE_PAYMENT: {reason_detail}'[:120],
                     metadata={'order_id': order_id, 'duplicate_out_trade_no': out_trade_no},
                 )
             except Exception as exc:
+                settled_rf = await asyncio.to_thread(
+                    self._store.finalize_refund,
+                    out_refund_no,
+                    status='NEEDS_MANUAL',
+                    detail=str(exc),
+                    actor='refund_engine',
+                )
                 await asyncio.to_thread(
                     self._store.append_audit,
                     order_id,
@@ -668,15 +781,37 @@ class RefundEngine:
                 )
                 await publish_payment_alert(
                     'critical',
-                    f'订单 {order_id} 重复支付 {out_trade_no} 自动退款异常，请人工核查并原路退回 ¥{int(paid_fen) / 100:.2f}：{exc}',
+                    f'订单 {order_id} 重复支付 {out_trade_no} 自动退款异常，请人工原路退回 ¥{int(paid_fen) / 100:.2f}：{exc}',
                     {'order_id': order_id, 'out_trade_no': out_trade_no, 'out_refund_no': out_refund_no},
                 )
-                return {'ok': False, 'duplicate_payment': True, 'out_refund_no': out_refund_no, 'error': str(exc)}
+                return {'ok': False, 'duplicate_payment': True, 'out_refund_no': out_refund_no, 'error': str(exc), 'refund': settled_rf}
 
-            attempt_status = 'REFUNDED' if gw_res.status == 'SUCCEEDED' else (
-                'REFUND_PENDING' if gw_res.status == 'PENDING' else 'REFUND_FAILED'
+            if gw_res.status == 'PENDING':
+                await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='REFUND_PENDING')
+                await asyncio.to_thread(
+                    self._store.append_audit,
+                    order_id,
+                    'DUPLICATE_PAYMENT_REFUND_SUBMITTED',
+                    actor='refund_engine',
+                    detail={'out_trade_no': out_trade_no, 'out_refund_no': out_refund_no, 'gateway_status': 'PENDING'},
+                )
+                return {
+                    'ok': True, 'pending': True, 'duplicate_payment': True,
+                    'out_trade_no': out_trade_no, 'out_refund_no': out_refund_no,
+                    'status': 'PENDING', 'refund': rf_record,
+                }
+
+            final_rf_status = 'SUCCEEDED' if gw_res.status == 'SUCCEEDED' else (
+                'REPORTED' if gw_res.status == 'REPORTED' else 'NEEDS_MANUAL'
             )
-            await asyncio.to_thread(self._store.update_attempt, out_trade_no, status=attempt_status)
+            settled_rf = await asyncio.to_thread(
+                self._store.finalize_refund,
+                out_refund_no,
+                status=final_rf_status,
+                provider_refund_id=gw_res.provider_refund_id,
+                detail=gw_res.detail,
+                actor='refund_engine',
+            )
             await asyncio.to_thread(
                 self._store.append_audit,
                 order_id,
@@ -690,7 +825,7 @@ class RefundEngine:
                     'detail': gw_res.detail,
                 },
             )
-            if gw_res.status == 'FAILED':
+            if final_rf_status == 'NEEDS_MANUAL':
                 await publish_payment_alert(
                     'critical',
                     f'订单 {order_id} 重复支付 {out_trade_no} 自动退款被网关拒绝，请人工处理：{gw_res.detail}',
@@ -703,6 +838,7 @@ class RefundEngine:
                 'out_refund_no': out_refund_no,
                 'status': gw_res.status,
                 'provider_refund_id': gw_res.provider_refund_id,
+                'refund': settled_rf,
             }
 
 

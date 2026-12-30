@@ -260,7 +260,6 @@ class CommerceStore:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._policy_cache: dict[tuple[str, str], dict[str, Any]] = {}
-        self._policy_cache_warm = False
 
     @property
     def db_path(self) -> pathlib.Path:
@@ -598,11 +597,10 @@ class CommerceStore:
         }
 
     def warm_policy_cache(self) -> None:
-        """Preload all persisted price policies into memory (call off event loop at startup)."""
+        """Preload/refresh all persisted price policies into memory (call off event loop)."""
         with self._lock:
             rows = self._connect().execute('SELECT * FROM price_policies').fetchall()
             self._policy_cache = {(r['mcp_id'], r['tool_name']): dict(r) for r in rows}
-            self._policy_cache_warm = True
 
     def get_price_policy_cached(self, mcp_id: str, tool_name: str) -> dict[str, Any]:
         """Zero-SQLite in-memory lookup safe for synchronous prompt/schema presentation on event loop."""
@@ -1107,6 +1105,20 @@ class CommerceStore:
             d['item_keys'] = json.loads(d['item_keys_json'] or '[]')
             return d
 
+    def list_pending_refunds(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List all PENDING refunds across all orders (including duplicate-payment refunds on FULFILLED orders)."""
+        with self._lock:
+            rows = self._connect().execute(
+                "SELECT * FROM refunds WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d['item_keys'] = json.loads(d['item_keys_json'] or '[]')
+                out.append(d)
+            return out
+
     def reserve_refund(
         self,
         *,
@@ -1120,11 +1132,17 @@ class CommerceStore:
         item_keys: list[str],
         refund_fen: int,
         operator_note: str = '',
+        is_duplicate_attempt: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically insert refund record + mark items REFUNDING, enforcing paid_fen bound.
 
         Returns `(created_new, refund_record)`. If `out_refund_no` already exists,
         returns `(False, existing_record)` for idempotency.
+
+        When `is_duplicate_attempt=True` (refunding a second distinct `out_trade_no` that arrived
+        after the primary order already left AWAITING_PAYMENT), the ledger records the payout in
+        `refunds` (so risk limits & reconciler polling track it) without charging it against the
+        primary order's `paid_fen` or mutating `order_items`.
         """
         now = time.time()
         with self._lock:
@@ -1145,28 +1163,40 @@ class CommerceStore:
                 ).fetchone()
                 if ord_row is None:
                     raise ValueError(f'Order not found: {order_id}')
-                if trigger_source == 'AUTO' and ord_row['status'] == 'FULFILLED':
-                    raise PermissionError('FULFILLED orders are permanently locked against automatic refund')
 
-                # Sum in-flight PENDING refunds too so concurrent refunds cannot over-refund.
-                in_flight = conn.execute(
-                    "SELECT COALESCE(SUM(refund_fen), 0) FROM refunds WHERE order_id = ? AND status = 'PENDING'",
-                    (order_id,),
-                ).fetchone()[0]
-                if int(ord_row['refunded_fen']) + int(in_flight) + int(refund_fen) > int(ord_row['paid_fen']):
-                    raise ValueError(
-                        f'Refund amount {refund_fen} exceeds remaining refundable balance '
-                        f'(paid={ord_row["paid_fen"]}, refunded={ord_row["refunded_fen"]}, pending={in_flight})'
-                    )
+                if is_duplicate_attempt:
+                    if item_keys:
+                        raise ValueError('Duplicate-attempt refund must not target primary order items')
+                    att_row = conn.execute(
+                        'SELECT amount_fen FROM payment_attempts WHERE order_id = ? AND out_trade_no = ?',
+                        (order_id, out_trade_no),
+                    ).fetchone()
+                    if att_row is None or int(refund_fen) <= 0 or int(refund_fen) > int(att_row['amount_fen']):
+                        raise ValueError(f'Duplicate-attempt refund amount {refund_fen} invalid for {out_trade_no}')
+                else:
+                    if trigger_source == 'AUTO' and ord_row['status'] == 'FULFILLED':
+                        raise PermissionError('FULFILLED orders are permanently locked against automatic refund')
 
-                for ik in item_keys:
-                    res = conn.execute(
-                        "UPDATE order_items SET refund_status = 'REFUNDING' "
-                        "WHERE order_id = ? AND item_key = ? AND refund_status = 'NONE'",
-                        (order_id, ik),
-                    )
-                    if res.rowcount != 1:
-                        raise ValueError(f'Order item {ik} already refunding/refunded or missing')
+                    # Sum in-flight PENDING primary refunds so concurrent refunds cannot over-refund.
+                    in_flight = conn.execute(
+                        "SELECT COALESCE(SUM(refund_fen), 0) FROM refunds "
+                        "WHERE order_id = ? AND status = 'PENDING' AND reason_code != 'DUPLICATE_PAYMENT'",
+                        (order_id,),
+                    ).fetchone()[0]
+                    if int(ord_row['refunded_fen']) + int(in_flight) + int(refund_fen) > int(ord_row['paid_fen']):
+                        raise ValueError(
+                            f'Refund amount {refund_fen} exceeds remaining refundable balance '
+                            f'(paid={ord_row["paid_fen"]}, refunded={ord_row["refunded_fen"]}, pending={in_flight})'
+                        )
+
+                    for ik in item_keys:
+                        res = conn.execute(
+                            "UPDATE order_items SET refund_status = 'REFUNDING' "
+                            "WHERE order_id = ? AND item_key = ? AND refund_status = 'NONE'",
+                            (order_id, ik),
+                        )
+                        if res.rowcount != 1:
+                            raise ValueError(f'Order item {ik} already refunding/refunded or missing')
 
                 conn.execute(
                     """
@@ -1211,12 +1241,23 @@ class CommerceStore:
                     raise ValueError(f'Refund not found: {out_refund_no}')
                 prev_status = rf['status']
                 item_keys = json.loads(rf['item_keys_json'] or '[]')
+                is_dup = rf['reason_code'] == 'DUPLICATE_PAYMENT'
                 conn.execute(
                     'UPDATE refunds SET status = ?, provider_refund_id = COALESCE(NULLIF(?, ""), provider_refund_id), '
                     'updated_at = ? WHERE out_refund_no = ?',
                     (status, provider_refund_id, now, out_refund_no),
                 )
-                if status == 'SUCCEEDED' and prev_status != 'SUCCEEDED':
+                if is_dup:
+                    # Duplicate-attempt refund: update the duplicate attempt's status without mutating
+                    # the primary order's refunded_fen or order_items.
+                    att_st = 'REFUNDED' if status == 'SUCCEEDED' else (
+                        'REFUND_PENDING' if status == 'PENDING' else 'REFUND_FAILED'
+                    )
+                    conn.execute(
+                        'UPDATE payment_attempts SET status = ? WHERE out_trade_no = ?',
+                        (att_st, rf['out_trade_no']),
+                    )
+                elif status == 'SUCCEEDED' and prev_status != 'SUCCEEDED':
                     conn.execute(
                         'UPDATE orders SET refunded_fen = refunded_fen + ?, updated_at = ? WHERE id = ?',
                         (int(rf['refund_fen']), now, rf['order_id']),

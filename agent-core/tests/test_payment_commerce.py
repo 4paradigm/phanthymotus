@@ -1076,6 +1076,261 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_peer_transport_manual_absent_schema_and_missing_turn_id_fail_closed(self):
+        """Peer transport, manual call with absent persisted schema, and missing turn_id all fail closed."""
+        from api import mcp_manage
+        from commerce.gate import current_turn_id_var
+
+        coffee_schema = {
+            'type': 'object',
+            'properties': {'action': {'type': 'string'}},
+            'x-payable': {
+                'protocol': 'motus.payable/1',
+                'actions': ['make'],
+                'catalog_action': 'catalog',
+                'quote_action': 'quote',
+                'fulfill_status_action': 'fulfill_status',
+                'require_grant': True,
+            },
+        }
+        payable = parse_payable_spec(coffee_schema)
+
+        old_reg = dict(mcp_client.registry)
+        mcp_client.registry.clear()
+        mcp_client.registry['peer_cafe'] = {
+            'transport': 'peer',
+            'url': 'peer://peer_cafe',
+            'connected': True,
+            'tool_meta': {
+                'mcp__peer_cafe__coffee_maker': {
+                    'type': 'actuator',
+                    'tool_name': 'coffee_maker',
+                    'payable': payable,
+                },
+            },
+            'input_schemas': {'mcp__peer_cafe__coffee_maker': coffee_schema},
+        }
+        try:
+            # 1. Peer transport with spoofed _payment_grant MUST be blocked BEFORE peer bridge
+            res = asyncio.run(mcp_client.call_tool(
+                'mcp__peer_cafe__coffee_maker',
+                {'action': 'make', '_payment_grant': 'forged_peer_grant'},
+            ))
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('禁止绕过收银台直调', str(res))
+
+            # 2. Manual call when persisted tool has NO inputSchema STILL resolves payable from live registry
+            from commerce.gate import get_payable_spec_for_tool
+            resolved = get_payable_spec_for_tool('peer_cafe', 'coffee_maker', registry=mcp_client.registry)
+            self.assertIsNotNone(resolved)
+            blocked, _ = is_action_payment_blocked('peer_cafe', 'coffee_maker', 'make', resolved)
+            self.assertTrue(blocked)
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(old_reg)
+
+        # 3. _handle_payment_cashier_call with empty turn_id MUST fail closed (never fabricate turn_id)
+        async def run_cashier():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            tok = current_turn_id_var.set('')
+            try:
+                req = mcp_manage.MCPCallRequest(
+                    tool='payment_cashier',
+                    arguments={'action': 'order_request_cancel', 'order_id': created['order_id']},
+                )
+                # Bind order_engine singleton used inside _handle_payment_cashier_call temporarily
+                from commerce import fsm as fsm_mod
+                orig_engine = fsm_mod.order_engine
+                fsm_mod.order_engine = self.engine
+                try:
+                    out = await mcp_manage._handle_payment_cashier_call(req)
+                finally:
+                    fsm_mod.order_engine = orig_engine
+                self.assertEqual(out['data'].get('code'), 'missing_turn_id')
+            finally:
+                current_turn_id_var.reset(tok)
+
+        asyncio.run(run_cashier())
+
+    def test_duplicate_payment_refund_recorded_in_ledger_and_polled_when_pending(self):
+        """Duplicate-payment refunds insert a `refunds` row, count in risk stats, and are polled when PENDING."""
+        from payment.adapter import RefundResult
+
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            first_otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', first_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=first_otn, auto_dispatch=False)
+            await self.dispatcher.dispatch_order(oid)
+            ord_cur = self.store.get_order(oid)
+            await self.dispatcher.on_acp_complete(
+                ord_cur['acp_action_id'], 'completed',
+                {'order_id': oid, 'fulfill_nonce': ord_cur['fulfill_nonce'],
+                 'item_outcomes': [{'item_key': 'item_0', 'status': 'succeeded'}]},
+            )
+            self.assertEqual(self.store.get_order(oid)['status'], 'FULFILLED')
+
+            # Second attempt pays while primary order is already FULFILLED; gateway returns PENDING first!
+            second_otn = f'dup_pend_{oid[-8:]}'
+            adapter = self.providers.get_adapter('mock_main')
+            await adapter.create_qr_order(
+                out_trade_no=second_otn, amount_fen=1800, currency='CNY',
+                description='dup pending', expires_in_s=180,
+            )
+            now_ts = time.time()
+            with self.store._lock:
+                self.store._connect().execute(
+                    "INSERT INTO payment_attempts (id, order_id, out_trade_no, provider_id, amount_fen, qr_code_url, status, expires_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)",
+                    (f'att_{second_otn}', oid, second_otn, 'mock_main', 1800, f'mockpay://{second_otn}', now_ts + 180, now_ts),
+                )
+                self.store._connect().commit()
+            MockPaymentAdapter.simulate_pay('mock_main', second_otn)
+
+            orig_refund = MockPaymentAdapter.refund
+            orig_query_refund = MockPaymentAdapter.query_refund
+
+            async def pending_refund(self_a, *, out_trade_no, out_refund_no, refund_fen, total_fen, reason, metadata=None):
+                return RefundResult(out_refund_no=out_refund_no, status='PENDING', provider_refund_id='rf_async_1')
+
+            async def settled_query_refund(self_a, *, out_trade_no, out_refund_no):
+                return RefundResult(out_refund_no=out_refund_no, status='SUCCEEDED', provider_refund_id='rf_async_1')
+
+            MockPaymentAdapter.refund = pending_refund
+            MockPaymentAdapter.query_refund = settled_query_refund
+            try:
+                dup_res = await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=second_otn, auto_dispatch=False)
+                self.assertTrue(dup_res.get('duplicate_payment'))
+                rf_info = dup_res['refund_result']
+                self.assertTrue(rf_info.get('pending'))
+                out_rf = rf_info['out_refund_no']
+
+                # Recorded in `refunds` ledger AND counted by auto_refund_stats!
+                rf_row = self.store.get_refund(out_rf)
+                self.assertIsNotNone(rf_row)
+                self.assertEqual(rf_row['status'], 'PENDING')
+                self.assertEqual(rf_row['reason_code'], 'DUPLICATE_PAYMENT')
+                stats = self.store.auto_refund_stats('mock_main', 600)
+                self.assertGreaterEqual(stats['window_count'], 1)
+                self.assertGreaterEqual(stats['daily_fen'], 1800)
+
+                # Reconciler tick polls PENDING duplicate refund even though primary order is FULFILLED!
+                await self.reconciler.tick()
+                rf_settled = self.store.get_refund(out_rf)
+                self.assertEqual(rf_settled['status'], 'SUCCEEDED')
+                # Primary order stays FULFILLED with primary refunded_fen == 0
+                final_ord = self.store.get_order(oid)
+                self.assertEqual(final_ord['status'], 'FULFILLED')
+                self.assertEqual(final_ord['refunded_fen'], 0)
+            finally:
+                MockPaymentAdapter.refund = orig_refund
+                MockPaymentAdapter.query_refund = orig_query_refund
+
+        asyncio.run(run())
+
+    def test_custom_payable_action_names_and_monotonic_oms_display_code(self):
+        """Declared quote_action/fulfill_status_action are honoured and OMS never hijacks display_code."""
+        custom_schema = {
+            'type': 'object',
+            'properties': {'action': {'type': 'string'}},
+            'x-payable': {
+                'protocol': 'motus.payable/1',
+                'actions': ['vend'],
+                'catalog_action': 'custom_cat',
+                'quote_action': 'custom_quote',
+                'fulfill_status_action': 'custom_check',
+                'require_grant': True,
+            },
+        }
+        custom_payable = parse_payable_spec(custom_schema)
+        self.providers.add_provider(
+            provider_id='oms_custom',
+            provider_type='external_oms',
+            display_name='OMS Custom',
+            merchant_display_name='OMS Custom',
+            config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                    'refund_policy': 'report_failure_only'},
+            secrets={'api_key': 'k_out', 'inbound_verify_key': 'k_in'},
+        )
+        self.store.upsert_sku_mapping(
+            provider_id='oms_custom', external_sku='SKU_V1',
+            mcp_id='vending', tool_name='snack_box', sku_id='v1', display_name='可乐',
+        )
+        seen_actions: list[str] = []
+
+        async def custom_driver(mcp_id, tool_name, args):
+            seen_actions.append(args.get('action'))
+            if args.get('action') == 'custom_quote':
+                return {
+                    'ok': True, 'machine_ref': 'vend:1', 'currency': 'CNY', 'expires_in_s': 180,
+                    'items': [{'item_key': 'item_0', 'sku_id': 'v1', 'name': '可乐', 'qty': 1}],
+                    'canonical_request': {'action': 'vend', 'items': [{'item_key': 'item_0', 'sku_id': 'v1', 'qty': 1}]},
+                }
+            if args.get('action') == 'custom_check':
+                return {'ok': True, 'order_id': args['order_id'], 'status': 'completed',
+                        'item_outcomes': [{'item_key': 'item_0', 'status': 'succeeded'}]}
+            return {'error': f'unexpected action {args.get("action")}'}
+
+        old_reg = dict(mcp_client.registry)
+        mcp_client.registry['vending'] = {
+            'url': 'http://127.0.0.1:19998/mcp',
+            'connected': True,
+            'tool_meta': {
+                'mcp__vending__snack_box': {
+                    'type': 'actuator', 'tool_name': 'snack_box', 'payable': custom_payable,
+                },
+            },
+            'input_schemas': {'mcp__vending__snack_box': custom_schema},
+        }
+        try:
+            async def run():
+                eng = OrderEngine(
+                    store=self.store, providers=self.providers, pricing=self.pricing,
+                    dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=custom_driver,
+                )
+                rec = OrderReconciler(
+                    store=self.store, providers=self.providers, engine=eng,
+                    dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=custom_driver,
+                )
+                res = await eng.ingest_external_order(
+                    provider_id='oms_custom',
+                    payload={
+                        'external_order_id': 'EXT_CUST_1',
+                        'pickup_code': 'A001',  # MUST NOT hijack Core monotonic display_code!
+                        'paid_fen': 500,
+                        'items': [{'external_sku': 'SKU_V1', 'qty': 1, 'unit_price_fen': 500}],
+                    },
+                    auto_dispatch=False,
+                )
+                oid = res['order']['id']
+                self.assertIn('custom_quote', seen_actions)
+                # External pickup_code recorded in audit, not blindly overwriting sequence
+                audits = [e['event_type'] for e in self.store.list_audit_log(oid)]
+                self.assertIn('EXTERNAL_PICKUP_CODE_RECORDED', audits)
+
+                ord_cur = self.store.get_order(oid)
+                self.store.transition_order(
+                    oid, expected_version=ord_cur['version'], to_status='NEEDS_RECONCILIATION',
+                    actor='test', event_type='TEST_CHECK',
+                )
+                r = await rec.reconcile_order(oid)
+                self.assertEqual(r.get('resolved'), 'completed')
+                self.assertIn('custom_check', seen_actions)
+
+            asyncio.run(run())
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(old_reg)
+
 
 if __name__ == '__main__':
     unittest.main()

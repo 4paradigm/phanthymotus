@@ -1021,20 +1021,19 @@ class OrderEngine:
             if entry is not None and not entry.get('enabled', True):
                 raise OrderError(f'Mapped SKU {sku_id} is disabled in Core pricebook', code='sku_disabled')
 
+        from commerce.gate import get_payable_spec_for_tool
+        payable_spec = get_payable_spec_for_tool(mcp_id, tool_name) or {}
         target_action = str(payload.get('target_action') or '').strip()
         if not target_action:
-            # Derive default payable action from target tool's x-payable declaration (device-agnostic).
-            import mcp_client
-            info = mcp_client.registry.get(mcp_id) or {}
-            tmeta = (info.get('tool_meta') or {}).get(f'mcp__{mcp_id}__{tool_name}') or {}
-            declared_actions = list(((tmeta.get('payable') or {}).get('actions')) or [])
+            declared_actions = list(payable_spec.get('actions') or [])
             target_action = declared_actions[-1] if declared_actions else 'execute'
+        quote_action = str(payable_spec.get('quote_action') or 'quote')
 
         quote_params = {'items': local_items_for_quote}
 
-        # Run driver quote to verify hardware availability and obtain canonical_request
+        # Run driver quote using the tool's declared quote_action
         quote_res = await self._call_driver(mcp_id, tool_name, {
-            'action': 'quote',
+            'action': quote_action,
             'target_action': target_action,
             'params': quote_params,
         })
@@ -1109,7 +1108,10 @@ class OrderEngine:
             canonical_request=canonical_request,
         )
         order_id = f'ord_{time.strftime("%Y%m%d")}_{uuid.uuid4().hex[:8]}'
-        display_code = str(payload.get('pickup_code') or '') or await asyncio.to_thread(self._store.next_display_code)
+        # Always allocate monotonic display_code from Core's sequence so external OMS pickup codes
+        # can never collide with in-flight store pickup numbers; preserve external pickup_code in audit.
+        display_code = await asyncio.to_thread(self._store.next_display_code)
+        external_pickup_code = str(payload.get('pickup_code') or '').strip()
         now = time.time()
 
         saved = await asyncio.to_thread(
@@ -1137,6 +1139,14 @@ class OrderEngine:
             attempt=None,
             actor=f'external_oms:{provider_id}',
         )
+        if external_pickup_code:
+            await asyncio.to_thread(
+                self._store.append_audit,
+                saved['id'],
+                'EXTERNAL_PICKUP_CODE_RECORDED',
+                actor=f'external_oms:{provider_id}',
+                detail={'external_pickup_code': external_pickup_code, 'display_code': display_code},
+            )
         provider = await asyncio.to_thread(self._providers.get_provider, provider_id)
         await publish_order_update(saved, provider)
         if auto_dispatch:
