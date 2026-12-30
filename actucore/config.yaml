@@ -394,3 +394,56 @@ plugins:
     # 目标看不见时，允许按预测继续驱动多久。有人从面前走过大约半秒；超过这个时
     # 间外推就是猜了（OC-SORT 量过这个猜测烂得多快），到点转入搜索。
     max_coast_s: 1.2
+
+  corridornavi:
+    # 无 SLAM 长走廊与拓扑地标导航：直接消费激光点云（sensor/pointcloud）与机身
+    # 里程计（state/odom），通过抗玻璃单/双墙拟合、躯干安全盒停障、窗口门控拐口/
+    # 前方端墙与可选 ArUco 锚点输出 motus.control/1 twist，适用于玻璃长廊等 3D
+    # SLAM 易失定位场景。容器重启不会自动恢复旧导航任务。
+    enabled: true
+    topic: /actucore/corridornavi/cmd
+    # 2D 俯视诊断图（点云切片、拟合左右墙线、安全盒、速度矢量）。留空按 cmd 派生。
+    view_topic: ""
+    view_hz: 5
+    rate_hz: 10
+    priority: 50
+    resource: base
+    # 持久化路线库路径（/models 挂载自宿主 /opt/embodied/models）
+    db_path: /models/corridornavi/routes.db
+
+    # ── 点云坐标系与切片（fail-closed：默认不硬编码单一机型坐标系）────────────
+    # 上游若声明了经过校验的 3D motus.scan/1（scan_info），本卡自动采用该外参；
+    # 否则留空会在 start 时明确拒绝启动，避免跨机型静默反轴。请在画布配置或部署
+    # YAML 中按实际机型显式选择，并在 dry_run=true 下目视 2D 诊断图核对左右方向：
+    #   g1_inverted   : 宇树 G1 重力展平倒装 (+X前/+Y左/+Z下 -> x, y, -z)
+    #   go2_renderer  : 宇树 Go2 (-x, y, -z)
+    #   as2w_renderer : 宇树 As2W (y, -z, -x)
+    #   ros_rep103    : 标准 ROS base_link (x, y, z)
+    cloud_frame_preset: ""
+    # 下列 Z 切片以 2026-12-28 上海 009 G1 40 m 实测录包为参考基线（雷达距地
+    # 1.12 m [measured]、高速迈步地板瞬态横滚最高抬至 -0.66 m [measured]），
+    # 换用不同安装高度的机型时须按实机雷达离地高度调整：
+    wall_z_min_m: -0.65            # [estimated] G1 基线距地 0.47 m 以上
+    wall_z_max_m: 0.25             # [estimated] G1 基线距地 1.37 m 以下
+    self_radius_m: 0.30            # [estimated] 机身/躯干近距自反过滤半径
+    obs_z_min_m: -0.62             # [measured: G1-009] 高于高速迈步地板横滚 -0.66 m
+    obs_z_max_m: 0.15              # [estimated] 躯干安全盒上界
+    obstacle_stop_m: 0.95          # [estimated] 前方障碍硬停距离
+    obstacle_slow_m: 1.35          # [estimated] 前方障碍减速距离
+    obstacle_half_width_m: 0.32    # [derived] 启动时按底盘 footprint.half_width + 0.02 兜底
+    wall_exclusion_m: 0.14         # [estimated] 剔除距拟合左右墙 <= 0.14 m 的点
+    obstacle_min_points: 35        # [estimated] 009 20 m 高速回放 0 误停经验值
+    obstacle_confirm_frames: 3     # [estimated] 0.3 s @ 10 Hz 防抖停障
+    obstacle_clear_frames: 5       # [estimated] 0.5 s 持续清空后恢复行进
+
+    # ── 走廊巡航与控制律（实际速度上下限与死区由下游 control_interface 协商）──
+    cruise_vx_mps: 0.30            # [estimated] 人形保守巡航速度
+    vx_max: 0.45                   # [estimated]
+    vy_max: 0.15                   # [estimated]
+    wz_max: 0.65                   # [estimated]
+    turn_rate_rad_s: 0.40          # [estimated]
+    use_lateral: false             # [default] 默认纯转向纠偏，保持双足自然步态
+    default_wall_offset_m: 0.85    # [estimated]
+    max_obs_age_ms: 500            # [default] 沿用 navi 默认观测有效期
+    odom_scale: 1.0                # [default] 009 40 m 实测路程比 1.0003，保持 1.0
+    wz_stationary_deadband: 0.01   # [estimated] 高于 009 实测静止陀螺零偏 0.00035 rad/s

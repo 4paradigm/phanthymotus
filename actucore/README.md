@@ -9,7 +9,7 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 
 执行模型（VLA 策略、导航、抓取策略、locomotion、whole-body control）以**卡片**的形式挂在这里，聚合成一个 MCP HTTP server，由 Agent Core 通过 MCP JSON-RPC 调用。
 
-**当前提供 `vla` 与 `navi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
+**当前提供 `vla`、`navi` 与 `corridornavi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
 
 ## `vla` 卡片
 
@@ -610,6 +610,20 @@ TOOLS = [
 **`configSchema` 的 `scope`** —— `shared` 是整个卡片共享一份配置，`instance` 是每张画布卡片一份。
 
 **`topic_out[0].format` 决定 Dashboard 用哪个渲染器**（波形 / 视频 / 点云 / KV 面板……）。格式清单见 `phanthymotus-driver/README_dev.md` 的 "Data Format & Dashboard Rendering"。执行侧常用 `control/velocity`、`control/joint`、`data/json`。
+
+## `corridornavi` 卡片
+
+无 SLAM 长走廊与拓扑地标导航。适用于玻璃幕墙、长白墙等 3D SLAM 易失定位场景：不依赖建图或全局重定位，直接消费激光点云与机身里程计输出 `motus.control/1` 底盘 `twist`。
+
+```
+驱动 lidar_cloud ──(sensor/pointcloud)──→┐
+驱动 loco_state  ──(state/odom)─────────→┼─→ corridornavi ─┬─(control/velocity)─→ 驱动 loco_servo
+感知 aruco（可选）──(data/json)──────────→┘                 └─(image/jpeg)───────→ 2D 俯视诊断图
+```
+
+- **核心动作**：`follow_corridor`（贴墙/居中走单段）、`turn_in_place`（里程计闭环原地转向）、`run_route`（连续执行多段命名或内联路线）、`stop_navigation` / `pause` / `resume`、`save_route` / `list_routes` / `delete_route`、`config`、`info`。
+- **关键安全约束**：绝不倒车（`vx >= 0`）；点云或里程计超时静默停发交给驱动 watchdog 停车；前方躯干安全盒（剔除已拟合左右墙面）连续 3 帧防抖停等、清空 5 帧恢复；`cloud_frame_preset` 默认留空（fail-closed）—— 若上游未声明有效 3D `motus.scan/1`（`scan_info`），启动前须显式选择坐标系预设（G1 用 `g1_inverted`，Go2 用 `go2_renderer`，As2W 用 `as2w_renderer`）并在下游 `dry_run=true` 下通过 2D 俯视诊断图核对左右朝向后再解锁运动；单次异步动作受 `x-completion.timeout: 300s` 约束，预估耗时超过 270 s 的超长 `run_route` 会返回提醒，建议按段拆分执行。
+- **切段清零锚点**：除里程计计距外，支持窗口门控侧向拐口（`stop_on_gap` + `gap_window_m`）、正前方垂直端墙（`stop_on_front_wall_m`）与可选 `stop_on_aruco_id`。
 
 ## 加一张卡片
 
