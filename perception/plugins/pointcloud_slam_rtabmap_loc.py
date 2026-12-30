@@ -295,6 +295,8 @@ class RtabmapNativeLocalizer:
         self._last_orb_try_mono = 0.0
         self._orb_keyframes = None
         self._orb_loading = False
+        self._orb_busy = False
+        self._last_match_xy = None
 
         # Pre-parse camera intrinsics if available.
         self._K = None
@@ -628,27 +630,38 @@ class RtabmapNativeLocalizer:
                     data.left_camera_info = [cinfo]
                     data.local_transform = [cam_tf]
 
-                    # Multi-scale ORB + 3D-2D PnP fallback:
-                    # - Cold-start (`searching` / unlocked): run every 1.2 s after 3.0 s startup grace.
-                    # - Post-lock keepalive: if native GFTT/BRIEF has not matched for >= 6.0 s,
-                    #   run every 3.0 s to refresh the anchor before the 15 s bridge window expires.
+                    # Multi-scale ORB + 3D-2D PnP fallback (non-blocking worker thread):
+                    # - Cold-start (`searching` / unlocked): run every 1.2 s after 2.0 s startup grace.
+                    # - Post-lock keepalive: if native GFTT/BRIEF has not matched for >= 4.0 s,
+                    #   match only spatially local keyframes (<= 3.5 m) every 2.0 s (~80 ms) so
+                    #   the anchor stays fresh well inside the 15 s bridge window.
                     orb_due = (
                         self._started_mono > 0.0
+                        and not self._orb_busy
                         and (
                             ((searching or not self._locked)
-                             and (now - self._started_mono) >= 3.0
+                             and (now - self._started_mono) >= 2.0
                              and (now - self._last_orb_try_mono) >= 1.2)
                             or (self._locked
-                                and (now - self._last_hit_mono) >= 6.0
-                                and (now - self._last_orb_try_mono) >= 3.0)
+                                and (now - self._last_hit_mono) >= 4.0
+                                and (now - self._last_orb_try_mono) >= 2.0)
                         )
                     )
                     if orb_due:
                         self._last_orb_try_mono = now
-                        self._try_orb_pnp_fallback(
-                            stamp_ns, bgr, depth_mm, K_scaled, body_from_cam,
-                            odom_from_body, now,
+                        self._orb_busy = True
+                        args = (
+                            stamp_ns, bgr.copy(), depth_mm.copy(), K_scaled.copy(),
+                            body_from_cam.copy(), np.asarray(odom_from_body, dtype=float).copy(),
+                            received_mono if received_mono is not None else now,
+                            bool(self._locked),
                         )
+                        threading.Thread(
+                            target=self._run_orb_pnp_worker,
+                            args=args,
+                            daemon=True,
+                            name='rtabmap-orb-match',
+                        ).start()
             except Exception as exc:
                 if now - self._last_rgb_err_mono >= 5.0:
                     self._last_rgb_err_mono = now
@@ -686,6 +699,7 @@ class RtabmapNativeLocalizer:
         self._locked = True
         self._last_hit_mono = time.monotonic()
         map_from_body, _ = pose_entry
+        self._last_match_xy = (float(map_from_body[0, 3]), float(map_from_body[1, 3]))
         odom_at_match, received_mono = odom_entry
         return (stamp_ns, map_from_body, odom_at_match, received_mono, diag)
 
@@ -815,13 +829,13 @@ class RtabmapNativeLocalizer:
             try:
                 import sqlite3
                 import cv2
-                orb = cv2.ORB_create(1500)
+                orb = cv2.ORB_create(1000)
                 with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True) as con:
                     rows = con.execute(
                         'SELECT n.id, n.pose, d.image FROM Node n JOIN Data d ON n.id = d.id '
                         'WHERE n.pose IS NOT NULL AND d.image IS NOT NULL ORDER BY n.id'
                     ).fetchall()
-                stride = max(1, len(rows) // 350)
+                stride = max(1, (len(rows) + 249) // 250)
                 for nid, pose_blob, img_blob in rows[::stride]:
                     if not pose_blob or len(pose_blob) < 48 or not img_blob:
                         continue
@@ -847,23 +861,48 @@ class RtabmapNativeLocalizer:
         threading.Thread(target=_build, daemon=True, name='rtabmap-orb-index').start()
         return None
 
+    def _run_orb_pnp_worker(self, stamp_ns: int, bgr: np.ndarray, depth_mm: np.ndarray,
+                            K: np.ndarray, body_from_cam: np.ndarray,
+                            odom_from_body: np.ndarray, frame_mono: float,
+                            keepalive: bool) -> None:
+        try:
+            self._try_orb_pnp_fallback(
+                stamp_ns, bgr, depth_mm, K, body_from_cam,
+                odom_from_body, frame_mono, keepalive=keepalive,
+            )
+        finally:
+            self._orb_busy = False
+
     def _try_orb_pnp_fallback(self, stamp_ns: int, bgr: np.ndarray, depth_mm: np.ndarray,
                               K: np.ndarray, body_from_cam: np.ndarray,
-                              odom_from_body: np.ndarray, now: float) -> None:
-        """Multi-scale ORB + live-depth 3D-2D PnP fallback for cold-start relocalization."""
+                              odom_from_body: np.ndarray, frame_mono: float,
+                              *, keepalive: bool = False) -> None:
+        """Multi-scale ORB + live-depth 3D-2D PnP fallback for relocalization and keepalive."""
         kfs = self._ensure_orb_keyframes()
-        if not kfs:
+        if not kfs or self._closed:
             return
         try:
             import cv2
+            # For post-lock keepalive, search only keyframes within 3.5 m of the last pose (~80 ms).
+            last_xy = self._last_match_xy
+            if keepalive and last_xy is not None:
+                lx, ly = last_xy
+                local_kfs = [
+                    kf for kf in kfs
+                    if math.hypot(float(kf[1][0, 3]) - lx, float(kf[1][1, 3]) - ly) <= 3.5
+                ]
+                if local_kfs:
+                    kfs = local_kfs
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            orb = cv2.ORB_create(1500)
+            orb = cv2.ORB_create(1000)
             kp_l, des_l = orb.detectAndCompute(gray, None)
             if des_l is None or len(des_l) < 20:
                 return
             bf = cv2.BFMatcher(cv2.NORM_HAMMING)
             cands = []
             for nid, pose_kf, pts_kf, des_kf in kfs:
+                if self._closed:
+                    return
                 ms = bf.knnMatch(des_l, des_kf, k=2)
                 good = [m for pair in ms if len(pair) == 2 for m, n in (pair,) if m.distance < 0.78 * n.distance]
                 if len(good) >= 16:
@@ -900,9 +939,12 @@ class RtabmapNativeLocalizer:
                     np.asarray(pts3d, dtype=np.float64),
                     np.asarray(pts2d, dtype=np.float64),
                     K, None, reprojectionError=5.0, iterationsCount=200,
+                    flags=cv2.SOLVEPNP_EPNP,
                 )
                 n_inl = 0 if (not ok or inliers is None) else int(len(inliers))
                 if n_inl < 12:
+                    continue
+                if float(np.linalg.norm(tvec)) > 3.5:
                     continue
                 R, _ = cv2.Rodrigues(rvec)
                 T_kf_from_live = np.eye(4, dtype=np.float64)
@@ -918,14 +960,15 @@ class RtabmapNativeLocalizer:
                 planar = _planar_matrix(float(map_from_body_3d[0, 3]), float(map_from_body_3d[1, 3]), yaw)
                 if best is None or n_inl > best[0]:
                     best = (n_inl, nid, planar)
-            if best is None:
+            if best is None or self._closed:
                 return
             n_inl, nid, planar = best
             with self._lock:
                 cb = self._on_localized
-                if cb is None:
+                if cb is None or self._closed:
                     return
-                self._last_hit_mono = now
+                self._last_hit_mono = time.monotonic()
+                self._last_match_xy = (float(planar[0, 3]), float(planar[1, 3]))
             diag = {
                 'backend': 'orb_pnp_fallback',
                 'loop_closure_id': int(nid),
@@ -933,8 +976,9 @@ class RtabmapNativeLocalizer:
                 'visual_inliers': int(n_inl),
                 'ref_id': int(nid),
             }
-            log.info('[saved_nav] ORB+PnP cold-start candidate: kf=%d inliers=%d xy=(%.2f,%.2f)',
+            log.info('[saved_nav] ORB+PnP %s candidate: kf=%d inliers=%d xy=(%.2f,%.2f)',
+                     'keepalive' if keepalive else 'cold-start',
                      nid, n_inl, float(planar[0, 3]), float(planar[1, 3]))
-            cb(stamp_ns, planar, np.asarray(odom_from_body, dtype=float), now, diag)
+            cb(stamp_ns, planar, np.asarray(odom_from_body, dtype=float), frame_mono, diag)
         except Exception as exc:
             log.debug('[saved_nav] ORB+PnP fallback error: %s', exc)
