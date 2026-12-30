@@ -524,6 +524,19 @@ class ConfigDB:
 
 main = ConfigDB()
 
+volatile_stop = None
+
+
+def persist_project_stop(pending):
+    """Commit the stopped flag and its outstanding receipts together, or neither."""
+    with _get_conn() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("SELECT value FROM config WHERE key='core'").fetchone()
+        core = json.loads(row[0]) if row else {}
+        core['project_running'] = False
+        conn.executemany('INSERT OR REPLACE INTO config(key,value) VALUES (?,?)',
+                         [('core', json.dumps(core)), ('canvas_stop_pending', json.dumps(pending))])
+
 
 # ── 读取文件内容（保持原接口）─────────────────────────────────────────────────
 

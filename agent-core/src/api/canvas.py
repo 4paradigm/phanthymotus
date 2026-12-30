@@ -9,6 +9,7 @@ Includes editor lock: only one session can edit at a time.
 
 import asyncio
 import json
+import sqlite3
 import time
 import fastapi
 from pydantic import BaseModel
@@ -16,11 +17,13 @@ from typing import Any, Optional
 
 import config
 import canvas_library
+from canvas_config_keys import PREFIX as _TOOL_CONFIG_PREFIX, tool_config_key
+from log import logger
 from contextlib import contextmanager
 
 router = fastapi.APIRouter(prefix='/canvas', tags=['canvas'])
 
-_TOOL_CONFIG_PREFIX = 'tool_config:'
+CONFIG_PUSH_TIMEOUT_S = 15.0
 
 # ── Editor Lock State (in-memory, resets on restart) ─────────────────────────
 #
@@ -210,7 +213,11 @@ def apply_tool_config(mcp_id: str, tool_name: str, body: Any,
             try:
                 req = MCPCallRequest(tool=tool_name,
                                      arguments={'action': 'config', **cfg_body, **extra_args})
-                await mcp_call_tool(mcp_id, req)
+                await asyncio.wait_for(mcp_call_tool(mcp_id, req), CONFIG_PUSH_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                logger.warning('Timed out applying saved configuration to %s / %s', mcp_id, tool_name)
+                _broadcast({'type': 'tool_config_timeout', 'payload': {'mcp_id': mcp_id, 'tool': tool_name}})
+                return
             except Exception:
                 pass
 
@@ -233,13 +240,6 @@ def apply_tool_config(mcp_id: str, tool_name: str, body: Any,
         pass
 
 
-def tool_config_key(mcp_id: str, tool_name: str, instance_id: str = '') -> str:
-    """ConfigDB key for a tool config row."""
-    key = f'{_TOOL_CONFIG_PREFIX}{mcp_id}:{tool_name}'
-    return f'{key}:{instance_id}' if instance_id else key
-
-
-
 class CanvasLayout(BaseModel):
     cards:           list  = []
     connections:     list  = []
@@ -254,6 +254,8 @@ def library_state():
 
 
 def guard_canvas_write(generation):
+    if canvas_changing():
+        raise fastapi.HTTPException(409, '画布正在切换，请稍后刷新')
     try:
         canvas_library.check_write(library_state(), generation)
     except canvas_library.CanvasConflict as exc:
@@ -262,6 +264,11 @@ def guard_canvas_write(generation):
 
 _other_canvas_writes = 0
 _config_tasks = set()
+_switch_task = None
+
+
+def canvas_changing():
+    return _switch_task is not None and not _switch_task.done()
 
 
 @contextmanager
@@ -284,6 +291,15 @@ class CanvasChange(BaseModel):
 
 @router.post('/library')
 async def change_canvas(req: CanvasChange):
+    global _switch_task
+    if canvas_changing():
+        raise fastapi.HTTPException(409, '画布正在切换，请稍候')
+    _switch_task = asyncio.create_task(_change_canvas(req))
+    _switch_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    return await asyncio.shield(_switch_task)
+
+
+def _check_switch_allowed(req):
     from api import config as project
     if not req.session_id or current_editor() != req.session_id:
         raise fastapi.HTTPException(423, '请先取得画布编辑权')
@@ -298,8 +314,28 @@ async def change_canvas(req: CanvasChange):
         raise fastapi.HTTPException(409, '请先停止智能控制，并确认设备已停止后再切换')
     if _other_canvas_writes or _config_tasks:
         raise fastapi.HTTPException(409, '画布仍在保存，请稍后再试')
+
+
+async def _change_canvas(req):
+    from api.config import _stop_cards
+    _check_switch_allowed(req)
+    args = req.generation, req.action, req.name, req.target
+    def read_or_write(operation):
+        return operation(config._get_conn(), *args)
     try:
-        state = canvas_library.change(config._get_conn(), req.generation, req.action, req.name, req.target)
+        removed = await asyncio.to_thread(read_or_write, canvas_library.departing_devices)
+        if removed:
+            receipts = await _stop_cards(removed)
+            failed = [card for idx, card in enumerate(removed) if idx >= len(receipts) or not receipts[idx]['ok']]
+            if failed:
+                devices = '、'.join(f"{card['mcpId']} / {card['toolName']}" for card in failed)
+                raise canvas_library.CanvasConflict(f'设备停止未确认：{devices}。仍在原画布，请检查连接后重试切换')
+        _check_switch_allowed(req)
+        state = await asyncio.to_thread(read_or_write, canvas_library.change)
+    except sqlite3.OperationalError as exc:
+        if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
+            raise
+        raise fastapi.HTTPException(409, '数据库正忙，画布未切换，请稍后重试') from exc
     except canvas_library.CanvasConflict as exc:
         raise fastapi.HTTPException(409, str(exc)) from exc
     notify_layout_changed()

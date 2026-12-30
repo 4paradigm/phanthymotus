@@ -141,3 +141,44 @@ def test_qq_wiring_obeys_same_protection_as_web():
     assert public_state(show)['protected']
     assert not qq_canvas.wire('new-channel', notify=False)
     assert config.main['canvas_layout'] == original
+
+
+async def test_switch_keeps_original_until_departing_device_confirms(monkeypatch):
+    from api import config as project
+    from unittest.mock import AsyncMock
+    card = {'id': 'screen', 'mcpId': 'display', 'toolName': 'text'}
+    config.main['canvas_layout'] = {'cards': [card]}
+    await canvas.claim_edit({'session_id': 'session'})
+    req = canvas.CanvasChange(action='new', name='空白', session_id='session', generation='')
+    stop = AsyncMock(side_effect=[[{'ok': False}], [{'ok': True}]])
+    monkeypatch.setattr(project, '_stop_cards', stop)
+    with pytest.raises(fastapi.HTTPException, match='仍在原画布'):
+        await canvas.change_canvas(req)
+    assert config.main['canvas_layout'] == {'cards': [card]}
+    assert canvas.library_state()['generation'] == ''
+    assert (await canvas.change_canvas(req))['code'] == 200
+    stop.assert_awaited_with([card])
+
+
+async def test_switch_unblocks_after_config_timeout(monkeypatch):
+    from api import mcp_manage
+    import tool_config
+    started = asyncio.Event()
+    async def hang(*args):
+        started.set()
+        await asyncio.Event().wait()
+    events = []
+    monkeypatch.setattr(canvas, '_broadcast', events.append)
+    monkeypatch.setattr(tool_config, 'find_tool', lambda *_: {})
+    monkeypatch.setattr(tool_config, 'plan_config_calls', lambda *_: [({'mode': 'on'}, {})])
+    monkeypatch.setattr(mcp_manage, 'mcp_call_tool', hang)
+    monkeypatch.setattr(canvas, 'CONFIG_PUSH_TIMEOUT_S', 0.1)
+    await canvas.claim_edit({'session_id': 'session'})
+    canvas.apply_tool_config('device', 'sensor', {'mode': 'on'})
+    await asyncio.wait_for(started.wait(), 1)
+    req = canvas.CanvasChange(action='new', name='开发', session_id='session', generation='')
+    with pytest.raises(fastapi.HTTPException, match='仍在保存'):
+        await canvas.change_canvas(req)
+    await asyncio.wait_for(asyncio.gather(*canvas._config_tasks), 1)
+    assert any(event['type'] == 'tool_config_timeout' for event in events)
+    assert (await canvas.change_canvas(req))['code'] == 200

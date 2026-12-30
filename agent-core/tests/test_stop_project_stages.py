@@ -113,7 +113,11 @@ def test_agent_loop_stops_before_any_mcp_call(rig):
 
 
 @pytest.mark.parametrize('offline', [False, True])
-def test_failed_notifications_do_not_prevent_device_stops(rig, monkeypatch, caplog, offline):
+def test_failed_notifications_do_not_prevent_device_stops(rig, monkeypatch, offline):
+    from log import handler
+    from collections import deque
+    records = deque(maxlen=50)
+    monkeypatch.setattr(handler, 'record_list', records)
     recorder = rig.install(Recorder(fail_for={'tts'} if offline else ()))
     config_mod.main['canvas_stop_pending'] = False
 
@@ -127,7 +131,7 @@ def test_failed_notifications_do_not_prevent_device_stops(rig, monkeypatch, capl
     assert config_mod.main['core']['project_running'] is False
     assert all(result['ok'] for result in results) is not offline
     for event in ['project_state', 'project_stop_begin', 'project_stop_item', 'project_stop_done']:
-        assert f'Stop notification failed: {event}' in caplog.text
+        assert f'Stop notification failed: {event}' in [record.getMessage() for record in records]
     if offline:
         assert config_mod.main['canvas_stop_pending'] == {'cards': [CARDS[2]]}
         reason = api_config.unconfirmed_stop_message()
@@ -147,6 +151,23 @@ def test_a_hanging_device_does_not_delay_the_agent_stop(rig):
         await api_config._do_stop_project_teardown()
 
     run(asyncio.wait_for(scenario(), 5))
+
+
+def test_storage_failure_does_not_skip_device_stop_or_unlock(rig, monkeypatch):
+    import sqlite3
+    original = config_mod.persist_project_stop
+    def locked(pending):
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(config_mod, 'volatile_stop', None)
+    monkeypatch.setattr(config_mod, 'persist_project_stop', locked)
+    results = run(api_config._do_stop_project())
+    assert len(results) == len(CARDS) and all(result['ok'] for result in results)
+    assert run(api_config.get_project_running()) == {'running': False}
+    assert api_config.canvas_stop_state() == 'unconfirmed'
+    monkeypatch.setattr(config_mod, 'persist_project_stop', original)
+    run(api_config._do_stop_project())
+    assert api_config.canvas_stop_state() == 'idle'
+    assert not config_mod.main['core']['project_running']
 
 
 # ── 第 2 段:并行 + 死线 ──────────────────────────────────────────────────────

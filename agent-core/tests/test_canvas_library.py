@@ -63,6 +63,14 @@ class LibraryTest(unittest.TestCase):
                 change(self.conn, generation, action, name, target)
         self.assertEqual(catalog(self.conn), blank)
 
+    def test_new_keeps_only_shared_config_for_names_with_colons(self):
+        self.write('services', {'mcp': [{'id': 'lab:device', 'tools': [{'name': 'sensor:rgb'}]}]})
+        self.write('tool_config:lab:device:sensor:rgb', {'units': 'px'})
+        self.write('tool_config:lab:device:sensor:rgb:card-a', {'input': 'camera'})
+        change(self.conn, '', 'new', '开发')
+        self.assertEqual(self.read('tool_config:lab:device:sensor:rgb'), {'units': 'px'})
+        self.assertIsNone(self.read('tool_config:lab:device:sensor:rgb:card-a'))
+
     def test_failed_activation_rolls_back(self):
         self.conn.execute("CREATE TRIGGER fail BEFORE INSERT ON config WHEN NEW.key='canvas_library:index' BEGIN SELECT RAISE(ABORT,'disk error'); END")
         with self.assertRaises(sqlite3.DatabaseError):

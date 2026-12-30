@@ -1,4 +1,4 @@
-import logging
+import sqlite3
 import time
 from urllib.parse import urlparse
 from typing import List
@@ -12,7 +12,7 @@ from tool_config import find_tool
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
-_log = logging.getLogger(__name__)
+from log import logger as _log
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
@@ -117,7 +117,7 @@ async def config_status():
 @router.get('/project-running')
 async def get_project_running():
     core = config.main.get('core', {})
-    return {'running': bool(core.get('project_running', False))}
+    return {'running': config.volatile_stop is None and bool(core.get('project_running', False))}
 
 
 # ── Start / Stop Project (统一入口) ─────────────────────────────────────────────
@@ -213,6 +213,9 @@ async def _do_start_project():
     """
     global _start_project_task
     import asyncio as _aio
+    from api.canvas import canvas_changing
+    if canvas_changing() or config.volatile_stop is not None or teardown_running():
+        raise fastapi.HTTPException(409, '画布正在切换或设备仍在停止，请稍后重试')
 
     task = _start_project_task
     if task is not None and not task.done():
@@ -1289,11 +1292,11 @@ def teardown_running() -> bool:
 def canvas_stop_state():
     if teardown_running():
         return 'stopping'
-    return 'unconfirmed' if config.main.get('canvas_stop_pending', False) else 'idle'
+    return 'unconfirmed' if config.volatile_stop is not None or config.main.get('canvas_stop_pending', False) else 'idle'
 
 
 def unconfirmed_stop_message():
-    pending = config.main.get('canvas_stop_pending', False)
+    pending = config.volatile_stop or config.main.get('canvas_stop_pending', False)
     cards = pending.get('cards', []) if isinstance(pending, dict) else []
     labels = dict.fromkeys(f"{card['mcpId']} / {card['toolName']}" for card in cards)
     devices = '：' + '、'.join(labels) if labels else ''
@@ -1352,24 +1355,32 @@ async def _do_stop_project():
 async def _do_stop_project_agent() -> None:
     """第 1 段：记录待确认设备并关掉 agent loop。"""
 
-    core = config.main.get('core', {})
-    pending = config.main.get('canvas_stop_pending', False)
+    pending = config.volatile_stop or config.main.get('canvas_stop_pending', False)
     previous = pending['cards'] if isinstance(pending, dict) else []
     targets = {}
     for card in [*(config.main.get('canvas_layout', {}) or {}).get('cards', []), *previous]:
         if card.get('mcpId') and card.get('toolName'):
             key = (card['mcpId'], card['toolName'], card.get('id', ''))
             targets[key] = dict(zip(('mcpId', 'toolName', 'id'), key))
-    config.main['canvas_stop_pending'] = {'cards': list(targets.values())}
-    core['project_running'] = False
-    config.main['core'] = core
+    await _persist_stop({'cards': list(targets.values())})
     await _notify_stop('project_state', {'running': False})
     print('[stop-project] agent loop stopped')
 
 
+async def _persist_stop(pending):
+    import asyncio
+    config.volatile_stop = pending or {'cards': []}
+    try:
+        await asyncio.to_thread(config.persist_project_stop, pending)
+    except sqlite3.Error:
+        _log.exception('Cannot persist stop state; keeping control disabled and proceeding with device stops')
+    else:
+        config.volatile_stop = None
+
+
 async def _do_stop_project_teardown() -> list[dict]:
     """第 2 段：设备收尾。并行、每卡死线、逐项报进度、允许部分失败。"""
-    cards = config.main['canvas_stop_pending']['cards']
+    cards = (config.volatile_stop or config.main['canvas_stop_pending'])['cards']
     await _notify_stop('project_stop_begin', {
         'cards': [{'tool': c.get('toolName', ''), 'mcp_id': c.get('mcpId', ''),
                    'card_id': c.get('id', '')} for c in cards],
@@ -1378,7 +1389,7 @@ async def _do_stop_project_teardown() -> list[dict]:
     failed = [r for r in results if not r.get('ok')]
     if len(results) == len(cards):
         remaining = [card for card, receipt in zip(cards, results) if not receipt.get('ok')]
-        config.main['canvas_stop_pending'] = {'cards': remaining} if remaining else False
+        await _persist_stop({'cards': remaining} if remaining else False)
     await _notify_stop('project_stop_done', {
         'stopped': len(results) - len(failed),
         'total': len(results),
@@ -1432,6 +1443,9 @@ class ProjectRunningRequest(BaseModel):
 
 @router.put('/project-running')
 async def set_project_running(req: ProjectRunningRequest):
+    from api.canvas import canvas_changing
+    if req.running and (canvas_changing() or config.volatile_stop is not None or teardown_running()):
+        raise fastapi.HTTPException(409, '画布正在切换或设备仍在停止，请稍后重试')
     core = config.main.get('core', {})
     core['project_running'] = req.running
     config.main['core'] = core

@@ -573,6 +573,8 @@ export async function initCanvas(initialMcps) {
       }
     } else if (event.type === 'canvas_editor') {
       _applyEditorState(event.payload?.editor || null, event.payload?.reason || '');
+    } else if (event.type === 'tool_config_timeout') {
+      _showToast(`配置已保存，但 ${event.payload?.mcp_id} / ${event.payload?.tool} 未确认应用，请检查设备连接`);
     } else if (event.type === 'tool_config_updated') {
       _refreshConfiguredTopics(event.payload || {});
     } else if (event.type === 'canvas_layout') {
@@ -842,14 +844,16 @@ function _setupControlButtons() {
   });
 
   document.getElementById('canvas-clear')?.addEventListener('click', _clearCanvas);
-  document.getElementById('canvas-new').onclick = () => _changeCanvas('new');
-  document.getElementById('canvas-copy').onclick = () => _changeCanvas('copy');
+  document.getElementById('canvas-new')?.addEventListener('click', () => _changeCanvas('new'));
+  document.getElementById('canvas-copy')?.addEventListener('click', () => _changeCanvas('copy'));
   const picker = document.getElementById('canvas-library');
-  document.addEventListener('pointerdown', event => { if (!picker.contains(event.target)) picker.open = false; });
-  picker.addEventListener('focusout', event => { if (!picker.contains(event.relatedTarget)) picker.open = false; });
-  picker.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && picker.open) { picker.open = false; picker.querySelector('summary').focus(); }
-  });
+  if (picker) {
+    document.addEventListener('pointerdown', event => { if (!picker.contains(event.target)) picker.open = false; });
+    picker.addEventListener('focusout', event => { if (!picker.contains(event.relatedTarget)) picker.open = false; });
+    picker.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && picker.open) { picker.open = false; picker.querySelector('summary')?.focus(); }
+    });
+  }
 
   document.getElementById('canvas-project-toggle')?.addEventListener('click', () => {
     if (_clearing) { _showToast('正在清空画布，请稍候'); return; }
