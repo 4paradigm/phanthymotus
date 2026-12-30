@@ -721,6 +721,7 @@ async def init_all() -> None:
 def _register_internal_mcps():
     """Register internal MCPs (agentcore, channel) into registry so their
     tool schemas are available for _get_bound_tool_schemas() in llm.py."""
+    from commerce.gate import parse_payable_spec
     mcp_list = config.main.get('services', {}).get('mcp', [])
     for m in mcp_list:
         if m.get('transport') != 'internal':

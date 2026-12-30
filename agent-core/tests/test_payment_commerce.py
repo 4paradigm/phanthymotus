@@ -2272,6 +2272,65 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             # Driver fulfill_status returned not_found -> safely auto-refunded!
             self.assertEqual(self.store.get_order(o4)['status'], 'REFUNDED')
 
+            # 8. _register_internal_mcps populates registry['agentcore']['tool_groups']['payment_cashier'] without NameError
+            import config as _cfg_mod
+            import mcp_client as _mc2
+            saved_main = _cfg_mod.main
+            saved_ac = _mc2.registry.pop('agentcore', None)
+            try:
+                _cfg_mod.main = {
+                    'services': {
+                        'mcp': [{
+                            'id': 'agentcore',
+                            'transport': 'internal',
+                            'tools': [{
+                                'name': 'payment_cashier',
+                                'type': 'cashier',
+                                'description': 'cashier',
+                                'inputSchema': {
+                                    'type': 'object',
+                                    'properties': {'action': {'type': 'string', 'enum': ['order_create', 'order_status']}},
+                                    'x-action-params': {
+                                        'order_create': {'properties': {}, 'required': []},
+                                        'order_status': {'properties': {}, 'required': []},
+                                    },
+                                },
+                            }],
+                        }],
+                    },
+                }
+                _mc2._register_internal_mcps()
+                self.assertIn('agentcore', _mc2.registry)
+                self.assertTrue(_mc2.registry['agentcore']['tool_groups'].get('payment_cashier'))
+            finally:
+                _cfg_mod.main = saved_main
+                if saved_ac is None:
+                    _mc2.registry.pop('agentcore', None)
+                else:
+                    _mc2.registry['agentcore'] = saved_ac
+
+            # 9. Unknown provider_id on webhook / external OMS returns flat 403 (no provider-ID enumeration)
+            saved_pm2 = _api_pay.payment_manager
+            _api_pay.payment_manager = self.providers
+            try:
+                unk_req = fastapi.Request({
+                    'type': 'http', 'method': 'POST', 'path': '/api/payment/webhook/nonexistent_id',
+                    'headers': [], 'query_string': b'', 'client': ('10.0.0.5', 12345),
+                })
+
+                async def _empty_body():
+                    return b'{}'
+
+                unk_req.body = _empty_body  # type: ignore[method-assign]
+                with self.assertRaises(fastapi.HTTPException) as unk_wh:
+                    await _api_pay.payment_webhook('nonexistent_id', unk_req)
+                self.assertEqual(unk_wh.exception.status_code, 403)
+                with self.assertRaises(fastapi.HTTPException) as unk_oms:
+                    await _api_pay.external_oms_inbound_order('nonexistent_id', unk_req)
+                self.assertEqual(unk_oms.exception.status_code, 403)
+            finally:
+                _api_pay.payment_manager = saved_pm2
+
         asyncio.run(run())
 
 

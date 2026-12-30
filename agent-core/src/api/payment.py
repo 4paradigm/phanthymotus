@@ -329,7 +329,8 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
     try:
         adapter = await asyncio.to_thread(payment_manager.get_adapter, provider_id, require_enabled=False)
     except ProviderConfigError as exc:
-        raise fastapi.HTTPException(404, str(exc)) from exc
+        # Flat 403 before signature verification so unauthenticated callers cannot enumerate provider IDs.
+        raise fastapi.HTTPException(403, 'Webhook authentication failed') from exc
     # Never let the signature-authenticated webhook auth exemption cover unsigned dev Mock providers.
     if adapter.provider_type == 'mock':
         require_browser(request)
@@ -365,14 +366,17 @@ async def external_oms_inbound_order(provider_id: str, request: fastapi.Request)
     raw_body = await request.body()
     headers = dict(request.headers)
     try:
-        adapter = await asyncio.to_thread(payment_manager.get_adapter, provider_id, require_enabled=True)
+        adapter = await asyncio.to_thread(payment_manager.get_adapter, provider_id, require_enabled=False)
         if not isinstance(adapter, ExternalOmsAdapter):
-            raise fastapi.HTTPException(400, f'Provider "{provider_id}" is not an external_oms provider')
+            raise fastapi.HTTPException(403, 'External OMS authentication failed')
         payload = adapter.verify_inbound_signature(headers=headers, raw_body=raw_body)
-    except ProviderConfigError as exc:
-        raise fastapi.HTTPException(404, str(exc)) from exc
-    except ProviderOperationError as exc:
-        raise fastapi.HTTPException(403, str(exc)) from exc
+    except (ProviderConfigError, ProviderOperationError) as exc:
+        # Flat 403 before signature verification so unauthenticated callers cannot enumerate provider IDs.
+        raise fastapi.HTTPException(403, 'External OMS authentication failed') from exc
+
+    provider = await asyncio.to_thread(payment_manager.get_provider, provider_id)
+    if not provider or not provider.get('enabled'):
+        raise fastapi.HTTPException(403, 'External OMS provider is disabled')
 
     try:
         res = await order_engine.ingest_external_order(provider_id=provider_id, payload=payload)
