@@ -740,7 +740,7 @@ class TrajectoryPlanner:
         if linear_fallback:
             meta["linear_fallback"] = True
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}")],
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=bool(stop_on_contact), label=f"move:{part}", speed=speed)],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_ancestor=recruited_torso,
@@ -839,7 +839,7 @@ class TrajectoryPlanner:
         samples, dur = self._time_sync_joint_path([q_start.copy(), q_goal], speed=speed)
         min_clear = self._check_path_collision(samples, q_obs)
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, label=f"movej:{part}")],
+            segments=[TrajectorySegment(waypoints=samples, label=f"movej:{part}", speed=speed)],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_ancestor=any(
@@ -916,7 +916,7 @@ class TrajectoryPlanner:
             for i in self.tree.shared_ancestor_indices
         ) if samples.shape[0] > 0 else False
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}")],
+            segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}", speed=speed)],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_ancestor=recruited_torso,
@@ -992,7 +992,7 @@ class TrajectoryPlanner:
             for i in self.tree.shared_ancestor_indices
         ) if samples.shape[0] > 0 else False
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, label=f"spline:{part}")],
+            segments=[TrajectorySegment(waypoints=samples, label=f"spline:{part}", speed=speed)],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_ancestor=recruited_torso,
@@ -1070,7 +1070,7 @@ class TrajectoryPlanner:
                     if sub_pp:
                         for seg in reversed(sub_plan.segments):
                             if seg.waypoints.shape[0] > 0:
-                                rev = TrajectorySegment(waypoints=seg.waypoints[::-1].copy(), stop_on_contact=seg.stop_on_contact, label=seg.label)
+                                rev = TrajectorySegment(waypoints=seg.waypoints[::-1].copy(), stop_on_contact=seg.stop_on_contact, label=seg.label, speed=seg.speed)
                                 segments.append(rev)
                                 q_cur = rev.waypoints[-1].copy()
                 total_dur += sub_plan.duration_s * int(sub_rep) * (2 if sub_pp else 1)
@@ -1165,7 +1165,7 @@ class TrajectoryPlanner:
                 if float(np.max(np.abs(q_end - q_loop_start))) > 0.03:
                     close_samples, close_dur = self._time_sync_joint_path([q_end.copy(), q_loop_start.copy()], speed=speed)
                     close_clear = self._check_path_collision(close_samples, q_obs)
-                    segments.append(TrajectorySegment(waypoints=close_samples, label="loop_close"))
+                    segments.append(TrajectorySegment(waypoints=close_samples, label="loop_close", speed=speed))
                     total_dur += close_dur
                     min_clear = min(min_clear, close_clear)
         elif len(segments) >= 2:
@@ -1248,7 +1248,7 @@ class TrajectoryPlanner:
         min_clear = self._check_path_collision(samples, q_obs)
         meta = {"clamped_to_gaze_limit": True, "gaze_residual_rad": round(sr.max_rot_err_rad, 3)} if clamped_gaze else {}
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=stop_on_contact, label=f"look_at:{part}")],
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=stop_on_contact, label=f"look_at:{part}", speed=speed)],
             duration_s=dur,
             min_clearance_m=min_clear,
             meta=meta,
@@ -1371,7 +1371,7 @@ class TrajectoryPlanner:
             samples, dur = self._time_sync_joint_path([q_cur.copy(), q_goal], speed=step_speed)
             min_clear = self._check_path_collision(samples, q_obs)
             return PlannedTrajectory(
-                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"aperture:{part}")],
+                segments=[TrajectorySegment(waypoints=samples, stop_on_contact=step_soc, label=f"aperture:{part}", speed=step_speed)],
                 duration_s=dur,
                 min_clearance_m=min_clear,
             )
@@ -1641,8 +1641,9 @@ class TrajectoryPlanner:
         samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
         min_clear = self._check_path_collision(samples, q_obs)
         any_soc = any(bool(sub.get("stop_on_contact", False)) for sub in sub_steps)
+        par_speed = max((float(sub.get("speed") or default_speed) for sub in sub_steps), default=default_speed)
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=any_soc, label="parallel")],
+            segments=[TrajectorySegment(waypoints=samples, stop_on_contact=any_soc, label="parallel", speed=par_speed)],
             duration_s=dur,
             min_clearance_m=min_clear,
             recruited_shared_ancestor=any_torso,

@@ -703,7 +703,7 @@ class SpatialActionSequencePlugin:
 
         eff_new_urdf = self._urdf_topic_override or str(descriptor.get("urdf_topic") or "")
         eff_old_urdf = self._eff_urdf_topic_override or str(self._downstream_descriptor.get("urdf_topic") or "")
-        urdf_topic_changed = self._executor is not None and eff_new_urdf != eff_old_urdf
+        urdf_topic_changed = eff_new_urdf != eff_old_urdf
         if self._tree is not None and (
             _model_signature(descriptor) != _model_signature(self._downstream_descriptor)
             or urdf_topic_changed

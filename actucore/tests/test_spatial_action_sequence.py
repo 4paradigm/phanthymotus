@@ -619,6 +619,9 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
     # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    # Changing urdf_topic invalidated the cached model on restart; reload it for the speed check
+    assert plugin._tree is None
+    plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
     bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
@@ -2313,6 +2316,34 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     assert res_tight["ok"] is True
     res_loosen = p_floor.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"z": [0.05, 1.80]}})
     assert res_loosen["ok"] is False and "error" in res_loosen
+
+    # 3. Changed urdf_topic invalidates cached model even without ROS executor
+    p_urdf = _make_loaded_plugin()
+    assert p_urdf._tree is not None
+    p_urdf.dispatch("action_sequence", {"action": "stop"})
+    p_urdf.dispatch("action_sequence", {"action": "config", "urdf_topic": "/other_robot/urdf"})
+    p_urdf.dispatch("action_sequence", {
+        "action": "start",
+        "input_topic": "/robot/joints",
+        "downstream_descriptor": PRISMATIC_DESC,
+    })
+    assert p_urdf._tree is None
+
+    # 4. Trajectory slew clamp honors segment requested speed (never catches up at full act_max_vel)
+    from plugins.spatial.planner import PlannedTrajectory, TrajectorySegment
+    q_jump = np.zeros(tree.dof, dtype=float)
+    q_jump[r_idx] = 0.5
+    slow_traj = PlannedTrajectory(
+        segments=[TrajectorySegment(waypoints=np.array([q_jump]), label="slow_seg", speed=0.1)],
+        duration_s=0.02,
+    )
+    q_zero = np.zeros(tree.dof, dtype=float)
+    engine_slow.start_trajectory("act_slow", slow_traj, q_zero)
+    q_out, _ = engine_slow.step_tick(0.02, q_zero, joint_obs_stamp_ms=int(time.time() * 1000))
+    assert q_out is not None
+    max_allowed_step = float(tree.act_max_vel[r_idx]) * 0.1 * 0.02 + 1e-9
+    assert float(q_out[r_idx]) <= max_allowed_step
+
 
 
 

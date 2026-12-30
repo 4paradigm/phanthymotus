@@ -138,7 +138,6 @@ class CollisionChecker:
 
         self._excluded_pairs: set[tuple[str, str]] = self._build_excluded_pairs()
         self.check_pairs: list[tuple[int, int]] = []
-        self.pruned_pairs: list[list[str]] = []
         self._rebuild_pairs()
 
     @property

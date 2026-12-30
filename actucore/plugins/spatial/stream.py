@@ -609,10 +609,11 @@ class MotionEngine:
                     n_pts = seg.waypoints.shape[0]
                     idx = (n_pts - 1 - self._pt_idx) if self._reverse else self._pt_idx
                     q_target = seg.waypoints[idx].copy()
-                    # Slew strictly within declared act_max_vel (never exceed descriptor velocity)
+                    # Slew strictly within declared act_max_vel scaled by the segment's requested speed
                     q_prev = self._q_cmd.copy()
                     dq = q_target - self._q_cmd
-                    v_cap = self.tree.act_max_vel
+                    seg_speed = max(0.01, min(1.0, float(seg.speed))) if seg.speed is not None else 1.0
+                    v_cap = self.tree.act_max_vel * seg_speed
                     dq_clamped = np.clip(dq, -v_cap * dt, v_cap * dt)
                     self._q_cmd = self._q_cmd + dq_clamped
                     # Clamp to declared joint limits so a joint starting slightly outside
