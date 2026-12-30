@@ -1,5 +1,6 @@
 """Named canvases; existing readers continue to use the active config rows."""
 
+import hashlib
 import json
 from uuid import uuid4
 from canvas_config_keys import shared_rows
@@ -105,3 +106,35 @@ def change(conn, generation, action, name='', target=''):
         state.update(active=target, generation=uuid4().hex)
         _put(conn, INDEX, json.dumps(state))
         return state
+
+
+def offline_canvas(conn, target, *, revision=None, generation=None, document=None):
+    with conn:
+        conn.execute('BEGIN' if revision is None else 'BEGIN IMMEDIATE')
+        state = catalog(conn)
+        if target == state['active']:
+            raise CanvasConflict('这是机器人当前画布，不能离线修改或删除')
+        if target not in state['names']:
+            raise CanvasConflict('该画布已删除，请刷新列表')
+        key = 'canvas_library:' + target
+        row = conn.execute('SELECT value FROM config WHERE key=?', (key,)).fetchone()
+        if not row:
+            raise CanvasConflict('画布快照不存在，请刷新列表')
+        version = hashlib.sha256(row[0].encode()).hexdigest()
+        if revision is None:
+            rows = json.loads(row[0])
+            return {'revision': version, 'generation': state['generation'],
+                    'layout': json.loads(rows.get('canvas_layout', '{}')),
+                    'configs': {name[len('tool_config:'):]: json.loads(value) for name, value in rows.items()
+                                if name.startswith('tool_config:')}}
+        if revision != version or generation != state['generation']:
+            raise CanvasConflict('画布已变更，请重新打开后再操作')
+        if document is None:
+            conn.execute('DELETE FROM config WHERE key=?', (key,))
+            del state['names'][target]
+            _put(conn, INDEX, json.dumps(state))
+        else:
+            rows = {'canvas_layout': json.dumps(document['layout'])}
+            rows.update({'tool_config:' + name: json.dumps(value) for name, value in document['configs'].items()})
+            _put(conn, key, json.dumps(rows))
+        return {'library': public_state(state)}

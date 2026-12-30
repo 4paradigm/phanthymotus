@@ -345,6 +345,64 @@ async def _change_canvas(req):
 
 # ── Editor Lock Endpoints ────────────────────────────────────────────────────
 
+class OfflineLayout(BaseModel, extra='allow'):
+    cards: list[dict] = []
+    connections: list[dict] = []
+    execConnections: list[dict] = []
+    transform: dict = {}
+
+
+class OfflineRevision(BaseModel):
+    session_id: str
+    generation: str
+    revision: str
+
+
+class OfflineSave(OfflineRevision):
+    layout: OfflineLayout
+    configs: dict[str, Any]
+
+
+async def _offline_request(target, request=None, document=None):
+    options = {}
+    if request is not None:
+        if not request.session_id or current_editor() != request.session_id:
+            raise fastapi.HTTPException(423, '请先取得画布编辑权')
+        if canvas_changing():
+            raise fastapi.HTTPException(409, '画布正在切换，请稍后重试')
+        options = dict(revision=request.revision, generation=request.generation, document=document)
+
+    def run():
+        return canvas_library.offline_canvas(config._get_conn(), target, **options)
+
+    try:
+        with writing_canvas():
+            return await asyncio.to_thread(run)
+    except canvas_library.CanvasConflict as exc:
+        raise fastapi.HTTPException(409, str(exc)) from exc
+    except sqlite3.OperationalError as exc:
+        if 'locked' in str(exc).lower() or 'busy' in str(exc).lower():
+            raise fastapi.HTTPException(409, '数据库正忙，请稍后重试') from exc
+        raise
+
+
+@router.get('/library/{target}/offline')
+async def read_offline(target: str):
+    return await _offline_request(target)
+
+
+@router.put('/library/{target}/offline')
+async def save_offline(target: str, request: OfflineSave):
+    return await _offline_request(target, request, {'layout': request.layout.model_dump(exclude_unset=True),
+                                                   'configs': request.configs})
+
+
+@router.delete('/library/{target}/offline')
+async def delete_offline(target: str, request: OfflineRevision):
+    result = await _offline_request(target, request)
+    notify_layout_changed(request.session_id)
+    return result
+
 @router.post('/claim-edit')
 async def claim_edit(body: dict = fastapi.Body(...)):
     """Request edit permission. Returns 423 if someone else is editing."""

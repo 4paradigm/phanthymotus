@@ -1452,6 +1452,14 @@ html, body {
 .canvas-library-item[aria-current=true] { background: var(--accent-dim); color: var(--accent); }
 .canvas-library-item[aria-current=true]::after { content: '✓'; }
 .canvas-library-item:hover { background: var(--bg-hover); }
+.canvas-library-row { display: flex; align-items: center; }
+.canvas-library-row .canvas-library-item { flex: 1; min-width: 0; }
+.canvas-library-row > button:last-child:not(:first-child), #offline-canvas button { border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--bg-card); color: var(--text); padding: 5px 8px; cursor: pointer; }
+#offline-canvas { margin: auto; width: min(90vw, 560px); max-height: 85vh; overflow: auto; padding: 18px; border-radius: var(--radius); border: 1px solid var(--border); color: var(--text); background: var(--bg-card); }
+#offline-canvas::backdrop { background: #0006; }
+#offline-canvas p, #offline-canvas details { margin: 10px 0; }
+#offline-canvas [data-cards] > div { display: flex; justify-content: space-between; align-items: center; padding: 4px; }
+#offline-canvas textarea { display: block; width: 100%; min-height: 7em; font-family: monospace; }
 .canvas-controls .canvas-file-btn { width: auto; padding: 0 6px; gap: 5px; font: inherit; font-size: 12px; white-space: nowrap; }
 .canvas-controls :is(button, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (max-width: 540px) {

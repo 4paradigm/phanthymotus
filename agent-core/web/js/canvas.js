@@ -12,6 +12,7 @@
  */
 
 import { showToast } from './toast.js';
+import { editOfflineCanvas } from './offline-canvas.js';
 import { appendLocalActivity } from './activity-log.js';
 
 import { showTopicDetail } from './detail-panel.js';
@@ -3454,6 +3455,11 @@ async function _sendPing() {
 let _library = null;
 let _changingCanvas = false;
 
+function _openOffline(id, state) {
+  return editOfflineCanvas({id, name: state.names[id], current: state.names[state.active], session: _sessionId,
+    claim: () => _ensureEdit({forLibrary: true}), refresh: _displayLibrary, toast: _showToast});
+}
+
 function _displayLibrary(state) {
   if (!state) return;
   _library = state;
@@ -3469,14 +3475,19 @@ function _displayLibrary(state) {
     button.type = 'button'; button.className = 'canvas-library-item';
     button.setAttribute('aria-current', String(id === state.active));
     const label = document.createElement('span'); label.textContent = name; button.append(label);
-    if (state.protected_ids?.includes(id)) {
+    if (state.protected && id === state.active) {
       const badge = document.createElement('small'); badge.textContent = '原版 · 只读'; button.append(badge);
     }
     button.onclick = () => {
       selector.open = false; trigger.focus();
       if (id !== state.active) _changeCanvas('switch', id);
     };
-    return button;
+    if (id === state.active) return button;
+    const row = document.createElement('div'); row.className = 'canvas-library-row';
+    const edit = document.createElement('button'); edit.type = 'button'; edit.textContent = '离线编辑';
+    edit.setAttribute('aria-label', `离线编辑或删除「${name}」`);
+    edit.onclick = () => { selector.open = false; _openOffline(id, state); };
+    row.append(button, edit); return row;
   }));
 }
 
@@ -3486,6 +3497,14 @@ async function _changeCanvas(action, target = '') {
   if (_projectEditLockReason()) { _showToast(_projectEditLockReason()); return; }
   const name = action === 'switch' ? '' : prompt(action === 'copy' ? '将当前画布另存为：' : '新建空白画布，名称：');
   if (name === null || (action !== 'switch' && !name.trim())) return;
+  if (action === 'copy') {
+    const existing = Object.keys(state.names).find(id => state.names[id] === name.trim());
+    if (existing === state.active && existing !== undefined) { _showToast('这是当前画布，请使用其他名称'); return; }
+    if (existing) {
+      if (confirm(`「${name.trim()}」已存在。打开已有画布离线编辑？不会覆盖。`)) await _openOffline(existing, state);
+      return;
+    }
+  }
   if (action === 'switch' && !confirm(`切换到「${state.names[target]}」？不会启动智能控制。`)) return;
   _changingCanvas = true;
   let reloading = false;
@@ -3510,7 +3529,8 @@ async function _changeCanvas(action, target = '') {
           const data = await saved.json();
           if (!saved.ok) throw Error(data.detail || '未能保存副本');
           _displayLibrary(data.library);
-          _showToast(`副本「${name}」已保存，当前画布未切换`);
+          _updateEditorUI();
+          _showToast(`副本「${name}」已保存，可在画布列表离线编辑`);
           return;
         }
         if (confirm(`${reason}。现在重试停止？`)) {

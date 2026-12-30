@@ -2,10 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { removeOfflineCard } from './offline-canvas.js';
 
 const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
 const handler = source.match(/async function _changeCanvas\([\s\S]*?\n\}/)[0];
 const display = source.match(/function _displayLibrary\([\s\S]*?\n\}/)[0];
+
+test('offline removal drops only the selected card, its links and its instance config', () => {
+  const kept = {id: 'b', mcpId: 'dev', toolName: 'screen'};
+  const edge = {fromCardId: 'b', toCardId: 'b'};
+  const layout = {cards: [{...kept, id: 'a'}, kept], connections: [{fromCardId: 'a', toCardId: 'b'}, edge],
+    execConnections: [{fromCardId: 'b', toCardId: 'a'}]};
+  const configs = {'dev:screen:a': {}, 'dev:screen:b': {}, 'dev:screen': {}};
+  removeOfflineCard(layout, configs, 'a');
+  assert.deepEqual(layout, {cards: [kept], connections: [edge], execConnections: []});
+  assert.deepEqual(configs, {'dev:screen:b': {}, 'dev:screen': {}});
+});
 
 function fixture(overrides = {}) {
   const calls = [];
@@ -30,7 +42,7 @@ for (const consent of [true, false]) {
     const library = {active: 'showroom', protected: true};
     const {ctx, calls, change} = fixture({
       _layoutNeedsRetry: false, prompt: () => '开发', confirm: () => consent,
-      _displayLibrary: state => assert.equal(state, library),
+      _displayLibrary: state => assert.equal(state, library), _updateEditorUI: () => {},
       fetch: async (_, options) => {
         const {action} = JSON.parse(options.body);
         requests.push(action);
@@ -40,7 +52,7 @@ for (const consent of [true, false]) {
     });
     await change('copy');
     assert.deepEqual(requests, consent ? ['copy', 'snapshot'] : ['copy']);
-    assert.deepEqual(calls, consent ? ['副本「开发」已保存，当前画布未切换'] : []);
+    assert.deepEqual(calls, consent ? ['副本「开发」已保存，可在画布列表离线编辑'] : []);
     assert.equal(ctx.document.body.inert, false);
   });
 }
@@ -50,6 +62,14 @@ test('an unsuccessful save leaves the current canvas open and interactive', asyn
   await change();
   assert.deepEqual(calls, ['save', '当前画布未保存，未切换']);
   assert.equal(ctx.document.body.inert, false);
+});
+
+test('reusing a copy name opens the existing offline canvas without creating or replacing it', async () => {
+  const opened = [];
+  const {calls, change} = fixture({prompt: () => ' 另一张画布 ', _openOffline: id => opened.push(id)});
+  await change('copy');
+  assert.deepEqual(opened, ['target']);
+  assert.deepEqual(calls, []);
 });
 
 test('a canvas protected by the server is never pre-saved before switching', async () => {

@@ -58,6 +58,53 @@ def test_editor_handoff():
     assert client.get('/canvas/layout').json()['data'] == original
 
 
+def test_offline_edit_and_delete_never_touch_live_canvas_or_stop_receipt(monkeypatch):
+    from api import config as project
+    app = fastapi.FastAPI()
+    app.include_router(canvas.router)
+    client = TestClient(app)
+    session = {'session_id': 'session'}
+    assert client.post('/canvas/claim-edit', json=session).is_success
+    card = {'id': 'a', 'mcpId': 'missing', 'toolName': 'screen'}
+    config.main['canvas_layout'] = {'cards': [card]}
+    config.main['tool_config:missing:screen'] = {'label': '展厅'}
+    config.main['canvas_stop_pending'] = {'cards': [card]}
+    stop = AsyncMock(side_effect=AssertionError('offline request touched a device'))
+    monkeypatch.setattr(project, 'stop_cards', stop)
+    def library(action, generation, **options):
+        return client.post('/canvas/library', json={**session, 'action': action, 'generation': generation, **options})
+    saved = library('snapshot', '', name='开发').json()['library']
+    target = next(key for key, name in saved['names'].items() if name == '开发')
+    path = f'/canvas/library/{target}/offline'
+    draft = client.get(path).json()
+    payload = {**session, **draft, 'layout': {'cards': []}, 'configs': {'missing:screen': {'label': '开发'}}}
+    assert client.put(path, json={**payload, 'session_id': 'other'}).status_code == 423
+    assert client.put(path, json=payload).is_success
+    assert client.get(path).json()['configs'] == payload['configs']
+    assert client.request('DELETE', path, json=payload).status_code == 409
+    assert library('switch', saved['generation'], target=target).status_code == 409
+    assert config.main['canvas_layout'] == {'cards': [card]}
+    assert config.main['tool_config:missing:screen'] == {'label': '展厅'}
+    assert config.main['canvas_stop_pending'] == {'cards': [card]}
+    stop.assert_not_awaited()
+
+    show_path = '/canvas/library/showroom/offline'
+    assert client.request('DELETE', show_path, json=payload).status_code == 409
+    config.main['canvas_stop_pending'] = False
+    stop.side_effect = None
+    stop.return_value = [{'ok': True}]
+    assert library('switch', saved['generation'], target=target).is_success
+    assert config.main['canvas_layout'] == payload['layout']
+    assert config.main['tool_config:missing:screen'] == {'label': '开发'}
+    assert client.request('DELETE', path, json=payload).status_code == 409
+    showroom = {**client.get(show_path).json(), **session}
+    assert client.put(show_path, json={**showroom, 'layout': {'cards': []}}).is_success
+    showroom = {**client.get(show_path).json(), **session}
+    deleted = client.request('DELETE', show_path, json=showroom).json()['library']
+    assert 'showroom' not in deleted['names'] and 'canvas_library:showroom' not in config.main
+    assert library('snapshot', deleted['generation'], name='展厅').is_success
+
+
 @pytest.mark.parametrize('instance_id', ['', 'screen'], ids=['shared', 'instance'])
 def test_delete_tool_config_only_changes_current_development_copy(instance_id):
     app = fastapi.FastAPI()

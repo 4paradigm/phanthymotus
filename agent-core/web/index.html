@@ -908,6 +908,17 @@
     "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164/examples/jsm/"
 } }
 </script>
+<dialog id="offline-canvas" aria-labelledby="offline-heading">
+  <h3 id="offline-heading">离线编辑画布</h3>
+  <p data-context></p>
+  <div data-cards></div>
+  <details><summary>高级编辑：布局、连线与工具配置（JSON）</summary>
+    <label>布局与连线<textarea data-layout spellcheck="false"></textarea></label>
+    <label>工具配置<textarea data-configs spellcheck="false"></textarea></label>
+  </details>
+  <p data-error role="alert"></p>
+  <div class="modal-footer"><button type="button" data-delete>删除画布</button><button type="button" data-close>关闭</button><button type="button" data-save>保存离线修改</button></div>
+</dialog>
 <script type="module" src="/js/app.js?v=2"></script>
 </body>
 </html>
