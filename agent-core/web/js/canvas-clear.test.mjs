@@ -35,7 +35,7 @@ function fixture({ confirmed = true, editor = true, running = false, known = tru
     _isEditor: editor, _currentEditor: editor ? 'this-tab' : null,
     _sessionId: 'this-tab', _projectRunning: running, _projectStateKnown: known,
     _clearing: false, _layoutGen: 0, _saveTimer: null, _saveDeferred: false,
-    _pendingLayoutSaves: new Set(), _zoom: 1.2, _tx: 10, _ty: 20, _emptyEl: { style: {} },
+    _pendingLayoutSaves: new Set(), _layoutNeedsRetry: false, _zoom: 1.2, _tx: 10, _ty: 20, _emptyEl: { style: {} },
     document: { getElementById: id => id === 'canvas-clear' ? clearButton : null },
     confirm: () => { confirms++; return confirmed; },
     fetch: async (url, options) => {
@@ -71,7 +71,7 @@ test('clear saves one empty layout, removes all cards and stops browser sources'
   assert.equal(f.calls[0].url, '/api/canvas/layout');
   assert.deepEqual(f.calls[0].body, {
     cards: [], connections: [], execConnections: [],
-    transform: { zoom: 1.2, tx: 10, ty: 20 }, session_id: 'this-tab',
+    transform: { zoom: 1.2, tx: 10, ty: 20 }, session_id: 'this-tab', generation: '',
   });
   assert.deepEqual(f.removed, ['sensor', 'remote_mic', 'remote_camera']);
   assert.deepEqual(f.stopped, ['mic', 'camera']);

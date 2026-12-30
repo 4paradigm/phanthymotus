@@ -1,3 +1,4 @@
+import sqlite3
 import time
 from urllib.parse import urlparse
 from typing import List
@@ -11,6 +12,7 @@ from tool_config import find_tool
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
+from log import logger as _log
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
@@ -115,7 +117,7 @@ async def config_status():
 @router.get('/project-running')
 async def get_project_running():
     core = config.main.get('core', {})
-    return {'running': bool(core.get('project_running', False))}
+    return {'running': config.volatile_stop is None and bool(core.get('project_running', False))}
 
 
 # ── Start / Stop Project (统一入口) ─────────────────────────────────────────────
@@ -170,6 +172,10 @@ def order_cards_by_dependency(cards, connections):
 # 正在进行中的那次启动。**是任务句柄，不是布尔标志** —— 见 `_do_start_project`。
 _start_project_task = None
 
+
+def start_project_running() -> bool:
+    return _start_project_task is not None and not _start_project_task.done()
+
 # 整次启动的兜底上限。不是"预期耗时"，是"再久就一定有问题"：`_settle_loading_item`
 # 是 create_task 发出去的，不占这条流程，所以正常情况下这里是秒级；留到 15 分钟是
 # 为了容忍一张卡片在 `start` 里冷下载几个 GB（actucore 的 VLA provider 会）。
@@ -211,6 +217,9 @@ async def _do_start_project():
     """
     global _start_project_task
     import asyncio as _aio
+    from api.canvas import canvas_changing
+    if canvas_changing() or config.volatile_stop is not None or teardown_running():
+        raise fastapi.HTTPException(409, '画布正在切换或设备仍在停止，请稍后重试')
 
     task = _start_project_task
     if task is not None and not task.done():
@@ -1166,7 +1175,7 @@ async def _do_start_project_impl():
 STOP_CARD_TIMEOUT_S = 5.0
 
 
-async def _stop_cards(cards, progress: bool = False) -> list[dict]:
+async def stop_cards(cards, progress: bool = False) -> list[dict]:
     """Send `stop` to each card's instance. Returns one result per card.
 
     `stop` is idempotent — a plugin that is already idle returns
@@ -1184,7 +1193,6 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
     import asyncio as _aio
 
     from api.mcp_manage import mcp_call_tool, MCPCallRequest
-    from api.motus_stream import push_event
 
     targets = [c for c in (cards or [])
                if c.get('mcpId') and c.get('toolName')]
@@ -1195,8 +1203,8 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
         tool_name = card.get('toolName', '')
         entry = {'tool': tool_name, 'mcp_id': card.get('mcpId', ''),
                  'card_id': card.get('id', ''), 'ok': False, 'error': ''}
-        rules = stop_rules(find_tool(card.get('mcpId', ''), tool_name))
         try:
+            rules = stop_rules(find_tool(card.get('mcpId', ''), tool_name))
             async def stop_and_confirm():
                 action = 'stop'
                 while True:
@@ -1237,15 +1245,10 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
         except Exception as error:  # noqa: BLE001
             entry['error'] = str(error) or type(error).__name__
         if progress:
-            try:
-                await push_event({'type': 'project_stop_item', 'payload': {
-                    'tool': entry['tool'], 'mcp_id': entry['mcp_id'],
-                    'card_id': entry['card_id'],
-                    'status': 'stopped' if entry['ok'] else 'error',
-                    'message': entry['error'],
-                }})
-            except Exception as error:  # noqa: BLE001 - 显示失败不影响停止
-                print(f'[stop-project] push item failed: {error}')
+            await _notify_stop('project_stop_item', {
+                'tool': entry['tool'], 'mcp_id': entry['mcp_id'], 'card_id': entry['card_id'],
+                'status': 'stopped' if entry['ok'] else 'error', 'message': entry['error'],
+            })
         return entry
 
     return list(await _aio.gather(*(stop_one(c) for c in targets)))
@@ -1271,7 +1274,7 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
     removed = [c for c in (old_cards or []) if c.get('id') and c.get('id') not in live]
     if not removed:
         return 0
-    results = await _stop_cards(removed)
+    results = await stop_cards(removed)
     count = sum(1 for r in results if r.get('ok'))
     print(f'[layout] stopped {count}/{len(results)} instance(s) for removed '
           f'card(s): {", ".join(c.get("id", "") for c in removed)}')
@@ -1281,12 +1284,57 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
 # 正在进行中的设备收尾。再点一次停止不会并发出第二轮 —— 停止是幂等的，但两轮
 # 并行会让界面上的逐项进度互相覆盖。
 _stop_teardown_task = None
+_stop_setup_task = None
 
 
 def teardown_running() -> bool:
     """设备收尾还在跑吗（给 `/stop-project` 和测试用）。"""
-    task = _stop_teardown_task
-    return task is not None and not task.done()
+    return any(task is not None and not task.done()
+               for task in (_stop_setup_task, _stop_teardown_task))
+
+
+def canvas_stop_state():
+    if teardown_running():
+        return 'stopping'
+    return 'unconfirmed' if config.volatile_stop is not None or config.main.get('canvas_stop_pending', False) else 'idle'
+
+
+def unconfirmed_stop_message():
+    pending = config.volatile_stop or config.main.get('canvas_stop_pending', False)
+    cards = pending.get('cards', []) if isinstance(pending, dict) else []
+    labels = dict.fromkeys(f"{card['mcpId']} / {card['toolName']}" for card in cards)
+    if not labels:
+        return '上次停止尚未确认，请重试停止，完成后即可切换画布'
+    return f'上次停止未确认：{"、".join(labels)}。请检查设备连接后重试停止，再切换画布'
+
+
+async def _notify_stop(event_type, payload):
+    try:
+        from api.motus_stream import push_event
+        await push_event({'type': event_type, 'payload': payload})
+    except Exception:
+        _log.exception('Stop notification failed: %s', event_type)
+
+
+def _log_teardown_failure(task):
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _log.error('Device stop workflow failed', exc_info=error)
+
+
+async def _begin_project_stop():
+    import asyncio
+    global _stop_setup_task
+
+    async def setup():
+        global _stop_teardown_task
+        await _do_stop_project_agent()
+        _stop_teardown_task = asyncio.create_task(_do_stop_project_teardown())
+        _stop_teardown_task.add_done_callback(_log_teardown_failure)
+        return _stop_teardown_task
+
+    if not teardown_running():
+        _stop_setup_task = asyncio.create_task(setup())
+    return await asyncio.shield(_stop_setup_task)
 
 
 async def _do_stop_project():
@@ -1297,7 +1345,7 @@ async def _do_stop_project():
 
     **顺序以前是反的,而那是个安全问题,不只是体验问题。** 原来先逐卡 stop、最后才
     把 `project_running` 翻成 False。于是只要有一张卡片的 MCP 不回应（它本来没有
-    死线，见 `_stop_cards`），在那段挂住的时间里 **agent loop 还活着** —— 还会调
+    死线，见 `stop_cards`），在那段挂住的时间里 **agent loop 还活着** —— 还会调
     TTS、还会驱动执行器。操作者按下「停止」要的恰恰是这件事立刻停下来，而界面在
     那整段时间里没有任何变化,所以他只会再点一次。
 
@@ -1305,40 +1353,54 @@ async def _do_stop_project():
     因为「agent 不再行动」和「每台设备都已停下」是两件不同的事,合成一个状态必然
     有一件是假的。
     """
-    await _do_stop_project_agent()
-    return await _do_stop_project_teardown()
+    task = await _begin_project_stop()
+    return await task
 
 
 async def _do_stop_project_agent() -> None:
-    """第 1 段：关掉 agent loop。一个本地赋值加一次广播,不可能失败。"""
-    from api.motus_stream import push_event
+    """第 1 段：记录待确认设备并关掉 agent loop。"""
 
-    core = config.main.get('core', {})
-    core['project_running'] = False
-    config.main['core'] = core
-    await push_event({'type': 'project_state', 'payload': {'running': False}})
+    pending = config.volatile_stop or config.main.get('canvas_stop_pending', False)
+    previous = pending['cards'] if isinstance(pending, dict) else []
+    targets = {}
+    for card in [*(config.main.get('canvas_layout', {}) or {}).get('cards', []), *previous]:
+        if card.get('mcpId') and card.get('toolName'):
+            key = (card['mcpId'], card['toolName'], card.get('id', ''))
+            targets[key] = dict(zip(('mcpId', 'toolName', 'id'), key))
+    await _persist_stop({'cards': list(targets.values())})
+    await _notify_stop('project_state', {'running': False})
     print('[stop-project] agent loop stopped')
+
+
+async def _persist_stop(pending):
+    import asyncio
+    config.volatile_stop = pending or {'cards': []}
+    try:
+        await asyncio.to_thread(config.persist_project_stop, pending)
+    except sqlite3.Error:
+        _log.exception('Cannot persist stop state; keeping control disabled and proceeding with device stops')
+    else:
+        config.volatile_stop = None
 
 
 async def _do_stop_project_teardown() -> list[dict]:
     """第 2 段：设备收尾。并行、每卡死线、逐项报进度、允许部分失败。"""
-    from api.motus_stream import push_event
-
-    layout = config.main.get('canvas_layout', {})
-    cards = [c for c in (layout.get('cards', []) or [])
-             if c.get('mcpId') and c.get('toolName')]
-    await push_event({'type': 'project_stop_begin', 'payload': {
+    cards = (config.volatile_stop or config.main['canvas_stop_pending'])['cards']
+    await _notify_stop('project_stop_begin', {
         'cards': [{'tool': c.get('toolName', ''), 'mcp_id': c.get('mcpId', ''),
                    'card_id': c.get('id', '')} for c in cards],
-    }})
-    results = await _stop_cards(cards, progress=True)
+    })
+    results = await stop_cards(cards, progress=True)
     failed = [r for r in results if not r.get('ok')]
-    await push_event({'type': 'project_stop_done', 'payload': {
+    if len(results) == len(cards):
+        remaining = [card for card, receipt in zip(cards, results) if not receipt.get('ok')]
+        await _persist_stop({'cards': remaining} if remaining else False)
+    await _notify_stop('project_stop_done', {
         'stopped': len(results) - len(failed),
         'total': len(results),
         'failed': [{'tool': r['tool'], 'card_id': r['card_id'],
                     'message': r['error']} for r in failed],
-    }})
+    })
     print(f'[stop-project] teardown done: {len(results) - len(failed)}/'
           f'{len(results)} stopped'
           + (f', failed: {", ".join(r["tool"] for r in failed)}' if failed else ''))
@@ -1371,29 +1433,11 @@ async def api_stop_project():
     钮状态:让它等完收尾,就等于让「已停止」这件已经为真的事,被一台坏掉的设备拖
     着不敢显示 —— 那正是原来点下去什么也不发生的原因。
     """
-    import asyncio as _aio
-
-    global _stop_teardown_task
-
     # **先取消在飞的那次启动，再停卡片。** 顺序是有意的：反过来的话被停掉的卡片
     # 会被那次仍在继续的启动重新拉起来，而操作者看到的是"停了又自己起来了"。
     cancelled = _cancel_start_project()
 
-    if teardown_running():
-        # 已经在收尾了。不开第二轮：停止本身是幂等的,但两轮并行会让界面上的逐项
-        # 进度互相覆盖。agent loop 此时已经是停的,所以照常回 ok。
-        return {'ok': True, 'cancelled_start': cancelled,
-                'teardown_running': True}
-
-    await _do_stop_project_agent()
-
-    async def _teardown():
-        try:
-            await _do_stop_project_teardown()
-        except Exception as error:  # noqa: BLE001
-            print(f'[stop-project] teardown failed: {error}')
-
-    _stop_teardown_task = _aio.ensure_future(_teardown())
+    await _begin_project_stop()
     return {'ok': True, 'cancelled_start': cancelled, 'teardown_running': True}
 
 
@@ -1404,6 +1448,9 @@ class ProjectRunningRequest(BaseModel):
 
 @router.put('/project-running')
 async def set_project_running(req: ProjectRunningRequest):
+    from api.canvas import canvas_changing
+    if req.running and (canvas_changing() or config.volatile_stop is not None or teardown_running()):
+        raise fastapi.HTTPException(409, '画布正在切换或设备仍在停止，请稍后重试')
     core = config.main.get('core', {})
     core['project_running'] = req.running
     config.main['core'] = core

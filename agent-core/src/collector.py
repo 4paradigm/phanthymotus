@@ -1220,7 +1220,7 @@ def project_running() -> bool:
     每批 spawn 一个后台 subagent —— 没人点过「开始」，机器人对着一台冰箱持续烧 token。
     天轶上一天 3668 个 turn 就是这么来的。
     """
-    return bool((config.main.get('core') or {}).get('project_running', False))
+    return config.volatile_stop is None and bool((config.main.get('core') or {}).get('project_running', False))
 
 
 async def _drain_loop():

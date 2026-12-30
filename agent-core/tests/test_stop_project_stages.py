@@ -112,6 +112,34 @@ def test_agent_loop_stops_before_any_mcp_call(rig):
     assert config_mod.main['core']['project_running'] is False
 
 
+@pytest.mark.parametrize('offline', [False, True])
+def test_failed_notifications_do_not_prevent_device_stops(rig, monkeypatch, offline):
+    from log import handler
+    from collections import deque
+    records = deque(maxlen=50)
+    monkeypatch.setattr(handler, 'record_list', records)
+    recorder = rig.install(Recorder(fail_for={'tts'} if offline else ()))
+    config_mod.main['canvas_stop_pending'] = False
+
+    async def broken_notification(event):
+        raise RuntimeError('test notification outage')
+
+    monkeypatch.setattr('api.motus_stream.push_event', broken_notification)
+    results = run(api_config._do_stop_project())
+    assert sorted((mcp, tool) for mcp, tool, action, _ in recorder.calls if action == 'stop') == sorted(
+        (card['mcpId'], card['toolName']) for card in CARDS)
+    assert config_mod.main['core']['project_running'] is False
+    assert all(result['ok'] for result in results) is not offline
+    for event in ['project_state', 'project_stop_begin', 'project_stop_item', 'project_stop_done']:
+        assert f'Stop notification failed: {event}' in [record.getMessage() for record in records]
+    if offline:
+        assert config_mod.main['canvas_stop_pending'] == {'cards': [CARDS[2]]}
+        reason = api_config.unconfirmed_stop_message()
+        assert 'mcp-1 / tts' in reason and 'asr' not in reason and '重试停止' in reason
+    else:
+        assert api_config.canvas_stop_state() == 'idle'
+
+
 def test_a_hanging_device_does_not_delay_the_agent_stop(rig):
     """一张卡片挂死,`project_running` 仍然要立刻为 False。"""
     rig.install(Recorder(hang_for={'tts'}))
@@ -125,10 +153,27 @@ def test_a_hanging_device_does_not_delay_the_agent_stop(rig):
     run(asyncio.wait_for(scenario(), 5))
 
 
+def test_storage_failure_does_not_skip_device_stop_or_unlock(rig, monkeypatch):
+    import sqlite3
+    original = config_mod.persist_project_stop
+    def locked(pending):
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(config_mod, 'volatile_stop', None)
+    monkeypatch.setattr(config_mod, 'persist_project_stop', locked)
+    results = run(api_config._do_stop_project())
+    assert len(results) == len(CARDS) and all(result['ok'] for result in results)
+    assert run(api_config.get_project_running()) == {'running': False}
+    assert api_config.canvas_stop_state() == 'unconfirmed'
+    monkeypatch.setattr(config_mod, 'persist_project_stop', original)
+    run(api_config._do_stop_project())
+    assert api_config.canvas_stop_state() == 'idle'
+    assert not config_mod.main['core']['project_running']
+
+
 # ── 第 2 段:并行 + 死线 ──────────────────────────────────────────────────────
 
 def test_every_card_gets_a_deadline(rig):
-    run(api_config._stop_cards(CARDS))
+    run(api_config.stop_cards(CARDS))
     assert rig.calls, '一张卡片都没停'
     for _mcp, _tool, action, timeout_s in rig.calls:
         assert action == 'stop'
@@ -137,14 +182,14 @@ def test_every_card_gets_a_deadline(rig):
 
 
 def test_cards_stop_in_parallel(rig):
-    run(api_config._stop_cards(CARDS))
+    run(api_config.stop_cards(CARDS))
     assert rig.concurrent_peak == len(CARDS), \
         f'串行了(峰值并发 {rig.concurrent_peak}),总耗时会是各卡之和'
 
 
 def test_a_hanging_card_does_not_block_the_others(rig):
     rec = rig.install(Recorder(hang_for={'tts'}))
-    results = run(asyncio.wait_for(api_config._stop_cards(CARDS), 5))
+    results = run(asyncio.wait_for(api_config.stop_cards(CARDS), 5))
     ok = {r['tool'] for r in results if r['ok']}
     assert ok == {'remote_mic', 'asr'}, '坏掉的那张卡片不能带走别的'
     bad = [r for r in results if not r['ok']]
@@ -155,7 +200,7 @@ def test_a_hanging_card_does_not_block_the_others(rig):
 
 def test_a_failing_card_is_reported_not_swallowed(rig):
     rig.install(Recorder(fail_for={'asr'}))
-    results = run(api_config._stop_cards(CARDS))
+    results = run(api_config.stop_cards(CARDS))
     bad = [r for r in results if not r['ok']]
     assert len(bad) == 1
     assert bad[0]['tool'] == 'asr'
@@ -173,7 +218,7 @@ def test_unsuccessful_device_receipt_is_not_counted_as_stopped(rig, monkeypatch,
     async def call(*args, **kwargs):
         return reply
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    results = run(api_config._stop_cards(CARDS[:1], progress=True))
+    results = run(api_config.stop_cards(CARDS[:1], progress=True))
     assert results[0]['ok'] is False
     assert 'release_result_unknown' in results[0]['error']
     assert rig.events[-1]['payload']['status'] == 'error'
@@ -191,7 +236,7 @@ def test_a_declined_stop_is_not_a_failed_stop(rig, monkeypatch):
     async def call(*args, **kwargs):
         return {'code': 200, 'data': {'error': 'unknown action: stop'}}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    assert run(api_config._stop_cards(CARDS[:1]))[0]['ok'] is True
+    assert run(api_config.stop_cards(CARDS[:1]))[0]['ok'] is True
 
 
 def test_a_stale_telemetry_read_is_not_a_failed_stop(rig, monkeypatch):
@@ -203,7 +248,7 @@ def test_a_stale_telemetry_read_is_not_a_failed_stop(rig, monkeypatch):
     async def call(*args, **kwargs):
         return {'code': 200, 'data': {'state': 'unknown'}}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    assert run(api_config._stop_cards(CARDS[:1]))[0]['ok'] is True
+    assert run(api_config.stop_cards(CARDS[:1]))[0]['ok'] is True
 
 
 def test_core_does_not_invent_a_release_vocabulary(rig, monkeypatch):
@@ -219,7 +264,7 @@ def test_core_does_not_invent_a_release_vocabulary(rig, monkeypatch):
         return {'code': 200, 'data': {'state': 'active', 'ownership_held': True,
                                       'authority_released': False}}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    assert run(api_config._stop_cards(CARDS[:1]))[0]['ok'] is True
+    assert run(api_config.stop_cards(CARDS[:1]))[0]['ok'] is True
 
 
 def _declare_stop_rules(declaration):
@@ -240,7 +285,7 @@ def test_a_declared_pending_flag_polls_info_without_reissuing_stop(rig, monkeypa
         held = not (action == 'info' and complete)
         return {'code': 200, 'data': {'state': 'idle', 'ownership_held': held}}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    result = run(api_config._stop_cards(CARDS[:1]))[0]
+    result = run(api_config.stop_cards(CARDS[:1]))[0]
     assert result['ok'] is complete
     assert calls[0] == 'stop' and calls.count('stop') == 1 and 'info' in calls
     if not complete:
@@ -256,7 +301,7 @@ def test_a_declared_pending_state_is_honoured(rig, monkeypatch):
         state = 'handing_back' if req.arguments['action'] == 'stop' else 'idle'
         return {'code': 200, 'data': {'state': state}}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    assert run(api_config._stop_cards(CARDS[:1]))[0]['ok'] is True
+    assert run(api_config.stop_cards(CARDS[:1]))[0]['ok'] is True
     assert seen == ['stop', 'info']
 
 
@@ -266,7 +311,7 @@ def test_a_declared_failed_state_fails_the_stop(rig, monkeypatch):
     async def call(*args, **kwargs):
         return {'code': 200, 'data': {'state': 'refused', 'error': 'operator override'}}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    result = run(api_config._stop_cards(CARDS[:1]))[0]
+    result = run(api_config.stop_cards(CARDS[:1]))[0]
     assert result['ok'] is False and 'operator override' in result['error']
 
 
@@ -290,11 +335,11 @@ def test_a_warning_alongside_a_live_state_is_not_a_failure(rig, monkeypatch):
     async def call(*args, **kwargs):
         return {'code': 200, 'data': next(replies)}
     monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
-    assert run(api_config._stop_cards(CARDS[:1]))[0]['ok'] is True
+    assert run(api_config.stop_cards(CARDS[:1]))[0]['ok'] is True
 
 
 def test_cards_without_an_mcp_are_skipped(rig):
-    results = run(api_config._stop_cards(
+    results = run(api_config.stop_cards(
         CARDS + [{'id': 'note', 'mcpId': '', 'toolName': ''}]))
     assert len(results) == len(CARDS)
 
@@ -303,10 +348,10 @@ def test_cards_without_an_mcp_are_skipped(rig):
 
 def test_progress_events_are_only_for_the_stop_button(rig):
     """删卡片触发的清理走同一个函数,但不该在界面上报「设备收尾」。"""
-    run(api_config._stop_cards(CARDS))
+    run(api_config.stop_cards(CARDS))
     assert 'project_stop_item' not in rig.types()
     rig.events = []
-    run(api_config._stop_cards(CARDS, progress=True))
+    run(api_config.stop_cards(CARDS, progress=True))
     assert rig.types().count('project_stop_item') == len(CARDS)
 
 

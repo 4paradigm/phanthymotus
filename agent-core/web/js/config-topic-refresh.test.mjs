@@ -63,6 +63,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
   let changes = 0, saves = 0, persisted;
   document.addEventListener('canvas-topics-updated', () => { changes++; });
   const scope = {
+    _library: null, _displayLibrary() {},
     _cards: cards, inputArgs, inputKey, document, Event, console,
     _allMcps: metadata, _draggingCardId: null, _connections: connections,
     _inputTopicsFor: () => [], _revalidateDerivedTopics() {}, _scheduleRedraw() {},
@@ -242,7 +243,9 @@ for (const mode of [null, 'offline']) {
     await p.info(p.cards()[0], [], { force: true });
     await p.save();
     p.output(mode);
+    const beforeReload = p.cards()[0];
     await p.reload();
+    assert.notStrictEqual(p.cards()[0], beforeReload, 'reload must reconstruct the saved card');
     await p.info(p.cards()[0], [], { force: true });
     p.poll(p.metadata);
     const c = p.cards()[0];

@@ -842,6 +842,7 @@ class LoadRequest(BaseModel):
     includes: list[str] = []            # 与 payload 搭配使用
     confirm: bool = False
     session_id: str = ''                # 画布编辑锁的持有者（前端传自己的）
+    generation: str = ''
     align_versions: bool = False        # 要求所有相关容器与包体记录的 tag 一致
     ref: str = ''                       # /align-device 用：要对齐哪个设备
 
@@ -1032,8 +1033,16 @@ async def apply(request: fastapi.Request, req: LoadRequest):
 
     # 1) 画布 —— deviceRef 换回本机 mcpId
     if BLOCK_CANVAS in includes:
-        applied['canvas'] = await _apply_canvas(payload.get('canvas') or {},
-                                                resolved['mapping'])
+        from api.canvas import guard_canvas_write, writing_canvas
+        try:
+            guard_canvas_write(req.generation)
+        except fastapi.HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            return {'code': 409, 'error': exc.detail}
+        with writing_canvas():
+            applied['canvas'] = await _apply_canvas(payload.get('canvas') or {},
+                                                    resolved['mapping'])
 
     # 2) 技能
     if BLOCK_SKILLS in includes:
