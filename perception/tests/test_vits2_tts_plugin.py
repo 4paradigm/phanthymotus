@@ -607,7 +607,8 @@ def test_speak_without_a_language_reads_by_context(monkeypatch, prepared):
     plugin.dispatch("tts", {"action": "config", "reading_language": "zh"})
     plugin.dispatch("tts", {"action": "speak", "text": "三"})
 
-    assert _wait_until(lambda: len(prepared) == 3)
+    # The frontend logs each call before the synthesis thread records its reading.
+    assert _wait_until(lambda: len(_installed(plugin).readings) == 3)
     assert [call[1] for call in prepared] == ["auto", "auto", "auto"]
     assert _installed(plugin).readings == ["", "", ""]
     assert state["loads"] == 1

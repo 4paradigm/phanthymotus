@@ -24,6 +24,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+from plugins.camera_info import DEPTH_TOPIC_SUFFIXES
+
 from . import camera as camera_mod
 from . import geometry
 from . import view as view_mod
@@ -35,11 +37,7 @@ PREFIX = "measure"
 DEFAULT_TOPIC = "/perception/measure/state"
 TOPIC_FORMAT = "data/json"
 
-# VOP's output suffixes. A hardware depth topic may be `/camera/depth` or a
-# namespaced head camera; the same suffix order is used by navi, so a canvas
-# wired for navigation does not need a second naming convention here.
 _OBJECTS_SUFFIX = "/objects"
-_DEPTH_SUFFIXES = ("/visual_depth", "/camera/head/depth", "/camera/depth", "/depth")
 
 
 def _sensor_qos():
@@ -701,9 +699,8 @@ class MeasurePlugin:
     def _role_of(topic: str) -> str:
         if topic.endswith(_OBJECTS_SUFFIX):
             return "objects"
-        for suffix in _DEPTH_SUFFIXES:
-            if topic.endswith(suffix):
-                return "depth"
+        if topic.endswith(DEPTH_TOPIC_SUFFIXES):
+            return "depth"
         return ""
 
     # ── observations ─────────────────────────────────────────────────────────

@@ -319,8 +319,10 @@ plugins:
     # topic the LLM does not subscribe to.
     #
     # off (default) / compact (17 integer pixel points) / full (17x(x,y,vis)).
-    # Roughly 60 B -> 400 B -> 900 B per person per frame. The skeleton topic is
-    # unaffected by this setting.
+    # With paired depth, poses adds 17 centre-relative offsets and distances in
+    # metres. Compact sends [X,Y,Z] (2 decimals). Full sends [X,Y,Z,vis] (3 decimals
+    # for XYZ) with the same 2D detection score. Off omits all body joints from
+    # poses. The separate skeleton topic is unaffected.
     #
     # The quotes are required: YAML 1.1 parses a bare `off` as boolean false,
     # not the string "off". It happens to work here (an unusable value falls

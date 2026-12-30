@@ -2,13 +2,12 @@
 """
 plugins/pose.py — PosePerceptionPlugin: COCO-17 human keypoints + action labels.
 
-Subscribes to an `image/jpeg` topic, runs a prebuilt TensorRT pose engine
-through `utils.tensorrt_runtime` (letterbox and decode in
-`plugins/vision_runtime.py`, exactly as vop and visual_depth do), and publishes
-what each person in frame is doing. Multi-instance, one instance per input
-topic.
+Each instance runs the TensorRT pose engine on one `image/jpeg` stream.
+An optional registered `image/depth-zlib` input adds COCO-17 offsets and
+distances from each person's projected box centre. All outputs derive from
+the RGB topic, regardless of wiring order. Missing depth leaves the 2D pose intact.
 
-**Three output topics, not one, and that is the design.** agent-core copies the
+**Output topics.** agent-core copies the
 *whole* message of a subscribed topic into the event bus as event text
 (`agent-core/src/topic_subscriber.py`), so every byte published on the topic
 wired to `decision_core` is a byte of LLM context on every frame. 17 keypoints x
@@ -16,14 +15,15 @@ wired to `decision_core` is a byte of LLM context on every frame. 17 keypoints x
 useless to a text model anyway — but it is exactly what the dashboard wants to
 draw. So the fat payload goes somewhere the LLM does not subscribe:
 
-    {input}/poses                data/json      lean: action + bbox + centre
-    {input}/poses/skeleton       sensor/pose2d   full keypoints, for the renderer
+    {input}/poses                data/json      action, centre, optional 2D and 3D body joints
+    {input}/poses/skeleton       sensor/pose2d   2D joints and optional centre-relative 3D data
+    {input}/poses/gesture        data/json      gesture transitions (opt-in)
     {input}/poses/overlay_img    image/jpeg      skeleton drawn on the frame (opt-in)
 
 A dashboard renderer only ever sees one topic — `detail-panel.js` opens a single
 `/ws/bus/{topic}` for the selected port — so an overlay cannot be assembled in
-the browser from two of them. Hence the third topic, which costs a draw and a
-JPEG encode per frame and is therefore off by default.
+the browser from two of them. Drawing and encoding the overlay costs one
+extra JPEG encode per frame, so it is off by default.
 
 The engine loads lazily on the first `start`, like visual_depth: on an 8 GB Orin
 already running vop, depth, OCR, ASR and TTS, memory rather than GPU time is the
@@ -43,7 +43,8 @@ import os
 import queue
 import threading
 import time
-from typing import Optional
+from copy import deepcopy
+from typing import NamedTuple, Optional
 
 import numpy as np
 from rclpy.node import Node
@@ -53,6 +54,9 @@ from std_msgs.msg import String
 
 from utils.ros_lifecycle import dispose_node
 
+from plugins.pose_depth import (
+    DEPTH_FORMAT, MAX_SKEW_NS, DepthStream, box_center, input_pair, input_topics, source_ns,
+)
 from plugins.image_input import BadInput, load_image_bytes
 from plugins.pose_action import (
     ACTION_LABELS_ZH,
@@ -120,6 +124,25 @@ DEFAULT_OUTPUT_TOPIC = "/perception/pose"
 
 # Instance key for the topic-less card, mirroring vop's and tts's.
 _DEFAULT_INSTANCE = "_default"
+
+# Diagnostics stay on the skeleton topic and the affected instance's info.
+_DEPTH_NOTES = {
+    "missing_camera_info": (
+        "启动时缺少相机声明。请确认 RGB 和深度驱动均提供 camera_info，"
+        "深度已对齐彩色并且内参就绪，再停止并重新启动 pose。"),
+    "unregistered": "请确认驱动已将深度图对齐彩色图，并在深度端声明 vendor.registration_to_color=registered，再重新启动 pose。",
+    "unverified_depth": "深度来源未经验证。请接入相机原生的已配准米制深度流。",
+    "camera_mismatch": "相机 ID 缺失或不一致。请检查两路是否来自同一相机视角。",
+    "invalid_calibration": "相机参数无效。请检查两路分辨率、内参 K 和畸变参数 D 是否有效。",
+    "calibration_mismatch": "两路内参不匹配。请检查裁剪、缩放和对应分辨率的内参 K。",
+    "distorted_image": "相机声明的畸变系数 D 非零。请接入已去畸变的图像及对应内参。",
+    "size_mismatch": "请核对 RGB 实际分辨率与驱动声明的宽高是否一致。",
+    "missing_source_time": "RGB 帧缺少有效采集时间戳。请检查驱动的 header.stamp。",
+    "no_depth": "尚未收到带有效时间戳的深度帧。请检查深度连线、出流和时间戳。",
+    "unsynchronized": f"两路采集时间差超过 {MAX_SKEW_NS // 1_000_000} 毫秒。请检查时钟同步及深度出流。",
+    "invalid_depth": "深度帧解码失败。请核对 image/depth-zlib 编码及声明的宽高。",
+    "invalid_pose": "人体关键点格式异常。请检查前 17 个点是否均包含 x、y 和置信度。",
+}
 
 # `s` rather than `n`, chosen deliberately: keypoint precision is not a cosmetic
 # property here, it is the input to the action rules. A noisy wrist breaks the
@@ -314,10 +337,20 @@ TOOLS = [
                 "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "title": "Person detection threshold", "description": "Lower finds more people and more false ones.", "default": 0.4, "scope": "instance"},
                 "fps": {"type": "integer", "minimum": 1, "title": "Frames per second", "description": "How often to look. Below 12 the action model gets too few frames to judge movement, and `info` will say so.", "default": 12, "scope": "instance"},
                 "max_persons": {"type": "integer", "minimum": 1, "title": "Max people per frame", "description": "Most confident first when there are more.", "default": 5, "scope": "instance"},
-                "publish_overlay": {"type": "boolean", "title": "Draw skeleton on the video", "description": "Publishes a second video stream with the skeleton drawn on it. Costs a draw and a JPEG encode per frame, so it is off unless you want to watch or record it.", "default": False, "scope": "instance"},
+                "publish_overlay": {"type": "boolean", "title": "Draw skeleton on the video", "description": "Draws the 2D skeleton and action label. Metric readings and depth status are in poses JSON. Costs a draw and a JPEG encode per frame.", "default": False, "scope": "instance"},
 
                 # ── advanced: what gets published ───────────────────────────
-                "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "The agent's stream is text the model reads every frame, and a skeleton means nothing to it. The dashboard gets the full skeleton on its own topic either way.", "default": "off", "scope": "instance", "advanced": True},
+                "publish_keypoints": {
+                    "type": "string", "enum": list(KEYPOINT_LEVELS),
+                    "title": "Body keypoints in the agent stream",
+                    "description": (
+                        "Off omits body joints from poses. Compact sends [x,y] in whole pixels. "
+                        "Full sends [x,y,confidence]. With registered depth, compact adds [X,Y,Z] "
+                        "and full adds [X,Y,Z,confidence] using the same 2D detection score. "
+                        "Both include 17 offsets and distances from the box centre in metres "
+                        "(compact 2 decimals, full 3). The skeleton stream stays complete."),
+                    "default": "off", "scope": "instance", "advanced": True,
+                },
                 "publish_hand_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Hand keypoints in the agent stream", "description": "Same trade-off as above, for the 42 hand points.", "default": "off", "scope": "instance", "advanced": True},
                 "publish_bbox": {"type": "boolean", "title": "Include pixel boxes", "description": "Adds each person's box in pixels to the agent stream.", "default": True, "scope": "instance", "advanced": True},
                 "kpt_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "title": "Joint visibility threshold", "description": "A joint below this is treated as not seen — neither drawn nor used to judge posture. Better than placing it at a guess.", "default": 0.3, "scope": "instance", "advanced": True},
@@ -348,9 +381,12 @@ TOOLS = [
                 "fall_settle_s": {"type": "number", "minimum": 0.2, "title": "Fall: time on the ground (s)", "description": "How long they must stay down. Bending to pick something up is briefly horizontal too.", "default": DEFAULT_THRESHOLDS["fall_settle_s"], "scope": "instance", "advanced": True},
             },
         },
-        "topic_in": [{"format": "image/jpeg", "desc": "camera image input"}],
+        "topic_in": [
+            {"format": "image/jpeg", "desc": "camera image input"},
+            {"format": DEPTH_FORMAT, "desc": "optional registered metric depth for COCO-17 XYZ"},
+        ],
         "topic_out": [
-            {"format": "data/json", "desc": "per-person action labels and positions"},
+            {"format": "data/json", "desc": "per-person actions, position and optional joint distances from position (m)"},
             {"format": "sensor/pose2d", "desc": "COCO-17 keypoints for the skeleton renderer"},
             {"format": "data/json", "desc": "sparse gesture transitions, one message per change (publish_gesture_events)"},
             {"format": "image/jpeg", "desc": "skeleton drawn on the frame (publish_overlay)"},
@@ -373,7 +409,7 @@ class _PoseNode(Node):
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
                  hand_channel=None, publish_hand_keypoints: str = "off",
-                 hand_gestures=()):
+                 hand_gestures=(), depth_stream=None):
         super().__init__(f"pose_{node_suffix}" if node_suffix else "pose")
         # Topic-less is a supported mode, as in vop and tts: a card driven only
         # by recognize_by_photo has no camera, but still wants somewhere to
@@ -441,6 +477,8 @@ class _PoseNode(Node):
         self._gesture_count = 0
 
         self._sub: Optional[object] = None
+        self._depth_stream = depth_stream
+        self._depth_note = _DEPTH_NOTES.get(depth_stream.state) if depth_stream else None
         self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
@@ -481,11 +519,16 @@ class _PoseNode(Node):
         with self._lifecycle_lock:
             if self._running:
                 return self._status()
-            self._stop_event.clear()
+            if self._stop_event.is_set():
+                return self._status()  # retired after registration, before start
             if self._input_topic and self._sub is None:
                 self._sub = self.create_subscription(
                     CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
                 )
+                if self._depth_stream is not None:
+                    self.create_subscription(
+                        CompressedImage, self._depth_stream.topic,
+                        self._depth_stream.push, _LOW_LAT_QOS)
                 self._worker = threading.Thread(
                     target=self._inference_worker, daemon=True,
                     name=f"pose_worker_{self._input_topic}")
@@ -537,14 +580,14 @@ class _PoseNode(Node):
         self._last_inference_time = now
         # Drop the old frame if the queue is full (no backpressure).
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(msg)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(msg)
             except queue.Full:
                 pass
 
@@ -554,13 +597,13 @@ class _PoseNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                message = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
             try:
                 frame = cv2.imdecode(
-                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
@@ -569,7 +612,7 @@ class _PoseNode(Node):
                     outputs, meta, self._confidence
                 )
                 persons = self._describe(boxes, scores, keypoints, frame, started)
-                self._publish(persons, frame, started)
+                self._publish(persons, frame, started, rgb_ns=source_ns(message))
             except Exception as e:
                 log.error(f"[pose] inference error: {e}", exc_info=True)
 
@@ -652,8 +695,7 @@ class _PoseNode(Node):
                 # resurrect it with a stale score, just say nothing this frame.
                 pass
 
-            cx = (float(box[0]) + float(box[2])) / 2.0
-            cy = (float(box[1]) + float(box[3])) / 2.0
+            cx, cy = box_center(box)
             persons.append({
                 "track": track,
                 "id": track.id,
@@ -684,7 +726,7 @@ class _PoseNode(Node):
         }
         return persons
 
-    def _lean_record(self, person: dict) -> dict:
+    def _lean_record(self, person: dict, skeleton_person: dict) -> dict:
         """Two channels, because two different questions are answered.
 
         `posture` is the shape the body is in — a state, readable from one
@@ -699,9 +741,13 @@ class _PoseNode(Node):
         record = {
             "id": person["id"],
             "position": person["position"],
-            "posture": verdict.get("posture"),
-            "posture_confidence": verdict.get("posture_confidence", 0.0),
         }
+        # Like position, the person's centre is independent of joint detail.
+        joints = skeleton_person.get("keypoints_3d_m")
+        if joints is not None:
+            record["position_3d_m"] = _xyz_m(skeleton_person["position_3d_m"])
+        record["posture"] = verdict.get("posture")
+        record["posture_confidence"] = verdict.get("posture_confidence", 0.0)
         activity = verdict.get("activity")
         if activity:
             record["activity"] = activity["name"]
@@ -720,6 +766,19 @@ class _PoseNode(Node):
             record["keypoints"] = _compact_keypoints(person["keypoints"])
         elif self._publish_keypoints == "full":
             record["keypoints"] = _full_keypoints(person["keypoints"])
+        if joints is not None and "keypoints" in record:
+            # Both arrays follow the same COCO indices as the 2D points, including holes.
+            full = self._publish_keypoints == "full"
+            digits = 3 if full else 2
+            points = [_xyz_m(point, digits) for point in joints]
+            if full:
+                # Reuse the 2D detection score. It does not measure depth quality.
+                for i, point in enumerate(points):
+                    if point is not None:
+                        point.append(record["keypoints"][i][2])
+            record["keypoints_3d_m"] = points
+            record["keypoint_distances_m"] = [
+                _round_m(d, digits) for d in skeleton_person["keypoint_distances_m"]]
         if self._hand_channel is not None:
             hands = person.get("hands") or {}
             # *Which* hands were resolvable is cheap and is the part a text
@@ -745,11 +804,11 @@ class _PoseNode(Node):
         return {
             "id": person["id"],
             "score": person["score"],
-            "bbox": [round(v, 1) for v in person["box"]],
+            "bbox": person["box"],  # round only after sampling the original centre
             "posture": verdict.get("posture"),
             "activity": (verdict["activity"]["name"]
                          if verdict.get("activity") else None),
-            "keypoints": _full_keypoints(self._payload_keypoints(person)),
+            "keypoints": self._payload_keypoints(person),
         }
 
     def _payload_keypoints(self, person: dict):
@@ -780,23 +839,13 @@ class _PoseNode(Node):
 
     def _publish(self, persons: list, frame=None,
                  started: Optional[float] = None, *,
-                 emit_gestures: bool = True) -> None:
+                 emit_gestures: bool = True, rgb_ns: Optional[int] = None) -> None:
         self._detect_count += 1
         self._person_count = len(persons)
         payload = {
             "timestamp": time.time(),
             "count": len(persons),
-            "persons": [self._lean_record(p) for p in persons],
         }
-        if started is not None:
-            # Measured from the start of processing this frame, not its arrival:
-            # queue wait is a function of the fps cap, not of how long inference
-            # takes, and mixing them makes the number unreadable. Same as vop.
-            payload["latency_ms"] = int((time.time() - started) * 1000)
-        message = String()
-        message.data = json.dumps(payload, ensure_ascii=False)
-        self._pub.publish(message)
-
         height, width = ((frame.shape[0], frame.shape[1])
                          if frame is not None and hasattr(frame, "shape")
                          else (0, 0))
@@ -817,6 +866,28 @@ class _PoseNode(Node):
                          else [list(edge) for edge in COCO_SKELETON]),
             "persons": [self._skeleton_record(p) for p in persons],
         }
+        if self._depth_stream is not None and rgb_ns is not None:
+            self._depth_stream.enrich(skeleton, rgb_ns, self._kpt_confidence)
+            depth = skeleton["depth"]
+            # A bad pair must not change calibration or prevent the next pair.
+            self._depth_note = _DEPTH_NOTES.get(depth["state"])
+            # Only the skeleton topic needs the full per-frame diagnostics.
+            payload["depth"] = {"state": depth["state"]}
+            if self._depth_note:
+                depth["note"] = self._depth_note
+        payload["persons"] = [self._lean_record(p, sk)
+                              for p, sk in zip(persons, skeleton["persons"])]
+        if started is not None:
+            payload["latency_ms"] = int((time.time() - started) * 1000)
+        message = String()
+        message.data = json.dumps(payload, ensure_ascii=False)
+        self._pub.publish(message)
+
+        # Round for the wire only. Rounding first can change the sampled
+        # depth pixel or lift a joint's confidence above the visibility gate.
+        for sk in skeleton["persons"]:
+            sk["bbox"] = [round(v, 1) for v in sk["bbox"]]
+            sk["keypoints"] = _full_keypoints(sk["keypoints"])
         skeleton_message = String()
         skeleton_message.data = json.dumps(skeleton, ensure_ascii=False)
         self._pub_skeleton.publish(skeleton_message)
@@ -935,6 +1006,14 @@ def overlay_label(verdict: dict, hand_gestures: Optional[dict] = None) -> str:
     return " | ".join(parts) if parts else "unknown"
 
 
+def _round_m(value, digits=3):
+    return None if value is None else round(value, digits)
+
+
+def _xyz_m(point, digits=3):
+    return None if point is None else [round(v, digits) for v in point]
+
+
 def draw_skeleton(canvas, persons: list, kpt_confidence: float,
                   skeleton=None, with_hands: bool = False) -> None:
     """Draw bones, joints and the action label onto a BGR frame, in place.
@@ -1027,6 +1106,14 @@ _THRESHOLD_KEYS = ("kpt_confidence", "fall_drop_ratio", "fall_drop_window_s",
                    "fall_settle_s")
 
 
+class _CameraInputs(NamedTuple):
+    """Resolved wiring and declarations used together for a single start."""
+    rgb_topic: str
+    depth_topic: str
+    rgb: dict
+    depth: dict
+
+
 class PosePerceptionPlugin:
     PREFIX = "pose"
 
@@ -1097,13 +1184,14 @@ class PosePerceptionPlugin:
         self._hand_model_lock = threading.Lock()
 
         self._nodes: dict[str, _PoseNode] = {}
+        self._node_start_errors: dict[str, str] = {}
         self._instance_configs: dict[str, dict] = {}
         # What the camera feeding each instance said about its optics. `position`
         # here is a normalised lateral offset, so without a field of view it is
         # dimensionless to everyone downstream; passing the declaration on is
         # what lets a consumer turn it into an angle. Guarded by _nodes_lock.
-        self._upstream_camera: dict[str, dict] = {}
-        # Guards _nodes, _instance_configs and _upstream_camera. Every dispatch()
+        self._camera_inputs: dict[str, _CameraInputs] = {}
+        # Guards the per-instance dictionaries above. Every dispatch()
         # runs on its own ThreadingHTTPServer thread, so an unguarded
         # read-modify-write of _nodes can leave a started node unreachable —
         # perception/README.md § "Plugin Concurrency". Never held across
@@ -1413,8 +1501,7 @@ class PosePerceptionPlugin:
             kpts = keypoints[index]
             frame_features = PoseFrame(0.0, box, kpts, merged["kpt_confidence"])
             verdict = classifier.classify_frame(frame_features)
-            cx = (float(box[0]) + float(box[2])) / 2.0
-            cy = (float(box[1]) + float(box[3])) / 2.0
+            cx, cy = box_center(box)
             persons.append({
                 "id": rank,
                 "score": round(float(scores[index]), 2),
@@ -1599,7 +1686,7 @@ class PosePerceptionPlugin:
 
     # ── node lifecycle ───────────────────────────────────────────────────
 
-    def _start_node(self, node_key: str, input_topic: str):
+    def _start_node(self, node_key: str, inputs: _CameraInputs):
         """Create and start a _PoseNode for the given topic.
 
         Registers the node before starting it so a concurrent stop can always
@@ -1608,8 +1695,13 @@ class PosePerceptionPlugin:
         (perception/README.md § "Plugin Concurrency").
         """
         with self._nodes_lock:
-            if node_key in self._nodes:
+            # A stop or a new start may have superseded a cold engine load.
+            if self._camera_inputs.get(node_key) is not inputs or node_key in self._nodes:
                 return
+            input_topic = inputs.rgb_topic
+            depth_stream = None
+            if inputs.depth_topic:
+                depth_stream = DepthStream(inputs.depth_topic, inputs.rgb, inputs.depth)
             merged = self._merged_config(node_key)
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             node = _PoseNode(
@@ -1628,32 +1720,45 @@ class PosePerceptionPlugin:
                 hand_channel=self._hand_channel_for(merged),
                 publish_hand_keypoints=merged["publish_hand_keypoints"],
                 hand_gestures=merged["gesture_whitelist"],
+                depth_stream=depth_stream,
             )
-            self._executor.add_node(node)
             self._nodes[node_key] = node
+            self._executor.add_node(node)
         node.start()
         log.info(f"[pose] node started (background): {input_topic}")
 
-    def _retire_node(self, node_key: str) -> Optional[dict]:
+    def _retire_node(
+        self, node_key: str, *,
+        failed_start: Optional[tuple[_CameraInputs, Exception]] = None,
+    ) -> Optional[dict]:
         """Stop, unregister and destroy one node. Returns its stop() result."""
         with self._nodes_lock:
+            if failed_start is not None:
+                binding, error = failed_start
+                # A late failure must not retire a replacement on the same topic.
+                if self._camera_inputs.get(node_key) is not binding:
+                    return None
+                self._node_start_errors[node_key] = str(error)
+            else:
+                self._node_start_errors.pop(node_key, None)
             node = self._nodes.pop(node_key, None)
             # Goes with the node: a re-wired card answering info() with the
             # optics of a camera it is no longer fed by is worse than answering
             # with nothing, because downstream cannot tell the difference.
-            self._upstream_camera.pop(node_key, None)
+            self._camera_inputs.pop(node_key, None)
         if node is None:
             return None
-        node.request_stop()
-        result = node.stop()
-        # remove-then-destroy via the shared helper: the node must leave the
-        # executor before any handle is destroyed, or the spin thread dies on
-        # InvalidHandle and takes every subscription in the process with it. It
-        # must be destroyed and not merely removed, or the publishers and the
-        # ROS node name leak and the next start trips "Publisher already
-        # registered".
-        dispose_node(self._executor, node, label=f"pose/{node_key}")
-        return result
+        try:
+            node.request_stop()
+            return node.stop()
+        except Exception:
+            if failed_start is None:
+                raise
+            log.exception("[pose] failed to stop partially started node %s", node_key)
+        finally:
+            # Remove before destroying ROS handles. Otherwise InvalidHandle
+            # can kill the spin thread for every subscription in the process.
+            dispose_node(self._executor, node, label=f"pose/{node_key}")
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
         """`{"camera_info": [...]}` for an `info()` answered while loading.
@@ -1666,22 +1771,21 @@ class PosePerceptionPlugin:
         """
         from plugins.camera_info import inherit
 
-        topic = args.get("input_topic") or ""
-        if not topic:
-            topics = args.get("input_topics") or []
-            topic = topics[0] if topics else ""
-        key = instance_id or topic or _DEFAULT_INSTANCE
+        # start has already resolved and saved the RGB declaration. info
+        # can arrive with just the topic names, in depth-first order.
         with self._nodes_lock:
-            upstream = self._upstream_camera.get(key) or {}
-        declared = inherit(upstream, topic=output_topic_for(topic),
+            key = instance_id or next((t for t in input_topics(args)
+                                       if t in self._camera_inputs), None)
+            inputs = self._camera_inputs.get(key)
+        if not inputs or not inputs.rgb_topic:
+            return {}
+        declared = inherit(inputs.rgb, topic=output_topic_for(inputs.rgb_topic),
                            fmt="data/json", stage="perception/pose")
         return {"camera_info": declared} if declared else {}
 
     # ── MCP surface ──────────────────────────────────────────────────────
 
     def get_tools(self) -> list:
-        from copy import deepcopy
-
         tools = deepcopy(TOOLS)
         tools[0]["configSchema"]["properties"]["action_backend"]["default"] = self._action_backend
         return tools
@@ -1701,7 +1805,8 @@ class PosePerceptionPlugin:
                 result = self._retire_node(instance_id)
                 return result if result is not None else {"state": "idle"}
             with self._nodes_lock:
-                keys = list(self._nodes.keys())
+                keys = list(self._camera_inputs)
+                self._node_start_errors.clear()
             stopped = [key for key in keys if self._retire_node(key) is not None]
             return ({"state": "idle", "stopped_instances": stopped} if stopped
                     else {"state": "idle"})
@@ -1786,6 +1891,9 @@ class PosePerceptionPlugin:
 
         with self._nodes_lock:
             nodes = dict(self._nodes)
+            cameras = dict(self._camera_inputs)
+            start_errors = dict(self._node_start_errors)
+            options = self._instance_configs.get(instance_id, {})
         instances = {
             key: {
                 "input": node._input_topic,
@@ -1829,47 +1937,74 @@ class PosePerceptionPlugin:
             for key, node in nodes.items()
         }
 
-        input_topic = args.get("input_topic", "")
-        if not input_topic:
-            topics_list = args.get("input_topics") or []
-            if topics_list:
-                input_topic = topics_list[0]
-        if instance_id and instance_id in nodes:
-            input_topic = nodes[instance_id]._input_topic
-        elif not input_topic and nodes:
-            input_topic = next(iter(nodes.values()))._input_topic
+        # Core sends formats on start only. Reuse the resolved wiring even
+        # when info repeats the topics without their instance ID or formats.
+        topics = input_topics(args)
+        active = nodes.get(instance_id)
+        if not instance_id:
+            for node in nodes.values():
+                depth = node._depth_stream
+                if (not topics or topics == [node._input_topic]
+                        or (depth and set(topics) == {node._input_topic, depth.topic})):
+                    active = node
+                    break
+        if active:
+            input_topic = active._input_topic
+            depth_topic = active._depth_stream.topic if active._depth_stream else ""
+        else:
+            try:
+                input_topic, depth_topic = input_pair(args, defer_untyped=True)
+            except ValueError as error:
+                return {**base, "state": "error", "message": str(error)}
 
         topics_in = ([{"topic": input_topic, "format": "image/jpeg"}]
                      if input_topic else [])
+        if depth_topic:
+            topics_in.append({"topic": depth_topic, "format": DEPTH_FORMAT})
         topics_out = []
-        if input_topic or nodes:
+        if input_topic or active:
             topics_out = [
                 {"topic": output_topic_for(input_topic), "format": "data/json"},
                 {"topic": skeleton_topic_for(input_topic), "format": "sensor/pose2d"},
             ]
-            if any(node._pub_gesture is not None for node in nodes.values()) or (
-                    not nodes and self._publish_gesture_events):
+            # Monitor ports belong to this instance, even if a sibling has
+            # enabled a different set of optional publishers.
+            gestures = (active._pub_gesture is not None if active else
+                        options.get("publish_gesture_events", self._publish_gesture_events))
+            overlay = (active._publish_overlay if active else
+                       options.get("publish_overlay", self._publish_overlay))
+            if gestures:
                 topics_out.append({"topic": gesture_topic_for(input_topic),
                                    "format": "data/json"})
-            if any(node._publish_overlay for node in nodes.values()) or (
-                    not nodes and self._publish_overlay):
+            if overlay:
                 topics_out.append({"topic": overlay_topic_for(input_topic),
                                    "format": "image/jpeg"})
 
         info = {
             **base,
-            "state": "running" if instances else "idle",
+            "state": ("running" if active._running else "loading") if active else "idle",
             "keypoints": N_KEYPOINTS,
             "keypoint_names": list(COCO_KEYPOINTS),
             "action_backend": self._action_backend,
             "action_backend_effective": self._effective_backend(),
             "postures": sorted(POSTURE_LABELS_ZH),
             "instances": instances,
+            **({"depth_calibration": active._depth_stream.state}
+               if active and active._depth_stream else {}),
             "topic_in": topics_in,
             "topic_out": topics_out,
             "desc": ("COCO-17 human keypoints + action labels (TensorRT); "
                      "lean JSON for the agent, full skeleton for the dashboard"),
         }
+        if not active and start_errors:
+            key = instance_id or input_topic or _DEFAULT_INSTANCE
+            if not instance_id and not topics and len(start_errors) == 1:
+                key = next(iter(start_errors))
+            if key in start_errors:
+                info.update(state="error", desc=f"Pose node start failed: {start_errors[key]}")
+        depth_note = active._depth_note if active else None
+        if depth_note:
+            info["depth_note"] = depth_note
 
         # Why the configured backend is not the one running, when that is the
         # case. Without this the card looks like it chose the geometry.
@@ -1946,11 +2081,9 @@ class PosePerceptionPlugin:
         # paired with camera B's distances.
         if topics_out:
             from plugins.camera_info import inherit
-            key = instance_id if instance_id in nodes else (
-                next(iter(nodes), None) if nodes
-                else (instance_id or input_topic or _DEFAULT_INSTANCE))
-            with self._nodes_lock:
-                upstream = self._upstream_camera.get(key) or {}
+            key = next((k for k, n in nodes.items() if n is active),
+                       instance_id or input_topic or _DEFAULT_INSTANCE)
+            upstream = cameras[key].rgb if key in cameras else {}
             declared = inherit(upstream, topic=topics_out[0]["topic"],
                                fmt="data/json", stage="perception/pose")
             if declared:
@@ -1987,51 +2120,82 @@ class PosePerceptionPlugin:
         return "rules" if self._backend_fallback else self._action_backend
 
     def _start(self, args: dict, instance_id: str) -> dict:
-        input_topic = args.get("input_topic")
-        if not input_topic:
-            topics_list = args.get("input_topics") or []
-            if topics_list:
-                input_topic = topics_list[0]
+        try:
+            input_topic, depth_topic = input_pair(args)
+        except ValueError as error:
+            return {"state": "error", "message": str(error)}
         # No topic is a supported mode, as in vop and tts: the card comes up
         # on-demand, loads the engine, owns its publishers and answers
         # recognize_by_photo. It simply has nothing to subscribe to.
         node_key = instance_id or input_topic or _DEFAULT_INSTANCE
-        # Recorded before the node starts, and recorded even when empty, so a
-        # restart that no longer carries a declaration replaces the old entry
-        # rather than leaving one claiming a camera that is no longer wired.
-        if input_topic:
-            from plugins.camera_info import for_topic as _camera_for_topic
-            with self._nodes_lock:
-                self._upstream_camera[node_key] = _camera_for_topic(
-                    args.get("camera_info"), input_topic)
+        from plugins.camera_info import for_topic as _camera_for_topic
 
+        declarations = args.get("camera_info")
         with self._nodes_lock:
             running = self._nodes.get(node_key)
+            previous = self._camera_inputs.get(node_key)
+            # A bare start is idempotent. A start that supplies wiring must
+            # agree with both declarations, even if only the optics changed.
+            if previous and not input_topic and "camera_info" in args:
+                input_topic, depth_topic = previous.rgb_topic, previous.depth_topic
+            inputs = _CameraInputs(input_topic, depth_topic,
+                                   _camera_for_topic(declarations, input_topic),
+                                   _camera_for_topic(declarations, depth_topic))
+            if previous and input_topic and previous != inputs:
+                return {"state": "error", "message": "Stop pose before changing camera inputs"}
+            if running is None:
+                if self._model is None and self._model_load_error:
+                    return {"state": "error",
+                            "message": f"Engine failed to load: {self._model_load_error}"}
+                # Snapshot nested vendor fields and K before starting the worker.
+                if not previous:
+                    inputs = deepcopy(inputs)
+                    self._node_start_errors.pop(node_key, None)
+                    self._camera_inputs[node_key] = inputs
+                if previous or self._model_loading:
+                    return {"state": "loading",
+                            "message": self._model_load_status or "Pose is starting, please wait..."}
+                cold = self._model is None
+                if cold:
+                    self._model_loading = True
         if running is not None:
-            return running.start()
+            # The thread that registered this node owns subscription setup.
+            # A second start must not re-enter a partially failed setup.
+            if not running._running:
+                return {"state": "loading", "message": "Pose is starting, please wait..."}
+            return running._status()
 
-        if self._model is None:
-            if self._model_loading:
-                return {"state": "loading",
-                        "message": (self._model_load_status
-                                    or "Engine is still loading, please wait...")}
-            if self._model_load_error:
-                return {"state": "error",
-                        "message": f"Engine failed to load: {self._model_load_error}"}
-
+        if cold:
             def _bg_start():
-                self._model_loading = True
                 self._model_load_error = None
                 self._model_load_status = None
                 try:
                     self._ensure_model()
-                    self._model_loading = False
-                    self._model_load_status = None
-                    self._start_node(node_key, input_topic)
                 except Exception as error:  # noqa: BLE001
-                    self._model_loading = False
-                    self._model_load_error = str(error)
+                    with self._nodes_lock:
+                        for key in self._camera_inputs.keys() - self._nodes.keys():
+                            self._camera_inputs.pop(key)
+                        self._model_load_error = str(error)
+                        self._model_loading = False
                     log.error(f"[pose] engine load failed: {error}", exc_info=True)
+                    return
+
+                # A stop followed by another start during the load replaces
+                # the original request. Only start the current bindings.
+                while True:
+                    with self._nodes_lock:
+                        pending = [(k, v) for k, v in self._camera_inputs.items()
+                                   if k not in self._nodes]
+                        if not pending:
+                            self._model_load_status = None
+                            self._model_loading = False
+                            return
+                    for key, binding in pending:
+                        try:
+                            self._start_node(key, binding)
+                        except Exception as error:
+                            log.exception("[pose] node start failed for %s", key)
+                            self._retire_node(key, failed_start=(binding, error))
 
             threading.Thread(target=_bg_start, daemon=True,
                              name="pose_model_load").start()
@@ -2039,13 +2203,17 @@ class PosePerceptionPlugin:
                     "output": output_topic_for(input_topic),
                     "message": "Engine loading in background, will start automatically"}
 
-        self._start_node(node_key, input_topic)
+        try:
+            self._start_node(node_key, inputs)
+        except Exception as error:
+            self._retire_node(node_key, failed_start=(inputs, error))
+            raise
         with self._nodes_lock:
-            running = self._nodes.get(node_key)
+            running = self._nodes.get(node_key) if self._camera_inputs.get(node_key) is inputs else None
         if running is None:
             # A concurrent stop retired it between start and lookup.
             return {"state": "idle", "input": input_topic}
-        return running.start()
+        return running._status()
 
     def _config(self, args: dict, instance_id: str) -> dict:
         cfg = {k: v for k, v in args.items()
