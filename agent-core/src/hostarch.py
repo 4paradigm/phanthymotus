@@ -2,7 +2,7 @@
 
 用途：向 resource-center 请求镜像目录时带上本机架构，让它只返回能在本机运行的镜像
 （perception / actucore 是 GPU 平台专用镜像，按 JetPack 大版本 / DRIVE OS 大版本分别
-构建，不能混装；ModelHub 在 JetPack 7 上还要分小版本，见 _jp7_line）。
+构建，不能混装；JetPack 7 和 DRIVE OS 7 还要分小版本，见 _jp7_line / _DRIVEOS_LINE）。
 
 为什么读 /proc/version：已在 JetPack 6 真机（L4T 36.4）验证，agent-core 容器内
 /proc/device-tree 和 /etc/nv_tegra_release **都不存在**，但 /proc/version 仍显示
@@ -55,6 +55,13 @@ _TEGRA_KERNEL_TO_ACC = {
 _JP71_MAX_DRIVER = 580      # R38.x 的驱动大版本；更新的驱动是 R39 / JetPack 7.2
 _NVIDIA_DRIVER_VERSION = '/sys/module/nvidia/version'
 
+# DRIVE OS 7 同样报到小版本：resource-center 对它和 JetPack 7 用同一条规则（只给 tag
+# 小版本 <= 主机的镜像，见 lib/arch.ts minorMatches），之后的 7.x 换了 CUDA / TensorRT，
+# 给它构建的镜像就不会推到 7.0 的机器上。6.1 内核目前只对应 7.0（智元 A3 的 ADU，
+# DRIVE OS 7.0.4.0）；以后的 7.x 若仍是 6.1 内核，会被当成 7.0 —— 和 JetPack 7 读不到驱动
+# 时按 7.1 算一样，失败方向安全：只会少看到新镜像，不会装上跑不了的。
+_DRIVEOS_LINE = 'driveos-7.0'
+
 _TEGRA_RE = re.compile(r'(\d+)\.(\d+)\.\d+\S*-tegra')
 
 
@@ -85,9 +92,9 @@ def _jp7_line() -> str:
 
 @functools.cache
 def acc_arch() -> str:
-    """加速器架构：jetson-jp5 / jetson-jp6 / jetson-jp7.1 / jetson-jp7.2 / driveos-7 / none。
+    """加速器架构：jetson-jp5 / jetson-jp6 / jetson-jp7.1 / jetson-jp7.2 / driveos-7.0 / none。
 
-    JetPack 7 报到小版本（见 _jp7_line），其余报大版本。
+    JetPack 7 和 DRIVE OS 7 报到小版本（见 _jp7_line / _DRIVEOS_LINE），其余报大版本。
 
     ACC_ARCH 环境变量可覆盖（误判时不必重新构建镜像；install.sh 生成的 compose
     已带 env_file: .env）。
@@ -108,6 +115,8 @@ def acc_arch() -> str:
         return ACC_NONE
     if acc == 'jetson-jp7':
         return _jp7_line()
+    if acc == 'driveos-7':
+        return _DRIVEOS_LINE
     return acc
 
 
