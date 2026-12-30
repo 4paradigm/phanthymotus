@@ -119,6 +119,7 @@ async def test_unconfirmed_stop_is_retryable(monkeypatch, interrupted):
     with pytest.raises(fastapi.HTTPException, match='重试停止') as conflict:
         await canvas.change_canvas(change)
     assert conflict.value.headers['X-Canvas-Stop-State'] == 'unconfirmed'
+    assert 'device / sensor' in conflict.value.detail
     retry = AsyncMock(return_value=[{'ok': True}])
     monkeypatch.setattr(project, '_stop_cards', retry)
     await project.api_stop_project()

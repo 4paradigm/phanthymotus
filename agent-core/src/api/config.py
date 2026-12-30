@@ -1,3 +1,4 @@
+import logging
 import time
 from urllib.parse import urlparse
 from typing import List
@@ -11,6 +12,7 @@ from tool_config import find_tool
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
+_log = logging.getLogger(__name__)
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
@@ -1184,7 +1186,6 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
     import asyncio as _aio
 
     from api.mcp_manage import mcp_call_tool, MCPCallRequest
-    from api.motus_stream import push_event
 
     targets = [c for c in (cards or [])
                if c.get('mcpId') and c.get('toolName')]
@@ -1195,8 +1196,8 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
         tool_name = card.get('toolName', '')
         entry = {'tool': tool_name, 'mcp_id': card.get('mcpId', ''),
                  'card_id': card.get('id', ''), 'ok': False, 'error': ''}
-        rules = stop_rules(find_tool(card.get('mcpId', ''), tool_name))
         try:
+            rules = stop_rules(find_tool(card.get('mcpId', ''), tool_name))
             async def stop_and_confirm():
                 action = 'stop'
                 while True:
@@ -1237,15 +1238,10 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
         except Exception as error:  # noqa: BLE001
             entry['error'] = str(error) or type(error).__name__
         if progress:
-            try:
-                await push_event({'type': 'project_stop_item', 'payload': {
-                    'tool': entry['tool'], 'mcp_id': entry['mcp_id'],
-                    'card_id': entry['card_id'],
-                    'status': 'stopped' if entry['ok'] else 'error',
-                    'message': entry['error'],
-                }})
-            except Exception as error:  # noqa: BLE001 - 显示失败不影响停止
-                print(f'[stop-project] push item failed: {error}')
+            await _notify_stop('project_stop_item', {
+                'tool': entry['tool'], 'mcp_id': entry['mcp_id'], 'card_id': entry['card_id'],
+                'status': 'stopped' if entry['ok'] else 'error', 'message': entry['error'],
+            })
         return entry
 
     return list(await _aio.gather(*(stop_one(c) for c in targets)))
@@ -1296,6 +1292,27 @@ def canvas_stop_state():
     return 'unconfirmed' if config.main.get('canvas_stop_pending', False) else 'idle'
 
 
+def unconfirmed_stop_message():
+    pending = config.main.get('canvas_stop_pending', False)
+    cards = pending.get('cards', []) if isinstance(pending, dict) else []
+    labels = dict.fromkeys(f"{card['mcpId']} / {card['toolName']}" for card in cards)
+    devices = '：' + '、'.join(labels) if labels else ''
+    return f'上次停止未确认{devices}。请检查设备连接后重试停止，再切换画布'
+
+
+async def _notify_stop(event_type, payload):
+    try:
+        from api.motus_stream import push_event
+        await push_event({'type': event_type, 'payload': payload})
+    except Exception:
+        _log.exception('Stop notification failed: %s', event_type)
+
+
+def _log_teardown_failure(task):
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _log.error('Device stop workflow failed', exc_info=error)
+
+
 async def _begin_project_stop():
     import asyncio
     global _stop_setup_task
@@ -1304,6 +1321,7 @@ async def _begin_project_stop():
         global _stop_teardown_task
         await _do_stop_project_agent()
         _stop_teardown_task = asyncio.create_task(_do_stop_project_teardown())
+        _stop_teardown_task.add_done_callback(_log_teardown_failure)
         return _stop_teardown_task
 
     if not teardown_running():
@@ -1332,43 +1350,41 @@ async def _do_stop_project():
 
 
 async def _do_stop_project_agent() -> None:
-    """第 1 段：关掉 agent loop。一个本地赋值加一次广播,不可能失败。"""
-    from api.motus_stream import push_event
+    """第 1 段：记录待确认设备并关掉 agent loop。"""
 
     core = config.main.get('core', {})
     pending = config.main.get('canvas_stop_pending', False)
     previous = pending['cards'] if isinstance(pending, dict) else []
     targets = {}
-    for card in [*previous, *(config.main.get('canvas_layout', {}) or {}).get('cards', [])]:
+    for card in [*(config.main.get('canvas_layout', {}) or {}).get('cards', []), *previous]:
         if card.get('mcpId') and card.get('toolName'):
             key = (card['mcpId'], card['toolName'], card.get('id', ''))
             targets[key] = dict(zip(('mcpId', 'toolName', 'id'), key))
     config.main['canvas_stop_pending'] = {'cards': list(targets.values())}
     core['project_running'] = False
     config.main['core'] = core
-    await push_event({'type': 'project_state', 'payload': {'running': False}})
+    await _notify_stop('project_state', {'running': False})
     print('[stop-project] agent loop stopped')
 
 
 async def _do_stop_project_teardown() -> list[dict]:
     """第 2 段：设备收尾。并行、每卡死线、逐项报进度、允许部分失败。"""
-    from api.motus_stream import push_event
-
     cards = config.main['canvas_stop_pending']['cards']
-    await push_event({'type': 'project_stop_begin', 'payload': {
+    await _notify_stop('project_stop_begin', {
         'cards': [{'tool': c.get('toolName', ''), 'mcp_id': c.get('mcpId', ''),
                    'card_id': c.get('id', '')} for c in cards],
-    }})
+    })
     results = await _stop_cards(cards, progress=True)
     failed = [r for r in results if not r.get('ok')]
-    if not failed and len(results) == len(cards):
-        config.main['canvas_stop_pending'] = False
-    await push_event({'type': 'project_stop_done', 'payload': {
+    if len(results) == len(cards):
+        remaining = [card for card, receipt in zip(cards, results) if not receipt.get('ok')]
+        config.main['canvas_stop_pending'] = {'cards': remaining} if remaining else False
+    await _notify_stop('project_stop_done', {
         'stopped': len(results) - len(failed),
         'total': len(results),
         'failed': [{'tool': r['tool'], 'card_id': r['card_id'],
                     'message': r['error']} for r in failed],
-    }})
+    })
     print(f'[stop-project] teardown done: {len(results) - len(failed)}/'
           f'{len(results)} stopped'
           + (f', failed: {", ".join(r["tool"] for r in failed)}' if failed else ''))

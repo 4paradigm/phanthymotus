@@ -110,7 +110,7 @@ export function detailHtml(state) {
         ? `<span class="teardown-note">${_esc(i.message)}</span>` : '';
       return `<div class="teardown-row ${i.status}">`
         + `<span class="teardown-row-icon">${icon}</span>`
-        + `<span class="teardown-row-tool">${_esc(i.tool)}</span>`
+        + `<span class="teardown-row-tool">${i.status === 'error' && i.mcpId ? _esc(i.mcpId) + ' / ' : ''}${_esc(i.tool)}</span>`
         + `${note}${retry}</div>`;
     });
   return rows.join('');

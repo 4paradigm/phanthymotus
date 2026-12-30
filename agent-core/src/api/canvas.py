@@ -292,7 +292,7 @@ async def change_canvas(req: CanvasChange):
     if stop_state == 'stopping':
         raise fastapi.HTTPException(409, '设备正在停止，请等待停止确认后再切换')
     if stop_state == 'unconfirmed':
-        raise fastapi.HTTPException(409, '上次停止未确认，请重试停止后再切换',
+        raise fastapi.HTTPException(409, project.unconfirmed_stop_message(),
                                     headers={'X-Canvas-Stop-State': stop_state})
     if (config.main.get('core', {}).get('project_running') or (starting and not starting.done())):
         raise fastapi.HTTPException(409, '请先停止智能控制，并确认设备已停止后再切换')

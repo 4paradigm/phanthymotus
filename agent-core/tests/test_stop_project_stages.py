@@ -112,6 +112,30 @@ def test_agent_loop_stops_before_any_mcp_call(rig):
     assert config_mod.main['core']['project_running'] is False
 
 
+@pytest.mark.parametrize('offline', [False, True])
+def test_failed_notifications_do_not_prevent_device_stops(rig, monkeypatch, caplog, offline):
+    recorder = rig.install(Recorder(fail_for={'tts'} if offline else ()))
+    config_mod.main['canvas_stop_pending'] = False
+
+    async def broken_notification(event):
+        raise RuntimeError('test notification outage')
+
+    monkeypatch.setattr('api.motus_stream.push_event', broken_notification)
+    results = run(api_config._do_stop_project())
+    assert sorted((mcp, tool) for mcp, tool, action, _ in recorder.calls if action == 'stop') == sorted(
+        (card['mcpId'], card['toolName']) for card in CARDS)
+    assert config_mod.main['core']['project_running'] is False
+    assert all(result['ok'] for result in results) is not offline
+    for event in ['project_state', 'project_stop_begin', 'project_stop_item', 'project_stop_done']:
+        assert f'Stop notification failed: {event}' in caplog.text
+    if offline:
+        assert config_mod.main['canvas_stop_pending'] == {'cards': [CARDS[2]]}
+        reason = api_config.unconfirmed_stop_message()
+        assert 'mcp-1 / tts' in reason and 'asr' not in reason and '重试停止' in reason
+    else:
+        assert api_config.canvas_stop_state() == 'idle'
+
+
 def test_a_hanging_device_does_not_delay_the_agent_stop(rig):
     """一张卡片挂死,`project_running` 仍然要立刻为 False。"""
     rig.install(Recorder(hang_for={'tts'}))
