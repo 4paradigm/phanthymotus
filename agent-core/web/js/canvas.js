@@ -590,9 +590,9 @@ export async function initCanvas(initialMcps) {
 function _withSlamRgbInput(topics, declarations, tool) {
   const ports = topics || [];
   if (tool?.inputSchema?.['x-slam-input-contract'] !== 'motus.slam_input/1') return ports;
-  // Expose optional RGB and direct depth ports on older SLAM cards without changing saved topics or wire indices.
+  // Expose optional LiDAR, RGB, and direct depth ports on SLAM cards without changing saved topics or wire indices.
   const missing = (declarations || []).filter(port => port.optional &&
-    (port.format === 'image/jpeg' || port.format === 'image/depth-zlib') &&
+    (port.format === 'sensor/pointcloud2' || port.format === 'image/jpeg' || port.format === 'image/depth-zlib') &&
     !ports.some(saved => saved.format === port.format));
   return missing.length ? [...ports, ...missing] : ports;
 }
