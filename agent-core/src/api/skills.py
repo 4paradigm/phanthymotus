@@ -308,16 +308,17 @@ async def uninstall_skill(body: dict = fastapi.Body(...)):
         return {'code': 422, 'error': 'slug is required'}
 
     skills_cfg = config.main.get('skills', {'installed': []})
-    before_count = len(skills_cfg['installed'])
-    skills_cfg['installed'] = [s for s in skills_cfg['installed'] if s['slug'] != slug]
+    remaining = [s for s in skills_cfg['installed'] if s['slug'] != slug]
 
-    if len(skills_cfg['installed']) == before_count:
+    if len(remaining) == len(skills_cfg['installed']):
         return {'code': 404, 'error': f'技能 "{slug}" 未安装'}
 
-    config.main['skills'] = skills_cfg
-
-    # 同时停用
+    # 先停用再移除：反过来的话，停用写库失败会留下已卸载技能的加载状态，
+    # 重装同名技能时不经激活就带着指令出现。
     _skills_mod.active_skills.discard(slug)
+
+    skills_cfg['installed'] = remaining
+    config.main['skills'] = skills_cfg
 
     # 随附文件跟着技能走。留下来的话，下一个占用这个 slug 的技能会继承它们 ——
     # 声明里写的是新 sha256，磁盘上躺着旧内容，而激活后读到的是后者。

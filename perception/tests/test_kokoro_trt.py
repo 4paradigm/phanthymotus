@@ -117,8 +117,8 @@ def test_a_voicepack_chosen_earlier_survives_a_rebuild(_female):
 def test_every_engine_has_a_pinned_archive_per_supported_platform_line():
     archives = model_downloader.KOKORO_TRT_ARCHIVES
     assert set(archives) == set(TRT_ENGINES)
-    assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511", "dos70"}
-    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511", "dos70"}
+    assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511", "dos70", "jp71"}
+    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511", "dos70", "jp71"}
     for family in archives.values():
         for entry in family.values():
             assert entry["size"] > 0 and len(entry["sha256"]) == 64

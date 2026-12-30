@@ -9,6 +9,11 @@ Connects to Agent Core via MCP tool calls and exchanges
 audio, images and results over ROS2 DDS topics. On Jetson the vision models and
 the local TTS engines run on TensorRT.
 
+**Platform lines:**
+- **JetPack 5.11 / 6.1 (Orin, ROS 2 Humble):** `perception/Dockerfile.jetson` (`./deploy/build_perception.sh --jp-version 5.11|6.1`)
+- **JetPack 7.1 (Thor, L4T R38.x, ROS 2 Jazzy, CUDA 13.0):** `perception/Dockerfile.jazzy` (`LINE=jp71`) (`./deploy/build_perception.sh --jp-version 7.1`) — see [deploy/jp71/README.md](deploy/jp71/README.md)
+- **DRIVE OS 7.0 (Thor, ROS 2 Jazzy, CUDA 12.8):** `perception/Dockerfile.jazzy` (`LINE=driveos`) (`./deploy/build_perception.sh --driveos-version 7.0`) — see [deploy/driveos/README.md](deploy/driveos/README.md)
+
 ## Saved-map navigation outputs
 
 Load a saved map for localization and navigation with `pointcloud_slam.load_map` (`select_map` previews the map without active navigation; `unload_map` stops localization). Navigation uses a single output port (`data/navigation-map`) carrying both the occupancy grid snapshot (`motus.navigation_map/1`) and live localization samples (`motus.map_pose/1`) tagged with the same `map_id`, integer `revision`, `segment_id` and `frame_id`. The first two output ports continue to provide the 3-D preview and SLAM diagnostics.

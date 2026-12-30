@@ -2,7 +2,7 @@
 #
 # The DRIVE OS images only *run* things; whatever needs nvcc, cuDNN headers or
 # TensorRT headers is built here, once, and the result is published to COS and
-# pinned by sha256 (perception/deploy/driveos/requirements.lock,
+# pinned by sha256 (perception/deploy/driveos/requirements.cuda.lock,
 # utils/install_whisper_turbo.py DOS70_RUNTIME, utils/model_downloader.py).
 # build.sh beside this file has the recipes.
 #

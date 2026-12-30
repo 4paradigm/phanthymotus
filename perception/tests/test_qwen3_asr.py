@@ -104,15 +104,17 @@ def test_sources_prefer_cos_then_public_modelscope(monkeypatch):
     assert install.COS_URL.endswith("/public/qwen3-asr/" + install.REVISION)
 
 
-def test_invalid_jetpack_fails_before_cache_creation(tmp_path):
+@pytest.mark.parametrize("family", ["dos70", "jp71"])
+def test_invalid_jetpack_fails_before_cache_creation(tmp_path, family):
     with pytest.raises(RuntimeError, match="JetPack"):
-        install.ensure_release(tmp_path / "unused", "dos70")
+        install.ensure_release(tmp_path / "unused", family)
     assert not (tmp_path / "unused").exists()
 
 
-def test_runtime_family_comes_from_the_host_not_an_env(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family", ["dos70", "jp71"])
+def test_runtime_family_comes_from_the_host_not_an_env(tmp_path, monkeypatch, family):
     from utils import tensorrt_runtime
-    monkeypatch.setattr(tensorrt_runtime, "tensorrt_family", lambda: "dos70")
+    monkeypatch.setattr(tensorrt_runtime, "tensorrt_family", lambda: family)
     with pytest.raises(RuntimeError, match="only on Jetson Orin.*choose another ASR model"):
         install.ensure_release(tmp_path / "unused")
     assert not (tmp_path / "unused").exists()

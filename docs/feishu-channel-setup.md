@@ -96,7 +96,7 @@ App Secret 只应保存在设备的 Agent Core 配置中，不要写入仓库、
   → 飞书用户
 ```
 
-`channel_reply` 回复当前消息时使用 `source_message_id` 找回精确会话，不会被后到的群聊或私聊改写目标。主动向已配置的对端 Bot 发任务时，改用 `trusted_bot_id`；Core 会根据配置的 `chat_id` 发到固定群，并结构化 `@` 该 Bot。两个参数不能同时使用。
+`channel_reply` 回复当前消息时使用 `source_message_id` 找回精确会话，不会被后到的群聊或私聊改写目标。主动向已配置的对端 Bot 发任务时，改用 `trusted_bot_id`；Core 会根据配置的 `chat_id` 发到固定群，并结构化 `@` 该 Bot。两个参数不能同时使用。连接多张回复卡时，主动 @ 的受信机器人 ID 必须在已连接渠道中唯一。重复 ID 或跨渠道重复消息 ID 会拒绝发送，避免误投到其他群。
 
 ## 4. 机器人什么时候才会 @
 

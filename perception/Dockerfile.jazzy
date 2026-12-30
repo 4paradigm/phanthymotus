@@ -1,34 +1,55 @@
-# ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
-# Base: driveos-base:dos70-jazzy-r2 (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
-# 12.8 runtime, TensorRT 10.13). See deploy/prepare_driveos_base.sh.
+# ── Ubuntu 24.04 / ROS 2 Jazzy / Python 3.12 lines — both Thor platforms ────
+#
+# One file for every self-contained Jazzy line, the way Dockerfile.jetson is one
+# file for JetPack 5.11 and 6.1. LINE picks the line's directory under
+# perception/deploy/ — its CUDA wheel lock, config overrides and compose
+# fragment — and BASE_IMAGE its base. Everything else is the same on both lines,
+# which is exactly why it lives here once: two copies of this file drifted from
+# the first commit that had them.
+#
+#   LINE     BASE_IMAGE                         platform
+#   driveos  driveos-base:dos70-jazzy-r2        DRIVE OS 7.0 (Thor, CUDA 12.8,
+#            (deploy/prepare_driveos_base.sh)   TensorRT 10.13) — the AgiBot A3's ADU
+#   jp71     jetson-base:jp71-jazzy             JetPack 7.1 (Jetson Thor, L4T R38,
+#            (deploy/prepare_jp71_base.sh)      CUDA 13.0, TensorRT 10.13)
+#
+# Both are set by deploy/build_perception.sh (--driveos-version 7.0 /
+# --jp-version 7.1). Neither has a default: a build that forgot one must fail
+# here, not quietly produce one line's application on the other line's base.
 #
 # A separate file from Dockerfile.jetson, not another JP_VERSION branch in it:
 # that file is Humble, cp38/cp310 and CUDA-torch throughout, and every one of
 # its per-line steps (sherpa GPU wheels, the DLA fallback, the ORT CUDA wheel)
-# is about a JetPack base this line does not have. The *application* layout is
+# is about a JetPack base these lines do not have. The *application* layout is
 # the same — /work, /ros_ws, /deploy/service.yml, models fetched at runtime into
-# /models by utils/model_downloader — so a card behaves the same on both.
+# /models by utils/model_downloader — so a card behaves the same on all lines.
 #
-# What this line runs, and why:
-#   face                     CUDA (onnxruntime-gpu built for sm_101; on the A3:
-#                            scrfd 316 → 17 ms, edgeface 58 → 9 ms)
+# What these lines run, and why:
+#   face                     CUDA (onnxruntime-gpu built for the line's CUDA; on
+#                            the A3: scrfd 316 → 17 ms, edgeface 58 → 9 ms)
 #   TTS                      CUDA (sherpa-onnx): first audio mms-th 1760 → 334 ms,
-#                            kokoro 5611 → 871 ms (fp32), matcha ~same
+#                            kokoro 5611 → 871 ms (fp32), matcha ~same (A3);
+#                            phanthyvoice via KokoroORT; vits2-zh-en on TensorRT
+#                            where the line has a bundle (jp71)
 #   ASR, speaker             cpu: SenseVoice int8 is 2x *slower* on the GPU
 #                            (212 vs 441 ms). Measured on the A3, 2026-12-12.
-#   VOP, depth, pose, OCR    TensorRT, engines from the `dos70` bundle family
-#                            (utils/tensorrt_runtime.py picks it on a DRIVE OS
-#                            kernel; utils/model_downloader.py fetches it)
+#   VOP, depth, pose, OCR    TensorRT, engines from the line's bundle family
+#                            (`dos70` / `jp71`: utils/tensorrt_runtime.py picks it
+#                            from the kernel and this image's TensorRT;
+#                            utils/model_downloader.py fetches it)
 #   soundevent               LiteRT (no tflite_runtime wheel for cp312 aarch64)
-#   VITS2                    not offered until a dos70 engine bundle is on COS
 #
 # Build context: repo root.
 #   ./deploy/build_perception.sh --driveos-version 7.0 --mirror tuna
+#   ./deploy/build_perception.sh --jp-version 7.1 --mirror tuna
 # ────────────────────────────────────────────────────────────────────────────
 
-ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy-r2
+ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-ARG PYPI_MIRROR APT_MIRROR
+ARG LINE
+ARG PYPI_MIRROR
+RUN case "${LINE}" in driveos|jp71) ;; \
+      *) echo "LINE must be driveos or jp71 (got '${LINE}')" >&2; exit 1 ;; esac
 
 # ── System packages. OpenCV comes from apt: Ubuntu 24.04's 4.6 has the aruco
 # module the aruco card needs, and it is built against the apt numpy the base
@@ -47,15 +68,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
-# what they import comes from apt above. Same set #463 verified on the ADU.
-COPY perception/deploy/driveos/requirements.lock perception/deploy/driveos/share_onnxruntime.py /tmp/
-RUN pip3 install --require-hashes --no-deps --no-build-isolation \
-        -r /tmp/requirements.lock && \
+# what they import comes from apt above. The shared cp312 PyPI lock plus the
+# line's own CUDA lock (onnxruntime-gpu + sherpa-onnx built for its CUDA, on COS).
+# The shared lock pins name==version (not file URLs), so pip goes through an
+# index: use the one build_common.sh picked (--mirror), not a base's baked-in
+# PIP_INDEX_URL (driveos-base's only resolves inside the Tencent VPC).
+COPY perception/deploy/requirements.cp312.lock perception/deploy/share_onnxruntime.py /tmp/
+COPY perception/deploy/${LINE}/requirements.cuda.lock /tmp/requirements.cuda.lock
+RUN pip3 install ${PYPI_MIRROR:+-i "${PYPI_MIRROR}"} \
+        --require-hashes --no-deps --no-build-isolation \
+        -r /tmp/requirements.cp312.lock -r /tmp/requirements.cuda.lock && \
     # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
     # onnxruntime-gpu's files. In this RUN, or the copies stay in the layer.
     python3 /tmp/share_onnxruntime.py && \
-    rm /tmp/requirements.lock /tmp/share_onnxruntime.py && \
-    # rapidocr ships ONNX models we never load (OCR runs the dos70 TensorRT bundle)
+    rm /tmp/requirements.cp312.lock /tmp/requirements.cuda.lock /tmp/share_onnxruntime.py && \
+    # rapidocr ships ONNX models we never load (OCR runs the TensorRT bundle)
     find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
         -name '*.onnx' -delete
 
@@ -83,7 +110,7 @@ ipa = EspeakBackend("cmn-latn-pinyin").phonemize(["小范"], strip=True)[0]; \
 assert "f" in ipa and "(en)" not in ipa, ipa; print("[build] phonemizer cmn:", ipa)'
 
 # ── audio_msgs, built against Jazzy. Same path as the Jetson image (/ros_ws)
-# so anything that sources /ros_ws/install/setup.bash works on both.
+# so anything that sources /ros_ws/install/setup.bash works on all lines.
 COPY deploy/ros-base/audio_msgs/ /ros_ws/src/audio_msgs/
 RUN cd /ros_ws && . /opt/ros/jazzy/setup.sh && \
     colcon build --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release && \
@@ -96,16 +123,16 @@ COPY perception/main.py     /work/main.py
 COPY perception/plugins/    /work/plugins/
 COPY perception/utils/      /work/utils/
 COPY perception/config.yaml /work/config.base.yaml
-COPY perception/deploy/driveos/config.yaml /tmp/config.driveos.yaml
-COPY perception/deploy/driveos/merge_config.py /tmp/merge_config.py
-RUN python3 /tmp/merge_config.py /work/config.base.yaml /tmp/config.driveos.yaml /work/config.yaml && \
-    rm /tmp/config.driveos.yaml /tmp/merge_config.py
+COPY perception/deploy/${LINE}/config.yaml /tmp/config.line.yaml
+COPY perception/deploy/merge_config.py /tmp/merge_config.py
+RUN python3 /tmp/merge_config.py /work/config.base.yaml /tmp/config.line.yaml /work/config.yaml && \
+    rm /tmp/config.line.yaml /tmp/merge_config.py
 # Thai frontend self_check(): fails the build if the pinned pythainlp/khanaa/wunsen
 # do not behave as plugins/thai_frontend.py expects (same check as the Jetson lines).
 RUN cd /work && python3 -m plugins.thai_frontend
 # Agent Core reads /deploy/service.yml out of the image to merge the compose
 # fragment.
-COPY perception/deploy/driveos/service.yml /deploy/service.yml
+COPY perception/deploy/${LINE}/service.yml /deploy/service.yml
 
 EXPOSE 15720
 EXPOSE 15721

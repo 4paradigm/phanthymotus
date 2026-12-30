@@ -17,12 +17,17 @@ import pytest
 yaml = pytest.importorskip("yaml")
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-# One fragment per platform line: the JetPack images ship deploy/service.yml,
-# the DRIVE OS image deploy/driveos/service.yml. Every rule here holds for both.
-FRAGMENTS = [DEPLOY / "service.yml", DEPLOY / "driveos" / "service.yml"]
+# One fragment per platform line: JetPack 5/6 ship deploy/service.yml,
+# JetPack 7.1 ships deploy/jp71/service.yml, and DRIVE OS ships
+# deploy/driveos/service.yml. Every rule here holds for all of them.
+FRAGMENTS = [
+    DEPLOY / "service.yml",
+    DEPLOY / "jp71" / "service.yml",
+    DEPLOY / "driveos" / "service.yml",
+]
 
 
-@pytest.fixture(scope="module", params=FRAGMENTS, ids=["jetson", "driveos"])
+@pytest.fixture(scope="module", params=FRAGMENTS, ids=["jetson", "jp71", "driveos"])
 def service(request):
     return yaml.safe_load(request.param.read_text())["actucore"]
 

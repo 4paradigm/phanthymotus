@@ -1,7 +1,7 @@
-"""Merge the DRIVE OS overrides (config.yaml here) onto perception/config.yaml.
+"""Merge a platform line's overrides (config.yaml) onto perception/config.yaml.
 
 Deep merge of mappings; anything else in the override replaces the default.
-Run at image build time by perception/Dockerfile.driveos.
+Run at image build time by perception/Dockerfile.jazzy (every Jazzy line).
 """
 
 import sys
