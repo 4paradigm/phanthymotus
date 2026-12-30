@@ -12,6 +12,22 @@ from typing import Any
 from commerce.store import CommerceStore, commerce_store
 
 
+def strip_vendor_prices(obj: Any) -> Any:
+    """Recursively null out vendor-supplied price/cost fields so raw device prices never reach the LLM."""
+    if isinstance(obj, list):
+        return [strip_vendor_prices(v) for v in obj]
+    if isinstance(obj, dict):
+        out_d: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if 'price' in kl or kl in ('cost', 'unit_cost', 'amount_fen'):
+                out_d[k] = None
+            else:
+                out_d[k] = strip_vendor_prices(v)
+        return out_d
+    return obj
+
+
 class PricingError(ValueError):
     """Raised when pricing configuration or order pricing fails validation."""
 
@@ -263,7 +279,9 @@ class PricingService:
             if sku_raw is None:
                 sku_raw = item.get('sku_id', item.get('id'))
             entry = by_sku.get(str(sku_raw)) if sku_raw is not None else None
-            copied = dict(item)
+            # Strip ALL vendor money keys (price_yuan, cost, list_price, original_price, ...)
+            # BEFORE overlaying Core's authoritative price so no raw vendor price leaks on either path.
+            copied = strip_vendor_prices(item)
             if entry is not None and entry.get('unit_price_fen') is not None:
                 copied['price'] = round(entry['unit_price_fen'] / 100.0, 2)
                 copied['price_fen'] = entry['unit_price_fen']

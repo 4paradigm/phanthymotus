@@ -244,7 +244,11 @@ class OrderReconciler:
                 if status == 'PENDING_CHANGE_CONFIRM':
                     pc = order.get('pending_change')
                     if pc and now >= float(pc['expires_at']):
-                        await self._engine.abort_change(order_id=order['id'], confirm_token=pc['confirm_token'])
+                        await self._engine.abort_change(
+                            order_id=order['id'],
+                            confirm_token=pc['confirm_token'],
+                            terminal_status='EXPIRED',
+                        )
                         continue
 
                 # 2. Poll payment status (honouring provider poll_interval_s) + handle TTL expiry

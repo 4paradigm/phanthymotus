@@ -460,8 +460,15 @@ class OrderEngine:
             ),
         }
 
-    async def abort_change(self, *, order_id: str, confirm_token: str, current_turn_id: str = '') -> dict[str, Any]:
-        """Cancel a pending change proposal, lift TV confirmation mask, and restore original QR."""
+    async def abort_change(
+        self,
+        *,
+        order_id: str,
+        confirm_token: str,
+        current_turn_id: str = '',
+        terminal_status: str = 'ABORTED',
+    ) -> dict[str, Any]:
+        """Cancel/expire a pending change proposal, lift TV confirmation mask, and restore original QR."""
         async with self._lock_for(order_id):
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None:
@@ -469,7 +476,8 @@ class OrderEngine:
             pc = await asyncio.to_thread(self._store.get_pending_change, confirm_token)
             if pc is None or pc['order_id'] != order['id']:
                 raise OrderError('确认令牌无效或与订单不匹配', code='invalid_confirm_token')
-            await asyncio.to_thread(self._store.update_pending_change_status, confirm_token, 'ABORTED')
+            final_pc_status = 'EXPIRED' if str(terminal_status).upper() == 'EXPIRED' else 'ABORTED'
+            await asyncio.to_thread(self._store.update_pending_change_status, confirm_token, final_pc_status)
 
             if order['status'] == 'PENDING_CHANGE_CONFIRM':
                 restored = await asyncio.to_thread(
@@ -479,8 +487,8 @@ class OrderEngine:
                     to_status='AWAITING_PAYMENT',
                     expected_from={'PENDING_CHANGE_CONFIRM'},
                     actor=f'llm_turn:{current_turn_id}' if current_turn_id else 'system',
-                    event_type='CHANGE_ABORTED',
-                    detail={'confirm_token': confirm_token},
+                    event_type='CHANGE_EXPIRED' if final_pc_status == 'EXPIRED' else 'CHANGE_ABORTED',
+                    detail={'confirm_token': confirm_token, 'proposal_status': final_pc_status},
                 ) or order
                 provider = await asyncio.to_thread(self._providers.get_provider, restored['provider_id'])
                 await publish_order_update(restored, provider)
@@ -512,8 +520,12 @@ class OrderEngine:
         if pc['status'] != 'PENDING':
             raise OrderError(f'该确认提案已失效（status={pc["status"]}）', code='proposal_not_pending')
         if time.time() > float(pc['expires_at']):
-            await asyncio.to_thread(self._store.update_pending_change_status, confirm_token, 'EXPIRED')
-            await self.abort_change(order_id=order_id, confirm_token=confirm_token, current_turn_id=current_turn_id)
+            await self.abort_change(
+                order_id=order_id,
+                confirm_token=confirm_token,
+                current_turn_id=current_turn_id,
+                terminal_status='EXPIRED',
+            )
             raise OrderError('确认已超时，原付款码已恢复，如需变更请重新确认。', code='confirm_expired')
 
         # CRITICAL SECURITY GUARD: LLM cannot self-confirm in the same turn it proposed the change.

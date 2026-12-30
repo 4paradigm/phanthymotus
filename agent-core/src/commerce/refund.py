@@ -301,6 +301,7 @@ class RefundEngine:
                 return await self._poll_pending_refund_locked(order['id'], out_refund_no)
 
         # Transition order to REFUNDING / PARTIAL_REFUNDING only after refund row is safely reserved.
+        # Abort before calling the gateway if CAS fails (e.g. concurrent ACP moved order to FULFILLED).
         in_progress_status = 'PARTIAL_REFUNDING' if is_partial else 'REFUNDING'
         if order['status'] != in_progress_status:
             transitioned = await asyncio.to_thread(
@@ -312,7 +313,25 @@ class RefundEngine:
                 event_type='AUTO_REFUND_STARTED',
                 detail={'reason_code': reason_code, 'item_keys': target_keys, 'refund_fen': refund_fen},
             )
-            if transitioned is not None:
+            if transitioned is None:
+                fresh = await asyncio.to_thread(self._store.get_order, order['id'])
+                if fresh is None or fresh['status'] != in_progress_status:
+                    if created_new:
+                        await asyncio.to_thread(
+                            self._store.finalize_refund,
+                            out_refund_no,
+                            status='FAILED',
+                            detail=f'Aborted before gateway call: order state CAS conflict (now={(fresh or {}).get("status")})',
+                            actor='refund_engine',
+                        )
+                    return {
+                        'ok': False,
+                        'conflict': True,
+                        'status': (fresh or {}).get('status', 'UNKNOWN'),
+                        'order': fresh or order,
+                    }
+                order = fresh
+            else:
                 order = transitioned
                 await publish_order_update(order, provider)
 

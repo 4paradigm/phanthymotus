@@ -1588,6 +1588,80 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run_counters())
 
+    def test_menu_overlay_strips_vendor_money_keys_and_refund_aborts_on_cas_conflict_and_expired_marker(self):
+        """Successful overlay strips cost/price_yuan; refund aborts on CAS conflict; expired confirm preserves EXPIRED."""
+        # 1. Successful overlay strips vendor cost / price_yuan / list_price on BOTH priced and unpriced items!
+        raw = {
+            'ok': True,
+            'menu': [
+                {'makeConfigId': 101, 'goodsName': '冰美式', 'price': 99.0, 'price_yuan': 99.0, 'cost': 400, 'list_price': 120.0},
+                {'makeConfigId': 888, 'goodsName': '未定价款', 'price': 32.0, 'price_yuan': 32.0, 'cost': 900},
+            ],
+        }
+        overlaid = self.pricing.overlay_menu_prices('armcafe', 'coffee_maker', raw, sku_field='makeConfigId')
+        by_id = {it['makeConfigId']: it for it in overlaid['menu']}
+        # Priced SKU 101 gets Core price ¥18.00 and vendor cost/price_yuan/list_price are nulled out
+        self.assertEqual(by_id[101]['price_fen'], 1800)
+        self.assertIsNone(by_id[101]['price_yuan'])
+        self.assertIsNone(by_id[101]['cost'])
+        self.assertIsNone(by_id[101]['list_price'])
+        # Unpriced SKU 888 has ALL vendor price/cost fields nulled out
+        self.assertIsNone(by_id[888]['price'])
+        self.assertIsNone(by_id[888]['price_yuan'])
+        self.assertIsNone(by_id[888]['cost'])
+
+        async def run():
+            # 2. Expired confirm_change preserves proposal status == 'EXPIRED' (not overwritten to 'ABORTED')
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            prop = await self.engine.request_cancel(order_id=oid, reason='不想喝了', current_turn_id='t1')
+            tok = prop['confirm_token']
+            with self.store._lock:
+                self.store._connect().execute('UPDATE pending_changes SET expires_at = ? WHERE confirm_token = ?', (time.time() - 5, tok))
+                self.store._connect().commit()
+            with self.assertRaises(OrderError) as exp_err:
+                await self.engine.confirm_change(order_id=oid, confirm_token=tok, current_turn_id='t2')
+            self.assertEqual(exp_err.exception.code, 'confirm_expired')
+            self.assertEqual(self.store.get_pending_change(tok)['status'], 'EXPIRED')
+            self.assertEqual(self.store.get_order(oid)['status'], 'AWAITING_PAYMENT')
+
+            # 3. Auto-refund aborts BEFORE calling gateway if transition_order returns None (CAS conflict)
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+
+            gw_calls = {'n': 0}
+            orig_refund = MockPaymentAdapter.refund
+            orig_transition = self.store.transition_order
+
+            async def spy_refund(self_a, **kwargs):
+                gw_calls['n'] += 1
+                return await orig_refund(self_a, **kwargs)
+
+            def cas_fail_once(order_id, **kwargs):
+                if kwargs.get('event_type') == 'AUTO_REFUND_STARTED':
+                    return None
+                return orig_transition(order_id, **kwargs)
+
+            MockPaymentAdapter.refund = spy_refund
+            self.store.transition_order = cas_fail_once
+            try:
+                res = await self.refunds.auto_refund(
+                    oid, reason_code='PRE_DISPATCH_UNAVAILABLE', reason_detail='offline',
+                )
+                self.assertFalse(res.get('ok'))
+                self.assertTrue(res.get('conflict'))
+                self.assertEqual(gw_calls['n'], 0)
+            finally:
+                MockPaymentAdapter.refund = orig_refund
+                self.store.transition_order = orig_transition
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()
