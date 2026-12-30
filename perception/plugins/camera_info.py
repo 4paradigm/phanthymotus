@@ -130,7 +130,7 @@ def inherit(upstream: dict, *, topic: str, fmt: str, stage: str,
     if upstream.get("half_fov_rad") is not None or K is not None:
         source = "inherited"
 
-    return [{
+    entry = {
         "schema": SCHEMA,
         "topic": topic,
         "format": fmt,
@@ -148,7 +148,13 @@ def inherit(upstream: dict, *, topic: str, fmt: str, stage: str,
         "measured_on": upstream.get("measured_on") or "",
         "pipeline": pipeline,
         "vendor": dict(upstream.get("vendor") or {}),
-    }]
+    }
+    # Physical camera-to-parent extrinsics do not change when a processor
+    # resizes or runs detection on the image; carry them forward intact so
+    # 3D manipulation cards (e.g. armnavi) receive the same calibration chain.
+    if isinstance(upstream.get("extrinsics"), dict):
+        entry["extrinsics"] = dict(upstream["extrinsics"])
+    return [entry]
 
 
 def camera_id(declaration: dict) -> str:

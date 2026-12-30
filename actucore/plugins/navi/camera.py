@@ -25,163 +25,28 @@ from __future__ import annotations
 
 import math
 
-SCHEMA = "motus.camera/1"
+from ..camera_optics import (
+    SCHEMA,
+    camera_id,
+    for_topic,
+    half_fov,
+    half_vfov,
+    horizontal_intrinsics,
+    vertical_intrinsics,
+)
 
-
-def for_topic(declarations, topic: str) -> dict:
-    """The declaration covering `topic`, or `{}`.
-
-    How a consumer joins: it already knows which topic it bound as its depth
-    input, so it looks that topic up. Not by position in the list — a card may
-    publish several ports and a consumer may have several inputs — and not by
-    the upstream card's name, which would undo the reason this card dispatches
-    inputs by what they carry.
-
-    `declarations` is what agent-core passes on `start`: a mapping from topic to
-    declaration. A list is accepted too, so this also works when handed a
-    card's raw `info()` output.
-    """
-    if isinstance(declarations, dict):
-        entry = declarations.get(topic)
-        return entry if isinstance(entry, dict) else {}
-    for entry in declarations or ():
-        if isinstance(entry, dict) and entry.get("topic") == topic:
-            return entry
-    return {}
-
-
-def horizontal_intrinsics(declaration):
-    """Calibration width, focal length and principal point, in pixels."""
-    if declaration.get("schema") != SCHEMA:
-        return None
-    k = declaration.get("K")
-    if not isinstance(k, (list, tuple)) or len(k) != 9:
-        return None
-    width, fx, cx = declaration.get("width"), k[0], k[2]
-    if not all(type(v) in (int, float) and math.isfinite(v) for v in (width, fx, cx)):
-        return None
-    return (width, fx, cx) if width > 0 and fx > 0 and 0 <= cx < width else None
-
-
-def vertical_intrinsics(declaration: dict) -> tuple[int, float, float] | None:
-    """Read the vertical axis of the rectified depth camera calibration."""
-    if horizontal_intrinsics(declaration) is None:
-        return None
-    height = declaration.get("height")
-    k = declaration["K"]
-    if type(height) is not int or height <= 0 or k[3] != 0:
-        return None
-    fy, cy = k[4], k[5]
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (fy, cy)):
-        return None
-    try:
-        fy, cy = float(fy), float(cy)
-    except OverflowError:
-        return None
-    if not (0 < fy < math.inf and 0 <= cy < height and math.isfinite(height / fy)):
-        return None
-    return height, fy, cy
-
-
-def half_fov(declaration: dict) -> tuple:
-    """`(half_fov_rad, source)` for the horizontal axis, or `(None, reason)`.
-
-    **`K` wins over the declared angle when both are present.** A calibration
-    matrix is solved from many observations; the angle beside it is usually a
-    tape measure and some trigonometry. Preferring the coarser number because it
-    sits in a handier field would be backwards.
-
-    Anything unusable returns `None` with a reason fit to put in front of an
-    operator, rather than a default — telling the two apart is the entire point
-    of the format, and a consumer that substitutes a plausible number here
-    recreates the bug it was written to prevent.
-    """
-    if not isinstance(declaration, dict) or not declaration:
-        return None, "没有声明"
-
-    schema = declaration.get("schema")
-    if schema != SCHEMA:
-        return None, f"schema 是 {schema!r}，不是 {SCHEMA!r}"
-
-    K = declaration.get("K")
-    width = declaration.get("width")
-    if isinstance(K, (list, tuple)) and len(K) == 9 and width:
-        try:
-            fx, width = float(K[0]), float(width)
-        except (TypeError, ValueError):
-            fx = 0.0
-        if fx > 0 and width > 0:
-            return math.atan((width / 2.0) / fx), "derived-from-K"
-
-    angle = declaration.get("half_fov_rad")
-    if angle is None:
-        return None, "声明里没有视场角"
-    if isinstance(angle, bool) or not isinstance(angle, (int, float)):
-        return None, f"half_fov_rad 不是数字：{angle!r}"
-    angle = float(angle)
-    if not 0.0 < angle < math.pi / 2:
-        # The driver's `build()` refuses these, so reaching here means a card
-        # that did not go through it. Named rather than clamped: the likeliest
-        # cause is the full angle in a half-angle field, and silently halving it
-        # would be a guess about somebody else's bug.
-        return None, (f"half_fov_rad={angle:.3f} 不在 (0, π/2) 内 —— 这个字段是"
-                      f"**半**视场角，填进来的像是全视场角")
-
-    source = declaration.get("source") or "unspecified"
-    return angle, str(source)
-
-
-def half_vfov(declaration: dict) -> tuple:
-    """`(half_vfov_rad, source)` for the vertical axis, or `(None, reason)`."""
-    if not isinstance(declaration, dict) or not declaration:
-        return None, "没有声明"
-
-    schema = declaration.get("schema")
-    if schema != SCHEMA:
-        return None, f"schema 是 {schema!r}，不是 {SCHEMA!r}"
-
-    K = declaration.get("K")
-    height = declaration.get("height")
-    if isinstance(K, (list, tuple)) and len(K) == 9 and height:
-        try:
-            fy, h = float(K[4]), float(height)
-        except (TypeError, ValueError):
-            fy, h = 0.0, 0.0
-        if fy > 0 and h > 0:
-            return math.atan((h / 2.0) / fy), "derived-from-K"
-
-    angle = declaration.get("half_vfov_rad")
-    if angle is not None:
-        if isinstance(angle, bool) or not isinstance(angle, (int, float)):
-            return None, f"half_vfov_rad 不是数字：{angle!r}"
-        angle = float(angle)
-        if not 0.0 < angle < math.pi / 2:
-            return None, f"half_vfov_rad={angle:.3f} 不在 (0, π/2) 内"
-        source = declaration.get("source") or "unspecified"
-        return angle, str(source)
-
-    hfov, _ = half_fov(declaration)
-    width = declaration.get("width")
-    if hfov is not None and width and height:
-        try:
-            w, h = float(width), float(height)
-        except (TypeError, ValueError):
-            w, h = 0.0, 0.0
-        if w > 0 and h > 0:
-            return math.atan(math.tan(hfov) * (h / w)), "derived-from-aspect"
-
-    return None, "声明里没有垂直视场角"
-
-
-def camera_id(declaration: dict) -> str:
-    """The camera identity, which survives every stage of the chain.
-
-    What makes "these two inputs are looking through the same lens" a checkable
-    statement rather than an assumption.
-    """
-    if not isinstance(declaration, dict):
-        return ""
-    return str(declaration.get("id") or "")
+__all__ = [
+    "SCHEMA",
+    "for_topic",
+    "horizontal_intrinsics",
+    "vertical_intrinsics",
+    "half_fov",
+    "half_vfov",
+    "camera_id",
+    "ground_origin",
+    "mount_topic",
+    "capture_mount",
+]
 
 
 #: Parent frames whose origin is the body centre projected onto the ground.

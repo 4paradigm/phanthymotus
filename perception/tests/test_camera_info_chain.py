@@ -120,6 +120,23 @@ def test_the_two_axes_scale_independently():
     assert K[8] == 1.0, "底行不是像素量，不该缩放"
 
 
+def test_extrinsics_survives_processor_resize_unchanged():
+    """Resizing an image does not move the physical camera relative to base_link."""
+    extr = {
+        "schema": "motus.camera_extrinsics/1",
+        "mount": "eye_to_hand",
+        "parent_frame": "base_link",
+        "translation": [0.3, 0.0, 0.9],
+        "quaternion": [0.0, 0.0, 0.0, 1.0],
+        "source": "measured",
+    }
+    entry = _depth_entry(extrinsics=extr)
+    assert entry["extrinsics"] == extr
+    # Absent extrinsics stays absent (backward-compatible)
+    plain = _depth_entry()
+    assert "extrinsics" not in plain
+
+
 def test_D_survives_unchanged_because_it_is_dimensionless():
     up = _upstream(D=[-0.31, 0.11, 0.0, 0.0])
     assert _depth_entry_from(up)["D"] == [-0.31, 0.11, 0.0, 0.0]
