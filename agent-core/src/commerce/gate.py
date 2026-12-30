@@ -1,5 +1,8 @@
 """Canvas payment wiring, x-payable security gate, and LLM turn context propagation.
 
+Authoritative cross-repo `motus.payable/1` contract spec:
+`phanthymotus-driver/README_dev.md` § "Payable Devices (motus.payable/1)".
+
 Enforces the Core half of the Double-Gate architecture:
   1. Parses `canvas_layout.payableConnections` (`payment_cashier` -> `x-payable` cards).
   2. Hides raw `x-payable.actions` AND internal framework actions (`catalog`, `quote`,

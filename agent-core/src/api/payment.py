@@ -204,6 +204,7 @@ async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
     import config
     import mcp_client
     from commerce.gate import get_payable_spec_for_tool
+    policy_by_key = {(p['mcp_id'], p['tool_name']): p for p in policies}
     payable_tools = []
     for m in config.main.get('services', {}).get('mcp', []) or []:
         mid = m.get('id', '')
@@ -213,13 +214,22 @@ async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
             tname = t.get('name', '')
             spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
             if spec and not spec.get('malformed'):
+                pol = policy_by_key.get((mid, tname)) or {
+                    'mcp_id': mid,
+                    'tool_name': tname,
+                    'payment_mode': 'required',
+                    'min_unit_price_fen': 100,
+                    'max_unit_price_fen': 50000,
+                    'max_order_total_fen': 100000,
+                    'require_confirm_drop_pct': 50,
+                }
                 payable_tools.append({
                     'mcp_id': mid,
                     'mcp_name': m.get('name', mid),
                     'tool_name': tname,
                     'currency': spec.get('currency', 'CNY'),
                     'actions': spec.get('actions', []),
-                    'policy': await asyncio.to_thread(commerce_store.get_price_policy, mid, tname),
+                    'policy': pol,
                 })
 
     return {

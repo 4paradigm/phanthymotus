@@ -626,7 +626,8 @@ class OrderEngine:
 
         if not close_outcome.get('closed'):
             raise OrderError(
-                f'支付网关关单失败，为避免重复扣款已中止变更：{close_outcome.get("detail")}',
+                '支付网关关单请求暂未确认，订单已进入 CLOSING 关单确认态，后台对账正在核验结果；'
+                f'请告知顾客切勿再扫旧付款码，稍后查询订单状态确认（{close_outcome.get("detail")}）。',
                 code='close_failed',
             )
 

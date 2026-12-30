@@ -1152,7 +1152,7 @@ class CommerceStore:
                     fstatus = 'SUCCEEDED' if raw_status in ('succeeded', 'success', 'completed') else 'FAILED'
                     vendor_ref = str(out.get('vendor_ref') or '')
                     conn.execute(
-                        'UPDATE order_items SET fulfill_status = ?, vendor_ref = COALESCE(NULLIF(?, ""), vendor_ref) '
+                        "UPDATE order_items SET fulfill_status = ?, vendor_ref = COALESCE(NULLIF(?, ''), vendor_ref) "
                         'WHERE order_id = ? AND item_key = ?',
                         (fstatus, vendor_ref, order_id, item_key),
                     )
@@ -1314,7 +1314,7 @@ class CommerceStore:
                 item_keys = json.loads(rf['item_keys_json'] or '[]')
                 is_dup = rf['reason_code'] == 'DUPLICATE_PAYMENT'
                 conn.execute(
-                    'UPDATE refunds SET status = ?, provider_refund_id = COALESCE(NULLIF(?, ""), provider_refund_id), '
+                    "UPDATE refunds SET status = ?, provider_refund_id = COALESCE(NULLIF(?, ''), provider_refund_id), "
                     'updated_at = ? WHERE out_refund_no = ?',
                     (status, provider_refund_id, now, out_refund_no),
                 )

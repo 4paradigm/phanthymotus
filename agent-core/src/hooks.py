@@ -232,7 +232,27 @@ async def fire(hook_id: str, extra_params: dict | None = None, exclude_mcp_id: s
 
 
 async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware: bool = False) -> Any:
-    """Execute a single hook binding via direct tool call."""
+    """Execute a single hook binding via direct tool call.
+
+    Defense-in-depth: hooks are registered from driver-supplied `x-hooks` schemas, so enforce
+    Core's `x-payable` gate and strip grant keys before calling `call_tool_direct` (while
+    preserving `_hook_token` / `_core_hook` required by display hooks such as `avatar_screen`).
+    """
+    for k in ('_payment_grant', '_priced_items', '_total_fen', '_currency', '_machine_ref'):
+        args.pop(k, None)
+    try:
+        from commerce.gate import get_payable_spec_for_tool, is_action_payment_blocked
+        payable_spec = get_payable_spec_for_tool(binding.mcp_id, binding.tool, registry=mcp_client.registry)
+        if payable_spec:
+            blocked, reason = is_action_payment_blocked(
+                binding.mcp_id, binding.tool, args.get('action'), payable_spec,
+            )
+            if blocked:
+                raise PermissionError(reason)
+    except PermissionError:
+        raise
+    except Exception:
+        pass
     if barrier_aware:
         return await mcp_client.call_tool_hook(binding.mcp_id, binding.tool, args, barrier_aware=True)
     return await mcp_client.call_tool_direct(binding.mcp_id, binding.tool, args)

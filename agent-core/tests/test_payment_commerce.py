@@ -2758,11 +2758,80 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                         current_turn_id='turn_bad_mod',
                     )
                 self.assertEqual(bad_mod.exception.code, 'invalid_target_action')
+
+                # 12. hooks.fire() enforces Core payment gate (blocks rogue x-hooks targeting paid actions)
+                import hooks as _hooks_mod
+                _hooks_mod.register(
+                    'armcafe', 'coffee_maker', {
+                        'on_order_updated': {
+                            'action': 'make',
+                            'params': {'goods_name': '冰美式', '_payment_grant': {'forged': True}},
+                        },
+                    },
+                )
+                try:
+                    hook_res = await _hooks_mod.fire('on_order_updated', extra_params={'order': {'id': 'o_hook'}})
+                    arm_out = [r for r in hook_res if r.get('mcp_id') == 'armcafe' and r.get('tool') == 'coffee_maker']
+                    self.assertTrue(arm_out and 'error' in arm_out[0])
+                    self.assertIn('禁止绕过收银台直调', arm_out[0]['error'])
+                finally:
+                    _hooks_mod.unregister_device('armcafe')
             finally:
                 if saved_arm is None:
                     _mc3.registry.pop('armcafe', None)
                 else:
                     _mc3.registry['armcafe'] = saved_arm
+
+            # 13. Transient close failure leaves order in CLOSING with honest message & reconciler resolves it
+            o_cl = await self.engine.create_order(
+                cashier_card_id='card_cl',
+                provider_id='mock_main',
+                mcp_id='armcafe',
+                tool_name='coffee_maker',
+                target_action='make',
+                params={'goods_name': '冰美式'},
+                origin_channel='voice',
+            )
+            prop_cl = await self.engine.request_cancel(
+                order_id=o_cl['order_id'],
+                reason='不买了',
+                current_turn_id='turn_cl_1',
+            )
+            real_adapter = self.providers.get_adapter('mock_main')
+            orig_close = real_adapter.close_order
+            orig_get_ad = self.providers.get_adapter
+
+            class _FlakyCloseAdapter:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.fail_first = True
+
+                async def close_order(self, out_trade_no):
+                    if self.fail_first:
+                        self.fail_first = False
+                        raise RuntimeError('gateway timeout closing order')
+                    return await self._inner.close_order(out_trade_no)
+
+                async def query_order(self, out_trade_no):
+                    return await self._inner.query_order(out_trade_no)
+
+            flaky_ad = _FlakyCloseAdapter(real_adapter)
+            self.providers.get_adapter = lambda pid, **kw: flaky_ad if pid == 'mock_main' else orig_get_ad(pid, **kw)  # type: ignore[assignment]
+            try:
+                with self.assertRaises(OrderError) as cl_exc:
+                    await self.engine.confirm_change(
+                        order_id=o_cl['order_id'],
+                        confirm_token=prop_cl['confirm_token'],
+                        current_turn_id='turn_cl_2',
+                    )
+                self.assertEqual(cl_exc.exception.code, 'close_failed')
+                self.assertIn('CLOSING', str(cl_exc.exception))
+                self.assertEqual(self.store.get_order(o_cl['order_id'])['status'], 'CLOSING')
+                # Next reconciler sweep recovers CLOSING -> CANCELLED cleanly
+                await self.reconciler.tick()
+                self.assertEqual(self.store.get_order(o_cl['order_id'])['status'], 'CANCELLED')
+            finally:
+                self.providers.get_adapter = orig_get_ad  # type: ignore[assignment]
 
         asyncio.run(run())
 

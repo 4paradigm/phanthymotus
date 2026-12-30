@@ -80,13 +80,16 @@ class FulfillmentDispatcher:
         """Dispatch a single PAID_QUEUED order to its physical driver with a signed grant."""
         order = await asyncio.to_thread(self._store.get_order, order_id)
         if order is None:
+            self._busy_retry_not_before.pop(order_id, None)
             return {'ok': False, 'error': 'order_not_found'}
         if order['status'] != 'PAID_QUEUED':
+            self._busy_retry_not_before.pop(order_id, None)
             return {'ok': False, 'skipped': f'status={order["status"]}'}
 
         async with self._lock_for(order['mcp_id'], order['tool_name']):
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None or order['status'] != 'PAID_QUEUED':
+                self._busy_retry_not_before.pop(order_id, None)
                 return {'ok': False, 'skipped': 'already_handled'}
 
             # Check if another order is already FULFILLING on this device; if so, stay queued until ACP completes.
@@ -193,6 +196,8 @@ class FulfillmentDispatcher:
                     if attempts <= 24:
                         backoff_s = min(15.0, 2.0 * attempts)
                         self._busy_retry_not_before[dispatching['id']] = time.time() + backoff_s
+                        while len(self._busy_retry_not_before) > 512:
+                            self._busy_retry_not_before.pop(next(iter(self._busy_retry_not_before)), None)
                         requeued = await asyncio.to_thread(
                             self._store.transition_order,
                             dispatching['id'],
@@ -229,6 +234,7 @@ class FulfillmentDispatcher:
                 # Missing error_code, 'AMBIGUOUS', or any unstructured error -> NEVER blind-refund!
                 return await self._mark_needs_reconciliation(dispatching, err_text, provider)
 
+            self._busy_retry_not_before.pop(dispatching['id'], None)
             action_id = str(res.get('action_id') or '').strip()
             if action_id:
                 fulfilling = await asyncio.to_thread(
