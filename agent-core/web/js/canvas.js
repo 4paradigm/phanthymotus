@@ -2959,6 +2959,9 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
 
   const args = {};
   el.querySelectorAll('.canvas-field-input').forEach(input => {
+    // Action-specific fields stay in the DOM when the operator switches actions.
+    // Skip the hidden field wrapper, not the hidden input used by visible file pickers.
+    if (input.closest('.canvas-field')?.style.display === 'none') return;
     const key = input.dataset.key;
     const val = input.value.trim();
     if (val !== '') {
