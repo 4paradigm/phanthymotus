@@ -119,6 +119,7 @@ class RefundEngine:
             fresh['id'],
             expected_version=fresh['version'],
             to_status='REFUND_MANUAL',
+            expected_from=AUTO_REFUND_ALLOWED_FROM,
             actor='refund_engine',
             event_type='REFUND_ESCALATED_MANUAL',
             detail={'reason': reason, 'trip_breaker': trip_breaker},
@@ -395,12 +396,18 @@ class RefundEngine:
         fresh = await asyncio.to_thread(self._store.get_order, order_id)
         if fresh is None:
             return {'ok': True, 'refund': settled_rf}
+        allowed_from = (
+            AUTO_REFUND_ALLOWED_FROM | {'FULFILLED', 'MANUAL_REVIEW', 'REFUND_MANUAL'}
+            if settled_rf.get('trigger_source') == 'MANUAL'
+            else AUTO_REFUND_ALLOWED_FROM
+        )
         done_status = 'PARTIAL_REFUNDED' if int(fresh['refunded_fen']) < int(fresh['paid_fen']) else 'REFUNDED'
         final_order = await asyncio.to_thread(
             self._store.transition_order,
             fresh['id'],
             expected_version=fresh['version'],
             to_status=done_status,
+            expected_from=allowed_from,
             actor=actor,
             event_type='REFUND_SUCCEEDED',
             detail={'out_refund_no': out_refund_no, 'refund_fen': settled_rf['refund_fen']},

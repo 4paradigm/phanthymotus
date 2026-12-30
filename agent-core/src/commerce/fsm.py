@@ -1259,10 +1259,14 @@ class OrderEngine:
                 f'max_order_total_fen ({policy["max_order_total_fen"]} fen)',
                 code='order_total_exceeded',
             )
-        min_order_floor = sum(int(policy['min_unit_price_fen']) * q for q in quoted_qty_by_sku.values())
+        unit_floor = sum(int(policy['min_unit_price_fen']) * q for q in quoted_qty_by_sku.values())
+        max_discount_pct = max(0, min(95, int(policy.get('require_confirm_drop_pct', 50))))
+        pct_floor = (computed_total * (100 - max_discount_pct) + 99) // 100
+        min_order_floor = max(unit_floor, pct_floor)
         if paid_fen < min_order_floor:
             raise OrderError(
-                f'External order paid_fen ({paid_fen}) is below Core policy minimum floor ({min_order_floor} fen)',
+                f'External order paid_fen ({paid_fen}) is below Core policy minimum floor ({min_order_floor} fen; '
+                f'max discount {max_discount_pct}% of shelf total {computed_total} fen)',
                 code='price_out_of_bounds',
             )
         if paid_fen != computed_total:

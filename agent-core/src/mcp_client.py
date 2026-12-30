@@ -1096,7 +1096,17 @@ async def call_tool(full_name: str, args: dict) -> str:
         mcp_id, tool_name, args.get('action'), _payable_for_gate,
     )
     if _blocked:
-        print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")})')
+        _blk_key = (full_name, str(args.get('action') or ''))
+        _blk_counts = getattr(call_tool, '_gate_block_counts', None)
+        if _blk_counts is None:
+            _blk_counts = {}
+            call_tool._gate_block_counts = _blk_counts  # type: ignore[attr-defined]
+        cnt = _blk_counts.get(_blk_key, 0) + 1
+        _blk_counts[_blk_key] = cnt
+        if len(_blk_counts) > 256:
+            _blk_counts.clear()
+        if cnt == 1 or cnt == 10 or cnt % 50 == 0:
+            print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")}) [count={cnt}]')
         return ToolCallError(_block_msg)
 
     # A paired peer's tools, reached over its signed link instead of local HTTP.

@@ -3052,6 +3052,119 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             self.assertEqual(len(filtered), 1)
             self.assertEqual(filtered[0]['id'], o_lk['order_id'])
 
+            # 9. _escalate_manual and AUTO _settle_refund_succeeded NEVER overwrite FULFILLED order status
+            o_ful = await self.engine.create_order(
+                cashier_card_id='card_ful', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            o_ful_otn = self.store.get_order(o_ful['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_ful_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_ful_otn, auto_dispatch=False)
+            ord_f = self.store.get_order(o_ful['order_id'])
+            self.store.reserve_refund(
+                out_refund_no='rf_auto_on_ful', order_id=o_ful['order_id'], out_trade_no=o_ful_otn,
+                provider_id='mock_main', trigger_source='AUTO', reason_code='DRIVER_CONFIRMED_ITEM_FAIL',
+                reason_detail='stale partial refund', item_keys=[ord_f['items'][0]['item_key']], refund_fen=900,
+            )
+            self.store.transition_order(
+                o_ful['order_id'], expected_version=ord_f['version'], to_status='FULFILLED', actor='test',
+            )
+            await self.refunds._escalate_manual(
+                self.store.get_order(o_ful['order_id']), 'stale fail', out_refund_no='rf_auto_on_ful',
+            )
+            self.assertEqual(self.store.get_order(o_ful['order_id'])['status'], 'FULFILLED')
+            from payment.adapter import RefundResult as _RR
+            await self.refunds._settle_refund_succeeded(
+                o_ful['order_id'], 'rf_auto_on_ful',
+                _RR(out_refund_no='rf_auto_on_ful', status='SUCCEEDED', provider_refund_id='p1'),
+                None, actor='reconciler',
+            )
+            self.assertEqual(self.store.get_order(o_ful['order_id'])['status'], 'FULFILLED')
+
+            # 10. External OMS rejects deep discount below 50% shelf price floor
+            self.store.upsert_sku_mapping(
+                provider_id='oms_nopay', external_sku='ext_102',
+                mcp_id='armcafe', tool_name='coffee_maker', sku_id='102', display_name='热拿铁',
+            )
+            with self.assertRaises(OrderError) as disc_exc:
+                await self.engine.ingest_external_order(
+                    provider_id='oms_nopay',
+                    payload={
+                        'external_order_id': 'ext_deep_disc_1',
+                        'paid_fen': 200,  # 10% of 2000 fen shelf price -> below 50% floor!
+                        'items': [{'external_sku': 'ext_102', 'qty': 1, 'unit_price_fen': 2000}],
+                    },
+                    auto_dispatch=False,
+                )
+            self.assertEqual(disc_exc.exception.code, 'price_out_of_bounds')
+
+            # 11. Channel QR delivery retries after transient send failure and marks sent only on success
+            from commerce import display as _disp_mod
+            import channel.manager as _ch_mgr_mod
+            orig_send = _ch_mgr_mod.manager.send_to_channel
+            ch_calls = {'n': 0}
+
+            async def _flaky_send(**kwargs):
+                ch_calls['n'] += 1
+                if ch_calls['n'] == 1:
+                    raise RuntimeError('transient feishu 503')
+
+            _ch_mgr_mod.manager.send_to_channel = _flaky_send  # type: ignore[method-assign]
+            _disp_mod._sent_channel_qrs.pop('otn_ch_retry', None)
+            try:
+                view_ch = {
+                    'status': 'AWAITING_PAYMENT',
+                    'origin_channel': 'channel:feishu_1:msg_99',
+                    'merchant_name': 'Phanthy',
+                    'display_code': 'A99',
+                    'total_fen': 1800,
+                    'items': [{'name': '冰美式', 'qty': 1}],
+                    'payment': {'qr_code_url': 'mockpay://retry', 'out_trade_no': 'otn_ch_retry'},
+                }
+                await _disp_mod._deliver_channel_qr_if_needed(view_ch)
+                self.assertNotIn('otn_ch_retry', _disp_mod._sent_channel_qrs)
+                await _disp_mod._deliver_channel_qr_if_needed(view_ch)
+                self.assertIn('otn_ch_retry', _disp_mod._sent_channel_qrs)
+                self.assertEqual(ch_calls['n'], 2)
+                # Third call is deduplicated once succeeded
+                await _disp_mod._deliver_channel_qr_if_needed(view_ch)
+                self.assertEqual(ch_calls['n'], 2)
+            finally:
+                _ch_mgr_mod.manager.send_to_channel = orig_send  # type: ignore[method-assign]
+                _disp_mod._sent_channel_qrs.pop('otn_ch_retry', None)
+
+            # 12. auth_middleware rejects '..' / '%2e' traversal on webhook exemption + hooks.register refreshes params in-place
+            import auth as _auth_mod
+            import hooks as _h2
+            saved_tok = _auth_mod._token
+            saved_en = _auth_mod._auth_enabled
+            _auth_mod._token = 'secret_token_xyz'
+            _auth_mod._auth_enabled = True
+            try:
+                async def _noop_next(req):
+                    return fastapi.responses.JSONResponse({'ok': True})
+
+                for bad_path in ('/api/payment/webhook/..', '/api/payment/webhook/%2e%2e'):
+                    bad_req = fastapi.Request({
+                        'type': 'http', 'method': 'POST', 'path': bad_path,
+                        'headers': [], 'query_string': b'', 'client': ('10.0.0.1', 1234),
+                    })
+                    resp_bad = await _auth_mod.auth_middleware(bad_req, _noop_next)
+                    self.assertEqual(resp_bad.status_code, 401)
+            finally:
+                _auth_mod._token = saved_tok
+                _auth_mod._auth_enabled = saved_en
+
+            _h2.register('disp_test', 'screen', {'on_order_updated': {'action': 'show', 'params': {'_hook_token': 'tok_v1'}}})
+            _h2.register('disp_test', 'screen', {'on_order_updated': {'action': 'show', 'params': {'_hook_token': 'tok_v2'}}})
+            try:
+                matched_b = [b for b in _h2._registry.get('on_order_updated', []) if b.mcp_id == 'disp_test']
+                self.assertEqual(len(matched_b), 1)
+                self.assertEqual(matched_b[0].params.get('_hook_token'), 'tok_v2')
+            finally:
+                _h2.unregister_device('disp_test')
+
         asyncio.run(run())
 
 

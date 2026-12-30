@@ -36,7 +36,8 @@ resource/frame_rgb.jpg
 **/resource/certs/
 **/resource/channel_files/
 **/resource/qq-credentials/
-#   commerce       —— 运行时订单账本 orders.db、Ed25519 签名私钥 private/ 与支付凭据 vault
+#   commerce       —— 本地开发态运行时订单账本 orders.db、Ed25519 签名私钥 private/ 与支付凭据 vault
+#                     （生产默认落在仓库外的 /opt/phanthy-motus/data/commerce/）
 **/resource/commerce/
 **/commerce/private/
 **/commerce/credentials/

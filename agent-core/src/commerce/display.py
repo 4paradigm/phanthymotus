@@ -15,6 +15,7 @@ from typing import Any, Coroutine
 # Track already-dispatched channel QRs by out_trade_no (insertion-ordered FIFO eviction)
 # to prevent duplicate chat messages without ever clearing still-active orders.
 _sent_channel_qrs: dict[str, None] = {}
+_inflight_channel_qrs: set[str] = set()
 # Strong references to background tasks so they cannot be garbage-collected mid-flight
 _bg_tasks: set[asyncio.Task] = set()
 
@@ -61,22 +62,25 @@ def _encode_gray_png(matrix: list[list[bool]], *, scale: int = 8) -> bytes:
     return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
 
 
-_logged_qr_render_error = False
+_last_qr_render_err: str | None = None
 
 
 def render_qr_png_bytes(qr_url: str) -> bytes | None:
-    """Render QR URL to PNG bytes using `qrcode` + stdlib zlib (logs once if unavailable)."""
-    global _logged_qr_render_error
+    """Render QR URL to PNG bytes using `qrcode` + stdlib zlib (logs on error-state transitions)."""
+    global _last_qr_render_err
     try:
         import qrcode  # type: ignore[import-not-found]
         qr = qrcode.QRCode(border=4)
         qr.add_data(qr_url)
         qr.make(fit=True)
-        return _encode_gray_png(qr.get_matrix(), scale=8)
+        out = _encode_gray_png(qr.get_matrix(), scale=8)
+        _last_qr_render_err = None
+        return out
     except Exception as exc:
-        if not _logged_qr_render_error:
-            _logged_qr_render_error = True
-            print(f'[commerce/display] WARNING: QR PNG rendering unavailable (falling back to payment URL text): {type(exc).__name__}: {exc}')
+        err_key = f'{type(exc).__name__}: {exc}'
+        if _last_qr_render_err != err_key:
+            _last_qr_render_err = err_key
+            print(f'[commerce/display] WARNING: QR PNG rendering unavailable (falling back to payment URL text): {err_key}')
         return None
 
 
@@ -161,15 +165,13 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
     payment = view.get('payment') or {}
     qr_url = str(payment.get('qr_code_url') or '')
     out_trade_no = str(payment.get('out_trade_no') or '')
-    if not qr_url or not out_trade_no or out_trade_no in _sent_channel_qrs:
+    if not qr_url or not out_trade_no or out_trade_no in _sent_channel_qrs or out_trade_no in _inflight_channel_qrs:
         return
     parts = origin.split(':', 2)
     if len(parts) < 3 or not parts[1] or not parts[2]:
         return
     channel_id, source_message_id = parts[1], parts[2]
-    _sent_channel_qrs[out_trade_no] = None
-    while len(_sent_channel_qrs) > 512:
-        _sent_channel_qrs.pop(next(iter(_sent_channel_qrs)), None)
+    _inflight_channel_qrs.add(out_trade_no)
 
     def _write_qr_png() -> str | None:
         png_bytes = render_qr_png_bytes(qr_url)
@@ -218,9 +220,14 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
                 files=[],
                 source_message_id=source_message_id,
             )
+        # Mark sent ONLY after channel_manager.send_to_channel succeeds so transient failures retry cleanly.
+        _sent_channel_qrs[out_trade_no] = None
+        while len(_sent_channel_qrs) > 512:
+            _sent_channel_qrs.pop(next(iter(_sent_channel_qrs)), None)
     except Exception as exc:
         print(f'[commerce/display] channel QR delivery failed ({channel_id}): {exc}')
     finally:
+        _inflight_channel_qrs.discard(out_trade_no)
         if png_path:
             try:
                 os.unlink(png_path)
