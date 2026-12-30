@@ -578,11 +578,9 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
     }
     if any('message_context' in payload for payload in payloads):
         # 活动流只展示渠道原文，保留同批次的语音等事件。
-        activity = []
-        for ev in batch:
-            channel = _channel_payloads([ev])
-            activity.append(str((channel[0] if channel else ev).get('text', '')))
-        trigger['_activity_text'] = '\n'.join(activity)
+        trigger['_activity_text'] = '\n'.join(
+            str(payload.get('text', ''))
+            for ev in batch for payload in (_channel_payloads([ev]) or [ev]))
     if batch[0].get('_chat_only_key'):
         trigger['_chat_only_channel'] = batch[0]['_chat_only_key'][0]
     from channel.manager import manager as channel_manager

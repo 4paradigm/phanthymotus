@@ -240,6 +240,8 @@ class FeishuAdapter(ChannelAdapter):
         ok, err = await self._probe(force=True)
         if not ok:
             raise RuntimeError(f'Feishu credential check failed: {err}')
+        if err:
+            print(f'[feishu] {err}')
 
         event_handler = lark.EventDispatcherHandler.builder("", "") \
             .register_p2_im_message_receive_v1(self._handle_message_event) \
@@ -325,11 +327,13 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        仅 Bot @ Bot 强制要求 bot.open_id。短暂缺失时保留本连接已核实的身份。
+        缺少 bot.open_id 时保留私聊并返回群聊受限原因，Bot @ Bot 仍阻止启动。
+        短暂缺失时保留本连接已核实的身份。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
             return self._probe_ok, self._probe_err
         needs_identity = self.config.get('bot_to_bot_enabled')
+        ok, error = True, ''
         try:
             body = await self._request('GET', '/open-apis/bot/v3/info', return_body=True)
             open_id = (body.get('bot') or {}).get('open_id')
@@ -339,14 +343,13 @@ class FeishuAdapter(ChannelAdapter):
                 self._missing_bot_id_log_ts = 0.0
             elif needs_identity:
                 raise RuntimeError('bot-to-bot is enabled but /bot/v3/info returned no bot.open_id')
-            self._probe_ok, self._probe_err = True, ''
-        except FeishuError as e:
-            if e.code == 99991672 and not needs_identity:
-                self._probe_ok, self._probe_err = True, ''
-            else:
-                self._probe_ok, self._probe_err = False, str(e)
         except Exception as e:
-            self._probe_ok, self._probe_err = False, str(e)
+            if not (isinstance(e, FeishuError) and e.code == 99991672 and not needs_identity):
+                ok, error = False, str(e)
+        if ok and not self._bot_open_id:
+            error = ('群聊不可用，未能从 /bot/v3/info 获取 bot.open_id，无法核验 @。'
+                     '请检查接口权限及应用发布状态。私聊仍可用。')
+        self._probe_ok, self._probe_err = ok, error
         self._probe_ts = time.time()
         return self._probe_ok, self._probe_err
 
@@ -358,13 +361,13 @@ class FeishuAdapter(ChannelAdapter):
         return await self._probe()
 
     def status(self) -> str:
-        """同步状态：线程死了就是 disconnected；线程活着但最近探测失败为 degraded。
+        """线程停止时为 disconnected，探测失败或群聊身份缺失时为 degraded。
 
         探测本身是异步的（health_check），这里只读缓存结果，避免前端轮询打 API。
         """
         if not self._running or self._thread is None or not self._thread.is_alive():
             return 'disconnected'
-        if self._probe_ts and not self._probe_ok:
+        if self._probe_ts and (not self._probe_ok or self._probe_err):
             return 'degraded'
         return 'connected'
 

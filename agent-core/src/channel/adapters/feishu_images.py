@@ -128,7 +128,7 @@ def _select(text: str, parent: str) -> tuple[str, str, str] | None:
         if not (hint[0] == text or reference or _OWN_IMAGE.search(text) or _VISUAL_QUERY.search(text)):
             return None
         return ('reply' if parent else 'before' if past else 'auto'), text, ''
-    parts = re.split(r'和|与|跟|及|、', text, maxsplit=1)
+    parts = re.split(r'[和与跟及、]', text, maxsplit=1)
     if len(parts) == 2:
         old, new = parts if _NEXT_IMAGE.search(parts[1]) else parts[::-1]
         if _PAST_IMAGE.search(old) or (parent and _IMAGE_HINT.search(old)):
@@ -251,13 +251,10 @@ class FeishuImages:
             self._waits.discard(req)
 
     async def _history(self, req: _Request, limit, can_read, context):
-        path = '/open-apis/im/v1/messages'
-        if req.parent:
-            path += f'/{req.parent}'
-            params = {'user_id_type': 'open_id'}
-        else:
-            params = dict(container_id_type='chat', container_id=req.chat, sort_type='ByCreateTimeDesc',
-                          page_size=50, end_time=str(req.start // 1000 + 1))
+        path = '/open-apis/im/v1/messages' + (f'/{req.parent}' if req.parent else '')
+        params = {'user_id_type': 'open_id'} if req.parent else dict(
+            container_id_type='chat', container_id=req.chat, sort_type='ByCreateTimeDesc',
+            page_size=50, end_time=str(req.start // 1000 + 1))
         own = _OWN_IMAGE.search(req.old or req.text)
         found, tokens = {}, set()
         for _ in range(_IMAGE_MAX_PAGES):
@@ -343,8 +340,8 @@ class FeishuImages:
             if not admitted:
                 raise ValueError('当前账号无 Read 权限或模型未开启图片输入')
             _validate_limit(limit)
-            if (req.old and not 1 <= req.old_count < limit
-                    or not 1 <= context['limit'] <= limit or req.count == 0):
+            if (not 1 <= context['limit'] <= limit
+                    or req.old and not 0 < req.old_count < context['limit']):
                 raise ValueError(f'本次最多读取 {limit} 张图片')
             if not all((req.start, req.message_id, req.sender, req.chat)):
                 raise ValueError('缺少当前消息的时间或标识')

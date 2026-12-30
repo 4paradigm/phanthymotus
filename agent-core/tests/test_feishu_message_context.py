@@ -198,13 +198,6 @@ async def test_access_rechecked(bot, change):
     inspection.publish_to_topic.assert_not_awaited()
 
 
-@pytest.mark.parametrize('switch', ['read_all_context_images', 'read_context_images'])
-async def test_image_switch_off(bot, switch):
-    bot.config = {switch: False}
-    assert not await ask(bot, '看上图')
-    bot._request.assert_not_awaited()
-
-
 @pytest.mark.parametrize('limit', [True, 0, 51, '3'])
 async def test_invalid_limit(bot, limit):
     req = channel.AddChannelReq(id='fs', platform='feishu', config={'context_message_limit': limit})
@@ -315,6 +308,9 @@ async def test_private_attachment(bot, kind, label):
 async def test_settings(bot, monkeypatch, switch):
     monkeypatch.setattr(channel.manager, 'restart_adapter', AsyncMock())
     assert feishu_images.context_image_settings({}) == dict(read_context_images=True, context_message_limit=15)
+    bot.config = {switch: False}
+    assert not await ask(bot, '看上图')
+    bot._request.assert_not_awaited()
     cfg = {'app_id': 'app', switch: False, 'context_message_limit': 3}
     entry = (await channel.add_channel(channel.AddChannelReq(id='fs', platform='feishu', config=cfg)))['channel']
     assert entry['config'] == {}  # main 的 API 返回脱敏视图，原配置只从内部读取。
@@ -340,13 +336,30 @@ async def test_settings(bot, monkeypatch, switch):
 
 @pytest.mark.parametrize('missing', [{}, feishu.FeishuError(99991672, 'missing info')])
 async def test_probe(bot, missing):
+    runtime = channels.manager
+    config.main['channel_configs'] = [dict(id='fs', platform='feishu', enabled=True, config=bot.config)]
+    runtime.restart_adapter = AsyncMock()
     bot._bot_open_id = ''
     bot._request.side_effect = [missing, {'bot': {'open_id': 'bot'}}, missing, missing]
+    bot._running, bot._thread = True, SimpleNamespace(is_alive=lambda: True)
     assert (await bot._probe(force=True))[0]
+    assert bot.status() == 'degraded'
+    await runtime._check_one('fs')
+    status = runtime.get_status()[0]
+    assert status['status'] == 'degraded' and 'bot.open_id' in status['health_error']
+    assert runtime._health['fs'][0]  # 保留私聊，缺身份不会触发重连。
+    runtime.restart_adapter.assert_not_awaited()
+    bot._request.assert_awaited_once()
     await bot._process_event(event('group', '@_user_1 报告状态'))
     inspection.publish_to_topic.assert_not_awaited()
+    await bot._process_event(event('private', '报告状态', chat_type='p2p', mentions=[]))
+    inspection.publish_to_topic.assert_awaited_once()
+    inspection.publish_to_topic.reset_mock()
     for _ in range(2):  # 首次获取身份后，临时缺失不清空它。
         assert (await bot._probe(force=True))[0] and bot._bot_open_id == 'bot'
+        await runtime._check_one('fs')
+        status = runtime.get_status()[0]
+        assert (status['status'], status['health_error']) == ('connected', '')
     await bot._process_event(event('group', '@_user_1 报告状态'))
     inspection.publish_to_topic.assert_awaited_once()
     bot.config['bot_to_bot_enabled'] = True
@@ -365,10 +378,7 @@ async def test_feishu_start_retries(runtime, monkeypatch, failures, watchdog):
     cfg = channels.get_channel_config('fs')
     feishu.FeishuAdapter.start.side_effect = [ConnectionError('DNS')] * failures + [None]
     monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
-    if watchdog:
-        await runtime._check_one('fs')
-    else:
-        await runtime._start_adapter(cfg)
+    await (runtime._check_one('fs') if watchdog else runtime._start_adapter(cfg))
     attempts = 1 if watchdog else 3
     assert feishu.FeishuAdapter.start.await_count == min(failures + 1, attempts)
     assert [c.args for c in asyncio.sleep.await_args_list] == [(5,)] * min(failures, attempts - 1)
@@ -393,8 +403,7 @@ async def test_feishu_change_during_retry(runtime, monkeypatch, action, during_e
     failures = 3 if during_error else 1
     feishu.FeishuAdapter.start.side_effect = [ConnectionError('DNS')] * failures + [None]
     monkeypatch.setattr(asyncio, 'sleep', AsyncMock(side_effect=None if during_error else change))
-    if during_error:
-        runtime._push_error = AsyncMock(side_effect=change)
+    runtime._push_error = AsyncMock(side_effect=change if during_error else None)
     await runtime.restart_adapter('fs')
     assert [c.args for c in asyncio.sleep.await_args_list] == [(5,)] * min(failures, 2)
     assert not runtime._starting
