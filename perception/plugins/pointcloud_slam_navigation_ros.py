@@ -221,6 +221,10 @@ class SavedNavigationNode(Node):
                     loc = getattr(self, '_native_localizer', None)
                     if loc is not None:
                         loc._locked = False
+                elif now - float(getattr(self, '_last_pose_pub_mono', 0.0)) >= 0.25:
+                    # Keep motus.map_pose/1 fresh at 4 Hz during brief VO coasting pauses
+                    # while still strictly within max_age_s and _MAX_MATCH_BRIDGE_S.
+                    self._publish_current()
 
     def _maybe_republish_grid(self):
         """Re-publish the occupancy grid snapshot whenever a new subscriber joins."""
@@ -573,6 +577,7 @@ class SavedNavigationNode(Node):
             self._pose_status('lost', matched)
             return
         current = map_from_body @ delta
+        self._last_pose_pub_mono = now
         self._pose_status('localized', stamp, child_frame_id=child, x=float(current[0, 3]),
                           y=float(current[1, 3]), yaw=math.atan2(current[1, 0], current[0, 0]),
                           last_match_stamp_ms=int(matched // 1000000),

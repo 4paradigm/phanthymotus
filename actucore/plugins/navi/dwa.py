@@ -157,8 +157,9 @@ def solve(
     f_tail = f_ctr - np.float32(half_rear) * cos_wt
     r_tail = r_ctr + np.float32(half_rear) * sin_wt
 
-    # Nominal short-horizon endpoint at true (v_cand, w_cand) for goal scoring
-    t_eval = np.float32(min(float(horizon_s), max(0.45, float(goal_dist) / max(0.15, v_max))))
+    # Short-horizon endpoint for goal scoring: cap t_eval so the rollout never
+    # overshoots goal_dist (which would flip ang_to_goal backward and induce S-waves).
+    t_eval = np.float32(min(0.65, float(horizon_s), max(0.30, 0.5 * float(goal_dist) / max(0.15, v_max))))
     wt_e = w_cand * t_eval
     st_e = np.abs(w_cand) < 1e-4
     sw_e = np.where(st_e, np.float32(1.0), w_cand)
@@ -238,16 +239,16 @@ def solve(
         step_clearance = np.full((len(v_cand), n_steps), np.float32(2.0), dtype=np.float32)
         feasible = np.ones(len(v_cand), dtype=bool)
 
-    # Open-space fast path: if the nominal tracking command (nominal_v, nominal_w)
-    # is collision-free with generous clearance (>= 0.35 m from every obstacle),
-    # preserve the exact calibrated tracking P-law / k_yaw / cos(angle) law!
+    # Open-space fast path: if the nominal PD-damped tracking command
+    # (nominal_v, nominal_w) is collision-free with comfortable clearance
+    # (>= 0.22 m beyond body_r), preserve exact straight-line PD tracking!
     if nominal_v is not None and nominal_w is not None and v_min_exec <= nominal_v <= v_max:
         nom_mask = (feasible
                     & (np.abs(v_cand - np.float32(nominal_v)) <= np.float32(1e-3))
                     & (np.abs(w_cand - np.float32(nominal_w)) <= np.float32(1e-3)))
         if nom_mask.any():
             ni = int(np.flatnonzero(nom_mask)[0])
-            if float(clearance[ni]) >= 0.35:
+            if float(clearance[ni]) >= 0.22:
                 return DwaResult(
                     vx=min(v_max, max(0.0, float(nominal_v))),
                     wz=max(-w_max, min(w_max, float(nominal_w))),
@@ -267,13 +268,15 @@ def solve(
     gy = -float(goal_dist) * math.sin(float(goal_yaw))
     dx_g = np.float32(gx) - f_e
     dy_g = np.float32(gy) - r_e
-    ang_to_goal = np.arctan2(-dy_g, dx_g)
-    head_err = np.abs(np.arctan2(np.sin(ang_to_goal - th_e), np.cos(ang_to_goal - th_e)))
+    # Compare rollout end heading directly against goal_yaw (singularity-free
+    # even when goal_dist is short, preventing S-curve phase flips).
+    g_yaw = np.float32(goal_yaw)
+    head_err = np.abs(np.arctan2(np.sin(g_yaw - th_e), np.cos(g_yaw - th_e)))
     dist_norm = np.hypot(dx_g, dy_g) / np.float32(max(0.25, float(goal_dist)))
 
     # Exponential clearance cost with a tight 0.14 m decay: strongly pulls away
-    # from close doorframes/posts (< 0.25 m) without pushing the robot off-center
-    # in a 1.5 m hallway where walls/cabinets are > 0.40 m clear.
+    # from close doorframes/posts (< 0.22 m) without pushing the robot off-center
+    # in a 1.5 m hallway where walls/cabinets are > 0.35 m clear.
     clear_cost = np.mean(np.exp(-np.clip(step_clearance[idx_ok], 0.0, 1.5) / np.float32(0.14)), axis=1)
 
     # Penalize turning toward an unobservable blind side (low side_coverage).
@@ -288,11 +291,13 @@ def solve(
     dv_norm = (v_ok - np.float32(v_cur)) / np.float32(max(0.1, v_max))
     w_scale = np.float32(max(0.2, w_max))
     dw_norm = (w_ok - np.float32(w_cur)) / w_scale
-    w_norm = w_ok / w_scale
+    w_ref = np.float32(nominal_w if nominal_w is not None else 0.0)
+    w_ref_err = (w_ok - w_ref) / w_scale
+    # Track PD-damped nominal_w instead of heavy dw^2 (which adds phase lag & S-waves).
     smooth_cost = (
         np.float32(0.20) * (dv_norm * dv_norm)
-        + np.float32(0.45) * (dw_norm * dw_norm)
-        + np.float32(0.30) * (w_norm * w_norm)
+        + np.float32(0.10) * (dw_norm * dw_norm)
+        + np.float32(0.60) * (w_ref_err * w_ref_err)
     )
 
     total_cost = (

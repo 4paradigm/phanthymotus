@@ -623,7 +623,15 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         return math.copysign(min(yaw_limit, max(floor, abs(yaw_gain * error))), error)
 
     static_floor = yaw_floor if standstill_floor is None else standstill_floor
-    if not forward and not state.turn_clear and desired_yaw:
+    if not forward and abs(desired_yaw) >= .90:
+        # Large in-place turn / U-turn: pivot directly toward desired_yaw with
+        # sign hysteresis across the +/-pi seam instead of letting noisy gap
+        # headings flip the turn direction back and forth.
+        turn_err = desired_yaw
+        if abs(desired_yaw) >= 1.10 and state.last_wz:
+            turn_err = math.copysign(abs(desired_yaw), state.last_wz)
+        state.standstill_wz = yaw_at(static_floor, turn_err)
+    elif not forward and not state.turn_clear and desired_yaw:
         state.standstill_wz = yaw_at(static_floor, desired_yaw)
     elif best_heading:
         state.standstill_wz = yaw_at(static_floor, best_heading) if correction * best_heading > 0. else 0.
