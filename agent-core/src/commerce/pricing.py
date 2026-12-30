@@ -28,7 +28,11 @@ def _is_vendor_money_key(key: str) -> bool:
 
 
 def _is_monetary_value(val: Any) -> bool:
-    """Return True if `val` is numeric, a currency string, or a nested price container (preserves bool flags & labels)."""
+    """Return True if `val` is numeric, a currency string, or a nested price container (preserves bool flags & labels).
+
+    Deliberately over-strips nested dicts/lists under money-named keys (e.g. `price_map`, `price_rule`)
+    to guarantee no raw vendor pricing structure can leak through to the LLM.
+    """
     if isinstance(val, bool):
         return False
     if isinstance(val, (int, float, dict, list)):

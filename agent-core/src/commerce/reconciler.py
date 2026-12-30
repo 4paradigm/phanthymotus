@@ -10,7 +10,7 @@ from commerce.dispatcher import FulfillmentDispatcher, fulfillment_dispatcher
 from commerce.display import publish_order_update, publish_payment_alert
 from commerce.fsm import OrderEngine, order_engine
 from commerce.refund import RefundEngine, refund_engine
-from commerce.store import CommerceStore, commerce_store
+from commerce.store import CommerceStore, RECONCILABLE_STATUSES, commerce_store
 from payment.manager import PaymentManager, payment_manager
 
 
@@ -280,7 +280,11 @@ class OrderReconciler:
                     f'[commerce/reconciler] error polling pending refund {rf_no}: {type(exc).__name__}: {exc}',
                 )
 
-        active = await asyncio.to_thread(self._store.list_active_orders, 50)
+        # Query only automated in-flight states so accumulated MANUAL_REVIEW / REFUND_MANUAL
+        # orders can never starve live AWAITING_PAYMENT / DISPATCHING / FULFILLING orders.
+        active = await asyncio.to_thread(
+            self._store.list_orders, statuses=sorted(RECONCILABLE_STATUSES), limit=50,
+        )
         active_ids = {o['id'] for o in active}
         # Prune cached poll timestamps for orders that have left active states so memory stays bounded.
         for stale_id in [k for k in self._last_pay_poll if k not in active_ids]:

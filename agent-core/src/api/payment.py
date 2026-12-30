@@ -214,15 +214,7 @@ async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
             tname = t.get('name', '')
             spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
             if spec and not spec.get('malformed'):
-                pol = policy_by_key.get((mid, tname)) or {
-                    'mcp_id': mid,
-                    'tool_name': tname,
-                    'payment_mode': 'required',
-                    'min_unit_price_fen': 100,
-                    'max_unit_price_fen': 50000,
-                    'max_order_total_fen': 100000,
-                    'require_confirm_drop_pct': 50,
-                }
+                pol = policy_by_key.get((mid, tname)) or commerce_store._default_price_policy(mid, tname)
                 payable_tools.append({
                     'mcp_id': mid,
                     'mcp_name': m.get('name', mid),

@@ -1089,6 +1089,8 @@ async def call_tool(full_name: str, args: dict) -> str:
         is_action_payment_blocked,
         strip_internal_commerce_args,
     )
+    # Work on a shallow copy so stripping spoofable keys never mutates the caller's transcript dict.
+    args = dict(args or {})
     strip_internal_commerce_args(args)
     _payable_for_gate = get_payable_spec_for_tool(mcp_id, tool_name, registry=registry) or meta.get('payable')
     _blocked, _block_msg = await asyncio.to_thread(

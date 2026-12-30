@@ -18,7 +18,9 @@ import weakref
 from typing import Any
 
 
-NON_TERMINAL_STATUSES = frozenset({
+# Automated in-flight states polled by OrderReconciler.tick() — deliberately excludes
+# MANUAL_REVIEW / REFUND_MANUAL so accumulated manual tickets can never starve live orders.
+RECONCILABLE_STATUSES = frozenset({
     'AWAITING_PAYMENT',
     'PENDING_CHANGE_CONFIRM',
     'CLOSING',
@@ -29,6 +31,10 @@ NON_TERMINAL_STATUSES = frozenset({
     'NEEDS_RECONCILIATION',
     'REFUNDING',
     'PARTIAL_REFUNDING',
+})
+
+# All non-terminal orders visible to operators (and blocking delete_provider).
+NON_TERMINAL_STATUSES = RECONCILABLE_STATUSES | frozenset({
     'MANUAL_REVIEW',
     'REFUND_MANUAL',
 })
@@ -1354,6 +1360,12 @@ class CommerceStore:
                     for ik in item_keys:
                         conn.execute(
                             "UPDATE order_items SET refund_status = 'REPORTED' WHERE order_id = ? AND item_key = ?",
+                            (rf['order_id'], ik),
+                        )
+                elif status == 'NEEDS_MANUAL':
+                    for ik in item_keys:
+                        conn.execute(
+                            "UPDATE order_items SET refund_status = 'NEEDS_MANUAL' WHERE order_id = ? AND item_key = ?",
                             (rf['order_id'], ik),
                         )
                 elif status == 'FAILED' and prev_status == 'PENDING':

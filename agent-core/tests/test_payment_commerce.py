@@ -3165,6 +3165,86 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             finally:
                 _h2.unregister_device('disp_test')
 
+            # 13. REFUND_MANUAL escalation -> operator manual_refund WITH explicit item_keys succeeds (not wedged in REFUNDING)
+            o_rm = await self.engine.create_order(
+                cashier_card_id='card_rm', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            o_rm_otn = self.store.get_order(o_rm['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_rm_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_rm_otn, auto_dispatch=False)
+            ord_rm = self.store.get_order(o_rm['order_id'])
+            rm_item_key = ord_rm['items'][0]['item_key']
+            # Force gateway failure during auto_refund -> escalates to REFUND_MANUAL with item status NEEDS_MANUAL
+            orig_get_ad2 = self.providers.get_adapter
+
+            class _RejectOnceAdapter:
+                async def refund(self, **kwargs):
+                    from payment.adapter import RefundResult as _RRes
+                    return _RRes(out_refund_no=kwargs['out_refund_no'], status='FAILED', detail='insufficient balance')
+
+            self.providers.get_adapter = lambda pid, **kw: _RejectOnceAdapter() if pid == 'mock_main' else orig_get_ad2(pid, **kw)  # type: ignore[assignment]
+            try:
+                esc_res = await self.refunds.auto_refund(
+                    o_rm['order_id'],
+                    reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                    reason_detail='test escalation',
+                )
+            finally:
+                self.providers.get_adapter = orig_get_ad2  # type: ignore[assignment]
+            self.assertTrue(esc_res.get('escalated_manual'))
+            after_esc = self.store.get_order(o_rm['order_id'])
+            self.assertEqual(after_esc['status'], 'REFUND_MANUAL')
+            self.assertEqual(after_esc['items'][0]['refund_status'], 'NEEDS_MANUAL')
+            # Operator retries with explicit item_keys -> SUCCEEDS and settles REFUNDED!
+            mr_ok = await self.refunds.manual_refund(
+                o_rm['order_id'], reason='topped up merchant account', item_keys=[rm_item_key],
+            )
+            self.assertTrue(mr_ok['ok'])
+            self.assertEqual(self.store.get_order(o_rm['order_id'])['status'], 'REFUNDED')
+
+            # 14. Discounted external-OMS order persists quote_hash matching driver's 5-key _priced_items + total_fen=paid_fen
+            from commerce.grant import compute_quote_hash as _cqh
+            disc_oms = await self.engine.ingest_external_order(
+                provider_id='oms_nopay',
+                payload={
+                    'external_order_id': 'ext_disc_hash_1',
+                    'paid_fen': 1500,  # 75% of 2000 fen shelf price (within 50% floor)
+                    'items': [{'external_sku': 'ext_102', 'qty': 1, 'unit_price_fen': 2000}],
+                },
+                auto_dispatch=False,
+            )
+            disc_ord = disc_oms['order']
+            self.assertEqual(disc_ord['total_fen'], 1500)
+            self.assertEqual(disc_ord['paid_fen'], 1500)
+            driver_items = [
+                {
+                    'item_key': it['item_key'], 'sku_id': it['sku_id'], 'qty': int(it['qty']),
+                    'unit_price_fen': int(it['unit_price_fen']), 'subtotal_fen': int(it['subtotal_fen']),
+                }
+                for it in disc_ord['items']
+            ]
+            recomputed = _cqh(
+                currency=disc_ord['currency'], machine_ref=disc_ord['machine_ref'],
+                items_priced=driver_items, total_fen=disc_ord['total_fen'],
+                canonical_request=disc_ord['canonical_request'],
+            )
+            self.assertEqual(disc_ord['quote_hash'], recomputed)
+
+            # 15. Reconciler sweep queries RECONCILABLE_STATUSES only (never starved by MANUAL_REVIEW/REFUND_MANUAL)
+            from commerce.store import RECONCILABLE_STATUSES as _REC_ST
+            self.assertNotIn('MANUAL_REVIEW', _REC_ST)
+            self.assertNotIn('REFUND_MANUAL', _REC_ST)
+
+            # 16. GET /api/payment/prices default policy has no phantom require_confirm_drop_pct key
+            self.assertNotIn('require_confirm_drop_pct', self.store._default_price_policy('armcafe', 'coffee_maker'))
+
+            # 17. mcp_client.call_tool does NOT mutate caller's args dict in place
+            caller_args = {'action': 'make', '_payment_grant': {'forged': True}}
+            _ = await mcp_client.call_tool('mcp__armcafe__coffee_maker', caller_args)
+            self.assertIn('_payment_grant', caller_args)
+
         asyncio.run(run())
 
 

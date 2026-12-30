@@ -530,7 +530,18 @@ class RefundEngine:
         gateway_total_fen = paid_fen
         is_dup_manual = False
 
-        if existing_manual and item_keys is None and amount_fen is None:
+        matches_existing_manual = bool(
+            existing_manual
+            and (
+                (item_keys is None and amount_fen is None)
+                or (
+                    item_keys is not None
+                    and set(item_keys) == set(existing_manual.get('item_keys') or [])
+                    and (amount_fen is None or int(amount_fen) == int(existing_manual['refund_fen']))
+                )
+            )
+        )
+        if matches_existing_manual and existing_manual is not None:
             is_dup_manual = existing_manual.get('reason_code') == 'DUPLICATE_PAYMENT'
             if not is_dup_manual and remaining_fen <= 0:
                 raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
