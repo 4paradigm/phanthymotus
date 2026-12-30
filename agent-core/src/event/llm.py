@@ -3292,6 +3292,15 @@ class Event:
                                     source_message_id=args.get('source_message_id', ''),
                                     trusted_bot_id=args.get('trusted_bot_id', ''),
                                 )
+                        is_cashier_tool = (
+                            name == 'mcp__agentcore__payment_cashier'
+                            or name.startswith('mcp__agentcore__payment_cashier__')
+                        )
+                        bound_cashier_id = self._bound_instance_ids.get(name, '') if is_cashier_tool else ''
+                        if is_cashier_tool and bound_cashier_id:
+                            # Always overwrite model-supplied instance_id with the Core-bound cashier
+                            # card_id so the LLM cannot spoof a sibling cashier card's bindings/provider.
+                            args['instance_id'] = bound_cashier_id
                         elif name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
                         if name != 'mcp__channel__channel_reply' and _is_utterance(name):
@@ -3301,6 +3310,13 @@ class Event:
                         if route_error:
                             _dispatch_ok = False
                             result = route_error
+                        elif is_cashier_tool and bound_cashier_id:
+                            from commerce.gate import current_cashier_card_id_var
+                            _cashier_tok = current_cashier_card_id_var.set(bound_cashier_id)
+                            try:
+                                result = await mcp_client.call_tool(name, args)
+                            finally:
+                                current_cashier_card_id_var.reset(_cashier_tok)
                         else:
                             result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方

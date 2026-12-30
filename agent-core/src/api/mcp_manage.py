@@ -1074,6 +1074,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
     from commerce.gate import (
         cashier_bindings_from_layout,
         cashier_card_config,
+        current_cashier_card_id_var,
         current_origin_channel_var,
         current_turn_id_var,
         find_payable_target_for_cashier,
@@ -1081,7 +1082,14 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
     from payment.manager import payment_manager
 
     action = str(req.arguments.get('action') or 'info').strip()
-    instance_id = str(req.arguments.get('instance_id') or '').strip()
+    bound_cashier_id = current_cashier_card_id_var.get() or ''
+    is_lifecycle_action = action in ('config', 'stop', 'info', 'start')
+    # For LLM order actions, Core-bound cashier card context takes strict precedence over
+    # model-controllable arguments['instance_id'] so the LLM cannot spoof a sibling cashier card.
+    if not is_lifecycle_action and bound_cashier_id:
+        instance_id = bound_cashier_id
+    else:
+        instance_id = str(req.arguments.get('instance_id') or '').strip()
     card_cfg = cashier_card_config(instance_id)
     provider_id = card_cfg['payment_provider_id']
 
@@ -1139,6 +1147,11 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
 
     try:
         if action == 'order_create':
+            bindings = cashier_bindings_from_layout()
+            if instance_id not in bindings['wired_cashiers']:
+                return {'code': 200, 'data': {
+                    'error': '当前收银阀门未在画布上连接任何 x-payable 付费设备卡片（禁止跨卡片借用其他收银台）。',
+                }}
             if not provider_id:
                 provider_id = await asyncio.to_thread(payment_manager.get_default_provider_id) or ''
             if not provider_id:
@@ -1146,7 +1159,6 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
 
             target_tool = str(req.arguments.get('target_tool') or '').strip()
             if not target_tool:
-                bindings = cashier_bindings_from_layout()
                 wired = bindings['cashier_to_targets'].get(instance_id, [])
                 if len(wired) == 1:
                     target_tool = wired[0]['tool_name']
@@ -1189,11 +1201,21 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
             )
             return {'code': 200, 'data': {'result': res}}
 
+        def _check_order_belongs_to_bound_cashier(existing_ord):
+            if bound_cashier_id and existing_ord and existing_ord.get('cashier_card_id') != bound_cashier_id:
+                return '不允许跨收银台卡片操作其他收银台的订单。'
+            return None
+
         if action == 'order_request_cancel':
             order_id = str(req.arguments.get('order_id') or '').strip()
             reason = str(req.arguments.get('reason') or 'customer requested cancel').strip()
             if not order_id:
                 return {'code': 200, 'data': {'error': 'order_id is required'}}
+            from commerce.store import commerce_store
+            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
             res = await order_engine.request_cancel(
                 order_id=order_id,
                 reason=reason,
@@ -1211,6 +1233,9 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
             quote_action = 'quote'
             from commerce.store import commerce_store
             existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
             if existing_ord:
                 res_tgt = find_payable_target_for_cashier(
                     existing_ord.get('cashier_card_id') or instance_id,
@@ -1237,6 +1262,9 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
             quote_action = 'quote'
             from commerce.store import commerce_store
             existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
             if existing_ord:
                 res_tgt = find_payable_target_for_cashier(
                     existing_ord.get('cashier_card_id') or instance_id,
@@ -1260,6 +1288,11 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
             confirm_token = str(req.arguments.get('confirm_token') or '').strip()
             if not order_id or not confirm_token:
                 return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
+            from commerce.store import commerce_store
+            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
             res = await order_engine.abort_change(
                 order_id=order_id,
                 confirm_token=confirm_token,

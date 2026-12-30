@@ -374,7 +374,12 @@ class OrderReconciler:
                 )
 
     async def startup_recovery(self) -> None:
-        """On Agent Core restart, move stranded DISPATCHING orders to NEEDS_RECONCILIATION and kick queues."""
+        """On Agent Core restart, move stranded DISPATCHING orders to NEEDS_RECONCILIATION and kick queues.
+
+        Intentional zero grace window: any DISPATCHING row surviving a Core process restart lost its
+        in-flight RPC future and must query the driver's read-only fulfill_status immediately rather
+        than wait for DISPATCHING_STALE_S.
+        """
         stranded = await asyncio.to_thread(self._store.list_orders, status='DISPATCHING', limit=50)
         for order in stranded:
             await asyncio.to_thread(

@@ -27,6 +27,11 @@ current_turn_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
 current_origin_channel_var: contextvars.ContextVar[str] = contextvars.ContextVar(
     'commerce_current_origin_channel', default='voice'
 )
+# Propagated by event/llm.py when invoking payment_cashier so model-supplied
+# arguments['instance_id'] can never spoof a sibling cashier card's bindings/provider.
+current_cashier_card_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    'commerce_current_cashier_card_id', default=''
+)
 
 
 def _malformed_payable_spec(reason: str) -> dict[str, Any]:

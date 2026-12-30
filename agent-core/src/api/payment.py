@@ -340,26 +340,48 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
         raise fastapi.HTTPException(403, str(exc)) from exc
 
     res: dict[str, Any] | None = None
-    unresolved = False
+    retryable_unresolved = False
+    _PERMANENT_UNMATCHED_ERRORS = frozenset({
+        'order_not_found', 'provider_mismatch', 'attempt_not_found', 'refund_not_found',
+    })
     if ev.event_type == 'PAYMENT' and ev.out_trade_no:
         try:
             res = await order_engine.handle_payment_hint(provider_id=provider_id, out_trade_no=ev.out_trade_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
-        # Only ACK official gateways once the payment hint resolved (paid / already_paid / late_paid).
-        # Unresolved hints (eventual-consistency NOTPAY, CAS state_conflict, unknown order) return 503
-        # so the gateway retries instead of silently dropping the notification.
-        unresolved = not bool((res or {}).get('ok'))
+        if not bool((res or {}).get('ok')):
+            err_code = str((res or {}).get('error') or '')
+            if err_code in _PERMANENT_UNMATCHED_ERRORS:
+                # Permanent unmatched notification (Core has no record of this out_trade_no):
+                # alert operators and ACK so the gateway does not retry indefinitely.
+                from commerce.display import publish_payment_alert
+                await publish_payment_alert(
+                    'warning',
+                    f'收到未匹配本地订单的支付回调（provider={provider_id}, out_trade_no={ev.out_trade_no}, reason={err_code}）',
+                    {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'error': err_code},
+                )
+            else:
+                # Transient / eventual-consistency outcome (NOTPAY, CAS state_conflict):
+                # return 503 non-ACK so the gateway retries cleanly.
+                retryable_unresolved = True
     elif ev.event_type == 'REFUND' and ev.out_refund_no:
         try:
             res = await order_engine.handle_refund_hint(provider_id=provider_id, out_refund_no=ev.out_refund_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
-        # Refunds escalated to manual review are already settled on our side; only ask gateway to retry
-        # when the refund record could not be matched/processed.
-        unresolved = not bool((res or {}).get('ok')) and not bool((res or {}).get('escalated_manual'))
+        if not bool((res or {}).get('ok')) and not bool((res or {}).get('escalated_manual')):
+            err_code = str((res or {}).get('error') or '')
+            if err_code in _PERMANENT_UNMATCHED_ERRORS:
+                from commerce.display import publish_payment_alert
+                await publish_payment_alert(
+                    'warning',
+                    f'收到未匹配本地记录的退款回调（provider={provider_id}, out_refund_no={ev.out_refund_no}, reason={err_code}）',
+                    {'provider_id': provider_id, 'out_refund_no': ev.out_refund_no, 'error': err_code},
+                )
+            else:
+                retryable_unresolved = True
 
-    if unresolved:
+    if retryable_unresolved:
         reason = str((res or {}).get('error') or (res or {}).get('state') or 'unresolved')
         if adapter.provider_type == 'alipay_f2f':
             return fastapi.responses.PlainTextResponse('fail', status_code=503)

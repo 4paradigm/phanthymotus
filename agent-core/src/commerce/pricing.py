@@ -12,15 +12,26 @@ from typing import Any
 from commerce.store import CommerceStore, commerce_store
 
 
+def _is_vendor_money_key(key: str) -> bool:
+    """Return True if `key` looks like a vendor-supplied monetary field (without matching words like 'coffee')."""
+    kl = str(key).lower()
+    return (
+        'price' in kl
+        or 'discount' in kl
+        or kl in ('cost', 'unit_cost', 'fee', 'amount', 'value_fen', 'total_fen', 'subtotal_fen', 'amount_fen')
+        or kl.endswith(('_cost', '_fee', '_fen', '_cents', '_amount'))
+        or kl.startswith(('fee_', 'cost_'))
+    )
+
+
 def strip_vendor_prices(obj: Any) -> Any:
-    """Recursively null out vendor-supplied price/cost fields so raw device prices never reach the LLM."""
+    """Recursively null out vendor-supplied price/cost/fee/discount fields so raw device prices never reach the LLM."""
     if isinstance(obj, list):
         return [strip_vendor_prices(v) for v in obj]
     if isinstance(obj, dict):
         out_d: dict[str, Any] = {}
         for k, v in obj.items():
-            kl = str(k).lower()
-            if 'price' in kl or kl in ('cost', 'unit_cost', 'amount_fen'):
+            if _is_vendor_money_key(k):
                 out_d[k] = None
             else:
                 out_d[k] = strip_vendor_prices(v)

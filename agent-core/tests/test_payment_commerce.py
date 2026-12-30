@@ -2456,6 +2456,12 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     r_ok = await _api_pay.payment_webhook(f'{ptype}_1', req)
                     self.assertEqual(r_ok.status_code, 200)
                     self.assertTrue(ok_check(r_ok))
+
+                    # Permanent unmatched order_not_found -> 200 ACK (do not retry storm forever)
+                    stub_eng.next_res = {'ok': False, 'error': 'order_not_found'}
+                    r_nf = await _api_pay.payment_webhook(f'{ptype}_1', req)
+                    self.assertEqual(r_nf.status_code, 200)
+                    self.assertTrue(ok_check(r_nf))
             finally:
                 _api_pay.payment_manager = saved_pm
                 _api_pay.order_engine = saved_eng
@@ -2566,6 +2572,102 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             self.store.finalize_refund('rf_ver_check', status='SUCCEEDED', actor='test')
             v_after = self.store.get_order(o_ver['order_id'])['version']
             self.assertEqual(v_after, v_before + 1)
+
+            # 6. WeakValueDictionary order_lock never duplicates a live referenced lock even across 600+ orders
+            held_lock = self.store.order_lock('ord_live_lock')
+            for i in range(600):
+                _ = self.store.order_lock(f'ord_transient_{i}')
+            self.assertIs(self.store.order_lock('ord_live_lock'), held_lock)
+
+            # 7. manual_refund catches adapter.refund exception -> raises RefundError(gateway_error) & keeps PENDING
+            o_mr = await self.engine.create_order(
+                cashier_card_id='card_mr',
+                provider_id='mock_main',
+                mcp_id='armcafe',
+                tool_name='coffee_maker',
+                target_action='make',
+                params={'goods_name': '冰美式'},
+                origin_channel='voice',
+            )
+            o_mr_otn = self.store.get_order(o_mr['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_mr_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_mr_otn, auto_dispatch=False)
+            orig_get_adapter = self.providers.get_adapter
+
+            class _BrokenRefundAdapter:
+                async def refund(self, **kwargs):
+                    raise RuntimeError('gateway TLS timeout')
+
+            self.providers.get_adapter = lambda pid, **kw: _BrokenRefundAdapter()  # type: ignore[assignment]
+            try:
+                with self.assertRaises(RefundError) as mr_exc:
+                    await self.refunds.manual_refund(o_mr['order_id'], reason='customer spill')
+                self.assertEqual(mr_exc.exception.code, 'gateway_error')
+            finally:
+                self.providers.get_adapter = orig_get_adapter  # type: ignore[assignment]
+            mr_after = self.store.get_order(o_mr['order_id'])
+            self.assertTrue(any(r['status'] == 'PENDING' for r in (mr_after.get('refunds') or [])))
+
+            # 8. Core-bound current_cashier_card_id_var blocks cross-cashier instance_id spoofing
+            from api.mcp_manage import MCPCallRequest, _handle_payment_cashier_call
+            from commerce.gate import current_cashier_card_id_var, current_turn_id_var
+            import commerce.store as _st_mod
+            saved_global_store = _st_mod.commerce_store
+            _st_mod.commerce_store = self.store
+            try:
+                tok_c = current_cashier_card_id_var.set('cashier_unwired_A')
+                tok_t = current_turn_id_var.set('turn_spoof')
+                try:
+                    spoof_create = await _handle_payment_cashier_call(MCPCallRequest(
+                        tool='payment_cashier',
+                        arguments={
+                            'action': 'order_create',
+                            'instance_id': 'cashier_sibling_B',  # spoofed arg must be ignored!
+                            'target_tool': 'coffee_maker',
+                            'target_action': 'make',
+                            'params': {'goods_name': '冰美式'},
+                        },
+                    ))
+                    self.assertIn('禁止跨卡片借用', spoof_create['data']['error'])
+                    # Cross-cashier cancel on another cashier's order is also blocked
+                    o_other = await self.engine.create_order(
+                        cashier_card_id='cashier_sibling_B',
+                        provider_id='mock_main',
+                        mcp_id='armcafe',
+                        tool_name='coffee_maker',
+                        target_action='make',
+                        params={'goods_name': '冰美式'},
+                        origin_channel='voice',
+                    )
+                    spoof_cancel = await _handle_payment_cashier_call(MCPCallRequest(
+                        tool='payment_cashier',
+                        arguments={
+                            'action': 'order_request_cancel',
+                            'instance_id': 'cashier_sibling_B',
+                            'order_id': o_other['order_id'],
+                        },
+                    ))
+                    self.assertIn('不允许跨收银台卡片', spoof_cancel['data']['error'])
+                finally:
+                    current_turn_id_var.reset(tok_t)
+                    current_cashier_card_id_var.reset(tok_c)
+            finally:
+                _st_mod.commerce_store = saved_global_store
+
+            # 9. strip_vendor_prices strips fee_fen/discount/original_cents/value_fen without touching 'coffee'
+            from commerce.pricing import strip_vendor_prices
+            stripped = strip_vendor_prices({
+                'coffee_name': '冰美式',
+                'fee_fen': 200,
+                'discount': 500,
+                'original_cents': 2500,
+                'value_fen': 2000,
+            })
+            self.assertEqual(stripped['coffee_name'], '冰美式')
+            self.assertIsNone(stripped['fee_fen'])
+            self.assertIsNone(stripped['discount'])
+            self.assertIsNone(stripped['original_cents'])
+            self.assertIsNone(stripped['value_fen'])
 
         asyncio.run(run())
 

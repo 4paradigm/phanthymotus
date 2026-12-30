@@ -252,7 +252,7 @@ class FulfillmentDispatcher:
                     {'item_key': it['item_key'], 'status': 'succeeded'}
                     for it in (dispatching.get('items') or [])
                 ]
-                return await self._apply_fulfillment_outcomes(dispatching, outcomes, provider)
+                return await self.apply_fulfillment_outcomes(dispatching, outcomes, provider)
 
             return await self._mark_needs_reconciliation(
                 dispatching, f'unexpected driver response without action_id: {str(res)[:200]}', provider,
@@ -275,14 +275,6 @@ class FulfillmentDispatcher:
         return {'ok': False, 'needs_reconciliation': True, 'reason': reason, 'order': final_order}
 
     async def apply_fulfillment_outcomes(
-        self,
-        order: dict[str, Any],
-        item_outcomes: list[dict[str, Any]],
-        provider: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        return await self._apply_fulfillment_outcomes(order, item_outcomes, provider)
-
-    async def _apply_fulfillment_outcomes(
         self,
         order: dict[str, Any],
         item_outcomes: list[dict[str, Any]],
@@ -361,12 +353,12 @@ class FulfillmentDispatcher:
         provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
         raw_outcomes = res.get('item_outcomes')
         if isinstance(raw_outcomes, list) and raw_outcomes:
-            await self._apply_fulfillment_outcomes(order, raw_outcomes, provider)
+            await self.apply_fulfillment_outcomes(order, raw_outcomes, provider)
             return True
 
         if str(status).lower() in ('completed', 'succeeded', 'ok'):
             all_ok = [{'item_key': it['item_key'], 'status': 'succeeded'} for it in (order.get('items') or [])]
-            await self._apply_fulfillment_outcomes(order, all_ok, provider)
+            await self.apply_fulfillment_outcomes(order, all_ok, provider)
             return True
 
         # Driver reported error without granular item_outcomes -> reconcile via fulfill_status before any refund.

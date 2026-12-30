@@ -14,6 +14,7 @@ import pathlib
 import sqlite3
 import threading
 import time
+import weakref
 from typing import Any
 
 
@@ -285,15 +286,15 @@ class CommerceStore:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._policy_cache: dict[tuple[str, str], dict[str, Any]] = {}
-        self._order_locks: dict[str, _ReentrantOrderLock] = {}
+        # WeakValueDictionary guarantees an order lock is NEVER evicted while any task still
+        # holds a reference (even before entering __aenter__), preventing silent lock duplication,
+        # while automatically freeing memory once no task references that order_id.
+        self._order_locks: weakref.WeakValueDictionary[str, _ReentrantOrderLock] = weakref.WeakValueDictionary()
 
     def order_lock(self, order_id: str) -> _ReentrantOrderLock:
         """Return the shared task-reentrant async lock for `order_id`."""
         lock = self._order_locks.get(order_id)
         if lock is None:
-            if len(self._order_locks) > 512:
-                for k in [k for k, v in self._order_locks.items() if not v.locked()][:256]:
-                    self._order_locks.pop(k, None)
             lock = _ReentrantOrderLock()
             self._order_locks[order_id] = lock
         return lock

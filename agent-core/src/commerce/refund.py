@@ -612,14 +612,29 @@ class RefundEngine:
 
         adapter = await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=False)
         provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
-        gw_res = await adapter.refund(
-            out_trade_no=out_trade_no,
-            out_refund_no=out_refund_no,
-            refund_fen=refund_fen,
-            total_fen=gateway_total_fen,
-            reason=f'MANUAL: {clean_reason}'[:120],
-            metadata={'order_id': order['id'], 'item_keys': target_keys, 'operator_note': operator_note},
-        )
+        try:
+            gw_res = await adapter.refund(
+                out_trade_no=out_trade_no,
+                out_refund_no=out_refund_no,
+                refund_fen=refund_fen,
+                total_fen=gateway_total_fen,
+                reason=f'MANUAL: {clean_reason}'[:120],
+                metadata={'order_id': order['id'], 'item_keys': target_keys, 'operator_note': operator_note},
+            )
+        except Exception as exc:
+            # Gateway may have accepted the request before timing out / raising; keep the reserved row
+            # in PENDING so OrderReconciler actively queries gateway truth instead of returning an opaque 500.
+            await asyncio.to_thread(
+                self._store.finalize_refund,
+                out_refund_no,
+                status='PENDING',
+                detail=f'Manual refund gateway exception (queued for reconciler query): {exc}',
+                actor='operator',
+            )
+            raise RefundError(
+                f'支付网关退款调用异常，已转入后台对账轮询确认结果（退款单号 {out_refund_no}）：{exc}',
+                code='gateway_error',
+            ) from exc
         if gw_res.status == 'SUCCEEDED':
             rf = await asyncio.to_thread(
                 self._store.finalize_refund,
