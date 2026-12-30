@@ -1299,8 +1299,9 @@ def unconfirmed_stop_message():
     pending = config.volatile_stop or config.main.get('canvas_stop_pending', False)
     cards = pending.get('cards', []) if isinstance(pending, dict) else []
     labels = dict.fromkeys(f"{card['mcpId']} / {card['toolName']}" for card in cards)
-    devices = '：' + '、'.join(labels) if labels else ''
-    return f'上次停止未确认{devices}。请检查设备连接后重试停止，再切换画布'
+    if not labels:
+        return '上次停止尚未确认，请重试停止，完成后即可切换画布'
+    return f'上次停止未确认：{"、".join(labels)}。请检查设备连接后重试停止，再切换画布'
 
 
 async def _notify_stop(event_type, payload):

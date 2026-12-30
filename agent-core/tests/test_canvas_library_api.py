@@ -3,6 +3,7 @@ import os
 import pathlib
 import sys
 import tempfile
+from unittest.mock import AsyncMock
 
 import fastapi
 import pytest
@@ -13,6 +14,7 @@ os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 import config
 from api import canvas
+from canvas_config_keys import tool_config_key
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +58,33 @@ def test_editor_handoff():
     assert client.get('/canvas/layout').json()['data'] == original
 
 
+@pytest.mark.parametrize('instance_id', ['', 'screen'], ids=['shared', 'instance'])
+def test_delete_tool_config_only_changes_current_development_copy(instance_id):
+    app = fastapi.FastAPI()
+    app.include_router(canvas.router)
+    client = TestClient(app)
+    path = '/canvas/tool-config/display/text' + (f'/{instance_id}' if instance_id else '')
+    original = {'label': '展厅'}
+    config.main[tool_config_key('display', 'text', instance_id)] = original
+    session = {'session_id': 'session'}
+    assert client.post('/canvas/claim-edit', json=session).status_code == 200
+    dev = client.post('/canvas/library', json={**session, 'action': 'copy', 'name': '开发',
+                                               'generation': ''}).json()['library']
+    stale = client.delete(path)
+    assert stale.status_code == 409 and '请刷新' in stale.json()['detail']
+    assert client.get(path).json()['data'] == original
+    assert client.delete(path, params={'generation': dev['generation']}).status_code == 200
+    assert client.get(path).json()['data'] is None
+
+    show = client.post('/canvas/library', json={**session, 'action': 'switch', 'target': 'showroom',
+                                                'generation': dev['generation']}).json()['library']
+    stale = client.delete(path, params={'generation': dev['generation']})
+    assert stale.status_code == 409 and '请刷新' in stale.json()['detail']
+    protected = client.delete(path, params={'generation': show['generation']})
+    assert protected.status_code == 409 and '请先另存为开发画布' in protected.json()['detail']
+    assert client.get(path).json()['data'] == original
+
+
 @pytest.mark.parametrize('fails', [False, True])
 async def test_switch_waits_for_layout_save(monkeypatch, fails):
     from api import config as project
@@ -86,7 +115,6 @@ async def test_switch_waits_for_layout_save(monkeypatch, fails):
 @pytest.mark.parametrize('interrupted', [False, True], ids=['device-timeout', 'restart'])
 async def test_unconfirmed_stop_is_retryable(monkeypatch, interrupted):
     from api import config as project, motus_stream
-    from unittest.mock import AsyncMock
     monkeypatch.setattr(motus_stream, 'push_event', AsyncMock())
     monkeypatch.setattr(project, '_stop_setup_task', None)
     monkeypatch.setattr(project, '_stop_teardown_task', None)
@@ -128,6 +156,27 @@ async def test_unconfirmed_stop_is_retryable(monkeypatch, interrupted):
     assert (await canvas.change_canvas(change))['code'] == 200
 
 
+async def test_restart_with_empty_stop_receipt_requires_retry(monkeypatch):
+    from api import config as project, motus_stream
+    monkeypatch.setattr(project, '_stop_setup_task', None)
+    monkeypatch.setattr(project, '_stop_teardown_task', None)
+    monkeypatch.setattr(config, 'volatile_stop', None)
+    monkeypatch.setattr(motus_stream, 'push_event', AsyncMock())
+    config.persist_project_stop({'cards': []})
+    await canvas.claim_edit({'session_id': 'session'})
+    change = canvas.CanvasChange(action='copy', name='开发', session_id='session', generation='')
+
+    with pytest.raises(fastapi.HTTPException, match='重试停止') as conflict:
+        await canvas.change_canvas(change)
+    assert conflict.value.status_code == 409
+    assert conflict.value.headers['X-Canvas-Stop-State'] == 'unconfirmed'
+    assert '检查设备连接' not in conflict.value.detail
+    await project.api_stop_project()
+    await project._stop_teardown_task
+    assert config.main['canvas_stop_pending'] is False
+    assert (await canvas.change_canvas(change))['code'] == 200
+
+
 def test_qq_wiring_obeys_same_protection_as_web():
     from channel import qq_canvas
     from canvas_library import change, public_state
@@ -145,7 +194,6 @@ def test_qq_wiring_obeys_same_protection_as_web():
 
 async def test_switch_keeps_original_until_departing_device_confirms(monkeypatch):
     from api import config as project
-    from unittest.mock import AsyncMock
     card = {'id': 'screen', 'mcpId': 'display', 'toolName': 'text'}
     config.main['canvas_layout'] = {'cards': [card]}
     await canvas.claim_edit({'session_id': 'session'})
