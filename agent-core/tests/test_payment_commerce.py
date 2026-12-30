@@ -2333,6 +2333,242 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_post_close_reissue_webhook_ack_fresh_jti_shared_lock_and_grant_retry(self):
+        """Regression tests for residual review findings:
+        1. MODIFY post-close create_order failure returns distinct old_order_closed/needs_new_order + audit event.
+        2. payment_webhook returns 503 (non-ACK) when WeChat/Alipay handle_payment_hint is unresolved (NOTPAY/state_conflict)
+           and 200 SUCCESS/success only once resolved.
+        3. PRE_DISPATCH_BUSY retry mints a fresh single-use grant jti while preserving fulfill_nonce.
+        4. GrantIssuer does not cache _alg if key write fails on first attempt, allowing clean retry.
+        5. Shared re-entrant per-order lock serializes OrderEngine & RefundEngine without deadlocking nested calls,
+           auto_refund refuses terminal states (REFUNDED / MANUAL_REVIEW / CANCELLED), and finalize_refund bumps version.
+        """
+        async def run():
+            import fastapi
+            from api import payment as _api_pay
+            from payment.adapter import WebhookEvent
+
+            # 1. MODIFY post-close create_order failure distinguishes close success from reissue failure
+            o1 = await self.engine.create_order(
+                cashier_card_id='card_reissue',
+                provider_id='mock_main',
+                mcp_id='armcafe',
+                tool_name='coffee_maker',
+                target_action='make',
+                params={'goods_name': '冰美式'},
+                origin_channel='voice',
+            )
+            prop = await self.engine.request_modify(
+                order_id=o1['order_id'],
+                new_params={'goods_name': '热拿铁'},
+                target_action='make',
+                current_turn_id='turn_reissue_1',
+            )
+            orig_create = self.engine.create_order
+
+            async def _failing_create(*args, **kwargs):
+                raise OrderError('gateway 502 creating new QR', code='gateway_error')
+
+            self.engine.create_order = _failing_create  # type: ignore[method-assign]
+            try:
+                res = await self.engine.confirm_change(
+                    order_id=o1['order_id'],
+                    confirm_token=prop['confirm_token'],
+                    current_turn_id='turn_reissue_2',
+                )
+            finally:
+                self.engine.create_order = orig_create  # type: ignore[method-assign]
+
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['status'], 'OLD_ORDER_CLOSED_REISSUE_FAILED')
+            self.assertTrue(res['old_order_closed'])
+            self.assertTrue(res['needs_new_order'])
+            self.assertEqual(res['old_order_id'], o1['order_id'])
+            old_ord = self.store.get_order(o1['order_id'])
+            self.assertEqual(old_ord['status'], 'CANCELLED')
+            audit_types = [ev['event_type'] for ev in self.store.list_audit_log(o1['order_id'])]
+            self.assertIn('CHANGE_REISSUE_FAILED', audit_types)
+
+            # 2. Webhook ACK returns 503 when unresolved (NOTPAY / state_conflict) and 200 only once resolved
+            class _StubGatewayAdapter:
+                def __init__(self, ptype: str):
+                    self.provider_type = ptype
+
+                async def verify_webhook(self, *, headers, raw_body):
+                    return WebhookEvent(event_type='PAYMENT', out_trade_no='otn_stub_1')
+
+            class _StubPM:
+                def __init__(self, adapter):
+                    self._adapter = adapter
+
+                def get_adapter(self, pid, *, require_enabled=False):
+                    return self._adapter
+
+            class _StubEngine:
+                def __init__(self):
+                    self.next_res: dict = {'ok': False, 'state': 'NOTPAY', 'paid': False}
+
+                async def handle_payment_hint(self, *, provider_id, out_trade_no):
+                    return self.next_res
+
+            saved_pm = _api_pay.payment_manager
+            saved_eng = _api_pay.order_engine
+            stub_eng = _StubEngine()
+            _api_pay.order_engine = stub_eng  # type: ignore[assignment]
+            try:
+                for ptype, ok_check, fail_check in (
+                    (
+                        'wechat_native',
+                        lambda r: json.loads(r.body.decode())['code'] == 'SUCCESS',
+                        lambda r: json.loads(r.body.decode())['code'] == 'FAIL',
+                    ),
+                    (
+                        'alipay_f2f',
+                        lambda r: r.body.decode() == 'success',
+                        lambda r: r.body.decode() == 'fail',
+                    ),
+                ):
+                    _api_pay.payment_manager = _StubPM(_StubGatewayAdapter(ptype))  # type: ignore[assignment]
+                    req = fastapi.Request({
+                        'type': 'http', 'method': 'POST', 'path': f'/api/payment/webhook/{ptype}_1',
+                        'headers': [], 'query_string': b'', 'client': ('10.0.0.8', 443),
+                    })
+
+                    async def _body():
+                        return b'{}'
+
+                    req.body = _body  # type: ignore[method-assign]
+
+                    # NOTPAY (eventual consistency) -> 503 non-ACK so gateway retries
+                    stub_eng.next_res = {'ok': False, 'state': 'NOTPAY', 'paid': False}
+                    r_notpay = await _api_pay.payment_webhook(f'{ptype}_1', req)
+                    self.assertEqual(r_notpay.status_code, 503)
+                    self.assertTrue(fail_check(r_notpay))
+
+                    # state_conflict -> 503 non-ACK
+                    stub_eng.next_res = {'ok': False, 'state_conflict': True, 'status': 'CLOSING'}
+                    r_conflict = await _api_pay.payment_webhook(f'{ptype}_1', req)
+                    self.assertEqual(r_conflict.status_code, 503)
+                    self.assertTrue(fail_check(r_conflict))
+
+                    # Resolved paid -> 200 protocol ACK
+                    stub_eng.next_res = {'ok': True, 'paid': True}
+                    r_ok = await _api_pay.payment_webhook(f'{ptype}_1', req)
+                    self.assertEqual(r_ok.status_code, 200)
+                    self.assertTrue(ok_check(r_ok))
+            finally:
+                _api_pay.payment_manager = saved_pm
+                _api_pay.order_engine = saved_eng
+
+            # 3. PRE_DISPATCH_BUSY retry mints a fresh single-use grant_jti while keeping fulfill_nonce stable
+            seen_grants: list[dict] = []
+
+            async def _busy_then_ok_driver(mcp_id, tool_name, args):
+                if args.get('action') == 'quote':
+                    return await self._driver_call(mcp_id, tool_name, args)
+                seen_grants.append(dict(args['_payment_grant']))
+                if len(seen_grants) == 1:
+                    return {'error': 'arm busy', 'error_code': 'PRE_DISPATCH_BUSY'}
+                return {'action_id': 'acp_fresh_jti_ok'}
+
+            disp_jti = FulfillmentDispatcher(
+                store=self.store, providers=self.providers, refunds=self.refunds,
+                issuer=self.issuer, driver_caller=_busy_then_ok_driver,
+            )
+            o_jti = await self.engine.create_order(
+                cashier_card_id='card_jti',
+                provider_id='mock_main',
+                mcp_id='armcafe',
+                tool_name='coffee_maker',
+                target_action='make',
+                params={'goods_name': '冰美式'},
+                origin_channel='voice',
+            )
+            o_jti_otn = self.store.get_order(o_jti['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_jti_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_jti_otn, auto_dispatch=False)
+            d1 = await disp_jti.dispatch_order(o_jti['order_id'])
+            self.assertTrue(d1.get('requeued'))
+            disp_jti._busy_retry_not_before.pop(o_jti['order_id'], None)
+            d2 = await disp_jti.dispatch_order(o_jti['order_id'])
+            self.assertEqual(d2.get('status'), 'FULFILLING')
+            self.assertEqual(len(seen_grants), 2)
+            self.assertNotEqual(seen_grants[0]['jti'], seen_grants[1]['jti'])
+            self.assertEqual(seen_grants[0]['fulfill_nonce'], seen_grants[1]['fulfill_nonce'])
+
+            # 4. GrantIssuer does not cache _alg if initial key write fails, allowing clean retry
+            retry_issuer = GrantIssuer(data_dir=self.store.db_path.parent / 'grant_retry_test')
+            orig_write = retry_issuer._write_secret_0600
+            fail_once = {'boom': True}
+
+            def _flaky_write(path, content):
+                if fail_once['boom']:
+                    fail_once['boom'] = False
+                    raise PermissionError('read-only volume')
+                return orig_write(path, content)
+
+            retry_issuer._write_secret_0600 = _flaky_write  # type: ignore[method-assign]
+            with self.assertRaises(PermissionError):
+                retry_issuer.issue(
+                    order_id='ord_r1', mcp_id='m', tool='t', quote_hash='sha256:abc',
+                    paid_fen=100, currency='CNY', fulfill_nonce='fn_1',
+                )
+            self.assertIsNone(retry_issuer._alg)
+            g_retry = retry_issuer.issue(
+                order_id='ord_r1', mcp_id='m', tool='t', quote_hash='sha256:abc',
+                paid_fen=100, currency='CNY', fulfill_nonce='fn_1',
+            )
+            self.assertTrue(g_retry['sig'])
+            self.assertIsNotNone(retry_issuer._alg)
+
+            # 5. Shared re-entrant lock + auto_refund terminal-state guard + finalize_refund bumps version
+            self.assertIs(self.engine._lock_for(o1['order_id']), self.refunds._lock_for(o1['order_id']))
+            # Re-entrant acquisition inside same task does not deadlock
+            async with self.engine._lock_for(o1['order_id']):
+                async with self.refunds._lock_for(o1['order_id']):
+                    self.assertTrue(self.store.order_lock(o1['order_id']).locked())
+
+            # auto_refund refuses CANCELLED / MANUAL_REVIEW / REFUNDED terminal states
+            with self.assertRaises(RefundError) as cancel_rf:
+                await self.refunds.auto_refund(
+                    o1['order_id'],
+                    reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                    reason_detail='should not resurrect CANCELLED',
+                )
+            self.assertEqual(cancel_rf.exception.code, 'invalid_state')
+
+            # finalize_refund increments orders.version on SUCCEEDED settlement
+            o_ver = await self.engine.create_order(
+                cashier_card_id='card_ver',
+                provider_id='mock_main',
+                mcp_id='armcafe',
+                tool_name='coffee_maker',
+                target_action='make',
+                params={'goods_name': '冰美式'},
+                origin_channel='voice',
+            )
+            o_ver_otn = self.store.get_order(o_ver['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_ver_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_ver_otn, auto_dispatch=False)
+            pre_ord = self.store.get_order(o_ver['order_id'])
+            self.store.reserve_refund(
+                out_refund_no='rf_ver_check',
+                order_id=o_ver['order_id'],
+                out_trade_no=o_ver_otn,
+                provider_id='mock_main',
+                trigger_source='MANUAL',
+                reason_code='MANUAL_OPS',
+                reason_detail='version bump test',
+                item_keys=[pre_ord['items'][0]['item_key']],
+                refund_fen=pre_ord['paid_fen'],
+            )
+            v_before = self.store.get_order(o_ver['order_id'])['version']
+            self.store.finalize_refund('rf_ver_check', status='SUCCEEDED', actor='test')
+            v_after = self.store.get_order(o_ver['order_id'])['version']
+            self.assertEqual(v_after, v_before + 1)
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

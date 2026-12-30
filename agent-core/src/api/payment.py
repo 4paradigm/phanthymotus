@@ -340,18 +340,34 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
         raise fastapi.HTTPException(403, str(exc)) from exc
 
     res: dict[str, Any] | None = None
+    unresolved = False
     if ev.event_type == 'PAYMENT' and ev.out_trade_no:
         try:
             res = await order_engine.handle_payment_hint(provider_id=provider_id, out_trade_no=ev.out_trade_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
+        # Only ACK official gateways once the payment hint resolved (paid / already_paid / late_paid).
+        # Unresolved hints (eventual-consistency NOTPAY, CAS state_conflict, unknown order) return 503
+        # so the gateway retries instead of silently dropping the notification.
+        unresolved = not bool((res or {}).get('ok'))
     elif ev.event_type == 'REFUND' and ev.out_refund_no:
         try:
             res = await order_engine.handle_refund_hint(provider_id=provider_id, out_refund_no=ev.out_refund_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
+        # Refunds escalated to manual review are already settled on our side; only ask gateway to retry
+        # when the refund record could not be matched/processed.
+        unresolved = not bool((res or {}).get('ok')) and not bool((res or {}).get('escalated_manual'))
 
-    # Return protocol-exact acknowledgement for official gateways so they do not retry.
+    if unresolved:
+        reason = str((res or {}).get('error') or (res or {}).get('state') or 'unresolved')
+        if adapter.provider_type == 'alipay_f2f':
+            return fastapi.responses.PlainTextResponse('fail', status_code=503)
+        if adapter.provider_type == 'wechat_native':
+            return fastapi.responses.JSONResponse({'code': 'FAIL', 'message': reason}, status_code=503)
+        return fastapi.responses.JSONResponse({'ok': False, 'retry': True, 'result': res}, status_code=503)
+
+    # Return protocol-exact acknowledgement for official gateways once resolved.
     if adapter.provider_type == 'alipay_f2f':
         return fastapi.responses.PlainTextResponse('success')
     if adapter.provider_type == 'wechat_native':

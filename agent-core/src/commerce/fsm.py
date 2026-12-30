@@ -13,7 +13,7 @@ from commerce.display import build_order_view, publish_order_closed, publish_ord
 from commerce.grant import compute_quote_hash
 from commerce.pricing import PricingError, PricingService, pricing_service
 from commerce.refund import RefundEngine, refund_engine
-from commerce.store import CommerceStore, NON_TERMINAL_STATUSES, commerce_store
+from commerce.store import CommerceStore, commerce_store
 from payment.adapter import ProviderConfigError, ProviderOperationError
 from payment.manager import PaymentManager, payment_manager
 
@@ -72,18 +72,9 @@ class OrderEngine:
         self._dispatcher = dispatcher or fulfillment_dispatcher
         self._refunds = refunds or refund_engine
         self._driver_caller = driver_caller
-        self._order_locks: dict[str, asyncio.Lock] = {}
 
-    def _lock_for(self, order_id: str) -> asyncio.Lock:
-        lock = self._order_locks.get(order_id)
-        if lock is None:
-            if len(self._order_locks) > 512:
-                # Reap unlocked entries to bound memory on long-running kiosks.
-                for k in [k for k, v in self._order_locks.items() if not v.locked()][:256]:
-                    self._order_locks.pop(k, None)
-            lock = asyncio.Lock()
-            self._order_locks[order_id] = lock
-        return lock
+    def _lock_for(self, order_id: str):
+        return self._store.order_lock(order_id)
 
     async def _call_driver(self, mcp_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self._driver_caller is not None:
@@ -614,22 +605,45 @@ class OrderEngine:
 
         if pc['change_type'] == 'MODIFY':
             proposed = pc.get('proposed_params') or {}
-            new_order = await self.create_order(
-                cashier_card_id=order['cashier_card_id'],
-                provider_id=order['provider_id'],
-                mcp_id=order['mcp_id'],
-                tool_name=order['tool_name'],
-                target_action=proposed.get('target_action') or order['target_action'],
-                params=proposed.get('params') or {},
-                origin_channel=order['origin_channel'],
-                order_timeout_s=order_timeout_s,
-                max_queued_paid_orders=max_queued_paid_orders,
-                quote_action=quote_action,
-                currency=order['currency'],
-                parent_order_id=order['id'],
-                actor=f'llm_turn:{current_turn_id}',
-                prequoted=preflight_quoted,
-            )
+            try:
+                new_order = await self.create_order(
+                    cashier_card_id=order['cashier_card_id'],
+                    provider_id=order['provider_id'],
+                    mcp_id=order['mcp_id'],
+                    tool_name=order['tool_name'],
+                    target_action=proposed.get('target_action') or order['target_action'],
+                    params=proposed.get('params') or {},
+                    origin_channel=order['origin_channel'],
+                    order_timeout_s=order_timeout_s,
+                    max_queued_paid_orders=max_queued_paid_orders,
+                    quote_action=quote_action,
+                    currency=order['currency'],
+                    parent_order_id=order['id'],
+                    actor=f'llm_turn:{current_turn_id}',
+                    prequoted=preflight_quoted,
+                )
+            except Exception as exc:
+                err_code = getattr(exc, 'code', 'reissue_failed')
+                await asyncio.to_thread(
+                    self._store.append_audit,
+                    order['id'],
+                    'CHANGE_REISSUE_FAILED',
+                    actor=f'llm_turn:{current_turn_id}',
+                    detail={'error_code': err_code, 'error': str(exc)[:300], 'proposed': proposed},
+                )
+                return {
+                    'ok': False,
+                    'status': 'OLD_ORDER_CLOSED_REISSUE_FAILED',
+                    'old_order_id': order['id'],
+                    'old_order_closed': True,
+                    'needs_new_order': True,
+                    'error_code': err_code,
+                    'error': str(exc),
+                    'message': (
+                        f'原订单 {order.get("display_code", order["id"][-4:])} 及旧付款码已关闭作废，'
+                        f'但新订单创建失败（{exc}）。请告知顾客原单已取消、旧码勿再扫，需要重新下单。'
+                    ),
+                }
             return {
                 **new_order,
                 'replaced_order_id': order['id'],

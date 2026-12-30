@@ -54,10 +54,17 @@ class OrderReconciler:
         self._last_err_by_key: dict[str, str] = {}
         self._last_policy_refresh: float = 0.0
 
+    @staticmethod
+    def _cap_dict(cache: dict[str, Any], limit: int = 512) -> None:
+        """Evict oldest insertion-ordered entries when a per-order cache exceeds `limit`."""
+        while len(cache) > limit:
+            cache.pop(next(iter(cache)), None)
+
     def _log_err_once(self, key: str, msg: str) -> None:
         """Log state-transition errors once per key/message to prevent 2s tick log floods."""
         if self._last_err_by_key.get(key) != msg:
             self._last_err_by_key[key] = msg
+            self._cap_dict(self._last_err_by_key)
             print(msg)
 
     def _clear_err(self, key: str) -> None:
@@ -246,6 +253,14 @@ class OrderReconciler:
                 )
 
         active = await asyncio.to_thread(self._store.list_active_orders, 50)
+        active_ids = {o['id'] for o in active}
+        # Prune cached poll timestamps for orders that have left active states so memory stays bounded.
+        for stale_id in [k for k in self._last_pay_poll if k not in active_ids]:
+            self._last_pay_poll.pop(stale_id, None)
+        for stale_id in [k for k in self._last_fulfill_poll if k not in active_ids]:
+            self._last_fulfill_poll.pop(stale_id, None)
+        self._cap_dict(self._last_pay_poll)
+        self._cap_dict(self._last_fulfill_poll)
         for order in active:
             status = order['status']
             try:
@@ -335,8 +350,7 @@ class OrderReconciler:
             now - self.LATE_PAYMENT_POLL_WINDOW_S,
             30,
         )
-        if len(self._last_late_poll) > 512:
-            self._last_late_poll.clear()
+        self._cap_dict(self._last_late_poll)
         for row in recent_closed:
             otn = row['out_trade_no']
             try:
@@ -347,6 +361,7 @@ class OrderReconciler:
                 if (now - last_t) < cadence:
                     continue
                 self._last_late_poll[otn] = now
+                self._cap_dict(self._last_late_poll)
                 await self._engine.handle_payment_hint(
                     provider_id=row['provider_id'],
                     out_trade_no=otn,

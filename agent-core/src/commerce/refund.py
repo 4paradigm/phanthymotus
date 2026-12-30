@@ -21,6 +21,19 @@ AUTO_REFUND_WHITELIST = frozenset({
     'DISPATCH_DEFINITELY_NOT_SENT',
 })
 
+# Source states eligible to enter automatic refund; terminal states (FULFILLED, REFUNDED,
+# CANCELLED, EXPIRED, MANUAL_REVIEW, REFUND_MANUAL) can never be resurrected by auto_refund.
+AUTO_REFUND_ALLOWED_FROM = frozenset({
+    'LATE_PAID',
+    'PAID_QUEUED',
+    'DISPATCHING',
+    'FULFILLING',
+    'NEEDS_RECONCILIATION',
+    'PARTIAL_REFUNDED',
+    'REFUNDING',
+    'PARTIAL_REFUNDING',
+})
+
 
 def compute_out_refund_no(order_id: str, item_keys: list[str], reason_code: str) -> str:
     """Deterministic idempotent refund number bound to order, item subset, and reason."""
@@ -50,17 +63,9 @@ class RefundEngine:
         self._store = store or commerce_store
         self._providers = providers or payment_manager
         self._driver_caller = driver_caller
-        self._order_locks: dict[str, asyncio.Lock] = {}
 
-    def _lock_for(self, order_id: str) -> asyncio.Lock:
-        lock = self._order_locks.get(order_id)
-        if lock is None:
-            if len(self._order_locks) > 512:
-                for k in [k for k, v in self._order_locks.items() if not v.locked()][:256]:
-                    self._order_locks.pop(k, None)
-            lock = asyncio.Lock()
-            self._order_locks[order_id] = lock
-        return lock
+    def _lock_for(self, order_id: str):
+        return self._store.order_lock(order_id)
 
     async def _call_driver(self, mcp_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self._driver_caller is not None:
@@ -183,9 +188,14 @@ class RefundEngine:
         if order is None:
             raise RefundError(f'Order not found: {order_id}', code='not_found')
 
-        # Layer 2: FULFILLED permanent lock
+        # Layer 2: FULFILLED permanent lock + strict source-state allowlist
         if order['status'] == 'FULFILLED':
             raise RefundError('FULFILLED orders are permanently locked against automatic refund', code='fulfilled_locked')
+        if order['status'] not in AUTO_REFUND_ALLOWED_FROM:
+            raise RefundError(
+                f'Order in state "{order["status"]}" is not eligible for automatic refund',
+                code='invalid_state',
+            )
 
         paid_fen = int(order.get('paid_fen') or 0)
         if paid_fen <= 0:
@@ -295,6 +305,7 @@ class RefundEngine:
                 order['id'],
                 expected_version=order['version'],
                 to_status=in_progress_status,
+                expected_from=AUTO_REFUND_ALLOWED_FROM,
                 actor='refund_engine',
                 event_type='AUTO_REFUND_STARTED',
                 detail={'reason_code': reason_code, 'item_keys': target_keys, 'refund_fen': refund_fen},

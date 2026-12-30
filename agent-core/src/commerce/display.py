@@ -12,8 +12,9 @@ import time
 import zlib
 from typing import Any, Coroutine
 
-# Track already-dispatched channel QRs by out_trade_no to prevent duplicate chat messages
-_sent_channel_qrs: set[str] = set()
+# Track already-dispatched channel QRs by out_trade_no (insertion-ordered FIFO eviction)
+# to prevent duplicate chat messages without ever clearing still-active orders.
+_sent_channel_qrs: dict[str, None] = {}
 # Strong references to background tasks so they cannot be garbage-collected mid-flight
 _bg_tasks: set[asyncio.Task] = set()
 
@@ -159,9 +160,9 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
     if len(parts) < 3 or not parts[1] or not parts[2]:
         return
     channel_id, source_message_id = parts[1], parts[2]
-    _sent_channel_qrs.add(out_trade_no)
-    if len(_sent_channel_qrs) > 512:
-        _sent_channel_qrs.clear()
+    _sent_channel_qrs[out_trade_no] = None
+    while len(_sent_channel_qrs) > 512:
+        _sent_channel_qrs.pop(next(iter(_sent_channel_qrs)), None)
 
     def _write_qr_png() -> str | None:
         png_bytes = render_qr_png_bytes(qr_url)

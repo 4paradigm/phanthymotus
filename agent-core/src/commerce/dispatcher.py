@@ -100,7 +100,9 @@ class FulfillmentDispatcher:
             if running:
                 return {'ok': True, 'queued': True, 'waiting_on': running[0]['id']}
 
-            grant_jti = order.get('grant_jti') or f'grt_{uuid.uuid4().hex}'
+            # Always mint a fresh single-use jti per dispatch attempt (including PRE_DISPATCH_BUSY retries)
+            # while keeping fulfill_nonce stable for the order's ACP completion correlation.
+            grant_jti = f'grt_{uuid.uuid4().hex}'
             fulfill_nonce = order.get('fulfill_nonce') or f'fn_{secrets.token_hex(12)}'
 
             # Persist DISPATCHING BEFORE making any driver RPC (crash safety).

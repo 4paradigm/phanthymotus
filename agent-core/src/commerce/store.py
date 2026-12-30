@@ -6,6 +6,7 @@ via `asyncio.to_thread` from async FastAPI handlers / background loops (see core
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import json
 import os
@@ -15,16 +16,6 @@ import threading
 import time
 from typing import Any
 
-
-TERMINAL_STATUSES = frozenset({
-    'CANCELLED',
-    'EXPIRED',
-    'FULFILLED',
-    'REFUNDED',
-    'PARTIAL_REFUNDED',
-    'REFUND_MANUAL',
-    'MANUAL_REVIEW',
-})
 
 NON_TERMINAL_STATUSES = frozenset({
     'AWAITING_PAYMENT',
@@ -253,6 +244,39 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+class _ReentrantOrderLock:
+    """Task-reentrant async lock shared across OrderEngine and RefundEngine per order_id.
+
+    Concurrent tasks targeting the same order serialize strictly, while nested
+    OrderEngine -> RefundEngine calls inside the same asyncio task re-enter without deadlocking.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._depth: int = 0
+
+    def locked(self) -> bool:
+        return self._depth > 0 or self._lock.locked()
+
+    async def __aenter__(self) -> '_ReentrantOrderLock':
+        cur = asyncio.current_task()
+        if cur is not None and self._owner is cur:
+            self._depth += 1
+            return self
+        await self._lock.acquire()
+        self._owner = cur
+        self._depth = 1
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._depth -= 1
+        if self._depth <= 0:
+            self._depth = 0
+            self._owner = None
+            self._lock.release()
+
+
 class CommerceStore:
     """Thread-safe SQLite WAL store for the commerce subsystem."""
 
@@ -261,6 +285,18 @@ class CommerceStore:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._policy_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._order_locks: dict[str, _ReentrantOrderLock] = {}
+
+    def order_lock(self, order_id: str) -> _ReentrantOrderLock:
+        """Return the shared task-reentrant async lock for `order_id`."""
+        lock = self._order_locks.get(order_id)
+        if lock is None:
+            if len(self._order_locks) > 512:
+                for k in [k for k, v in self._order_locks.items() if not v.locked()][:256]:
+                    self._order_locks.pop(k, None)
+            lock = _ReentrantOrderLock()
+            self._order_locks[order_id] = lock
+        return lock
 
     @property
     def db_path(self) -> pathlib.Path:
@@ -1293,7 +1329,7 @@ class CommerceStore:
                     )
                 elif status == 'SUCCEEDED' and prev_status != 'SUCCEEDED':
                     conn.execute(
-                        'UPDATE orders SET refunded_fen = refunded_fen + ?, updated_at = ? WHERE id = ?',
+                        'UPDATE orders SET refunded_fen = refunded_fen + ?, version = version + 1, updated_at = ? WHERE id = ?',
                         (int(rf['refund_fen']), now, rf['order_id']),
                     )
                     for ik in item_keys:

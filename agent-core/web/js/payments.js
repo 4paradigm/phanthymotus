@@ -20,22 +20,46 @@ let _ordersData = { orders: [], paused_breakers: [] };
 let _orderFilter = '';
 let _editingProvider = null;
 
-function _esc(s) {
+export function escapeHtml(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function _yuan(fen) {
-  if (fen == null || Number.isNaN(Number(fen))) return '未定价';
+export function formatYuan(fen) {
+  if (fen == null || fen === '' || Number.isNaN(Number(fen))) return '未定价';
   return `¥${(Number(fen) / 100).toFixed(2)}`;
 }
 
-function _fmtTime(ts) {
+export function formatTimestamp(ts) {
   if (!ts) return '-';
   try {
     return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
   } catch { return '-'; }
 }
+
+export function statusBadgeClass(status) {
+  if (['FULFILLED', 'PAID_QUEUED'].includes(status)) return 'ok';
+  if (['AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM', 'DISPATCHING', 'FULFILLING'].includes(status)) return 'warn';
+  if (['REFUND_MANUAL', 'MANUAL_REVIEW', 'LATE_PAID'].includes(status)) return 'err';
+  return 'muted';
+}
+
+export function canManualRefundOrder(order) {
+  return Number(order?.paid_fen || 0) > Number(order?.refunded_fen || 0);
+}
+
+export function isOrderReconcilable(status) {
+  return ['NEEDS_RECONCILIATION', 'DISPATCHING', 'CLOSING', 'FULFILLING', 'REFUNDING', 'PARTIAL_REFUNDING'].includes(status);
+}
+
+export function isOrderQrVisible(status) {
+  return ['AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'].includes(status);
+}
+
+const _esc = escapeHtml;
+const _yuan = formatYuan;
+const _fmtTime = formatTimestamp;
+const _statusBadgeClass = statusBadgeClass;
 
 async function _apiJson(url, options = {}) {
   const resp = await fetch(url, options);
@@ -620,13 +644,6 @@ async function _loadOrders() {
   }
 }
 
-function _statusBadgeClass(status) {
-  if (['FULFILLED', 'PAID_QUEUED'].includes(status)) return 'ok';
-  if (['AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM', 'DISPATCHING', 'FULFILLING'].includes(status)) return 'warn';
-  if (['REFUND_MANUAL', 'MANUAL_REVIEW', 'LATE_PAID'].includes(status)) return 'err';
-  return 'muted';
-}
-
 function _renderOrders(host) {
   const orders = _ordersData.orders || [];
   const breakers = _ordersData.paused_breakers || [];
@@ -669,7 +686,7 @@ function _renderOrders(host) {
       const att = o.active_attempt;
       const isMock = provMap[o.provider_id]?.is_mock || (att?.qr_code_url || '').startsWith('mockpay://');
       let qrHtml = '';
-      if (att?.qr_code_url && ['AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'].includes(o.status)) {
+      if (att?.qr_code_url && isOrderQrVisible(o.status)) {
         try {
           qrHtml = `<div class="pay-order-qr">${qrSvg(att.qr_code_url, { margin: 1 })}</div>`;
         } catch { qrHtml = ''; }
@@ -680,7 +697,7 @@ function _renderOrders(host) {
           <small>[${_esc(it.fulfill_status)}${it.refund_status !== 'NONE' ? '/' + _esc(it.refund_status) : ''}]</small>
         </span>
       `).join('');
-      const canManualRefund = Number(o.paid_fen || 0) > Number(o.refunded_fen || 0);
+      const canManualRefund = canManualRefundOrder(o);
       return `
         <div class="payment-order-card" data-order-id="${_esc(o.id)}" data-provider-id="${_esc(o.provider_id)}" data-out-trade="${_esc(att?.out_trade_no || '')}">
           <div class="payment-order-main">
@@ -701,10 +718,10 @@ function _renderOrders(host) {
             </div>
             ${o.pending_change ? `<div class="payment-health-note">待语音确认：${_esc(o.pending_change.summary_text)}</div>` : ''}
             <div class="payment-provider-actions">
-              ${isMock && att && ['AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'].includes(o.status)
+              ${isMock && att && isOrderQrVisible(o.status)
                 ? '<button class="btn-primary btn-sm" data-oact="mock-pay">模拟付款</button><button class="btn-ghost btn-sm" data-oact="mock-expire">模拟超时</button>'
                 : ''}
-              ${['NEEDS_RECONCILIATION', 'DISPATCHING', 'CLOSING', 'FULFILLING', 'REFUNDING', 'PARTIAL_REFUNDING'].includes(o.status)
+              ${isOrderReconcilable(o.status)
                 ? '<button class="btn-ghost btn-sm" data-oact="reconcile">立即对账</button>' : ''}
               ${canManualRefund
                 ? '<button class="btn-ghost btn-sm btn-danger" data-oact="manual-refund">人工退款</button>' : ''}

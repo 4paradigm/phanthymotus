@@ -132,21 +132,23 @@ class GrantIssuer:
             # Require explicit MOTUS_PAYMENT_GRANT_ALG=hmac-sha256 opt-in so a stray env var
             # or missing cryptography package can never silently downgrade from Ed25519 to symmetric HMAC.
             if requested_alg == 'hmac-sha256':
-                self._alg = 'hmac-sha256'
                 if env_hmac:
-                    self._hmac_key = env_hmac.encode('utf-8')
+                    hmac_key = env_hmac.encode('utf-8')
                 else:
                     # Dev-only symmetric fallback: store inside 0700 commerce/private/ (NEVER commerce/public/).
                     key_path = self._private_dir() / 'grant_hmac.key'
                     legacy_hmac = self._dir() / 'grant_hmac.key'
                     if key_path.exists():
-                        self._hmac_key = key_path.read_text(encoding='utf-8').strip().encode('utf-8')
+                        hmac_key = key_path.read_text(encoding='utf-8').strip().encode('utf-8')
                     elif legacy_hmac.exists():
-                        self._hmac_key = legacy_hmac.read_text(encoding='utf-8').strip().encode('utf-8')
+                        hmac_key = legacy_hmac.read_text(encoding='utf-8').strip().encode('utf-8')
                     else:
                         raw_hex = secrets.token_hex(32)
                         self._write_secret_0600(key_path, raw_hex + '\n')
-                        self._hmac_key = raw_hex.encode('utf-8')
+                        hmac_key = raw_hex.encode('utf-8')
+                # Cache _alg ONLY after key material is loaded/written successfully.
+                self._hmac_key = hmac_key
+                self._alg = 'hmac-sha256'
                 print(
                     '[commerce/grant] WARNING: payment grant signing is explicitly configured '
                     'to symmetric hmac-sha256 (dev-only). Use Ed25519 in production.'
@@ -167,7 +169,6 @@ class GrantIssuer:
 
             # Ed25519 asymmetric mode: private key stays in 0700 commerce/private/ (0600 file);
             # ONLY the read-only public key is placed in commerce/public/ for driver bind-mounts.
-            self._alg = 'ed25519'
             priv_path = self._private_dir() / 'grant_private.key'
             legacy_priv = self._dir() / 'grant_private.key'
             pub_dir = self._dir() / 'public'
@@ -176,26 +177,30 @@ class GrantIssuer:
             existing_priv = priv_path if priv_path.exists() else (legacy_priv if legacy_priv.exists() else None)
             if existing_priv is not None:
                 raw_priv = base64.b64decode(existing_priv.read_text(encoding='utf-8').strip())
-                self._ed_priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw_priv)
+                ed_priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw_priv)
             else:
-                self._ed_priv = ed25519.Ed25519PrivateKey.generate()
-                raw_priv = self._ed_priv.private_bytes(
+                ed_priv = ed25519.Ed25519PrivateKey.generate()
+                raw_priv = ed_priv.private_bytes(
                     encoding=serialization.Encoding.Raw,
                     format=serialization.PrivateFormat.Raw,
                     encryption_algorithm=serialization.NoEncryption(),
                 )
                 self._write_secret_0600(priv_path, base64.b64encode(raw_priv).decode('ascii') + '\n')
-            raw_pub = self._ed_priv.public_key().public_bytes(
+            raw_pub = ed_priv.public_key().public_bytes(
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PublicFormat.Raw,
             )
-            self._ed_pub_b64 = base64.b64encode(raw_pub).decode('ascii')
-            if not pub_path.exists() or pub_path.read_text(encoding='utf-8').strip() != self._ed_pub_b64:
-                pub_path.write_text(self._ed_pub_b64 + '\n', encoding='utf-8')
+            ed_pub_b64 = base64.b64encode(raw_pub).decode('ascii')
+            if not pub_path.exists() or pub_path.read_text(encoding='utf-8').strip() != ed_pub_b64:
+                pub_path.write_text(ed_pub_b64 + '\n', encoding='utf-8')
                 try:
                     os.chmod(pub_path, 0o644)
                 except OSError:
                     pass
+            # Cache _alg ONLY after private + public key material is loaded/persisted cleanly.
+            self._ed_priv = ed_priv
+            self._ed_pub_b64 = ed_pub_b64
+            self._alg = 'ed25519'
             return self._alg
 
     def public_info(self) -> dict[str, Any]:
