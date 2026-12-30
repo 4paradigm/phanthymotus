@@ -172,6 +172,10 @@ def order_cards_by_dependency(cards, connections):
 # 正在进行中的那次启动。**是任务句柄，不是布尔标志** —— 见 `_do_start_project`。
 _start_project_task = None
 
+
+def start_project_running() -> bool:
+    return _start_project_task is not None and not _start_project_task.done()
+
 # 整次启动的兜底上限。不是"预期耗时"，是"再久就一定有问题"：`_settle_loading_item`
 # 是 create_task 发出去的，不占这条流程，所以正常情况下这里是秒级；留到 15 分钟是
 # 为了容忍一张卡片在 `start` 里冷下载几个 GB（actucore 的 VLA provider 会）。
@@ -1171,7 +1175,7 @@ async def _do_start_project_impl():
 STOP_CARD_TIMEOUT_S = 5.0
 
 
-async def _stop_cards(cards, progress: bool = False) -> list[dict]:
+async def stop_cards(cards, progress: bool = False) -> list[dict]:
     """Send `stop` to each card's instance. Returns one result per card.
 
     `stop` is idempotent — a plugin that is already idle returns
@@ -1270,7 +1274,7 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
     removed = [c for c in (old_cards or []) if c.get('id') and c.get('id') not in live]
     if not removed:
         return 0
-    results = await _stop_cards(removed)
+    results = await stop_cards(removed)
     count = sum(1 for r in results if r.get('ok'))
     print(f'[layout] stopped {count}/{len(results)} instance(s) for removed '
           f'card(s): {", ".join(c.get("id", "") for c in removed)}')
@@ -1341,7 +1345,7 @@ async def _do_stop_project():
 
     **顺序以前是反的,而那是个安全问题,不只是体验问题。** 原来先逐卡 stop、最后才
     把 `project_running` 翻成 False。于是只要有一张卡片的 MCP 不回应（它本来没有
-    死线，见 `_stop_cards`），在那段挂住的时间里 **agent loop 还活着** —— 还会调
+    死线，见 `stop_cards`），在那段挂住的时间里 **agent loop 还活着** —— 还会调
     TTS、还会驱动执行器。操作者按下「停止」要的恰恰是这件事立刻停下来，而界面在
     那整段时间里没有任何变化,所以他只会再点一次。
 
@@ -1386,7 +1390,7 @@ async def _do_stop_project_teardown() -> list[dict]:
         'cards': [{'tool': c.get('toolName', ''), 'mcp_id': c.get('mcpId', ''),
                    'card_id': c.get('id', '')} for c in cards],
     })
-    results = await _stop_cards(cards, progress=True)
+    results = await stop_cards(cards, progress=True)
     failed = [r for r in results if not r.get('ok')]
     if len(results) == len(cards):
         remaining = [card for card, receipt in zip(cards, results) if not receipt.get('ok')]

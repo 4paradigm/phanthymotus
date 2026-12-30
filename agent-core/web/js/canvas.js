@@ -3498,13 +3498,25 @@ async function _changeCanvas(action, target = '') {
     _saveTimer = null;
     await Promise.all([..._pendingLayoutSaves]);
     if (wasEditor && document.documentElement.dataset.canvasProtected !== 'yes' && (queued || _layoutNeedsRetry) && !await _saveLayout()) throw Error('当前画布未保存，未切换');
-    const resp = await fetch('/api/canvas/library', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action, target, name, generation: state.generation, session_id: _sessionId})});
+    const submit = operation => fetch('/api/canvas/library', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: operation, target, name, generation: state.generation, session_id: _sessionId})});
+    const resp = await submit(action);
     if (!resp.ok) {
       const reason = (await resp.json()).detail || '未能切换画布';
-      if (resp.headers.get('X-Canvas-Stop-State') === 'unconfirmed' && confirm(`${reason}。现在重试停止？`)) {
-        await _stopProject();
-        return;
+      if (resp.headers.get('X-Canvas-Stop-State') === 'unconfirmed') {
+        if (action === 'copy') {
+          if (!confirm(`${reason}。只保存副本「${name}」，留在当前画布？`)) return;
+          const saved = await submit('snapshot');
+          const data = await saved.json();
+          if (!saved.ok) throw Error(data.detail || '未能保存副本');
+          _displayLibrary(data.library);
+          _showToast(`副本「${name}」已保存，当前画布未切换`);
+          return;
+        }
+        if (confirm(`${reason}。现在重试停止？`)) {
+          await _stopProject();
+          return;
+        }
       }
       throw Error(reason);
     }

@@ -130,7 +130,7 @@ async def test_unconfirmed_stop_is_retryable(monkeypatch, interrupted):
         await finish.wait()
         return [{'ok': False, 'tool': 'sensor', 'card_id': 'a', 'error': 'timeout'}]
 
-    monkeypatch.setattr(project, '_stop_cards', stop)
+    monkeypatch.setattr(project, 'stop_cards', stop)
     await project.api_stop_project()
     await asyncio.wait_for(entered.wait(), 2)
     with pytest.raises(fastapi.HTTPException, match='正在停止'):
@@ -149,7 +149,7 @@ async def test_unconfirmed_stop_is_retryable(monkeypatch, interrupted):
     assert conflict.value.headers['X-Canvas-Stop-State'] == 'unconfirmed'
     assert 'device / sensor' in conflict.value.detail
     retry = AsyncMock(return_value=[{'ok': True}])
-    monkeypatch.setattr(project, '_stop_cards', retry)
+    monkeypatch.setattr(project, 'stop_cards', retry)
     await project.api_stop_project()
     await project._stop_teardown_task
     retry.assert_awaited_once_with([card], progress=True)
@@ -232,6 +232,41 @@ async def test_never_deployed_card_can_be_removed_from_copy_without_editing_show
     blank = await change('new', dev['generation'], name='空白')
     show = await change('switch', blank['generation'], target='showroom')
     assert show['protected'] and config.main['canvas_layout'] == original
+
+
+async def test_snapshot_after_failed_stop_does_not_activate_or_discard_receipt(monkeypatch):
+    from api import config as project, motus_stream
+    monkeypatch.setattr(motus_stream, 'push_event', AsyncMock())
+    card = {'id': 'screen', 'mcpId': 'missing-display', 'toolName': 'text'}
+    original = {'cards': [card]}
+    key = tool_config_key('missing-display', 'text', 'screen')
+    config.main[key] = {'label': '展厅'}
+    config.main['services'] = {'mcp': []}
+    config.main['canvas_layout'] = original
+    await canvas.claim_edit({'session_id': 'session'})
+    async def change(action, generation='', **options):
+        return (await canvas.change_canvas(canvas.CanvasChange(
+            action=action, session_id='session', generation=generation, **options)))['library']
+
+    await project._do_stop_project()
+    with pytest.raises(fastapi.HTTPException, match='重试停止'):
+        await change('copy', name='开发')
+    saved = await change('snapshot', name='开发')
+    copy_id = next(key for key, name in saved['names'].items() if name == '开发')
+    assert saved['active'] == 'showroom' and saved['protected']
+    assert config.main['canvas_layout'] == original and config.main[key] == {'label': '展厅'}
+    await project._do_stop_project()
+    assert config.main['canvas_stop_pending'] == {'cards': [card]}
+    for action, options in [('new', {'name': '空白'}), ('switch', {'target': copy_id})]:
+        with pytest.raises(fastapi.HTTPException, match='重试停止'):
+            await change(action, saved['generation'], **options)
+
+    from api import mcp_manage
+    monkeypatch.setattr(mcp_manage, 'mcp_call_tool', AsyncMock(return_value={'code': 200, 'data': {'state': 'idle'}}))
+    await project._do_stop_project()
+    active = await change('switch', saved['generation'], target=copy_id)
+    assert active['active'] == copy_id and not active['protected']
+    assert config.main['canvas_layout'] == original and config.main[key] == {'label': '展厅'}
 
 
 async def test_switch_unblocks_after_config_timeout(monkeypatch):

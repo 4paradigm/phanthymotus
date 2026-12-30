@@ -40,7 +40,7 @@ def calls(monkeypatch):
     seen = []
 
     async def _fake_call(mcp_id, req, timeout_s=None):
-        # `timeout_s` 不是可选的摆设：`_stop_cards` 现在每张卡片都带死线，而这个
+        # `timeout_s` 不是可选的摆设：`stop_cards` 现在每张卡片都带死线，而这个
         # 替身不接受它的话，TypeError 会被那边的 except 吞成「这张卡片没停下来」。
         #
         # 返回值也不是：`stop_one` 现在**读结果**，所以替身必须长得像

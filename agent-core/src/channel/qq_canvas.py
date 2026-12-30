@@ -45,8 +45,7 @@ def wire(channel_id, *, notify=True):
     from canvas_library import is_protected
     if canvas_changing() or is_protected(library_state()):
         return
-    task = project_api._start_project_task
-    if (current_editor() or (task is not None and not task.done())
+    if (current_editor() or project_api.start_project_running()
             or config.main.get('core', {}).get('project_running')):
         return
     cards = list(layout.get('cards', []))

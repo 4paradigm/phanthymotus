@@ -21,7 +21,28 @@ function fixture(overrides = {}) {
     location: {reload: () => calls.push('reload')}, ...overrides,
   };
   const change = runInNewContext(handler + '\n_changeCanvas', ctx);
-  return {ctx, calls, change: () => change('switch', 'target')};
+  return {ctx, calls, change: (action = 'switch') => change(action, 'target')};
+}
+
+for (const consent of [true, false]) {
+  test(`copy after an unconfirmed stop stays on the current canvas (consent=${consent})`, async () => {
+    const requests = [];
+    const library = {active: 'showroom', protected: true};
+    const {ctx, calls, change} = fixture({
+      _layoutNeedsRetry: false, prompt: () => '开发', confirm: () => consent,
+      _displayLibrary: state => assert.equal(state, library),
+      fetch: async (_, options) => {
+        const {action} = JSON.parse(options.body);
+        requests.push(action);
+        if (action === 'copy') return {ok: false, headers: {get: () => 'unconfirmed'}, json: async () => ({detail: '待确认'})};
+        return {ok: true, json: async () => ({library})};
+      },
+    });
+    await change('copy');
+    assert.deepEqual(requests, consent ? ['copy', 'snapshot'] : ['copy']);
+    assert.deepEqual(calls, consent ? ['副本「开发」已保存，当前画布未切换'] : []);
+    assert.equal(ctx.document.body.inert, false);
+  });
 }
 
 test('an unsuccessful save leaves the current canvas open and interactive', async () => {

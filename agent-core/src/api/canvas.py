@@ -303,21 +303,20 @@ def _check_switch_allowed(req):
     from api import config as project
     if not req.session_id or current_editor() != req.session_id:
         raise fastapi.HTTPException(423, '请先取得画布编辑权')
-    starting = project._start_project_task
     stop_state = project.canvas_stop_state()
     if stop_state == 'stopping':
         raise fastapi.HTTPException(409, '设备正在停止，请等待停止确认后再切换')
-    if stop_state == 'unconfirmed':
+    if stop_state == 'unconfirmed' and req.action != 'snapshot':
         raise fastapi.HTTPException(409, project.unconfirmed_stop_message(),
                                     headers={'X-Canvas-Stop-State': stop_state})
-    if (config.main.get('core', {}).get('project_running') or (starting and not starting.done())):
+    if config.main.get('core', {}).get('project_running') or project.start_project_running():
         raise fastapi.HTTPException(409, '请先停止智能控制，并确认设备已停止后再切换')
     if _other_canvas_writes or _config_tasks:
         raise fastapi.HTTPException(409, '画布仍在保存，请稍后再试')
 
 
 async def _change_canvas(req):
-    from api.config import _stop_cards
+    from api.config import stop_cards
     _check_switch_allowed(req)
     args = req.generation, req.action, req.name, req.target
     def read_or_write(operation):
@@ -325,7 +324,7 @@ async def _change_canvas(req):
     try:
         removed = await asyncio.to_thread(read_or_write, canvas_library.departing_devices)
         if removed:
-            receipts = await _stop_cards(removed)
+            receipts = await stop_cards(removed)
             failed = [card for idx, card in enumerate(removed) if idx >= len(receipts) or not receipts[idx]['ok']]
             if failed:
                 devices = '、'.join(f"{card['mcpId']} / {card['toolName']}" for card in failed)
@@ -340,7 +339,7 @@ async def _change_canvas(req):
         raise fastapi.HTTPException(409, '数据库正忙，画布未切换，请稍后重试') from exc
     except canvas_library.CanvasConflict as exc:
         raise fastapi.HTTPException(409, str(exc)) from exc
-    notify_layout_changed()
+    notify_layout_changed(req.session_id if req.action == 'snapshot' else '')
     return {'code': 200, 'library': canvas_library.public_state(state)}
 
 

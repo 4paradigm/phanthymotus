@@ -54,7 +54,7 @@ def _destination(conn, state, generation, action, name, target):
         if saved is None:
             raise CanvasConflict('找不到目标画布的快照，未切换')
         return json.loads(saved[0])
-    if action not in ('new', 'copy'):
+    if action not in ('new', 'copy', 'snapshot'):
         raise CanvasConflict('未知画布操作')
     if not name.strip() or len(name.strip()) > 64 or name.strip() in state['names'].values():
         raise CanvasConflict('画布名称不能为空、重复或超过 64 个字符')
@@ -63,7 +63,7 @@ def _destination(conn, state, generation, action, name, target):
 
 def departing_devices(conn, generation, action, name, target):
     destination = _destination(conn, catalog(conn), generation, action, name, target)
-    if action == 'copy':
+    if action in ('copy', 'snapshot'):
         return []
     row = conn.execute("SELECT value FROM config WHERE key='canvas_layout'").fetchone()
     old = json.loads(row[0]).get('cards', []) if row else []
@@ -87,6 +87,12 @@ def change(conn, generation, action, name='', target=''):
         rows = dict(conn.execute("SELECT key,value FROM config WHERE key='canvas_layout' OR key GLOB 'tool_config:*'"))
         if not is_protected(state):
             _put(conn, 'canvas_library:' + current, json.dumps(rows))
+        if action == 'snapshot':
+            _put(conn, 'canvas_library:' + target, json.dumps(rows))
+            if not state['generation']:
+                state['generation'] = uuid4().hex
+            _put(conn, INDEX, json.dumps(state))
+            return state
         if destination is not None:
             rows = destination
         elif action == 'new':
