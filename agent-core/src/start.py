@@ -962,18 +962,36 @@ def _ensure_mic_pub():
 
 _mic_chunk_count = 0
 _mic_ws_connected = False
+_mic_ws_count = 0
+import browser_mic
 
 
 @app.websocket('/ws/mic')
 async def _ws_mic(ws: fastapi.WebSocket):
     """Receive PCM-16k audio from browser and publish to ROS2 topic."""
-    global _mic_chunk_count, _mic_ws_connected
+    global _mic_chunk_count, _mic_ws_connected, _mic_ws_count
     await ws.accept()
+    _mic_ws_count += 1
     _mic_ws_connected = True
+    client = ws.client.host if ws.client else '?'
+    print(f'[mic] 浏览器麦克风已连接：{client}，当前 {_mic_ws_count} 路')
+    first = True
     try:
         _ensure_mic_pub()
         while True:
-            data = await ws.receive_bytes()
+            message = await ws.receive()
+            if message['type'] == 'websocket.disconnect':
+                break
+            data = message.get('bytes')
+            if data is None:
+                # Only the first message may be the page's reopen report, so a
+                # client cannot fill the log through this open endpoint.
+                line = browser_mic.describe_reopen(message.get('text')) if first else None
+                if line:
+                    print(f'[mic] {line}，来自 {client}')
+                first = False
+                continue
+            first = False
             if _mic_pub:
                 from audio_msgs.msg import AudioChunk
                 chunk_size = 1024
@@ -988,6 +1006,10 @@ async def _ws_mic(ws: fastapi.WebSocket):
                     _mic_chunk_count += 1
     except Exception:
         pass
+    finally:
+        _mic_ws_count -= 1
+        _mic_ws_connected = _mic_ws_count > 0
+        print(f'[mic] 浏览器麦克风已断开：{client}，还有 {_mic_ws_count} 路')
 
 # ── Camera WebSocket endpoint (receive browser JPEG frames, publish to ROS2) ──
 #

@@ -7,9 +7,12 @@
  *   stopMicStream();
  *
  * start 是幂等的，stop 能取消一个还没完成的 start —— 见 startMicStream。
+ *
+ * 启动成功之后，收音中断会自动重开，直到恢复或被 stop —— 见 checkMic。
  */
 
 import { deviceConstraint } from './browser-source.js';
+import { MIC_LIMITS, diagnoseMic, isAllZero } from './mic-watch.js';
 
 let _stream = null;
 let _audioCtx = null;
@@ -20,6 +23,16 @@ let _active = false;
 // 停止（或被新的 start 取代），于是释放自己已经拿到的资源并退出。
 let _generation = 0;
 let _starting = null;
+
+// ── 自动恢复 ──
+let _session = null;      // 最近一次 start 的参数，重开时原样再用一遍
+let _live = null;         // 正在运行的这一路的观测状态
+let _recovery = null;     // 正在进行的重开；成功得 true，被 stop 得 false
+let _outage = null;       // 从发现中断到重新听到声音：{ reason, since, seenAt, attempts, … }
+let _failures = 0;
+let _zeroLimitMs = MIC_LIMITS.zeroMs;
+let _timer = null;
+let _wake = null;         // 提前结束重试前的等待
 
 /** The `audio` constraint for getUserMedia. Exported for the tests. */
 export function micConstraints(deviceId, rawMic = false) {
@@ -42,15 +55,22 @@ export function micConstraints(deviceId, rawMic = false) {
  * `getOptions` 是在**拿到代次之后**才调用的异步函数（读卡片配置）。放在里面而不是
  * 由调用方先读好，是因为读配置本身也要花时间：在它返回前点停止，必须也能取消。
  *
+ * 正在自动恢复时再调用，不会另开一路，而是立刻重试并等它的结果。
+ *
  * @param {string} wsUrl  e.g. wss://host/ws/mic
  * @param {(active: boolean) => void} onStateChange
  * @param {() => Promise<{deviceId?: string}>} [getOptions]
+ * @param {(health: {state: 'ok'|'recovering'|'failing'|'blocked', reason?: string,
+ *   error?: Error, downMs?: number}) => void} [onHealth]  启动之后收音状态的变化
  * @returns {Promise<boolean>} true 已在采音；false 启动被 stopMicStream 取消
  */
-export function startMicStream(wsUrl, onStateChange, getOptions) {
+export function startMicStream(wsUrl, onStateChange, getOptions, onHealth = () => {}) {
   if (_active) return Promise.resolve(true);
   if (_starting) return _starting;
+  if (_recovery) { if (_wake) _wake(); return _recovery; }
+  _endSession();
   const gen = ++_generation;
+  _session = { wsUrl, onStateChange, getOptions, onHealth };
   const run = _start(gen, wsUrl, onStateChange, getOptions);
   _starting = run;
   const clear = () => { if (_starting === run) _starting = null; };
@@ -58,11 +78,22 @@ export function startMicStream(wsUrl, onStateChange, getOptions) {
   return run;
 }
 
-/** 停止麦克风，包括取消一个还在进行中的 start。空闲时什么也不做。 */
+/** 停止麦克风，包括取消一个还在进行中的 start 或自动恢复。空闲时什么也不做。 */
 export function stopMicStream() {
   _generation++;
   _starting = null;
+  _endSession();
   _stopMic();
+}
+
+function _endSession() {
+  _session = null;
+  _recovery = null;
+  _outage = null;
+  _failures = 0;
+  _zeroLimitMs = MIC_LIMITS.zeroMs;
+  if (_timer !== null) { clearInterval(_timer); _timer = null; }
+  if (_wake) _wake();
 }
 
 /**
@@ -72,7 +103,7 @@ export function stopMicStream() {
  * @param {() => Promise<{deviceId?: string}>} [getOptions]
  */
 export async function toggleMicStream(wsUrl, onStateChange, getOptions) {
-  if (_active || _starting) {
+  if (_active || _starting || _recovery) {
     stopMicStream();
     onStateChange(false);
     return;
@@ -153,9 +184,15 @@ async function _start(gen, wsUrl, onStateChange, getOptions) {
     // 提交。此后由 _stopMic 负责释放。
     _stream = stream; _audioCtx = audioCtx; _ws = ws;
     stream = audioCtx = ws = null;
+    const live = _watch(track, _ws, _audioCtx);
+    // 在第一帧声音之前说明上次为什么断，服务端据此留下记录。
+    if (_outage) {
+      _ws.send(JSON.stringify({ type: 'mic_reopened', reason: _outage.reason,
+        attempts: _outage.attempts, down_ms: Date.now() - _outage.since }));
+    }
 
     processor.onaudioprocess = (e) => {
-      if (!_ws || _ws.readyState !== WebSocket.OPEN) return;
+      if (_live !== live || !_ws || _ws.readyState !== WebSocket.OPEN) return;
       const float32 = e.inputBuffer.getChannelData(0);
 
       let samples;
@@ -176,6 +213,7 @@ async function _start(gen, wsUrl, onStateChange, getOptions) {
         const s = Math.max(-1, Math.min(1, samples[i]));
         int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
       }
+      _noteFrame(live, float32);
 
       _ws.send(int16.buffer);
     };
@@ -204,7 +242,138 @@ async function _start(gen, wsUrl, onStateChange, getOptions) {
   }
 }
 
+/** 开始观测刚启动的这一路。断开和拔出有事件，立刻处理；其余的靠定时检查。 */
+function _watch(track, ws, ctx) {
+  const now = Date.now();
+  const live = {
+    track, ws, ctx, everRan: ctx.state === 'running', lastFrameAt: now,
+    mutedAt: track && track.muted ? now : null, zeroAt: null, soundAt: null, blocked: false,
+  };
+  _live = live;
+  const check = () => { if (_live === live) checkMic(); };
+  ws.onclose = check;
+  if (track && track.addEventListener) {
+    track.addEventListener('ended', check);
+    track.addEventListener('mute', () => { live.mutedAt = Date.now(); });
+    track.addEventListener('unmute', () => { live.mutedAt = null; });
+  }
+  if (_timer === null) {
+    _timer = setInterval(() => checkMic(), MIC_LIMITS.checkMs);
+    if (_timer && _timer.unref) _timer.unref();     // node 测试里不拖住进程
+  }
+  return live;
+}
+
+/** 用转换前的采样判断：极轻的声音转成 Int16 会变成 0，但麦克风并没有断。 */
+function _noteFrame(live, samples) {
+  const now = Date.now();
+  live.everRan = true;
+  live.lastFrameAt = now;
+  if (isAllZero(samples)) {
+    if (live.zeroAt === null) live.zeroAt = now;
+    return;
+  }
+  live.zeroAt = null;
+  if (live.soundAt === null) live.soundAt = now;
+  _zeroLimitMs = MIC_LIMITS.zeroMs;
+  // 重新打开不等于恢复，真的有声音了才算。
+  if (_outage || live.blocked) {
+    const outage = _outage;
+    _outage = null;
+    live.blocked = false;
+    _notify(outage
+      ? { state: 'ok', reason: outage.reason, downMs: now - outage.since } : { state: 'ok' });
+  }
+}
+
+function _notify(health) {
+  if (!_session) return;
+  try { _session.onHealth(health); } catch (err) { console.error('[mic-stream] onHealth:', err); }
+}
+
+/** 检查正在运行的收音，发现中断就重开。定时调用；`now` 只供测试传入。 */
+export function checkMic(now = Date.now()) {
+  if (!_session) return;
+  if (_live && !_recovery) {
+    const live = _live;
+    // 中途被挂起的先尝试唤醒；唤醒不了，几秒后按中断处理。
+    if (live.everRan && live.ctx.state !== 'running') live.ctx.resume().catch(() => {});
+    // 刚被点击解锁：之前没有声音是在等点击，从现在起才计时。
+    if (!live.everRan && live.ctx.state === 'running') {
+      live.everRan = true;
+      live.lastFrameAt = now;
+    }
+    const reason = diagnoseMic({
+      now,
+      socketOpen: live.ws.readyState === WebSocket.OPEN,
+      trackEnded: !!live.track && live.track.readyState === 'ended',
+      mutedAt: live.mutedAt,
+      contextState: live.ctx.state,
+      everRan: live.everRan,
+      lastFrameAt: live.lastFrameAt,
+      zeroAt: live.zeroAt,
+      zeroLimitMs: _zeroLimitMs,
+    });
+    if (reason === 'blocked') {
+      if (!live.blocked) { live.blocked = true; _notify({ state: 'blocked' }); }
+    } else if (reason) {
+      _recover(reason, live, now);
+    }
+  }
+  // 在等点击时，「请点一下」比「正在重试」有用，不要盖掉它。
+  if (_outage && !_outage.announced && !(_live && _live.blocked) && now - _outage.seenAt >= MIC_LIMITS.announceMs) {
+    _outage.announced = true;
+    _notify({ state: 'failing', reason: _outage.reason, error: _outage.error });
+  }
+}
+
+function _recover(reason, live, now) {
+  if (live.soundAt !== null && now - live.soundAt >= MIC_LIMITS.stableMs) _failures = 0;
+  // 重开也没用的完全静音（比如硬件静音键），越往后隔得越久，不要每分钟断一次。
+  if (reason === 'digital_silence') {
+    _zeroLimitMs = Math.min(_zeroLimitMs * 2, MIC_LIMITS.zeroMaxMs);
+  }
+  if (!_outage) {
+    const since = reason === 'digital_silence' ? live.zeroAt
+      : reason === 'device_muted' ? live.mutedAt : live.lastFrameAt;
+    _outage = { reason, since, seenAt: now, attempts: 0, error: null, announced: false };
+    console.warn(`[mic] capture lost (${reason}), reopening`);
+    _notify({ state: 'recovering', reason });
+  }
+  _stopMic();
+  _session.onStateChange(false);
+  const run = _reopen(_generation, _session, _outage);
+  _recovery = run;
+  run.then(() => { if (_recovery === run) _recovery = null; });
+}
+
+/** 一直重试到成功或被 stop。选定的麦克风不在时也只等它回来，不改用别的麦克风。 */
+async function _reopen(gen, session, outage) {
+  for (;;) {
+    const delay = MIC_LIMITS.retryMs[Math.min(_failures, MIC_LIMITS.retryMs.length - 1)];
+    _failures++;
+    outage.attempts++;
+    if (delay) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, delay);
+        _wake = () => { clearTimeout(timer); resolve(); };
+      });
+      _wake = null;
+    }
+    if (gen !== _generation) return false;
+    try {
+      const ok = await _start(gen, session.wsUrl, session.onStateChange, session.getOptions);
+      outage.error = null;             // 已经打开；还没声音的话，原因不再是这个错误
+      return ok;
+    } catch (err) {
+      if (gen !== _generation) return false;
+      outage.error = err;
+    }
+  }
+}
+
 function _stopMic() {
+  _live = null;
   if (_stream) {
     _stream.getTracks().forEach(t => t.stop());
     _stream = null;
