@@ -732,8 +732,34 @@ class TestHardeningAndKioskIsolation(unittest.TestCase):
             merchant_display_name='Phanthy', config={'simulate_mode': 'manual'}, is_default=True,
         )
         self.pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', unit_price_fen=1800, display_name='冰美式')
+        import mcp_client as _mc_h
+        self._saved_armcafe_h = _mc_h.registry.get('armcafe')
+        _mc_h.registry['armcafe'] = {
+            'online': True,
+            'transport': 'http',
+            'tool_meta': {
+                'mcp__armcafe__coffee_maker': {
+                    'tool_name': 'coffee_maker',
+                    'payable': {
+                        'protocol': 'motus.payable/1',
+                        'actions': ['make', 'make_latte_art', 'make_batch'],
+                        'catalog_action': 'catalog',
+                        'quote_action': 'quote',
+                        'fulfill_status_action': 'fulfill_status',
+                        'currency': 'CNY',
+                        'require_grant': True,
+                    },
+                },
+            },
+            'input_schemas': {},
+        }
 
     def tearDown(self):
+        import mcp_client as _mc_h
+        if self._saved_armcafe_h is None:
+            _mc_h.registry.pop('armcafe', None)
+        else:
+            _mc_h.registry['armcafe'] = self._saved_armcafe_h
         self.store.close()
 
     def test_price_strip_and_fail_closed_empty_pricebook_menu_overlay(self):
@@ -1042,6 +1068,22 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
                 store=store, providers=providers, pricing=pricing,
                 dispatcher=dispatcher, refunds=refunds, driver_caller=real_driver_caller,
             )
+            # Register the real CoffeePlugin inputSchema in mcp_client.registry so create_order validates real x-payable!
+            import mcp_client as _mc_e2e
+            from commerce.gate import parse_payable_spec as _parse_ps
+            saved_e2e_arm = _mc_e2e.registry.get('armcafe')
+            real_schema = plugin.get_tools()[0]['inputSchema']
+            _mc_e2e.registry['armcafe'] = {
+                'online': True,
+                'transport': 'http',
+                'tool_meta': {
+                    'mcp__armcafe__coffee_maker': {
+                        'tool_name': 'coffee_maker',
+                        'payable': _parse_ps(real_schema),
+                    },
+                },
+                'input_schemas': {'mcp__armcafe__coffee_maker': real_schema},
+            }
 
             providers.add_provider(
                 provider_id='mock_e2e', provider_type='mock', display_name='Mock E2E',
@@ -1092,7 +1134,13 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
                 self.assertEqual(final_ord['paid_fen'], 3800)
                 self.assertEqual(final_ord['refunded_fen'], 2000)
 
-            asyncio.run(run_e2e())
+            try:
+                asyncio.run(run_e2e())
+            finally:
+                if saved_e2e_arm is None:
+                    _mc_e2e.registry.pop('armcafe', None)
+                else:
+                    _mc_e2e.registry['armcafe'] = saved_e2e_arm
             plugin.stop()
         finally:
             store.close()

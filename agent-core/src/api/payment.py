@@ -364,7 +364,18 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
         try:
             res = await order_engine.handle_payment_hint(provider_id=provider_id, out_trade_no=ev.out_trade_no)
         except OrderError as exc:
-            raise fastapi.HTTPException(400, str(exc)) from exc
+            if exc.code in ('amount_mismatch', 'currency_mismatch', 'gateway_mismatch'):
+                # Permanent financial mismatch: alert operators immediately and ACK so the
+                # gateway does not spin in a silent retry loop forever.
+                from commerce.display import publish_payment_alert
+                await publish_payment_alert(
+                    'critical',
+                    f'支付回调触发资金校验异常（{exc.code}, provider={provider_id}, out_trade_no={ev.out_trade_no}）：{exc}',
+                    {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'code': exc.code, 'error': str(exc)},
+                )
+                res = {'ok': False, 'mismatch': True, 'code': exc.code, 'error': str(exc)}
+            else:
+                raise fastapi.HTTPException(400, str(exc)) from exc
         except (ProviderOperationError, ProviderConfigError, RefundError) as exc:
             # Gateway query hiccup or refund-side error: never escape as an opaque 500 that breaks
             # WeChat/Alipay retry protocol; alert and return protocol-exact 503 non-ACK.

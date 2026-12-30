@@ -124,11 +124,35 @@ class OrderReconciler:
         outcomes = res.get('item_outcomes') or []
 
         if drv_status == 'not_found':
-            # Driver confirms order was never accepted -> safe auto-refund!
+            # Safety invariant: ONLY auto-refund on `not_found` when Core never received a driver
+            # acceptance (`acp_action_id` empty and status is DISPATCHING / NEEDS_RECONCILIATION).
+            # A FULFILLING order (or any order with `acp_action_id`) was already accepted by the
+            # driver — if the driver later reports `not_found` (e.g. driver restart/state loss),
+            # NEVER blind-refund; escalate straight to MANUAL_REVIEW + critical alert.
+            if status == 'FULFILLING' or bool(order.get('acp_action_id')):
+                manual = await asyncio.to_thread(
+                    self._store.transition_order,
+                    order['id'],
+                    expected_version=order['version'],
+                    to_status='MANUAL_REVIEW',
+                    actor='reconciler',
+                    event_type='FULFILLING_DRIVER_NOT_FOUND',
+                    detail={'acp_action_id': order.get('acp_action_id'), 'driver_response': res},
+                )
+                await publish_payment_alert(
+                    'critical',
+                    f'订单 {order["id"]} 已派单（{status} / acp={order.get("acp_action_id") or "-"}）但驱动回报 not_found，已转人工复核（禁止盲退）',
+                    {'order_id': order['id'], 'acp_action_id': order.get('acp_action_id')},
+                )
+                if manual:
+                    await publish_order_update(manual, provider)
+                return {'ok': False, 'escalated': 'MANUAL_REVIEW', 'reason': 'fulfilling_driver_not_found'}
+
+            # Driver confirms an unaccepted DISPATCHING / NEEDS_RECONCILIATION order was never received -> safe auto-refund!
             rf = await self._refunds.auto_refund(
                 order['id'],
                 reason_code='DISPATCH_DEFINITELY_NOT_SENT',
-                reason_detail='Driver fulfill_status confirmed not_found during reconciliation',
+                reason_detail='Driver fulfill_status confirmed not_found for unaccepted dispatch during reconciliation',
             )
             return {'ok': True, 'resolved': 'not_found_refunded', 'refund_result': rf}
 

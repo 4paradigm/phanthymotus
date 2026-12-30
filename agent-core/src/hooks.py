@@ -255,8 +255,11 @@ async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware:
                 raise PermissionError(reason)
     except PermissionError:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        # Fail closed: never allow an unexpected error in the payment gate to let a driver
+        # x-hooks declaration bypass Core's x-payable check.
+        print(f'[hooks] FAIL-CLOSED: payment gate check failed for {binding.mcp_id}/{binding.tool}: {exc}')
+        raise PermissionError(f'Payment gate check failed for hook {binding.mcp_id}/{binding.tool}: {exc}') from exc
     if barrier_aware:
         return await mcp_client.call_tool_hook(binding.mcp_id, binding.tool, args, barrier_aware=True)
     return await mcp_client.call_tool_direct(binding.mcp_id, binding.tool, args)

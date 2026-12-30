@@ -2942,6 +2942,71 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             self.assertFalse(st_res['ok'])
             self.assertIn('不允许跨收银台卡片', st_res['error'])
 
+            # 4. FULFILLING order (already carries acp_action_id) + driver not_found -> MANUAL_REVIEW, NEVER blind-refund!
+            async def _not_found_driver(mcp_id, tool_name, args):
+                return {'ok': True, 'status': 'not_found', 'item_outcomes': []}
+
+            rec_nf = OrderReconciler(
+                store=self.store, providers=self.providers, engine=self.engine,
+                dispatcher=disp_lock, refunds=self.refunds, driver_caller=_not_found_driver,
+            )
+            nf_res = await rec_nf.reconcile_order(o_lk['order_id'])
+            self.assertFalse(nf_res['ok'])
+            self.assertEqual(nf_res.get('escalated'), 'MANUAL_REVIEW')
+            self.assertEqual(nf_res.get('reason'), 'fulfilling_driver_not_found')
+            lk_after = self.store.get_order(o_lk['order_id'])
+            self.assertEqual(lk_after['status'], 'MANUAL_REVIEW')
+            self.assertEqual(lk_after['refunded_fen'], 0)
+
+            # 5. create_order fails closed when target tool has no resolvable x-payable spec
+            with self.assertRaises(OrderError) as no_spec_exc:
+                await self.engine.create_order(
+                    cashier_card_id='card_ns', provider_id='mock_main',
+                    mcp_id='ungated_dev', tool_name='plain_tool', target_action='make',
+                    params={'goods_name': '冰美式'}, origin_channel='voice',
+                )
+            self.assertEqual(no_spec_exc.exception.code, 'not_payable_tool')
+
+            # 6. payment_webhook ACKs + alerts on permanent amount_mismatch OrderError (no infinite 400 retry loop)
+            import fastapi
+            from api import payment as _api_pay
+            from payment.adapter import WebhookEvent
+
+            class _MismatchAdapter:
+                provider_type = 'wechat_native'
+
+                async def verify_webhook(self, *, headers, raw_body):
+                    return WebhookEvent(event_type='PAYMENT', out_trade_no='otn_mm_1')
+
+            class _MismatchPM:
+                def get_adapter(self, pid, *, require_enabled=False):
+                    return _MismatchAdapter()
+
+            class _MismatchEng:
+                async def handle_payment_hint(self, *, provider_id, out_trade_no):
+                    raise OrderError('amount mismatch', code='amount_mismatch')
+
+            saved_pm = _api_pay.payment_manager
+            saved_eng = _api_pay.order_engine
+            _api_pay.payment_manager = _MismatchPM()  # type: ignore[assignment]
+            _api_pay.order_engine = _MismatchEng()  # type: ignore[assignment]
+            try:
+                mm_req = fastapi.Request({
+                    'type': 'http', 'method': 'POST', 'path': '/api/payment/webhook/wx_mm',
+                    'headers': [], 'query_string': b'', 'client': ('10.0.0.9', 443),
+                })
+
+                async def _mm_body():
+                    return b'{}'
+
+                mm_req.body = _mm_body  # type: ignore[method-assign]
+                mm_resp = await _api_pay.payment_webhook('wx_mm', mm_req)
+                self.assertEqual(mm_resp.status_code, 200)
+                self.assertEqual(json.loads(mm_resp.body.decode())['code'], 'SUCCESS')
+            finally:
+                _api_pay.payment_manager = saved_pm
+                _api_pay.order_engine = saved_eng
+
         asyncio.run(run())
 
 

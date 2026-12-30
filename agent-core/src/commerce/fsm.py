@@ -144,11 +144,14 @@ class OrderEngine:
 
     @staticmethod
     def _validate_target_action(mcp_id: str, tool_name: str, target_action: str) -> None:
-        """Validate `target_action` against the tool's declared `x-payable.actions` allowlist."""
+        """Fail-closed validation of `target_action` against the tool's declared `x-payable.actions`."""
         from commerce.gate import get_payable_spec_for_tool
         spec = get_payable_spec_for_tool(mcp_id, tool_name)
         if not spec:
-            return
+            raise OrderError(
+                f'工具 [{mcp_id}/{tool_name}] 缺少有效的 x-payable 协议声明，拒绝创建或修改订单。',
+                code='not_payable_tool',
+            )
         if spec.get('malformed'):
             raise OrderError(
                 f'工具 [{tool_name}] 的 x-payable 协议声明畸形，拒绝创建或修改订单。',

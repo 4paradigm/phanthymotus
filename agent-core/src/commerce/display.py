@@ -61,15 +61,22 @@ def _encode_gray_png(matrix: list[list[bool]], *, scale: int = 8) -> bytes:
     return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
 
 
+_logged_qr_render_error = False
+
+
 def render_qr_png_bytes(qr_url: str) -> bytes | None:
-    """Render QR URL to PNG bytes using `qrcode` (declared in pyproject.toml) + stdlib zlib."""
+    """Render QR URL to PNG bytes using `qrcode` + stdlib zlib (logs once if unavailable)."""
+    global _logged_qr_render_error
     try:
         import qrcode  # type: ignore[import-not-found]
         qr = qrcode.QRCode(border=4)
         qr.add_data(qr_url)
         qr.make(fit=True)
         return _encode_gray_png(qr.get_matrix(), scale=8)
-    except Exception:
+    except Exception as exc:
+        if not _logged_qr_render_error:
+            _logged_qr_render_error = True
+            print(f'[commerce/display] WARNING: QR PNG rendering unavailable (falling back to payment URL text): {type(exc).__name__}: {exc}')
         return None
 
 
@@ -188,8 +195,6 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
         return out_path
 
     png_path = await asyncio.to_thread(_write_qr_png)
-    if not png_path:
-        return
     try:
         from channel.manager import manager as channel_manager
         items_txt = '、'.join(f'{it["name"]}×{it["qty"]}' for it in view.get('items', []))
@@ -199,19 +204,28 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
             f'商品：{items_txt}\n'
             f'应付：{yuan}（请在超时前扫码付款，付款后将自动制作）'
         )
-        await channel_manager.send_to_channel(
-            channel_id=channel_id,
-            text=caption,
-            files=[{'path': png_path, 'caption': f'订单 {view["display_code"]} 付款码'}],
-            source_message_id=source_message_id,
-        )
+        if png_path:
+            await channel_manager.send_to_channel(
+                channel_id=channel_id,
+                text=caption,
+                files=[{'path': png_path, 'caption': f'订单 {view["display_code"]} 付款码'}],
+                source_message_id=source_message_id,
+            )
+        else:
+            await channel_manager.send_to_channel(
+                channel_id=channel_id,
+                text=f'{caption}\n付款链接：{qr_url}',
+                files=[],
+                source_message_id=source_message_id,
+            )
     except Exception as exc:
         print(f'[commerce/display] channel QR delivery failed ({channel_id}): {exc}')
     finally:
-        try:
-            os.unlink(png_path)
-        except OSError:
-            pass
+        if png_path:
+            try:
+                os.unlink(png_path)
+            except OSError:
+                pass
 
 
 async def publish_order_update(order: dict[str, Any], provider: dict[str, Any] | None = None) -> dict[str, Any]:

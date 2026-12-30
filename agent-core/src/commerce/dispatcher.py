@@ -248,9 +248,10 @@ class FulfillmentDispatcher:
                     event_type='FULFILLMENT_ACCEPTED',
                     detail={'action_id': action_id},
                 )
-                if fulfilling is not None:
-                    await publish_order_update(fulfilling, provider)
-                return {'ok': True, 'status': 'FULFILLING', 'action_id': action_id, 'order': fulfilling or dispatching}
+                if fulfilling is None:
+                    return {'ok': False, 'skipped': 'cas_conflict', 'order': dispatching}
+                await publish_order_update(fulfilling, provider)
+                return {'ok': True, 'status': 'FULFILLING', 'action_id': action_id, 'order': fulfilling}
 
             # Synchronous fulfillment (driver completed immediately without ACP action_id)
             if res.get('status') in ('completed', 'ok', 'succeeded') or res.get('state') in ('completed', 'ok'):
