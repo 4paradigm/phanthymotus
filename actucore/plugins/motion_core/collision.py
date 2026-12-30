@@ -6,11 +6,9 @@ Design guarantees:
 - For links with only ``<mesh>`` geometry (no primitives), synthesizes
   kinematic-bone capsules along parent->child joint segments as a geometric
   estimate (not an exact mesh hull).
-- Excludes 1-hop parent-child links (and fixed-joint rigid clusters), any
-  ``disabled_collision_pairs`` explicitly declared by the driver, and only
-  invariant mechanical-housing overlaps that remain intersecting (< 0 m) across
-  ``q_nom`` and 5 full-range joint configurations (logged once) — never prunes
-  a non-adjacent arm-vs-torso pair that overlaps at startup/nominal pose.
+- Excludes 1-hop parent-child links (and fixed-joint rigid clusters) and any
+  ``disabled_collision_pairs`` explicitly declared by the driver. Never silently
+  auto-prunes collision pairs by pose sampling.
 - Explicit floor/table guard: active only when ``workspace_z_min_m`` or
   ``descriptor.floor_z_m`` is explicitly provided (never guesses from root link
   names and never disables itself when links cross below the floor).
@@ -413,7 +411,6 @@ class CollisionChecker:
                     continue
                 new_check_pairs.append((i, j))
         self.check_pairs = new_check_pairs
-        self.pruned_pairs = []
         # Precompute vectorized index & radius-sum arrays as one atomic tuple for lock-free reads in evaluate()
         if self.check_pairs:
             pair_i = np.array([p[0] for p in self.check_pairs], dtype=np.intp)

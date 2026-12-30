@@ -56,6 +56,7 @@ class MotionEngine:
         following_error_rad: float = DEFAULT_FOLLOWING_ERROR_RAD,
         following_error_m: float = DEFAULT_FOLLOWING_ERROR_M,
         stream_watchdog_ms: float = DEFAULT_STREAM_WATCHDOG_MS,
+        max_obs_age_ms: float = 300.0,
         on_event: Callable[[ActiveActionEvent], None] | None = None,
     ):
         self.tree = tree
@@ -65,11 +66,14 @@ class MotionEngine:
         self.following_error_rad = max(0.01, float(following_error_rad))
         self.following_error_m = max(0.002, float(following_error_m))
         self.stream_watchdog_ms = max(50.0, float(stream_watchdog_ms))
+        self.max_obs_age_ms = max(50.0, float(max_obs_age_ms))
         self._on_event = on_event
 
         self._lock = threading.Lock()
         self._q_cmd: np.ndarray | None = None
-        self._last_qd_cmd: np.ndarray = np.zeros(tree.dof, dtype=float)
+        # Asymmetric leaky peak speed envelope (rad/s or m/s): fast attack on acceleration,
+        # exponential decay (tau=0.45 s) on deceleration so servo settling lag never false-trips.
+        self._qd_env: np.ndarray = np.zeros(tree.dof, dtype=float)
         self._mode: str = "idle"  # idle | trajectory | stream | stopping
 
         # Discrete trajectory cursor
@@ -126,18 +130,6 @@ class MotionEngine:
                 "active_parts": active_parts,
             }
 
-    def configure(
-        self,
-        *,
-        following_error_rad: float | None = None,
-        following_error_m: float | None = None,
-    ) -> None:
-        with self._lock:
-            if following_error_rad is not None:
-                self.following_error_rad = max(0.01, float(following_error_rad))
-            if following_error_m is not None:
-                self.following_error_m = max(0.002, float(following_error_m))
-
     def start_trajectory(self, action_id: str | None, traj: PlannedTrajectory, q_meas: np.ndarray) -> None:
         with self._lock:
             if self._interrupt_latch:
@@ -145,7 +137,7 @@ class MotionEngine:
             prev_id = self._active_action_id
             # Always re-anchor to live measured pose so preempted trajectories never jump
             self._q_cmd = np.asarray(q_meas, dtype=float).copy()
-            self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
+            self._qd_env = np.zeros(self.tree.dof, dtype=float)
             self._stopped_latch = False
             self._stopped_parts.clear()
             self._active_action_id = action_id
@@ -211,7 +203,7 @@ class MotionEngine:
             self._active_action_id = None
             self._traj = None
             self._stream_tasks = []
-            self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
+            self._qd_env = np.zeros(self.tree.dof, dtype=float)
             self._mode = "idle"
             self._stopped_latch = True
             if system_interrupt:
@@ -410,7 +402,7 @@ class MotionEngine:
             if self._q_cmd is None or self._mode != "stream":
                 # Always re-anchor to measured pose on idle/trajectory -> stream transition
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
-                self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
+                self._qd_env = np.zeros(self.tree.dof, dtype=float)
             self._stream_tasks = parsed
             self._stream_obs_stamp_ms = obs_ms
             self._stream_rx_mono = now_mono if now_mono is not None else time.monotonic()
@@ -440,20 +432,30 @@ class MotionEngine:
             return self.following_error_m
         return self.following_error_rad
 
-    def _joint_following_limit(self, idx: int, qd_cmd_i: float | None = None) -> float:
-        """Velocity-adaptive per-joint following-error limit capped by ``_joint_following_cap``.
+    def _update_speed_envelope(self, qd_now: np.ndarray, dt: float) -> None:
+        """Update asymmetric leaky peak speed envelope (fast attack, tau=0.45 s decay)."""
+        decay = math.exp(-max(1e-3, float(dt)) / 0.45)
+        self._qd_env = np.maximum(self._qd_env * decay, np.abs(qd_now))
 
-        When ``qd_cmd_i`` is provided (live 50 Hz ticks), scales smoothly from a tight
-        quasi-static threshold ``e_static`` up to ``e_cap`` via ``tau_lag * |qd_cmd_i|``
-        so low-speed / stiff-arm contacts trip quickly while fast sweeps have natural
-        servo-lag headroom. When ``qd_cmd_i`` is omitted, returns ``e_cap``.
+    def _joint_following_limit(self, idx: int, qd_cmd_i: float | None = None) -> float:
+        """Velocity-envelope following-error limit capped by ``_joint_following_cap``.
+
+        Physical basis (embodiment-agnostic):
+        - ``e_static`` = ``min(e_cap, max(0.08 rad / 0.015 m, 0.35 * e_cap))`` gives a
+          tight quasi-static contact guard at rest / low creep speed.
+        - ``tau_lag`` = ``clamp((watchdog_ms + max_obs_age_ms) / 1000, 0.25, 0.50)`` s is
+          derived directly from the driver's declared end-to-end control + observation
+          latency budget.
+        - ``qd_cmd_i`` is the asymmetric peak speed envelope ``self._qd_env[i]`` so
+          deceleration settling lag never falsely triggers ``blocked_by_contact``.
+        When ``qd_cmd_i`` is omitted, returns ``e_cap``.
         """
         e_cap = self._joint_following_cap(idx)
         if qd_cmd_i is None or not math.isfinite(float(qd_cmd_i)):
             return e_cap
         is_pris = self.tree.act_types[idx] == "prismatic"
         e_static = min(e_cap, max(0.015 if is_pris else 0.08, 0.35 * e_cap))
-        tau_lag = max(0.15, min(0.40, self.stream_watchdog_ms / 1000.0))
+        tau_lag = max(0.25, min(0.50, (self.stream_watchdog_ms + self.max_obs_age_ms) / 1000.0))
         return min(e_cap, e_static + tau_lag * abs(float(qd_cmd_i)))
 
     def _check_following_error(
@@ -508,17 +510,17 @@ class MotionEngine:
             if self._q_cmd is None:
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
 
-            # 1. Velocity-adaptive following error guard (scoped strictly to actively commanded joints)
+            # 1. Velocity-envelope following error guard (scoped strictly to actively commanded joints)
             active_indices = self._active_guarded_indices_locked()
             exceeded, bad_idx, bad_err = self._check_following_error(
-                self._q_cmd, q_meas, active_indices=active_indices, qd_cmd=self._last_qd_cmd
+                self._q_cmd, q_meas, active_indices=active_indices, qd_cmd=self._qd_env
             )
             if exceeded:
                 bad_jname = self.tree.act_joint_names[bad_idx]
                 bad_unit = self.tree.act_units[bad_idx]
                 bad_lim = self._joint_following_limit(
                     bad_idx,
-                    float(self._last_qd_cmd[bad_idx]) if bad_idx < len(self._last_qd_cmd) else None,
+                    float(self._qd_env[bad_idx]) if bad_idx < len(self._qd_env) else None,
                 )
                 # In multi-part control/eef streaming mode, isolate contact trip to the lagging
                 # part so non-lagging parts keep streaming unaffected.
@@ -618,7 +620,7 @@ class MotionEngine:
                     for i in range(self.tree.dof):
                         if self.tree.act_types[i] != "continuous":
                             self._q_cmd[i] = max(self.tree.act_lower[i], min(self.tree.act_upper[i], self._q_cmd[i]))
-                    self._last_qd_cmd = (self._q_cmd - q_prev) / dt
+                    self._update_speed_envelope((self._q_cmd - q_prev) / dt, dt)
                     out_q = self._q_cmd.copy()
                     out_obs_ms = int(joint_obs_stamp_ms)
 
@@ -685,11 +687,11 @@ class MotionEngine:
                 # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
                 eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
                 if not res.feasible or not is_safe or not np.all(np.isfinite(q_cand)):
-                    self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
+                    self._update_speed_envelope(np.zeros(self.tree.dof, dtype=float), dt)
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms
                 else:
-                    self._last_qd_cmd = (q_cand - self._q_cmd) / dt
+                    self._update_speed_envelope((q_cand - self._q_cmd) / dt, dt)
                     self._q_cmd = q_cand
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms

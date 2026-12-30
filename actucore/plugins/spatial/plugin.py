@@ -134,10 +134,6 @@ class SpatialActionSequencePlugin:
                 "deploy config following_error_m=%s clamped to %s (allowed range [0.002, %s])",
                 raw_err_m, self._following_error_m, DEFAULT_FOLLOWING_ERROR_M,
             )
-        # Deploy-tightened ceilings: LLM config may tighten further (down to MotionEngine floor)
-        # but never loosen above the deploy-YAML configured value or module default.
-        self._configured_following_error_rad = self._following_error_rad
-        self._configured_following_error_m = self._following_error_m
         self._max_torso_tilt_deg = float(
             self._cfg.get("max_torso_tilt_deg") if self._cfg.get("max_torso_tilt_deg") is not None else 20.0
         )
@@ -249,6 +245,7 @@ class SpatialActionSequencePlugin:
         )
         rate_cfg = descriptor.get("rate") if isinstance(descriptor, dict) and isinstance(descriptor.get("rate"), dict) else {}
         wd_ms = float(rate_cfg.get("watchdog_ms") or DEFAULT_STREAM_WATCHDOG_MS)
+        obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or DEFAULT_MAX_OBS_AGE_MS)
         max_joint_age_s = _joint_staleness_limit_s(rate_cfg)
         engine = MotionEngine(
             tree,
@@ -258,6 +255,7 @@ class SpatialActionSequencePlugin:
             following_error_rad=self._following_error_rad,
             following_error_m=self._following_error_m,
             stream_watchdog_ms=wd_ms,
+            max_obs_age_ms=obs_age_ms,
             on_event=self._on_motion_event,
         )
         # Precompute upright Z range for shared torso/lift parts (works for both prismatic rails and multi-link legs)
@@ -513,7 +511,6 @@ class SpatialActionSequencePlugin:
                 "max_joint_age_ms": round(self._max_joint_age_s * 1000.0, 1),
                 "obs_stamp_degraded": self._obs_stamp_degraded,
                 "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
-                "pruned_collision_pairs": list(self._collision.pruned_pairs) if self._collision is not None else [],
                 "revolute_contact_guard_basis": "estimated_from_free_space_lag",
                 "max_torso_tilt_deg": self._max_torso_tilt_deg,
                 "torso_tilt_guard_basis": "estimated_conservative_default",
@@ -548,6 +545,12 @@ class SpatialActionSequencePlugin:
                     parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": raw_wb})
                     for axis in ("x", "y", "z"):
                         cfg_lo, cfg_hi = self._configured_workspace_bounds_m.get(axis, (None, None))
+                        if axis == "z":
+                            desc_floor = self._downstream_descriptor.get("floor_z_m") if isinstance(self._downstream_descriptor, dict) else None
+                            if desc_floor is not None and not isinstance(desc_floor, bool):
+                                df = float(desc_floor)
+                                if math.isfinite(df):
+                                    cfg_lo = df if cfg_lo is None else max(cfg_lo, df)
                         req_lo, req_hi = parsed_wb[axis]
                         if cfg_lo is not None and (req_lo is None or req_lo < cfg_lo - 1e-9):
                             return {

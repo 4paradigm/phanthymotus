@@ -1555,7 +1555,7 @@ def test_bot_review_guards_overlap_retain_speed_cap_stream_contact_and_heavy_tor
     p_cur = fk6["r_eef"][:3, 3]
     _, mask_torso, _ = p6._frames.transform_pose_to_base("torso", [None, None, 0.25], None, current_pos=p_cur, current_R=np.eye(3))
     assert mask_torso.tolist() == [False, False, True]
-    assert "pruned_collision_pairs" in p6.dispatch("action_sequence", {"action": "info"})
+    assert "pruned_collision_pairs" not in p6.dispatch("action_sequence", {"action": "info"})
 
     bad_dof_desc = copy.deepcopy(PRISMATIC_DESC)
     bad_dof_desc["dof"] = 20  # joint_names has 10 entries -> must fail closed at load_model
@@ -2247,6 +2247,73 @@ def test_cross_robot_generalization_contracts():
         y_tree.parts["neck"].optical_axis_local
     )
     assert float(np.dot(u_world, y_tree.base_forward_vec)) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_speed_envelope_deceleration_and_floor_z_config_guard():
+    """Leaky speed envelope holds guard open through settling, scales with max_obs_age_ms,
+    and runtime config cannot loosen workspace_bounds_m.z[0] below driver floor_z_m.
+    """
+    import copy
+    from plugins.motion_core.collision import CollisionChecker
+    from plugins.motion_core.frames import FrameRegistry
+    from plugins.motion_core.kinematics import KinematicTree
+    from plugins.spatial.stream import MotionEngine
+
+    # 1. Asymmetric speed envelope: fast attack opens immediately; slow decay holds through deceleration
+    desc_short = copy.deepcopy(PRISMATIC_DESC)
+    desc_short["watchdog_ms"] = 100
+    tree = KinematicTree(PRISMATIC_DUAL_ARM_URDF, desc_short)
+    engine_fast = MotionEngine(
+        tree,
+        CollisionChecker(tree, margin_m=0.02),
+        FrameRegistry(),
+        following_error_rad=0.26,
+        stream_watchdog_ms=100.0,
+        max_obs_age_ms=150.0,
+    )
+    engine_slow = MotionEngine(
+        tree,
+        CollisionChecker(tree, margin_m=0.02),
+        FrameRegistry(),
+        following_error_rad=0.26,
+        stream_watchdog_ms=100.0,
+        max_obs_age_ms=300.0,
+    )
+    r_idx = tree.act_joint_names.index("r_j1")
+
+    # Larger max_obs_age_ms yields a larger latency-scaled allowance at the same speed (no robot hardcoding)
+    lim_short = engine_fast._joint_following_limit(r_idx, qd_cmd_i=0.3)
+    lim_long = engine_slow._joint_following_limit(r_idx, qd_cmd_i=0.3)
+    assert lim_long > lim_short
+
+    # Simulate a fast step followed by sudden stop (qd_cmd=0): envelope keeps guard open for ~200 ms settling
+    qd_burst = np.zeros(tree.dof, dtype=float)
+    qd_burst[r_idx] = 0.8
+    engine_slow._update_speed_envelope(qd_burst, dt=0.02)
+    lim_after_burst = engine_slow._joint_following_limit(r_idx, qd_cmd_i=float(engine_slow._qd_env[r_idx]))
+    # 5 ticks (100 ms) of zero command -> envelope still elevated so real settling lag (~0.15 rad) doesn't false-trip
+    qd_zero = np.zeros(tree.dof, dtype=float)
+    for _ in range(5):
+        engine_slow._update_speed_envelope(qd_zero, dt=0.02)
+    lim_settling = engine_slow._joint_following_limit(r_idx, qd_cmd_i=float(engine_slow._qd_env[r_idx]))
+    assert lim_settling > 0.16 and lim_settling <= lim_after_burst
+
+    # After 2.5 s at rest, envelope decays back to static contact guard (~0.091 rad)
+    for _ in range(125):
+        engine_slow._update_speed_envelope(qd_zero, dt=0.02)
+    lim_rest = engine_slow._joint_following_limit(r_idx, qd_cmd_i=float(engine_slow._qd_env[r_idx]))
+    assert lim_rest < 0.10
+
+    # 2. Runtime config cannot loosen workspace_bounds_m.z[0] below driver descriptor floor_z_m
+    desc_with_floor = copy.deepcopy(PRISMATIC_DESC)
+    desc_with_floor["floor_z_m"] = 0.15
+    p_floor = SpatialActionSequencePlugin({})
+    p_floor.load_model(PRISMATIC_DUAL_ARM_URDF, desc_with_floor)
+    res_tight = p_floor.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"z": [0.30, 1.80]}})
+    assert res_tight["ok"] is True
+    res_loosen = p_floor.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"z": [0.05, 1.80]}})
+    assert res_loosen["ok"] is False and "error" in res_loosen
+
 
 
 
