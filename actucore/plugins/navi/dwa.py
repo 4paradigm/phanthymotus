@@ -271,9 +271,10 @@ def solve(
     head_err = np.abs(np.arctan2(np.sin(ang_to_goal - th_e), np.cos(ang_to_goal - th_e)))
     dist_norm = np.hypot(dx_g, dy_g) / np.float32(max(0.25, float(goal_dist)))
 
-    # Strong exponential clearance cost averaged across rollout steps so pulling away
-    # from a nearby wall is rewarded over staying hugged against it!
-    clear_cost = np.mean(np.exp(-np.clip(step_clearance[idx_ok], 0.0, 1.5) / np.float32(0.18)), axis=1)
+    # Exponential clearance cost with a tight 0.14 m decay: strongly pulls away
+    # from close doorframes/posts (< 0.25 m) without pushing the robot off-center
+    # in a 1.5 m hallway where walls/cabinets are > 0.40 m clear.
+    clear_cost = np.mean(np.exp(-np.clip(step_clearance[idx_ok], 0.0, 1.5) / np.float32(0.14)), axis=1)
 
     # Penalize turning toward an unobservable blind side (low side_coverage).
     left_cov, right_cov = float(side_coverage[0]), float(side_coverage[1])
@@ -285,13 +286,19 @@ def solve(
 
     vel_cost = np.float32(1.0) - v_ok / np.float32(max(1e-4, v_max))
     dv_norm = (v_ok - np.float32(v_cur)) / np.float32(max(0.1, v_max))
-    dw_norm = (w_ok - np.float32(w_cur)) / np.float32(max(0.2, w_max))
-    smooth_cost = np.float32(0.20) * (dv_norm * dv_norm) + np.float32(0.25) * (dw_norm * dw_norm)
+    w_scale = np.float32(max(0.2, w_max))
+    dw_norm = (w_ok - np.float32(w_cur)) / w_scale
+    w_norm = w_ok / w_scale
+    smooth_cost = (
+        np.float32(0.20) * (dv_norm * dv_norm)
+        + np.float32(0.45) * (dw_norm * dw_norm)
+        + np.float32(0.30) * (w_norm * w_norm)
+    )
 
     total_cost = (
-        np.float32(1.10) * head_err
-        + np.float32(1.40) * dist_norm
-        + np.float32(3.20) * clear_cost
+        np.float32(1.60) * head_err
+        + np.float32(1.50) * dist_norm
+        + np.float32(1.35) * clear_cost
         + np.float32(0.30) * vel_cost
         + blind_cost
         + smooth_cost
