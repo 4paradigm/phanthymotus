@@ -548,6 +548,11 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     nom_w = _yaw_at_floor(yaw_floor, nom_corr) if nom_corr * best_heading > 0. else 0.
     nom_v = min(speed * max(0., math.cos(best_heading)), cap)
     dwa_v_max = min(speed, target_cap)
+    if (use_dwa and state.side_limited and state.near_front is None
+            and room >= .40 and side_room >= .01 and forward_floor <= cap):
+        # Keep DWA's feasible window open at the chassis minimum speed when the
+        # corridor ahead is clear and only a close side doorframe throttled `speed`.
+        dwa_v_max = max(dwa_v_max, forward_floor)
     if (use_dwa and dwa_v_max > 0. and cap > 0. and target_room > .05 and abs(desired_yaw) <= 1.05
             and (front_clearance is None or front_clearance > stop_line + .02)):
         dwa_res = dwa_mod.solve(
@@ -585,11 +590,12 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         # forward_floor, take an executable minimum-gait step instead of stalling
         # short of arrival.
         forward = forward_floor
-    if (not state.turn_clear and state.side_limited and state.near_front is None
-            and forward < forward_floor <= cap and room >= .40 and abs(best_heading) <= .55
-            and side_room >= .02):
-        # Clear straight ahead while a close side post/wall blocks stationary pivoting:
-        # creep out at the minimum executable forward speed instead of deadlocking.
+    if (state.side_limited and state.near_front is None
+            and 0. < forward < forward_floor <= cap and room >= .40 and abs(best_heading) <= .75
+            and side_room >= .01):
+        # Clear straight ahead while a close side post/doorframe dipped forward speed
+        # below forward_floor: creep out at the minimum executable forward speed
+        # instead of zeroing vx and deadlocking beside the doorframe.
         forward = forward_floor
     min_forward = max(forward_floor, .03) if state.side_limited else forward_floor
     state.forward_below_floor = abs(best_heading) <= 1.05 and 0. < forward < min_forward

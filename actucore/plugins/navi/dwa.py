@@ -190,8 +190,8 @@ def solve(
         d2 *= np.float32(-2.0)
         d2 += pts_norm2[:, None]
         d2 += obs_norm2[None, :]
+        np.maximum(d2, np.float32(0.0), out=d2)
         min_d2 = np.min(d2, axis=1)
-        np.maximum(min_d2, np.float32(0.0), out=min_d2)
         min_d2_step = np.minimum(
             np.minimum(
                 min_d2[:stride].reshape(m_cand, n_s),
@@ -203,10 +203,28 @@ def solve(
         min_d_arc = np.min(min_d_step, axis=1)  # (M,)
         clearance = min_d_arc - np.float32(body_r)
         step_clearance = min_d_step - np.float32(body_r)
+
+        # CBF clearance-improving feasibility: compute exact t=0 hull (capsule) distance
+        # to each obstacle point. For obstacles already grazing the inflated margin at
+        # t=0 (e.g. a doorframe beside the robot), forbid moving closer while allowing
+        # arcs whose clearance is non-decreasing so the robot pulls smoothly away into
+        # an open corridor instead of deadlocking.
+        f0_clamped = np.clip(obs[:, 0], np.float32(-2.0 * half_rear), np.float32(0.0))
+        d0_obs = np.hypot(obs[:, 0] - f0_clamped, obs[:, 1])  # (N,)
+        strict_r = np.float32(body_r + 0.005)
+        escape_r = np.maximum(np.float32(float(half_width) + 0.005), d0_obs - np.float32(0.015))
+        req_r = np.where(d0_obs <= strict_r, escape_r, strict_r)
+        req_r2 = req_r * req_r  # (N,)
+        ok_flat = np.all(d2 >= req_r2[None, :], axis=1)
+        ok_arc = (
+            ok_flat[:stride].reshape(m_cand, n_s).all(axis=1)
+            & ok_flat[stride:2 * stride].reshape(m_cand, n_s).all(axis=1)
+            & ok_flat[2 * stride:].reshape(m_cand, n_s).all(axis=1)
+        )
         # Reject arcs that turn more than ~66 deg away from goal (unwrapped, so tight
         # small-radius loops cannot wrap around 2*pi to dodge a dead-end wall).
         arc_turn = np.abs(wt[:, -1] - np.float32(goal_yaw))
-        feasible = (clearance > np.float32(0.005)) & (arc_turn <= np.float32(1.15))
+        feasible = ok_arc & (arc_turn <= np.float32(1.15))
         if not np.any(feasible):
             return None
         # Braking-distance check against actual travel before any obstacle inside body_r.

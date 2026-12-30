@@ -448,6 +448,8 @@ class RtabmapNativeLocalizer:
                     and self._odom_pub.get_subscription_count() > 0):
                 log.info('[saved_nav] native C++ RTAB-Map localizer ready (%s, rgb=%s)',
                          self._namespace, self._has_rgb)
+                if self._has_rgb:
+                    self._ensure_orb_keyframes()
                 return True
             time.sleep(0.05)
         tail = ''
@@ -826,7 +828,35 @@ class RtabmapNativeLocalizer:
 
         def _build():
             loaded = []
+            cache_path = None
             try:
+                try:
+                    import hashlib
+                    st = db_path.stat()
+                    key = hashlib.sha256(
+                        f'{db_path.resolve()}:{st.st_size}:{st.st_mtime_ns}:orb1500v1'.encode()
+                    ).hexdigest()[:16]
+                    cache_dir = Path('/tmp/motus_rtabmap_loc_cache')
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    cache_path = cache_dir / f'{key}.orb.npz'
+                    if cache_path.is_file():
+                        with np.load(cache_path, allow_pickle=False) as z:
+                            nids = z['nids']
+                            poses = z['poses']
+                            offsets = z['offsets']
+                            pts_all = z['pts']
+                            des_all = z['des']
+                        for i in range(len(nids)):
+                            s, e = int(offsets[i]), int(offsets[i + 1])
+                            loaded.append((int(nids[i]), poses[i].astype(np.float64),
+                                           pts_all[s:e].astype(np.float32),
+                                           np.ascontiguousarray(des_all[s:e])))
+                        if loaded:
+                            log.info('[saved_nav] ORB multi-scale fallback index loaded from cache (%d keyframes)',
+                                     len(loaded))
+                            return
+                except Exception:
+                    loaded = []
                 import sqlite3
                 import cv2
                 orb = cv2.ORB_create(1500)
@@ -837,6 +867,8 @@ class RtabmapNativeLocalizer:
                     ).fetchall()
                 stride = max(1, (len(rows) + 599) // 600)
                 for nid, pose_blob, img_blob in rows[::stride]:
+                    if self._closed:
+                        return
                     if not pose_blob or len(pose_blob) < 48 or not img_blob:
                         continue
                     im = cv2.imdecode(np.frombuffer(img_blob, np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -851,6 +883,20 @@ class RtabmapNativeLocalizer:
                     pose = np.eye(4, dtype=np.float64)
                     pose[:3, :4] = np.frombuffer(pose_blob[:48], dtype='<f4').reshape(3, 4)
                     loaded.append((int(nid), pose, pts, des))
+                if loaded and cache_path is not None:
+                    try:
+                        nids = np.array([x[0] for x in loaded], dtype=np.int32)
+                        poses = np.stack([x[1] for x in loaded], axis=0).astype(np.float32)
+                        offsets = np.zeros(len(loaded) + 1, dtype=np.int32)
+                        for i, x in enumerate(loaded):
+                            offsets[i + 1] = offsets[i] + len(x[2])
+                        pts_all = np.concatenate([x[2] for x in loaded], axis=0)
+                        des_all = np.concatenate([x[3] for x in loaded], axis=0)
+                        tmp = cache_path.with_suffix('.tmp.npz')
+                        np.savez(tmp, nids=nids, poses=poses, offsets=offsets, pts=pts_all, des=des_all)
+                        os.replace(tmp, cache_path)
+                    except Exception:
+                        pass
             except Exception as exc:
                 log.warning('[saved_nav] ORB keyframe index build failed: %s', exc)
             finally:

@@ -260,24 +260,6 @@ class PerceptionBundle:
 
         from plugins.spatial_input import InputAdapterRegistry
         self._spatial_inputs = InputAdapterRegistry(executor)
-        pcl_cfg = plugins_cfg.get("pointcloud") or {}
-        if pcl_cfg.get("enabled", False):
-            import re, socket
-            namespace = pcl_cfg.get("namespace", "").strip()
-            if not namespace:
-                namespace = re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
-            from plugins.pointcloud import PointCloudPerceptionPlugin
-            # Guarded like visual_depth: the stereo/mono path pulls in cv2 and
-            # the mono engine only lazily, but a bad config must still not take
-            # the rest of the stack down. The card simply does not appear.
-            try:
-                self._plugins.append(
-                    PointCloudPerceptionPlugin(pcl_cfg, namespace, executor, input_registry=self._spatial_inputs)
-                )
-                log.info("PointCloudPerceptionPlugin loaded (namespace=%s)", namespace)
-            except Exception:
-                log.error("PointCloudPerceptionPlugin failed to load; continuing without pointcloud",
-                          exc_info=True)
 
         if plugins_cfg.get("rgbd_odometry", {}).get("enabled", False):
             try:

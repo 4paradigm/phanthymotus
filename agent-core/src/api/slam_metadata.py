@@ -84,7 +84,8 @@ def collect_slam_inputs(connections, resolved_info, topic_of_connection, *, inpu
         info = resolved_info.get(src_id) or {}
         port = _port(info, index, source=True)
         topic = topic_of_connection(conn)
-        if is_optional_rgb_connection(conn, input_ports):
+        if (is_optional_rgb_connection(conn, input_ports)
+                and not (conn.get('format') in GEOMETRY and port.get('format') == conn.get('format'))):
             reason = None
             if not topic or not port.get('topic'):
                 reason = 'connected RGB source has no live topic; using point-cloud loop closure'
