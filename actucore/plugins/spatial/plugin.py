@@ -32,42 +32,20 @@ from .stream import (
 log = logging.getLogger(__name__)
 
 _RESTART_CONFIG_KEYS = frozenset(("collision_margin_m", "urdf_topic"))
-_HOT_CONFIG_KEYS = frozenset(("following_error_rad", "following_error_m", "workspace_bounds_m"))
+_HOT_CONFIG_KEYS = frozenset(("workspace_bounds_m",))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
-# self_collision_check is deploy-YAML-only and always remains enabled at runtime.
+# self_collision_check, following_error_rad, and following_error_m are deploy-YAML-only
+# (following error is velocity-adaptive and per-group overridable via descriptor.groups[].following_error_max).
 
 # Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
 # 1.5 * 333.0 ms = 500 ms local staleness window, matching navi's 500 ms default.
 DEFAULT_MAX_OBS_AGE_MS = 333.0
+SPATIAL_MIN_TTL_MS = 180.0
 
 
 def _joint_staleness_limit_s(rate_cfg: dict[str, Any]) -> float:
     obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or DEFAULT_MAX_OBS_AGE_MS)
     return max(0.2, 1.5 * obs_age_ms / 1000.0)
-
-
-def _command_ttl_ms(rate_hz: float, descriptor: dict | None) -> int:
-    """Compute per-frame command ttl_ms bounded strictly by downstream watchdog & max_command_ttl_ms.
-
-    At 50 Hz (20 ms period), ``ctrl_negotiate.ttl_ms`` floors at 50 ms (~2.5 ticks), which causes
-    spurious ``hold_on_expiry`` brakes on normal 30-60 ms Python/ROS2 scheduling jitter. Targeting
-    up to 180 ms while staying strictly ``<= min(watchdog_ms, max_command_ttl_ms)`` preserves the
-    driver's watchdog safety bound without stop-go stutter.
-    """
-    period_ms = 1000.0 / max(10.0, float(rate_hz))
-    if not descriptor:
-        return max(120, int(period_ms * 6))
-    base_ttl = ctrl_negotiate.ttl_ms(rate_hz, descriptor)
-    rate_cfg = descriptor.get("rate") if isinstance(descriptor.get("rate"), dict) else {}
-    caps: list[float] = []
-    for key in ("watchdog_ms", "max_command_ttl_ms"):
-        v = rate_cfg.get(key)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-            caps.append(float(v))
-    if not caps:
-        return max(base_ttl, 120)
-    ceiling = min(caps)
-    return int(min(ceiling, max(float(base_ttl), min(ceiling, 180.0))))
 
 
 def _is_abs_topic(topic: Any) -> bool:
@@ -419,10 +397,8 @@ class SpatialActionSequencePlugin:
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
     _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "workspace_bounds_m"})
-    _OPT_SCALAR_FIELDS = frozenset(
-        {"speed", "repeat", "following_error_rad", "following_error_m"}
-    )
-    _BOOL_FIELDS = frozenset({"dry_run", "ping_pong", "include_joints"})
+    _OPT_SCALAR_FIELDS = frozenset({"speed", "repeat"})
+    _BOOL_FIELDS = frozenset({"ping_pong", "include_joints"})
 
     @staticmethod
     def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -559,30 +535,11 @@ class SpatialActionSequencePlugin:
             }
 
         # Validate & coerce before mutating any state
-        parsed_hot: dict[str, Any] = {}
         parsed_restart: dict[str, Any] = {}
         wb_updated = False
         with self._lock:
             new_wb = {k: [v[0], v[1]] for k, v in self._workspace_bounds_m.items()}
         try:
-            if "following_error_rad" in args:
-                raw_v = args["following_error_rad"]
-                if isinstance(raw_v, bool):
-                    return {"ok": False, "error": "following_error_rad must be a number, not bool"}
-                v = float(raw_v)
-                cap_rad = self._configured_following_error_rad
-                if not math.isfinite(v) or v < 0.01 or v > cap_rad:
-                    return {"ok": False, "error": f"following_error_rad must be in [0.01, {cap_rad}]"}
-                parsed_hot["following_error_rad"] = v
-            if "following_error_m" in args:
-                raw_v = args["following_error_m"]
-                if isinstance(raw_v, bool):
-                    return {"ok": False, "error": "following_error_m must be a number, not bool"}
-                v = float(raw_v)
-                cap_m = self._configured_following_error_m
-                if not math.isfinite(v) or v < 0.002 or v > cap_m:
-                    return {"ok": False, "error": f"following_error_m must be in [0.002, {cap_m}]"}
-                parsed_hot["following_error_m"] = v
             if "workspace_bounds_m" in args:
                 raw_wb = args["workspace_bounds_m"]
                 if raw_wb is None or raw_wb == "":
@@ -625,8 +582,6 @@ class SpatialActionSequencePlugin:
             return {"ok": False, "error": str(exc)}
 
         with self._lock:
-            for k, v in parsed_hot.items():
-                setattr(self, f"_{k}", v)
             for k, v in parsed_restart.items():
                 setattr(self, f"_{k}", v)
             if wb_updated:
@@ -639,11 +594,6 @@ class SpatialActionSequencePlugin:
                 else:
                     self._eff_workspace_bounds_m = dict(wb_tuples)
                     self._eff_workspace_z_min_m = wb_tuples["z"][0]
-            if self._engine is not None:
-                self._engine.configure(
-                    following_error_rad=self._following_error_rad,
-                    following_error_m=self._following_error_m,
-                )
             applied = {
                 "following_error_rad": self._following_error_rad,
                 "following_error_m": self._following_error_m,
@@ -1051,16 +1001,6 @@ class SpatialActionSequencePlugin:
         except (PlanError, ValueError, TypeError, KeyError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
 
-        if args.get("dry_run") is True:
-            return {
-                "ok": True,
-                "dry_run": True,
-                "duration_s": round(plan.duration_s, 3),
-                "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
-                "recruited_shared_ancestor": plan.recruited_shared_ancestor,
-                **plan.meta,
-            }
-
         if plan.duration_s > float(ACP_COMPLETION_TIMEOUT_S):
             return {
                 "ok": False,
@@ -1080,6 +1020,7 @@ class SpatialActionSequencePlugin:
             "action_id": action_id,
             "duration_s": round(plan.duration_s, 3),
             "expected_duration_s": round(plan.duration_s, 3),
+            "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
             "recruited_shared_ancestor": plan.recruited_shared_ancestor,
             **plan.meta,
         }
@@ -1099,14 +1040,6 @@ class SpatialActionSequencePlugin:
             )
         except (PlanError, ValueError, TypeError, KeyError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
-
-        if args.get("dry_run") is True:
-            return {
-                "ok": True,
-                "dry_run": True,
-                "duration_s": round(plan.duration_s, 3),
-                "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
-            }
 
         if plan.duration_s > float(ACP_COMPLETION_TIMEOUT_S):
             return {
@@ -1144,16 +1077,6 @@ class SpatialActionSequencePlugin:
             )
         except (PlanError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return exc.to_dict() if isinstance(exc, PlanError) else {"ok": False, "error": str(exc)}
-
-        if bool(args.get("dry_run", False)):
-            return {
-                "ok": True,
-                "dry_run": True,
-                "segments": len(plan.segments),
-                "duration_s": round(plan.duration_s, 3),
-                "min_clearance_m": None if not np.isfinite(plan.min_clearance_m) else round(plan.min_clearance_m, 4),
-                "recruited_shared_ancestor": plan.recruited_shared_ancestor,
-            }
 
         if plan.repeat == -1:
             # Infinite loop: x-completion.background in agent-core is tool-scoped (setting it
@@ -1258,10 +1181,10 @@ class SpatialActionSequencePlugin:
                     valid_stamp = int(stamp_ms)
                     with self._lock:
                         self._obs_stamp_degraded = False
+                    self.update_joint_state(names, positions, stamp_ms=valid_stamp)
                 else:
-                    # Drivers following README_dev.md sensor/skeleton without stamp_ms:
-                    # stamp at ROS arrival time, mark degraded in info(), and enforce local freshness in _control_loop.
-                    valid_stamp = int(time.time() * 1000)
+                    # Fail closed: never fabricate arrival-time obs_stamp_ms (which would defeat
+                    # downstream ControlSink observation staleness checks on a backed-up DDS queue).
                     warn_topic: str | None = None
                     with self._lock:
                         self._obs_stamp_degraded = True
@@ -1270,14 +1193,15 @@ class SpatialActionSequencePlugin:
                             warn_topic = self._bound_skeleton_topic
                     if warn_topic is not None:
                         log.warning(
-                            "sensor/skeleton payload on %s has no stamp_ms; stamping with ROS arrival time (degraded)",
+                            "dropping sensor/skeleton payload on %s without valid stamp_ms/timestamp_ms (fail-closed)",
                             warn_topic,
                         )
-                self.update_joint_state(names, positions, stamp_ms=valid_stamp)
         except Exception as exc:
-            self._skeleton_err_count += 1
-            if self._skeleton_err_count == 1 or self._skeleton_err_count % 50 == 0:
-                log.warning("dropping malformed sensor/skeleton message (%d): %s", self._skeleton_err_count, exc)
+            with self._lock:
+                self._skeleton_err_count += 1
+                err_n = self._skeleton_err_count
+            if err_n == 1 or err_n % 50 == 0:
+                log.warning("dropping malformed sensor/skeleton message (%d): %s", err_n, exc)
 
     def _start_ros(self, skeleton_topic: str, eef_topic: str, descriptor: dict, gen: int) -> None:
         from rclpy.node import Node
@@ -1380,13 +1304,17 @@ class SpatialActionSequencePlugin:
             if engine is not None and q_meas is not None:
                 ok, reason = engine.ingest_eef_message(payload, q_meas, q_obs)
                 if not ok:
-                    self._eef_reject_count += 1
-                    if self._eef_reject_count == 1 or self._eef_reject_count % 50 == 0:
-                        log.warning("control/eef rejected (%d): %s", self._eef_reject_count, str(reason)[:200])
+                    with self._lock:
+                        self._eef_reject_count += 1
+                        rej_n = self._eef_reject_count
+                    if rej_n == 1 or rej_n % 50 == 0:
+                        log.warning("control/eef rejected (%d): %s", rej_n, str(reason)[:200])
         except Exception as exc:
-            self._eef_err_count += 1
-            if self._eef_err_count == 1 or self._eef_err_count % 50 == 0:
-                log.warning("dropping malformed control/eef message (%d): %s", self._eef_err_count, exc)
+            with self._lock:
+                self._eef_err_count += 1
+                err_n = self._eef_err_count
+            if err_n == 1 or err_n % 50 == 0:
+                log.warning("dropping malformed control/eef message (%d): %s", err_n, exc)
 
     def _control_loop(self) -> None:
         period = 1.0 / max(10.0, self._control_hz)
@@ -1419,7 +1347,9 @@ class SpatialActionSequencePlugin:
                         raise ValueError("non-finite joint command produced by motion engine")
                     self._seq += 1
                     now_ms = int(time.time() * 1000)
-                    ttl = _command_ttl_ms(self._control_hz, downstream_desc)
+                    ttl = ctrl_negotiate.ttl_ms(
+                        self._control_hz, downstream_desc, min_ttl_ms=SPATIAL_MIN_TTL_MS
+                    )
                     wire = ctrl_msg.build(
                         seq=self._seq,
                         values=q_cmd.tolist(),

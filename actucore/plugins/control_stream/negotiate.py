@@ -233,23 +233,25 @@ def effective_rate(capabilities: dict, descriptor: dict, requested_hz=None) -> f
     return rate
 
 
-def ttl_ms(rate_hz: float, descriptor: dict) -> int:
+def ttl_ms(rate_hz: float, descriptor: dict | None, *, min_ttl_ms: float = 50.0) -> int:
     """How long a command stays valid.
 
-    Two periods, floored at 50 ms and capped by the driver's watchdog. The
-    reasoning is in phanthymotus/docs/vla-integration.md §"频率与 ttl 的由来":
-    a generous ttl
-    removes the protection while still appearing to provide it, because a stale
-    command then executes and the robot resumes from a pause on an old picture.
-    Longer than the watchdog is meaningless — the driver has already given up.
+    Two periods, floored at ``min_ttl_ms`` (default 50 ms) and capped strictly by
+    the driver's ``watchdog_ms`` (and ``max_command_ttl_ms`` when declared).
+    Callers running 50 Hz Python/ROS 2 control loops where 30-60 ms scheduling
+    jitter would otherwise trigger spurious ``hold_on_expiry`` brakes may pass a
+    higher ``min_ttl_ms`` (e.g. 180 ms), which still never exceeds the driver's
+    declared watchdog or max_command_ttl_ms ceiling.
     """
     period_ms = 1000.0 / rate_hz if rate_hz > 0 else 33.0
-    ttl = max(50.0, period_ms * 2)
-    watchdog = ((descriptor or {}).get("rate") or {}).get("watchdog_ms")
-    try:
-        watchdog = float(watchdog)
-    except (TypeError, ValueError):
-        watchdog = 0.0
-    if watchdog > 0:
-        ttl = min(ttl, watchdog)
+    ttl = max(float(min_ttl_ms), period_ms * 2)
+    rate_cfg = (descriptor or {}).get("rate") or {}
+    for cap_key in ("watchdog_ms", "max_command_ttl_ms"):
+        raw = rate_cfg.get(cap_key)
+        try:
+            cap = float(raw)
+        except (TypeError, ValueError):
+            cap = 0.0
+        if cap > 0:
+            ttl = min(ttl, cap)
     return int(ttl)

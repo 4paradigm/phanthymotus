@@ -229,10 +229,9 @@ def test_torso_null_wildcard_and_uncontrollable_axis_rejection():
         "part": "torso",
         "frame": "base",
         "position": [None, None, 1.05],
-        "dry_run": True,
     })
     assert res["ok"] is True
-    assert res["dry_run"] is True
+    assert res["status"] == "accepted"
 
     # Fail-closed: trying to move vertical rail in X
     bad = plugin.dispatch("action_sequence", {
@@ -624,12 +623,14 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
     assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
-    # Deploy-YAML-tightened following_error_rad cannot be raised back to 0.26 via config
+    # Deploy-YAML-tightened following_error_rad/m are respected and undeclared runtime config keys are rejected
     tight = SpatialActionSequencePlugin({"following_error_rad": 0.04, "following_error_m": 0.02})
+    assert tight.dispatch("action_sequence", {"action": "info"})["following_error_rad"] == pytest.approx(0.04)
+    assert tight.dispatch("action_sequence", {"action": "info"})["following_error_m"] == pytest.approx(0.02)
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.26})["ok"] is False
-    assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is True
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.03})["ok"] is False
     assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.05})["ok"] is False
-    assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is True
+    assert tight.dispatch("action_sequence", {"action": "config", "following_error_m": 0.015})["ok"] is False
     # move/movej/execute expose clean core params without motion/dry_run clutter
     tool_schema = plugin.get_tools()[0]["inputSchema"]
     assert "dry_run" not in tool_schema["properties"] and "motion" not in tool_schema["properties"]
@@ -987,10 +988,10 @@ def test_blocker_regressions_ros_safety_nan_qp_config_and_stop_latch():
     # Config with framework-injected instance_id & _trace_id must succeed
     cfg = plugin.dispatch(
         "action_sequence",
-        {"action": "config", "instance_id": "card_123", "_trace_id": "trace-abc", "following_error_rad": 0.25},
+        {"action": "config", "instance_id": "card_123", "_trace_id": "trace-abc", "collision_margin_m": 0.03},
     )
     assert cfg["ok"] is True
-    assert plugin.dispatch("action_sequence", {"action": "info"})["following_error_rad"] == 0.25
+    assert cfg["collision_margin_m"] == pytest.approx(0.03)
 
     # Stop latch blocks subsequent control/eef stream messages until cleared
     plugin.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})
@@ -1026,12 +1027,23 @@ def test_bot_review_radial_com_prismatic_unit_stamp_less_and_movej_tilt_guard():
     exceeded, bad_idx, _ = plugin._engine._check_following_error(q_cmd, np.zeros(plugin._tree.dof))
     assert exceeded is True and bad_idx == 0
 
-    # 2. sensor/skeleton without stamp_ms stamps at arrival time so trajectories do not silently stall
-    class _Msg:
+    # 2. sensor/skeleton without stamp_ms/timestamp_ms must FAIL CLOSED (never fabricate arrival time)
+    class _MsgNoStamp:
         data = json.dumps({"joints": [{"name": n, "q": 0.0} for n in plugin._tree.act_joint_names]})
 
-    plugin._on_skeleton_ros(_Msg())
+    plugin._on_skeleton_ros(_MsgNoStamp())
+    assert plugin._last_joint_stamp_ms is None
+    assert plugin._q_meas is None
+    assert plugin.dispatch("action_sequence", {"action": "info"})["obs_stamp_degraded"] is True
+    assert plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}})["ok"] is False
+
+    # Valid producer stamp_ms recovers cleanly
+    class _MsgStamped:
+        data = json.dumps({"stamp_ms": int(time.time() * 1000), "joints": [{"name": n, "q": 0.0} for n in plugin._tree.act_joint_names]})
+
+    plugin._on_skeleton_ros(_MsgStamped())
     assert plugin._last_joint_stamp_ms is not None and plugin._last_joint_stamp_ms > 0
+    assert plugin.dispatch("action_sequence", {"action": "info"})["obs_stamp_degraded"] is False
     assert plugin.dispatch("action_sequence", {"action": "info"})["last_joint_age_ms"] is not None
 
     # 3. Following error wire ceiling rejects inert values (>0.6 rad / >0.08 m)
@@ -1292,8 +1304,8 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
     assert mv["ok"] is True, mv
 
     # 2. String boolean coercion (ping_pong="false" must stay False, never flip to True!)
-    coerced, err = SpatialActionSequencePlugin._coerce_canvas_args({"ping_pong": "false", "dry_run": "true"})
-    assert err is None and coerced["ping_pong"] is False and coerced["dry_run"] is True
+    coerced, err = SpatialActionSequencePlugin._coerce_canvas_args({"ping_pong": "false", "include_joints": "true"})
+    assert err is None and coerced["ping_pong"] is False and coerced["include_joints"] is True
     # All 3 skeleton payload shapes (joints list, name/position, names/positions) must work via _on_auto_input_ros
     import json
     class _Raw:
@@ -1922,26 +1934,27 @@ def test_product_upgrades_compact_state_execute_templates_and_decoupled_look_at_
     assert "template" in missing_arc and "center" in missing_arc["template"]
 
     # 3. Uniform revolute contact guard across pose and look_at parts (no hidden 1.5x loosening)
-    assert plugin.dispatch("action_sequence", {"action": "config", "following_error_rad": 0.18})["ok"] is True
-    q0 = np.zeros(plugin._tree.dof, dtype=float)
-    r_idx = plugin._tree.act_joint_names.index("r_j1")
-    h_idx = plugin._tree.act_joint_names.index("head_yaw")
+    plugin_tight = SpatialActionSequencePlugin({"following_error_rad": 0.18})
+    plugin_tight.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    q0 = np.zeros(plugin_tight._tree.dof, dtype=float)
+    r_idx = plugin_tight._tree.act_joint_names.index("r_j1")
+    h_idx = plugin_tight._tree.act_joint_names.index("head_yaw")
 
     q_arm_lag = q0.copy()
     q_arm_lag[r_idx] = 0.20
-    exceeded_arm, bad_i, _ = plugin._engine._check_following_error(q_arm_lag, q0, active_indices=frozenset({r_idx}))
+    exceeded_arm, bad_i, _ = plugin_tight._engine._check_following_error(q_arm_lag, q0, active_indices=frozenset({r_idx}))
     assert exceeded_arm is True and bad_i == r_idx
 
     q_head_ok = q0.copy()
     q_head_ok[h_idx] = 0.15
-    exceeded_head_ok, _, _ = plugin._engine._check_following_error(q_head_ok, q0, active_indices=frozenset({h_idx}))
+    exceeded_head_ok, _, _ = plugin_tight._engine._check_following_error(q_head_ok, q0, active_indices=frozenset({h_idx}))
     assert exceeded_head_ok is False
 
     q_head_trip = q0.copy()
     q_head_trip[h_idx] = 0.20
-    exceeded_head_trip, bad_hi, _ = plugin._engine._check_following_error(q_head_trip, q0, active_indices=frozenset({h_idx}))
+    exceeded_head_trip, bad_hi, _ = plugin_tight._engine._check_following_error(q_head_trip, q0, active_indices=frozenset({h_idx}))
     assert exceeded_head_trip is True and bad_hi == h_idx
-    assert plugin._engine._joint_following_limit(h_idx) == pytest.approx(0.18)
+    assert plugin_tight._engine._joint_following_limit(h_idx) == pytest.approx(0.18)
 
     # 3b. sensor/skeleton accepts fleet-standard timestamp_ms as well as stamp_ms (without marking degraded)
     class _FakeMsg:
@@ -2065,10 +2078,12 @@ def test_cylinder_disk_capsule_geometry_and_stationary_pair_isolation():
     assert res_r_bad["ok"] is False and res_r_bad["error_code"] == "self_collision"
     assert isinstance(res_r_bad.get("pair"), list) and len(res_r_bad["pair"]) == 2
 
-    # 3. _command_ttl_ms prevents 50 ms jitter-induced hold_on_expiry stutter while respecting watchdog caps
-    from plugins.spatial.plugin import _command_ttl_ms
-    assert _command_ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 300}}) == 180
-    assert _command_ttl_ms(50.0, {"rate": {"watchdog_ms": 120, "max_command_ttl_ms": 300}}) == 120
+    # 3. control_stream.negotiate.ttl_ms with min_ttl_ms prevents 50 ms jitter stutter while respecting watchdog caps
+    from plugins.control_stream import negotiate as ctrl_negotiate
+    from plugins.spatial.plugin import SPATIAL_MIN_TTL_MS
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 180
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 120, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 120
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 150}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 150
     # 4. wait step accepts both duration_s and duration alias
     w_res = plugin.dispatch("action_sequence", {
         "action": "execute",

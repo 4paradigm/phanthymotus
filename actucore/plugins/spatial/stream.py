@@ -117,10 +117,7 @@ class MotionEngine:
             action_id = self._active_action_id
             active_parts: list[str] = []
             if mode == "trajectory" and self._traj is not None:
-                is_looping = (
-                    self._traj.repeat < 0
-                    or any(seg.repeat < 0 for seg in self._traj.segments)
-                )
+                is_looping = self._traj.repeat < 0
                 if is_looping:
                     mode = "looping"
                 active_parts = [
