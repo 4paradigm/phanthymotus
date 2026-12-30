@@ -322,6 +322,12 @@ async def upsert_sku_mapping(provider_id: str, req: SkuMappingReq, request: fast
 
 # ── Webhooks & External OMS Inbound (Signature-Authenticated) ────────────────
 
+# Bounded counter for repeated state_conflict webhook retries per out_trade_no so a
+# permanently conflicted order (e.g. NEEDS_RECONCILIATION) promotes to alert+ACK instead of infinite 503s.
+_webhook_conflict_counts: dict[str, int] = {}
+_MAX_WEBHOOK_CONFLICT_RETRIES = 5
+
+
 @router.post('/payment/webhook/{provider_id}')
 async def payment_webhook(provider_id: str, request: fastapi.Request):
     raw_body = await request.body()
@@ -349,7 +355,9 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
             res = await order_engine.handle_payment_hint(provider_id=provider_id, out_trade_no=ev.out_trade_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
-        if not bool((res or {}).get('ok')):
+        if bool((res or {}).get('ok')):
+            _webhook_conflict_counts.pop(ev.out_trade_no, None)
+        else:
             err_code = str((res or {}).get('error') or '')
             if err_code in _PERMANENT_UNMATCHED_ERRORS:
                 # Permanent unmatched notification (Core has no record of this out_trade_no):
@@ -360,9 +368,23 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
                     f'收到未匹配本地订单的支付回调（provider={provider_id}, out_trade_no={ev.out_trade_no}, reason={err_code}）',
                     {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'error': err_code},
                 )
+            elif bool((res or {}).get('state_conflict')):
+                cnt = _webhook_conflict_counts.get(ev.out_trade_no, 0) + 1
+                _webhook_conflict_counts[ev.out_trade_no] = cnt
+                while len(_webhook_conflict_counts) > 512:
+                    _webhook_conflict_counts.pop(next(iter(_webhook_conflict_counts)), None)
+                if cnt > _MAX_WEBHOOK_CONFLICT_RETRIES:
+                    _webhook_conflict_counts.pop(ev.out_trade_no, None)
+                    from commerce.display import publish_payment_alert
+                    await publish_payment_alert(
+                        'warning',
+                        f'支付回调持续状态冲突已转人工关注（out_trade_no={ev.out_trade_no}, status={(res or {}).get("status")}）',
+                        {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'status': (res or {}).get('status')},
+                    )
+                else:
+                    retryable_unresolved = True
             else:
-                # Transient / eventual-consistency outcome (NOTPAY, CAS state_conflict):
-                # return 503 non-ACK so the gateway retries cleanly.
+                # Transient / eventual-consistency outcome (NOTPAY): return 503 non-ACK so gateway retries cleanly.
                 retryable_unresolved = True
     elif ev.event_type == 'REFUND' and ev.out_refund_no:
         try:

@@ -138,6 +138,25 @@ class OrderEngine:
             'quote_expires_in_s': int(quote_res.get('expires_in_s') or 180),
         }
 
+    @staticmethod
+    def _validate_target_action(mcp_id: str, tool_name: str, target_action: str) -> None:
+        """Validate `target_action` against the tool's declared `x-payable.actions` allowlist."""
+        from commerce.gate import get_payable_spec_for_tool
+        spec = get_payable_spec_for_tool(mcp_id, tool_name)
+        if not spec:
+            return
+        if spec.get('malformed'):
+            raise OrderError(
+                f'工具 [{tool_name}] 的 x-payable 协议声明畸形，拒绝创建或修改订单。',
+                code='malformed_payable_spec',
+            )
+        allowed = spec.get('actions') or []
+        if target_action not in allowed:
+            raise OrderError(
+                f'不支持的收费动作 "{target_action}"，仅允许 x-payable 声明的收费动作：{", ".join(allowed)}',
+                code='invalid_target_action',
+            )
+
     async def create_order(
         self,
         *,
@@ -157,6 +176,17 @@ class OrderEngine:
         prequoted: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create an unpaid order, generate a dynamic QR code, push to display, and return immediately."""
+        # 0. Verify target_action against x-payable allowlist AND grant issuer readiness upfront
+        #    so degraded crypto/key storage refuses to take customer money instead of charge-and-refund.
+        self._validate_target_action(mcp_id, tool_name, target_action)
+        try:
+            await asyncio.to_thread(self._dispatcher._issuer.public_info)
+        except Exception as exc:
+            raise OrderError(
+                f'支付凭证签名器未就绪，已拒绝开单收款（请检查 cryptography 依赖与密钥目录权限）：{exc}',
+                code='grant_issuer_unavailable',
+            ) from exc
+
         # 1. Check circuit breaker
         breaker = await asyncio.to_thread(self._store.get_circuit_breaker, mcp_id, tool_name)
         if breaker.get('paused'):
@@ -363,6 +393,7 @@ class OrderEngine:
             )
 
         action_to_quote = target_action or order['target_action']
+        self._validate_target_action(order['mcp_id'], order['tool_name'], action_to_quote)
         preview = await self._quote_and_price(
             mcp_id=order['mcp_id'],
             tool_name=order['tool_name'],

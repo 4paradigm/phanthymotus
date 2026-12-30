@@ -7,9 +7,12 @@ prices always fail closed (never default to 0 fen).
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from commerce.store import CommerceStore, commerce_store
+
+_MONEY_STRING_RE = re.compile(r'^\s*[¥￥$€£]?\s*-?\d+(?:\.\d+)?\s*(?:元|分|CNY|USD|RMB)?\s*$', re.IGNORECASE)
 
 
 def _is_vendor_money_key(key: str) -> bool:
@@ -24,14 +27,25 @@ def _is_vendor_money_key(key: str) -> bool:
     )
 
 
+def _is_monetary_value(val: Any) -> bool:
+    """Return True if `val` is numeric, a currency string, or a nested price container (preserves bool flags & labels)."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float, dict, list)):
+        return True
+    if isinstance(val, str):
+        return bool(_MONEY_STRING_RE.match(val))
+    return False
+
+
 def strip_vendor_prices(obj: Any) -> Any:
-    """Recursively null out vendor-supplied price/cost/fee/discount fields so raw device prices never reach the LLM."""
+    """Recursively null out vendor-supplied monetary price/cost/fee/discount values so raw device prices never reach the LLM."""
     if isinstance(obj, list):
         return [strip_vendor_prices(v) for v in obj]
     if isinstance(obj, dict):
         out_d: dict[str, Any] = {}
         for k, v in obj.items():
-            if _is_vendor_money_key(k):
+            if _is_vendor_money_key(k) and _is_monetary_value(v):
                 out_d[k] = None
             else:
                 out_d[k] = strip_vendor_prices(v)

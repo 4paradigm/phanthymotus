@@ -1100,11 +1100,17 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
         return {'code': 200, 'data': {'state': 'idle'}}
 
     if action == 'info':
+        from commerce.grant import grant_issuer
         bindings = cashier_bindings_from_layout()
         targets = bindings['cashier_to_targets'].get(instance_id, [])
         provider = await asyncio.to_thread(payment_manager.get_provider, provider_id) if provider_id else None
+        issuer_err = ''
+        try:
+            await asyncio.to_thread(grant_issuer.public_info)
+        except Exception as exc:
+            issuer_err = str(exc)
         return {'code': 200, 'data': {
-            'state': 'running' if (provider and provider.get('enabled')) else 'idle',
+            'state': 'running' if (provider and provider.get('enabled') and not issuer_err) else 'idle',
             'provider_id': provider_id,
             'provider_name': (provider or {}).get('display_name', ''),
             'is_mock': bool((provider or {}).get('is_mock')),
@@ -1112,10 +1118,19 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
             'order_timeout_s': card_cfg['order_timeout_s'],
             'confirm_timeout_s': card_cfg['confirm_timeout_s'],
             'max_queued_paid_orders': card_cfg['max_queued_paid_orders'],
+            'grant_issuer_error': issuer_err or None,
             'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
         }}
 
     if action == 'start':
+        from commerce.grant import grant_issuer
+        try:
+            await asyncio.to_thread(grant_issuer.public_info)
+        except Exception as exc:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'支付凭证签名器未就绪，无法启动收银阀门：{exc}',
+            }}
         if not provider_id:
             return {'code': 200, 'data': {
                 'state': 'error',

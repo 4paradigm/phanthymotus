@@ -2654,7 +2654,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             finally:
                 _st_mod.commerce_store = saved_global_store
 
-            # 9. strip_vendor_prices strips fee_fen/discount/original_cents/value_fen without touching 'coffee'
+            # 9. strip_vendor_prices strips numeric/currency monetary fields without mangling non-monetary flags/labels
             from commerce.pricing import strip_vendor_prices
             stripped = strip_vendor_prices({
                 'coffee_name': '冰美式',
@@ -2662,12 +2662,92 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 'discount': 500,
                 'original_cents': 2500,
                 'value_fen': 2000,
+                'price_yuan': '¥18.50',
+                'discount_eligible': True,
+                'price_tier_label': 'standard',
             })
             self.assertEqual(stripped['coffee_name'], '冰美式')
             self.assertIsNone(stripped['fee_fen'])
             self.assertIsNone(stripped['discount'])
             self.assertIsNone(stripped['original_cents'])
             self.assertIsNone(stripped['value_fen'])
+            self.assertIsNone(stripped['price_yuan'])
+            self.assertIs(stripped['discount_eligible'], True)
+            self.assertEqual(stripped['price_tier_label'], 'standard')
+
+            # 10. Degraded grant issuer refuses create_order upfront (never mints QR / takes customer money)
+            orig_pub = self.dispatcher._issuer.public_info
+            self.dispatcher._issuer.public_info = lambda: (_ for _ in ()).throw(RuntimeError('cryptography missing'))  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OrderError) as gi_exc:
+                    await self.engine.create_order(
+                        cashier_card_id='card_deg',
+                        provider_id='mock_main',
+                        mcp_id='armcafe',
+                        tool_name='coffee_maker',
+                        target_action='make',
+                        params={'goods_name': '冰美式'},
+                        origin_channel='voice',
+                    )
+                self.assertEqual(gi_exc.exception.code, 'grant_issuer_unavailable')
+            finally:
+                self.dispatcher._issuer.public_info = orig_pub  # type: ignore[method-assign]
+
+            # 11. create_order and request_modify both enforce x-payable.actions allowlist
+            import mcp_client as _mc3
+            saved_arm = _mc3.registry.get('armcafe')
+            _mc3.registry['armcafe'] = {
+                'online': True,
+                'transport': 'http',
+                'tool_meta': {
+                    'mcp__armcafe__coffee_maker': {
+                        'tool_name': 'coffee_maker',
+                        'payable': {
+                            'protocol': 'motus.payable/1',
+                            'actions': ['make'],
+                            'catalog_action': 'catalog',
+                            'quote_action': 'quote',
+                            'fulfill_status_action': 'fulfill_status',
+                        },
+                    },
+                },
+                'input_schemas': {},
+            }
+            try:
+                with self.assertRaises(OrderError) as bad_act:
+                    await self.engine.create_order(
+                        cashier_card_id='card_act',
+                        provider_id='mock_main',
+                        mcp_id='armcafe',
+                        tool_name='coffee_maker',
+                        target_action='calibrate_arm',  # NOT in x-payable.actions!
+                        params={'goods_name': '冰美式'},
+                        origin_channel='voice',
+                    )
+                self.assertEqual(bad_act.exception.code, 'invalid_target_action')
+
+                ok_ord = await self.engine.create_order(
+                    cashier_card_id='card_act',
+                    provider_id='mock_main',
+                    mcp_id='armcafe',
+                    tool_name='coffee_maker',
+                    target_action='make',
+                    params={'goods_name': '冰美式'},
+                    origin_channel='voice',
+                )
+                with self.assertRaises(OrderError) as bad_mod:
+                    await self.engine.request_modify(
+                        order_id=ok_ord['order_id'],
+                        new_params={'goods_name': '热拿铁'},
+                        target_action='reset_machine',  # NOT in x-payable.actions!
+                        current_turn_id='turn_bad_mod',
+                    )
+                self.assertEqual(bad_mod.exception.code, 'invalid_target_action')
+            finally:
+                if saved_arm is None:
+                    _mc3.registry.pop('armcafe', None)
+                else:
+                    _mc3.registry['armcafe'] = saved_arm
 
         asyncio.run(run())
 
