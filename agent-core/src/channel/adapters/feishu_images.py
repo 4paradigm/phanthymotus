@@ -70,19 +70,21 @@ def _validate_limit(limit: int) -> None:
         raise ValueError(f'图片上限应为 1 到 {MAX_IMAGES} 的整数')
 
 
-def merge_image_settings(cfg: dict, overrides: dict, current: dict | None = None) -> dict:
-    """显式顶层选项优先。只改读图时保留连接配置，替换连接配置时保留读图开关。"""
-    incoming = dict(cfg)
-    if LEGACY_IMAGE_SWITCH in incoming:
-        incoming.setdefault('read_context_images', incoming.pop(LEGACY_IMAGE_SWITCH))
-    current = current or {}
-    settings = context_image_settings(current | incoming | overrides)
+def normalize_image_config(channel_id: str, cfg: dict) -> dict:
+    settings = context_image_settings(cfg)
     _validate_limit(settings['context_message_limit'])
     if type(settings['read_context_images']) is not bool:
         raise ValueError('群聊读图开关应为布尔值')
-    if (incoming or overrides) and incoming.keys() <= IMAGE_FIELDS:
-        incoming = {k: v for k, v in current.items() if k != LEGACY_IMAGE_SWITCH}
-    return incoming | settings
+    return {k: v for k, v in cfg.items() if k != LEGACY_IMAGE_SWITCH} | settings
+
+
+def merge_image_settings(cfg: dict, current: dict) -> dict:
+    """只改读图时保留连接配置，替换连接配置时保留读图设置。"""
+    incoming = dict(cfg)
+    if LEGACY_IMAGE_SWITCH in incoming:
+        incoming.setdefault('read_context_images', incoming.pop(LEGACY_IMAGE_SWITCH))
+    settings = context_image_settings(current | incoming)
+    return (current if incoming and incoming.keys() <= IMAGE_FIELDS else {}) | incoming | settings
 
 
 def _created_ms(message: dict) -> int:
@@ -99,11 +101,11 @@ def message_content(raw: dict) -> dict:
     return content if isinstance(content, dict) else {}
 
 
-def _image_count(text: str) -> int | None:
+def _image_count(text: str, default: int | None = None) -> int | None:
     # 排除“第 2 张”这类序号。
     match = re.search(r'(?<![第\d十])(\d?十\d?|\d{1,3})\s*张', text.replace(' ', '').translate(_DIGITS))
     if not match:
-        return None
+        return default
     tens, sep, ones = match[1].partition('十')
     return int(tens or 1) * 10 + int(ones or 0) if sep else int(tens)
 
@@ -125,9 +127,7 @@ def _select(text: str, parent: str) -> tuple[str, str, str] | None:
         reference = past and ('张' in text or not text[hint.end():].strip(' ，。？！,.?!'))
         if not (hint[0] == text or reference or _OWN_IMAGE.search(text) or _VISUAL_QUERY.search(text)):
             return None
-        if parent:
-            return 'reply', text, ''
-        return ('before' if past else 'auto'), text, ''
+        return ('reply' if parent else 'before' if past else 'auto'), text, ''
     parts = re.split(r'和|与|跟|及|、', text, maxsplit=1)
     if len(parts) == 2:
         old, new = parts if _NEXT_IMAGE.search(parts[1]) else parts[::-1]
@@ -170,20 +170,16 @@ class _Request:
         self.start = _created_ms(raw)
         self.direction, self.text, self.old = selection
         self.verified = False
-        self.ready = None
-        self.count = _image_count(self.text)
         multiple = _MULTIPLE_IMAGES.search(self.text)
-        if self.old and self.count is None and not multiple:
-            self.count = 1
-        self.old_count = (_image_count(self.old) or 1) if self.old else 0
+        self.count = _image_count(self.text, 1 if self.old and not multiple else None)
+        self.old_count = _image_count(self.old, 1) if self.old else 0
         self.limit = limit
-        if self.direction in ('after', 'auto', 'compare'):
-            self.ready = asyncio.Future()
-            self.photos: dict[tuple[str, str], _Image] = {}
-            self.timeout = _IMAGE_WAIT if self.direction == 'auto' else _EXPLICIT_IMAGE_WAIT
-            available = limit - self.old_count if type(limit) is int else 1
-            self.target = min(self.count or (available if multiple else 1), MAX_IMAGES)
-            self.own = bool(_OWN_IMAGE.search(self.text))
+        self.ready = asyncio.Future() if self.direction in ('after', 'auto', 'compare') else None
+        self.photos: dict[tuple[str, str], _Image] = {}
+        self.timeout = _IMAGE_WAIT if self.direction == 'auto' else _EXPLICIT_IMAGE_WAIT
+        available = limit - self.old_count if type(limit) is int else 1
+        self.target = min(self.count or (available if multiple else 1), MAX_IMAGES)
+        self.own = bool(_OWN_IMAGE.search(self.text))
 
     def add(self, image: _Image):
         if self.ready.done() or len(self.photos) >= self.target:
@@ -199,7 +195,7 @@ class _Request:
 class FeishuImages:
     def __init__(self, adapter: 'FeishuAdapter'):
         self._adapter = adapter
-        self._waits: dict[str, set[_Request]] = {}
+        self._waits: set[_Request] = set()
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
 
@@ -209,13 +205,12 @@ class FeishuImages:
 
     def close(self):
         self._closed = True
-        for group in self._waits.values():
-            for req in group:
-                req.ready.cancel()
+        for req in self._waits:
+            req.ready.cancel()
         self._waits.clear()
 
     def receive(self, raw):
-        group = self._waits.get(raw['chat_id'])
+        group = [req for req in self._waits if req.chat == raw['chat_id']]
         if group and self.enabled:
             for image in _images(raw):
                 for req in group:
@@ -224,14 +219,12 @@ class FeishuImages:
     async def dispatch(self, raw, msg: InboundMessage):
         """在核验 @ 前暂存补图，核验后绑定上下文，发布结束即清理。"""
         settings = context_image_settings(self._adapter.config)
-        req = None
+        selection = None
         if not self._closed and settings['read_context_images'] is True:
             selection = _select(re.sub(r'@_user_\d+', '', msg.text).strip(), raw.get('parent_id'))
-            if selection:
-                req = _Request(raw, selection, settings['context_message_limit'])
-        group = self._waits.setdefault(req.chat, set()) if req and req.ready is not None else None
-        if group is not None:
-            group.add(req)
+        req = _Request(raw, selection, settings['context_message_limit']) if selection else None
+        if req and req.ready is not None:
+            self._waits.add(req)
         try:
             if not any(m['is_self'] for m in msg.mentions):
                 msg.mentions = await self._adapter._verify_mention(raw)
@@ -239,13 +232,13 @@ class FeishuImages:
                     or self._adapter._is_duplicate(msg.message_id) or self._closed):
                 return
             if req and (req.text or all(m['is_self'] for m in msg.mentions)):
-                if group is not None:
+                if req in self._waits:
                     if req.ready.cancelled():
                         return
                     req.verified = True
                     # 同一人的新补图请求通过核验后，才替代旧等待。
-                    for old in group - {req}:
-                        if old.sender != req.sender or old.ready.done():
+                    for old in self._waits - {req}:
+                        if (old.chat, old.sender) != (req.chat, req.sender) or old.ready.done():
                             continue
                         if req.start > old.start or (req.start == old.start and old.verified):
                             old.ready.cancel()
@@ -255,10 +248,7 @@ class FeishuImages:
             if msg.text or msg.prepare_context:
                 await self._adapter._on_message(msg)
         finally:
-            if group is not None:
-                group.remove(req)
-                if not group:
-                    self._waits.pop(req.chat, None)
+            self._waits.discard(req)
 
     async def _history(self, req: _Request, limit, can_read, context):
         path = '/open-apis/im/v1/messages'
@@ -299,13 +289,11 @@ class FeishuImages:
         resource = f'{channel}\0image\0{image.message_id}\0{image.key}'
         key = hashlib.sha256(resource.encode()).hexdigest()[:32]
         async with self._locks.setdefault(key, asyncio.Lock()):
-            cached = store.cached_attachment(channel, key, KIND_IMAGE, 'image.jpg', '')
-            if cached:
-                if cached.size > budget:
-                    raise ValueError('图片超过本次读取大小限制')
-                return cached
-            return await self._adapter._download(image.message_id, image.key, 'image', KIND_IMAGE,
-                                                 name='image.jpg', max_bytes=budget, cache_key=key)
+            file = store.cached_attachment(channel, key, KIND_IMAGE, 'image.jpg', '') or await self._adapter._download(
+                image.message_id, image.key, 'image', KIND_IMAGE, name='image.jpg', max_bytes=budget, cache_key=key)
+            if not file or file.size > budget:
+                raise ValueError('图片超过本次读取大小限制' if file else '有图片未能下载，不能推断其内容')
+            return file
 
     async def _resolve(self, req, images, can_read, context):
         if context['direction'] != 'after':
@@ -330,8 +318,6 @@ class FeishuImages:
                 break
             try:
                 file = await self._download(image, min(remaining, limit_for('feishu', KIND_IMAGE)))
-                if not file:
-                    raise ValueError('有图片未能下载，不能推断其内容')
             except ValueError as exc:
                 context['error'] = str(exc)
                 continue
@@ -357,7 +343,8 @@ class FeishuImages:
             if not admitted:
                 raise ValueError('当前账号无 Read 权限或模型未开启图片输入')
             _validate_limit(limit)
-            if req.old_count >= limit or not 1 <= context['limit'] <= limit or req.count == 0:
+            if (req.old and not 1 <= req.old_count < limit
+                    or not 1 <= context['limit'] <= limit or req.count == 0):
                 raise ValueError(f'本次最多读取 {limit} 张图片')
             if not all((req.start, req.message_id, req.sender, req.chat)):
                 raise ValueError('缺少当前消息的时间或标识')
@@ -365,8 +352,6 @@ class FeishuImages:
                 with suppress(asyncio.TimeoutError):
                     if len(req.photos) < req.target:
                         await asyncio.wait_for(req.ready, req.timeout)
-                if not can_read():
-                    return None
                 images = sorted(reversed(req.photos.values()), key=lambda image: image.created, reverse=True)
                 if req.direction == 'auto':
                     context['direction'] = 'after' if images else 'before'
@@ -375,10 +360,8 @@ class FeishuImages:
             await asyncio.wait_for(self._resolve(req, images, can_read, context), _IMAGE_IO_TIMEOUT)
             if req.count is None and len(context['messages']) == limit:
                 context['notice'] = f'本次已达 {limit} 张上限，可能还有未读图片'
-        except asyncio.TimeoutError:
-            context['error'] = '图片读取超时'
-        except ValueError as exc:
-            context['error'] = str(exc)
+        except (asyncio.TimeoutError, ValueError) as exc:
+            context['error'] = str(exc) if isinstance(exc, ValueError) else '图片读取超时'
         except Exception as exc:
             context['error'] = '群聊图片读取失败'
             print(f'[feishu] image context failed: {type(exc).__name__}')

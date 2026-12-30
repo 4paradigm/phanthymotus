@@ -21,7 +21,8 @@ class ChannelWebSecurityTest(unittest.TestCase):
         source = CHANNELS_JS.read_text(encoding='utf-8')
 
         self.assertNotIn('data-id="${_esc(ch.id)}"', source)
-        self.assertGreaterEqual(source.count('encodeURIComponent(id)'), 4)
+        self.assertGreaterEqual(source.count('encodeURIComponent(id)'), 3)
+        self.assertIn('return _updateFeishu(id, btn, { trusted_bots: trustedBots });', source)
 
 
 if __name__ == '__main__':

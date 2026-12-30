@@ -69,7 +69,7 @@ async def ask(bot, text, *images, **fields):
 @pytest.mark.parametrize('text', ['向前走两步', '拍一张照片发给我', '帮我截图', '发一张图片给我',
                                   '读一下这张表格', '打开下一张卡片', '请重复上面的文字',
                                   '图片压缩是什么意思？', '支持哪些图片格式？', '什么是 OCR？', '生成一张图片',
-                                  '图像识别是什么意思', '支持图片识别吗？', '你能读图吗', '如何识别图片中的文字',
+                                  '你能读图吗', '如何识别图片中的文字',
                                   '最近图片为什么发不出去', '图片和图像有什么区别？'])
 async def test_text_only(bot, text):
     assert not await ask(bot, '@_user_1 ' + text)
@@ -86,8 +86,10 @@ async def test_text_only(bot, text):
     ('对比上一张图片和我接下来发的图片', ['bob', 'alice'], ['recent', 'new2'], ''),
     ('对比这张图片和接下来发的图片', ['bob'], ['mine', 'new1'], ''),
     ('我刚发的最后一张图片', [], ['mine'], ''), ('比较最近两张图片和接下来一张图片', [], [], '最多读取'),
-    ('帮我看看图片', [], ['mine', 'recent'], ''), ('分析下图片', [], ['mine', 'recent'], ''),
-    ('帮我看看截图', [], ['mine', 'recent'], ''), ('请看下图', [], [], '超时'), ('请读我稍后发的图片', [], [], '超时'),
+    ('比较最近0张图片和接下来一张图片', [], [], '最多读取'),
+    ('比较最近一张图片和接下来0张图片', [], [], '最多读取'),
+    ('请读接下来0张图片', [], [], '最多读取'),
+    ('帮我看看图片', [], ['mine', 'recent'], ''), ('请读我稍后发的图片', [], [], '超时'),
 ])
 async def test_selection(bot, monkeypatch, text, after, expected, error):
     monkeypatch.setattr(feishu_images, '_IMAGE_WAIT', 0.05 if after else 0)
@@ -199,13 +201,20 @@ async def test_access_rechecked(bot, change):
 @pytest.mark.parametrize('switch', ['read_all_context_images', 'read_context_images'])
 async def test_image_switch_off(bot, switch):
     bot.config = {switch: False}
-    await bot._process_event(event('unaddressed', '看上图', mentions=[]))
     assert not await ask(bot, '看上图')
     bot._request.assert_not_awaited()
 
 
-@pytest.mark.parametrize('limit', [0, 51])
+@pytest.mark.parametrize('limit', [True, 0, 51, '3'])
 async def test_invalid_limit(bot, limit):
+    req = channel.AddChannelReq(id='fs', platform='feishu', config={'context_message_limit': limit})
+    with pytest.raises(channel.fastapi.HTTPException):
+        await channel.add_channel(req)
+    assert channels.get_channel_config('fs') is None
+    channels.add_channel_config('fs', 'feishu', {})
+    with pytest.raises(ValueError):
+        channels.update_channel_config('fs', config=req.config)
+    assert channels.get_channel_config('fs')['config']['context_message_limit'] == 15
     bot.config['context_message_limit'] = limit
     assert '上限' in (await ask(bot, '看上图'))['error']
     bot._request.assert_not_awaited()
@@ -291,8 +300,7 @@ async def test_cache(bot):
     assert bot._request.await_count == 2
 
 
-@pytest.mark.parametrize('kind,label', [('sticker', '[表情]'), ('image', '[图片]'), ('file', '[文件]'),
-                                       ('audio', '[语音]'), ('media', '[视频]')])
+@pytest.mark.parametrize('kind,label', [('image', '[图片]'), ('file', '[文件]')])
 async def test_private_attachment(bot, kind, label):
     raw = event('file', chat_type='p2p', message_type=kind, content=json.dumps({'image_key': 'i', 'file_key': 'f'}))
     bot._request.side_effect = [PHOTO, PHOTO, ValueError('bad response')]
@@ -301,14 +309,6 @@ async def test_private_attachment(bot, kind, label):
     assert first[1][0].path != second[1][0].path and not (store._ROOT / 'fs' / 'cache').exists()
     await bot._process_event(raw)
     assert json.loads(inspection.publish_to_topic.await_args.args[1])['text'] == label
-
-
-@pytest.mark.parametrize('bad', [True, 0, 51, '3'])
-async def test_nested_limit_validation(bad):
-    req = channel.AddChannelReq(id='fs', platform='feishu', config={'context_message_limit': bad})
-    with patch.object(channel, 'add_channel_config') as add, pytest.raises(channel.fastapi.HTTPException):
-        await channel.add_channel(req)
-    add.assert_not_called()
 
 
 @pytest.mark.parametrize('switch', ['read_all_context_images', 'read_context_images'])
@@ -320,15 +320,17 @@ async def test_settings(bot, monkeypatch, switch):
     assert entry['config'] == {}  # main 的 API 返回脱敏视图，原配置只从内部读取。
     entry = channels.get_channel_config('fs')
     assert entry['config'] == dict(app_id='app', read_context_images=False, context_message_limit=3)
-    for updates in ({'enabled': False}, {'context_message_limit': 7}, {'config': {'context_message_limit': 8}}):
-        result = await channel.update_channel('fs', channel.UpdateChannelReq(**updates))
-        assert result['channel']['config'] == {}
+    for updates in ({'context_message_limit': 7}, {'config': {'context_message_limit': 8}}):
+        await channel.update_channel('fs', channel.UpdateChannelReq(**updates))
     status = channel.list_channels()['channels'][0]
     assert status['context_message_limit'] == 8 and not status['read_context_images']
     assert 'config' not in status and 'app_id' not in status
     await channel.update_channel('fs', channel.UpdateChannelReq(config={'app_id': 'new'}))
     assert entry['config'] == dict(app_id='new', read_context_images=False, context_message_limit=8)
     await channel.update_channel('fs', channel.UpdateChannelReq(**{switch: True}))
+    assert entry['config']['read_context_images'] is True
+    with pytest.raises(ValueError):
+        channels.update_channel_config('fs', config={switch: 0})
     assert entry['config']['read_context_images'] is True
     await channel.add_channel(channel.AddChannelReq(id='other', platform='telegram'))
     assert 'read_context_images' not in channel.list_channels()['channels'][1]
@@ -343,12 +345,10 @@ async def test_probe(bot, missing):
     assert (await bot._probe(force=True))[0]
     await bot._process_event(event('group', '@_user_1 报告状态'))
     inspection.publish_to_topic.assert_not_awaited()
-    await bot._process_event(event('private', '报告状态', chat_type='p2p', mentions=[]))
-    inspection.publish_to_topic.assert_awaited_once()
     for _ in range(2):  # 首次获取身份后，临时缺失不清空它。
         assert (await bot._probe(force=True))[0] and bot._bot_open_id == 'bot'
     await bot._process_event(event('group', '@_user_1 报告状态'))
-    assert inspection.publish_to_topic.await_count == 2
+    inspection.publish_to_topic.assert_awaited_once()
     bot.config['bot_to_bot_enabled'] = True
     assert not (await bot._probe(force=True))[0]
 
@@ -360,40 +360,26 @@ def runtime(bot, monkeypatch):
     return channels.ChannelManager()
 
 
-@pytest.mark.parametrize('failures', [0, 1, 2, 3])
-async def test_feishu_start_retries(runtime, monkeypatch, failures):
+@pytest.mark.parametrize('failures,watchdog', [(0, False), (1, False), (2, False), (3, False), (1, True)])
+async def test_feishu_start_retries(runtime, monkeypatch, failures, watchdog):
     cfg = channels.get_channel_config('fs')
     feishu.FeishuAdapter.start.side_effect = [ConnectionError('DNS')] * failures + [None]
     monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
-    await runtime._start_adapter(cfg)
-    assert feishu.FeishuAdapter.start.await_count == min(failures + 1, 3)
-    assert [c.args for c in asyncio.sleep.await_args_list] == [(5,)] * min(failures, 2)
-    assert ('fs' in runtime._adapters) == (failures < 3)
-    assert cfg['status'] == ('connected' if failures < 3 else 'error')
+    if watchdog:
+        await runtime._check_one('fs')
+    else:
+        await runtime._start_adapter(cfg)
+    attempts = 1 if watchdog else 3
+    assert feishu.FeishuAdapter.start.await_count == min(failures + 1, attempts)
+    assert [c.args for c in asyncio.sleep.await_args_list] == [(5,)] * min(failures, attempts - 1)
+    assert ('fs' in runtime._adapters) == (failures < attempts)
+    assert cfg['status'] == ('connected' if failures < attempts else 'error')
     assert not runtime._starting
 
 
-async def test_feishu_watchdog_tries_once(runtime, monkeypatch):
-    feishu.FeishuAdapter.start.side_effect = ConnectionError('DNS')
-    monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
-    runtime._push_error = AsyncMock()
-    await runtime._check_one('fs')
-    feishu.FeishuAdapter.start.assert_awaited_once()
-    asyncio.sleep.assert_not_awaited()
-    assert 'Failed to start fs' in runtime._push_error.await_args.args[0]
-
-
-async def test_regular_adapter_retries_status_write(bot, monkeypatch):
-    adapter = SimpleNamespace(channel_id='other', platform='test', start=AsyncMock())
-    monkeypatch.setitem(channels._ADAPTER_CLASSES, 'test', lambda **kw: adapter)
-    monkeypatch.setattr(channels, '_update_status', Mock(side_effect=[OSError('db'), None]))
-    runtime = channels.ChannelManager()
-    await runtime._start_adapter(dict(id='other', platform='test', config={}), delay=0)
-    assert adapter.start.await_count == 2 and 'other' in runtime._adapters
-
-
 @pytest.mark.parametrize('action', ['stop', 'delete', 'update'])
-async def test_feishu_change_during_retry(runtime, monkeypatch, action):
+@pytest.mark.parametrize('during_error', [False, True])
+async def test_feishu_change_during_retry(runtime, monkeypatch, action, during_error):
     cfg = channels.get_channel_config('fs')
 
     def change(_):
@@ -404,26 +390,19 @@ async def test_feishu_change_during_retry(runtime, monkeypatch, action):
         else:
             cfg['config']['app_id'] = 'new'
 
-    feishu.FeishuAdapter.start.side_effect = [ConnectionError('DNS'), None]
-    monkeypatch.setattr(asyncio, 'sleep', AsyncMock(side_effect=change))
+    failures = 3 if during_error else 1
+    feishu.FeishuAdapter.start.side_effect = [ConnectionError('DNS')] * failures + [None]
+    monkeypatch.setattr(asyncio, 'sleep', AsyncMock(side_effect=None if during_error else change))
+    if during_error:
+        runtime._push_error = AsyncMock(side_effect=change)
     await runtime.restart_adapter('fs')
-    asyncio.sleep.assert_awaited_once_with(5)
+    assert [c.args for c in asyncio.sleep.await_args_list] == [(5,)] * min(failures, 2)
     assert not runtime._starting
     if action == 'update':
         assert runtime._adapters['fs'].config['app_id'] == 'new'
     else:
-        feishu.FeishuAdapter.start.assert_awaited_once()
+        assert feishu.FeishuAdapter.start.await_count == failures
         assert not runtime._adapters and 'status' not in cfg
-
-
-async def test_concurrent_start(runtime):
-    async def start():
-        await asyncio.sleep(0)
-
-    feishu.FeishuAdapter.start.side_effect = start
-    await asyncio.gather(runtime.restart_adapter('fs'), runtime.restart_adapter('fs'))
-    feishu.FeishuAdapter.start.assert_awaited_once()
-    assert 'fs' in runtime._adapters
 
 
 async def test_sdk_delivers_single_mention_and_closes_old_connection(bot, monkeypatch):

@@ -73,8 +73,7 @@ async def add_channel(req: AddChannelReq):
     try:
         cfg = req.config
         if req.platform == 'feishu':
-            options = req.model_dump(include=feishu_images.IMAGE_FIELDS, exclude_unset=True)
-            cfg = feishu_images.merge_image_settings(cfg, options)
+            cfg = cfg | req.model_dump(include=feishu_images.IMAGE_FIELDS, exclude_unset=True)
         entry = await asyncio.to_thread(
             add_channel_config,
             req.id,
@@ -131,7 +130,7 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
     try:
         if target_platform == 'feishu' and (options or 'config' in updates):
             previous = current['config'] if current['platform'] == 'feishu' else {}
-            updates['config'] = feishu_images.merge_image_settings(updates.get('config', {}), options, previous)
+            updates['config'] = feishu_images.merge_image_settings(updates.get('config', {}) | options, previous)
         result = await asyncio.to_thread(update_channel_config, channel_id, **updates)
     except ValueError as e:
         raise fastapi.HTTPException(400, str(e))

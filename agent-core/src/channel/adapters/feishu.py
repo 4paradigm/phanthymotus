@@ -39,7 +39,9 @@ from channel.adapter import (
     Attachment, ChannelAdapter, InboundMessage, OnMessageCallback, OutboundMessage,
     PartialSendError, KIND_AUDIO, KIND_FILE, KIND_IMAGE, KIND_VIDEO,
 )
-from channel.adapters.feishu_images import FeishuImages, context_image_settings, message_content
+from channel.adapters.feishu_images import (
+    FeishuImages, context_image_settings, message_content, normalize_image_config,
+)
 
 # Common Feishu error codes and actionable messages
 _FEISHU_ERROR_HINTS = {
@@ -117,6 +119,7 @@ class FeishuAdapter(ChannelAdapter):
     RETRY_START = True  # 凭据和网络探测在线程启动前完成，可在同一次启动中重试。
     SUPPORTS_BOT_TO_BOT = True
     USES_TRUSTED_BOTS = True
+    normalize_config = staticmethod(normalize_image_config)
     public_settings = staticmethod(context_image_settings)
 
     def __init__(self, channel_id: str, platform: str, config: dict,

@@ -394,7 +394,7 @@ function _handleChannelAction(e) {
 
   switch (btn.dataset.channelAction) {
     case 'qq-group': _setQQGroup(channel, btn); break;
-    case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
+    case 'bot-to-bot': return _updateFeishu(channel.id, btn, { bot_to_bot_enabled: !channel.bot_to_bot_enabled });
     case 'trusted-bots': _showTrustedBots(channel, item); break;
     case 'read-context-images':
       return _updateFeishu(channel.id, btn, { config: { read_context_images: channel.read_context_images === false } });
@@ -428,16 +428,12 @@ async function _setQQGroup(channel, btn) {
   }
 }
 
-function _channelSetBotToBot(id, enabled, btn) {
-  if (enabled && !confirm(
+async function _updateFeishu(id, btn, updates) {
+  if (updates.bot_to_bot_enabled && !confirm(
     'Enable Bot @ Bot for this Feishu channel?\n\n'
     + 'Any bot in a shared group can explicitly @mention this Agent, but only Bots listed '
     + 'under Trusted Bots can activate Skills or invoke bound tools.'
   )) return;
-  return _updateFeishu(id, btn, { bot_to_bot_enabled: enabled });
-}
-
-async function _updateFeishu(id, btn, updates) {
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Saving…';
@@ -551,25 +547,7 @@ async function _saveTrustedBots(id, form, btn) {
   if (trustedBots.length && !confirm(
     'Trust these Bots with full Agent execution access?\n\nOnly exact open_id + group chat_id pairs will match.'
   )) return;
-
-  btn.disabled = true;
-  btn.textContent = 'Saving…';
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trusted_bots: trustedBots }),
-    });
-    if (!res.ok) {
-      const json = await res.json().catch(() => ({}));
-      throw new Error(json.detail || `Update failed (${res.status})`);
-    }
-    _loadChannels();
-  } catch (e) {
-    alert('Update failed: ' + e.message);
-    btn.disabled = false;
-    btn.textContent = 'Save';
-  }
+  return _updateFeishu(id, btn, { trusted_bots: trustedBots });
 }
 
 async function _channelStop(id, btn) {
