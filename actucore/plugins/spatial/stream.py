@@ -132,13 +132,12 @@ class MotionEngine:
 
     def start_trajectory(self, action_id: str | None, traj: PlannedTrajectory, q_meas: np.ndarray) -> None:
         with self._lock:
-            if self._interrupt_latch:
-                raise RuntimeError("motion is latched stopped by system interrupt; call start to re-arm")
             prev_id = self._active_action_id
             # Always re-anchor to live measured pose so preempted trajectories never jump
             self._q_cmd = np.asarray(q_meas, dtype=float).copy()
             self._qd_env = np.zeros(self.tree.dof, dtype=float)
             self._stopped_latch = False
+            self._interrupt_latch = False
             self._stopped_parts.clear()
             self._active_action_id = action_id
             self._traj = traj

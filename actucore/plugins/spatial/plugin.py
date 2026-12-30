@@ -499,6 +499,7 @@ class SpatialActionSequencePlugin:
                 "collision_margin_m": self._eff_collision_margin_m,
                 "urdf_topic": self._eff_urdf_topic_override or self._downstream_descriptor.get("urdf_topic", ""),
                 "topic_in": topic_in,
+                "topic_out": [{"format": "control/joint", "topic": self._cmd_topic}],
                 "model_loaded": self._tree is not None,
                 "parts": list(self._tree.parts.keys()) if self._tree is not None else [],
                 "frames": self._frames.list_names(),
@@ -817,8 +818,6 @@ class SpatialActionSequencePlugin:
                 raise PlanError("card_not_running", "card is stopped; call start first")
             if self._tree is None or self._planner is None or self._engine is None:
                 raise PlanError("model_not_ready", "URDF model and downstream control_interface not loaded yet; start card first")
-            if require_running and self._engine.is_interrupt_latched():
-                raise PlanError("interrupt_latched", "motion halted by system interrupt; call start to re-arm")
             if self._q_meas is None:
                 raise PlanError("no_joint_observation", "no measured joint state received yet (fail-closed)")
             if self._last_joint_mono > 0.0 and (self._clock() - self._last_joint_mono) > self._max_joint_age_s:

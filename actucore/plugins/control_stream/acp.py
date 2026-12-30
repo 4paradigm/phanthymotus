@@ -41,21 +41,21 @@ def post_acp_complete(
 ) -> None:
     """POST an ACP completion event to Agent Core ``/api/acp/complete``."""
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    payload = json.dumps(
-        {
-            "action_id": action_id,
-            "status": status,
-            "result": result,
-            "tool": tool,
-            "ts": time.time(),
-        }
-    ).encode()
-    req = urllib.request.Request(
-        f"{url}/api/acp/complete",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
     try:
+        payload = json.dumps(
+            {
+                "action_id": action_id,
+                "status": status,
+                "result": result,
+                "tool": tool,
+                "ts": time.time(),
+            }
+        ).encode()
+        req = urllib.request.Request(
+            f"{url}/api/acp/complete",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
         urllib.request.urlopen(req, timeout=timeout_s, context=_get_tls_context()).read()
         log.info("%s ACP %s: %s", tool, status, result.get("reason", ""))
     except Exception as error:  # noqa: BLE001
