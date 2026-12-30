@@ -1662,6 +1662,224 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_sibling_price_strip_needs_manual_refund_bound_late_poll_modify_preflight_and_turn_context(self):
+        """Pin sibling price stripping, NEEDS_MANUAL over-refund bound, polling-only late-pay refund,
+        MODIFY preflight before close, _hook_token stripping, and real call_tool ContextVar turn_id."""
+        # 1. Sibling top-level vendor price keys are stripped by overlay_menu_prices
+        raw = {
+            'ok': True,
+            'default_price': 45.0,
+            'price_map': {'101': 99.0},
+            'cost': 500,
+            'menu': [{'makeConfigId': 101, 'goodsName': '冰美式', 'price': 99.0}],
+        }
+        overlaid = self.pricing.overlay_menu_prices('armcafe', 'coffee_maker', raw, sku_field='makeConfigId')
+        self.assertIsNone(overlaid['default_price'])
+        self.assertIsNone(overlaid['price_map'])
+        self.assertIsNone(overlaid['cost'])
+        self.assertEqual(overlaid['menu'][0]['price_fen'], 1800)
+
+        # 2. _hook_token / _core_hook stripped by strip_internal_commerce_args
+        from commerce.gate import current_turn_id_var, strip_internal_commerce_args
+        spoofed = {'action': 'order_overlay', '_hook_token': 'forged', '_core_hook': 'on_order_updated'}
+        strip_internal_commerce_args(spoofed)
+        self.assertNotIn('_hook_token', spoofed)
+        self.assertNotIn('_core_hook', spoofed)
+
+        async def run():
+            # 3. NEEDS_MANUAL refund row counts toward over-refund bound (blocks duplicate out_refund_no,
+            # while still letting operator retry the existing NEEDS_MANUAL row directly)
+            c1 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o1 = c1['order_id']
+            otn1 = self.store.get_order(o1)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn1)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn1, auto_dispatch=False)
+
+            orig_refund = MockPaymentAdapter.refund
+
+            async def fail_gw_refund(self_a, **kwargs):
+                raise RuntimeError('gateway transient down')
+
+            MockPaymentAdapter.refund = fail_gw_refund
+            try:
+                esc = await self.refunds.auto_refund(
+                    o1, reason_code='PRE_DISPATCH_UNAVAILABLE', reason_detail='offline',
+                )
+                self.assertTrue(esc.get('escalated_manual'))
+            finally:
+                MockPaymentAdapter.refund = orig_refund
+
+            with self.assertRaises(RefundError) as dup_err:
+                await self.refunds.manual_refund(o1, reason='extra manual refund', amount_fen=1800)
+            self.assertEqual(dup_err.exception.code, 'nothing_to_refund')
+            with self.assertRaises(ValueError):
+                self.store.reserve_refund(
+                    out_refund_no='rf_second_distinct',
+                    order_id=o1,
+                    out_trade_no=otn1,
+                    provider_id='mock_main',
+                    trigger_source='MANUAL',
+                    reason_code='MANUAL_OPS',
+                    reason_detail='try double',
+                    item_keys=[],
+                    refund_fen=1800,
+                )
+            # Retrying the existing NEEDS_MANUAL refund (no amount_fen/item_keys) succeeds cleanly
+            retried = await self.refunds.manual_refund(o1, reason='retry existing manual refund')
+            self.assertTrue(retried['ok'])
+            self.assertEqual(self.store.get_order(o1)['status'], 'REFUNDED')
+
+            # 4. Polling-only late-payment recovery: EXPIRED order paid later with NO webhook -> reconciler auto-refunds
+            c2 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o2 = c2['order_id']
+            otn2 = self.store.get_order(o2)['active_attempt']['out_trade_no']
+            await self.engine.expire_order(o2)
+            self.assertEqual(self.store.get_order(o2)['status'], 'EXPIRED')
+            # Customer finishes scanning AFTER close, with no webhook configured:
+            MockPaymentAdapter.simulate_pay('mock_main', otn2, allow_after_close=True)
+            rec = OrderReconciler(
+                store=self.store,
+                providers=self.providers,
+                engine=self.engine,
+                dispatcher=self.dispatcher,
+                refunds=self.refunds,
+                driver_caller=self.driver_caller,
+                late_poll_min_interval_s=0.0,
+            )
+            await rec.tick()
+            self.assertEqual(self.store.get_order(o2)['status'], 'REFUNDED')
+
+            # 5. confirm_change for MODIFY pre-validates replacement BEFORE closing old order
+            # (e.g. SKU was valid during request_modify in Turn 1, then disabled before confirm in Turn 2)
+            c3 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o3 = c3['order_id']
+            prop_mod = await self.engine.request_modify(
+                order_id=o3,
+                new_params={'goods_name': '热拿铁', 'count': 1},
+                current_turn_id='turn_m1',
+            )
+            # Operator disables SKU 102 before the customer confirms in Turn 2:
+            self.pricing.set_price(
+                mcp_id='armcafe', tool_name='coffee_maker', sku_id='102',
+                unit_price_fen=2000, display_name='热拿铁', enabled=False,
+            )
+            close_calls = {'n': 0}
+            orig_close = MockPaymentAdapter.close_order
+
+            async def spy_close(self_a, **kwargs):
+                close_calls['n'] += 1
+                return await orig_close(self_a, **kwargs)
+
+            MockPaymentAdapter.close_order = spy_close
+            try:
+                with self.assertRaises(OrderError) as mod_err:
+                    await self.engine.confirm_change(
+                        order_id=o3,
+                        confirm_token=prop_mod['confirm_token'],
+                        current_turn_id='turn_m2',
+                    )
+                self.assertEqual(mod_err.exception.code, 'sku_disabled')
+                self.assertEqual(close_calls['n'], 0)
+                self.assertEqual(self.store.get_order(o3)['status'], 'PENDING_CHANGE_CONFIRM')
+                self.assertEqual(self.store.get_pending_change(prop_mod['confirm_token'])['status'], 'PENDING')
+            finally:
+                MockPaymentAdapter.close_order = orig_close
+                self.pricing.set_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', sku_id='102',
+                    unit_price_fen=2000, display_name='热拿铁', enabled=True,
+                )
+
+            # 6. current_turn_id_var survives real mcp_client.call_tool -> _dispatch_internal -> _handle_payment_cashier_call
+            import mcp_client as _mc
+            import commerce.fsm as _fsm_mod
+            import payment.manager as _pm_mod
+
+            saved_reg = _mc.registry.get('agentcore')
+            saved_engine = _fsm_mod.order_engine
+            saved_pm = _pm_mod.payment_manager
+            _cashier_schema = {
+                'type': 'object',
+                'properties': {
+                    'action': {
+                        'type': 'string',
+                        'enum': [
+                            'order_create', 'order_status',
+                            'order_request_modify', 'order_request_cancel',
+                            'order_confirm_change', 'order_abort_change',
+                        ],
+                    },
+                },
+            }
+            _mc.registry['agentcore'] = {
+                'transport': 'internal',
+                'tools': ['payment_cashier'],
+                'input_schemas': {'mcp__agentcore__payment_cashier': _cashier_schema},
+                'tool_meta': {'mcp__agentcore__payment_cashier': {'tool_name': 'payment_cashier', 'type': 'cashier'}},
+                'split_map': {},
+            }
+            _fsm_mod.order_engine = self.engine
+            _pm_mod.payment_manager = self.providers
+            try:
+                c4 = await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='mock_main',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+                o4 = c4['order_id']
+                t1 = current_turn_id_var.set('real_turn_A')
+                try:
+                    req_res_raw = await _mc.call_tool('mcp__agentcore__payment_cashier', {
+                        'action': 'order_request_cancel',
+                        'order_id': o4,
+                        'reason': '不想要了',
+                    })
+                    req_res = json.loads(req_res_raw)
+                    tok4 = req_res['confirm_token']
+                    # Same-turn confirm through call_tool MUST be blocked with same_turn_confirm_forbidden
+                    same_raw = await _mc.call_tool('mcp__agentcore__payment_cashier', {
+                        'action': 'order_confirm_change',
+                        'order_id': o4,
+                        'confirm_token': tok4,
+                    })
+                    self.assertIsInstance(same_raw, _mc.ToolCallError)
+                    self.assertIn('不允许在同一对话轮次内自行确认', str(same_raw))
+                finally:
+                    current_turn_id_var.reset(t1)
+
+                t2 = current_turn_id_var.set('real_turn_B')
+                try:
+                    ok_raw = await _mc.call_tool('mcp__agentcore__payment_cashier', {
+                        'action': 'order_confirm_change',
+                        'order_id': o4,
+                        'confirm_token': tok4,
+                    })
+                    ok_res = json.loads(ok_raw)
+                    self.assertTrue(ok_res.get('ok'))
+                    self.assertEqual(ok_res.get('status'), 'CANCELLED')
+                finally:
+                    current_turn_id_var.reset(t2)
+            finally:
+                _fsm_mod.order_engine = saved_engine
+                _pm_mod.payment_manager = saved_pm
+                if saved_reg is None:
+                    _mc.registry.pop('agentcore', None)
+                else:
+                    _mc.registry['agentcore'] = saved_reg
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

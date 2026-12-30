@@ -896,6 +896,32 @@ class CommerceStore:
     def list_active_orders(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.list_orders(statuses=sorted(NON_TERMINAL_STATUSES), limit=limit)
 
+    def list_recent_closed_orders_for_late_poll(
+        self,
+        since_ts: float,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Lightweight query of recently CANCELLED/EXPIRED attempts still open/closing/closed.
+
+        Used by OrderReconciler in polling-only deployments (no public webhook) to catch
+        payments that settled at the gateway seconds after close/expiry and auto-refund them.
+        """
+        with self._lock:
+            rows = self._connect().execute(
+                """
+                SELECT o.id AS order_id, o.provider_id, a.out_trade_no, o.updated_at
+                FROM orders o
+                JOIN payment_attempts a ON a.order_id = o.id
+                WHERE o.status IN ('CANCELLED', 'EXPIRED')
+                  AND o.updated_at >= ?
+                  AND a.status IN ('OPEN', 'CLOSING', 'CLOSED')
+                ORDER BY o.updated_at DESC
+                LIMIT ?
+                """,
+                (float(since_ts), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_oldest_order_by_status(
         self,
         status: str,
@@ -1183,16 +1209,18 @@ class CommerceStore:
                     if trigger_source == 'AUTO' and ord_row['status'] == 'FULFILLED':
                         raise PermissionError('FULFILLED orders are permanently locked against automatic refund')
 
-                    # Sum in-flight PENDING primary refunds so concurrent refunds cannot over-refund.
+                    # Sum in-flight PENDING, NEEDS_MANUAL, and REPORTED primary refunds so
+                    # concurrent or follow-up manual refunds cannot exceed paid_fen.
                     in_flight = conn.execute(
                         "SELECT COALESCE(SUM(refund_fen), 0) FROM refunds "
-                        "WHERE order_id = ? AND status = 'PENDING' AND reason_code != 'DUPLICATE_PAYMENT'",
+                        "WHERE order_id = ? AND status IN ('PENDING', 'NEEDS_MANUAL', 'REPORTED') "
+                        "AND reason_code != 'DUPLICATE_PAYMENT'",
                         (order_id,),
                     ).fetchone()[0]
                     if int(ord_row['refunded_fen']) + int(in_flight) + int(refund_fen) > int(ord_row['paid_fen']):
                         raise ValueError(
                             f'Refund amount {refund_fen} exceeds remaining refundable balance '
-                            f'(paid={ord_row["paid_fen"]}, refunded={ord_row["refunded_fen"]}, pending={in_flight})'
+                            f'(paid={ord_row["paid_fen"]}, refunded={ord_row["refunded_fen"]}, reserved={in_flight})'
                         )
 
                     for ik in item_keys:

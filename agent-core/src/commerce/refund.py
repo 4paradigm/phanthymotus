@@ -529,6 +529,21 @@ class RefundEngine:
             refund_fen = int(existing_manual['refund_fen'])
             target_keys = list(existing_manual.get('item_keys') or [])
         else:
+            # Exclude balances already reserved by PENDING / NEEDS_MANUAL / REPORTED primary refunds
+            # so opening a new distinct out_refund_no can never exceed paid_fen.
+            reserved_fen = sum(
+                int(r.get('refund_fen') or 0)
+                for r in (order.get('refunds') or [])
+                if r.get('reason_code') != 'DUPLICATE_PAYMENT'
+                and r.get('status') in ('PENDING', 'NEEDS_MANUAL', 'REPORTED')
+            )
+            available_fen = max(0, remaining_fen - reserved_fen)
+            if available_fen <= 0:
+                raise RefundError(
+                    'Order refundable balance is already reserved by pending or manual-review refunds '
+                    '(omit amount_fen/item_keys to retry the existing NEEDS_MANUAL refund)',
+                    code='nothing_to_refund',
+                )
             all_items = order.get('items') or []
             if item_keys:
                 key_set = set(item_keys)
@@ -549,11 +564,11 @@ class RefundEngine:
             else:
                 target_items = [it for it in all_items if it.get('refund_status') == 'NONE']
                 target_keys = [it['item_key'] for it in target_items]
-                refund_fen = int(amount_fen) if amount_fen is not None else remaining_fen
+                refund_fen = int(amount_fen) if amount_fen is not None else available_fen
 
-            if refund_fen <= 0 or refund_fen > remaining_fen:
+            if refund_fen <= 0 or refund_fen > available_fen:
                 raise RefundError(
-                    f'Invalid refund amount {refund_fen} fen (remaining refundable: {remaining_fen} fen)',
+                    f'Invalid refund amount {refund_fen} fen (available refundable: {available_fen} fen)',
                     code='invalid_refund_amount',
                 )
             out_refund_no = compute_out_refund_no(

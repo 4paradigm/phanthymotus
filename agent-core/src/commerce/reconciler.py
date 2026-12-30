@@ -21,6 +21,9 @@ class OrderReconciler:
     # Conservative estimated ceiling (3x the 600s default driver order_timeout_s) before
     # escalating a perpetually-running FULFILLING order to MANUAL_REVIEW.
     MAX_FULFILLING_WAIT_S = 1800.0
+    # Window after CANCELLED/EXPIRED during which polling-only deployments re-check gateway
+    # truth for stray late payments that settled seconds after close/expiry.
+    LATE_PAYMENT_POLL_WINDOW_S = 900.0
 
     def __init__(
         self,
@@ -32,6 +35,7 @@ class OrderReconciler:
         refunds: RefundEngine | None = None,
         driver_caller: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         interval_s: float = 2.0,
+        late_poll_min_interval_s: float = 15.0,
     ):
         self._store = store or commerce_store
         self._providers = providers or payment_manager
@@ -40,8 +44,10 @@ class OrderReconciler:
         self._refunds = refunds or refund_engine
         self._driver_caller = driver_caller
         self._interval_s = max(0.5, float(interval_s))
+        self._late_poll_min_interval_s = max(0.0, float(late_poll_min_interval_s))
         self._last_fulfill_poll: dict[str, float] = {}
         self._last_pay_poll: dict[str, float] = {}
+        self._last_late_poll: dict[str, float] = {}
         self._last_err_by_key: dict[str, str] = {}
         self._last_policy_refresh: float = 0.0
 
@@ -311,6 +317,37 @@ class OrderReconciler:
                 self._log_err_once(
                     f'ord:{order["id"]}',
                     f'[commerce/reconciler] error processing order {order["id"]}: {type(exc).__name__}: {exc}',
+                )
+
+        # 7. Polling-only late-payment recovery: re-query recently CANCELLED/EXPIRED orders
+        # whose payment attempt is not yet PAID/REFUNDED so payments that settle right after
+        # close/expiry are detected and auto-refunded even without a public webhook URL.
+        recent_closed = await asyncio.to_thread(
+            self._store.list_recent_closed_orders_for_late_poll,
+            now - self.LATE_PAYMENT_POLL_WINDOW_S,
+            30,
+        )
+        if len(self._last_late_poll) > 512:
+            self._last_late_poll.clear()
+        for row in recent_closed:
+            otn = row['out_trade_no']
+            try:
+                provider = await asyncio.to_thread(self._providers.get_provider, row['provider_id'])
+                base_poll = max(1.0, float(((provider or {}).get('risk_limits') or {}).get('poll_interval_s', 3) or 3))
+                cadence = max(self._late_poll_min_interval_s, base_poll * 3.0) if self._late_poll_min_interval_s > 0 else 0.0
+                last_t = self._last_late_poll.get(otn, float(row.get('updated_at') or 0.0))
+                if (now - last_t) < cadence:
+                    continue
+                self._last_late_poll[otn] = now
+                await self._engine.handle_payment_hint(
+                    provider_id=row['provider_id'],
+                    out_trade_no=otn,
+                )
+                self._clear_err(f'late:{otn}')
+            except Exception as exc:
+                self._log_err_once(
+                    f'late:{otn}',
+                    f'[commerce/reconciler] error late-polling {otn}: {type(exc).__name__}: {exc}',
                 )
 
     async def startup_recovery(self) -> None:

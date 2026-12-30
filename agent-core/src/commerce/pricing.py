@@ -295,7 +295,7 @@ class PricingService:
                 copied['price_source'] = 'unpriced'
                 copied['priced'] = False
             updated_menu.append(copied)
-        return {**menu_payload, 'menu': updated_menu}
+        return {**strip_vendor_prices(menu_payload), 'menu': updated_menu}
 
 
 pricing_service = PricingService()

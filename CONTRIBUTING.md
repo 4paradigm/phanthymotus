@@ -116,8 +116,17 @@ All paths relative to `agent-core/`:
 | `src/api/inspection.py` | DDS topic monitoring, WS `/ws/bus/{topic}` |
 | `src/api/mcp_manage.py` | MCP device registration + tool discovery |
 | `src/api/canvas.py` | Visual canvas state persistence |
+| `src/api/payment.py` | Payment provider, unified pricing, order/refund & signed webhook/external-OMS routes |
+| `src/commerce/` | Order FSM (`fsm.py`), pricebook (`pricing.py`), Ed25519 grant issuer (`grant.py`), double gate (`gate.py`), fulfillment dispatcher, auto-refund & reconciler |
+| `src/payment/` | Payment provider adapters (WeChat Native v3, Alipay F2F, aggregator, cloud cashier, external OMS, mock) & `0600` credential vault (`vault.py`) |
 | `src/config.py` | SQLite ConfigDB, seeds defaults and de-dupes the MCP list on startup |
 | `src/prompt.py` | Layered prompt construction (L1 system → L4 trigger) |
+
+### Commerce & Payable Devices (`motus.payable/1`)
+
+- **Cross-repo contract**: Drivers opt into payment gating by declaring `x-payable` (`protocol: "motus.payable/1"`) in their MCP `inputSchema`; see `phanthymotus-driver/README_dev.md` § "Payable Devices (motus.payable/1)" for the full schema, Ed25519 grant verification, and `PRE_DISPATCH_*` error-code specification.
+- **Canvas & DDS**: The internal `payment_cashier` card connects `decision_core` → `payment_cashier` → `x-payable` devices via `payableConnections`, emits order updates on DDS topic `/payment/orders` (`data/json`) and system hooks `on_order_updated` / `on_order_closed`.
+- **Auth boundaries**: All `/api/payment/*` mutating routes enforce `require_browser`; only `POST /api/payment/webhook/{provider_id}` and `POST /api/commerce/external/{provider_id}/orders` are exempted in `src/auth.py` and verify cryptographic provider signatures before querying gateway truth or creating orders.
 
 ## MCP Protocol
 

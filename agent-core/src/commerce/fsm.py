@@ -186,6 +186,7 @@ class OrderEngine:
         currency: str = 'CNY',
         parent_order_id: str | None = None,
         actor: str = 'llm',
+        prequoted: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create an unpaid order, generate a dynamic QR code, push to display, and return immediately."""
         # 1. Check circuit breaker
@@ -211,8 +212,8 @@ class OrderEngine:
         except ProviderConfigError as exc:
             raise OrderError(f'支付通道不可用：{exc}', code='provider_unavailable') from exc
 
-        # 4. Quote from driver + authoritative Core pricebook lock
-        quoted = await self._quote_and_price(
+        # 4. Quote from driver + authoritative Core pricebook lock (reuse preflight quote if provided)
+        quoted = prequoted if prequoted is not None else await self._quote_and_price(
             mcp_id=mcp_id,
             tool_name=tool_name,
             target_action=target_action,
@@ -553,6 +554,43 @@ class OrderEngine:
                     code='invalid_state',
                 )
 
+            # For MODIFY: pre-validate breaker, queue capacity, provider, driver quote, and
+            # Core pricebook BEFORE closing the old order at the gateway so an unorderable
+            # replacement never cancels the customer's existing valid order.
+            preflight_quoted: dict[str, Any] | None = None
+            if pc['change_type'] == 'MODIFY':
+                proposed = pc.get('proposed_params') or {}
+                proposed_action = proposed.get('target_action') or order['target_action']
+                proposed_params = proposed.get('params') or {}
+                breaker = await asyncio.to_thread(
+                    self._store.get_circuit_breaker, order['mcp_id'], order['tool_name'],
+                )
+                if breaker.get('paused'):
+                    raise OrderError(
+                        f'该设备因退款风控熔断已暂停接单：{breaker.get("reason") or "请联系店长检查设备"}',
+                        code='circuit_breaker_paused',
+                    )
+                queued_cnt = await asyncio.to_thread(
+                    self._store.count_queued_paid_orders, order['mcp_id'], order['tool_name'],
+                )
+                if queued_cnt >= max(1, int(max_queued_paid_orders)):
+                    raise OrderError(
+                        f'当前制作队列已满（{queued_cnt}/{max_queued_paid_orders} 单排队中），暂无法改单，原订单已保留。',
+                        code='queue_full',
+                    )
+                try:
+                    await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=True)
+                except ProviderConfigError as exc:
+                    raise OrderError(f'支付通道不可用，原订单已保留：{exc}', code='provider_unavailable') from exc
+                preflight_quoted = await self._quote_and_price(
+                    mcp_id=order['mcp_id'],
+                    tool_name=order['tool_name'],
+                    target_action=proposed_action,
+                    params=proposed_params,
+                    quote_action=quote_action,
+                    currency=order['currency'],
+                )
+
             # Close-Before-Reissue: transition to CLOSING first, then close at gateway.
             # Keep pending_change as PENDING until close actually succeeds so transient gateway
             # errors can be retried cleanly without losing a confirmed MODIFY.
@@ -613,6 +651,7 @@ class OrderEngine:
                 currency=order['currency'],
                 parent_order_id=order['id'],
                 actor=f'llm_turn:{current_turn_id}',
+                prequoted=preflight_quoted,
             )
             return {
                 **new_order,

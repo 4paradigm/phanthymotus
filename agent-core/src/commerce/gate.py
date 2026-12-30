@@ -165,13 +165,15 @@ def is_payment_enforced(
     return bool(payable_spec.get('require_grant', True))
 
 
-# Internal commerce keys that ONLY Core's FulfillmentDispatcher may attach via call_tool_direct.
+# Internal commerce/hook keys that ONLY Agent Core may attach via call_tool_direct / hooks.
 INTERNAL_COMMERCE_ARG_KEYS = frozenset({
     '_payment_grant',
     '_priced_items',
     '_total_fen',
     '_currency',
     '_machine_ref',
+    '_hook_token',
+    '_core_hook',
 })
 
 
