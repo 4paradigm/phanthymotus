@@ -52,6 +52,11 @@ let _modal    = null;
 // Cached per-tool config states: { "mcp_id:tool_name": { ... } }
 let _toolConfigs = {};
 
+async function configSaveError(response) {
+  const body = await response.json().catch(() => ({}));
+  return `配置保存失败：${body.detail || body.error || body.message || `HTTP ${response.status}`}`;
+}
+
 export function initSidebar() {
   _scroll  = document.getElementById('sidebar-scroll');
   _empty   = document.getElementById('sidebar-empty');
@@ -1250,7 +1255,7 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
         body: JSON.stringify(row),
       });
       if (!resp.ok) {
-        alert(`配置保存失败 (HTTP ${resp.status})`);
+        alert(await configSaveError(resp));
         return null;
       }
     } catch (err) {
@@ -1617,7 +1622,7 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
           body: JSON.stringify(body),
         });
         if (!resp.ok) {
-          alert(`配置保存失败 (HTTP ${resp.status})`);
+          alert(await configSaveError(resp));
           return;
         }
       } catch (err) {

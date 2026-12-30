@@ -1,9 +1,11 @@
+import asyncio
 import os
 import pathlib
 import sys
 import tempfile
 
 import fastapi
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
@@ -13,10 +15,14 @@ import config
 from api import canvas
 
 
-def test_editor_handoff(tmp_path, monkeypatch):
+@pytest.fixture(autouse=True)
+def isolated_canvas(tmp_path, monkeypatch):
     monkeypatch.setattr(config, 'DB_PATH', str(tmp_path / 'core.db'))
     monkeypatch.setattr(canvas, '_editor_session', None)
     monkeypatch.setattr(canvas, '_broadcast', lambda event: None)
+
+
+def test_editor_handoff():
     app = fastapi.FastAPI()
     app.include_router(canvas.router)
     client = TestClient(app)
@@ -32,10 +38,105 @@ def test_editor_handoff(tmp_path, monkeypatch):
     assert client.post('/canvas/library', json=params).status_code == 409
     config.main['canvas_stop_pending'] = False
     dev = client.post('/canvas/library', json=params).json()['library']
+    assert dev['protected'] is False
     assert client.get('/canvas/layout').json()['data'] == original
-    assert client.put('/canvas/tool-config/display/text/screen', json={'label': '旧'}).status_code == 409
+    stale = client.put('/canvas/tool-config/display/text/screen', json={'label': '旧'})
+    assert stale.status_code == 409 and '请刷新' in stale.json()['detail']
     assert client.post('/canvas/layout', json={'session_id': 'session'}).status_code == 409
     show = client.post('/canvas/library', json={**params, 'action': 'switch', 'target': 'showroom',
                                                'generation': dev['generation']}).json()['library']
     assert client.post('/canvas/layout', json={'session_id': 'session', 'generation': show['generation']}).status_code == 409
     assert client.get('/canvas/layout').json()['data'] == original
+    assert show['protected'] and show['active'] in show['protected_ids']
+    from api import solutions
+    app.include_router(solutions.router)
+    result = client.post('/solutions/apply', json={'confirm': True, 'session_id': 'session',
+        'generation': show['generation'], 'includes': ['canvas'], 'payload': {'formatVersion': 1}})
+    assert result.json() == {'code': 409, 'error': '展厅原版已保护，请先另存为开发画布'}
+    assert client.get('/canvas/layout').json()['data'] == original
+
+
+@pytest.mark.parametrize('fails', [False, True])
+async def test_switch_waits_for_layout_save(monkeypatch, fails):
+    from api import config as project
+    await canvas.claim_edit({'session_id': 'session'})
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def cleanup(*args):
+        entered.set()
+        await finish.wait()
+        if fails:
+            raise RuntimeError('save failed')
+
+    monkeypatch.setattr(project, 'stop_removed_cards', cleanup)
+    change = canvas.CanvasChange(action='copy', name='开发', session_id='session', generation='')
+    save = asyncio.create_task(canvas.save_layout(canvas.CanvasLayout(session_id='session')))
+    await asyncio.wait_for(entered.wait(), 2)
+    with pytest.raises(fastapi.HTTPException, match='仍在保存'):
+        await canvas.change_canvas(change)
+    finish.set()
+    if fails:
+        with pytest.raises(RuntimeError, match='save failed'):
+            await save
+    else:
+        await save
+    assert (await canvas.change_canvas(change))['code'] == 200
+
+
+@pytest.mark.parametrize('interrupted', [False, True], ids=['device-timeout', 'restart'])
+async def test_unconfirmed_stop_is_retryable(monkeypatch, interrupted):
+    from api import config as project, motus_stream
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(motus_stream, 'push_event', AsyncMock())
+    monkeypatch.setattr(project, '_stop_setup_task', None)
+    monkeypatch.setattr(project, '_stop_teardown_task', None)
+    card = {'mcpId': 'device', 'toolName': 'sensor', 'id': 'a'}
+    config.main['canvas_layout'] = {'cards': [card]}
+    await canvas.claim_edit({'session_id': 'session'})
+    change = canvas.CanvasChange(action='copy', name='开发', session_id='session', generation='')
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def stop(cards, progress):
+        assert cards == [card] and progress
+        entered.set()
+        await finish.wait()
+        return [{'ok': False, 'tool': 'sensor', 'card_id': 'a', 'error': 'timeout'}]
+
+    monkeypatch.setattr(project, '_stop_cards', stop)
+    await project.api_stop_project()
+    await asyncio.wait_for(entered.wait(), 2)
+    with pytest.raises(fastapi.HTTPException, match='正在停止'):
+        await canvas.change_canvas(change)
+    if interrupted:
+        project._stop_teardown_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await project._stop_teardown_task
+        project._stop_setup_task = project._stop_teardown_task = None
+    else:
+        finish.set()
+        await project._stop_teardown_task
+    config.main['canvas_layout'] = {'cards': []}
+    with pytest.raises(fastapi.HTTPException, match='重试停止') as conflict:
+        await canvas.change_canvas(change)
+    assert conflict.value.headers['X-Canvas-Stop-State'] == 'unconfirmed'
+    retry = AsyncMock(return_value=[{'ok': True}])
+    monkeypatch.setattr(project, '_stop_cards', retry)
+    await project.api_stop_project()
+    await project._stop_teardown_task
+    retry.assert_awaited_once_with([card], progress=True)
+    assert (await canvas.change_canvas(change))['code'] == 200
+
+
+def test_qq_wiring_obeys_same_protection_as_web():
+    from channel import qq_canvas
+    from canvas_library import change, public_state
+    assert not public_state(canvas.library_state())['protected']
+    assert qq_canvas.wire('legacy', notify=False)
+    original = config.main['canvas_layout']
+    dev = change(config._get_conn(), '', 'copy', '开发')
+    assert not public_state(dev)['protected']
+    assert qq_canvas.wire('development', notify=False)
+    show = change(config._get_conn(), dev['generation'], 'switch', target='showroom')
+    assert public_state(show)['protected']
+    assert not qq_canvas.wire('new-channel', notify=False)
+    assert config.main['canvas_layout'] == original

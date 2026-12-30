@@ -41,8 +41,9 @@ def wire(channel_id, *, notify=True):
     layout = config.main.get('canvas_layout', {})
     if wired(channel_id, layout):
         return
-    from canvas_library import INDEX, SHOWROOM
-    if config.main.get(INDEX, {}).get('active') == SHOWROOM:
+    from api.canvas import library_state
+    from canvas_library import is_protected
+    if is_protected(library_state()):
         return
     task = project_api._start_project_task
     if (current_editor() or (task is not None and not task.done())

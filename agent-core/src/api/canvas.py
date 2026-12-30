@@ -250,8 +250,7 @@ class CanvasLayout(BaseModel):
 
 
 def library_state():
-    return config.main.get(canvas_library.INDEX, {'active': canvas_library.SHOWROOM,
-        'generation': '', 'names': {canvas_library.SHOWROOM: '展厅'}})
+    return config.main.get(canvas_library.INDEX, canvas_library.default_state())
 
 
 def guard_canvas_write(generation):
@@ -289,8 +288,13 @@ async def change_canvas(req: CanvasChange):
     if not req.session_id or current_editor() != req.session_id:
         raise fastapi.HTTPException(423, '请先取得画布编辑权')
     starting = project._start_project_task
-    if (config.main.get('core', {}).get('project_running') or project.teardown_running()
-            or (starting and not starting.done()) or config.main.get('canvas_stop_pending', False)):
+    stop_state = project.canvas_stop_state()
+    if stop_state == 'stopping':
+        raise fastapi.HTTPException(409, '设备正在停止，请等待停止确认后再切换')
+    if stop_state == 'unconfirmed':
+        raise fastapi.HTTPException(409, '上次停止未确认，请重试停止后再切换',
+                                    headers={'X-Canvas-Stop-State': stop_state})
+    if (config.main.get('core', {}).get('project_running') or (starting and not starting.done())):
         raise fastapi.HTTPException(409, '请先停止智能控制，并确认设备已停止后再切换')
     if _other_canvas_writes or _config_tasks:
         raise fastapi.HTTPException(409, '画布仍在保存，请稍后再试')
@@ -299,7 +303,7 @@ async def change_canvas(req: CanvasChange):
     except canvas_library.CanvasConflict as exc:
         raise fastapi.HTTPException(409, str(exc)) from exc
     notify_layout_changed()
-    return {'code': 200, 'library': state}
+    return {'code': 200, 'library': canvas_library.public_state(state)}
 
 
 # ── Editor Lock Endpoints ────────────────────────────────────────────────────
@@ -392,7 +396,8 @@ async def get_layout():
     """Return the saved canvas layout + current editor info."""
     _check_editor_expired()
     data = config.main.get('canvas_layout', {'cards': []})
-    return {'code': 200, 'data': data, 'editor': _editor_session, 'rev': _layout_rev, 'library': library_state()}
+    return {'code': 200, 'data': data, 'editor': _editor_session, 'rev': _layout_rev,
+            'library': canvas_library.public_state(library_state())}
 
 
 @router.post('/layout')

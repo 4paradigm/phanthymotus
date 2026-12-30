@@ -1034,7 +1034,12 @@ async def apply(request: fastapi.Request, req: LoadRequest):
     # 1) 画布 —— deviceRef 换回本机 mcpId
     if BLOCK_CANVAS in includes:
         from api.canvas import guard_canvas_write, writing_canvas
-        guard_canvas_write(req.generation)
+        try:
+            guard_canvas_write(req.generation)
+        except fastapi.HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            return {'code': 409, 'error': exc.detail}
         with writing_canvas():
             applied['canvas'] = await _apply_canvas(payload.get('canvas') or {},
                                                     resolved['mapping'])

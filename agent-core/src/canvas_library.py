@@ -12,17 +12,30 @@ class CanvasConflict(ValueError):
     pass
 
 
+def default_state():
+    return {'active': SHOWROOM, 'generation': '', 'names': {SHOWROOM: '展厅'}}
+
+
+def is_protected(state, canvas_id=None):
+    return bool(state['generation']) and (canvas_id or state['active']) == SHOWROOM
+
+
+def public_state(state):
+    return {**state, 'protected': is_protected(state), 'protected_ids': [
+        canvas_id for canvas_id in state['names'] if is_protected(state, canvas_id)]}
+
+
 def catalog(conn):
     row = conn.execute('SELECT value FROM config WHERE key=?', (INDEX,)).fetchone()
     if row:
         return json.loads(row[0])
-    return {'active': SHOWROOM, 'generation': '', 'names': {SHOWROOM: '展厅'}}
+    return default_state()
 
 
 def check_write(state, generation):
     if state['generation'] and state['generation'] != generation:
         raise CanvasConflict('当前画布已切换，请刷新后再试')
-    if state['generation'] and state['active'] == SHOWROOM:
+    if is_protected(state):
         raise CanvasConflict('展厅原版已保护，请先另存为开发画布')
 
 
@@ -50,7 +63,7 @@ def change(conn, generation, action, name='', target=''):
         else:
             raise CanvasConflict('未知画布操作')
         rows = dict(conn.execute("SELECT key,value FROM config WHERE key='canvas_layout' OR key GLOB 'tool_config:*'"))
-        if current != SHOWROOM or not state['generation']:
+        if not is_protected(state):
             _put(conn, 'canvas_library:' + current, json.dumps(rows))
         if action == 'switch':
             saved = conn.execute('SELECT value FROM config WHERE key=?', ('canvas_library:' + target,)).fetchone()

@@ -1281,12 +1281,34 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
 # 正在进行中的设备收尾。再点一次停止不会并发出第二轮 —— 停止是幂等的，但两轮
 # 并行会让界面上的逐项进度互相覆盖。
 _stop_teardown_task = None
+_stop_setup_task = None
 
 
 def teardown_running() -> bool:
     """设备收尾还在跑吗（给 `/stop-project` 和测试用）。"""
-    task = _stop_teardown_task
-    return task is not None and not task.done()
+    return any(task is not None and not task.done()
+               for task in (_stop_setup_task, _stop_teardown_task))
+
+
+def canvas_stop_state():
+    if teardown_running():
+        return 'stopping'
+    return 'unconfirmed' if config.main.get('canvas_stop_pending', False) else 'idle'
+
+
+async def _begin_project_stop():
+    import asyncio
+    global _stop_setup_task
+
+    async def setup():
+        global _stop_teardown_task
+        await _do_stop_project_agent()
+        _stop_teardown_task = asyncio.create_task(_do_stop_project_teardown())
+        return _stop_teardown_task
+
+    if not teardown_running():
+        _stop_setup_task = asyncio.create_task(setup())
+    return await asyncio.shield(_stop_setup_task)
 
 
 async def _do_stop_project():
@@ -1305,8 +1327,8 @@ async def _do_stop_project():
     因为「agent 不再行动」和「每台设备都已停下」是两件不同的事,合成一个状态必然
     有一件是假的。
     """
-    await _do_stop_project_agent()
-    return await _do_stop_project_teardown()
+    task = await _begin_project_stop()
+    return await task
 
 
 async def _do_stop_project_agent() -> None:
@@ -1314,7 +1336,14 @@ async def _do_stop_project_agent() -> None:
     from api.motus_stream import push_event
 
     core = config.main.get('core', {})
-    config.main['canvas_stop_pending'] = True
+    pending = config.main.get('canvas_stop_pending', False)
+    previous = pending['cards'] if isinstance(pending, dict) else []
+    targets = {}
+    for card in [*previous, *(config.main.get('canvas_layout', {}) or {}).get('cards', [])]:
+        if card.get('mcpId') and card.get('toolName'):
+            key = (card['mcpId'], card['toolName'], card.get('id', ''))
+            targets[key] = dict(zip(('mcpId', 'toolName', 'id'), key))
+    config.main['canvas_stop_pending'] = {'cards': list(targets.values())}
     core['project_running'] = False
     config.main['core'] = core
     await push_event({'type': 'project_state', 'payload': {'running': False}})
@@ -1325,16 +1354,15 @@ async def _do_stop_project_teardown() -> list[dict]:
     """第 2 段：设备收尾。并行、每卡死线、逐项报进度、允许部分失败。"""
     from api.motus_stream import push_event
 
-    layout = config.main.get('canvas_layout', {})
-    cards = [c for c in (layout.get('cards', []) or [])
-             if c.get('mcpId') and c.get('toolName')]
+    cards = config.main['canvas_stop_pending']['cards']
     await push_event({'type': 'project_stop_begin', 'payload': {
         'cards': [{'tool': c.get('toolName', ''), 'mcp_id': c.get('mcpId', ''),
                    'card_id': c.get('id', '')} for c in cards],
     }})
     results = await _stop_cards(cards, progress=True)
     failed = [r for r in results if not r.get('ok')]
-    config.main['canvas_stop_pending'] = bool(failed)
+    if not failed and len(results) == len(cards):
+        config.main['canvas_stop_pending'] = False
     await push_event({'type': 'project_stop_done', 'payload': {
         'stopped': len(results) - len(failed),
         'total': len(results),
@@ -1373,29 +1401,11 @@ async def api_stop_project():
     钮状态:让它等完收尾,就等于让「已停止」这件已经为真的事,被一台坏掉的设备拖
     着不敢显示 —— 那正是原来点下去什么也不发生的原因。
     """
-    import asyncio as _aio
-
-    global _stop_teardown_task
-
     # **先取消在飞的那次启动，再停卡片。** 顺序是有意的：反过来的话被停掉的卡片
     # 会被那次仍在继续的启动重新拉起来，而操作者看到的是"停了又自己起来了"。
     cancelled = _cancel_start_project()
 
-    if teardown_running():
-        # 已经在收尾了。不开第二轮：停止本身是幂等的,但两轮并行会让界面上的逐项
-        # 进度互相覆盖。agent loop 此时已经是停的,所以照常回 ok。
-        return {'ok': True, 'cancelled_start': cancelled,
-                'teardown_running': True}
-
-    await _do_stop_project_agent()
-
-    async def _teardown():
-        try:
-            await _do_stop_project_teardown()
-        except Exception as error:  # noqa: BLE001
-            print(f'[stop-project] teardown failed: {error}')
-
-    _stop_teardown_task = _aio.ensure_future(_teardown())
+    await _begin_project_stop()
     return {'ok': True, 'cancelled_start': cancelled, 'teardown_running': True}
 
 

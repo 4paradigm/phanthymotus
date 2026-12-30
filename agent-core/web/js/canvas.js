@@ -3454,9 +3454,9 @@ function _displayLibrary(state) {
   if (!state) return;
   _library = state;
   const selector = document.getElementById('canvas-library');
-  const protectedCanvas = state.active === 'showroom' && !!state.generation;
   document.documentElement.dataset.canvasGeneration = state.generation;
-  document.documentElement.dataset.canvasProtected = protectedCanvas ? 'yes' : 'no';
+  document.documentElement.dataset.canvasProtected = state.protected ? 'yes' : 'no';
+  if (!selector) return;
   document.getElementById('canvas-library-name').textContent = state.names[state.active];
   const trigger = selector.querySelector('summary');
   trigger.setAttribute('aria-label', `当前画布：${state.names[state.active]}，切换画布`);
@@ -3465,7 +3465,7 @@ function _displayLibrary(state) {
     button.type = 'button'; button.className = 'canvas-library-item';
     button.setAttribute('aria-current', String(id === state.active));
     const label = document.createElement('span'); label.textContent = name; button.append(label);
-    if (id === 'showroom' && state.generation) {
+    if (state.protected_ids?.includes(id)) {
       const badge = document.createElement('small'); badge.textContent = '原版 · 只读'; button.append(badge);
     }
     button.onclick = () => {
@@ -3496,7 +3496,14 @@ async function _changeCanvas(action, target = '') {
     if (wasEditor && document.documentElement.dataset.canvasProtected !== 'yes' && (queued || _layoutNeedsRetry) && !await _saveLayout()) throw Error('当前画布未保存，未切换');
     const resp = await fetch('/api/canvas/library', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({action, target, name, generation: state.generation, session_id: _sessionId})});
-    if (!resp.ok) throw Error((await resp.json()).detail || '未能切换画布');
+    if (!resp.ok) {
+      const reason = (await resp.json()).detail || '未能切换画布';
+      if (resp.headers.get('X-Canvas-Stop-State') === 'unconfirmed' && confirm(`${reason}。现在重试停止？`)) {
+        await _stopProject();
+        return;
+      }
+      throw Error(reason);
+    }
     reloading = true;
     location.reload();
   } catch (error) { _showToast(error.message); }
