@@ -1833,6 +1833,7 @@ class Event:
 
         # 注册桌面工具（文件操作 / Shell / Python / 搜索 / Web）
         from event.desktop import DesktopTools
+        from channel.adapters.feishu_images import read_feishu_images
         self._desktop_tools = DesktopTools()
 
         # 注册系统工具（finish / memory / task / detailed_info / subagent / desktop）
@@ -1872,6 +1873,7 @@ class Event:
             ('Bash', self._desktop_tools.Bash),
             ('PythonExec', self._desktop_tools.PythonExec),
             ('Read', self._desktop_tools.Read),
+            ('ReadFeishuImages', read_feishu_images),
             ('Write', self._desktop_tools.Write),
             ('Edit', self._desktop_tools.Edit),
             ('Glob', self._desktop_tools.Glob),
@@ -2829,11 +2831,10 @@ class Event:
                 print(f'[decision] subagents: {_sa_summary}')
 
         # 广播触发事件到前端
-        activity_text = trigger_event.get('_activity_text', trigger_event.get('text', ''))
         await push_event({
             'type':    'trigger',
             'mcp_id':  trigger_event.get('source', ''),
-            'payload': {'text': _activity_text(activity_text)},
+            'payload': {'text': _activity_text(trigger_event.get('text', ''))},
         })
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）

@@ -327,7 +327,7 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        缺少 bot.open_id 时保留私聊并返回群聊受限原因，Bot @ Bot 仍阻止启动。
+        缺少 bot.open_id 时保留普通文字和私聊，提示读图受限，Bot @ Bot 仍阻止启动。
         短暂缺失时保留本连接已核实的身份。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
@@ -347,8 +347,8 @@ class FeishuAdapter(ChannelAdapter):
             if not (isinstance(e, FeishuError) and e.code == 99991672 and not needs_identity):
                 ok, error = False, str(e)
         if ok and not self._bot_open_id:
-            error = ('群聊不可用，未能从 /bot/v3/info 获取 bot.open_id，无法核验 @。'
-                     '请检查接口权限及应用发布状态。私聊仍可用。')
+            error = ('群聊读图不可用，未能从 /bot/v3/info 获取 bot.open_id，无法核验 @。'
+                     '请检查接口权限及应用发布状态。普通文字和私聊仍可用。')
         self._probe_ok, self._probe_err = ok, error
         self._probe_ts = time.time()
         return self._probe_ok, self._probe_err
@@ -643,12 +643,11 @@ class FeishuAdapter(ChannelAdapter):
             if is_bot and (not group or not self.config.get('bot_to_bot_enabled')
                            or raw.get('sender_id') == self._bot_open_id):
                 return
-            if group and not self._bot_open_id:
+            if is_bot and not self._bot_open_id:
                 self._missing_bot_id_drops += 1
                 now = time.time()
                 if now - self._missing_bot_id_log_ts >= _BOT_ID_LOG_INTERVAL:
-                    source = 'bot' if is_bot else 'group'
-                    print(f'[feishu] {source} events dropped: own bot open_id unavailable '
+                    print('[feishu] bot events dropped: own bot open_id unavailable '
                           f'(count={self._missing_bot_id_drops})')
                     self._missing_bot_id_drops = 0
                     self._missing_bot_id_log_ts = now
@@ -657,21 +656,20 @@ class FeishuAdapter(ChannelAdapter):
                 {**m, 'is_self': bool(self._bot_open_id) and m.get('open_id') == self._bot_open_id}
                 for m in raw.get('mentions', [])
             ]
-            # 飞书也会用 post 承载纯文字和 @，同样需要核验并等待补图。
+            # group_msg 会额外投递未 @ 的消息，仅保留图片标识供 Agent 按需取图。
+            if group and not is_bot:
+                self._images.receive(raw)
             post = [el for row in message_content(raw).get('content', []) or [] if isinstance(row, list)
                     for el in row if isinstance(el, dict)] if raw['message_type'] == 'post' else []
             group_text = group and not is_bot and (raw['message_type'] == 'text' or (
                 raw['message_type'] == 'post' and not any(el.get('tag') in ('img', 'media') for el in post)))
             mentioned = any(m['is_self'] for m in mentions)
             if group and not mentioned:
-                if not is_bot and not mentions and raw['message_type'] in ('image', 'post'):
-                    self._images.receive(raw)
-                incomplete = any(not m.get('open_id') for m in mentions) or (not mentions and (
+                incomplete = any(not self._bot_open_id or not m.get('open_id') for m in mentions) or (not mentions and (
                     '@_user_' in raw['content'] or any(el.get('tag') == 'at' for el in post)))
                 if not group_text or not incomplete:
                     return
-            # 群文字在核验 @ 后去重，附件仍在下载前去重。
-            if not group_text and self._is_duplicate(raw['message_id']):
+            if self._is_duplicate(raw['message_id']):
                 return
 
             text, attachments = await self._parse_content(raw)
@@ -701,10 +699,11 @@ class FeishuAdapter(ChannelAdapter):
                 chat_type=raw.get('chat_type', ''),
                 mentions=mentions,
                 expect_reply=expect_reply,
+                reply_to_message_id=raw.get('parent_id', ''),
             )
-            if group_text:
-                await self._images.dispatch(raw, msg)
-            elif text or attachments:
+            if text or attachments:
+                if group_text:
+                    self._images.remember(raw, mentioned)
                 await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')

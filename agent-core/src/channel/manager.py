@@ -858,28 +858,15 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
-        # Adapters may defer downloads and context lookup until after admission.
-        message_context = None
+        # Some adapters defer media downloads until the channel and sender have
+        # passed the same admission checks as the message itself.
         if msg.prepare_attachments is not None:
             await msg.prepare_attachments()
-        if msg.prepare_context is not None:
-            adapter = self._adapters.get(msg.channel_id)
-            if adapter is None:
-                return
-
-            def can_access(role: str) -> bool:
-                return (not private_chat and self._adapters.get(msg.channel_id) is adapter
-                        and msg.channel_id in self.active_input_channels
-                        and acl.check_permission(msg.platform, msg.user_id, role)[0])
-
-            message_context = await msg.prepare_context(can_access)
-            if message_context is None or self._adapters.get(msg.channel_id) is not adapter:
-                return
-
-        if (msg.prepare_attachments or msg.prepare_context) and not private_chat and not is_bot:
-            user = acl.get_user(msg.platform, msg.user_id)
-            if user is None or not acl.check_permission(msg.platform, msg.user_id, required_role='viewer')[0]:
-                return
+            if not private_chat and not is_bot:
+                user = acl.get_user(msg.platform, msg.user_id)
+                allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role='viewer')
+                if user is None or not allowed:
+                    return
 
         # 4. Store last conversation context for reply routing (persisted)
         self._set_last_context(
@@ -913,8 +900,8 @@ class ChannelManager:
         }
         if files:
             payload['files'] = files
-        if message_context:
-            payload['message_context'] = message_context
+        if msg.reply_to_message_id:
+            payload['reply_to_message_id'] = msg.reply_to_message_id
         if private_chat:
             payload['chat_only'] = True
         if trusted_bot_id:

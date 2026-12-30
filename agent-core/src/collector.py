@@ -549,8 +549,7 @@ def _chat_history_blocks(batch: list[dict]) -> str:
 
 def _build_trigger(batch: list[dict], urgent: bool) -> dict:
     channel_ids = []
-    payloads = _channel_payloads(batch)
-    for payload in payloads:
+    for payload in _channel_payloads(batch):
         channel_id = payload.get('channel_id')
         if isinstance(channel_id, str) and channel_id and channel_id not in channel_ids:
             channel_ids.append(channel_id)
@@ -576,11 +575,6 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
         '_bot_channel_message_ids': [p['message_id'] for p in bot_payloads
                                      if isinstance(p.get('message_id'), str) and p['message_id']],
     }
-    if any('message_context' in payload for payload in payloads):
-        # 活动流只展示渠道原文，保留同批次的语音等事件。
-        trigger['_activity_text'] = '\n'.join(
-            str(payload.get('text', ''))
-            for ev in batch for payload in (_channel_payloads([ev]) or [ev]))
     if batch[0].get('_chat_only_key'):
         trigger['_chat_only_channel'] = batch[0]['_chat_only_key'][0]
     from channel.manager import manager as channel_manager

@@ -70,9 +70,7 @@ class InboundMessage:
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
     # Optional lazy media load, called by ChannelManager only after admission.
     prepare_attachments: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
-    # 引用其他消息时，在准入后按需取上下文。回调可按角色复查权限，返回 None 取消此次请求。
-    prepare_context: Callable[[Callable[[str], bool]], Awaitable[dict | None]] | None = field(
-        default=None, repr=False, compare=False)
+    reply_to_message_id: str = ''
 
 
 @dataclass
