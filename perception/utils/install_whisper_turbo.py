@@ -5,11 +5,9 @@ file is fetched under the name it has at the source.
 """
 from __future__ import annotations
 
-import fcntl
-import json
 import os
-from pathlib import Path
-import subprocess
+
+from utils.install_cuda_bundle import ensure_cuda_bundle
 
 REVISION = "de38ee8d9f5ae6399194a19a92028448ed26ab78"
 MANIFEST_SHA256 = "330f6882f40a92d091eccccf53b7c1a0f535f8708b9f47343aed68069864f46f"
@@ -40,7 +38,7 @@ API_URL = ("https://modelscope.cn/api/v1/models/"
 OVERRIDES_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
                  "public/whisper-turbo/de38ee8-sticky-20261210")
 OVERRIDES = {
-    "61": {
+    "jp61": {
         "jp61/lib/libwhisper.so.1.8.3": {
             "size": 560264,
             "sha256": "7aee2c1dec5998c3569cf6a3165868b5f5d21e978eb065eb060f605f5a4227ed"},
@@ -48,7 +46,7 @@ OVERRIDES = {
             "size": 224912,
             "sha256": "e066206afe9eab8df0b0978d6a57087ef0f746dea6eb6a12134ce055f78dc504"},
     },
-    "511": {
+    "jp511": {
         "jp511/lib/libwhisper.so.1.8.3": {
             "size": 563256,
             "sha256": "8591cd888b77c7b8a611282144fa464ee18a6a369137eb580f9148903b2ca52e"},
@@ -87,6 +85,31 @@ DOS70_RUNTIME = {
         "sha256": "a3a51940d1328c423da4ed36ac48d4b91a4328ee43951d10f17793e6564960d7"},
 }
 
+# JetPack 7.1 (Thor, L4T R38.x, CUDA 13.0, sm_110): ggml 0.9.5 + libwhisper +
+# whisper_turbo_worker built in deploy/jp71-builder (`build.sh whisper`).
+JP71_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
+            "public/whisper-turbo/jp71-v1.8.3-20261225")
+JP71_RUNTIME = {
+    "jp71/bin/whisper_turbo_worker": {
+        "size": 262856,
+        "sha256": "7cd906d7bb65e176131218932dfa53f5f997c477c07c331cdbe0375d05a055ea"},
+    "jp71/lib/libggml.so.0.9.5": {
+        "size": 77824,
+        "sha256": "4135c21c29aad5674e0bb64a58b7ac9fb686d3ffb31b845fb0bbea2b2b049f22"},
+    "jp71/lib/libggml-base.so.0.9.5": {
+        "size": 656488,
+        "sha256": "608d6da69978ed4e5eb0b1b9be029530dac3b26950fa610acbd788a93f892683"},
+    "jp71/lib/libggml-cpu.so.0.9.5": {
+        "size": 714128,
+        "sha256": "b587700149789f1de92d8035fc3b58e0f8c38586a4af9248f5fc018b3139e45d"},
+    "jp71/lib/libggml-cuda.so.0.9.5": {
+        "size": 53782456,
+        "sha256": "f44364583efa918b0d69ee8cf58a6f732d0f3adef70ae4ed7075438653d5e29e"},
+    "jp71/lib/libwhisper.so.1.8.3": {
+        "size": 629152,
+        "sha256": "aa62c5451fcca627f5c6a0613b5bfcc39f182b3cdc9dedee12aceb440cee7b33"},
+}
+
 
 def _sources():
     # Match other bundles: an operator's verified mirror replaces the first
@@ -94,78 +117,57 @@ def _sources():
     return [os.environ.get("WHISPER_TURBO_MODEL_BASE_URL") or BASE_URL, API_URL]
 
 
-def ensure_release(model_dir, jetpack, on_status=None):
-    """Install one JetPack runtime; serialize shared-cache first use."""
-    if jetpack not in ("511", "61", "dos70"):
-        raise RuntimeError("Whisper Turbo requires JetPack 5.1.1 / 6.1 or DRIVE OS 7; "
-                           "WHISPER_TURBO_JP_VERSION must be 511, 61 or dos70")
-    prefix = "dos70" if jetpack == "dos70" else "jp" + jetpack
-    from utils.model_downloader import ensure_verified_bundle
-    from utils.model_progress import fetch_status
+def _whisper_post_install(root, runtime):
+    # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.
+    lora_link = (root / MODEL_FILE).parent / "lora"
+    if (root / "lora").is_dir() and not (lora_link.is_symlink() and os.readlink(lora_link) == "../lora"):
+        lora_link.unlink(missing_ok=True)
+        lora_link.symlink_to("../lora")
+    # Releases carry canonical libraries; recreate loader aliases locally.
+    for real in sorted((runtime / "lib").glob("*.so.*.*")):
+        library, version = real.name.split(".so.", 1)
+        for alias in (library + ".so", library + ".so." + version.split(".")[0]):
+            link = real.with_name(alias)
+            if link.is_symlink() and os.readlink(link) == real.name:
+                continue
+            link.unlink(missing_ok=True)
+            link.symlink_to(real.name)
 
-    sources = _sources()
-    progress, _ = fetch_status(on_status, "Whisper Turbo")
-    root = Path(model_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    runtime = root / prefix
-    with (root / ".install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        ensure_verified_bundle("whisper-turbo-manifest", str(root), sources,
-                               {"release.json": {"size": MANIFEST_SIZE,
-                                                 "sha256": MANIFEST_SHA256}})
-        manifest = json.loads((root / "release.json").read_text())
-        files = {item["path"]: item for item in manifest["files"]}
-        worker = prefix + "/bin/whisper_turbo_worker"
-        if worker not in files and jetpack != "dos70":
-            raise RuntimeError("Whisper release has no worker for JetPack " + jetpack)
-        wanted = [name for name in files
-                  if name.startswith((prefix + "/", "lora/"))]
-        wanted += [MODEL_FILE,
-                   "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
-        overrides = OVERRIDES.get(jetpack, {})
-        ensure_verified_bundle(
-            "whisper-turbo", str(root), sources,
-            {name: {"size": files[name]["size"], "sha256": files[name]["sha256"]}
-             for name in wanted if name not in overrides},
-            progress_cb=progress)
-        if overrides:
-            ensure_verified_bundle("whisper-turbo-overrides", str(root), OVERRIDES_URL,
-                                   overrides, progress_cb=progress)
-        if jetpack == "dos70":
-            ensure_verified_bundle("whisper-turbo-dos70", str(root), DOS70_URL,
-                                   DOS70_RUNTIME, progress_cb=progress)
-        for program in (runtime / "bin").iterdir():
-            program.chmod(0o755)
-        # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.
-        lora_link = (root / MODEL_FILE).parent / "lora"
-        if (root / "lora").is_dir() and not (lora_link.is_symlink() and os.readlink(lora_link) == "../lora"):
-            lora_link.unlink(missing_ok=True)
-            lora_link.symlink_to("../lora")
-        # Releases carry canonical libraries; recreate loader aliases locally.
-        for real in sorted((runtime / "lib").glob("*.so.*.*")):
-            library, version = real.name.split(".so.", 1)
-            for alias in (library + ".so", library + ".so." + version.split(".")[0]):
-                link = real.with_name(alias)
-                if link.is_symlink() and os.readlink(link) == real.name:
-                    continue
-                link.unlink(missing_ok=True)
-                link.symlink_to(real.name)
-        # JP5 needs a private CUDA 11.8 runtime for lazy module loading. Never
-        # install these packages into the system used by other plugins.
-        packages = manifest.get("cuda_runtime_packages", {}).get(prefix, [])
-        cuda_root = runtime / "cuda-runtime"
-        marker = cuda_root / ".release"
-        if packages and (not marker.is_file() or marker.read_text() != MANIFEST_SHA256):
-            for package in packages:
-                archive = runtime / package["filename"]
-                progress, stage = fetch_status(on_status, "Whisper Turbo CUDA runtime")
-                ensure_verified_bundle(
-                    "whisper-turbo-cuda", str(runtime), package["url"].rsplit("/", 1)[0],
-                    {package["filename"]: {"size": package["size"],
-                                            "sha256": package["sha256"]}}, progress_cb=progress)
-                if stage:
-                    stage("extract")
-                subprocess.run(["dpkg-deb", "-x", str(archive), str(cuda_root)], check=True)
-                archive.unlink()
-            marker.write_text(MANIFEST_SHA256)
-    return runtime / "bin" / "whisper_turbo_worker"
+
+# Runtime families this release (plus OVERRIDES / DOS70_RUNTIME / JP71_RUNTIME) covers.
+RUNTIMES = ("jp511", "jp61", "dos70", "jp71")
+
+
+def ensure_release(model_dir, family=None, on_status=None):
+    """Install the runtime for this host's family; serialize shared-cache first use.
+
+    The family comes from select_bundle_family() — the importable TensorRT and
+    the kernel — like every other per-JetPack bundle; `family` overrides it.
+    """
+    from utils.model_downloader import select_bundle_family
+
+    prefix = select_bundle_family(dict.fromkeys(RUNTIMES), family)
+    if prefix == "dos70":
+        extra_bundles = (("whisper-turbo-dos70", DOS70_URL, DOS70_RUNTIME),)
+    elif prefix == "jp71":
+        extra_bundles = (("whisper-turbo-jp71", JP71_URL, JP71_RUNTIME),)
+    else:
+        extra_bundles = ()
+    return ensure_cuda_bundle(
+        "whisper-turbo",
+        "Whisper Turbo",
+        model_dir,
+        prefix,
+        _sources(),
+        MANIFEST_SIZE,
+        MANIFEST_SHA256,
+        "whisper_turbo_worker",
+        [MODEL_FILE, "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"],
+        extra_prefixes=("lora/",),
+        overrides=OVERRIDES.get(prefix) or None,
+        overrides_url=OVERRIDES_URL,
+        extra_bundles=extra_bundles,
+        require_manifest_worker=(prefix not in ("dos70", "jp71")),
+        post_install=_whisper_post_install,
+        on_status=on_status,
+    )

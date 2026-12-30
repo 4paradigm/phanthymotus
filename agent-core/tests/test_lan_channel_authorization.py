@@ -194,6 +194,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
             _tool_names_collected=[], _spans=[], _trace_id='test',
             cancel_event=None, reconsider_event=None, finish_tool='finish',
             bound_tool_names={tool} if tool.startswith('mcp__') else set(),
+            bound_reply_instances=[],
         )
         module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
         exec(compile(module, llm_module.__file__, 'exec'), namespace)

@@ -44,6 +44,12 @@ services:
       # Not an authentication requirement — the repos are public — a
       # reachability one. Set GIT_TRANSPORT=https where 443 actually works.
       - ${SSH_DIR:-/root/.ssh}:/root/.ssh:ro
+      # The review rules, live from this checkout. They are read when each job
+      # starts (components._read_rules), so a rules-only change takes effect on
+      # the next job after the checkout is fast-forwarded — no rebuild, no
+      # restart, no running job interrupted. The copy baked into the image is
+      # shadowed by this mount.
+      - ../../agents/pr_review/rules:/app/agents/pr_review/rules:ro
 
     env_file:
       - .env

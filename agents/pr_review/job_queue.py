@@ -77,18 +77,25 @@ class JobQueue:
         Without this, a job killed mid-build leaves a comment frozen at
         "Building..." with nothing ever resolving it.
         """
+        # Queued jobs are left queued: they have not started, the store keeps
+        # them, and the next start runs them (`restore`). Cancelling them made
+        # every redeploy drop the whole backlog — 18 PRs at once on 12-16 — and
+        # each author had to retrigger by hand.
         pending = [
             j for j in self._jobs
-            if j.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING)
+            if j.status in (JobStatus.RUNNING, JobStatus.RETRYING,
+                            JobStatus.BUILD_SUCCESS)
         ]
         if not pending:
             return
 
         logger.info(f"Notifying {len(pending)} unfinished job(s) of shutdown")
         for job in pending:
-            was_running = job.status != JobStatus.QUEUED
-            job.status = JobStatus.CANCELLED
-            job.error = "Agent stopped before the job finished"
+            was_running = True
+            # Left in its in-flight status: the next start's reconcile_orphans
+            # puts it back in the queue to run again, so nobody has to
+            # retrigger it by hand.
+            job.error = "Agent stopped before the job finished; it will run again"
             await self._store.save_job(job)
             if job.progress_comment_id is None:
                 continue
@@ -107,6 +114,19 @@ class JobQueue:
                 )
 
     # ── Enqueue / introspection ───────────────────────────────────────────────
+
+    async def restore(self, jobs: list[ReviewJob]) -> int:
+        """Re-queue jobs that were still queued when the agent last stopped.
+
+        Oldest first, so they keep their place ahead of new triggers. No
+        supersede pass: these are distinct requests that already survived one.
+        """
+        for job in sorted(jobs, key=lambda j: j.created_at):
+            self._jobs.append(job)
+            await self._queue.put(job)
+        if jobs:
+            logger.info(f"Restored {len(jobs)} queued job(s) from the last run")
+        return len(jobs)
 
     async def enqueue(self, job: ReviewJob):
         """Add a job, superseding queued jobs for the same PR."""

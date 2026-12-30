@@ -38,7 +38,8 @@ function commitCell(j) {
  * usually the same person, and better than a blank column.
  */
 function byCell(j) {
-  return `<td>${esc(j.pr_author || j.requester || '—')}</td>`;
+  const who = j.pr_author || j.requester || '—';
+  return `<td class="by" title="${esc(who)}">${esc(who)}</td>`;
 }
 
 // ── Overview ─────────────────────────────────────────────────────────────────
@@ -255,11 +256,18 @@ function testLabel(t) {
   return `${t.failed + t.errors} failed`;
 }
 
+// The list shows only suites that ran: "not run" rows (every driver PR has three,
+// for core/perception/actucore) are on the job page. A driver suite is labelled
+// "driver" — the Builds column already names which one; the full name is in the
+// tooltip.
 function _testSummary(results) {
-  if (!results || !results.length) return '<span style="color:var(--text-dim)">—</span>';
-  return results.map((t) =>
-    `<span class="pill ${testPill(t)}">${esc(t.component)}</span>`
-  ).join(' ');
+  const ran = (results || []).filter((t) => t.status !== 'skipped');
+  if (!ran.length) return '<span style="color:var(--text-dim)">—</span>';
+  return ran.map((t) => {
+    const name = String(t.component || '');
+    const label = name.startsWith('driver:') ? 'driver' : name;
+    return `<span class="pill ${testPill(t)}" title="${esc(name)}">${esc(label)}</span>`;
+  }).join(' ');
 }
 
 function _buildSummary(results) {

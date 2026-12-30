@@ -32,9 +32,11 @@ def make_agent(monkeypatch, responses: list[tuple[dict, dict]]) -> ra.ReviewAgen
                         review_max_rounds=10, review_timeout_seconds=600)
     agent._trace = ReviewTrace(None)
     agent._on_round = None
-    agent._ctx = agent._facts = None
+    agent._ctx = None
+    agent._facts = ra.PRFacts(repo='r', pr_number=1, base_ref='main')
     agent._deadline = agent._soft_deadline = 0.0
     agent._finish_rejections = 0
+    agent._prose_nudged = False
     monkeypatch.setattr(ra, "_system_prompt", lambda *a: "system")
     monkeypatch.setattr(ra, "_context_message", lambda *a: "")
     monkeypatch.setattr(ra.ReviewAgent, "_trace_setup", lambda self, prompt: None)
@@ -108,3 +110,33 @@ def test_refused_round_sets_refused(monkeypatch):
     monkeypatch.setattr(ra.ReviewAgent, "_call_with_retry", refuse)
     result = asyncio.run(agent.run())
     assert result.refused and result.stopped_reason == "error"
+
+
+def prose(text: str) -> tuple[dict, dict]:
+    return ({"role": "assistant", "content": text, "_finish_reason": "stop"}, {})
+
+
+def test_prose_review_is_sent_back_once_for_finish_review(monkeypatch):
+    agent = make_agent(monkeypatch, [
+        prose(REVIEW_PROSE),
+        complete({"summary": "s", "issues": "- queue check never fires"}),
+    ])
+    result = asyncio.run(agent.run())
+    assert result.markdown.startswith("### Summary")
+    assert "queue check never fires" in result.markdown
+    assert "finish_review" in agent.sent[1][-1]["content"]
+
+
+def test_prose_twice_is_accepted_as_the_review(monkeypatch):
+    agent = make_agent(monkeypatch, [prose(REVIEW_PROSE), prose(REVIEW_PROSE)])
+    result = asyncio.run(agent.run())
+    assert result.complete and "queue check never fires" in result.markdown
+
+
+def test_second_opinion_pass_gets_the_first_review(monkeypatch):
+    agent = make_agent(monkeypatch, [complete({"summary": "s", "issues": "Nothing to add."})])
+    agent._facts = ra.PRFacts(repo="r", pr_number=1, base_ref="main",
+                              prior_review="### Issues\n- A", prior_model="claude")
+    asyncio.run(agent.run())
+    task = agent.sent[0][-1]["content"]
+    assert "second opinion" in task and "- A" in task and "`claude`" in task

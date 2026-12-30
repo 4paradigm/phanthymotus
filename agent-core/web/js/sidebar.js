@@ -10,6 +10,7 @@ import { isMobile, closeSidebarMobile } from './mobile.js';
 import { makeQrField, isDisplayOnly } from './qr-field.js';
 import { openDeployPanel } from './deploy-panel.js';
 import { parseToolReply, keptSelection, failureReply } from './config-options.js';
+import { instanceDialogNote } from './instance-note.js';
 
 /**
  * 分区图标。
@@ -1371,10 +1372,13 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   // capability is baked in at build time — vop runs a TensorRT engine with a
   // frozen class list, so "confidence and fps" is the complete set of knobs and
   // the dialog read as though the tool had simply lost its configuration.
-  if (description) {
+  // A device-picker dialog gets none: there the note reads as a caption for the
+  // selected device and does not follow it (instance-note.js).
+  const noteText = instanceDialogNote(description, configSchema);
+  if (noteText) {
     const note = document.createElement('p');
     note.className = 'tool-config-desc';
-    note.textContent = description;
+    note.textContent = noteText;
     bodyEl.appendChild(note);
   }
 

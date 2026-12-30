@@ -95,8 +95,9 @@ async def lifespan(app: FastAPI):
     # Durable job history and build logs.
     store = JobStore(config.data_dir)
     store.init()
-    # Nothing resumes across a restart, so close out anything left mid-flight by
-    # an unclean shutdown before the dashboard can show it as still running.
+    # A job that was mid-flight cannot resume, so close it out before the
+    # dashboard can show it as still running. Queued jobs are kept and restored
+    # once the queue starts.
     await store.reconcile_orphans()
     pruned = await store.prune(config.job_history_days)
     if pruned:
@@ -120,6 +121,7 @@ async def lifespan(app: FastAPI):
         store=store,
     )
     await job_queue.start()
+    await job_queue.restore(await store.queued_jobs())
     app.state.job_queue = job_queue
 
     # Polling is the default trigger: outbound-only, so the agent needs no

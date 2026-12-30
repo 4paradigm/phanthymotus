@@ -322,11 +322,11 @@ def require_models_subpath(path: str, root: str = MODELS_ROOT) -> str:
 
 
 def select_bundle_family(bundles: dict, family: str | None = None) -> str:
-    """Pick the bundle key ("jp511"/"jp61") for the runtime TensorRT.
+    """Pick the bundle key ("jp511"/"jp61"/"jp71"/"dos70") for the runtime TensorRT.
 
-    An explicit ``family`` (or alias such as "61"/"511") wins; otherwise the
-    family is derived from the importable TensorRT major version. Never
-    depends on a Docker build argument or image ENV.
+    An explicit ``family`` (or alias such as "61"/"511"/"71") wins; otherwise the
+    family is derived from the importable TensorRT major version and host kernel.
+    Never depends on a Docker build argument or image ENV.
     """
     from utils.tensorrt_runtime import normalize_family, tensorrt_family
 
@@ -782,7 +782,7 @@ _OCR_KEYS = {
     "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
 }
 # DRIVE OS 7 (Thor, the AgiBot A3's ADU) engines: compiled on the ADU with its
-# native TensorRT 10.13.1 (perception/deploy/driveos/tools, from #463) and kept on
+# native TensorRT 10.13.1 (perception/tools/build_engine.py, originally #463) and kept on
 # COS, not ModelScope, like the vision bundles below.
 # (VISION_MODEL_BASE is defined further down; same value, same override.)
 DOS70_VISION_BASE = os.environ.get("VISION_MODEL_BASE_URL", f"{COS_BASE}/vision")
@@ -801,6 +801,26 @@ OCR_MODEL_BUNDLES = {
             "cls.engine": {
                 "size": 1479932,
                 "sha256": "427c82ed409176006d393b8f9412843db3de97dd8fdd5d9c299b1392e50e6d76",
+            },
+            "keys.txt": _OCR_KEYS,
+        },
+    },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
+    # perception/tools/build_engine.py --ocr-profile {det,rec,cls}.
+    "jp71": {
+        "base_url": f"{DOS70_VISION_BASE}/ppocrv6-small/tensorrt-jp71-trt10.13-thor-batch8-cls8",
+        "files": {
+            "det.engine": {
+                "size": 11797268,
+                "sha256": "1f2b5ec55eb48f004d78ef47e87f607f888f6d51f2133f78b523474b124e7e6d",
+            },
+            "rec.engine": {
+                "size": 13888868,
+                "sha256": "24b0b04ee645e4dbf69722054f91d5d51c51fab5cc8c9aa07ea837c8a37559b6",
+            },
+            "cls.engine": {
+                "size": 3427484,
+                "sha256": "b236439a9bed06ef2e3849b6d15151830258c302f846dc6a9aaa715bf513a5ae",
             },
             "keys.txt": _OCR_KEYS,
         },
@@ -1121,7 +1141,7 @@ VITS2_MODEL_ARCHIVES = {
         "sha256": "317c108357788e7e9d2c227348a72268866d169d25c9c9ee49eedc47d69ed191",
     },
     # DRIVE OS 7 (A3 ADU): the v6 fp32 ONNX + the jp61 release's frontend,
-    # compiled on the ADU with deploy/driveos/tools/build_vits2_models.py at
+    # compiled on the ADU with perception/tools/build_vits2_models.py at
     # builder level 3 (verify passed). On the A3: 4.0 s of speech in 91 ms,
     # SenseVoice reads both test sentences back verbatim.
     # r2: the same files, repacked with top-level names like the jp61 archive. The
@@ -1132,6 +1152,13 @@ VITS2_MODEL_ARCHIVES = {
         "archive": "vits2-zh-en-male-16k-v6-tensorrt-dos70-trt10.13-thor-r2.tar.gz",
         "size": 60004103,
         "sha256": "12c25cfe64d9b2cf8d7e8732cecaec4bde213cb4ba57b6996e9b65c8c937d5ef",
+    },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
+    # perception/tools/build_vits2_models.py --family jp71 (opt-level 3, verify passed).
+    "jp71": {
+        "archive": "vits2-zh-en-male-16k-v6-tensorrt-jp71-trt10.13-thor.tar.gz",
+        "size": 60855446,
+        "sha256": "3fae12f10b95930ed5b7cdb71486c624adba68fd09637344e3968ff769fa8e3c",
     },
 }
 
@@ -1168,7 +1195,18 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
 # the xiaoyou one, plus curated polyphone, toponym, AI, new-energy, unit, math
 # symbol and tech-brand fixes - 2283 Chinese readings, 18898 English overrides,
 # 850 entries, 176 units with 132 aliases.
+# That copy is no longer read: the frontend takes KOKORO_TRT_LEXICON, below.
 KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
+_KOKORO_MULTI_ONNX = {
+    "archive": "phanthyvoice-multi-v20-onnx-v17-20261212.tar.gz",
+    "size": 322731489,
+    "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
+}
+_KOKORO_ZH_EN_ONNX = {
+    "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
+    "size": 315577811,
+    "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
+}
 KOKORO_TRT_ARCHIVES = {
     "phanthyvoice-multi": {
         "jp61": {
@@ -1181,15 +1219,13 @@ KOKORO_TRT_ARCHIVES = {
             "size": 330056471,
             "sha256": "eabd58809929d9bc39d9370cc537f0051f77368064658ccb1b876135cd3d76f5",
         },
-        # DRIVE OS 7: the ONNX source release, no plans — TensorRT 10.13.1 cannot
-        # build two of the three stages, so KokoroORT runs it (plugins/kokoro_trt.py).
+        # DRIVE OS 7 & JetPack 7.1 (Thor): the ONNX source release, no plans —
+        # TensorRT 10.13 cannot build two of the three stages, so KokoroORT runs
+        # it on ONNX Runtime CUDA (plugins/kokoro_trt.py).
         # The release as published (lanxijiang/Kokoro-Multi-TRT-JP61 @14f00d4,
         # kokoro-multi-v20-g1-6voice-onnx-lexicon-v17-20261212.tar.gz), re-hosted.
-        "dos70": {
-            "archive": "phanthyvoice-multi-v20-onnx-v17-20261212.tar.gz",
-            "size": 322731489,
-            "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
-        },
+        "dos70": _KOKORO_MULTI_ONNX,
+        "jp71": _KOKORO_MULTI_ONNX,
     },
     "phanthyvoice-zh-en": {
         "jp61": {
@@ -1202,13 +1238,10 @@ KOKORO_TRT_ARCHIVES = {
             "size": 328839039,
             "sha256": "0761d21f6cf49f485be81b5152394edf45ba3a055a586c65c379a34f46685a7c",
         },
-        # As phanthyvoice-multi's dos70 row: lanxijiang/xiaoyou01 @53bea6f,
+        # As phanthyvoice-multi's dos70/jp71 rows: lanxijiang/xiaoyou01 @53bea6f,
         # xiaoyou-exp8k-6voice-onnx-lexicon-v17-20261212.tar.gz, re-hosted.
-        "dos70": {
-            "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
-            "size": 315577811,
-            "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
-        },
+        "dos70": _KOKORO_ZH_EN_ONNX,
+        "jp71": _KOKORO_ZH_EN_ONNX,
     },
 }
 
@@ -1224,6 +1257,42 @@ def ensure_kokoro_trt_model(engine: str, model_dir: str, progress_cb=None,
                             f"{KOKORO_TRT_MODEL_BASE}/{entry['archive']}", entry,
                             progress_cb=progress_cb, stage_cb=stage_cb)
     return target
+
+
+# The pronunciation lexicon the Kokoro frontend reads, pinned on its own rather
+# than taken from the archive above. Two reasons. The lexicon changes weekly and
+# the plans do not: inside the archive every lexicon fix was a ~320 MB re-download
+# per robot and six re-uploads, and the six archives had drifted (jp61/jp511 still
+# carry v13, dos70 v17). And the lexicon and plugins/kokoro_trt_frontend.py have
+# to move together — v18's 4,213 terms scan at 67 ms a pass under the previous
+# frontend's regex and 0.3 ms under its trie, and v18's `jieba_phrases` are read
+# by nothing older — so the pin belongs in the same commit as the frontend.
+#
+# One file shared by every engine and platform line: it is text-side only, and
+# lanxijiang publishes one lexicon for both phanthyvoice-multi and -zh-en. It
+# lands in `<model_dir>/lexicon/`, beside the archive's `<family>/` directory and
+# never inside it, so the archive's staging replace cannot take it along.
+#
+# The file name carries the version, on COS and on disk alike, so a bump is a new
+# file beside the old one rather than an in-place replace under a running reader.
+#
+# lanxijiang/Kokoro-Multi-TRT-JP61 v18_20261215/frontend_lexicon.json, re-hosted;
+# verified by downloading the uploaded object back and hashing that copy.
+KOKORO_TRT_LEXICON = {
+    "frontend_lexicon-v18-20261215.json": {
+        "size": 1547768,
+        "sha256": "b155f99a1da8e5ec53d4dc8a3c773f652d8becb88c7310645533485b74cf716e",
+    },
+}
+
+
+def ensure_kokoro_trt_lexicon(model_dir: str, progress_cb=None) -> str:
+    """Ensure the pinned Kokoro frontend lexicon; return the file's path."""
+    target = os.path.join(require_models_subpath(model_dir), "lexicon")
+    paths = ensure_verified_bundle("kokoro-trt/lexicon", target, KOKORO_TRT_MODEL_BASE,
+                                   KOKORO_TRT_LEXICON, progress_cb=progress_cb)
+    (path,) = paths.values()
+    return path
 
 
 # The Thai TTS voice: an ONNX export of VIZINTZOR/MMS-TTS-THAI-MALE-NARRATOR,
@@ -1422,6 +1491,19 @@ VOP_MODEL_BUNDLES = {
                 },
             },
         },
+        "jp71": {
+            "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-jp71-trt10.13-thor-640",
+            "files": {
+                "yoloe-26s-seg.engine": {
+                    "size": 24049191,
+                    "sha256": "851a690237d2b8e369e5900c73e09918bb47e33815671741e8b570554465e2f9",
+                },
+                "vocab.json": {
+                    "size": 2262,
+                    "sha256": "47818587d81fe804bd2cfe0d5b4a164f49f9fcf16fd220243e0b742ddde39168",
+                },
+            },
+        },
         "jp61": {
             "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-jp61-trt10.4-orin-640",
             "files": {
@@ -1468,7 +1550,7 @@ VOP_MODEL_BUNDLES = {
         },
         # DRIVE OS 7 (A3 ADU): onnx/ovdeim-m-768-vop220-fp16safe-opset16.onnx from
         # the ModelScope repo above (master; sha256 13e294b9…), built on the ADU
-        # with TensorRT 10.13 (deploy/driveos/tools/build_engine.py, no metadata
+        # with TensorRT 10.13 (perception/tools/build_engine.py, no metadata
         # header — the jp61 plan has none either). On COS, not ModelScope.
         "dos70": {
             "base_url": f"{VISION_MODEL_BASE}/ovdeim-m-768/tensorrt-dos70-trt10.13-thor-768",
@@ -1476,6 +1558,16 @@ VOP_MODEL_BUNDLES = {
                 "ovdeim-m-768-vop220.engine": {
                     "size": 43067060,
                     "sha256": "0724d979a2006a6e8f55f0ff819cb93731f1235527f6adb3f6d23141988526cd",
+                },
+                "vocab.json": _VOP_OVDEIM_VOCAB,
+            },
+        },
+        "jp71": {
+            "base_url": f"{VISION_MODEL_BASE}/ovdeim-m-768/tensorrt-jp71-trt10.13-thor-768",
+            "files": {
+                "ovdeim-m-768-vop220.engine": {
+                    "size": 43454084,
+                    "sha256": "23f24b2acb5929d8d50d6266a6e581488288bb948e17793c0d1efef26226a254",
                 },
                 "vocab.json": _VOP_OVDEIM_VOCAB,
             },
@@ -1490,6 +1582,15 @@ DEPTH_MODEL_BUNDLES = {
             "yolo26n-depth.engine": {
                 "size": 12252476,
                 "sha256": "2f6d12baea28d9470e1725b01774b9683e7946c64903950f9fc64e9096492b0d",
+            },
+        },
+    },
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/yolo26n-depth/tensorrt-jp71-trt10.13-thor-640",
+        "files": {
+            "yolo26n-depth.engine": {
+                "size": 12749396,
+                "sha256": "578a5c073c156bac6e3814afbe5d5b6328a9c068d4b947c76e193a42a21c60d6",
             },
         },
     },
@@ -1521,6 +1622,15 @@ POSE_MODEL_BUNDLES = {
             "yolo26s-pose.engine": {
                 "size": 23481732,
                 "sha256": "e86c79ff034ce0bc55f08d0766a20313419d3ce75e88a3b696095f2460a9091a",
+            },
+        },
+    },
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/yolo26s-pose/tensorrt-jp71-trt10.13-thor-640",
+        "files": {
+            "yolo26s-pose.engine": {
+                "size": 24000068,
+                "sha256": "48782b27363c5f3c5e876fa1893f045c2cda51ce73c4ad66055a4ee746424155",
             },
         },
     },
@@ -1605,7 +1715,7 @@ HAND_MODEL_BUNDLES = {
         },
     },
     # DRIVE OS 7 (A3 ADU): the same HAND_ONNX, built on the ADU with its native
-    # TensorRT 10.13 (deploy/driveos/tools/build_engine.py). The ONNX has a
+    # TensorRT 10.13 (perception/tools/build_engine.py). The ONNX has a
     # dynamic batch; the profile is fixed at 1 because HandChannel infers one
     # crop at a time.
     "dos70": {
@@ -1614,6 +1724,16 @@ HAND_MODEL_BUNDLES = {
             "rtmpose-m-hand5.engine": {
                 "size": 29355364,
                 "sha256": "564b09b6bfffda41ffa6023efb5c3213f3e1cac3fb985cd3cc0be073ff189cc3",
+            },
+        },
+    },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): dynamic batch 1..4 profile.
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/rtmpose-m-hand5/tensorrt-jp71-trt10.13-thor-256",
+        "files": {
+            "rtmpose-m-hand5.engine": {
+                "size": 29411876,
+                "sha256": "f6df75995702912ca32207398be8c5db45f801c332adce5c676690ee6e8836d2",
             },
         },
     },
@@ -1718,6 +1838,17 @@ ACTION_MODEL_BUNDLES = {
             },
         },
     },
+    # JetPack 7.1 (Thor, CUDA 13.0, TensorRT 10.13.3): compiled on Thor with
+    # builder_optimization_level 3 from the same pinned ACTION_CHECKPOINT ONNX.
+    "jp71": {
+        "base_url": f"{VISION_MODEL_BASE}/stgcnpp-ntu60-2d/tensorrt-jp71-trt10.13-thor-t100",
+        "files": {
+            "stgcnpp-ntu60-2d.engine": {
+                "size": 5673140,
+                "sha256": "94a5e8b26daa35eab5f7b2d94d31ecd115ff414abaa53dba59586f77efdaeffc",
+            },
+        },
+    },
 }
 
 
@@ -1795,14 +1926,25 @@ DEPTHART_MODEL_BUNDLES = {
                 "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
             }
         }
+    },
+    # JetPack 7.1 (Thor): same verified platform-independent ONNX graph via
+    # DepthARTOnnxSession on ONNX Runtime CUDA.
+    "jp71": {
+        "base_url": f"{COS_BASE}/vision/depthart-metric-s/onnx-fp32-480x864-v1",
+        "files": {
+            "depthart.onnx": {
+                "size": 32772178,
+                "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
+            }
+        }
     }
 }
 
 
 def ensure_depthart_model(model_dir: str = "/models/depthart", family: str | None = None,
                           progress_cb=None) -> dict[str, str]:
-    """Download the dynamic-K engine and paired plugin for the runtime TensorRT
-    (the JetPack lines), or the ONNX (dos70) — see DEPTHART_MODEL_BUNDLES."""
+    """Download the dynamic-K engine and paired plugin for Orin JetPack lines,
+    or the ONNX for Thor lines (dos70 / jp71) — see DEPTHART_MODEL_BUNDLES."""
     key = select_bundle_family(DEPTHART_MODEL_BUNDLES, family)
     return _ensure_vision_bundle("depthart", DEPTHART_MODEL_BUNDLES,
                                  os.path.join(model_dir, key), key, progress_cb)

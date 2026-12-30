@@ -158,11 +158,13 @@ jetpack_vars() {
     case "$1" in
         5.11) JP_ARG=511; ACC_ARCH="jetson-jp5" ;;
         6.1)  JP_ARG=61;  ACC_ARCH="jetson-jp6" ;;
-        # 7.1 和 7.2 的 ACC_ARCH 相同（resource-center 只按大版本过滤），但两条线的
-        # 驱动 CUDA 不同（R38.4 是 13.0，R39.2 是 13.2），镜像里的 CUDA 不能高于驱动 ——
-        # 7.2 的镜像装到 7.1 的机器上会在 vLLM 初始化时报 PTX 不支持。agent-core 从
-        # 内核版本也分不出这两条线（都是 6.8），所以市场过滤目前拦不住，镜像 tag 后缀
-        # -jetson-jp7.1 / -jetson-jp7.2 是唯一的区分。
+        # 7.1 和 7.2 登记的 ACC_ARCH 相同：resource-center 只存大版本（注册时也会把
+        # jetson-jp7.1 折叠成 jetson-jp7）。但两条线的驱动 CUDA 不同（R38 是 13.0，
+        # R39 是 13.2），Jetson 的 CUDA 没有前向兼容 —— 7.2 的镜像装到 7.1 上跑不起来。
+        # 小版本靠镜像 tag 后缀 -jetson-jp7.1 / -jetson-jp7.2 区分：agent-core 的
+        # hostarch.py 按驱动大版本上报 jetson-jp7.1 / jetson-jp7.2，resource-center 的
+        # minorMatches / keepBestMinorLine 拿它和 tag 后缀比（只给 <= 主机小版本、
+        # 其中最高的那一条线）。所以这里不用、也不该写小版本。
         7.1)  JP_ARG=71;  ACC_ARCH="jetson-jp7" ;;
         7.2)  JP_ARG=72;  ACC_ARCH="jetson-jp7" ;;
         *)

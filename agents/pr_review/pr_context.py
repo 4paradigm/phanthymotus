@@ -52,10 +52,45 @@ class PRContext:
     description_missing: bool = False
     comments_total: int = 0
     comments_dropped: int = 0
+    # Status of the deploy-approval lifecycle, from the deploy service's own
+    # comment: whether the change ever reached a machine. "" when absent.
+    deploy_status: str = ""
 
     @property
     def has_anything(self) -> bool:
         return bool(self.title or self.description or self.comments)
+
+
+DEPLOY_MARKER = "deploy-approval-lifecycle"
+_STATUS_RE = re.compile(r"\*\*Status:\*\*\s*`([^`]+)`")
+_STEP_RE = re.compile(r"^- \[([ xX])\] (\d+\.[^\n←]*)", re.M)
+_PROGRESS_RE = re.compile(r"### 部署进度\s*\n(.*?)(?:\n<!--|\n### |\Z)", re.S)
+
+
+def deploy_status(raw_comments: list[dict] | None,
+                  authors: tuple[str, ...]) -> str:
+    """The deploy-approval lifecycle as a few lines, or "".
+
+    Only from the deploy service's own account: anyone can paste the marker
+    into a comment, and this is what tells the reviewer whether a motion card
+    ever ran on a robot. The newest such comment wins (the service edits it).
+    """
+    found = ""
+    for c in raw_comments or []:
+        login = ((c.get("user") or {}).get("login") or "").lower()
+        body = c.get("body") or ""
+        if DEPLOY_MARKER in body and login in authors:
+            found = body
+    if not found:
+        return ""
+    status = _STATUS_RE.search(found)
+    lines = [f"status: {status.group(1) if status else 'unknown'}"]
+    for done, step in _STEP_RE.findall(found):
+        lines.append(f"[{'x' if done.strip() else ' '}] {step.strip()}")
+    progress = _PROGRESS_RE.search(found)
+    if progress:
+        lines.append("progress: " + re.sub(r"\s+", " ", progress.group(1)).strip()[:300])
+    return "\n".join(lines)
 
 
 def build_pr_context(
@@ -64,6 +99,7 @@ def build_pr_context(
     raw_comments: list[dict] | None = None,
     max_chars: int = 4000,
     max_comments: int = 20,
+    deploy_authors: tuple[str, ...] = (),
 ) -> PRContext:
     """Filter and bound the PR's description and conversation.
 
@@ -74,6 +110,7 @@ def build_pr_context(
         title=(title or "").strip(),
         description=description,
         description_missing=is_effectively_empty(description),
+        deploy_status=deploy_status(raw_comments, deploy_authors),
     )
 
     usable = [c for c in (raw_comments or []) if _is_useful_comment(c)]

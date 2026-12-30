@@ -256,13 +256,10 @@ class LanAdapter(ChannelAdapter):
             lan_message_id=wire_id,
             lan_reply_channel_id=payload.get('reply_channel_id', ''),
         )
-        try:
-            accepted = await self._on_message(msg)
-        except BaseException:
-            # The callback may already have published to the event bus before
-            # failing. Keep the dedupe marker: retrying physical work is worse
-            # than asking the sender to resolve an uncertain delivery manually.
-            raise
+        # If the callback fails after publishing to the event bus, keep the
+        # dedupe marker: retrying physical work is worse than asking the sender
+        # to resolve an uncertain delivery manually.
+        accepted = await self._on_message(msg)
         if accepted is False:
             self._seen.pop(key, None)
             return False, 'channel input is inactive or peer permission was revoked'

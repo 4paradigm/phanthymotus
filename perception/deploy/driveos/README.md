@@ -8,7 +8,7 @@ or engines run on the other. It is its own platform line end to end:
 | | JetPack lines | DRIVE OS line |
 |---|---|---|
 | base image | `jetson-base:jp*-torch` | `driveos-base:dos70-jazzy-r2` (`deploy/prepare_driveos_base.sh`; r2 adds cuDNN/cuFFT) |
-| Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.driveos` |
+| Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.jazzy` (`LINE=driveos`) |
 | build | `build_perception.sh --jp-version 6.1` | `build_perception.sh --driveos-version 7.0` |
 | image tag | `release.<date>.<sha>-jetson-jp6.1` | `release.<date>.<sha>-driveos7.0` |
 | `acc_arch` (resource-center) | `jetson-jp6` | `driveos-7` |
@@ -47,16 +47,16 @@ that is not on the internet.
 ## Compiling engines — the `dos70` bundles
 
 Engines are compiled on a DRIVE OS 7 host with its native TensorRT 10.13 and
-uploaded to COS; the image never compiles anything. The tools are in `tools/`
-(from phanthymotus #463, which verified each of them on the A3 ADU):
+uploaded to COS; the image never compiles anything. The shared tools live in
+`perception/tools/` (originally verified on the A3 ADU in phanthymotus #463):
 
 | Bundle | ONNX | Command |
 |---|---|---|
-| VOP | `export_onnx.py <perception> yoloe-26s-seg.pt` → ONNX + `vocab.json` | `build_engine.py in.onnx vocab.json yoloe-26s-seg.engine` |
-| depth | Ultralytics 8.4.230 `yolo26n-depth.pt`, 640×640, batch 1, opset 17 | `build_engine.py in.onnx yolo26n-depth.engine` |
-| pose | same, `yolo26s-pose.pt` | `build_engine.py in.onnx yolo26s-pose.engine` |
-| OCR | `PP-OCRv6_{det,rec}_small.onnx` and `ch_ppocr_mobile_v2.0_cls_mobile.onnx` from the rapidocr 3.9.1 wheel; run `prepare_ocr_classifier.py legacy.onnx cls.onnx` on the classifier first (its anonymous `?` axes make TensorRT treat them as equal) | `build_engine.py in.onnx {det,rec,cls}.engine --ocr-profile {det,rec,cls}` |
-| VITS2 | the shared VITS2 v6 ONNX release + the jp61 frontend archive | `build_vits2_models.py build ONNX FRONTEND OUT` then `verify OUT` |
+| VOP | `perception/tools/export_onnx.py yoloe-26s-seg.pt` → ONNX + `vocab.json` | `perception/tools/build_engine.py in.onnx vocab.json yoloe-26s-seg.engine` |
+| depth | Ultralytics 8.4.230 `yolo26n-depth.pt`, 640×640, batch 1, opset 17 | `perception/tools/build_engine.py in.onnx yolo26n-depth.engine` |
+| pose | same, `yolo26s-pose.pt` | `perception/tools/build_engine.py in.onnx yolo26s-pose.engine` |
+| OCR | `PP-OCRv6_{det,rec}_small.onnx` and `ch_ppocr_mobile_v2.0_cls_mobile.onnx` from the rapidocr 3.9.1 wheel; run `perception/tools/prepare_ocr_classifier.py legacy.onnx cls.onnx` on the classifier first (its anonymous `?` axes make TensorRT treat them as equal) | `perception/tools/build_engine.py in.onnx {det,rec,cls}.engine --ocr-profile {det,rec,cls}` |
+| VITS2 | the shared VITS2 v6 ONNX release + the jp61 frontend archive | `perception/tools/build_vits2_models.py build --family dos70 ONNX FRONTEND OUT` then `verify OUT` |
 
 Building needs `libnvinfer_builder_resource.so.10.13.1`, which the image does not
 carry (it only deserializes). Run the tools in the perception container on the
@@ -66,7 +66,7 @@ ADU with it bind-mounted:
 docker run --rm --runtime nvidia --cap-add SYS_NICE \
   -v /usr/lib/aarch64-linux-gnu/libnvinfer_builder_resource.so.10.13.1:/usr/lib/aarch64-linux-gnu/libnvinfer_builder_resource.so.10.13.1:ro \
   -v "$PWD:/work/build" <perception-driveos-image> \
-  python3 /work/build/tools/build_engine.py ...
+  python3 /work/build/perception/tools/build_engine.py ...
 ```
 
 Then upload each bundle under the same COS layout as the JetPack ones

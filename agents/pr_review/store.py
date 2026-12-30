@@ -23,9 +23,10 @@ import logging
 import shutil
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import BuildResult, ReviewJob, TestResult
+from .models import BuildResult, BuildTarget, ReviewJob, TestResult
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +128,10 @@ class JobStore:
              "ALTER TABLE build_results ADD COLUMN duration_seconds REAL"),
             ("timeout_kind",
              "ALTER TABLE build_results ADD COLUMN timeout_kind TEXT"),
+            ("source_tree",
+             "ALTER TABLE build_results ADD COLUMN source_tree TEXT"),
+            ("reused_from",
+             "ALTER TABLE build_results ADD COLUMN reused_from TEXT"),
         ):
             if column not in br_existing:
                 conn.execute(ddl)
@@ -293,8 +298,8 @@ class JobStore:
                   job_id, idx, target, driver_path,
                   success, image_tag, log_path,
                   container_name, created_at, variant,
-                  duration_seconds, timeout_kind
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                  duration_seconds, timeout_kind, source_tree, reused_from
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     job_id,
@@ -311,11 +316,52 @@ class JobStore:
                     result.variant,
                     result.duration_seconds,
                     result.timeout_kind,
+                    result.source_tree,
+                    result.reused_from,
                 ),
             )
             conn.commit()
         finally:
             conn.close()
+
+    async def reusable_builds(
+        self, repo: str, pr_number: int, source_tree: str
+    ) -> list[BuildResult]:
+        """Successful builds of this PR from exactly this source tree, newest first."""
+        if not source_tree:
+            return []
+        return await asyncio.to_thread(
+            self._reusable_builds_sync, repo, pr_number, source_tree)
+
+    def _reusable_builds_sync(self, repo, pr_number, source_tree):
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """SELECT b.*, b.job_id AS built_by FROM build_results b
+                   JOIN jobs j ON j.id = b.job_id
+                   WHERE j.repo = ? AND j.pr_number = ? AND b.source_tree = ?
+                     AND b.success = 1 AND b.image_tag != ''
+                   ORDER BY b.created_at DESC""",
+                (repo, pr_number, source_tree),
+            ).fetchall()
+        finally:
+            conn.close()
+        out = []
+        for r in rows:
+            try:
+                out.append(BuildResult(
+                    target=BuildTarget(r["target"]), driver_path=r["driver_path"],
+                    success=True, image_tag=r["image_tag"], log_tail="",
+                    log_path=r["log_path"] or "",
+                    container_name=_col(r, "container_name", "") or "",
+                    variant=_col(r, "variant", "") or "",
+                    source_tree=source_tree,
+                    reused_from=_col(r, "reused_from", "") or r["built_by"],
+                ))
+            except ValueError:
+                continue
+        return out
 
     async def save_test_result(self, job_id: str, idx: int, result: TestResult):
         try:
@@ -707,15 +753,19 @@ class JobStore:
     def _reconcile_orphans_sync(self) -> int:
         conn = self._connect()
         try:
+            # Everything that had not finished goes back to the queue and runs
+            # again from the start. "build_success" is in-flight too: it is the
+            # status for the whole test-and-review stage, and leaving it out
+            # stranded #873 and #815 at "generating review" on 12-17.
             cursor = conn.execute(
                 """UPDATE jobs
-                   SET status = ?, error = ?, finished_at = ?
+                   SET status = ?, stage = ?, stage_detail = ?, error = ?,
+                       attempt = 0, started_at = NULL, finished_at = NULL
                    WHERE status IN (?, ?, ?)""",
                 (
-                    "cancelled",
-                    "Interrupted by an unclean agent shutdown",
-                    time.time(),
-                    "queued", "running", "retrying",
+                    "queued", "queued", "",
+                    "Interrupted by an agent restart; queued to run again",
+                    "running", "retrying", "build_success",
                 ),
             )
             conn.commit()
@@ -725,6 +775,48 @@ class JobStore:
         if n:
             logger.warning(f"Reconciled {n} orphaned job(s) from a previous run")
         return n
+
+    async def queued_jobs(self) -> list[ReviewJob]:
+        """Jobs left queued by the previous run, as jobs that can run again."""
+        return await asyncio.to_thread(self._queued_jobs_sync)
+
+    def _queued_jobs_sync(self) -> list[ReviewJob]:
+        conn = self._connect()
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = ? ORDER BY created_at",
+                ("queued",),
+            ).fetchall()
+        finally:
+            conn.close()
+        jobs = []
+        for r in rows:
+            try:
+                jobs.append(ReviewJob(
+                    id=r["id"],
+                    repo_full_name=r["repo"],
+                    pr_number=r["pr_number"],
+                    pr_head_sha=r["head_sha"],
+                    pr_head_ref=r["head_ref"] or "",
+                    pr_base_ref=r["base_ref"] or "main",
+                    comment_id=0,
+                    requester=r["requester"] or "",
+                    source=r["source"] or "poll",
+                    pr_author=_col(r, "pr_author", "") or "",
+                    pr_title=_col(r, "pr_title", "") or "",
+                    pr_body=_col(r, "pr_body", "") or "",
+                    skip_build=bool(r["skip_build"]),
+                    build_only=bool(r["build_only"]),
+                    skip_tests=bool(_col(r, "skip_tests", 0)),
+                    force_targets=_load_json(r["force_targets"], []),
+                    perception_variants=_load_json(
+                        _col(r, "perception_variants", ""), []),
+                    created_at=datetime.fromtimestamp(r["created_at"], timezone.utc),
+                ))
+            except Exception as e:
+                logger.warning(f"Cannot restore queued job {r['id']}: {e}")
+        return jobs
 
     async def prune(self, days: int) -> int:
         return await asyncio.to_thread(self._prune_sync, days)

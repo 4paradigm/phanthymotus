@@ -150,6 +150,10 @@ html, body {
 .card-meta { margin-left: auto; font-size: 11px; color: var(--text-dim); font-family: var(--font-mono); }
 .card-body { padding: 14px 16px; }
 .card-body.no-pad { padding: 0; }
+/* A table wider than the card scrolls instead of being cut off: .card clips its
+   overflow for the rounded corners, which hid the right-hand columns in Safari
+   once driver test suites made the Tests column wide. */
+.card-body { overflow-x: auto; }
 
 /* ── Stat tiles ───────────────────────────────────────────────────────────── */
 .stat-grid {
@@ -204,6 +208,10 @@ html, body {
 .tbl tbody tr.clickable { cursor: pointer; transition: background .12s; }
 .tbl tbody tr.clickable:hover { background: var(--bg-hover); }
 .tbl .mono { font-family: var(--font-mono); }
+/* Ten columns in a 1180px card: tighter side padding, and a long login
+   truncates instead of widening the table past the card. */
+.tbl th, .tbl td { padding-left: 10px; padding-right: 10px; }
+.tbl td.by { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tbl .num { text-align: right; font-family: var(--font-mono); }
 
 /* ── Status pills ─────────────────────────────────────────────────────────── */

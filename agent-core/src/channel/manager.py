@@ -138,6 +138,7 @@ def add_channel_config(channel_id: str, platform: str, cfg: dict,
     # 检查 ID 唯一
     if any(c['id'] == channel_id for c in configs):
         raise ValueError(f'Channel ID already exists: {channel_id}')
+    cfg = _normalize_config(platform, channel_id, cfg)
     entry = {
         'id': channel_id,
         'platform': platform,
@@ -151,7 +152,7 @@ def add_channel_config(channel_id: str, platform: str, cfg: dict,
     }
     configs.append(entry)
     _save_channel_configs(configs)
-    return entry
+    return _public_channel(entry)
 
 
 def update_channel_config(channel_id: str, **updates) -> dict | None:
@@ -159,6 +160,11 @@ def update_channel_config(channel_id: str, **updates) -> dict | None:
     for ch in configs:
         if ch['id'] == channel_id:
             target_platform = updates.get('platform', ch['platform'])
+            # Never reinterpret saved credentials through a different adapter's public_config.
+            if target_platform != ch['platform'] and 'config' not in updates:
+                raise ValueError('Changing platform requires a new config')
+            if 'config' in updates:
+                updates['config'] = _normalize_config(target_platform, channel_id, updates['config'])
             if not uses_trusted_bots(target_platform):
                 updates['trusted_bots'] = []
             elif 'trusted_bots' in updates:
@@ -171,7 +177,7 @@ def update_channel_config(channel_id: str, **updates) -> dict | None:
                     ch[k] = v
             ch['updated_at'] = time.time()
             _save_channel_configs(configs)
-            return ch
+            return _public_channel(ch)
     return None
 
 
@@ -186,12 +192,26 @@ def delete_channel_config(channel_id: str) -> bool:
 
 # ── Adapter Registry ─────────────────────────────────────────────────────────
 
-_ADAPTER_CLASSES: dict[str, type] = {}
+_ADAPTER_CLASSES: dict[str, type[ChannelAdapter]] = {}
 
 
-def register_adapter(platform: str, cls: type):
+def register_adapter(platform: str, cls: type[ChannelAdapter]):
     """注册平台适配器类。"""
     _ADAPTER_CLASSES[platform] = cls
+
+
+def _normalize_config(platform: str, channel_id: str, cfg: dict) -> dict:
+    cls = _ADAPTER_CLASSES.get(platform)
+    # Keep stored configs editable when an optional SDK failed to import. The
+    # public view still uses an empty redacted config for an unavailable adapter.
+    return cls.normalize_config(channel_id, cfg) if cls else cfg
+
+
+def _public_channel(entry: dict) -> dict:
+    cls = _ADAPTER_CLASSES.get(entry['platform'])
+    # A missing SDK must never cause stored credentials to be returned verbatim.
+    public = cls.public_config(entry['config']) if cls else {}
+    return {**entry, 'config': public}
 
 
 # 适配器 import 失败时（缺 SDK）的能力兜底。
@@ -239,6 +259,9 @@ class ChannelManager:
         self._mention_rate: dict[tuple, list[float]] = {}
         self._lan_message_rate: dict[tuple, list[float]] = {}
 
+    def get_adapter(self, channel_id: str) -> ChannelAdapter | None:
+        return self._adapters.get(channel_id)
+
     def _trusted_bot_id(self, msg: InboundMessage) -> str:
         """Return the configured alias for an exact Feishu bot/group principal."""
         ch_cfg = get_channel_config(msg.channel_id) or {}
@@ -269,21 +292,7 @@ class ChannelManager:
         """Look up the stored reply context for a triggering message."""
         if not channel_id or not source_message_id:
             return None
-        all_messages = config.main.get('channel_message_contexts', {})
-        if not isinstance(all_messages, dict):
-            all_messages = {}
-        channel_messages = all_messages.get(channel_id, {})
-        if not isinstance(channel_messages, dict):
-            channel_messages = {}
-        ctx = channel_messages.get(source_message_id)
-        if not _valid_reply_context(ctx) or ctx.get('message_id') != source_message_id:
-            ctx = None
-        if not ctx:
-            # 兼容升级前只保存的最后一条上下文。
-            last_ctx = self._get_last_context().get(channel_id)
-            if last_ctx and last_ctx.get('message_id') == source_message_id:
-                ctx = last_ctx
-        return ctx
+        return self._reply_contexts_for_message(source_message_id, channel_id).get(channel_id)
 
     @staticmethod
     def lan_reply_policy_error(ctx: dict | None, *, expect_reply: bool = False,
@@ -428,6 +437,75 @@ class ChannelManager:
                 )[-_REPLY_CONTEXT_LIMIT:])
             all_messages[channel_id] = channel_messages
             config.main['channel_message_contexts'] = all_messages
+
+    def _reply_contexts_for_message(self, message_id: str,
+                                    channel_id: str | None = None) -> dict[str, dict]:
+        contexts = config.main.get('channel_message_contexts', {})
+        if not isinstance(contexts, dict):
+            contexts = {}
+        last_contexts = self._get_last_context()
+        channels = (channel_id,) if channel_id is not None else contexts.keys() | last_contexts.keys()
+        found = {}
+        for candidate in channels:
+            messages = contexts.get(candidate, {})
+            ctx = messages.get(message_id) if isinstance(messages, dict) else None
+            if not _valid_reply_context(ctx) or ctx['message_id'] != message_id:
+                # Older installations may only have the most recent reply context.
+                ctx = last_contexts.get(candidate)
+            if ctx and ctx['message_id'] == message_id:
+                found[candidate] = ctx
+        return found
+
+    def resolve_reply_instance(self, instance_ids: list[str], source_message_id: str = '',
+                               *, trusted_bot_id: str = '', peer: str = '') -> tuple[str, str]:
+        """Resolve a unique destination among wired reply cards, never by wire order."""
+        if peer and (source_message_id or trusted_bot_id):
+            return '', 'Error: LAN peer requests cannot combine reply/Feishu targets or files.'
+        if source_message_id and trusted_bot_id:
+            return '', 'Error: provide source_message_id or trusted_bot_id, not both; no message was sent.'
+
+        cards = {}
+        for instance_id in instance_ids:
+            target, error = self.resolve_target_channel(instance_id, allow_fallback=False)
+            if not error:
+                cards.setdefault(target, instance_id)
+
+        if peer:
+            lan_owners = [ch['id'] for ch in _get_channel_configs()
+                          if ch['id'] in cards and ch.get('platform') == 'lan']
+            if not lan_owners:
+                return '', 'Error: no LAN channel_reply card is connected to decision_core; no message was sent.'
+            if len(lan_owners) > 1:
+                return '', 'Error: multiple LAN channel_reply cards are connected; no message was sent.'
+            return cards[lan_owners[0]], ''
+
+        if trusted_bot_id:
+            # Trusted IDs are local to a channel. Two cards for the same channel
+            # are equivalent, but the same ID on two wired channels is ambiguous.
+            owners = [ch['id'] for ch in _get_channel_configs()
+                      if ch['id'] in cards and uses_trusted_bots(ch['platform'])
+                      and any(bot.get('id') == trusted_bot_id for bot in ch.get('trusted_bots', []))]
+            if not owners:
+                return '', 'Error: unknown trusted_bot_id on connected cards; no message was sent.'
+            if len(owners) > 1:
+                return '', 'Error: trusted_bot_id matches multiple channels; no message was sent.'
+            return cards[owners[0]], ''
+
+        # Check across all channels: message IDs can coincide across platforms.
+        if not isinstance(source_message_id, str) or not source_message_id:
+            return '', 'Error: missing source_message_id or trusted_bot_id; no message was sent.'
+        matches = self._reply_contexts_for_message(source_message_id)
+        if not matches:
+            return '', 'Error: unknown or expired source_message_id; no message was sent.'
+        if len(matches) > 1:
+            return '', 'Error: source_message_id matches multiple channels; no message was sent.'
+        source_channel = next(iter(matches))
+        if source_channel in cards:
+            return cards[source_channel], ''
+        return '', (
+            f'Error: no channel_reply card for channel "{source_channel}" is connected to '
+            'decision_core; no message was sent.'
+        )
 
     def _latest_context_channel(self) -> str:
         """返回最近有过会话的 channel_id（按 ts 最大），无则空串。"""
@@ -700,7 +778,8 @@ class ChannelManager:
                 _update_status(channel_id, 'connected')
                 return
             except Exception as e:
-                if attempt < retries - 1:
+                from channel.adapter import ChannelConfigError
+                if attempt < retries - 1 and not isinstance(e, ChannelConfigError):
                     print(f'[channel] {channel_id} start failed (attempt {attempt + 1}/{retries}), '
                           f'retrying in {delay}s: {e}')
                     await asyncio.sleep(delay)
@@ -710,6 +789,7 @@ class ChannelManager:
                     await self._push_error(error_msg)
                     self._health[channel_id] = (False, str(e))
                     _update_status(channel_id, 'error')
+                    return
 
     async def _start_chat_adapter(self, adapter, channel) -> bool:
         channel_id = channel['id']
@@ -1011,7 +1091,7 @@ class ChannelManager:
                 'Error: missing source_message_id; no message was sent.\n'
                 'Cause: replies need the exact triggering message_id as source_message_id. '
                 'For a proactive LAN message, set peer to the paired robot name or ID; '
-                'for a proactive Feishu bot message, set trusted_bot_id.'
+                'for a proactive Feishu/Fanshi+ bot message, set trusted_bot_id.'
             )
         else:
             ctx = self.reply_context(channel_id, source_message_id)
@@ -1028,6 +1108,14 @@ class ChannelManager:
                 f'Cause: The channel adapter failed to start, was stopped, or the connection dropped.\n'
                 f'Solution: Go to Settings → Channels and click Restart for this channel.'
             )
+
+        if adapter.platform == 'lan':
+            lan_err = self.lan_reply_policy_error(
+                ctx, expect_reply=expect_reply, files=files,
+                mention_open_id=mention_open_id, trusted_bot_id=trusted_bot_id,
+            )
+            if lan_err:
+                return lan_err
 
         if mention_open_id:
             ch_cfg = get_channel_config(channel_id) or {}
@@ -1053,25 +1141,20 @@ class ChannelManager:
         elif expect_reply:
             return 'Error: expect_reply=true requires mention_open_id.'
 
-        if adapter.platform == 'lan':
-            lan_err = self.lan_reply_policy_error(
-                ctx, expect_reply=expect_reply, files=files,
-                mention_open_id=mention_open_id, trusted_bot_id=trusted_bot_id,
-            )
-            if lan_err:
-                return lan_err
-
         # 出站附件：路径白名单 + 大小/类别校验（失败的逐条回报，不当作发送成功）
         attachments = []
         file_errors: list[str] = []
         if files:
             from channel import media
             attachments, file_errors = media.resolve_outbound(files, adapter.platform)
-            unsupported = [a for a in attachments
-                           if a.kind not in adapter.SUPPORTED_FILE_KINDS]
-            for a in unsupported:
-                file_errors.append(f'{a.path}: {adapter.platform} adapter cannot send {a.kind}')
-            attachments = [a for a in attachments if a.kind in adapter.SUPPORTED_FILE_KINDS]
+            valid_attachments = []
+            for attachment in attachments:
+                error = adapter.attachment_error(attachment)
+                if error:
+                    file_errors.append(f'{attachment.path}: {error}')
+                else:
+                    valid_attachments.append(attachment)
+            attachments = valid_attachments
             if not attachments and not text:
                 return 'Error: nothing sent.\n' + '\n'.join(file_errors)
 
@@ -1118,7 +1201,7 @@ class ChannelManager:
             if 'not initialized' in error_msg or 'not running' in error_msg:
                 result = (
                     f'Error: Channel adapter is not connected.\n'
-                    f'Cause: The WebSocket connection may have dropped silently.\n'
+                    f'Cause: The adapter was stopped or its transport is unavailable.\n'
                     f'Solution: Go to Settings → Channels and click Restart.'
                 )
             else:
@@ -1167,18 +1250,27 @@ class ChannelManager:
             channel_id = ch_cfg['id']
             adapter = self._adapters.get(channel_id)
             health = self._health.get(channel_id)
+            cls = _ADAPTER_CLASSES.get(ch_cfg['platform'])
+            fields = cls.STATUS_CONFIG_FIELDS if cls else {}
+            public = cls.public_config(ch_cfg['config']) if fields else {}
+            status = adapter.status() if adapter else 'disconnected'
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
+                **({'platform_label': cls.DISPLAY_NAME} if cls and cls.DISPLAY_NAME else {}),
+                'detail': {
+                    key: {'label': label, 'value': public[key]}
+                    for key, label in fields.items() if key in public
+                },
                 'enabled': ch_cfg.get('enabled', False),
                 'bot_to_bot_enabled': ch_cfg.get('bot_to_bot_enabled', False),
                 'trusted_bots': ch_cfg.get('trusted_bots', []),
                 'chat_only': chat_only.enabled(ch_cfg),
-                'status': adapter.status() if adapter else 'disconnected',
-                'health_error': '' if not health or health[0] else health[1],
+                'status': status,
+                'health_error': (health[1] if health and (not health[0] or status == 'degraded') else ''),
                 'active_input': channel_id in self.active_input_channels,
                 'active_output': channel_id in self.active_output_channels,
             })

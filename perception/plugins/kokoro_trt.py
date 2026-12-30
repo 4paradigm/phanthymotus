@@ -59,6 +59,13 @@ FADE_S = 0.003                                   # short edge taper to avoid bou
 # into that much of the remaining audio.
 BUDGET_SHARE = 0.7
 MIN_CHUNK_PHONEMES = 24
+# Downstream queue backpressure threshold: when `yield` blocks longer than this,
+# tts.py's frame_queue (200 frames = 20 s) is full and pacing in real time, so
+# abundant audio is already buffered ahead of playback.
+BACKPRESSURE_S = 0.05
+# Ignore tiny chunks when updating the per-phoneme synthesis EMA so fixed
+# TRT/ORT/IPC launch overhead never poisons `_phoneme_s`.
+MIN_EMA_PHONEMES = 32
 
 
 def trim_silence(audio, phones):
@@ -142,31 +149,37 @@ class SequenceTooLong(ValueError):
 class KokoroTRT:
     def __init__(self, encoder_plan, acoustic_plan, *, vocoder_plan, device_id=0):
         import tensorrt as trt
-        from utils.tensorrt_runtime import CudaRuntime, trt_dtype_to_numpy
+        from utils.tensorrt_runtime import (
+            CudaRuntime,
+            shared_trt_logger,
+            trt_dtype_to_numpy,
+            trt_init_lock,
+        )
 
         self._lock = threading.RLock()
         self._trt, self._numpy_dtype = trt, trt_dtype_to_numpy
         self._buffers, self._engines, self._contexts = {}, [], []
         paths = (encoder_plan, acoustic_plan, vocoder_plan)
         self._profiles = [None] * len(paths)
-        self._logger = trt.Logger(trt.Logger.WARNING)
+        self._logger = shared_trt_logger(trt)
         self._cuda = CudaRuntime(device_id)
         try:
             self._dynamic_activation = hasattr(trt, 'ExecutionContextAllocationStrategy')
-            if not self._dynamic_activation:
-                trt.init_libnvinfer_plugins(self._logger, '')
-            self._runtime = trt.Runtime(self._logger)
-            for path in paths:
-                engine = self._runtime.deserialize_cuda_engine(Path(path).read_bytes())
-                if engine is None:
-                    raise RuntimeError(f"Cannot deserialize TensorRT plan: {path}")
-                self._engines.append(engine)
-                context = (engine.create_execution_context(
-                    strategy=trt.ExecutionContextAllocationStrategy.USER_MANAGED)
-                    if self._dynamic_activation else engine.create_execution_context_without_device_memory())
-                if context is None:
-                    raise RuntimeError(f"Cannot create TensorRT context: {path}")
-                self._contexts.append(context)
+            with trt_init_lock():
+                if not self._dynamic_activation:
+                    trt.init_libnvinfer_plugins(self._logger, '')
+                self._runtime = trt.Runtime(self._logger)
+                for path in paths:
+                    engine = self._runtime.deserialize_cuda_engine(Path(path).read_bytes())
+                    if engine is None:
+                        raise RuntimeError(f"Cannot deserialize TensorRT plan: {path}")
+                    self._engines.append(engine)
+                    context = (engine.create_execution_context(
+                        strategy=trt.ExecutionContextAllocationStrategy.USER_MANAGED)
+                        if self._dynamic_activation else engine.create_execution_context_without_device_memory())
+                    if context is None:
+                        raise RuntimeError(f"Cannot create TensorRT context: {path}")
+                    self._contexts.append(context)
             # TRT8 uses one shared engine-sized arena. TRT10 sizes it on demand.
             self._activation_bytes = 0
             if not self._dynamic_activation:
@@ -459,7 +472,7 @@ class KokoroTRTAdapter(TTSAdapter):
     dry_run_text = "Hi."
 
     def __init__(self, model_dir, *, speed=1.0, language="auto", voicepack=None, labels=None,
-                 on_status=None):
+                 on_status=None, lexicon=None):
         from plugins.kokoro_trt_frontend import LANGUAGES, Frontend
 
         root = Path(model_dir)
@@ -483,7 +496,9 @@ class KokoroTRTAdapter(TTSAdapter):
         self.set_voicepack(voicepack or manifest["default_voicepack"])
         if on_status:
             on_status("Loading the text frontend")
-        self._frontend = Frontend(root, languages=self.LANGUAGES)
+        # `lexicon` is the separately pinned one (utils.model_downloader.
+        # KOKORO_TRT_LEXICON); without it the release's own copy is read.
+        self._frontend = Frontend(root, languages=self.LANGUAGES, lexicon=lexicon)
         # A release ships TensorRT plans, or (DRIVE OS 7, whose TensorRT cannot
         # build them — see KokoroORT) the ONNX source the plans are built from.
         if (root / "encoder.plan").is_file():
@@ -548,13 +563,13 @@ class KokoroTRTAdapter(TTSAdapter):
 
         started = monotonic()
         text = unescape_text(text, protected_spans(text))
-        played = {"from": None, "seconds": 0.0}       # audio handed over so far
+        played = {"from": None, "seconds": 0.0, "backpressured": False}
 
         def budget():
             """Phonemes the next chunk may hold, or None while nothing is playing."""
             with self._state_lock:
                 phoneme_s = self._phoneme_s
-            if played["from"] is None or not phoneme_s:
+            if played["backpressured"] or played["from"] is None or not phoneme_s:
                 return None
             left = played["from"] + played["seconds"] - monotonic()
             return max(MIN_CHUNK_PHONEMES, int(BUDGET_SHARE * left / phoneme_s))
@@ -575,13 +590,27 @@ class KokoroTRTAdapter(TTSAdapter):
                 for audio in self._synthesize_phones(phones, style, speed, budget):
                     if not audio.size:
                         continue
-                    played["from"] = played["from"] or monotonic()
+                    pcm = downsample_24k_to_16k(audio)
+                    now = monotonic()
+                    played["from"] = played["from"] or now
                     played["seconds"] += audio.size / SAMPLE_RATE
                     if first:
                         log.info("[kokoro-trt] first audio after %.3f s (%s, %s)",
-                                 monotonic() - started, reading, voicepack_slug)
+                                 now - started, reading, voicepack_slug)
                         first = False
-                    yield downsample_24k_to_16k(audio)
+                    t_yield = monotonic()
+                    yield pcm
+                    yield_blocked = monotonic() - t_yield
+                    if yield_blocked > BACKPRESSURE_S:
+                        # Downstream queue is full and pacing in real time: abundant
+                        # audio is already buffered ahead of playback, so do not
+                        # mistake blocking time for underrun (which otherwise shreds
+                        # later 280-char segments down to MIN_CHUNK_PHONEMES).
+                        played["backpressured"] = True
+                    elif played["backpressured"]:
+                        played["backpressured"] = False
+                        played["from"] = monotonic()
+                        played["seconds"] = max(2.0, audio.size / SAMPLE_RATE)
         if language_override is None:
             with self._state_lock:
                 self._last_language = groups[-1][1] if groups else language
@@ -607,8 +636,16 @@ class KokoroTRTAdapter(TTSAdapter):
         # chunk ran dry before that chunk was synthesized (Orin 6: it arrived
         # 0.75 s after its slot, beyond the 0.5 s prebuffer). A sentence takes a
         # fraction of the previous one's playing time to synthesize.
+        def _split_long(sentence):
+            if len(sentence) <= 220:
+                return [sentence]
+            try:
+                return phoneme_chunks(sentence)
+            except ValueError:
+                return [sentence[i:i + 200] for i in range(0, len(sentence), 200)]
+
         chunks = [part for sentence in sentence_parts(phones)
-                  for part in (phoneme_chunks(sentence) if len(sentence) > 220 else [sentence])]
+                  for part in _split_long(sentence)]
         while chunks:
             part = chunks.pop(0)
             limit = budget()
@@ -627,9 +664,11 @@ class KokoroTRTAdapter(TTSAdapter):
                 with self._lock:
                     began = monotonic()
                     audio, duration = self._runtime.infer(tokens, style, speed)
-                    took = (monotonic() - began) / max(1, len(part))
-                with self._state_lock:
-                    self._phoneme_s = took if not self._phoneme_s else 0.7 * self._phoneme_s + 0.3 * took
+                    elapsed = monotonic() - began
+                if len(part) >= MIN_EMA_PHONEMES:
+                    took = elapsed / len(part)
+                    with self._state_lock:
+                        self._phoneme_s = took if not self._phoneme_s else 0.7 * self._phoneme_s + 0.3 * took
             except SequenceTooLong:
                 # Nothing of this chunk was published; split it and try again.
                 smaller = sentence_parts(part)

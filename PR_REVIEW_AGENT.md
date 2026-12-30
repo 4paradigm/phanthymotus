@@ -493,6 +493,83 @@ holding its target, never followed. The same refusals apply as in the checkout
 (secret-bearing names, `..`), plus revisions are restricted so `rev:path` and
 option-shaped strings cannot be passed to git.
 
+**Build by default, review on request.** A bare `/request_bot_review` builds
+and posts the image references; `/request_bot_review review` also runs the test
+suites and the LLM review (`REVIEW_BY_DEFAULT=true` restores the old
+behaviour). Most triggers are authors iterating on a build, and a multi-minute
+review on each of them is what kept the queue 30 deep. A build-only job never
+counts as "already reviewed" when a review is asked for later.
+
+**Thinking budget.** `LLM_REASONING_EFFORT` is sent as `reasoning_effort` on
+chat-completions and as `output_config.effort` on the native Claude path below.
+Unset, Claude runs at its maximum and spends its whole output budget thinking
+each round.
+
+**Claude goes over the native Messages API, because only that path caches.**
+The router translates chat-completions into a Claude request and drops
+`cache_control` on the way — top level, on a content part or on the message, the
+probe on 12-29 got zero cache writes and zero reads in all three. The router
+operator measured the cost on our key: 23% cache hits, 75.6% of ~6,700 calls a
+day billed at full input price. Its native `/v1/messages` honours top-level
+`cache_control`, so with `LLM_WIRE=auto` (the default) a Claude model is sent
+there, with automatic caching on; anything else (the GPT fallback) stays on
+chat-completions. Measured live on 12-29 with this code: round 1 writes the
+29k-token prefix, rounds 2–4 read 29,142 / 30,344 / 31,515 tokens back and write
+only the ~1.2k the round added. `anthropic_wire.py` converts at the edge, so the
+loop still holds an OpenAI-shaped transcript; it replays each turn's signed
+thinking blocks (`_blocks`), and the forced `finish_review` offers that one tool
+with `auto`, since a pinned `tool_choice` is refused while thinking is on.
+`LLM_WIRE=openai` forces the old path back.
+
+**Driver PRs are tested too** (`TEST_COMPONENTS` includes `drivers`). For each
+driver the job built, its image runs `<driver>/tests/` plus the root `tests/`
+files that name the driver (and any the PR changed), with the checkout on
+`PYTHONPATH`, and `scripts/check_service_yml.py`. When something fails, the
+failing files are run again on the PR's code — a test that passes alone is
+reported as flaky — and what still fails is run on the base branch (`git
+archive`) in the same image, so a red that main already has is reported as
+pre-existing rather than pinned on the PR. On #806 this ran 675 tests in about
+four minutes under qemu; its one failure passed alone on both the PR and main.
+
+**Deploy-approval status.** The deploy service's lifecycle comment (trusted only
+from `DEPLOY_APPROVAL_AUTHORS`) is summarised into the system message, so the
+real-machine rule can be checked against the record rather than the PR text.
+
+**Updating without a restart, and without rebuilding twice.**
+- The rules (`agents/pr_review/rules/*.md`) are bind-mounted from the host
+  checkout and read when each job starts. A rules-only change is deployed by
+  fast-forwarding the checkout (`git -C /root/embodied-ai/phanthymotus merge
+  --ff-only origin/main`): the next job uses it, nothing restarts. Code and
+  `.env` changes still need `./deploy.sh` and interrupt running jobs.
+- Every build records the git tree it was built from. Before building, the
+  worker looks for a successful build of the same PR from the identical tree
+  whose image is still in the registry, and reuses it instead of building.
+  That covers a job interrupted by a restart and run again, and the normal
+  "build first, then `review`" flow, where the second trigger is a new job on
+  unchanged code.
+
+**Throughput and restarts.** `MAX_CONCURRENT_JOBS` (8) bounds jobs,
+`MAX_CONCURRENT_BUILDS` (1) bounds builds and `MAX_CONCURRENT_TESTS` (3) test
+runs, each counted separately, so jobs waiting on the LLM do not hold the docker
+daemon. The build host is also a Kubernetes node serving production pods with
+~7 GB free; on 12-15, two-wide qemu builds coincided with 500+ global OOM kills
+there (nginx, next-server, coredns, CSI). Test containers are capped at
+`TEST_MEMORY_LIMIT` (4g) — a ceiling, not a reservation. A stop leaves queued jobs
+queued and the next start runs them again (`JobQueue.restore`); only jobs that
+had started are closed out as interrupted.
+
+**Second opinion.** With `SECOND_OPINION_MODEL` set (and different from the
+model that wrote the review), a second pass runs after the first. It is given
+the first review and asked only for what it missed or got wrong, verified
+against the code; its Issues/Suggestions are appended as a
+`### Second opinion (<model>)` section, and nothing is appended when it has
+nothing to add or fails. Two models miss different things — on driver #806 and
+#887 each found real defects the other did not — at roughly twice the cost.
+
+**Prose is sent back once.** A model that answers in text instead of calling
+`finish_review` is asked once to submit it through the tool, so the comment
+keeps its Summary / Issues structure; a second prose answer is posted as is.
+
 **A refused conversation is never retried with the same model.** When the
 gateway answers that the upstream declined the conversation (on the `router`
 this is HTTP 400 "此类会话已被官方拒答，请不要继续尝试，否则将扣除保证金" —
@@ -641,8 +718,10 @@ then `grep 'port: 15793' in driver.yaml` — visibly verifying the port against 
 other `driver.yaml` files rather than the wrong table in `README.md`.
 
 The per-round token line doubles as the only way to confirm prefix caching works:
-`cached_tokens` climbs 0 → 3,200 → 14,464 → 22,144 → 27,264 across a five-round
-review, which is the stable-system-prompt design paying off.
+`cached_tokens` (read) should be close to the previous round's `prompt_tokens`
+from round 2 on, with `cache_write_tokens` only the round's new tail. Zero reads
+on a Claude review mean the request went over chat-completions again (see
+`LLM_WIRE` above).
 
 Events are appended to `logs/<job_id>/review.jsonl` as they happen and tailed by
 the same cursor mechanism as a build log, so a review in progress can be watched

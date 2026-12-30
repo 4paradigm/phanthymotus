@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -98,7 +99,7 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     rebuilt = b"rebuilt for glibc 2.31"
     monkeypatch.setattr(install, "OVERRIDES_URL", "https://override.test")
     monkeypatch.setattr(install, "OVERRIDES", {
-        "511": {"jp511/bin/whisper_turbo_worker.native": metadata(rebuilt)}})
+        "jp511": {"jp511/bin/whisper_turbo_worker.native": metadata(rebuilt)}})
     calls, extractions = [], []
     def open_url(url, **kwargs):
         calls.append(url)
@@ -109,7 +110,7 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
         extractions.append(command)
         Path(command[-1]).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(downloads, "urlopen", open_url)
-    monkeypatch.setattr(install.subprocess, "run", extract)
+    monkeypatch.setattr(subprocess, "run", extract)
     worker = install.ensure_release(tmp_path, jp)
     assert worker == tmp_path / ("jp" + jp) / "bin/whisper_turbo_worker"
     assert worker.stat().st_mode & 0o111
@@ -155,7 +156,7 @@ def test_drive_os_runtime_comes_from_cos_and_model_from_the_release(tmp_path, mo
         path = parts.path.lstrip("/")
         return io.BytesIO(ours[path] if parts.hostname == "dos70.test" else blobs[path])
     monkeypatch.setattr(downloads, "urlopen", open_url)
-    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: pytest.fail("no CUDA debs on dos70"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("no CUDA debs on dos70"))
     worker = install.ensure_release(tmp_path, "dos70")
     assert worker == tmp_path / "dos70/bin/whisper_turbo_worker"
     assert worker.read_bytes() == b"worker for sm_101" and worker.stat().st_mode & 0o111
@@ -175,9 +176,10 @@ def test_drive_os_runtime_pins_are_complete():
 
 
 def test_binary_overrides_only_replace_files_of_their_own_jetpack():
-    for jetpack, files in install.OVERRIDES.items():
+    for family, files in install.OVERRIDES.items():
+        assert family in install.RUNTIMES
         for name, pin in files.items():
-            assert name.startswith("jp" + jetpack + "/")
+            assert name.startswith(family + "/")
             assert pin["size"] > 0 and len(pin["sha256"]) == 64
 
 
@@ -187,9 +189,17 @@ def test_verified_mirror_override_retains_public_fallback(monkeypatch):
     assert install.API_URL in install._sources()
 
 
-def test_invalid_jetpack_fails_before_cache_creation(tmp_path):
-    with pytest.raises(RuntimeError, match="JetPack"):
+def test_invalid_family_fails_before_cache_creation(tmp_path):
+    with pytest.raises(ValueError, match="Unknown model bundle family"):
         install.ensure_release(tmp_path / "unused", "unknown")
+    assert not (tmp_path / "unused").exists()
+
+
+def test_runtime_family_comes_from_the_host_not_an_env(tmp_path, monkeypatch):
+    from utils import tensorrt_runtime
+    monkeypatch.setattr(tensorrt_runtime, "tensorrt_family", lambda: "jp7x")
+    with pytest.raises(RuntimeError, match="No model bundle for TensorRT family jp7x"):
+        install.ensure_release(tmp_path / "unused")
     assert not (tmp_path / "unused").exists()
 
 

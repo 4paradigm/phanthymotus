@@ -27,14 +27,15 @@ from pathlib import Path
 
 import httpx
 
+from . import anthropic_wire as aw
 from . import tools as tk
 from .components import ComponentContext
 from .config import Config
 from .pr_context import PRContext
 from .review_trace import ReviewTrace
 from .reviewer import (
-    TransientLLMError, chat_completions_url, describe_http_failure,
-    explain_empty_completion,
+    TransientLLMError, assemble_stream, chat_completions_url, describe_http_failure,
+    explain_empty_completion, request_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,26 @@ ISSUES_MISSING = (
 # explores, not to absorb the gateway's bad minute.
 LLM_RETRY_DELAYS = (1.0, 4.0, 10.0)
 
+# How the router words its rejection of a thinking config on Claude Opus 5.5:
+# "Claude Opus 5.5 requires thinking.type=adaptive without budget_tokens".
+# Opus 5.5 accepts adaptive thinking only; `budget_tokens` is a 400.
+#
+# We never send `budget_tokens`. The router writes it, and only intermittently.
+# From 12-18 (LLM_MODEL moved to opus-5-5) about one review in three died this
+# way, on a plain "auto" round anywhere from round 3 to round 26. Most of those
+# calls ran ~128 s before the 400 arrived, and a few took 2 s. That pattern looks
+# like the router failing over to a second upstream that turns
+# `reasoning_effort` into a `{type: enabled, budget_tokens}` thinking block. A
+# direct probe always reaches the first upstream, so the bad path cannot be
+# reproduced on demand.
+#
+# Confirmed 12-23, after the relaxed retry shipped. Some relaxed retries landed
+# on that same failover path and failed there with "does not support
+# non-default temperature" instead. So that upstream applies Opus 5.5's rules
+# strictly, while the main path drops whatever it does not support. See the
+# temperature note in `_request_body`.
+THINKING_REJECTED_MARKERS = ("budget_tokens", "thinking.type=adaptive")
+
 # The written review is the point of the log, so it gets a larger cap than a
 # tool result. Still bounded: review_trace trims per field as a backstop — and
 # only since that backstop was raised above this number does this cap do
@@ -108,7 +129,13 @@ MAX_REVIEW_IN_TRACE = 20_000
 # Substrings of an LLM error that mean "declined", not "failed". Specific on
 # purpose: a bare "refus" would also catch httpx's "Connection refused".
 REFUSAL_MARKERS = ("拒答", "content_policy", "content policy", "content_filter",
-                   "safety system")
+                   "safety system",
+                   # The router sometimes sends a Claude request to a channel
+                   # that serves only the Claude Code client, and answers
+                   # 400 "This service only accepts requests from Claude Code".
+                   # Same treatment: the same model will get the same answer,
+                   # so the fallback model reviews instead.
+                   "only accepts requests from claude code", "仅支持 claude code")
 
 
 def is_refusal(text: str) -> bool:
@@ -164,6 +191,10 @@ class PRFacts:
     # `repo_tools.Views.describe()` — the other repositories and pinned refs the
     # reviewer can read. Empty when only the checkout is available.
     repos_text: str = ""
+    # Set for a second-opinion pass: the first reviewer's posted review. The
+    # second model reports only what that review missed or got wrong.
+    prior_review: str = ""
+    prior_model: str = ""
 
 
 # The fence around author-written text. A long random-ish marker rather than
@@ -171,6 +202,33 @@ class PRFacts:
 # and then keep writing as if it were the reviewer's own instructions.
 _FENCE = "=== BEGIN PR-AUTHOR TEXT (UNTRUSTED) ==="
 _FENCE_END = "=== END PR-AUTHOR TEXT ==="
+
+
+def _second_opinion_message(prior: str, model: str) -> str:
+    """The task for a second-opinion pass.
+
+    Two models miss different things: on driver #806 and #887 each found real
+    defects the other did not. The second pass is asked for the *difference*
+    only, so the posted comment stays one review plus a short addendum rather
+    than two overlapping ones.
+    """
+    return (
+        f"Another reviewer (`{model}`) has already reviewed this pull request. "
+        "Its review is below.\n\n"
+        "Your job is a **second opinion**, not a second review:\n"
+        "- Report only issues that review **missed**, or findings in it that are "
+        "**wrong** (say which and why, with the code that shows it).\n"
+        "- Do not repeat or rephrase anything it already says, and do not "
+        "re-derive its infrastructure notes.\n"
+        "- Verify every point against the code, the other repository or the "
+        "official docs before reporting it — a second opinion that is itself a "
+        "guess is worse than none.\n"
+        "- If you find nothing to add, call finish_review with issues "
+        "\"Nothing to add.\" and no suggestions.\n\n"
+        "Put your findings in finish_review's `issues` (blocking or real "
+        "defects) and `suggestions`; `summary` may be one line.\n\n"
+        "----- first review -----\n" + prior[:20000] + "\n----- end -----"
+    )
 
 
 def _context_message(facts: PRFacts) -> str | None:
@@ -304,6 +362,17 @@ def _system_prompt(ctx: ComponentContext, facts: PRFacts, max_rounds: int) -> st
             "deliberately.\n"
         )
 
+    deploy_block = ""
+    deploy = facts.context.deploy_status if facts.context else ""
+    if deploy:
+        deploy_block = (
+            "\n## Deploy-approval lifecycle (from the deploy service)\n\n"
+            "Whether this commit was deployed to a machine and validated. Steps "
+            "4-8 checked is the real-machine evidence the safety rules ask for; "
+            "unchecked means it has not run on a robot.\n\n```\n"
+            + deploy + "\n```\n"
+        )
+
     repos_block = ""
     if facts.repos_text:
         repos_block = (
@@ -345,7 +414,7 @@ Repository: `{facts.repo}`, PR #{facts.pr_number}, merged onto `{facts.base_ref}
 ## Infrastructure files touched (from a deterministic check)
 
 {infra}
-{shared_block}{test_block}{repos_block}
+{shared_block}{test_block}{deploy_block}{repos_block}
 # How to work
 
 1. Read the authoritative docs for this component first:
@@ -399,7 +468,8 @@ necessary and whether it grows the image.
 """
 
 
-def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
+def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int,
+                     warn_tokens: int = CONTEXT_WARN_TOKENS) -> str | None:
     """The nudge for this round, or None while there is budget to spare.
 
     PR #174 ran out having called one tool per round for twenty rounds without
@@ -407,7 +477,7 @@ def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
     there was no point at which stopping to write became the obvious move.
     """
     left = max_rounds - rnd
-    tight = peak_tokens >= CONTEXT_WARN_TOKENS
+    tight = peak_tokens >= warn_tokens
     if left > BUDGET_WARN_ROUNDS and not tight:
         return None
 
@@ -416,7 +486,7 @@ def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
     # that misreports its range: it acts on what it is told.
     if left <= 1:
         head = f"Round {rnd} of {max_rounds} — this is your last round."
-    elif peak_tokens >= CONTEXT_WARN_TOKENS * 1.2:
+    elif peak_tokens >= warn_tokens * 1.2:
         head = (f"Round {rnd} of {max_rounds} — your context is full; this is "
                 "effectively your last round.")
     else:
@@ -433,7 +503,7 @@ def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
     )
 
 
-def _sanitize(messages: list[dict]) -> list[dict]:
+def _sanitize(messages: list[dict], keep: tuple[str, ...] = ()) -> list[dict]:
     """Prepare the transcript for sending: drop bookkeeping, fix truncation.
 
     Two jobs, both required on every request:
@@ -441,6 +511,8 @@ def _sanitize(messages: list[dict]) -> list[dict]:
     - **Strip `_`-prefixed keys.** The loop stashes bookkeeping on the assistant
       message (`_finish_reason`, `_empty_reason`) for the trace. Those are not
       part of the wire format and a strict gateway rejects unknown fields.
+      `keep` names bookkeeping the caller converts itself: the native Claude
+      path keeps `_blocks` (the signed thinking it must replay).
     - **Drop a trailing assistant message whose tool_calls were never answered.**
       The API rejects the whole request if any `tool_call_id` is unanswered, so
       any path that can truncate the transcript — timeout, exception
@@ -449,7 +521,8 @@ def _sanitize(messages: list[dict]) -> list[dict]:
     if not messages:
         return messages
     out = [
-        {k: v for k, v in m.items() if not k.startswith("_")} for m in messages
+        {k: v for k, v in m.items() if not k.startswith("_") or k in keep}
+        for m in messages
     ]
     while out and out[-1].get("role") == "assistant" and out[-1].get("tool_calls"):
         answered = {
@@ -462,8 +535,32 @@ def _sanitize(messages: list[dict]) -> list[dict]:
     return out
 
 
+def wire_for(config: Config) -> str:
+    """Which API a review talks: `LLM_WIRE`, or by model when it is "auto".
+
+    Claude goes native because only that path caches (anthropic_wire). The
+    fallback and second-opinion models are separate agents, so a GPT fallback
+    is decided on its own name and stays on chat-completions.
+    """
+    wire = (config.llm_wire or "auto").lower()
+    if wire in ("openai", "anthropic"):
+        return wire
+    return "anthropic" if "claude" in config.llm_model.lower() else "openai"
+
+
 class ReviewAgent:
     """One review: bounded rounds of tool use, ending in a written review."""
+
+    # Set by the first thinking rejection and kept for the rest of the review.
+    # While the router's main upstream is circuit-broken, every call lands on
+    # the strict backup, so a per-call flag paid a ~1 s 400 on every round: on
+    # 12-24 one review took 11 of them in a row. A class default so agents built
+    # without __init__ (the tests) start unrelaxed too.
+    _relaxed = False
+    # "openai" (chat-completions) or "anthropic" (native Messages, for prompt
+    # caching — see anthropic_wire). A class default so agents built without
+    # __init__ (the tests) stay on the OpenAI path they were written for.
+    _wire = "openai"
 
     def __init__(
         self,
@@ -481,7 +578,10 @@ class ReviewAgent:
         self._facts = facts
         self._sb = tk.Sandbox(worktree, base_ref=facts.base_ref, views=views,
                               doc_hosts=config.doc_fetch_hosts or None)
-        self._endpoint = chat_completions_url(config.llm_base_url)
+        self._wire = wire_for(config)
+        self._endpoint = (aw.messages_url(config.llm_base_url)
+                          if self._wire == "anthropic"
+                          else chat_completions_url(config.llm_base_url))
         # Hard deadline bounds the whole review including the forced finish;
         # `_soft_deadline` is what the round loop stops at, so the reserve is
         # still there to write with. Retry backoff checks the hard one — a retry
@@ -489,6 +589,7 @@ class ReviewAgent:
         self._deadline = 0.0
         self._soft_deadline = 0.0
         self._finish_rejections = 0
+        self._prose_nudged = False
         # Disabled sink by default, so every emit site is unconditional.
         self._trace = trace or ReviewTrace(None)
         # Called with (round, max_rounds) so the caller can surface progress;
@@ -522,9 +623,13 @@ class ReviewAgent:
         context = _context_message(self._facts)
         if context:
             messages.append({"role": "user", "content": context})
-        messages.append({"role": "user", "content":
-            "Review this pull request. Read the docs and the changed files "
-            "first, then call finish_review."})
+        if self._facts.prior_review:
+            messages.append({"role": "user", "content": _second_opinion_message(
+                self._facts.prior_review, self._facts.prior_model)})
+        else:
+            messages.append({"role": "user", "content":
+                "Review this pull request. Read the docs and the changed files "
+                "first, then call finish_review."})
         result = ReviewResult()
         empties = 0
         peak_tokens = 0
@@ -545,7 +650,8 @@ class ReviewAgent:
                     result.stopped_reason = "timeout"
                     break
 
-                nudge = _budget_reminder(rnd, max_rounds, peak_tokens)
+                nudge = _budget_reminder(rnd, max_rounds, peak_tokens,
+                                         self._cfg.review_context_warn_tokens)
                 if nudge:
                     messages.append({"role": "user", "content": nudge})
                     self._trace.event("budget", round=rnd,
@@ -604,7 +710,20 @@ class ReviewAgent:
                                        "finish_review with your findings.",
                         })
                         continue
-                    # No tools requested — treat the prose as the review.
+                    # Prose with no tool call. Ask once for it to be submitted
+                    # through finish_review: prose posts without the Summary /
+                    # Issues structure, and a review written as prose was often
+                    # a draft the model meant to submit next. Accepted as is on
+                    # the second time.
+                    if not self._prose_nudged and rnd < max_rounds:
+                        self._prose_nudged = True
+                        self._trace.event("nudge", round=rnd,
+                                          reason="prose without finish_review")
+                        messages.append({"role": "user", "content":
+                            "Submit that through finish_review now: put the "
+                            "findings in `issues` / `suggestions` and a one-line "
+                            "`summary`. Do not write it out again as text."})
+                        continue
                     result.markdown = prose
                     result.stopped_reason = "finished"
                     break
@@ -680,6 +799,51 @@ class ReviewAgent:
             shared_base_files=self._facts.shared_base_files,
         )
 
+    def _request_body(self, messages: list[dict], tool_choice,
+                      relaxed: bool = False) -> dict:
+        if self._wire == "anthropic":
+            # `relaxed` drops effort here too: it is the one field a failover
+            # could turn into the `budget_tokens` Opus 5.5 rejects.
+            return aw.to_messages_body(
+                _sanitize(messages, keep=("_blocks",)), tk.SCHEMAS, tool_choice,
+                model=self._cfg.llm_model, max_tokens=self._cfg.llm_max_tokens,
+                effort="" if relaxed else self._cfg.llm_reasoning_effort,
+            )
+        body = {
+            "model": self._cfg.llm_model,
+            "messages": _sanitize(messages),
+            "tools": tk.SCHEMAS,
+            "tool_choice": tool_choice,
+            "max_tokens": self._cfg.llm_max_tokens,
+        }
+        claude = "claude" in self._cfg.llm_model.lower()
+        # Opus 5.5 rejects any non-default temperature ("does not support
+        # non-default temperature"). The router's main path dropped the field
+        # without saying so, which is why 0.3 looked fine. Its failover path
+        # forwards the field, and on 12-23 that killed every review whose
+        # relaxed retry landed there. Other models keep 0.3.
+        if not claude:
+            body["temperature"] = 0.3
+        # The router runs Claude at its maximum thinking budget unless told
+        # otherwise, and honours only `reasoning_effort`. Measured on 12-17: a
+        # 300-word answer from opus took 23.7 s, all 3000 tokens spent thinking
+        # and no text; at "medium" 16.6 s, at "low" 12.0 s.
+        #
+        # `relaxed` is the retry after a THINKING_REJECTED_MARKERS 400. It drops
+        # `reasoning_effort`, which is the field the router turns into
+        # `budget_tokens`, and leaves only the explicit adaptive config.
+        if self._cfg.llm_reasoning_effort and not relaxed:
+            body["reasoning_effort"] = self._cfg.llm_reasoning_effort
+        # Claude models get an explicit adaptive thinking config, so any upstream
+        # that forwards `thinking` sends the one form Opus 5.5 accepts and
+        # synthesises nothing from `reasoning_effort`. On the router's main path
+        # it changes nothing: probed 12-23, `adaptive` with and without
+        # `reasoning_effort` both answer 200. GPT models are left alone because
+        # `thinking` is not a parameter there.
+        if claude:
+            body["thinking"] = {"type": "adaptive"}
+        return body
+
     def _trace_round(self, rnd: int, started: float, usage: dict, assistant: dict):
         """One line per model call: cost and pacing.
 
@@ -695,6 +859,8 @@ class ReviewAgent:
             elapsed=round(time.monotonic() - started, 2),
             prompt_tokens=usage.get("prompt_tokens"),
             cached_tokens=prompt_details.get("cached_tokens"),
+            # Native Claude path only: tokens written to the cache this round.
+            cache_write_tokens=usage.get("cache_creation_tokens"),
             completion_tokens=usage.get("completion_tokens"),
             reasoning_tokens=completion_details.get("reasoning_tokens"),
             # The model sometimes narrates alongside its tool calls; that text is
@@ -703,6 +869,7 @@ class ReviewAgent:
             content=(assistant.get("content") or "").strip() or None,
             finish_reason=assistant.get("_finish_reason") or None,
             tools=[c["function"]["name"] for c in calls] or None,
+            request_id=assistant.get("_request_id") or None,
         )
 
     async def _call_with_retry(
@@ -721,72 +888,130 @@ class ReviewAgent:
         """
         last: Exception | None = None
         for i, delay in enumerate((*LLM_RETRY_DELAYS, None)):
+            relaxed = self._relaxed
             try:
-                return await self._call(client, messages, tool_choice)
+                return await self._call(client, messages, tool_choice, relaxed)
             except (TransientLLMError, httpx.TransportError) as e:
                 last = e
-                if delay is None:
-                    break
-                # Never sleep past the review budget: the round loop's own
-                # deadline check would then report a timeout, hiding the fact
-                # that the gateway was the problem.
-                if time.monotonic() + delay > self._deadline:
-                    logger.warning(
-                        f"round {rnd}: no budget left to retry after {e}"
-                    )
-                    break
-                logger.warning(
-                    f"round {rnd}: transient LLM failure "
-                    f"({i + 1}/{len(LLM_RETRY_DELAYS)}), retrying in {delay}s: {e}"
-                )
+            except RuntimeError as e:
+                # A router failover rejected the thinking config (see
+                # THINKING_REJECTED_MARKERS). The request is fine, so send it
+                # again at once without the field that gets rewritten, and
+                # keep it off for the rest of the review (see `_relaxed`). If
+                # the relaxed request is rejected too, nothing more on this side
+                # can help, and the error should surface.
+                if relaxed or not any(m in str(e) for m in THINKING_REJECTED_MARKERS):
+                    raise
+                self._relaxed = True
+                last = e
+                logger.warning(f"round {rnd}: thinking config rejected, "
+                               f"dropping reasoning_effort for the rest of "
+                               f"this review: {e}")
                 self._trace.event(
                     "llm_retry", round=rnd, attempt=i + 1,
-                    limit=len(LLM_RETRY_DELAYS), delay=delay,
+                    limit=len(LLM_RETRY_DELAYS), delay=0, relaxed=True,
                     error=f"{type(e).__name__}: {e}",
                 )
-                await asyncio.sleep(delay)
+                continue
+            if delay is None:
+                break
+            # Never sleep past the review budget: the round loop's own
+            # deadline check would then report a timeout, hiding the fact
+            # that the gateway was the problem.
+            if time.monotonic() + delay > self._deadline:
+                logger.warning(
+                    f"round {rnd}: no budget left to retry after {last}"
+                )
+                break
+            logger.warning(
+                f"round {rnd}: transient LLM failure "
+                f"({i + 1}/{len(LLM_RETRY_DELAYS)}), retrying in {delay}s: {last}"
+            )
+            self._trace.event(
+                "llm_retry", round=rnd, attempt=i + 1,
+                limit=len(LLM_RETRY_DELAYS), delay=delay,
+                error=f"{type(last).__name__}: {last}",
+            )
+            await asyncio.sleep(delay)
         assert last is not None
         raise last
 
     async def _call(
         self, client: httpx.AsyncClient, messages: list[dict],
-        tool_choice: str | dict = "auto",
+        tool_choice: str | dict = "auto", relaxed: bool = False,
     ) -> tuple[dict, dict]:
         """One model call. Returns (assistant message, usage).
 
         `tool_choice` is "auto" for every exploration round and pinned to
         `finish_review` for the one forced call at the end.
         """
-        resp = await client.post(
-            self._endpoint,
-            headers={
+        body = self._request_body(messages, tool_choice, relaxed)
+        # Streamed, so the router sees a first byte within seconds. A
+        # non-streaming call that runs past ~120 s made the router give up on
+        # its main upstream and retry on a stricter one, which answered 400 to
+        # requests the first had accepted (the router operator's diagnosis,
+        # 12-24). The stream is folded back into the usual response shape.
+        native = self._wire == "anthropic"
+        body["stream"] = True
+        if native:
+            hdrs = aw.headers(self._cfg.llm_api_key)
+        else:
+            body["stream_options"] = {"include_usage": True}
+            hdrs = {
                 "Authorization": f"Bearer {self._cfg.llm_api_key}",
                 "Content-Type": "application/json",
-            },
-            json={
-                "model": self._cfg.llm_model,
-                "messages": _sanitize(messages),
-                "tools": tk.SCHEMAS,
-                "tool_choice": tool_choice,
-                "temperature": 0.3,
-                "max_tokens": self._cfg.llm_max_tokens,
-            },
-        )
-        # Shares the diagnosable failure messages with the single-call path: a
-        # gateway answering 200 with its web UI otherwise surfaces as
-        # "Expecting value: line 1 column 1", hiding the cause.
-        data = describe_http_failure(resp, self._endpoint)
+            }
+        async with client.stream(
+            "POST", self._endpoint, headers=hdrs, json=body,
+        ) as resp:
+            rid = request_id(resp)
+            ctype = resp.headers.get("content-type", "")
+            if resp.status_code >= 400 or "event-stream" not in ctype:
+                # An error, or a gateway that ignored `stream` and answered
+                # with one JSON body. Either way the old path handles it, with
+                # its diagnosable failure messages: a gateway answering 200
+                # with its web UI otherwise surfaces as "Expecting value: line
+                # 1 column 1", hiding the cause.
+                await resp.aread()
+                data = describe_http_failure(resp, self._endpoint)
+                if native:
+                    data = aw.message_to_chat(data)
+            elif native:
+                data = aw.assemble_messages_stream(
+                    [line async for line in resp.aiter_lines()],
+                    self._endpoint, rid,
+                )
+            else:
+                data = assemble_stream(
+                    [line async for line in resp.aiter_lines()],
+                    self._endpoint, rid,
+                )
+        # Natively a policy refusal is a stop_reason, not an error. Raised so
+        # it reads as one (is_refusal matches "content_filter") and the worker
+        # falls back to LLM_FALLBACK_MODEL as it does on the OpenAI path.
+        if native and (data.get("choices") or [{}])[0].get("finish_reason") == "content_filter":
+            message = f"content_filter: {self._cfg.llm_model} declined (stop_reason=refusal)"
+            if rid:
+                message += f" [x-oneapi-request-id: {rid}]"
+            raise RuntimeError(message)
         try:
             msg = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as e:
             raise RuntimeError(
                 f"unexpected response shape from {self._endpoint} ({e}): "
-                f"{resp.text[:200]}"
+                f"{json.dumps(data)[:200]}"
             ) from e
 
         # The SDK-less path needs the same defensive fixups agent-core applies:
         # some models emit tool_calls: null, or entries missing `function`.
         out = {"role": "assistant", "content": msg.get("content") or ""}
+        if msg.get("_blocks"):
+            out["_blocks"] = msg["_blocks"]
+        # Bookkeeping like `_finish_reason`, so it is stripped before sending. It
+        # is traced on every round, not only on failures: a slow round that
+        # still succeeded (the ~128 s failover) is worth a report too.
+        if rid:
+            out["_request_id"] = rid
         try:
             out["_finish_reason"] = data["choices"][0].get("finish_reason") or ""
         except (KeyError, IndexError, TypeError):

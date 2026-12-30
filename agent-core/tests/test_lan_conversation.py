@@ -360,6 +360,26 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(res['message_id'], self.a._requests)
         self.assertEqual(len(self.a._requests), 256)
 
+    async def test_resolve_reply_instance_routes_proactive_lan_peer(self):
+        manager = ChannelManager()
+        channels = [
+            {'id': 'feishu_1', 'platform': 'feishu', 'enabled': True},
+            {'id': 'lan_1', 'platform': 'lan', 'enabled': True},
+        ]
+        cfg = {
+            'channel_configs': channels,
+            'tool_config:channel:channel_reply:card-feishu': {'channel_id': 'feishu_1'},
+            'tool_config:channel:channel_reply:card-lan': {'channel_id': 'lan_1'},
+        }
+        with mock.patch.object(config, 'main', cfg):
+            card, err = manager.resolve_reply_instance(['card-feishu', 'card-lan'], peer='Commander')
+            self.assertEqual((card, err), ('card-lan', ''))
+            card, err = manager.resolve_reply_instance(['card-feishu'], peer='Commander')
+            self.assertIn('no LAN channel_reply card', err)
+            card, err = manager.resolve_reply_instance(
+                ['card-feishu', 'card-lan'], source_message_id='m1', peer='Commander')
+            self.assertIn('cannot combine', err)
+
 
 class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):
     async def test_skill_context_isolated_on_success_failure_and_cancel(self):
@@ -390,6 +410,7 @@ class LanSkillScopeTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     await agent.turn({'_lan_peer_ids': ['robot-a']})
                 self.assertEqual(skills.runtime_activated(), {'human'})
+                self.assertNotIn(skills._RUNTIME_KEY, config.main)
                 self.assertIn('human instruction', prompt._env_static({}))
                 self.assertNotIn('recon instruction', prompt._env_static({}))
 

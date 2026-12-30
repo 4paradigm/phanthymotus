@@ -12,6 +12,7 @@
  */
 
 import { showToast } from './toast.js';
+import { appendLocalActivity } from './activity-log.js';
 
 import { showTopicDetail } from './detail-panel.js';
 import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, hasSharedRequired } from './sidebar.js';
@@ -477,6 +478,7 @@ export async function initCanvas(initialMcps) {
       c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId)
     );
     _resolveAllTopics();
+    _checkViewOnRedraw = true;
     _scheduleRedraw();
 
     // Cards whose topic_out is derived resolve inside _resolveAllTopics now
@@ -656,6 +658,20 @@ export function updateCanvasMcps(mcps) {
 function _applyTransform() {
   _viewport.style.transform = `translate(${_tx}px, ${_ty}px) scale(${_zoom})`;
   if (_zoomLabel) _zoomLabel.textContent = Math.round(_zoom * 100) + '%';
+}
+
+// Check the shared layout against this browser's view once the canvas is visible.
+let _checkViewOnRedraw = false;
+function _ensureCardsInView() {
+  _checkViewOnRedraw = false;
+  if (!_cards.length) return;
+  const area = _canvasEl.getBoundingClientRect();
+  if (_cards.some(({ el }) => {
+    const r = el.getBoundingClientRect();
+    return r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
+  })) return;
+  _fitToViewport();
+  _saveViewport();
 }
 
 function _fitToViewport() {
@@ -2032,6 +2048,7 @@ function _redrawConnections() {
   // Deferred rather than drawn wrong — see _canvasVisible. The observer on
   // _canvasEl re-schedules this once the canvas has a box again.
   if (!_canvasVisible()) return;
+  if (_checkViewOnRedraw) _ensureCardsInView();
 
   const alive = new Set();
   const vpRect = _viewport.getBoundingClientRect();
@@ -2994,7 +3011,7 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
       const resultText = _formatCallResult(json.data);
       _showResult(el, resultText, false);
       // The panel can afford a 144-entry list; one log line cannot.
-      _logActivity('mcp_result', `${toolName} → ${_truncate(resultText, 400)}`);
+      _logActivity('mcp_result', `${toolName} → ${_truncate(resultText, 400)}`, { manual: true });
     } else {
       const errText = json.message || '执行失败';
       _showResult(el, errText, true);
@@ -3104,21 +3121,8 @@ function _flashStartError(msg) {
   setTimeout(() => toast.remove(), 5000);
 }
 
-function _logActivity(type, msg) {
-  const logEl = document.getElementById('activity-log');
-  if (!logEl) return;
-
-  const now  = new Date();
-  const time = now.toTimeString().slice(0, 8);
-  const entry = document.createElement('div');
-  entry.className = 'log-entry';
-  entry.innerHTML = `
-    <span class="log-time">${_esc(time)}</span>
-    <span class="log-type ${_esc(type)}">${_esc(type.replace('_', ' '))}</span>
-    <span class="log-msg">${_esc(msg)}</span>
-  `;
-  logEl.appendChild(entry);
-  logEl.scrollTop = logEl.scrollHeight;
+function _logActivity(type, msg, extra = {}) {
+  appendLocalActivity(type, msg, extra);
 }
 
 // ── Card drag (world-space pointer capture) ───────────────────────────────────
@@ -3437,6 +3441,7 @@ async function _reloadLayout() {
     _connections = (layoutJson.data?.connections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _execConnections = (layoutJson.data?.execConnections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _resolveAllTopics();
+    _checkViewOnRedraw = true;
     _scheduleRedraw();
     _syncEmptyState();
     // Update editor info

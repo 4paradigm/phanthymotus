@@ -1445,15 +1445,17 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
         )
     if engine in KOKORO_TRT_ENGINES:
         from plugins.kokoro_trt import KokoroTRTAdapter
-        from utils.model_downloader import ensure_kokoro_trt_model
+        from utils.model_downloader import ensure_kokoro_trt_lexicon, ensure_kokoro_trt_model
         from utils.model_progress import fetch_status
         progress_cb, stage_cb = fetch_status(on_status, engine)
         spec = KOKORO_TRT_ENGINES[engine]
+        release = ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb)
         return KokoroTRTAdapter(
-            ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb),
+            release,
             speed=speed, language=cfg.get(f"{spec['prefix']}_language") or 'auto',
             voicepack=cfg.get(f"{spec['prefix']}_voicepack"), labels=spec["voicepacks"],
-            on_status=on_status)
+            on_status=on_status,
+            lexicon=ensure_kokoro_trt_lexicon(model_dir, progress_cb))
     if engine == 'kokoro-multi':
         return KokoroTTSAdapter(
             model_dir, speaker_id, speed, device,

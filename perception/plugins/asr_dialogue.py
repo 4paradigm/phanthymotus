@@ -72,7 +72,7 @@ ROUTE_BACKGROUND = "background"  # out of session: <asr>/asr_background as today
 ROUTE_HOLD = "hold"              # wake word alone: held for the grace window
 
 # What a caller may be told to do, in order, before the utterance itself:
-ACTION_SESSION = "session"       # publish this dict on <asr>/asr_session
+ACTION_SESSION = "session"       # a session start/end transition (logged, shown in info)
 ACTION_WAKE_ONLY = "wake_only"   # publish a held wake-only utterance as 【唤醒】
 
 Action = Tuple[str, Dict[str, Any]]

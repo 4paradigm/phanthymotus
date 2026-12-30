@@ -298,6 +298,19 @@ def is_retryable_status(status: int) -> bool:
     return status >= 500 or status in RETRYABLE_STATUSES
 
 
+# new-api / one-api tags every response with the id of the request as the
+# router saw it. That is the key the router operator uses to find which upstream
+# channel served a call, which matters because that router fails over between
+# channels with different parameter rules (see THINKING_REJECTED_MARKERS in
+# review_agent.py).
+REQUEST_ID_HEADER = "x-oneapi-request-id"
+
+
+def request_id(resp: "httpx.Response") -> str:
+    """The router's id for this call, or "" on a gateway that sends none."""
+    return (resp.headers.get(REQUEST_ID_HEADER) or "").strip()
+
+
 def describe_http_failure(resp: "httpx.Response", endpoint: str) -> dict:
     """Parse a completion response, raising errors that say what happened.
 
@@ -317,6 +330,12 @@ def describe_http_failure(resp: "httpx.Response", endpoint: str) -> dict:
 
     if resp.status_code >= 400:
         message = f"HTTP {resp.status_code} ({ctype}) from {endpoint}: {snippet}"
+        # The router operator can only trace a failed call to the upstream
+        # channel that served it from this id. Without it a report about a 400
+        # gives them nothing to look up.
+        rid = request_id(resp)
+        if rid:
+            message += f" [{REQUEST_ID_HEADER}: {rid}]"
         if is_retryable_status(resp.status_code):
             raise TransientLLMError(message)
         raise RuntimeError(message)
@@ -337,6 +356,90 @@ def describe_http_failure(resp: "httpx.Response", endpoint: str) -> dict:
         ) from e
 
     return data
+
+
+def assemble_stream(lines, endpoint: str = "", rid: str = "") -> dict:
+    """Fold an SSE chat-completions stream into the non-streaming response shape.
+
+    The review loop streams because the router waits ~120 s for a non-streaming
+    answer and then fails over to an upstream that rejects Opus 5.5 requests the
+    first one accepts (see THINKING_REJECTED_MARKERS in review_agent.py). With a
+    stream the first byte arrives in seconds and that timeout never fires. The
+    rest of the loop keeps reading `choices[0].message` and `usage`, so the
+    stream is rebuilt into exactly that.
+
+    `tool_calls` arrive in fragments keyed by `index`: the id and name once, the
+    arguments as pieces of a JSON string. `usage` comes in a last chunk with no
+    choices (`stream_options.include_usage`). `reasoning_content` is dropped, as
+    the non-streaming path never returned it either.
+
+    A gateway reports a mid-stream failure as a `{"error": ...}` chunk. That and
+    a stream that stops before `[DONE]` with no finish_reason are both raised as
+    transient: the request was accepted, so a second attempt can succeed.
+    """
+    content: list[str] = []
+    calls: dict[int, dict] = {}
+    finish = None
+    usage = None
+    done = False
+    for line in lines:
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            done = True
+            break
+        if not payload:
+            continue
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            message = f"stream error from {endpoint}: {json.dumps(chunk['error'])[:300]}"
+            if rid:
+                message += f" [{REQUEST_ID_HEADER}: {rid}]"
+            raise TransientLLMError(message)
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", len(calls)), {
+                    "id": "", "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] = fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+    if not done and finish is None:
+        message = f"stream from {endpoint} ended before the response was complete"
+        if rid:
+            message += f" [{REQUEST_ID_HEADER}: {rid}]"
+        raise TransientLLMError(message)
+    message = {"role": "assistant", "content": "".join(content)}
+    if calls:
+        # A call to a tool with no parameters streams no argument fragments at
+        # all (seen live on `file_diff`), where the non-streaming answer says
+        # "{}". The message goes back into the transcript, so keep it valid JSON.
+        for c in calls.values():
+            if not c["function"]["arguments"].strip():
+                c["function"]["arguments"] = "{}"
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    return {
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": usage or {},
+    }
 
 
 def explain_empty_completion(data: dict) -> str:
