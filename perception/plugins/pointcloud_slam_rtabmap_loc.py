@@ -829,13 +829,13 @@ class RtabmapNativeLocalizer:
             try:
                 import sqlite3
                 import cv2
-                orb = cv2.ORB_create(1000)
+                orb = cv2.ORB_create(1500)
                 with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True) as con:
                     rows = con.execute(
                         'SELECT n.id, n.pose, d.image FROM Node n JOIN Data d ON n.id = d.id '
                         'WHERE n.pose IS NOT NULL AND d.image IS NOT NULL ORDER BY n.id'
                     ).fetchall()
-                stride = max(1, (len(rows) + 249) // 250)
+                stride = max(1, (len(rows) + 599) // 600)
                 for nid, pose_blob, img_blob in rows[::stride]:
                     if not pose_blob or len(pose_blob) < 48 or not img_blob:
                         continue
@@ -845,7 +845,9 @@ class RtabmapNativeLocalizer:
                     kp, des = orb.detectAndCompute(im, None)
                     if des is None or len(des) < 20:
                         continue
-                    pts = np.array([k.pt for k in kp], dtype=np.float32)
+                    order = np.argsort([-k.response for k in kp])
+                    pts = np.array([kp[i].pt for i in order], dtype=np.float32)
+                    des = np.ascontiguousarray(des[order])
                     pose = np.eye(4, dtype=np.float64)
                     pose[:3, :4] = np.frombuffer(pose_blob[:48], dtype='<f4').reshape(3, 4)
                     loaded.append((int(nid), pose, pts, des))
@@ -894,13 +896,32 @@ class RtabmapNativeLocalizer:
                 if local_kfs:
                     kfs = local_kfs
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            orb = cv2.ORB_create(1000)
+            orb = cv2.ORB_create(1500)
             kp_l, des_l = orb.detectAndCompute(gray, None)
             if des_l is None or len(des_l) < 20:
                 return
+            order_l = np.argsort([-k.response for k in kp_l])
+            pts_l = np.array([kp_l[i].pt for i in order_l], dtype=np.float32)
+            des_l = np.ascontiguousarray(des_l[order_l])
             bf = cv2.BFMatcher(cv2.NORM_HAMMING)
-            cands = []
+            # Stage 1: coarse retrieval using top-300 strongest keypoints (~25x faster).
+            des_l_coarse = des_l[:300]
+            coarse = []
             for nid, pose_kf, pts_kf, des_kf in kfs:
+                if self._closed:
+                    return
+                ms = bf.knnMatch(des_l_coarse, des_kf[:300], k=2)
+                n_good = sum(
+                    1 for pair in ms if len(pair) == 2 and pair[0].distance < 0.80 * pair[1].distance
+                )
+                if n_good >= 5:
+                    coarse.append((n_good, nid, pose_kf, pts_kf, des_kf))
+            if not coarse:
+                return
+            coarse.sort(key=lambda item: item[0], reverse=True)
+            # Stage 2: full 1500-feature matching + EPNP on top-6 coarse candidates.
+            cands = []
+            for _, nid, pose_kf, pts_kf, des_kf in coarse[:6]:
                 if self._closed:
                     return
                 ms = bf.knnMatch(des_l, des_kf, k=2)
@@ -921,10 +942,10 @@ class RtabmapNativeLocalizer:
             ], dtype=np.float64)
             cam_from_body_live = np.linalg.inv(body_from_cam)
             best = None
-            for _, nid, pose_kf, pts_kf, good in cands[:3]:
+            for _, nid, pose_kf, pts_kf, good in cands[:4]:
                 pts3d, pts2d = [], []
                 for m in good:
-                    u_l, v_l = kp_l[m.queryIdx].pt
+                    u_l, v_l = float(pts_l[m.queryIdx, 0]), float(pts_l[m.queryIdx, 1])
                     ix, iy = int(round(u_l)), int(round(v_l))
                     if 0 <= iy < h and 0 <= ix < w:
                         patch = depth_mm[max(0, iy - 1):min(h, iy + 2), max(0, ix - 1):min(w, ix + 2)]
