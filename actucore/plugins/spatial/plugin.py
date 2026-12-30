@@ -183,7 +183,6 @@ class SpatialActionSequencePlugin:
         # Effective restart-scoped values (only updated when model is rebuilt / restarted)
         self._eff_workspace_bounds_m = dict(self._workspace_bounds_m)
         self._eff_workspace_z_min_m = self._workspace_bounds_m["z"][0]
-        self._eff_self_collision_check = self._self_collision_check
         self._eff_collision_margin_m = self._collision_margin_m
         self._eff_urdf_topic_override = self._urdf_topic_override
         self._bound_skeleton_topic = ""
@@ -342,7 +341,6 @@ class SpatialActionSequencePlugin:
             self._q_startup = None
             self._eff_workspace_bounds_m = dict(collision.workspace_bounds_m)
             self._eff_workspace_z_min_m = collision.floor_z_m
-            self._eff_self_collision_check = self._self_collision_check
             self._eff_collision_margin_m = self._collision_margin_m
             self._eff_urdf_topic_override = self._urdf_topic_override
             self._frames.set_dynamic_frames(dyn_frames)
@@ -494,9 +492,9 @@ class SpatialActionSequencePlugin:
         if action == "execute":
             return self._handle_execute(args)
         if action == "stop_motion":
-            return self._handle_stop_motion(args)
+            return self._handle_stop_motion(args, system_interrupt=False)
         if action == "interrupt":
-            return self._handle_stop_motion({"part": "all"})
+            return self._handle_stop_motion({"part": "all"}, system_interrupt=True)
         return {"ok": False, "error": f"unknown action {action!r}"}
 
     # ── Lifecycle & Config Handlers ──────────────────────────────────────────
@@ -524,7 +522,7 @@ class SpatialActionSequencePlugin:
                 "workspace_z_min_m": self._eff_workspace_z_min_m,
                 "floor_guard_active": self._collision.floor_z_m is not None if self._collision is not None else False,
                 "com_guard_active": self._tree.support_radius_m is not None if self._tree is not None else False,
-                "self_collision_check": self._eff_self_collision_check,
+                "self_collision_check": self._self_collision_check,
                 "collision_margin_m": self._eff_collision_margin_m,
                 "urdf_topic": self._eff_urdf_topic_override or self._downstream_descriptor.get("urdf_topic", ""),
                 "topic_in": topic_in,
@@ -866,6 +864,8 @@ class SpatialActionSequencePlugin:
                 raise PlanError("card_not_running", "card is stopped; call start first")
             if self._tree is None or self._planner is None or self._engine is None:
                 raise PlanError("model_not_ready", "URDF model and downstream control_interface not loaded yet; start card first")
+            if require_running and self._engine.is_interrupt_latched():
+                raise PlanError("interrupt_latched", "motion halted by system interrupt; call start to re-arm")
             if self._q_meas is None:
                 raise PlanError("no_joint_observation", "no measured joint state received yet (fail-closed)")
             if self._last_joint_mono > 0.0 and (self._clock() - self._last_joint_mono) > self._max_joint_age_s:
@@ -1023,6 +1023,13 @@ class SpatialActionSequencePlugin:
         return fallback_q
 
     def _handle_move(self, args: dict) -> dict:
+        for bad_k in ("motion", "stop_on_contact"):
+            if bad_k in args and args[bad_k] is not None:
+                return {
+                    "ok": False,
+                    "error_code": "unsupported_argument",
+                    "error": f"top-level move does not accept {bad_k!r}; specify it on a move step inside execute",
+                }
         try:
             _, planner, engine, q_meas, q_obs = self._require_ready()
             plan = planner.plan_move(
@@ -1181,13 +1188,13 @@ class SpatialActionSequencePlugin:
             "ping_pong": plan.ping_pong,
         }
 
-    def _handle_stop_motion(self, args: dict) -> dict:
+    def _handle_stop_motion(self, args: dict, *, system_interrupt: bool = False) -> dict:
         with self._lock:
             engine = self._engine
         part = str(args.get("part") or "all")
         if engine is None:
             return {"ok": True, "stopped": True, "part": part, "global_estop": False}
-        return engine.stop_motion(part)
+        return engine.stop_motion(part, system_interrupt=system_interrupt)
 
     # ── ROS 2 Runtime Loop (optional in host unit tests) ─────────────────────
 

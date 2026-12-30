@@ -1823,6 +1823,16 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     assert by_part["head"].mode == "look_at"
     assert by_part["right_gripper"].mode == "aperture" and by_part["right_gripper"].aperture_value == pytest.approx(0.6)
     assert by_part["right_arm"].mode == "joint" and by_part["right_arm"].joint_values[0] == pytest.approx(0.1)
+    # Top-level move rejects unexposed 'motion'/'stop_on_contact' explicitly instead of silently ignoring
+    bad_mv = p_clean.dispatch("action_sequence", {"action": "move", "part": "right_arm", "position": [0.4, -0.2, 1.0], "motion": "avoid"})
+    assert bad_mv["ok"] is False and bad_mv["error_code"] == "unsupported_argument"
+    # System interrupt latches discrete moves until start() re-arms, while user stop_motion allows next move
+    assert p_clean.dispatch("action_sequence", {"action": "stop_motion", "part": "all"})["ok"] is True
+    assert p_clean.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "dry_run": True})["ok"] is True
+    assert p_clean.dispatch("action_sequence", {"action": "interrupt"})["interrupt_latched"] is True
+    blocked_after_int = p_clean.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "dry_run": True})
+    assert blocked_after_int["ok"] is False and blocked_after_int["error_code"] == "interrupt_latched"
+    p_clean._engine.clear_stop_latch()
     loop_pp = p_clean.dispatch("action_sequence", {
         "action": "execute",
         "steps": [{"type": "loop", "repeat": -1, "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}]}],

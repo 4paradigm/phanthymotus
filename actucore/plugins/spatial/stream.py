@@ -85,6 +85,7 @@ class MotionEngine:
         self._stream_obs_stamp_ms: int = 0
         self._stream_rx_mono: float = 0.0
         self._stopped_latch: bool = False
+        self._interrupt_latch: bool = False
         self._stopped_parts: set[str] = set()
 
         # Default part for legacy single-arm control/eef payloads
@@ -94,7 +95,12 @@ class MotionEngine:
     def clear_stop_latch(self) -> None:
         with self._lock:
             self._stopped_latch = False
+            self._interrupt_latch = False
             self._stopped_parts.clear()
+
+    def is_interrupt_latched(self) -> bool:
+        with self._lock:
+            return self._interrupt_latch
 
     def motion_status(self) -> dict[str, Any]:
         """Thread-safe snapshot of current motion execution state (morphology-agnostic)."""
@@ -136,6 +142,8 @@ class MotionEngine:
 
     def start_trajectory(self, action_id: str | None, traj: PlannedTrajectory, q_meas: np.ndarray) -> None:
         with self._lock:
+            if self._interrupt_latch:
+                raise RuntimeError("motion is latched stopped by system interrupt; call start to re-arm")
             prev_id = self._active_action_id
             # Always re-anchor to live measured pose so preempted trajectories never jump
             self._q_cmd = np.asarray(q_meas, dtype=float).copy()
@@ -170,7 +178,7 @@ class MotionEngine:
         if prev_id and prev_id != action_id:
             self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "preempted"}))
 
-    def stop_motion(self, part: str = "all") -> dict[str, Any]:
+    def stop_motion(self, part: str = "all", *, system_interrupt: bool = False) -> dict[str, Any]:
         target_part = str(part or "all").strip()
         prev_id = None
         with self._lock:
@@ -206,9 +214,11 @@ class MotionEngine:
             self._stream_tasks = []
             self._mode = "idle"
             self._stopped_latch = True
+            if system_interrupt:
+                self._interrupt_latch = True
         if prev_id:
-            self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "stop_motion", "scope": "all", "requested_part": target_part}))
-        return {"ok": True, "stopped": True, "part": "all", "scope": "all", "global_estop": False}
+            self._emit(ActiveActionEvent(prev_id, "stopped", {"reason": "interrupt" if system_interrupt else "stop_motion", "scope": "all", "requested_part": target_part}))
+        return {"ok": True, "stopped": True, "part": "all", "scope": "all", "global_estop": False, "interrupt_latched": system_interrupt}
 
     # ── Multi-part control/eef ingestion ─────────────────────────────────────
 
