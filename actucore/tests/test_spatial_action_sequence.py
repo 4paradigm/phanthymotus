@@ -111,6 +111,7 @@ PRISMATIC_DESC = {
         {"name": "right_gripper", "offset": 9, "count": 1, "unit": "ratio", "resource": "gripper", "cost_tier": 0},
     ],
     "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+    "disabled_collision_pairs": [["head_link", "prismatic_link"]],
 }
 
 REVOLUTE_TORSO_URDF = """<?xml version="1.0"?>
@@ -1674,7 +1675,8 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     })
     assert res["ok"] is True
     assert plugin._engine.stream_watchdog_ms == pytest.approx(120.0)
-    assert plugin._max_joint_age_s == pytest.approx(max(0.2, 1.5 * 0.15))
+    assert plugin._max_joint_age_s == pytest.approx(max(0.2, 0.15))
+    assert plugin.dispatch("action_sequence", {"action": "info"})["max_joint_age_ms"] == pytest.approx(200.0)
     assert plugin._downstream_descriptor["rate"]["watchdog_ms"] == 120
 
     # 2. _handle_stop() cleared _q_meas -> movej refuses with no_joint_observation
@@ -2081,9 +2083,16 @@ def test_cylinder_disk_capsule_geometry_and_stationary_pair_isolation():
     # 3. control_stream.negotiate.ttl_ms with min_ttl_ms prevents 50 ms jitter stutter while respecting watchdog caps
     from plugins.control_stream import negotiate as ctrl_negotiate
     from plugins.spatial.plugin import SPATIAL_MIN_TTL_MS
-    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 180
-    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 120, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 120
-    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 150}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 150
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 80
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 60, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 60
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 70}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 70
+    # 3b. parallel arc missing center / bad radius returns actionable template
+    bad_parc = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"parallel": [{"type": "arc", "part": "right_arm"}]}],
+    })
+    assert bad_parc["ok"] is False and bad_parc["error_code"] == "missing_field"
+    assert "template" in bad_parc and "center" in bad_parc["template"] and "radius" in bad_parc["template"]
     # 4. wait step accepts both duration_s and duration alias
     w_res = plugin.dispatch("action_sequence", {
         "action": "execute",
@@ -2130,7 +2139,6 @@ def test_cross_robot_generalization_contracts():
                 "unit": "rad",
                 "resource": "neck",  # non-'head' resource name, disambiguated by explicit task_kind
                 "task_kind": "look_at",
-                "following_error_max": 0.40,
             }
         ],
     }
@@ -2139,7 +2147,6 @@ def test_cross_robot_generalization_contracts():
     assert opt_tree.parts["neck"].tip_link == "camera_optical_frame"
     # REP-103 optical frame has +Z pointing along base +X at q_nom -> auto-detected as (0, 0, 1)
     assert opt_tree.parts["neck"].optical_axis_local == pytest.approx((0.0, 0.0, 1.0), abs=1e-6)
-    assert opt_tree.parts["neck"].following_error_max == pytest.approx(0.40)
 
     # Neutral gaze should report pointing_dir=[1,0,0], azimuth=0, elevation=0
     p_opt = SpatialActionSequencePlugin({"self_collision_check": False})
@@ -2181,17 +2188,16 @@ def test_cross_robot_generalization_contracts():
     with pytest.raises(ValueError, match="optical_axis"):
         KinematicTree(optical_urdf, bad_opt_desc)
 
-    # 2. Velocity-adaptive following error guard + per-group following_error_max override
+    # 2. Velocity-adaptive following error guard
     engine = p_opt._engine
     assert engine is not None
-    # Per-group following_error_max=0.40 overrides default 0.26
-    assert engine._joint_following_limit(0, qd_cmd_i=None) == pytest.approx(0.40)
+    assert engine._joint_following_limit(0, qd_cmd_i=None) == pytest.approx(0.26)
     lim_static = engine._joint_following_limit(0, qd_cmd_i=0.0)
     lim_fast = engine._joint_following_limit(0, qd_cmd_i=1.2)
-    assert lim_static < 0.20  # tight at rest
-    assert lim_fast == pytest.approx(0.40)  # opens smoothly up to group cap at high speed
-    # Small lag (0.18 rad) trips at rest (qd=0) but passes during fast sweep (qd=1.0)
-    q_cmd = np.array([0.18, 0.0])
+    assert lim_static < 0.12  # tight at rest
+    assert lim_fast == pytest.approx(0.26)  # opens smoothly up to configured cap at high speed
+    # Small lag (0.15 rad) trips at rest (qd=0) but passes during fast sweep (qd=1.0)
+    q_cmd = np.array([0.15, 0.0])
     q_meas = np.array([0.0, 0.0])
     ex_rest, _, _ = engine._check_following_error(q_cmd, q_meas, qd_cmd=np.array([0.0, 0.0]))
     ex_fast, _, _ = engine._check_following_error(q_cmd, q_meas, qd_cmd=np.array([1.0, 0.0]))

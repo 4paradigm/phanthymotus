@@ -72,13 +72,6 @@ class MotionEngine:
         self._last_qd_cmd: np.ndarray = np.zeros(tree.dof, dtype=float)
         self._mode: str = "idle"  # idle | trajectory | stream | stopping
 
-        # Optional per-joint following-error ceiling declared by driver descriptor.groups[].following_error_max
-        self._joint_following_cap_override: list[float | None] = [None] * tree.dof
-        for pspec in tree.parts.values():
-            if pspec.following_error_max is not None:
-                for idx_p in pspec.act_indices:
-                    self._joint_following_cap_override[idx_p] = float(pspec.following_error_max)
-
         # Discrete trajectory cursor
         self._active_action_id: str | None = None
         self._traj: PlannedTrajectory | None = None
@@ -442,10 +435,7 @@ class MotionEngine:
         return frozenset()
 
     def _joint_following_cap(self, idx: int) -> float:
-        """Static/maximum per-joint following-error ceiling (driver per-group override or global config)."""
-        override = self._joint_following_cap_override[idx]
-        if override is not None:
-            return override
+        """Maximum per-joint following-error ceiling (prismatic m vs revolute rad)."""
         if self.tree.act_types[idx] == "prismatic":
             return self.following_error_m
         return self.following_error_rad

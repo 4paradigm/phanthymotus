@@ -34,18 +34,17 @@ log = logging.getLogger(__name__)
 _RESTART_CONFIG_KEYS = frozenset(("collision_margin_m", "urdf_topic"))
 _HOT_CONFIG_KEYS = frozenset(("workspace_bounds_m",))
 _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
-# self_collision_check, following_error_rad, and following_error_m are deploy-YAML-only
-# (following error is velocity-adaptive and per-group overridable via descriptor.groups[].following_error_max).
+# self_collision_check, following_error_rad, and following_error_m are deploy-YAML-only.
 
-# Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms:
-# 1.5 * 333.0 ms = 500 ms local staleness window, matching navi's 500 ms default.
-DEFAULT_MAX_OBS_AGE_MS = 333.0
-SPATIAL_MIN_TTL_MS = 180.0
+# Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms
+# (500 ms matches navi's default; when descriptor declares max_obs_age_ms, match it 1:1).
+DEFAULT_MAX_OBS_AGE_MS = 500.0
+SPATIAL_MIN_TTL_MS = 80.0
 
 
 def _joint_staleness_limit_s(rate_cfg: dict[str, Any]) -> float:
     obs_age_ms = float(rate_cfg.get("max_obs_age_ms") or DEFAULT_MAX_OBS_AGE_MS)
-    return max(0.2, 1.5 * obs_age_ms / 1000.0)
+    return max(0.2, obs_age_ms / 1000.0)
 
 
 def _is_abs_topic(topic: Any) -> bool:
@@ -511,6 +510,7 @@ class SpatialActionSequencePlugin:
                     if self._last_joint_mono > 0.0
                     else None
                 ),
+                "max_joint_age_ms": round(self._max_joint_age_s * 1000.0, 1),
                 "obs_stamp_degraded": self._obs_stamp_degraded,
                 "q_nom_source": self._tree.q_nom_source if self._tree is not None else None,
                 "pruned_collision_pairs": list(self._collision.pruned_pairs) if self._collision is not None else [],

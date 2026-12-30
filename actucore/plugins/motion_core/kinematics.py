@@ -182,7 +182,6 @@ class PartSpec:
     joint_types: tuple[str, ...] = ()
     parent_part: str | None = None
     optical_axis_local: tuple[float, float, float] = (1.0, 0.0, 0.0)
-    following_error_max: float | None = None
 
 
 def _axis_str_to_vec(axis_str: str) -> np.ndarray:
@@ -541,20 +540,6 @@ class KinematicTree:
             else:
                 task_kind = "pose"
 
-            raw_ferr = g.get("following_error_max")
-            following_error_max: float | None = None
-            if raw_ferr is not None:
-                if isinstance(raw_ferr, bool) or not isinstance(raw_ferr, (int, float)):
-                    raise ValueError(
-                        f"descriptor.groups[{gname!r}].following_error_max must be a positive number"
-                    )
-                f_val = float(raw_ferr)
-                if not math.isfinite(f_val) or f_val <= 0.0:
-                    raise ValueError(
-                        f"descriptor.groups[{gname!r}].following_error_max must be finite and > 0"
-                    )
-                following_error_max = f_val
-
             raw_opt_axis = g.get("optical_axis")
             if raw_opt_axis is not None:
                 if (
@@ -605,7 +590,6 @@ class KinematicTree:
                 cost_tier=tier,
                 joint_types=jtypes,
                 optical_axis_local=optical_axis_local,
-                following_error_max=following_error_max,
             )
             self.parts[gname] = spec
 

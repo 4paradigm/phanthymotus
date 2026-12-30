@@ -392,44 +392,13 @@ class CollisionChecker:
         self._rebuild_pairs()
 
     def _rebuild_pairs(self) -> None:
+        """Build active collision check pairs strictly from topology + driver-declared exclusions.
+
+        Never silently auto-prunes pairs by pose sampling: invariant mechanical housing overlaps
+        must be declared explicitly in ``descriptor.disabled_collision_pairs``.
+        """
         new_check_pairs: list[tuple[int, int]] = []
         fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
-        # Sample 5 full-range joint configurations in addition to q_nom.
-        # A non-adjacent pair is pruned ONLY if its capsules overlap (< 0.0 m)
-        # across EVERY sampled configuration (permanent mechanical housing overlap
-        # such as multi-axis gimbals or nested cylinder sockets). Any pair that
-        # separates in even one configuration (e.g. an arm resting against the
-        # torso at startup) is NEVER pruned.
-        lo = self.tree.act_lower
-        hi = self.tree.act_upper
-        span = np.maximum(hi - lo, 0.0)
-        q_mid = 0.5 * (lo + hi)
-        q_samples = [
-            q_mid,
-            np.clip(lo + 0.25 * span, lo, hi),
-            np.clip(lo + 0.75 * span, lo, hi),
-            np.clip(q_mid + np.where(np.arange(self.tree.dof) % 2 == 0, 0.35, -0.35) * span, lo, hi),
-            np.clip(q_mid + np.where(np.arange(self.tree.dof) % 2 == 0, -0.35, 0.35) * span, lo, hi),
-        ]
-        fk_samples = [fk_nom] + [self.tree.forward_kinematics(q) for q in q_samples]
-        # Hard never-prune sets: a pair between a cost_tier==0 pose manipulator chain and a
-        # cost_tier>=1 shared/torso chain (or base/root) is NEVER auto-pruned, even if
-        # capsules overlap across all sampled poses.
-        manip_links: set[str] = set()
-        for pspec in self.tree.parts.values():
-            if pspec.task_kind == "pose" and pspec.cost_tier == 0:
-                manip_links.add(pspec.tip_link)
-                for jname in pspec.joint_names:
-                    uj = self.tree.joints.get(jname)
-                    if uj is not None:
-                        manip_links.add(uj.child)
-        torso_links: set[str] = {self.tree.root_link}
-        for i, jname in enumerate(self.tree.act_joint_names):
-            if self.tree.act_cost_tier[i] >= 1:
-                uj = self.tree.joints.get(jname)
-                if uj is not None:
-                    torso_links.add(uj.child)
-        pruned_pairs: list[tuple[str, str]] = []
         n = len(self.capsules)
         for i in range(n):
             ca = self.capsules[i]
@@ -442,31 +411,9 @@ class CollisionChecker:
                 key = tuple(sorted((ca.link, cb.link)))
                 if key in self._excluded_pairs:
                     continue
-                is_manip_vs_torso = (
-                    (ca.link in manip_links and cb.link in torso_links)
-                    or (cb.link in manip_links and ca.link in torso_links)
-                )
-                if not is_manip_vs_torso:
-                    always_overlapping = True
-                    for fk in fk_samples:
-                        pa1, pa2 = self._world_seg(ca, fk)
-                        pb1, pb2 = self._world_seg(cb, fk)
-                        _, _, dist = segment_segment_closest_points(pa1, pa2, pb1, pb2)
-                        if dist - (ca.radius + cb.radius) >= 0.0:
-                            always_overlapping = False
-                            break
-                    if always_overlapping:
-                        pruned_pairs.append(key)
-                        continue
                 new_check_pairs.append((i, j))
         self.check_pairs = new_check_pairs
-        self.pruned_pairs = [[a, b] for a, b in sorted(set(pruned_pairs))]
-        if pruned_pairs:
-            log.warning(
-                "CollisionChecker pruned %d invariant mechanical-housing overlap pair(s): %s",
-                len(pruned_pairs),
-                sorted(set(pruned_pairs)),
-            )
+        self.pruned_pairs = []
         # Precompute vectorized index & radius-sum arrays as one atomic tuple for lock-free reads in evaluate()
         if self.check_pairs:
             pair_i = np.array([p[0] for p in self.check_pairs], dtype=np.intp)

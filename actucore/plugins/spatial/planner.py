@@ -1150,14 +1150,6 @@ class TrajectoryPlanner:
         loop_start_seg = 0
         if int(repeat) != 1 and not ping_pong and segments:
             q_end = segments[-1].waypoints[-1]
-            d_full = float(np.max(np.abs(q_end - segments[0].waypoints[0])))
-            # Scan k = 1 .. N-1 to find the earliest entry boundary where the loop closes back
-            # (handles both 1-step parallel approach and multi-step sequential arm-raising approach).
-            if len(segments) >= 2 and d_full > 0.08:
-                for k in range(1, len(segments)):
-                    if float(np.max(np.abs(q_end - segments[k].waypoints[0]))) < 0.15:
-                        loop_start_seg = k
-                        break
             loop_body = segments[loop_start_seg:]
             can_merge_loop = len(loop_body) >= 2 and all(
                 not s.stop_on_contact and s.label != "wait" for s in loop_body
@@ -1453,13 +1445,37 @@ class TrajectoryPlanner:
             elif stype == "arc":
                 p0, R0 = self.tree.part_pose(pname, fk0)
                 arc_obj = sub.get("arc") if isinstance(sub.get("arc"), dict) else sub
+                arc_tpl = {
+                    "type": "arc",
+                    "part": pname,
+                    "frame": "base",
+                    "center": [round(float(v), 3) for v in p0],
+                    "radius": 0.08,
+                    "plane": "yz",
+                    "angle_deg": 360,
+                }
                 raw_c = arc_obj.get("center")
                 if raw_c is None:
-                    raise PlanError("missing_target", f"parallel arc for {pname!r} requires center")
+                    raise PlanError(
+                        "missing_field",
+                        f"parallel arc for {pname!r} requires center=[x,y,z] and radius>0",
+                        template=arc_tpl,
+                    )
                 c_b, _, _ = self.frames.transform_pose_to_base(str(sub.get("frame", "base")), raw_c, None, current_pos=p0, current_R=R0)
-                radius = float(arc_obj.get("radius", arc_obj.get("radius_m", 0.0)))
-                if radius <= 1e-4:
-                    raise PlanError("invalid_radius", f"parallel arc radius must be > 0 (got {radius})")
+                raw_r = arc_obj.get("radius", arc_obj.get("radius_m"))
+                if raw_r is None or isinstance(raw_r, (bool, list, dict)):
+                    raise PlanError(
+                        "invalid_radius",
+                        f"parallel arc for {pname!r} requires positive scalar radius (m)",
+                        template=arc_tpl,
+                    )
+                radius = float(raw_r)
+                if not math.isfinite(radius) or radius <= 1e-4:
+                    raise PlanError(
+                        "invalid_radius",
+                        f"parallel arc radius must be > 0 (got {radius})",
+                        template=arc_tpl,
+                    )
                 plane = str(arc_obj.get("plane", sub.get("plane", "xy"))).lower()
                 if plane == "xy":
                     u_ax, v_ax, n_ax = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
@@ -1469,8 +1485,16 @@ class TrajectoryPlanner:
                     u_ax, v_ax, n_ax = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0])
                 rel0 = p0 - c_b
                 theta0 = math.atan2(float(np.dot(rel0, v_ax)), float(np.dot(rel0, u_ax)))
-                ang_rad = math.radians(float(arc_obj.get("angle_deg", sub.get("angle_deg", 360.0))))
-                pitch_m = float(arc_obj.get("pitch_m", sub.get("pitch_m", 0.0)))
+                raw_ang = arc_obj.get("angle_deg", sub.get("angle_deg", 360.0))
+                raw_pitch = arc_obj.get("pitch_m", sub.get("pitch_m", 0.0))
+                if isinstance(raw_ang, (bool, list, dict)) or isinstance(raw_pitch, (bool, list, dict)):
+                    raise PlanError(
+                        "invalid_argument",
+                        f"parallel arc angle_deg and pitch_m must be scalar numbers",
+                        template=arc_tpl,
+                    )
+                ang_rad = math.radians(float(raw_ang))
+                pitch_m = float(raw_pitch)
                 p_end = c_b + radius * (math.cos(theta0 + ang_rad) * u_ax + math.sin(theta0 + ang_rad) * v_ax) + pitch_m * n_ax
                 arc_specs[pname] = (c_b, u_ax, v_ax, radius, theta0, ang_rad, pitch_m * n_ax)
                 starts[pname] = (p0, R0)
