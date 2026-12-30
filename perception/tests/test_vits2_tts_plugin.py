@@ -12,6 +12,7 @@ Run: python -m pytest perception/tests -q
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -66,6 +67,16 @@ def _fast_audio_gate(monkeypatch):
     monkeypatch.setattr(vits2, "SUBSCRIBER_SETTLE_MS", 0)
     monkeypatch.setattr(vits2, "SUBSCRIBER_WAIT_MS", 100)
     monkeypatch.setattr(vits2, "FRAME_INTERVAL_MS", 0)
+
+
+@pytest.fixture(autouse=True)
+def _no_hook_posts(monkeypatch):
+    """Speaking fires on_speaking and on_idle. The real fire_hook POSTs them to
+    agent-core (https://localhost:15678 unless AGENT_CORE_URL says otherwise)
+    from a sender thread that stays up for the rest of the pytest process, so
+    in this file it does nothing. Tests that check the hooks record them with
+    _fire_log."""
+    monkeypatch.setattr(vits2, "fire_hook", lambda name, params=None: None)
 
 
 @pytest.fixture
@@ -609,7 +620,10 @@ def test_speak_without_a_language_reads_by_context(monkeypatch, prepared):
 
     assert _wait_until(lambda: len(prepared) == 3)
     assert [call[1] for call in prepared] == ["auto", "auto", "auto"]
-    assert _installed(plugin).readings == ["", "", ""]
+    # readings is appended on the synth thread, one step after prepare's
+    # product reaches it: wait for the entries themselves instead of on
+    # prepared, or the third can still be missing when this asserts.
+    assert _wait_until(lambda: _installed(plugin).readings == ["", "", ""])
     assert state["loads"] == 1
 
 
@@ -659,13 +673,130 @@ def test_a_failing_language_step_still_speaks_the_original_text(monkeypatch, pre
 
 
 def test_speak_before_ready_keeps_its_language(monkeypatch, prepared):
+    fired = _fire_log(monkeypatch)
     plugin, executor, state = _plugin(monkeypatch, gated=True)
-    plugin.dispatch("tts", {"action": "speak", "text": "x", "reading_language": "en"})
+    plugin.dispatch("tts", {"action": "speak", "text": "x", "reading_language": "en",
+                            "error": True})
     assert state["entered"].wait(3)
     state["release"]()
 
     assert _wait_until(lambda: _installed(plugin) and _installed(plugin).spoken == ["<x>"])
     assert _installed(plugin).readings == ["en"]
+    # The utterance queued while the model loaded keeps its error flag too.
+    assert _wait_until(
+        lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
+    )
+
+
+# ── the speak error flag rides to the card on the hooks ──────────────────────
+
+def _fire_log(monkeypatch):
+    """Capture fire_hook calls; the worker resolves the module global at call time."""
+    fired = []
+    monkeypatch.setattr(
+        vits2, "fire_hook", lambda name, params=None: fired.append((name, params))
+    )
+    return fired
+
+
+def test_the_speak_error_flag_fires_on_speaking_with_the_error_state(
+        monkeypatch, prepared, completions):
+    """An utterance spoken with `error: true` tells the bound card on the hook:
+    on_speaking carries {"error": true} while it talks (the A3 face_play card
+    shows the error face first), on_idle closes the utterance out."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    plugin.dispatch("tts", {"action": "speak", "text": "查不到了", "error": True})
+
+    assert _wait_until(lambda: _installed(plugin).spoken == ["<查不到了>"])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", {"error": True}), ("on_idle", None)]
+    )
+    # The ACP completion comes right after on_idle. Waiting for it keeps it in
+    # this test: once the test is over it would go to the real _complete_action
+    # and POST to agent-core.
+    assert _wait_until(lambda: len(completions) == 1)
+
+
+def test_a_normal_speak_fires_on_speaking_without_params(monkeypatch, prepared, completions):
+    """No error flag, no params: the hook body stays {"hook": "on_speaking"}."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    plugin.dispatch("tts", {"action": "speak", "text": "好了"})
+
+    assert _wait_until(lambda: _installed(plugin).spoken == ["<好了>"])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", None), ("on_idle", None)]
+    )
+    assert _wait_until(lambda: len(completions) == 1)
+
+
+def test_a_topic_utterance_also_closes_with_on_idle(monkeypatch, prepared):
+    """Topic-driven utterances have no action_id, but on_idle still fires —
+    a face card bound to it must not stick on the talking face."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+    node = executor.nodes[0]
+
+    msg = vits2.String()
+    msg.data = json.dumps({"text": "遥控说话"})
+    node._text_callback(msg)
+
+    assert _wait_until(lambda: _installed(plugin).spoken == ["<遥控说话>"])
+    assert _wait_until(
+        lambda: fired == [("on_speaking", None), ("on_idle", None)]
+    )
+
+
+def test_a_mid_utterance_failure_still_closes_with_on_idle(monkeypatch, prepared, completions):
+    """on_speaking has been fired for the first frame; if synthesis fails
+    after that, the exception path must still fire on_idle or a card bound
+    to it stays on the talking face."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    def failing_stream(text, reading_language=None):
+        yield b"\x00" * (vits2.CHUNK_BYTES * vits2.PREBUFFER_FRAMES)
+        raise RuntimeError("TensorRT failed mid-stream")
+
+    monkeypatch.setattr(_installed(plugin), "synthesize_stream", failing_stream)
+    plugin.dispatch("tts", {"action": "speak", "text": "说话到一半失败"})
+
+    assert _wait_until(lambda: fired == [("on_speaking", None), ("on_idle", None)])
+    assert _wait_until(lambda: len(completions) == 1)
+
+
+def test_an_utterance_with_no_audio_fires_neither_hook(monkeypatch, prepared, completions):
+    """on_idle is paired with on_speaking on the normal path too: an utterance
+    that ends without ever producing a frame never told a card it was speaking,
+    so it must not send an on_idle on its own."""
+    fired = _fire_log(monkeypatch)
+    plugin, executor, _ = _plugin(monkeypatch)
+    plugin.dispatch("tts", {"action": "start", "input_topic": "/say"})
+    assert _wait_until(lambda: executor.nodes and executor.nodes[0].state == "running")
+
+    def silent_stream(text, reading_language=None):
+        return
+        yield  # pragma: no cover  (keeps this a generator that yields nothing)
+
+    monkeypatch.setattr(_installed(plugin), "synthesize_stream", silent_stream)
+    plugin.dispatch("tts", {"action": "speak", "text": "没有声音的一句话"})
+
+    # on_idle precedes the action completion, which is the point past which the
+    # utterance can no longer send a hook.
+    assert _wait_until(lambda: len(completions) == 1)
+    assert completions[0][2] == 0, "no frame was sent"
+    assert fired == []
 
 
 # ── the shared tts tool keeps its shape for every engine ─────────────────────
@@ -680,7 +811,7 @@ def test_each_card_action_shows_only_its_own_fields():
     assert schema["properties"]["action"]["enum"] == [
         "start", "stop", "speak", "info", "config", "interrupt", "support_language"]
     params = {action: spec["params"] for action, spec in schema["x-action-params"].items()}
-    assert params == {"speak": ["text", "reading_language"],
+    assert params == {"speak": ["text", "reading_language", "error"],
                       "interrupt": [], "support_language": []}
     assert schema["x-action-params"]["speak"]["required"] == ["text"]
     for name in ("instance_id", "turn_id"):

@@ -142,22 +142,89 @@ def _post_json(path: str, payload: dict, timeout: float) -> None:
     urllib.request.urlopen(request, timeout=timeout, context=_unverified_ssl_context())
 
 
-def fire_hook(name: str) -> None:
+# Pending hooks kept at most. While agent-core is unreachable each call waits
+# out its 2 s timeout, so speech queues hooks faster than the sender drains them
+# (two per ~3 s utterance). The bound keeps the backlog small and, once
+# agent-core is back, what it replays is the recent state rather than minutes of
+# stale on_speaking / on_idle pairs. In normal operation one or two hooks wait,
+# so the bound is never reached. Read once, here, to size the queue.
+_HOOK_QUEUE_MAX = 8
+_HOOK_QUEUE: queue.Queue = queue.Queue(maxsize=_HOOK_QUEUE_MAX)
+_HOOK_SENDER: threading.Thread | None = None
+_HOOK_SENDER_LOCK = threading.Lock()
+# Enqueued to tell a sender thread to exit. Tests start their own sender and
+# stop it with this; the module-level sender never receives one.
+_HOOK_STOP = object()
+
+
+def _send_hook(name: str, params: dict | None) -> None:
+    try:
+        body = {"hook": name}
+        if params:
+            body["params"] = params
+        _post_json("/api/hooks/fire", body, timeout=2)
+    except Exception as exc:
+        log.debug("[tts] hook %s failed: %s", name, exc)
+
+
+def _hook_sender() -> None:
+    while True:
+        item = _HOOK_QUEUE.get()
+        if item is _HOOK_STOP:
+            return
+        _send_hook(*item)
+
+
+def fire_hook(name: str, params: dict | None = None) -> None:
     """Fire an agent-core hook without blocking the caller.
+
+    ``params`` are merged into every bound card's call by agent-core (the
+    driver tts card sends ``on_speaking`` with ``{"error": true}`` the same way).
 
     on_speaking used to be a synchronous urlopen(timeout=2) inside the publish
     loop, fired after the pacing clock had already been latched — so the request
     latency was charged to the utterance's pacing budget and every frame after
     the prebuffer went out late. Hooks are advisory (LED state); they must never
     sit between two audio frames.
-    """
-    def _send():
-        try:
-            _post_json("/api/hooks/fire", {"hook": name}, timeout=2)
-        except Exception as exc:
-            log.debug("[tts] hook %s failed: %s", name, exc)
 
-    threading.Thread(target=_send, name=f"tts-hook-{name}", daemon=True).start()
+    One sender thread delivers calls in the order they were fired: on_speaking
+    must reach the card before the on_idle ending the same utterance, even for
+    a one-frame utterance. Each call still has its own 2 s timeout; the next
+    hook waits behind it at most that long. The queue put sits inside the
+    sender lock so the enqueue order is the call order even when two threads
+    fire concurrently.
+
+    The queue is bounded. When it is full the oldest pending hook is dropped to
+    make room, so a backlog never grows without limit. The sender never blocks
+    on it. While agent-core is unreachable the newest hook can still wait
+    behind a full queue of timing-out calls, about _HOOK_QUEUE_MAX * 2 s.
+    """
+    global _HOOK_SENDER
+    with _HOOK_SENDER_LOCK:
+        if _HOOK_SENDER is None or not _HOOK_SENDER.is_alive():
+            _HOOK_SENDER = threading.Thread(
+                target=_hook_sender, name="tts-hooks", daemon=True)
+            _HOOK_SENDER.start()
+        while True:
+            try:
+                _HOOK_QUEUE.put_nowait((name, params))
+                break
+            except queue.Full:
+                try:
+                    _HOOK_QUEUE.get_nowait()
+                except queue.Empty:
+                    pass   # the sender drained it between the two calls
+
+
+def utterance_error(item) -> bool:
+    """The speak `error` flag carried as the fifth queue field.
+
+    Public: the vits2 engine (and its tests) read the same field, so both
+    engines ask this module instead of restating the tuple layout. Set only by
+    the `speak` tool (`enqueue`); the other producers put shorter tuples, which
+    this reads as "not an error utterance".
+    """
+    return isinstance(item, tuple) and len(item) >= 5 and item[4] is True
 
 
 def _complete_action(action_id: str, text: str, frames_sent: int,
@@ -209,6 +276,20 @@ TOOLS = [
                     "type": "string",
                     "description": "Text to synthesize (required for action=speak)"
                 },
+                # Read by the card bound to on_speaking, not by the TTS: the A3
+                # face_play card shows its error face first when the sentence
+                # reports a failure. A tool failure the LLM explains in a normal
+                # sentence never raises, so agent-core's on_error never fires.
+                "error": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optional, action=speak. Set true only when this sentence tells "
+                                   "the user that something could not be done: it was tried and "
+                                   "the result is final, or the network or a device is down. Leave "
+                                   "it false while the task is still going, including after a "
+                                   "failed attempt that is being retried or worked around. "
+                                   "Does not change how the text is spoken"
+                },
                 # vits2-zh-en only; every other engine ignores it. A plain string,
                 # not an enum: the canvas debug panel preselects an enum's first
                 # value, which would force a reading on every test speak instead of auto.
@@ -229,7 +310,7 @@ TOOLS = [
             # routing-related is listed: instance_id comes from the canvas
             # binding, and a value the LLM made up would override it.
             "x-action-params": {
-                "speak": {"params": ["text", "reading_language"], "required": ["text"],
+                "speak": {"params": ["text", "reading_language", "error"], "required": ["text"],
                           "description": "Say this text"},
                 "interrupt": {"params": [],
                               "description": "Stop what is being said now and drop "
@@ -1576,7 +1657,7 @@ class _TTSNode(Node):
         with self._interrupt_lock:
             return self._interrupt_gen
 
-    def enqueue(self, text: str, trace_id: str = '', action_id: str = ''):
+    def enqueue(self, text: str, trace_id: str = '', action_id: str = '', error: bool = False):
         if self.state != "running":
             raise RuntimeError("TTS not running; call start first")
         # One queue item = one utterance = one EOF = one ACP action. The 280-char
@@ -1584,7 +1665,7 @@ class _TTSNode(Node):
         # segment on the queue as its own utterance, so a long text emitted an
         # EOF and reset the pacing clock every 280 characters, and the gap
         # between segments was a full synthesis with no audio flowing at all.
-        self._text_queue.put((text, trace_id, action_id, self._current_gen()))
+        self._text_queue.put((text, trace_id, action_id, self._current_gen(), error))
 
     @staticmethod
     def _split_text(text: str, max_chars: int = 280) -> list:
@@ -1628,6 +1709,7 @@ class _TTSNode(Node):
             # formats. A missing gen means "cannot be stale", so such an item is
             # always played rather than silently dropped.
             _gen = None
+            _error = utterance_error(item)
             if isinstance(item, tuple):
                 if len(item) >= 4:
                     text, _trace_id, _action_id, _gen = item[:4]
@@ -1659,6 +1741,10 @@ class _TTSNode(Node):
             # would wedge that thread forever. Bound before the try so the
             # finally can always reach it.
             utterance_abort = threading.Event()
+            # Whether on_speaking was fired for this utterance; the exception
+            # path closes the pair with on_idle so a card bound to it does not
+            # stay in the talking state after a mid-utterance failure.
+            speaking_notified = False
             try:
                 t_start = _time.monotonic()
                 t_start_wall = _time.time()  # wall-clock for perf span
@@ -1680,7 +1766,7 @@ class _TTSNode(Node):
 
                 def emit(frame: bytes) -> None:
                     """Pace and publish one frame; latches the clock on the first."""
-                    nonlocal t0, t0_wall
+                    nonlocal t0, t0_wall, speaking_notified
                     if t0 is None:
                         # Backdate by the frames already in the prebuffer so all
                         # of them are due in the past and go out in one burst —
@@ -1688,7 +1774,8 @@ class _TTSNode(Node):
                         now = _time.monotonic()
                         t0 = now - max(0, len(prebuf) - 1) * FRAME_INTERVAL_S
                         t0_wall = _time.time()
-                        fire_hook("on_speaking")
+                        fire_hook("on_speaking", {"error": True} if _error else None)
+                        speaking_notified = True
                     target = t0 + frames_sent * FRAME_INTERVAL_S
                     now = _time.monotonic()
                     if now < target:
@@ -1836,12 +1923,22 @@ class _TTSNode(Node):
                     pass
 
                 # ACP: 推送动作完成回调到 Agent Core
-                # Also fire on_idle hook (LED off immediately after playback)
-                if _action_id:
+                # Also fire on_idle hook (LED off immediately after playback).
+                # Every utterance end fires it, not just action-bearing ones:
+                # README_dev documents "speakers also fire it when speech ends",
+                # and a face card bound to on_idle must not stick on the talking
+                # face after a topic-driven utterance. Paired with on_speaking,
+                # as on the exception path: an utterance interrupted before its
+                # first frame never told a card it was speaking.
+                if speaking_notified:
                     fire_hook("on_idle")
+                speaking_notified = False
+                if _action_id:
                     _complete_action(_action_id, text, frames_sent, was_interrupted)
             except Exception as e:
                 log.error(f"[tts] synthesis error: {e}", exc_info=True)
+                if speaking_notified:
+                    fire_hook("on_idle")
                 _complete_action(_action_id, text, 0, interrupted=True)
                 self._publish_eof()
             finally:
@@ -2116,6 +2213,9 @@ class SherpaOnnxTTSPlugin:
             text = args.get("text", "")
             if not text:
                 raise ValueError("text is required")
+            error = args.get("error", False)
+            if not isinstance(error, bool):
+                raise ValueError("error must be a boolean")
             # Find any existing running node to reuse
             with self._nodes_lock:
                 node = None
@@ -2145,7 +2245,7 @@ class SherpaOnnxTTSPlugin:
             # ACP: 生成 action_id
             import uuid as _uuid
             action_id = f"speak-{_uuid.uuid4().hex[:8]}"
-            node.enqueue(text, trace_id=args.get('_trace_id', ''), action_id=action_id)
+            node.enqueue(text, trace_id=args.get('_trace_id', ''), action_id=action_id, error=error)
             return {"status": "queued", "action_id": action_id, "text": text}
 
         elif action == "config":
