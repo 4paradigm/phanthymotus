@@ -1370,15 +1370,14 @@ class SpatialActionSequencePlugin:
                     out.data = json.dumps(wire)
                     cmd_pub.publish(out)
                 except Exception as exc:
-                    log.error("spatial control loop fault; stopping motion: %s", exc)
+                    err_msg = str(exc)[:300]
+                    log.error("spatial control loop fault; stopping card: %s", err_msg)
+                    try:
+                        self._handle_stop()
+                    except Exception:
+                        pass
                     with self._lock:
-                        self._error = str(exc)[:300]
-                        self._running = False
-                        self._starting = False
-                        self._stop_ev.set()
-                        eng = self._engine
-                    if eng is not None:
-                        eng.stop_motion("all")
+                        self._error = err_msg
                     break
         finally:
             with self._lock:

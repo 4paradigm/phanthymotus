@@ -2349,6 +2349,34 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     max_allowed_step = float(tree.act_max_vel[r_idx]) * 0.1 * 0.02 + 1e-9
     assert float(q_out[r_idx]) <= max_allowed_step
 
+    # 5. Multi-step execute reports failed_step_index and parallel collision_hint on overlapping targets
+    p_diag = _make_loaded_plugin()
+    fail_exec = p_diag.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [
+            {"type": "wait", "duration_s": 0.1},
+            {"type": "move", "part": "right_arm", "frame": "base", "position": [2.5, 0.0, 1.0]},
+        ],
+    })
+    assert fail_exec["ok"] is False and fail_exec.get("failed_step_index") == 1
+    assert fail_exec.get("failed_step_target") == [2.5, 0.0, 1.0]
+    fail_par = p_diag.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [
+            {
+                "parallel": [
+                    {"type": "move", "part": "left_arm", "frame": "base", "position": [2.0, 0.0, 1.0]},
+                    {"type": "move", "part": "right_arm", "frame": "base", "position": [2.0, 0.0, 1.0]},
+                ]
+            }
+        ],
+    })
+    assert fail_par["ok"] is False and fail_par.get("failed_step_index") == 0
+    assert "collision_hint" in fail_par and "part_errors_m" in fail_par
+
+
 
 
 

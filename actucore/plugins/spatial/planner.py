@@ -1079,32 +1079,40 @@ class TrajectoryPlanner:
                 continue
 
             # Parallel group: either [stepA, stepB] or {"parallel": [stepA, stepB], "lock_relative_pose": true}
-            if isinstance(raw_step, list) or (isinstance(raw_step, dict) and "parallel" in raw_step):
-                if isinstance(raw_step, list):
-                    sub_steps = raw_step
-                    lock_rel = False
-                    step_speed = speed
+            try:
+                if isinstance(raw_step, list) or (isinstance(raw_step, dict) and "parallel" in raw_step):
+                    if isinstance(raw_step, list):
+                        sub_steps = raw_step
+                        lock_rel = False
+                        step_speed = speed
+                    else:
+                        sub_steps = raw_step.get("parallel") or []
+                        lock_rel = bool(raw_step.get("lock_relative_pose", False))
+                        step_speed = _opt_float(raw_step.get("speed"), speed, "parallel.speed")
+                    seg_plan = self._plan_parallel_group(
+                        q_cur,
+                        sub_steps,
+                        lock_relative_pose=lock_rel,
+                        default_speed=step_speed,
+                        q_obs=q_obs,
+                    )
+                elif isinstance(raw_step, dict):
+                    step_speed = _opt_float(raw_step.get("speed"), speed, "step.speed")
+                    seg_plan = self._plan_single_step(
+                        q_cur,
+                        raw_step,
+                        default_speed=step_speed,
+                        q_obs=q_obs,
+                    )
                 else:
-                    sub_steps = raw_step.get("parallel") or []
-                    lock_rel = bool(raw_step.get("lock_relative_pose", False))
-                    step_speed = _opt_float(raw_step.get("speed"), speed, "parallel.speed")
-                seg_plan = self._plan_parallel_group(
-                    q_cur,
-                    sub_steps,
-                    lock_relative_pose=lock_rel,
-                    default_speed=step_speed,
-                    q_obs=q_obs,
-                )
-            elif isinstance(raw_step, dict):
-                step_speed = _opt_float(raw_step.get("speed"), speed, "step.speed")
-                seg_plan = self._plan_single_step(
-                    q_cur,
-                    raw_step,
-                    default_speed=step_speed,
-                    q_obs=q_obs,
-                )
-            else:
-                raise PlanError("invalid_step", f"step {step_idx} must be a dict or parallel list")
+                    raise PlanError("invalid_step", f"step {step_idx} must be a dict or parallel list")
+            except PlanError as exc:
+                if "failed_step_index" not in exc.details:
+                    exc.details["failed_step_index"] = step_idx
+                    if isinstance(raw_step, dict) and "position" in raw_step:
+                        exc.details["failed_step_target"] = raw_step.get("position")
+                    exc.message = f"step {step_idx}: {exc.message}"
+                raise
 
             for seg in seg_plan.segments:
                 if seg.waypoints.shape[0] > 0:
@@ -1543,6 +1551,33 @@ class TrajectoryPlanner:
         # instead of burning through 12 Cartesian waypoints first.
         has_look_at_only_clamped = False
         sr_goal_pre: Any = None
+        def _parallel_fail_details(q_ref: np.ndarray) -> dict[str, Any]:
+            det: dict[str, Any] = {}
+            fk_ref = self.tree.forward_kinematics(q_ref, q_obs)
+            per_part: dict[str, float] = {}
+            pose_pts: list[tuple[str, np.ndarray]] = []
+            for t in tasks:
+                if t.mode == "pose" and t.part in goals:
+                    p_act, _ = self.tree.part_pose(t.part, fk_ref)
+                    p_des, p_mask, _ = goals[t.part]
+                    err_v = (p_des - p_act) * p_mask.astype(float)
+                    per_part[t.part] = round(float(np.linalg.norm(err_v)), 4)
+                    pose_pts.append((t.part, p_des))
+            if per_part:
+                det["part_errors_m"] = per_part
+            for i_a in range(len(pose_pts)):
+                for i_b in range(i_a + 1, len(pose_pts)):
+                    pa, va = pose_pts[i_a]
+                    pb, vb = pose_pts[i_b]
+                    sep = float(np.linalg.norm(va - vb))
+                    if sep < 0.12:
+                        det["collision_hint"] = (
+                            f"targets for {pa} and {pb} are only {sep * 100:.1f} cm apart; "
+                            "increase separation to avoid self-collision"
+                        )
+                        break
+            return det
+
         if not arc_specs:
             sr_goal_pre = self.solver.solve_ik(
                 q_cur,
@@ -1565,6 +1600,7 @@ class TrajectoryPlanner:
                 raise PlanError(
                     "parallel_ik_failed",
                     f"parallel goal unreachable (pos_err={sr_goal_pre.max_pos_err_m:.4f} m, rot_err={sr_goal_pre.max_rot_err_rad:.3f} rad)",
+                    **_parallel_fail_details(sr_goal_pre.q_next),
                 )
 
         # Interpolate synchronously so bimanual relative pose / arcs hold throughout the path
@@ -1626,7 +1662,7 @@ class TrajectoryPlanner:
             # When relative pose is not locked and no arc is requested, fall back to coupled joint-space
             # interpolation (matching single-arm plan_move auto fallback, e.g. lifting from straight-arm zero).
             if lock_relative_pose or arc_specs:
-                raise PlanError("parallel_ik_failed", fail_msg)
+                raise PlanError("parallel_ik_failed", fail_msg, **_parallel_fail_details(q_iter))
             sr_goal = sr_goal_pre if sr_goal_pre is not None else self.solver.solve_ik(
                 q_cur, tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=80, pos_tol_m=0.010, restarts=2
             )
@@ -1634,6 +1670,7 @@ class TrajectoryPlanner:
                 raise PlanError(
                     "parallel_ik_failed",
                     f"{fail_msg}; joint-space fallback also unreachable (pos_err={sr_goal.max_pos_err_m:.4f} m, rot_err={sr_goal.max_rot_err_rad:.3f} rad)",
+                    **_parallel_fail_details(sr_goal.q_next),
                 )
             knots = [q_cur.copy(), sr_goal.q_next]
             any_torso = sr_goal.recruited_shared_ancestor
