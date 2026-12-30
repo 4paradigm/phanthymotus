@@ -3007,6 +3007,51 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 _api_pay.payment_manager = saved_pm
                 _api_pay.order_engine = saved_eng
 
+            # 7. handle_payment_hint CAS conflict does NOT mark attempt PAID prematurely -> retry transitions order to PAID_QUEUED
+            o_cas = await self.engine.create_order(
+                cashier_card_id='card_cas', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            o_cas_otn = self.store.get_order(o_cas['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_cas_otn)
+            orig_trans = self.store.transition_order
+            lose_once = {'flag': True}
+
+            def _flaky_trans(*args, **kwargs):
+                if lose_once['flag'] and kwargs.get('to_status') == 'PAID_QUEUED':
+                    lose_once['flag'] = False
+                    return None
+                return orig_trans(*args, **kwargs)
+
+            self.store.transition_order = _flaky_trans  # type: ignore[method-assign]
+            try:
+                r_conflict = await self.engine.handle_payment_hint(
+                    provider_id='mock_main', out_trade_no=o_cas_otn, auto_dispatch=False,
+                )
+            finally:
+                self.store.transition_order = orig_trans  # type: ignore[method-assign]
+            self.assertFalse(r_conflict['ok'])
+            self.assertTrue(r_conflict.get('state_conflict'))
+            # Attempt must NOT be marked PAID on a lost CAS, so retry books PAID_QUEUED cleanly
+            att_after_conflict = self.store.get_order(o_cas['order_id'])['active_attempt']
+            self.assertNotEqual(att_after_conflict['status'], 'PAID')
+            r_retry = await self.engine.handle_payment_hint(
+                provider_id='mock_main', out_trade_no=o_cas_otn, auto_dispatch=False,
+            )
+            self.assertTrue(r_retry['ok'])
+            self.assertTrue(r_retry.get('paid'))
+            self.assertEqual(self.store.get_order(o_cas['order_id'])['status'], 'PAID_QUEUED')
+
+            # 8. MANUAL_REVIEW orders remain in list_active_orders and block delete_provider; SQL cashier_card_id filter works
+            active_ids = {o['id'] for o in self.store.list_active_orders(50)}
+            self.assertIn(o_lk['order_id'], active_ids)  # o_lk is in MANUAL_REVIEW from check #4
+            with self.assertRaises(RuntimeError):
+                self.providers.delete_provider('mock_main')
+            filtered = self.store.list_active_orders(1, cashier_card_id='card_lk')
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual(filtered[0]['id'], o_lk['order_id'])
+
         asyncio.run(run())
 
 

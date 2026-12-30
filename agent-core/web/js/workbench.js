@@ -16,7 +16,11 @@ async function api(url, body) {
 
 async function conversationContext(target) {
   const layout = await api('/api/canvas/layout');
-  const coreIds = new Set((layout.cards || []).filter(c => c.mcpId === 'agentcore').map(c => c.id));
+  const coreIds = new Set(
+    (layout.cards || [])
+      .filter(c => c.mcpId === 'agentcore' && (!c.toolName || c.toolName === 'decision_core'))
+      .map(c => c.id),
+  );
   return {conversation_ready: (layout.execConnections || []).some(c => coreIds.has(c.fromCardId) &&
     c.toMcpId === target.mcp && c.toToolName === target.tool), tool: target.tool};
 }

@@ -836,10 +836,14 @@ class OrderEngine:
                 return {'ok': False, 'error': 'attempt_not_found'}
 
             # Idempotent short-circuit ONLY when THIS exact attempt was already marked PAID
-            # (or already refunded as a duplicate). A distinct second attempt arriving on an order
-            # already past AWAITING_PAYMENT MUST NOT be swallowed — it must be auto-refunded.
-            if attempt.get('status') in ('PAID', 'REFUNDED', 'REFUND_PENDING'):
-                if order['status'] == 'LATE_PAID' and attempt.get('status') == 'PAID':
+            # AND the order has already consumed it (moved past unpaid/closing states), or when
+            # this attempt was already refunded as a duplicate. Never short-circuit if the order
+            # is still in AWAITING_PAYMENT/PENDING_CHANGE_CONFIRM/CLOSING/CANCELLED/EXPIRED/LATE_PAID
+            # (e.g. after a CAS conflict or crash) so retries can finish booking or refunding!
+            if attempt.get('status') in ('REFUNDED', 'REFUND_PENDING'):
+                return {'ok': True, 'already_paid': True, 'idempotent': True, 'order': order}
+            if attempt.get('status') == 'PAID':
+                if order['status'] == 'LATE_PAID':
                     rf = await self._refunds.auto_refund(
                         order['id'],
                         reason_code='LATE_PAYMENT_AFTER_CLOSE',
@@ -847,7 +851,10 @@ class OrderEngine:
                         out_trade_no=out_trade_no,
                     )
                     return {'ok': True, 'late_paid': True, 'refund_result': rf, 'order': order}
-                return {'ok': True, 'already_paid': True, 'idempotent': True, 'order': order}
+                if order['status'] not in (
+                    'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM', 'CLOSING', 'CANCELLED', 'EXPIRED',
+                ):
+                    return {'ok': True, 'already_paid': True, 'idempotent': True, 'order': order}
 
             adapter = await asyncio.to_thread(self._providers.get_adapter, provider_id, require_enabled=False)
             q = await adapter.query_order(out_trade_no)
@@ -877,16 +884,12 @@ class OrderEngine:
             if str(q.currency or 'CNY').upper() != str(order['currency']).upper():
                 raise OrderError('Currency mismatch from gateway query', code='currency_mismatch')
 
-            await asyncio.to_thread(
-                self._store.update_attempt,
-                out_trade_no,
-                status='PAID',
-                provider_txn_id=q.provider_txn_id,
-                paid_at=q.paid_at or time.time(),
-            )
             provider = await asyncio.to_thread(self._providers.get_provider, provider_id)
+            paid_at_ts = q.paid_at or time.time()
 
             # Normal path: order was awaiting payment (or awaiting voice change confirm — payment wins!)
+            # Mark attempt PAID ONLY AFTER the order CAS transition succeeds so a lost CAS
+            # (state_conflict) never leaves attempt='PAID' to short-circuit gateway retries.
             if order['status'] in ('AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'):
                 await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 paid_order = await asyncio.to_thread(
@@ -901,6 +904,14 @@ class OrderEngine:
                     detail={'out_trade_no': out_trade_no, 'provider_txn_id': q.provider_txn_id, 'paid_fen': q.paid_fen},
                 )
                 if paid_order is not None:
+                    await asyncio.to_thread(
+                        self._store.update_attempt,
+                        out_trade_no,
+                        status='PAID',
+                        provider_txn_id=q.provider_txn_id,
+                        paid_at=paid_at_ts,
+                    )
+                    paid_order = await asyncio.to_thread(self._store.get_order, paid_order['id']) or paid_order
                     await publish_order_update(paid_order, provider)
                     if auto_dispatch:
                         self._dispatcher.schedule_dispatch(paid_order['id'])
@@ -928,6 +939,14 @@ class OrderEngine:
                 if late is None:
                     fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
                     return {'ok': False, 'state_conflict': True, 'status': fresh['status'], 'order': fresh}
+                await asyncio.to_thread(
+                    self._store.update_attempt,
+                    out_trade_no,
+                    status='PAID',
+                    provider_txn_id=q.provider_txn_id,
+                    paid_at=paid_at_ts,
+                )
+                late = await asyncio.to_thread(self._store.get_order, late['id']) or late
                 await publish_order_update(late, provider)
                 rf = await self._refunds.auto_refund(
                     late['id'],
@@ -940,10 +959,24 @@ class OrderEngine:
             # Guard against ever treating the primary paid attempt as a duplicate payment.
             active_otn = (order.get('active_attempt') or {}).get('out_trade_no')
             if active_otn and out_trade_no == active_otn and int(order.get('paid_fen') or 0) > 0:
+                await asyncio.to_thread(
+                    self._store.update_attempt,
+                    out_trade_no,
+                    status='PAID',
+                    provider_txn_id=q.provider_txn_id,
+                    paid_at=paid_at_ts,
+                )
                 return {'ok': True, 'idempotent_replay': True, 'order': order}
 
             # Any other post-payment/unexpected state with a genuinely distinct second out_trade_no:
             # NEVER silently keep a second/late payment — immediately refund THIS specific attempt!
+            await asyncio.to_thread(
+                self._store.update_attempt,
+                out_trade_no,
+                status='PAID',
+                provider_txn_id=q.provider_txn_id,
+                paid_at=paid_at_ts,
+            )
             dup_rf = await self._refunds.refund_duplicate_attempt(
                 order['id'],
                 out_trade_no=out_trade_no,
@@ -1307,9 +1340,9 @@ class OrderEngine:
                 return {'ok': False, 'error': '不允许跨收银台卡片查询其他收银台的订单。'}
             provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
             return {'ok': True, 'order': build_order_view(order, provider)}
-        active = await asyncio.to_thread(self._store.list_active_orders, 10)
-        if cashier_card_id:
-            active = [o for o in active if o.get('cashier_card_id') == cashier_card_id]
+        active = await asyncio.to_thread(
+            self._store.list_active_orders, 10, cashier_card_id=cashier_card_id,
+        )
         views = []
         for o in active:
             p = await asyncio.to_thread(self._providers.get_provider, o['provider_id'])

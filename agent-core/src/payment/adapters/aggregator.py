@@ -42,31 +42,46 @@ class AggregatorAdapter(PaymentAdapter):
     def _gateway_url(self) -> str:
         return validate_https_url(self.config.get('gateway_url', ''), 'gateway_url', required=True).rstrip('/')
 
+    def _sign_mode(self) -> str:
+        mode = str(self.config.get('sign_mode') or self.config.get('auth_mode') or 'rsa').strip().lower()
+        return 'hmac' if mode == 'hmac' else 'rsa'
+
     def _sign_body(self, ts: str, raw_body: bytes) -> str:
         key = (self.secrets.get('mch_private_key') or '').strip()
         if not key:
             raise ProviderConfigError('mch_private_key is required')
         msg = f'{ts}.'.encode('utf-8') + raw_body
-        if 'BEGIN ' in key and _HAS_CRYPTO:
-            priv = serialization.load_pem_private_key(key.encode('utf-8'), password=None)
-            return base64.b64encode(priv.sign(msg, padding.PKCS1v15(), hashes.SHA256())).decode('ascii')
-        return hmac.new(key.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+        if self._sign_mode() == 'hmac':
+            return hmac.new(key.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+        if 'BEGIN ' not in key or not _HAS_CRYPTO:
+            raise ProviderConfigError('Aggregator RSA sign_mode requires a PEM mch_private_key and cryptography')
+        priv = serialization.load_pem_private_key(key.encode('utf-8'), password=None)
+        return base64.b64encode(priv.sign(msg, padding.PKCS1v15(), hashes.SHA256())).decode('ascii')
 
     def _verify_sig(self, ts: str, raw_body: bytes, sig: str) -> None:
-        pub_key = (self.config.get('platform_public_key') or '').strip()
-        if not pub_key:
-            raise ProviderOperationError('platform_public_key is not configured', code='unconfigured')
         msg = f'{ts}.'.encode('utf-8') + raw_body
-        if 'BEGIN ' in pub_key and _HAS_CRYPTO:
+        if self._sign_mode() == 'hmac':
+            # Strictly read HMAC webhook secret from the 0600 vault (NEVER from non-secret config!).
+            secret = (self.secrets.get('webhook_secret') or '').strip()
+            if not secret:
+                raise ProviderOperationError('Aggregator HMAC webhook_secret is not configured', code='unconfigured')
+            expected = hmac.new(secret.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig.strip().lower(), expected.lower()):
+                raise ProviderOperationError('Aggregator HMAC signature mismatch', code='bad_signature')
+            return
+
+        # RSA mode: strictly verify RSA-SHA256 with platform_public_key PEM; NEVER downgrade to HMAC!
+        pub_key = (self.config.get('platform_public_key') or '').strip()
+        if not pub_key or 'BEGIN ' not in pub_key or not _HAS_CRYPTO:
+            raise ProviderOperationError(
+                'Aggregator RSA platform_public_key PEM is not configured or cryptography is unavailable',
+                code='unconfigured',
+            )
+        try:
             pub = serialization.load_pem_public_key(pub_key.encode('utf-8'))
-            try:
-                pub.verify(base64.b64decode(sig), msg, padding.PKCS1v15(), hashes.SHA256())
-                return
-            except (InvalidSignature, ValueError, TypeError) as exc:
-                raise ProviderOperationError('Aggregator RSA signature mismatch', code='bad_signature') from exc
-        expected = hmac.new(pub_key.encode('utf-8'), msg, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig.strip().lower(), expected.lower()):
-            raise ProviderOperationError('Aggregator HMAC signature mismatch', code='bad_signature')
+            pub.verify(base64.b64decode(sig), msg, padding.PKCS1v15(), hashes.SHA256())
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            raise ProviderOperationError('Aggregator RSA signature mismatch', code='bad_signature') from exc
 
     async def _request(self, method: str, path: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         ts = str(int(time.time()))

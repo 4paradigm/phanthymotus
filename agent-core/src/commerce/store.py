@@ -29,6 +29,8 @@ NON_TERMINAL_STATUSES = frozenset({
     'NEEDS_RECONCILIATION',
     'REFUNDING',
     'PARTIAL_REFUNDING',
+    'MANUAL_REVIEW',
+    'REFUND_MANUAL',
 })
 
 
@@ -903,6 +905,7 @@ class CommerceStore:
         statuses: list[str] | None = None,
         mcp_id: str | None = None,
         tool_name: str | None = None,
+        cashier_card_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         with self._lock:
@@ -923,6 +926,9 @@ class CommerceStore:
             if tool_name:
                 clauses.append('tool_name = ?')
                 args.append(tool_name)
+            if cashier_card_id:
+                clauses.append('cashier_card_id = ?')
+                args.append(cashier_card_id)
             if clauses:
                 q += ' WHERE ' + ' AND '.join(clauses)
             q += ' ORDER BY created_at DESC LIMIT ?'
@@ -930,8 +936,14 @@ class CommerceStore:
             rows = conn.execute(q, args).fetchall()
             return [self._hydrate_order(conn, r) for r in rows if r is not None]
 
-    def list_active_orders(self, limit: int = 20) -> list[dict[str, Any]]:
-        return self.list_orders(statuses=sorted(NON_TERMINAL_STATUSES), limit=limit)
+    def list_active_orders(
+        self, limit: int = 20, *, cashier_card_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.list_orders(
+            statuses=sorted(NON_TERMINAL_STATUSES),
+            cashier_card_id=cashier_card_id,
+            limit=limit,
+        )
 
     def list_recent_closed_orders_for_late_poll(
         self,

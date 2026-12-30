@@ -1186,17 +1186,33 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
             with self.assertRaises(reject_exc):
                 await ali.verify_webhook(headers={}, raw_body=b'out_trade_no=pm_1&sign=forged')
 
-            # 3. Aggregator (HMAC & RSA)
-            agg_empty = AggregatorAdapter('agg_neg', config={'base_url': 'https://agg.example.com', 'auth_mode': 'hmac'}, secrets={})
+            # 3. Aggregator (HMAC & RSA) — NEVER downgrade RSA to HMAC using public platform_public_key!
+            import hashlib as _hl, hmac as _hm
+            agg_empty = AggregatorAdapter('agg_neg', config={'gateway_url': 'https://agg.example.com', 'sign_mode': 'hmac'}, secrets={})
             with self.assertRaises(reject_exc):
                 await agg_empty.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
-            agg = AggregatorAdapter('agg_neg2', config={'base_url': 'https://agg.example.com', 'auth_mode': 'hmac'}, secrets={'hmac_secret': 'topsecret'})
+            agg_hmac = AggregatorAdapter(
+                'agg_neg2',
+                config={'gateway_url': 'https://agg.example.com', 'sign_mode': 'hmac', 'platform_public_key': 'public_not_secret'},
+                secrets={'webhook_secret': 'topsecret'},
+            )
             with self.assertRaises(reject_exc):
-                await agg.verify_webhook(headers={}, raw_body=body)
+                await agg_hmac.verify_webhook(headers={}, raw_body=body)
             with self.assertRaises(reject_exc):
-                await agg.verify_webhook(headers={'X-Timestamp': stale_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
+                await agg_hmac.verify_webhook(headers={'X-Timestamp': stale_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
             with self.assertRaises(reject_exc):
-                await agg.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
+                await agg_hmac.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
+            # Forging HMAC with non-secret platform_public_key MUST fail in both HMAC and RSA modes!
+            forged_pub_hmac = _hm.new(b'public_not_secret', f'{now_ts}.'.encode() + body, _hl.sha256).hexdigest()
+            with self.assertRaises(reject_exc):
+                await agg_hmac.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': forged_pub_hmac}, raw_body=body)
+            agg_rsa_nonpem = AggregatorAdapter(
+                'agg_neg3',
+                config={'gateway_url': 'https://agg.example.com', 'sign_mode': 'rsa', 'platform_public_key': 'public_not_secret'},
+                secrets={},
+            )
+            with self.assertRaises(reject_exc):
+                await agg_rsa_nonpem.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': forged_pub_hmac}, raw_body=body)
 
             # 4. Cloud Cashier
             cc_empty = CloudCashierAdapter('cc_neg', config={'base_url': 'https://cc.example.com'}, secrets={})
