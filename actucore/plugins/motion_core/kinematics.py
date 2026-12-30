@@ -181,6 +181,24 @@ class PartSpec:
     controllable_axes: tuple[str, ...] = ()
     joint_types: tuple[str, ...] = ()
     parent_part: str | None = None
+    optical_axis_local: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    following_error_max: float | None = None
+
+
+def _axis_str_to_vec(axis_str: str) -> np.ndarray:
+    """Convert signed axis label ('+x', '-y', '+z', ...) to a 3D unit vector."""
+    s = str(axis_str).strip().lower()
+    mapping = {
+        "+x": (1.0, 0.0, 0.0),
+        "-x": (-1.0, 0.0, 0.0),
+        "+y": (0.0, 1.0, 0.0),
+        "-y": (0.0, -1.0, 0.0),
+        "+z": (0.0, 0.0, 1.0),
+        "-z": (0.0, 0.0, -1.0),
+    }
+    if s not in mapping:
+        raise ValueError(f"invalid base axis specifier {axis_str!r}; expected one of +x/-x/+y/-y/+z/-z")
+    return np.asarray(mapping[s], dtype=float)
 
 
 # ── Unified URDF Kinematic Tree ──────────────────────────────────────────────
@@ -302,13 +320,16 @@ class KinematicTree:
             uj.name: make_transform(rpy_to_matrix(uj.origin_rpy), uj.origin_xyz)
             for uj in self._topo_joints
         }
+        self.base_frame_info: dict = self._build_base_frame_info()
+        self.base_forward_vec: np.ndarray = _axis_str_to_vec(self.base_frame_info["axes"]["forward"])
+        self.base_left_vec: np.ndarray = _axis_str_to_vec(self.base_frame_info["axes"]["left"])
+        self.base_up_vec: np.ndarray = _axis_str_to_vec(self.base_frame_info["axes"]["up"])
         self.parts: dict[str, PartSpec] = {}
         self.shared_ancestor_indices: tuple[int, ...] = ()
         self._build_parts()
         self.has_rotational_torso_pitch: bool = self._detect_rotational_torso_pitch()
         self.max_reach_m: float = self._estimate_max_reach_m()
         self.support_radius_m: float | None = self._descriptor_support_radius_m()
-        self.base_frame_info: dict = self._build_base_frame_info()
         # Precompute downstream link subtree for each actuated joint (for diagonal kinetic-energy inertia)
         self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()
 
@@ -482,6 +503,7 @@ class KinematicTree:
 
     def _build_parts(self) -> None:
         arm_chains: list[list[int]] = []
+        fk_nom = self.forward_kinematics(self.q_nom)
         for g in self.groups:
             gname = str(g["name"])
             off = int(g["offset"])
@@ -504,12 +526,72 @@ class KinematicTree:
             else:
                 tip_link = self._deepest_link_for_joints(jnames)
 
-            if res in ("gripper", "hand", "fingers") or unit in ("normalized", "ratio"):
+            raw_task_kind = g.get("task_kind")
+            if raw_task_kind is not None:
+                tk = str(raw_task_kind).strip().lower()
+                if tk not in ("pose", "look_at", "aperture"):
+                    raise ValueError(
+                        f"descriptor.groups[{gname!r}].task_kind must be 'pose', 'look_at', or 'aperture' (got {raw_task_kind!r})"
+                    )
+                task_kind = tk
+            elif res in ("gripper", "hand", "fingers") or unit in ("normalized", "ratio"):
                 task_kind = "aperture"
             elif res == "head":
                 task_kind = "look_at"
             else:
                 task_kind = "pose"
+
+            raw_ferr = g.get("following_error_max")
+            following_error_max: float | None = None
+            if raw_ferr is not None:
+                if isinstance(raw_ferr, bool) or not isinstance(raw_ferr, (int, float)):
+                    raise ValueError(
+                        f"descriptor.groups[{gname!r}].following_error_max must be a positive number"
+                    )
+                f_val = float(raw_ferr)
+                if not math.isfinite(f_val) or f_val <= 0.0:
+                    raise ValueError(
+                        f"descriptor.groups[{gname!r}].following_error_max must be finite and > 0"
+                    )
+                following_error_max = f_val
+
+            raw_opt_axis = g.get("optical_axis")
+            if raw_opt_axis is not None:
+                if (
+                    not isinstance(raw_opt_axis, (list, tuple))
+                    or len(raw_opt_axis) != 3
+                    or any(isinstance(v, bool) for v in raw_opt_axis)
+                ):
+                    raise ValueError(
+                        f"descriptor.groups[{gname!r}].optical_axis must be a 3-element numeric vector"
+                    )
+                v_opt = np.asarray([float(v) for v in raw_opt_axis], dtype=float)
+                n_opt = float(np.linalg.norm(v_opt))
+                if not np.all(np.isfinite(v_opt)) or n_opt < 1e-6:
+                    raise ValueError(
+                        f"descriptor.groups[{gname!r}].optical_axis must be a finite non-zero 3-vector"
+                    )
+                v_opt = v_opt / n_opt
+                optical_axis_local = (float(v_opt[0]), float(v_opt[1]), float(v_opt[2]))
+            elif task_kind == "look_at" and tip_link in fk_nom:
+                R_nom = fk_nom[tip_link][:3, :3]
+                best_ax = (1.0, 0.0, 0.0)
+                best_dot = -2.0
+                for ax in (
+                    (1.0, 0.0, 0.0),
+                    (-1.0, 0.0, 0.0),
+                    (0.0, 1.0, 0.0),
+                    (0.0, -1.0, 0.0),
+                    (0.0, 0.0, 1.0),
+                    (0.0, 0.0, -1.0),
+                ):
+                    d = float(np.dot(R_nom @ np.asarray(ax, dtype=float), self.base_forward_vec))
+                    if d > best_dot + 1e-9:
+                        best_dot = d
+                        best_ax = ax
+                optical_axis_local = best_ax
+            else:
+                optical_axis_local = (1.0, 0.0, 0.0)
 
             jtypes = tuple(self.act_types[i] for i in indices)
             spec = PartSpec(
@@ -522,6 +604,8 @@ class KinematicTree:
                 task_kind=task_kind,
                 cost_tier=tier,
                 joint_types=jtypes,
+                optical_axis_local=optical_axis_local,
+                following_error_max=following_error_max,
             )
             self.parts[gname] = spec
 
@@ -615,8 +699,9 @@ class KinematicTree:
             if T_child is None:
                 continue
             world_axis = T_child[:3, :3] @ uj.axis
-            # If rotational axis has significant horizontal component (pitch/roll), upright constraint applies
-            if math.hypot(float(world_axis[0]), float(world_axis[1])) > 0.35:
+            # If rotational axis has significant horizontal component (perpendicular to base_up_vec), upright constraint applies
+            horiz = world_axis - float(np.dot(world_axis, self.base_up_vec)) * self.base_up_vec
+            if float(np.linalg.norm(horiz)) > 0.35:
                 return True
         return False
 
@@ -704,7 +789,7 @@ class KinematicTree:
         return np.clip(M_diag / max(ref, 1e-4), 0.25, 200.0)
 
     def torso_tilt_rad(self, fk: dict[str, np.ndarray]) -> float:
-        """Tilt angle (rad) of shared torso +Z axis from vertical (0 when no rotational pitch)."""
+        """Tilt angle (rad) of shared torso up axis from vertical (0 when no rotational pitch)."""
         if not self.has_rotational_torso_pitch or not self.shared_ancestor_indices:
             return 0.0
         torso_link = self._deepest_link_for_joints(
@@ -713,18 +798,26 @@ class KinematicTree:
         T = fk.get(torso_link)
         if T is None:
             return 0.0
-        cos_tilt = max(-1.0, min(1.0, float(T[2, 2])))
+        up_cur = T[:3, :3] @ self.base_up_vec
+        cos_tilt = max(-1.0, min(1.0, float(np.dot(up_cur, self.base_up_vec))))
         return math.acos(cos_tilt)
 
     def _build_base_frame_info(self) -> dict:
         declared = self.descriptor.get("base_axes")
         if isinstance(declared, dict) and {"forward", "left", "up"} <= set(declared):
+            fwd = str(declared["forward"]).strip().lower()
+            left = str(declared["left"]).strip().lower()
+            up = str(declared["up"]).strip().lower()
+            # Validate axis strings fail-closed
+            _axis_str_to_vec(fwd)
+            _axis_str_to_vec(left)
+            _axis_str_to_vec(up)
             return {
                 "name": self.root_link or "base_link",
                 "axes": {
-                    "forward": str(declared["forward"]),
-                    "left": str(declared["left"]),
-                    "up": str(declared["up"]),
+                    "forward": fwd,
+                    "left": left,
+                    "up": up,
                 },
                 "source": "driver_declared",
             }
@@ -851,12 +944,12 @@ class KinematicTree:
         fk: dict[str, np.ndarray],
         optical_axis_local: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """2D/3D gaze task: align part's optical axis (+X by default) to point at target_m."""
+        """2D/3D gaze task: align part's optical axis (declared or auto-detected) to point at target_m."""
         p_head, R_head = self.part_pose(part_name, fk)
         axis_loc = (
             np.asarray(optical_axis_local, dtype=float)
             if optical_axis_local is not None
-            else np.array([1.0, 0.0, 0.0], dtype=float)
+            else np.asarray(self.parts[part_name].optical_axis_local, dtype=float)
         )
         u_cur = R_head @ (axis_loc / max(float(np.linalg.norm(axis_loc)), 1e-12))
         diff = np.asarray(target_m, dtype=float) - p_head
@@ -897,7 +990,7 @@ class KinematicTree:
         self,
         fk: dict[str, np.ndarray],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Keep shared torso link's +Z axis vertical (skipped when no rotational pitch)."""
+        """Keep shared torso link's up axis aligned with base_up_vec (skipped when no rotational pitch)."""
         if not self.has_rotational_torso_pitch or not self.shared_ancestor_indices:
             return np.zeros(2, dtype=float), np.zeros((2, self.dof), dtype=float)
         # Deepest child link of shared ancestor joints
@@ -907,11 +1000,12 @@ class KinematicTree:
         T = fk.get(torso_link)
         if T is None:
             return np.zeros(2, dtype=float), np.zeros((2, self.dof), dtype=float)
-        z_cur = T[:3, 2]
-        z_des = np.array([0.0, 0.0, 1.0], dtype=float)
-        w_err = np.cross(z_cur, z_des)  # xy components drive roll/pitch back to upright
+        up_des = self.base_up_vec
+        up_cur = T[:3, :3] @ up_des
+        w_err = np.cross(up_cur, up_des)
         J_full = self.link_jacobian(torso_link, fk)
-        return w_err[:2], J_full[3:5, :]
+        B_horiz = np.vstack([self.base_forward_vec, self.base_left_vec])
+        return B_horiz @ w_err, B_horiz @ J_full[3:, :]
 
     def chain_landmarks_m(self, fk: dict[str, np.ndarray]) -> dict[str, list[float]]:
         """Embodiment-agnostic 3D kinematic chain landmarks in base_link frame."""

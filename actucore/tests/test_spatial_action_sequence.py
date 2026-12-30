@@ -2078,3 +2078,154 @@ def test_cylinder_disk_capsule_geometry_and_stationary_pair_isolation():
     assert w_res["ok"] is True and w_res["duration_s"] == pytest.approx(1.5, abs=0.05)
 
 
+def test_cross_robot_generalization_contracts():
+    """Verify embodiment-agnostic task_kind, optical_axis, velocity-adaptive guard, scale-aware bones, and base_axes."""
+    # 1. Explicit task_kind + REP-103 optical frame (+Z forward at q_nom) auto-detection
+    optical_urdf = """<?xml version="1.0"?>
+<robot name="optical_neck_bot">
+  <link name="base_link"/>
+  <link name="neck_yaw_link"/>
+  <link name="neck_pitch_link"/>
+  <link name="camera_optical_frame"/>
+  <joint name="neck_yaw" type="revolute">
+    <parent link="base_link"/><child link="neck_yaw_link"/>
+    <origin xyz="0 0 1.2" rpy="0 0 0"/><axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5" velocity="1.5"/>
+  </joint>
+  <joint name="neck_pitch" type="revolute">
+    <parent link="neck_yaw_link"/><child link="neck_pitch_link"/>
+    <origin xyz="0 0 0.05" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.8" upper="0.8" velocity="1.5"/>
+  </joint>
+  <joint name="cam_opt_fixed" type="fixed">
+    <parent link="neck_pitch_link"/><child link="camera_optical_frame"/>
+    <origin xyz="0.05 0 0" rpy="-1.57079632679 0 -1.57079632679"/>
+  </joint>
+</robot>
+"""
+    opt_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 2,
+        "joint_names": ["neck_yaw", "neck_pitch"],
+        "limits": {"lower": [-1.5, -0.8], "upper": [1.5, 0.8], "max_velocity": [1.5, 1.5]},
+        "groups": [
+            {
+                "name": "neck",
+                "offset": 0,
+                "count": 2,
+                "unit": "rad",
+                "resource": "neck",  # non-'head' resource name, disambiguated by explicit task_kind
+                "task_kind": "look_at",
+                "following_error_max": 0.40,
+            }
+        ],
+    }
+    opt_tree = KinematicTree(optical_urdf, opt_desc)
+    assert opt_tree.parts["neck"].task_kind == "look_at"
+    assert opt_tree.parts["neck"].tip_link == "camera_optical_frame"
+    # REP-103 optical frame has +Z pointing along base +X at q_nom -> auto-detected as (0, 0, 1)
+    assert opt_tree.parts["neck"].optical_axis_local == pytest.approx((0.0, 0.0, 1.0), abs=1e-6)
+    assert opt_tree.parts["neck"].following_error_max == pytest.approx(0.40)
+
+    # Neutral gaze should report pointing_dir=[1,0,0], azimuth=0, elevation=0
+    p_opt = SpatialActionSequencePlugin({"self_collision_check": False})
+    p_opt.load_model(optical_urdf, opt_desc)
+    p_opt.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": opt_desc})
+    p_opt.update_joint_state(["neck_yaw", "neck_pitch"], [0.0, 0.0], stamp_ms=int(time.time() * 1000))
+    st = p_opt.dispatch("action_sequence", {"action": "get_state"})
+    assert st["ok"] is True
+    neck_st = st["parts"]["neck"]
+    assert neck_st["pointing_dir_in_base"] == pytest.approx([1.0, 0.0, 0.0], abs=1e-3)
+    assert neck_st["aim_azimuth_deg"] == pytest.approx(0.0, abs=0.5)
+    assert neck_st["aim_elevation_deg"] == pytest.approx(0.0, abs=0.5)
+
+    # Looking to the left (+Y) should converge accurately using +Z optical axis
+    res_look = p_opt.dispatch("action_sequence", {
+        "action": "move",
+        "part": "neck",
+        "frame": "base",
+        "position": [1.0, 1.0, 1.25],
+        "dry_run": True,
+    })
+    assert res_look["ok"] is True, res_look
+    traj_look = p_opt._planner.plan_move(
+        np.zeros(2), part="neck", frame="base", position=[1.0, 1.0, 1.25], speed=0.8
+    )
+    q_end = traj_look.segments[-1].waypoints[-1]
+    fk_end = opt_tree.forward_kinematics(q_end)
+    p_cam_end, R_cam_end = opt_tree.part_pose("neck", fk_end)
+    u_gaze = R_cam_end @ np.asarray(opt_tree.parts["neck"].optical_axis_local)
+    u_des = np.array([1.0, 1.0, 1.25]) - p_cam_end
+    u_des = u_des / np.linalg.norm(u_des)
+    assert float(np.dot(u_gaze, u_des)) > 0.995  # < 5.7 deg gaze error
+
+    # Invalid task_kind / optical_axis / following_error_max fail closed
+    bad_tk_desc = dict(opt_desc, groups=[dict(opt_desc["groups"][0], task_kind="fly")])
+    with pytest.raises(ValueError, match="task_kind"):
+        KinematicTree(optical_urdf, bad_tk_desc)
+    bad_opt_desc = dict(opt_desc, groups=[dict(opt_desc["groups"][0], optical_axis=[0.0, 0.0, 0.0])])
+    with pytest.raises(ValueError, match="optical_axis"):
+        KinematicTree(optical_urdf, bad_opt_desc)
+
+    # 2. Velocity-adaptive following error guard + per-group following_error_max override
+    engine = p_opt._engine
+    assert engine is not None
+    # Per-group following_error_max=0.40 overrides default 0.26
+    assert engine._joint_following_limit(0, qd_cmd_i=None) == pytest.approx(0.40)
+    lim_static = engine._joint_following_limit(0, qd_cmd_i=0.0)
+    lim_fast = engine._joint_following_limit(0, qd_cmd_i=1.2)
+    assert lim_static < 0.20  # tight at rest
+    assert lim_fast == pytest.approx(0.40)  # opens smoothly up to group cap at high speed
+    # Small lag (0.18 rad) trips at rest (qd=0) but passes during fast sweep (qd=1.0)
+    q_cmd = np.array([0.18, 0.0])
+    q_meas = np.array([0.0, 0.0])
+    ex_rest, _, _ = engine._check_following_error(q_cmd, q_meas, qd_cmd=np.array([0.0, 0.0]))
+    ex_fast, _, _ = engine._check_following_error(q_cmd, q_meas, qd_cmd=np.array([1.0, 0.0]))
+    assert ex_rest is True and ex_fast is False
+
+    # 3. Scale-aware fallback bone radius for mini desktop arm (~0.35 m reach, mesh-only links)
+    mini_urdf = """<?xml version="1.0"?>
+<robot name="mini_arm">
+  <link name="base_link"/>
+  <link name="link1"><inertial><mass value="0.2"/><origin xyz="0 0 0.08"/></inertial></link>
+  <link name="link2"><inertial><mass value="0.15"/><origin xyz="0 0 0.08"/></inertial></link>
+  <link name="eef_link"><inertial><mass value="0.08"/><origin xyz="0 0 0"/></inertial></link>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="link1"/>
+    <origin xyz="0 0 0.12"/><axis xyz="0 0 1"/><limit lower="-2.0" upper="2.0" velocity="2.0"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="link1"/><child link="link2"/>
+    <origin xyz="0 0 0.15"/><axis xyz="0 1 0"/><limit lower="-2.0" upper="2.0" velocity="2.0"/>
+  </joint>
+  <joint name="j3" type="revolute">
+    <parent link="link2"/><child link="eef_link"/>
+    <origin xyz="0 0 0.12"/><axis xyz="0 1 0"/><limit lower="-2.0" upper="2.0" velocity="2.0"/>
+  </joint>
+</robot>
+"""
+    mini_desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 3,
+        "joint_names": ["j1", "j2", "j3"],
+        "groups": [{"name": "arm", "offset": 0, "count": 3, "unit": "rad", "resource": "arm"}],
+    }
+    mini_tree = KinematicTree(mini_urdf, mini_desc)
+    mini_chk = CollisionChecker(mini_tree, margin_m=0.01)
+    assert mini_tree.max_reach_m <= 0.55
+    bone_radii = [c.radius for c in mini_chk.capsules]
+    assert bone_radii and max(bone_radii) <= 0.025  # scaled down cleanly from humanoid 0.045-0.06 m
+
+    # 4. Non-default base_axes (forward="+y", left="-x", up="+z") drives optical axis & aim angles
+    y_fwd_desc = dict(opt_desc, base_axes={"forward": "+y", "left": "-x", "up": "+z"})
+    y_tree = KinematicTree(optical_urdf, y_fwd_desc)
+    assert y_tree.base_forward_vec.tolist() == [0.0, 1.0, 0.0]
+    assert y_tree.base_left_vec.tolist() == [-1.0, 0.0, 0.0]
+    # At q_nom, camera_optical_frame has -X pointing along base +Y -> auto-detected as (-1, 0, 0)
+    u_world = y_tree.forward_kinematics(y_tree.q_nom)["camera_optical_frame"][:3, :3] @ np.asarray(
+        y_tree.parts["neck"].optical_axis_local
+    )
+    assert float(np.dot(u_world, y_tree.base_forward_vec)) == pytest.approx(1.0, abs=1e-6)
+
+
+

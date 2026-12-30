@@ -946,7 +946,8 @@ class SpatialActionSequencePlugin:
                         ],
                     }
                 )
-            pointing_dir = [round(float(R[0, 0]), 3), round(float(R[1, 0]), 3), round(float(R[2, 0]), 3)]
+            u_opt = R @ np.asarray(spec.optical_axis_local, dtype=float)
+            pointing_dir = [round(float(u_opt[0]), 3), round(float(u_opt[1]), 3), round(float(u_opt[2]), 3)]
             part_entry: dict[str, Any] = {
                 "resource": spec.resource,
                 "task_kind": spec.task_kind,
@@ -973,9 +974,13 @@ class SpatialActionSequencePlugin:
                         for df, T_inv in dyn_inv_mats.items()
                     }
             elif spec.task_kind == "look_at":
-                ux, uy, uz = float(R[0, 0]), float(R[1, 0]), float(R[2, 0])
-                part_entry["aim_azimuth_deg"] = round(math.degrees(math.atan2(uy, ux)), 1)
-                part_entry["aim_elevation_deg"] = round(math.degrees(math.atan2(uz, math.hypot(ux, uy))), 1)
+                fwd_c = float(np.dot(u_opt, tree.base_forward_vec))
+                left_c = float(np.dot(u_opt, tree.base_left_vec))
+                up_c = float(np.dot(u_opt, tree.base_up_vec))
+                part_entry["aim_azimuth_deg"] = round(math.degrees(math.atan2(left_c, fwd_c)), 1)
+                part_entry["aim_elevation_deg"] = round(
+                    math.degrees(math.atan2(up_c, math.hypot(fwd_c, left_c))), 1
+                )
             elif spec.task_kind == "aperture" and spec.act_indices:
                 vals_norm = []
                 for idx_a in spec.act_indices:

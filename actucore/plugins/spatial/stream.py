@@ -69,7 +69,15 @@ class MotionEngine:
 
         self._lock = threading.Lock()
         self._q_cmd: np.ndarray | None = None
+        self._last_qd_cmd: np.ndarray = np.zeros(tree.dof, dtype=float)
         self._mode: str = "idle"  # idle | trajectory | stream | stopping
+
+        # Optional per-joint following-error ceiling declared by driver descriptor.groups[].following_error_max
+        self._joint_following_cap_override: list[float | None] = [None] * tree.dof
+        for pspec in tree.parts.values():
+            if pspec.following_error_max is not None:
+                for idx_p in pspec.act_indices:
+                    self._joint_following_cap_override[idx_p] = float(pspec.following_error_max)
 
         # Discrete trajectory cursor
         self._active_action_id: str | None = None
@@ -147,6 +155,7 @@ class MotionEngine:
             prev_id = self._active_action_id
             # Always re-anchor to live measured pose so preempted trajectories never jump
             self._q_cmd = np.asarray(q_meas, dtype=float).copy()
+            self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
             self._stopped_latch = False
             self._stopped_parts.clear()
             self._active_action_id = action_id
@@ -212,6 +221,7 @@ class MotionEngine:
             self._active_action_id = None
             self._traj = None
             self._stream_tasks = []
+            self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
             self._mode = "idle"
             self._stopped_latch = True
             if system_interrupt:
@@ -410,6 +420,7 @@ class MotionEngine:
             if self._q_cmd is None or self._mode != "stream":
                 # Always re-anchor to measured pose on idle/trajectory -> stream transition
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
+                self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
             self._stream_tasks = parsed
             self._stream_obs_stamp_ms = obs_ms
             self._stream_rx_mono = now_mono if now_mono is not None else time.monotonic()
@@ -433,29 +444,42 @@ class MotionEngine:
             return frozenset(idx)
         return frozenset()
 
-    def _joint_following_limit(self, idx: int) -> float:
-        """Per-joint following error limit: prismatic (m) vs revolute (rad, uniform across pose and look_at)."""
+    def _joint_following_cap(self, idx: int) -> float:
+        """Static/maximum per-joint following-error ceiling (driver per-group override or global config)."""
+        override = self._joint_following_cap_override[idx]
+        if override is not None:
+            return override
         if self.tree.act_types[idx] == "prismatic":
             return self.following_error_m
         return self.following_error_rad
+
+    def _joint_following_limit(self, idx: int, qd_cmd_i: float | None = None) -> float:
+        """Velocity-adaptive per-joint following-error limit capped by ``_joint_following_cap``.
+
+        When ``qd_cmd_i`` is provided (live 50 Hz ticks), scales smoothly from a tight
+        quasi-static threshold ``e_static`` up to ``e_cap`` via ``tau_lag * |qd_cmd_i|``
+        so low-speed / stiff-arm contacts trip quickly while fast sweeps have natural
+        servo-lag headroom. When ``qd_cmd_i`` is omitted, returns ``e_cap``.
+        """
+        e_cap = self._joint_following_cap(idx)
+        if qd_cmd_i is None or not math.isfinite(float(qd_cmd_i)):
+            return e_cap
+        is_pris = self.tree.act_types[idx] == "prismatic"
+        e_static = min(e_cap, max(0.015 if is_pris else 0.08, 0.35 * e_cap))
+        tau_lag = max(0.15, min(0.40, self.stream_watchdog_ms / 1000.0))
+        return min(e_cap, e_static + tau_lag * abs(float(qd_cmd_i)))
 
     def _check_following_error(
         self,
         q_cmd: np.ndarray,
         q_meas: np.ndarray,
         active_indices: frozenset[int] | None = None,
+        qd_cmd: np.ndarray | None = None,
     ) -> tuple[bool, int, float]:
-        """Strict joint-type-separated following error check (prismatic m vs revolute rad), fail-closed on NaN/Inf.
+        """Velocity-adaptive, joint-type-separated following error check, fail-closed on NaN/Inf.
 
         Scoped to ``active_indices`` (the union of actively commanded parts' ``act_indices``)
         so joints driven independently by another card never falsely abort this card's motion.
-
-        Threshold basis (aligned with ``actucore/config.yaml``):
-        - ``following_error_rad = 0.26`` (~15 deg) uniformly for all revolute joints (pose and
-          look_at, with look_at speed-capped at 0.5x in planner/stream).
-        - ``following_error_m = 0.05`` (50 mm) for prismatic rails/grippers (checked via URDF
-          ``act_types[i] == "prismatic"``): covers ~300 ms servo lag at 0.15 m/s lift speed.
-        Enforced strictly without silent auto-widening.
         """
         indices = range(self.tree.dof) if active_indices is None else active_indices
         for i in indices:
@@ -470,7 +494,8 @@ class MotionEngine:
             if not (np.isfinite(qc) and np.isfinite(qm)):
                 return True, i, float("inf")
             err = abs(qc - qm)
-            base_lim = self._joint_following_limit(i)
+            qd_i = float(qd_cmd[i]) if (qd_cmd is not None and i < len(qd_cmd)) else None
+            base_lim = self._joint_following_limit(i, qd_i)
             if err > base_lim:
                 return True, i, err
         return False, -1, 0.0
@@ -496,13 +521,18 @@ class MotionEngine:
             if self._q_cmd is None:
                 self._q_cmd = np.asarray(q_meas, dtype=float).copy()
 
-            # 1. Unit-separated following error guard (scoped strictly to actively commanded joints)
+            # 1. Velocity-adaptive following error guard (scoped strictly to actively commanded joints)
             active_indices = self._active_guarded_indices_locked()
-            exceeded, bad_idx, bad_err = self._check_following_error(self._q_cmd, q_meas, active_indices=active_indices)
+            exceeded, bad_idx, bad_err = self._check_following_error(
+                self._q_cmd, q_meas, active_indices=active_indices, qd_cmd=self._last_qd_cmd
+            )
             if exceeded:
                 bad_jname = self.tree.act_joint_names[bad_idx]
                 bad_unit = self.tree.act_units[bad_idx]
-                bad_lim = self._joint_following_limit(bad_idx)
+                bad_lim = self._joint_following_limit(
+                    bad_idx,
+                    float(self._last_qd_cmd[bad_idx]) if bad_idx < len(self._last_qd_cmd) else None,
+                )
                 # In multi-part control/eef streaming mode, isolate contact trip to the lagging
                 # part so non-lagging parts keep streaming unaffected.
                 bad_part: str | None = None
@@ -591,6 +621,7 @@ class MotionEngine:
                     idx = (n_pts - 1 - self._pt_idx) if self._reverse else self._pt_idx
                     q_target = seg.waypoints[idx].copy()
                     # Slew strictly within declared act_max_vel (never exceed descriptor velocity)
+                    q_prev = self._q_cmd.copy()
                     dq = q_target - self._q_cmd
                     v_cap = self.tree.act_max_vel
                     dq_clamped = np.clip(dq, -v_cap * dt, v_cap * dt)
@@ -600,6 +631,7 @@ class MotionEngine:
                     for i in range(self.tree.dof):
                         if self.tree.act_types[i] != "continuous":
                             self._q_cmd[i] = max(self.tree.act_lower[i], min(self.tree.act_upper[i], self._q_cmd[i]))
+                    self._last_qd_cmd = (self._q_cmd - q_prev) / dt
                     out_q = self._q_cmd.copy()
                     out_obs_ms = int(joint_obs_stamp_ms)
 
@@ -654,16 +686,7 @@ class MotionEngine:
                     allow_shared_ancestors=False,
                     speed_scale=MAX_SPEED_SCALE,
                 )
-                # Match planner.py's embodiment-agnostic 0.5x speed cap on gaze/head (task_kind == "look_at")
-                # joints so streaming head sweeps stay well below the uniform contact-guard threshold.
                 q_cand = res.q_next.copy()
-                for pspec in self.tree.parts.values():
-                    if pspec.task_kind == "look_at":
-                        for idx_h in pspec.act_indices:
-                            step_lim = max(1e-4, float(self.tree.act_max_vel[idx_h]) * 0.5 * dt)
-                            dq_h = float(q_cand[idx_h] - self._q_cmd[idx_h])
-                            if abs(dq_h) > step_lim:
-                                q_cand[idx_h] = self._q_cmd[idx_h] + math.copysign(step_lim, dq_h)
                 # Final safety check before emitting q_cand (fail-closed hold if QP infeasible or unsafe;
                 # allow strictly improving recovery if already inside collision margin, matching planner.py)
                 fk_cur = self.tree.forward_kinematics(self._q_cmd, q_obs)
@@ -675,9 +698,11 @@ class MotionEngine:
                 # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
                 eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
                 if not res.feasible or not is_safe or not np.all(np.isfinite(q_cand)):
+                    self._last_qd_cmd = np.zeros(self.tree.dof, dtype=float)
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms
                 else:
+                    self._last_qd_cmd = (q_cand - self._q_cmd) / dt
                     self._q_cmd = q_cand
                     out_q = self._q_cmd.copy()
                     out_obs_ms = eff_obs_ms

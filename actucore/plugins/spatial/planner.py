@@ -319,14 +319,7 @@ class TrajectoryPlanner:
             smoothed.append(knots[-1])
             knots = smoothed
 
-        v_scale = np.full(self.tree.dof, float(speed), dtype=float)
-        # Keep gaze/head (task_kind == "look_at") joints well below the uniform contact guard
-        # (embodiment-agnostic: gives ~2x free-space lag headroom under following_error_rad=0.26).
-        for pspec in self.tree.parts.values():
-            if pspec.task_kind == "look_at":
-                for idx_h in pspec.act_indices:
-                    v_scale[idx_h] = min(v_scale[idx_h], 0.5)
-        v_max = np.maximum(self.tree.act_max_vel * v_scale, 1e-3)
+        v_max = np.maximum(self.tree.act_max_vel * float(speed), 1e-3)
         a_max = np.maximum(2.0 * v_max, 1e-2)
         m = len(knots)
         seg_dt: list[float] = []

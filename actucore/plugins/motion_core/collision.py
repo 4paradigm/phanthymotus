@@ -298,19 +298,23 @@ class CollisionChecker:
                     caps.append(Capsule(lname, p1, p2, r))
                     covered_links.add(lname)
 
-        # Geometric-estimate kinematic-bone fallback for links with only <mesh> geometry
+        # Scale-aware kinematic-bone fallback for links with only <mesh> geometry
+        # Scales smoothly from desktop mini-arms (~0.35 m reach -> 18 mm) to full humanoids (~1.2 m -> 45-60 mm).
+        base_r = max(0.018, min(0.055, 0.038 * float(self.tree.max_reach_m)))
+        heavy_r = min(0.06, 1.33 * base_r)
+        tip_r = max(0.012, min(0.025, 0.55 * base_r))
         tip_links = {p.tip_link for p in self.tree.parts.values()}
         for lname in sorted(self.tree.links):
             if lname in covered_links:
                 continue
             inertial = self.tree.inertials.get(lname)
             mass = float(inertial.mass) if inertial is not None else 0.0
-            bone_r = 0.06 if mass >= 3.0 else 0.045
+            bone_r = heavy_r if mass >= 3.0 else base_r
             added = False
             for cj in self.tree.children_by_link.get(lname, []):
                 seg_len = float(np.linalg.norm(cj.origin_xyz))
                 if seg_len >= 0.02:
-                    r_seg = min(bone_r, max(0.02, 0.35 * seg_len))
+                    r_seg = min(bone_r, max(0.012, 0.35 * seg_len))
                     inset = min(r_seg, 0.3 * seg_len)
                     u_dir = cj.origin_xyz / seg_len
                     caps.append(
@@ -323,7 +327,7 @@ class CollisionChecker:
                     )
                     added = True
             if not added and (lname in tip_links or mass > 0.05):
-                caps.append(Capsule(lname, np.zeros(3, dtype=float), np.zeros(3, dtype=float), 0.025))
+                caps.append(Capsule(lname, np.zeros(3, dtype=float), np.zeros(3, dtype=float), tip_r))
         return caps
 
     def _build_excluded_pairs(self) -> set[tuple[str, str]]:
