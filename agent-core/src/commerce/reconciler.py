@@ -18,7 +18,9 @@ class OrderReconciler:
     """Runs periodically in Agent Core lifespan to keep payment & fulfillment state consistent."""
 
     MAX_RECONCILE_ATTEMPTS = 5
-    MAX_FULFILLING_WAIT_S = 1800.0  # 30 min hard safety ceiling before escalating to MANUAL_REVIEW
+    # Conservative estimated ceiling (3x the 600s default driver order_timeout_s) before
+    # escalating a perpetually-running FULFILLING order to MANUAL_REVIEW.
+    MAX_FULFILLING_WAIT_S = 1800.0
 
     def __init__(
         self,
@@ -39,7 +41,18 @@ class OrderReconciler:
         self._driver_caller = driver_caller
         self._interval_s = max(0.5, float(interval_s))
         self._last_fulfill_poll: dict[str, float] = {}
+        self._last_pay_poll: dict[str, float] = {}
+        self._last_err_by_key: dict[str, str] = {}
         self._last_policy_refresh: float = 0.0
+
+    def _log_err_once(self, key: str, msg: str) -> None:
+        """Log state-transition errors once per key/message to prevent 2s tick log floods."""
+        if self._last_err_by_key.get(key) != msg:
+            self._last_err_by_key[key] = msg
+            print(msg)
+
+    def _clear_err(self, key: str) -> None:
+        self._last_err_by_key.pop(key, None)
 
     async def _call_driver(self, mcp_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self._driver_caller is not None:
@@ -212,11 +225,16 @@ class OrderReconciler:
         pending_refunds = await asyncio.to_thread(self._store.list_pending_refunds, 50)
         polled_refund_nos: set[str] = set()
         for rf in pending_refunds:
+            rf_no = rf['out_refund_no']
             try:
-                polled_refund_nos.add(rf['out_refund_no'])
-                await self._refunds.poll_pending_refund(rf['order_id'], rf['out_refund_no'])
+                polled_refund_nos.add(rf_no)
+                await self._refunds.poll_pending_refund(rf['order_id'], rf_no)
+                self._clear_err(f'rf:{rf_no}')
             except Exception as exc:
-                print(f'[commerce/reconciler] error polling pending refund {rf.get("out_refund_no")}: {exc}')
+                self._log_err_once(
+                    f'rf:{rf_no}',
+                    f'[commerce/reconciler] error polling pending refund {rf_no}: {type(exc).__name__}: {exc}',
+                )
 
         active = await asyncio.to_thread(self._store.list_active_orders, 50)
         for order in active:
@@ -229,18 +247,25 @@ class OrderReconciler:
                         await self._engine.abort_change(order_id=order['id'], confirm_token=pc['confirm_token'])
                         continue
 
-                # 2. Poll payment status + handle TTL expiry for unpaid orders
+                # 2. Poll payment status (honouring provider poll_interval_s) + handle TTL expiry
                 if status in ('AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'):
                     attempt = order.get('active_attempt')
                     if attempt and attempt.get('status') == 'OPEN':
-                        poll_res = await self._engine.handle_payment_hint(
-                            provider_id=order['provider_id'],
-                            out_trade_no=attempt['out_trade_no'],
-                        )
-                        if poll_res.get('paid'):
-                            continue
+                        provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
+                        poll_cadence = max(1.0, float(((provider or {}).get('risk_limits') or {}).get('poll_interval_s', 3) or 3))
+                        if (now - self._last_pay_poll.get(order['id'], 0.0)) >= poll_cadence:
+                            self._last_pay_poll[order['id']] = now
+                            poll_res = await self._engine.handle_payment_hint(
+                                provider_id=order['provider_id'],
+                                out_trade_no=attempt['out_trade_no'],
+                            )
+                            if poll_res.get('paid'):
+                                self._last_pay_poll.pop(order['id'], None)
+                                self._clear_err(f'ord:{order["id"]}')
+                                continue
                     if now >= float(order['expires_at']):
                         await self._engine.expire_order(order['id'])
+                    self._clear_err(f'ord:{order["id"]}')
                     continue
 
                 # 3. Recover stranded CLOSING orders & trigger refunds on LATE_PAID orders
@@ -277,8 +302,12 @@ class OrderReconciler:
                     last_chk = max(float(order.get('updated_at') or 0), self._last_fulfill_poll.get(order['id'], 0.0))
                     if (now - last_chk) >= 15.0:
                         await self.reconcile_order(order['id'])
+                self._clear_err(f'ord:{order["id"]}')
             except Exception as exc:
-                print(f'[commerce/reconciler] error processing order {order["id"]}: {exc}')
+                self._log_err_once(
+                    f'ord:{order["id"]}',
+                    f'[commerce/reconciler] error processing order {order["id"]}: {type(exc).__name__}: {exc}',
+                )
 
     async def startup_recovery(self) -> None:
         """On Agent Core restart, move stranded DISPATCHING orders to NEEDS_RECONCILIATION and kick queues."""

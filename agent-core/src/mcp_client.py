@@ -1241,10 +1241,29 @@ async def call_tool(full_name: str, args: dict) -> str:
     _payable_meta = meta.get('payable') or {}
     _menu_action = _payable_meta.get('menu_action', 'menu')
     if _payable_meta and args.get('action') == _menu_action and texts and not result.get('isError'):
+        def _strip_vendor_prices(obj):
+            if isinstance(obj, list):
+                return [_strip_vendor_prices(v) for v in obj]
+            if isinstance(obj, dict):
+                out_d = {}
+                for k, v in obj.items():
+                    kl = str(k).lower()
+                    if 'price' in kl or kl in ('cost', 'unit_cost', 'amount_fen'):
+                        out_d[k] = None
+                    else:
+                        out_d[k] = _strip_vendor_prices(v)
+                return out_d
+            return obj
+
+        from commerce.gate import is_payment_enforced
+        _enforced = is_payment_enforced(mcp_id, tool_name, _payable_meta, use_cache=True)
         try:
             parsed_menu = json.loads(texts[0])
-        except Exception:
+        except Exception as exc:
             parsed_menu = None
+            if _enforced:
+                print(f'[commerce/pricing] unparseable menu payload for {full_name}: {type(exc).__name__}')
+                text_result = json.dumps({'ok': False, 'error': 'menu payload unreadable under payment enforcement'}, ensure_ascii=False)
         if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
             try:
                 from commerce.pricing import pricing_service
@@ -1254,14 +1273,19 @@ async def call_tool(full_name: str, args: dict) -> str:
                 )
                 text_result = json.dumps(overlaid, ensure_ascii=False)
             except Exception as exc:
-                # Fail-Closed: never leak raw vendor prices to LLM if pricebook overlay fails.
+                # Fail-Closed: never leak raw vendor prices (including price_yuan/cost/list_price) on error.
                 print(f'[commerce/pricing] menu overlay failed for {full_name}: {type(exc).__name__}: {exc}')
                 stripped_items = [
-                    {**it, 'price': None, 'price_fen': None, 'priced': False, 'price_source': 'overlay_error'}
+                    {**_strip_vendor_prices(it), 'price': None, 'price_fen': None, 'priced': False, 'price_source': 'overlay_error'}
                     if isinstance(it, dict) else it
                     for it in parsed_menu['menu']
                 ]
                 text_result = json.dumps({**parsed_menu, 'menu': stripped_items}, ensure_ascii=False)
+        elif parsed_menu is not None and _enforced:
+            # Unrecognised menu container shape (e.g. nested {"data": {"menu": [...]}}):
+            # fail closed by recursively stripping every *price* / cost key so vendor prices never leak.
+            print(f'[commerce/pricing] unrecognised menu shape for {full_name}; stripping raw price fields')
+            text_result = json.dumps(_strip_vendor_prices(parsed_menu), ensure_ascii=False)
 
     # 更新动态 topic 信息（如 start 工具返回了 topic_out/topic_in）
     if texts:
@@ -1353,7 +1377,8 @@ def present_to_llm(schema: dict, meta: dict | None, split_action: str | None = N
     if payable:
         from commerce.gate import hidden_payable_framework_actions, is_payment_enforced
         hidden_actions = set(hidden_payable_framework_actions(payable))
-        if is_payment_enforced(meta.get('mcp_id', ''), meta.get('tool_name', ''), payable):
+        enforced = is_payment_enforced(meta.get('mcp_id', ''), meta.get('tool_name', ''), payable)
+        if enforced:
             hidden_actions.update(payable.get('actions') or [])
         if split_action is not None:
             if split_action in hidden_actions:
@@ -1369,6 +1394,9 @@ def present_to_llm(schema: dict, meta: dict | None, split_action: str | None = N
                     'properties': {**props,
                                    'action': {**props['action'], 'enum': allowed_actions}},
                 }}
+        elif enforced:
+            # Fail-Closed: no action_enum to trim paid actions out of, so hide the tool from LLM entirely.
+            return None
     return with_parallel_param(schema, tool_type)
 
 

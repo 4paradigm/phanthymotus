@@ -39,6 +39,7 @@ class FulfillmentDispatcher:
         self._active_tasks: set[asyncio.Task] = set()
         self._pending_order_ids: set[str] = set()
         self._busy_retry_not_before: dict[str, float] = {}
+        self._last_oms_err: dict[str, str] = {}
 
     def bind(
         self,
@@ -183,9 +184,10 @@ class FulfillmentDispatcher:
                 # Branch ONLY on explicit structured pre-dispatch error_code from Core transport
                 # or the motus.payable/1 driver contract — NEVER guess from driver prose strings.
                 if err_code == 'PRE_DISPATCH_BUSY':
-                    # 24 attempts with backoff min(15s, 2s*n) spans ~300s (~5 min), covering a full
+                    # Dedicated counter (distinct from reconcile_attempts). Estimated budget: 24 retries
+                    # with backoff min(15s, 2s*n) spans ~300s (~5 min), conservatively covering an
                     # external 2-cup brew + arm-park cycle before concluding machine unavailable.
-                    attempts = int(dispatching.get('reconcile_attempts') or 0) + 1
+                    attempts = int(dispatching.get('dispatch_busy_attempts') or 0) + 1
                     if attempts <= 24:
                         backoff_s = min(15.0, 2.0 * attempts)
                         self._busy_retry_not_before[dispatching['id']] = time.time() + backoff_s
@@ -195,7 +197,7 @@ class FulfillmentDispatcher:
                             expected_version=dispatching['version'],
                             to_status='PAID_QUEUED',
                             expected_from={'DISPATCHING'},
-                            updates={'reconcile_attempts': attempts},
+                            updates={'dispatch_busy_attempts': attempts},
                             actor='dispatcher',
                             event_type='DISPATCH_REQUEUED_BUSY',
                             detail={'attempts': attempts, 'backoff_s': backoff_s, 'error': err_text[:200]},
@@ -388,7 +390,10 @@ class FulfillmentDispatcher:
                     'item_outcomes': item_outcomes,
                 })
         except Exception as exc:
-            print(f'[commerce/dispatcher] external OMS report_fulfillment failed for {ext_id}: {exc}')
+            sig = f'{type(exc).__name__}:{exc}'
+            if self._last_oms_err.get(ext_id) != sig:
+                self._last_oms_err[ext_id] = sig
+                print(f'[commerce/dispatcher] external OMS report_fulfillment failed for {ext_id}: {exc}')
 
     async def kick_next_queued(self, mcp_id: str, tool_name: str) -> None:
         """Dispatch the true oldest PAID_QUEUED order for this device (FIFO by created_at ASC)."""

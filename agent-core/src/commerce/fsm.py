@@ -1018,8 +1018,19 @@ class OrderEngine:
                     code='price_out_of_bounds',
                 )
             entry = await asyncio.to_thread(self._store.get_price_entry, mcp_id, tool_name, sku_id)
-            if entry is not None and not entry.get('enabled', True):
+            # Fail-Closed: mirror price_quoted_items — unpriced or disabled SKUs are never dispensed,
+            # and external OMS unit_price_fen must match Core's authoritative shelf price (coupon
+            # discounts are carried separately in order-level paid_fen, still bounded by min_order_floor).
+            if entry is None or entry.get('unit_price_fen') is None:
+                raise OrderError(f'Mapped SKU {sku_id} is unpriced in Core pricebook', code='unpriced_sku')
+            if not entry.get('enabled', True):
                 raise OrderError(f'Mapped SKU {sku_id} is disabled in Core pricebook', code='sku_disabled')
+            if int(unit_fen) != int(entry['unit_price_fen']):
+                raise OrderError(
+                    f'External SKU {sku_id} unit_price_fen={unit_fen} does not match Core shelf price '
+                    f'{entry["unit_price_fen"]}',
+                    code='price_mismatch',
+                )
 
         from commerce.gate import get_payable_spec_for_tool
         payable_spec = get_payable_spec_for_tool(mcp_id, tool_name) or {}

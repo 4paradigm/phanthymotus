@@ -194,7 +194,15 @@ def is_action_payment_blocked(
     Legitimate post-payment dispatch goes exclusively through `FulfillmentDispatcher` ->
     `mcp_client.call_tool_direct`.
     """
-    if not payable_spec or not action:
+    if not payable_spec:
+        return False, ''
+    if not action:
+        if is_payment_enforced(mcp_id, tool_name, payable_spec, use_cache=False):
+            return (
+                True,
+                f'[{tool_name}] 为收费设备工具，缺少合法 action 参数时默认拒绝直调。'
+                '请使用 payment_cashier 的 order_create 工具发起订单与收款。',
+            )
         return False, ''
     if action in hidden_payable_framework_actions(payable_spec):
         return True, f'[{tool_name}] 动作 "{action}" 为框架内部报价/对账接口，禁止模型直接调用。'

@@ -713,8 +713,8 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
             with self.assertRaises(OrderError) as high_err:
                 await self.engine.ingest_external_order(provider_id='oms_sec', payload={
-                    'external_order_id': 'E_HIGH', 'paid_fen': 6000,
-                    'items': [{'external_sku': 'EXT_AMER', 'qty': 3, 'unit_price_fen': 2000}],
+                    'external_order_id': 'E_HIGH', 'paid_fen': 5400,
+                    'items': [{'external_sku': 'EXT_AMER', 'qty': 3, 'unit_price_fen': 1800}],
                 }, auto_dispatch=False)
             self.assertEqual(high_err.exception.code, 'order_total_exceeded')
 
@@ -1265,6 +1265,10 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             provider_id='oms_custom', external_sku='SKU_V1',
             mcp_id='vending', tool_name='snack_box', sku_id='v1', display_name='可乐',
         )
+        self.pricing.set_price(
+            mcp_id='vending', tool_name='snack_box', sku_id='v1',
+            unit_price_fen=500, display_name='可乐',
+        )
         seen_actions: list[str] = []
 
         async def custom_driver(mcp_id, tool_name, args):
@@ -1480,6 +1484,109 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             self.assertEqual(final['refunded_fen'], 0)
 
         asyncio.run(run())
+
+    def test_missing_action_and_unpriced_oms_and_nested_menu_fail_closed(self):
+        """Missing action blocked, enum-less payable tool hidden, unpriced/mismatched OMS rejected, nested menu prices stripped."""
+        payable = parse_payable_spec({
+            'x-payable': {
+                'protocol': 'motus.payable/1',
+                'actions': ['make'],
+                'menu_action': 'menu',
+                'require_grant': True,
+            },
+        })
+        # 1. Missing/None action on enforced payable tool MUST be blocked
+        blocked_none, _ = is_action_payment_blocked('armcafe', 'coffee_maker', None, payable)
+        self.assertTrue(blocked_none)
+        blocked_empty, _ = is_action_payment_blocked('armcafe', 'coffee_maker', '', payable)
+        self.assertTrue(blocked_empty)
+
+        # 2. present_to_llm hides enforced payable tool that lacks action_enum
+        meta_no_enum = {'type': 'actuator', 'payable': payable, 'mcp_id': 'armcafe', 'tool_name': 'coffee_maker'}
+        self.assertIsNone(mcp_client.present_to_llm(
+            {'name': 'mcp__armcafe__coffee_maker', 'parameters': {'type': 'object', 'properties': {}}},
+            meta_no_enum,
+        ))
+
+        # 3. External OMS rejects unpriced SKU AND shelf price mismatch
+        self.providers.add_provider(
+            provider_id='oms_strict',
+            provider_type='external_oms',
+            display_name='OMS Strict',
+            merchant_display_name='OMS Strict',
+            config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                    'refund_policy': 'report_failure_only'},
+            secrets={'api_key': 'k_out', 'inbound_verify_key': 'k_in'},
+        )
+        self.store.upsert_sku_mapping(
+            provider_id='oms_strict', external_sku='EXT_UNPRICED',
+            mcp_id='armcafe', tool_name='coffee_maker', sku_id='999', display_name='未定价新品',
+        )
+        self.store.upsert_sku_mapping(
+            provider_id='oms_strict', external_sku='EXT_AM_STRICT',
+            mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', display_name='冰美式',
+        )
+        with self.assertRaises(OrderError) as unp_ctx:
+            asyncio.run(self.engine.ingest_external_order(
+                provider_id='oms_strict',
+                payload={'external_order_id': 'ext_unp_1', 'paid_fen': 1800,
+                         'items': [{'external_sku': 'EXT_UNPRICED', 'qty': 1, 'unit_price_fen': 1800}]},
+                auto_dispatch=False,
+            ))
+        self.assertEqual(unp_ctx.exception.code, 'unpriced_sku')
+
+        with self.assertRaises(OrderError) as mis_ctx:
+            asyncio.run(self.engine.ingest_external_order(
+                provider_id='oms_strict',
+                payload={'external_order_id': 'ext_mis_1', 'paid_fen': 200,
+                         'items': [{'external_sku': 'EXT_AM_STRICT', 'qty': 1, 'unit_price_fen': 200}]},
+                auto_dispatch=False,
+            ))
+        self.assertEqual(mis_ctx.exception.code, 'price_mismatch')
+
+        # 4. Nested/unrecognised menu payload shape strips all *price* / cost keys fail-closed
+        nested_menu = json.dumps({'ok': True, 'data': {'menu': [{'sku_id': '101', 'price_yuan': 99.0, 'cost': 50}]}})
+        old_reg = dict(mcp_client.registry)
+        mcp_client.registry['nested_cafe'] = {
+            'url': 'http://127.0.0.1:19996/mcp',
+            'connected': True,
+            'tool_meta': {'mcp__nested_cafe__drinks': {'type': 'actuator', 'tool_name': 'drinks', 'payable': payable}},
+            'input_schemas': {'mcp__nested_cafe__drinks': {'type': 'object', 'properties': {'action': {'type': 'string'}}}},
+        }
+        orig_jrpc = mcp_client._jrpc
+
+        async def fake_jrpc(session, url, method, params):
+            return {'content': [{'type': 'text', 'text': nested_menu}], 'isError': False}
+
+        mcp_client._jrpc = fake_jrpc
+        try:
+            out = asyncio.run(mcp_client.call_tool('mcp__nested_cafe__drinks', {'action': 'menu'}))
+            parsed = json.loads(out)
+            self.assertIsNone(parsed['data']['menu'][0]['price_yuan'])
+            self.assertIsNone(parsed['data']['menu'][0]['cost'])
+        finally:
+            mcp_client._jrpc = orig_jrpc
+            mcp_client.registry.clear()
+            mcp_client.registry.update(old_reg)
+
+        # 5. dispatch_busy_attempts is tracked separately from reconcile_attempts
+        async def run_counters():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+            self.driver_state['next_make_response'] = {'error': 'busy 423', 'error_code': 'PRE_DISPATCH_BUSY'}
+            await self.dispatcher.dispatch_order(oid)
+            after_busy = self.store.get_order(oid)
+            self.assertEqual(after_busy['dispatch_busy_attempts'], 1)
+            self.assertEqual(after_busy['reconcile_attempts'], 0)
+
+        asyncio.run(run_counters())
 
 
 if __name__ == '__main__':

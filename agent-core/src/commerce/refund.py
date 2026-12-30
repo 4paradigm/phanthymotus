@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+import uuid
 from typing import Any, Callable, Awaitable
 
 from commerce.display import publish_order_update, publish_payment_alert
@@ -536,7 +537,11 @@ class RefundEngine:
                     f'Invalid refund amount {refund_fen} fen (remaining refundable: {remaining_fen} fen)',
                     code='invalid_refund_amount',
                 )
-            out_refund_no = compute_out_refund_no(order['id'], target_keys or [f'amt_{refund_fen}_{int(time.time())}'], 'MANUAL_OPS')
+            out_refund_no = compute_out_refund_no(
+                order['id'],
+                target_keys or [f'amt_{refund_fen}_{uuid.uuid4().hex[:8]}'],
+                'MANUAL_OPS',
+            )
             try:
                 created_new, rf_rec = await asyncio.to_thread(
                     self._store.reserve_refund,
@@ -740,7 +745,8 @@ class RefundEngine:
                 if trip_breaker:
                     await asyncio.to_thread(
                         self._store.set_circuit_breaker,
-                        order['mcp_id'], order['tool_name'], paused=True, reason=risk_block,
+                        order['mcp_id'], order['tool_name'], paused=True,
+                        reason=risk_block, provider_id=order['provider_id'],
                     )
                 await publish_payment_alert(
                     'critical',
