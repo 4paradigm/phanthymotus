@@ -10449,3 +10449,25 @@ html, body {
 @media (max-width: 760px) {
   .bm-tl-r { grid-template-columns: 1fr 52px 1fr; gap: 6px; }
 }
+
+.history-panel { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.history-line { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.history-line strong { min-width: 0; }
+.history-line > span:last-child { flex: none; white-space: nowrap; }
+.history-range, .history-status, .history-time { color: var(--text-muted); font-size: 12px; }
+.history-range, .history-time, .history-info { font-variant-numeric: tabular-nums; }
+.history-range { margin: 2px 0 7px; }
+.history-status { text-align: center; padding-top: 6px; }
+.history-warning { color: var(--red); padding-bottom: 6px; }
+.history-rows { max-height: 300px; overflow: auto; overscroll-behavior: contain; }
+.history-rows details { border-top: 1px solid var(--border); }
+.history-rows summary { list-style: none; cursor: pointer; padding: 9px 3px; }
+.history-rows summary::-webkit-details-marker { display: none; }
+.history-rows summary:hover, .history-rows details[open] { background: var(--bg-input); border-radius: 6px; }
+.history-time { margin-top: 3px; }
+.history-time > span:first-child { white-space: nowrap; }
+.history-badge { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 1px 6px; color: var(--text-muted); background: color-mix(in srgb, currentColor 10%, transparent); }
+.history-badge[data-status="成功"] { color: var(--green); }
+.history-badge[data-status="失败"] { color: var(--red); }
+.history-info { padding: 0 4px 8px; font-size: 12px; line-height: 1.7; }
+.canvas-card .history-info div { -webkit-user-select: text; user-select: text; }

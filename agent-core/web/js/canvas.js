@@ -1396,6 +1396,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
     const _TOPIC_KEY_RE = /input.*topic|topic.*in|output.*topic|topic.*out/i;
     const fieldsHtml = Object.entries(props).map(([key, def]) => {
       // Manage existing uploads through their row controls only.
+      if (toolName === 'experiment_history' && key === 'cursor') return '';
       if (toolName === 'experiment_script' && ['upload_id', 'confirm', 'new_name'].includes(key)) return '';
       // Hide auto-populated topic fields for processor cards
       if ((effectiveType === 'processor' || effectiveType === 'actuator') && _TOPIC_KEY_RE.test(key)) return '';
@@ -3240,6 +3241,14 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
         return;
       }
       const resultText = _formatCallResult(json.data);
+      if (toolName === 'experiment_history' && args.action === 'list') {
+        const history = _parseMcpCallResult(json);
+        if (!Array.isArray(history?.rows)) throw new Error(resultText);
+        _showHistoryList(el, history, mcpId, args);
+        _logActivity('mcp_result', '实验历史 · 本地匹配 ' + history.total + ' 条' +
+          (history.warning ? ' · ' + history.warning : ''), { manual: true });
+        return;
+      }
       if (toolName === 'experiment_script' && args.action === 'list') {
         let result;
         try { result = JSON.parse(resultText); } catch { /* Show driver error below. */ }
@@ -3338,6 +3347,89 @@ async function _updateScript(el, mcpId, script, change) {
     status.title = next;
     if (deleting) el.querySelector('.canvas-file-btn').textContent = '选择文件';
   }
+}
+
+function _historyDuration(start, end) {
+  if (!start || !end) return '';
+  // Device-local timestamps have no offset. Compare them without browser DST shifts.
+  const seconds = (Date.parse(end.replace(' ', 'T') + 'Z') - Date.parse(start.replace(' ', 'T') + 'Z')) / 1000;
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return (hours ? hours + '时' : '') + (minutes || hours ? minutes + '分' : '') + seconds % 60 + '秒';
+}
+
+function _showHistoryList(el, first, mcpId, args) {
+  el.querySelector('.canvas-result')?.remove();
+  function add(parent, tag, text = '', cls = '') {
+    const node = document.createElement(tag);
+    node.className = cls;
+    node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  const panel = add(el, 'section', '', 'canvas-result history-panel');
+  const heading = add(panel, 'div', '', 'history-line');
+  add(heading, 'strong', '运行记录');
+  const count = add(heading, 'span');
+  if (first.sync_from && first.sync_to) {
+    add(panel, 'div', first.sync_from + ' 至 ' + first.sync_to, 'history-range');
+  }
+  if (first.warning) add(panel, 'div', first.warning, 'history-warning');
+  if (first.skipped) add(panel, 'div', '同步时跳过 ' + first.skipped + ' 条缺少标识的记录', 'history-warning');
+  const list = add(panel, 'div', '', 'history-rows');
+  list.tabIndex = 0;
+  list.addEventListener('wheel', e => e.stopPropagation(), {passive: true});
+  const status = add(panel, 'div', '', 'history-status');
+  status.setAttribute('role', 'status');
+  const seen = new Set();
+  let cursor, loading = false;
+  function append(data) {
+    for (const r of data.rows) {
+      if (seen.has(r.name)) continue;
+      seen.add(r.name);
+      const entry = add(list, 'details');
+      const summary = add(entry, 'summary');
+      const line = add(summary, 'span', '', 'history-line');
+      add(line, 'strong', r.name || '未命名');
+      const state = r.result === 'ok' ? '成功' : r.result === 'fail' ? '失败' : '未知';
+      add(line, 'span', state, 'history-badge').dataset.status = state;
+      const time = add(summary, 'span', '', 'history-line history-time');
+      add(time, 'span', r.started ? r.started.slice(5).replace('T', ' ') : '开始时间未知');
+      const duration = _historyDuration(r.started, r.ended);
+      if (duration) add(time, 'span', duration);
+      const info = add(entry, 'div', '', 'history-info');
+      add(info, 'div', '开始　' + (r.started || '未知'));
+      add(info, 'div', '结束　' + (r.ended || '未知'));
+      if (r.origin) add(info, 'div', '来源　' + (r.origin === 'local' ? '本地' : '仪器 ' + r.origin));
+      if (r.error_summary) add(info, 'div', '异常　' + r.error_summary);
+      if (r.alias) add(info, 'div', '别名　' + r.alias);
+      if (r.note) add(info, 'div', '备注　' + r.note);
+    }
+    cursor = data.next_cursor;
+    count.textContent = cursor ? '已显示 ' + seen.size + ' / ' + data.total : '共 ' + data.total + ' 条';
+    status.textContent = !seen.size ? (first.warning ? '本地暂无匹配记录' : '该范围内暂无匹配记录')
+      : cursor ? '向下滚动加载更多' : '点击记录查看详情';
+  }
+  list.addEventListener('scroll', async () => {
+    if (!cursor || loading || list.scrollHeight - list.scrollTop - list.clientHeight > 48) return;
+    loading = true;
+    status.textContent = '正在加载…';
+    try {
+      const response = await fetch('/api/mcp/' + encodeURIComponent(mcpId) + '/call', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({tool: 'experiment_history', arguments: {...args, cursor}}),
+      });
+      const result = _parseMcpCallResult(await response.json());
+      if (!Array.isArray(result?.rows) || result.next_cursor === cursor) throw Error();
+      append(result);
+    } catch {
+      status.textContent = '加载失败，请重新查询';
+    } finally {
+      loading = false;
+    }
+  });
+  append(first);
 }
 
 function _showScriptList(el, scripts, mcpId) {
