@@ -862,7 +862,9 @@ RUN set -e; \
 
 # ── Final runtime stage ────────────────────────────────────────────
 FROM runtime-base AS runtime
-ARG JP_VERSION ENABLE_THAI_TTS
+ARG JP_VERSION
+ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/
+ARG ENABLE_THAI_TTS=1
 WORKDIR /work
 
 # Copy only the compiled RTAB-Map runtime libraries, motus-saved-grid binary,

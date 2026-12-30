@@ -432,7 +432,9 @@ def main():
     os.environ.setdefault("ROS_LOG_LEVEL", "WARN")
 
     rclpy.init()
-    executor = rclpy.executors.MultiThreadedExecutor()
+    # Cap executor worker threads to avoid GIL contention on many-core hosts
+    # (e.g. 12-core Jetson Orin) while keeping concurrent sensor/service callbacks responsive.
+    executor = rclpy.executors.MultiThreadedExecutor(num_threads=4)
     _bundle  = ActuCoreBundle(cfg, executor)
 
     spin_thread = threading.Thread(target=_spin_executor, args=(executor,), daemon=True, name="actucore_spin")

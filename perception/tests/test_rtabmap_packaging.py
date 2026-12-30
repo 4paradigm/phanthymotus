@@ -247,3 +247,6 @@ def test_jetson_recipe_uses_immutable_native_source_commits():
         assert re.fullmatch('[0-9a-f]{40}', commit)
     assert 'SLAM_GTSAM_COMMIT' not in recipe
     assert "'open3d==" not in recipe
+    runtime_stage = recipe.split('FROM runtime-base AS runtime', 1)[1]
+    assert re.search(r'^ARG\s+.*\bPYPI_MIRROR\b', runtime_stage, flags=re.MULTILINE)
+    assert re.search(r'^ARG\s+.*\bENABLE_THAI_TTS=1\b', runtime_stage, flags=re.MULTILINE)

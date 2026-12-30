@@ -500,7 +500,6 @@ class PlaceRoute:
     align_s: float = 0.
     turn_sign: int = 0
     replan_failures: int = 0
-    escape_target: tuple[float, float] | None = None
     escape_s: float = 0.
     near_goal_best_m: float | None = None
     near_goal_stall_s: float = 0.
@@ -570,7 +569,6 @@ class PlaceNavigationMixin:
             cached = getattr(self, "_cached_nav_map", None)
         # Inflate and search outside the control lock. Cancellation and the
         # current action's command/stop timer remain responsive during A*.
-        escape_target = None
         built_new_grid = False
         try:
             origin_d = snapshot.get("origin") if isinstance(snapshot.get("origin"), dict) else {}
@@ -623,7 +621,7 @@ class PlaceNavigationMixin:
             goal_yaw = float(raw_yaw) if type(raw_yaw) in (int, float) and math.isfinite(raw_yaw) else None
             self._place_route = PlaceRoute(
                 grid, path, recovery="reconnect" if current != (x, y, yaw) else "",
-                goal_yaw=goal_yaw, escape_target=escape_target,
+                goal_yaw=goal_yaw,
             )
             self._last_decision = None
             self._last_tick = time.time()
@@ -769,7 +767,6 @@ class PlaceNavigationMixin:
             route.near_goal_stall_s = 0.
 
     def _replan_place(self, route, pose):
-        escape_target = None
         reason = None
         zones = tuple(route.blocked_zones)
         try:
@@ -792,11 +789,10 @@ class PlaceNavigationMixin:
                 return
             same_spot = (math.hypot(current[0] - pose[0], current[1] - pose[1]) < .05
                          and abs(math.remainder(current[2] - pose[2], 2. * math.pi)) < math.radians(5))
-            route.recovery = "" if (path is not None and escape_target is None) else ("reconnect" if not same_spot else "")
+            route.recovery = "" if path is not None else ("reconnect" if not same_spot else "")
             if path is not None:
-                prev_escape = route.escape_target
                 route.path, route.index, route.replan_failures = path, 1, 0
-                route.escape_target = escape_target
+                route.escape_s = 0.
                 route.near_goal_best_m = None
                 route.near_goal_stall_s = 0.
                 route.goal_position_locked = False
@@ -817,16 +813,6 @@ class PlaceNavigationMixin:
                         "navi: replan found no alternate corridor bypassing %d blocked zone(s); "
                         "retaining blocked timer",
                         len(zones),
-                    )
-                if escape_target is None or escape_target != prev_escape:
-                    route.escape_s = 0.
-                if escape_target is not None:
-                    log.info(
-                        "navi: replan (%.2f, %.2f) outside static free space; "
-                        "escaping %.2f m to clear entry (%.2f, %.2f) under live depth guard",
-                        pose[0], pose[1],
-                        math.hypot(escape_target[0] - pose[0], escape_target[1] - pose[1]),
-                        escape_target[0], escape_target[1],
                     )
             else:
                 route.replan_failures += 1
@@ -930,93 +916,24 @@ class PlaceNavigationMixin:
                              2. * self._config.half_width_m)
         speed_frac = max(0.0, min(1.0, float(self._published_twist[0]) / max(0.25, self._config.vx_max)))
         lookahead_m = base_lookahead + (max(base_lookahead, 1.05) - base_lookahead) * speed_frac
-        if route.escape_target is not None:
-            # Check if the robot has reached clear free space and can hand over
-            # to normal static-map-guided tracking. Require a small 5 cm margin
-            # (or arrival within 6 cm of escape_target) so localization jitter
-            # does not flip-flop across the static boundary into repeated replans.
-            handed_over = False
-            escape_dist = math.hypot(route.escape_target[0] - x, route.escape_target[1] - y)
-            if escape_dist > 1.5:
-                route.escape_target = None
-                route.escape_s = 0.
+        target, route.index, cross_track = route.grid.lookahead_geometric(
+            (x, y), route.path, route.index, lookahead_m,
+        )
+        if cross_track > 1.5:
+            if route.recovery or cross_track > 2.5:
+                # Post-loss recovery or large jump across a wall: pause briefly
+                # while refreshing the global reference trajectory.
+                route.replanning = True
                 route.recovery = "planning"
                 threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
                                  daemon=True, name="navi_place_replan").start()
-                return wait_for_route("脱困点偏离当前定位，正在重新规划路径")
-            if escape_dist <= 0.06 or route.grid.has_margin((x, y), 0.05):
-                for try_yaw in (yaw, None):
-                    try:
-                        target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=try_yaw)
-                        route.escape_target = None
-                        route.escape_s = 0.
-                        handed_over = True
-                        break
-                    except ValueError:
-                        pass
-            if not handed_over:
-                route.escape_s += dt
-                ex, ey = route.escape_target
-                dx, dy = ex - x, ey - y
-                distance = math.hypot(dx, dy)
-                aim_x, aim_y = ex, ey
-                if distance < 0.15 and len(route.path) > route.index:
-                    aim_x, aim_y = route.path[route.index]
-                error = math.atan2(aim_y - y, aim_x - x) - yaw
-                yaw_err = math.atan2(math.sin(error), math.cos(error))
-                # Estimated (pending real-robot calibration): 15 s budget to pivot/step out
-                # of a stale obstacle edge into static free space.
-                if route.escape_s > 15.0:
-                    last_reason = self._last_decision.reason if self._last_decision else ""
-                    log.warning(
-                        "navi: escape timeout after %.1fs at (%.2f, %.2f, yaw=%.2f) -> "
-                        "entry=(%.2f, %.2f) dist=%.2fm yaw_err=%.2frad last=%r",
-                        route.escape_s, x, y, yaw, ex, ey, distance, yaw_err, last_reason,
-                    )
-                    self._state.failed_reason = "未能从障碍边缘脱困至自由空间"
-                    return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason)
-                # Escape target is a pass-through entry into free space, not a stop point:
-                # keep drive distance >= lookahead_m so we do not brake to a crawl or disable
-                # DWA 3-6 cm short of the static free-space handover boundary.
-                drive_distance = max(distance, lookahead_m)
-                waypoint = policy_mod.MapWaypoint(drive_distance, yaw_err, False)
-                decision = policy_mod.decide_command(
-                    detections=None, depth=depth, odom=odom, config=self._config,
-                    state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
-                    waypoint=waypoint,
-                )
-                if not decision.publishes:
-                    decision.values = stop
-                elif not any(decision.values) and abs(yaw_err) > math.radians(20) and decision.checked_pivot_wz:
-                    # When facing a near obstacle while free space is to the side
-                    # or behind, allow live-depth-checked in-place rotation toward
-                    # the clear entry without static-map veto on the stale start cell.
-                    turn = [0.] * ACTION_DIM
-                    turn[5] = decision.checked_pivot_wz
-                    decision = policy_mod.Decision(
-                        turn, policy_mod.ALIGNING, "起步脱困：原地转向自由空间",
-                        distance_m=distance, bearing=decision.bearing,
-                    )
-                return decision
-        else:
-            target, route.index, cross_track = route.grid.lookahead_geometric(
-                (x, y), route.path, route.index, lookahead_m,
-            )
-            if cross_track > 1.5:
-                if route.recovery or cross_track > 2.5:
-                    # Post-loss recovery or large jump across a wall: pause briefly
-                    # while refreshing the global reference trajectory.
-                    route.replanning = True
-                    route.recovery = "planning"
-                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                     daemon=True, name="navi_place_replan").start()
-                    return wait_for_route("偏离参考轨迹较远，正在重新规划路径")
-                if not route.replanning:
-                    # Moderate local-avoidance detour (1.5..2.5 m): refresh reference
-                    # trajectory in background without hard-braking.
-                    route.replanning = True
-                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                     daemon=True, name="navi_place_replan").start()
+                return wait_for_route("偏离参考轨迹较远，正在重新规划路径")
+            if not route.replanning:
+                # Moderate local-avoidance detour (1.5..2.5 m): refresh reference
+                # trajectory in background without hard-braking.
+                route.replanning = True
+                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                 daemon=True, name="navi_place_replan").start()
         was_recovering = bool(route.recovery)
         if was_recovering:
             route.near_goal_best_m = None

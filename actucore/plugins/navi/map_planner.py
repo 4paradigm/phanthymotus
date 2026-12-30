@@ -823,12 +823,13 @@ class NavigationMap:
         return [p for p, k in zip(points, keep) if k]
 
     def _plan_soft(self, start, goal, *, blocked_zones=()):
-        """Soft-cost A* reference trajectory when strict static clearance is pinched.
+        """Soft-cost A* reference trajectory guided by the saved occupancy grid.
 
         Treats the saved map as a soft guidance field (free corridor center = 1x,
-        narrow free clearance = up to 6x, unknown = 12x, static occupied = 80x,
-        dynamic blocked zones = 500x) so local live RGB-D / LiDAR avoidance governs
-        actual passability and blocked passages steer rerouting onto alternates.
+        narrow free clearance = up to 6x, corridor-gap unknown = 4.5x,
+        deep unknown = 14x, static occupied = 2000x, dynamic blocked zones = 500x)
+        so local live RGB-D / LiDAR avoidance governs actual passability while
+        real walls remain prohibitively expensive guides.
         """
         a = self._grid(start)
         b = self._grid(goal)
