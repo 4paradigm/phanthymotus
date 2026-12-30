@@ -17,6 +17,7 @@ import { appendLocalActivity } from './activity-log.js';
 import { showTopicDetail } from './detail-panel.js';
 import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, hasSharedRequired } from './sidebar.js';
 import { startMicStream, stopMicStream, isMicActive, isMicSuspended } from './mic-stream.js';
+import { MIC_REASONS } from './mic-watch.js';
 import { startCameraStream, stopCameraStream, isCameraActive, warmPermission } from './camera-stream.js';
 import { fetchInstanceConfig, micOptions, cameraOptions, describeMediaError } from './browser-source.js';
 import { sessionId } from './session.js';
@@ -266,7 +267,48 @@ function _startCardMic(card) {
       deviceId = opts.deviceId;
       return opts;
     },
+    (health) => _onMicHealth(card, health, deviceId),
   ).catch((err) => { throw new Error(describeMediaError(err, 'microphone', deviceId)); });
+}
+
+/**
+ * The microphone went quiet, or came back, after it had started.
+ *
+ * It reopens by itself, so a short interruption is only logged. One that lasts
+ * is written on the card: the card saying it is recording while the robot hears
+ * nothing is what left a front desk deaf for a whole morning.
+ */
+function _onMicHealth(card, { state, reason, error, downMs }, deviceId) {
+  const why = MIC_REASONS[reason] || '';
+  if (state === 'ok') {
+    _setMicAlert(card, '');
+    if (reason) {
+      _logActivity('project', `浏览器麦克风已恢复收音（${why}，中断约 ${Math.round(downMs / 1000)} 秒）`);
+    }
+  } else if (state === 'recovering') {
+    _logActivity('warn', `浏览器麦克风中断：${why}，正在自动重新打开`);
+  } else {
+    const text = state === 'blocked'
+      ? '麦克风没有声音：请在页面上点一下，浏览器才会开始收音'
+      : `麦克风没有声音：${error ? describeMediaError(error, 'microphone', deviceId) : why}。正在自动重试`;
+    _setMicAlert(card, text);
+    _logActivity('warn', text);
+  }
+}
+
+function _setMicAlert(card, text) {
+  // The card may have been redrawn since the microphone was started.
+  const el = (_cards.find(c => c.id === card.id) || card).el;
+  if (!el) return;
+  let alert = el.querySelector('.canvas-mic-alert');
+  if (!text) { alert?.remove(); return; }
+  if (!alert) {
+    alert = document.createElement('div');
+    alert.className = 'canvas-mic-alert';
+    alert.setAttribute('role', 'alert');
+    el.appendChild(alert);
+  }
+  alert.textContent = text;
 }
 
 /**
@@ -2460,6 +2502,7 @@ async function _stopProject() {
       if (card.toolName === 'remote_mic') {
         stopMicStream();
         _syncMicBtn(card, false);
+        _setMicAlert(card, '');
       }
     }
   } catch (err) {

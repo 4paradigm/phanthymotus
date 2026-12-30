@@ -2208,6 +2208,17 @@ html, body {
   opacity: 0.6;
 }
 
+.canvas-mic-alert {
+  margin: 6px 10px 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.15);
+  color: #ef4444;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .canvas-mic-btn {
   all: unset;
   cursor: pointer;
