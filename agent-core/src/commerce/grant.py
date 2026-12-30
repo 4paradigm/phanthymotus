@@ -101,11 +101,25 @@ class GrantIssuer:
     def _private_dir(self) -> pathlib.Path:
         p = self._dir() / 'private'
         p.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(p, 0o700)
-        except OSError:
-            pass
+        os.chmod(p, 0o700)
         return p
+
+    @staticmethod
+    def _write_secret_0600(path: pathlib.Path, content: str) -> None:
+        """Atomically create/overwrite a signing key with 0600 permissions (no 0644 race window)."""
+        fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            owned = False
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            if owned:
+                os.close(fd)
+            raise
 
     def _ensure_keys(self) -> str:
         with self._lock:
@@ -131,11 +145,7 @@ class GrantIssuer:
                         self._hmac_key = legacy_hmac.read_text(encoding='utf-8').strip().encode('utf-8')
                     else:
                         raw_hex = secrets.token_hex(32)
-                        key_path.write_text(raw_hex + '\n', encoding='utf-8')
-                        try:
-                            os.chmod(key_path, 0o600)
-                        except OSError:
-                            pass
+                        self._write_secret_0600(key_path, raw_hex + '\n')
                         self._hmac_key = raw_hex.encode('utf-8')
                 print(
                     '[commerce/grant] WARNING: payment grant signing is explicitly configured '
@@ -174,11 +184,7 @@ class GrantIssuer:
                     format=serialization.PrivateFormat.Raw,
                     encryption_algorithm=serialization.NoEncryption(),
                 )
-                priv_path.write_text(base64.b64encode(raw_priv).decode('ascii') + '\n', encoding='utf-8')
-                try:
-                    os.chmod(priv_path, 0o600)
-                except OSError:
-                    pass
+                self._write_secret_0600(priv_path, base64.b64encode(raw_priv).decode('ascii') + '\n')
             raw_pub = self._ed_priv.public_key().public_bytes(
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PublicFormat.Raw,

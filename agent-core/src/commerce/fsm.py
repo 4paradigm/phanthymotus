@@ -937,6 +937,7 @@ class OrderEngine:
             provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
             attempt = order.get('active_attempt')
             if not attempt:
+                await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 terminal = 'EXPIRED' if time.time() >= float(order['expires_at']) else 'CANCELLED'
                 done = await asyncio.to_thread(
                     self._store.transition_order,
@@ -951,6 +952,7 @@ class OrderEngine:
             adapter = await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=False)
             q = await adapter.query_order(out_trade_no)
             if q.state == 'PAID' and int(q.paid_fen or 0) > 0:
+                await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 await asyncio.to_thread(
                     self._store.update_attempt, out_trade_no, status='PAID',
                     provider_txn_id=q.provider_txn_id, paid_at=q.paid_at or time.time(),
@@ -971,6 +973,7 @@ class OrderEngine:
 
             if q.state in ('CLOSED', 'EXPIRED', 'NOTPAY'):
                 await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSED')
+                await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 terminal = 'EXPIRED' if time.time() >= float(order['expires_at']) else 'CANCELLED'
                 done = await asyncio.to_thread(
                     self._store.transition_order,
@@ -986,6 +989,7 @@ class OrderEngine:
             close_res = await adapter.close_order(out_trade_no)
             if close_res.outcome in ('CLOSED', 'NOT_FOUND'):
                 await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSED')
+                await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 terminal = 'EXPIRED' if time.time() >= float(order['expires_at']) else 'CANCELLED'
                 done = await asyncio.to_thread(
                     self._store.transition_order,

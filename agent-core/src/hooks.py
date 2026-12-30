@@ -46,9 +46,17 @@ def register(mcp_id: str, tool_name: str, x_hooks: dict):
         binding = HookBinding(mcp_id=mcp_id, tool=tool_name, action=action, params=params)
         if hook_id not in _registry:
             _registry[hook_id] = []
-        # Avoid duplicate bindings (same mcp_id + tool + action)
-        existing = [(b.mcp_id, b.tool, b.action) for b in _registry[hook_id]]
-        if (mcp_id, tool_name, action) not in existing:
+        # Deduplicate by (mcp_id, tool, action), refreshing params in-place so rotated
+        # per-process hook tokens survive driver container restarts without restarting Core.
+        matched = next(
+            (b for b in _registry[hook_id] if (b.mcp_id, b.tool, b.action) == (mcp_id, tool_name, action)),
+            None,
+        )
+        if matched is not None:
+            if matched.params != (params or {}):
+                matched.params = dict(params or {})
+                print(f'[hooks] refreshed params: {hook_id} → {mcp_id}/{tool_name}.{action}')
+        else:
             _registry[hook_id].append(binding)
             print(f'[hooks] registered: {hook_id} → {mcp_id}/{tool_name}.{action}')
 

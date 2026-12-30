@@ -2043,6 +2043,55 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_hooks_register_refreshes_rotated_token_and_recover_closing_aborts_pending_change(self):
+        """Re-registering an x-hooks binding refreshes rotated _hook_token; recover_closing_order clears pending changes."""
+        import hooks
+        import stat
+
+        # 1. hooks.register refreshes params in-place when driver restarts with a new _hook_token
+        hooks.unregister_device('office_test_mcp')
+        try:
+            hooks.register('office_test_mcp', 'avatar_screen', {
+                'on_order_updated': {'action': 'order_overlay', 'params': {'hook_id': 'on_order_updated', '_hook_token': 'tok_v1'}},
+            })
+            hooks.register('office_test_mcp', 'avatar_screen', {
+                'on_order_updated': {'action': 'order_overlay', 'params': {'hook_id': 'on_order_updated', '_hook_token': 'tok_v2'}},
+            })
+            bindings = [b for b in hooks.list_hooks().get('on_order_updated', []) if b['mcp_id'] == 'office_test_mcp']
+            self.assertEqual(len(bindings), 1)
+            self.assertEqual(bindings[0]['params']['_hook_token'], 'tok_v2')
+        finally:
+            hooks.unregister_device('office_test_mcp')
+
+        # 2. Private key file created atomically with 0600 permissions inside 0700 private dir
+        priv_dir = self.tmpdir / 'commerce_data' / 'private'
+        self.issuer.public_info()
+        self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+        key_file = priv_dir / ('grant_private.key' if (priv_dir / 'grant_private.key').exists() else 'grant_hmac.key')
+        self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+
+        # 3. recover_closing_order aborts lingering PENDING change proposals
+        async def run():
+            c = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = c['order_id']
+            prop = await self.engine.request_cancel(order_id=oid, reason='取消', current_turn_id='t1')
+            tok = prop['confirm_token']
+            ord_row = self.store.get_order(oid)
+            self.store.transition_order(
+                oid, expected_version=ord_row['version'], to_status='CLOSING',
+                expected_from={'PENDING_CHANGE_CONFIRM'}, actor='test', event_type='CLOSE_STARTED',
+            )
+            res = await self.engine.recover_closing_order(oid)
+            self.assertTrue(res['ok'])
+            self.assertEqual(self.store.get_order(oid)['status'], 'CANCELLED')
+            self.assertEqual(self.store.get_pending_change(tok)['status'], 'ABORTED')
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()
