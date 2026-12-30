@@ -209,6 +209,10 @@ plugins:
     # rather than silently ignore it. To change what vop can detect, edit
     # tools/export_vision_engines.py, rebuild, and republish the bundle.
 
+  # 订阅 VOP 目标，仅在区域驻留和离开时发事件。未连线、未启动时不创建节点。
+  zone_watch:
+    enabled: true
+
   # Was `vdp:` for one release; main.py still reads that spelling from a
   # config.yaml already on a machine, and the tool answers to `vdp_*` too.
   visual_depth:

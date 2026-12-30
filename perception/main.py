@@ -8,6 +8,7 @@ perception/main.py — Perception Stack bundle 统一入口。
   tts              语音合成（VITS2 / Matcha / Kokoro，本地 TensorRT 或 ONNX）
   phanthy_music    曲库检索与 HTTPS 播放（歌曲 + ASMR 助眠音频）
   vop              物体检测（YOLOE-26 + TensorRT）
+  zone_watch       区域驻留唤醒（订阅 VOP 目标，有人在区域停留/离开时发事件）
   visual_depth     单目深度（YOLO26-depth + TensorRT）
   measure          物体可见宽高测量（VOP + 深度 + camera_info）
   ocr              文字识别（RapidOCR + TensorRT）
@@ -219,6 +220,14 @@ class PerceptionBundle:
             plugin = VideoObjectPerceptionPlugin(plugins_cfg["vop"], namespace, executor)
             self._plugins.append(plugin)
             log.info("VideoObjectPerceptionPlugin loaded (namespace=%s)", namespace)
+
+        if plugins_cfg.get("zone_watch", {}).get("enabled", False):
+            try:
+                from plugins.zone_watch import ZoneWatchPlugin
+                self._plugins.append(ZoneWatchPlugin(plugins_cfg["zone_watch"], executor))
+                log.info("ZoneWatchPlugin loaded")
+            except Exception:
+                log.exception("ZoneWatchPlugin failed to load; continuing without it")
 
         # `vdp:` is the pre-rename spelling of this section; a config.yaml a
         # machine already has on disk still uses it.

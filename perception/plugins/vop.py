@@ -589,7 +589,9 @@ class _VOPNode(Node):
                 stamp = header.stamp
                 # Zero means the camera driver left the header unstamped; several do.
                 image_stamp = stamp.sec + stamp.nanosec / 1_000_000_000 or None
-                self._publish_objects(objects, started, image_stamp=image_stamp)
+                height, width = frame.shape[:2]
+                self._publish_objects(objects, started, image_stamp=image_stamp,
+                                      image_size=[width, height])
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes, scores, classes, header)
             except Exception as e:
@@ -653,7 +655,8 @@ class _VOPNode(Node):
         self._publish_objects(objects, started)
 
     def _publish_objects(self, objects: list, started: Optional[float] = None,
-                         *, image_stamp: Optional[float] = None):
+                         *, image_stamp: Optional[float] = None,
+                         image_size: Optional[list] = None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -665,6 +668,10 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
+        if image_size is not None:
+            # [width, height] of the frame the pixel bboxes are in, so a reader
+            # can normalise them (zone_watch's foot point and box height).
+            payload["image_size"] = image_size
         if image_stamp is not None:
             # The source frame's header stamp, so a reader can match a result to
             # the picture it came from. `timestamp` stays the publication time:
