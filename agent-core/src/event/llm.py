@@ -690,17 +690,24 @@ async def _lan_channel_permissions(trigger_event: dict) -> list:
     peer_ids = trigger_event.get('_lan_peer_ids', [])
     if not peer_ids:
         return []
+    import sqlite3
     from peer import store
 
     def load():
-        return [store.get(peer_id) for peer_id in peer_ids]
+        try:
+            return [store.get(peer_id) for peer_id in peer_ids]
+        except (sqlite3.Error, OSError) as err:
+            print(f'[decision] LAN peer permission lookup failed (failing closed): {err}')
+            return [None]
 
     return await asyncio.to_thread(load)
 
 
 async def _lan_channel_tool_allowed(name: str, trigger_event: dict,
-                                    args: dict | None = None) -> bool:
-    if not _lan_peer_tool_allowed(name, await _lan_channel_permissions(trigger_event)):
+                                    args: dict | None = None, *,
+                                    peers: list | None = None) -> bool:
+    loaded = await _lan_channel_permissions(trigger_event) if peers is None else peers
+    if not _lan_peer_tool_allowed(name, loaded):
         return False
     if trigger_event.get('_lan_peer_ids') and args is not None and name.startswith('mcp__'):
         import canvas_binding
@@ -3333,9 +3340,11 @@ class Event:
                 _dispatch_ok = True
                 await _push_tool_call_activity(name, _public_args, is_user_facing=_is_user_facing)
 
+                _lan_peers = ([] if chat_only_turn
+                              else await _lan_channel_permissions(trigger_event))
                 if chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
-                elif not await _lan_channel_tool_allowed(name, trigger_event):
+                elif not _lan_peer_tool_allowed(name, _lan_peers):
                     _dispatch_ok = False
                     result = 'Error: LAN peer role or tool_filter does not allow this tool.'
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
@@ -3366,7 +3375,8 @@ class Event:
                     # 东西会消费队列。Orin5 实测，一条消息在队列里躺了 33.6 秒 —— 正好是
                     # 播报的剩余时长（事件自带 ts=17:32:19，received 在 17:32:52.597）。
                     _barrier_result = None
-                    if _sys_tool_needs_barrier(name):
+                    _sys_bar_needed = _sys_tool_needs_barrier(name)
+                    if _sys_bar_needed:
                         _barrier_result = await _acp_barrier(
                             name, cancel_event, reconsider_event=reconsider_event)
                     if (_barrier_result is not None
@@ -3386,7 +3396,9 @@ class Event:
                             }
                         else:
                             result = _not_dispatched(name, _barrier_result)
-                    elif not await _lan_channel_tool_allowed(name, trigger_event, args):
+                    # Only re-read peer permissions after an actual ACP barrier wait.
+                    elif (_sys_bar_needed
+                          and not await _lan_channel_tool_allowed(name, trigger_event, args)):
                         _dispatch_ok = False
                         result = 'Error: LAN peer permission was revoked before dispatch.'
                     else:
@@ -3434,7 +3446,11 @@ class Event:
                         if route_error:
                             _dispatch_ok = False
                             result = route_error
-                        elif not await _lan_channel_tool_allowed(name, trigger_event, args):
+                        # Reuse the pre-dispatch peer snapshot when no ACP barrier waited;
+                        # re-read from SQLite after a barrier so mid-wait revocations take effect.
+                        elif not await _lan_channel_tool_allowed(
+                                name, trigger_event, args,
+                                peers=None if _bar_needed else _lan_peers):
                             _dispatch_ok = False
                             result = _lan_dispatch_refusal_message(name, trigger_event, args)
                         else:

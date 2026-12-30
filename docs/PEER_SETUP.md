@@ -288,8 +288,9 @@ adapter instance, so restarting `agent-core` clears both (transport-layer nonce
 checks still bound low-level replays). LAN messages are text-only for now;
 each robot needs its own LAN input and output channel cards. When upgrading paired
 robots independently, a receiver running a single LAN channel still accepts legacy
-peers that send their own sender `channel_id` without `reply_channel_id` (and
-allows one text-only reply when `expect_reply` is also omitted); receivers
+(pre-correlation) peers that send their own sender `channel_id` without
+`reply_channel_id` and allows one text-only reply even when the legacy payload
+carries the old default `expect_reply: false`; receivers
 running multiple LAN channels require explicit matching `target_channel_id`.
 
 ### 5. Call a Tool on Another Peer

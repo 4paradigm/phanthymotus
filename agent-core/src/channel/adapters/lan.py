@@ -235,13 +235,12 @@ class LanAdapter(ChannelAdapter):
                                    'message_id': reply_to, 'text': text})
                 await asyncio.to_thread(store.touch, peer_id)
                 return True, ''
+            self._seen.pop(key, None)
             return False, 'waiter already finished'
 
-        # Legacy peers (before correlated replies) omit both `reply_channel_id`
-        # and `expect_reply`, expecting a single text-only reply to be allowed.
-        legacy_request = ('reply_channel_id' not in payload
-                          and 'expect_reply' not in payload
-                          and not reply_to)
+        # Pre-correlation peers (before `reply_channel_id` was added) always sent
+        # `expect_reply: false` by default and expected one text reply to be allowed.
+        legacy_request = 'reply_channel_id' not in payload and not reply_to
         msg = InboundMessage(
             platform='lan',
             channel_id=self.channel_id,

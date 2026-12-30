@@ -460,7 +460,7 @@ class ChannelManager:
                                *, trusted_bot_id: str = '', peer: str = '') -> tuple[str, str]:
         """Resolve a unique destination among wired reply cards, never by wire order."""
         if peer and (source_message_id or trusted_bot_id):
-            return '', 'Error: LAN peer requests cannot combine reply/Feishu targets or files.'
+            return '', 'Error: LAN peer requests cannot combine reply or Feishu targets.'
         if source_message_id and trusted_bot_id:
             return '', 'Error: provide source_message_id or trusted_bot_id, not both; no message was sent.'
 

@@ -317,10 +317,15 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('require a LAN peer target', res['data']['result'])
 
     async def test_legacy_request_allows_text_reply_and_done_waiter_rejected(self):
-        # Legacy request (omits reply_channel_id and expect_reply) defaults expect_reply=True.
-        ok, reason = await self.a.accept('robot-a', {'message_id': 'leg1', 'text': 'status?'})
-        self.assertTrue(ok, reason)
-        self.assertTrue(self.inbound.call_args.args[0].expect_reply)
+        # Legacy pre-correlation request (no reply_channel_id, even with old default
+        # expect_reply=False) allows one text reply.
+        for payload in (
+            {'message_id': 'leg1', 'text': 'status?'},
+            {'channel_id': 'old-ch', 'message_id': 'leg2', 'text': 'status?', 'expect_reply': False},
+        ):
+            ok, reason = await self.a.accept('robot-a', payload)
+            self.assertTrue(ok, reason)
+            self.assertTrue(self.inbound.call_args.args[0].expect_reply)
 
         # New-protocol request with explicit expect_reply=False stays final.
         ok, reason = await self.a.accept('robot-a', {
@@ -330,7 +335,7 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.inbound.call_args.args[0].expect_reply)
 
         # If a sync waiter future is already done, accept() rejects explicitly
-        # without silently accepting or triggering an unexpected autonomous turn.
+        # without silently accepting, triggering a turn, or flipping a retry to duplicate.
         self.inbound.reset_mock()
         with mock.patch.object(lan.transport, 'post_json',
                                return_value=({'accepted': True}, '')):
@@ -338,13 +343,33 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         done_future = asyncio.get_running_loop().create_future()
         done_future.set_result({'status': 'disconnected'})
         self.a._waiters[req['message_id']] = done_future
-        ok, reason = await self.a.accept('robot-b', {
-            'message_id': 'rep1', 'reply_to_message_id': req['message_id'],
-            'text': 'late result', 'expect_reply': False})
+        reply = {'message_id': 'rep1', 'reply_to_message_id': req['message_id'],
+                 'text': 'late result', 'expect_reply': False}
+        ok, reason = await self.a.accept('robot-b', reply)
         self.assertFalse(ok)
         self.assertIn('waiter', reason)
         self.assertNotIn(req['message_id'], self.a._requests)
         self.inbound.assert_not_awaited()
+        # Retrying the same wire message_id must remain rejected, not turn into duplicate/accepted.
+        ok_retry, reason_retry = await self.a.accept('robot-b', reply)
+        self.assertFalse(ok_retry)
+        self.assertNotEqual(reason_retry, 'duplicate')
+        self.inbound.assert_not_awaited()
+
+    async def test_sqlite_lock_in_permission_lookup_fails_closed(self):
+        import sqlite3
+        trigger = {'_lan_peer_ids': ['robot-a']}
+        with mock.patch('peer.store.get', side_effect=sqlite3.OperationalError('database is locked')):
+            self.assertFalse(await _lan_channel_tool_allowed('mcp__device__navigate', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('activate_skill', trigger))
+            self.assertTrue(await _lan_channel_tool_allowed('finish', trigger))
+            sys_tools, bound = await event_llm._filter_tools_for_lan(
+                trigger,
+                [{'schema': {'name': 'finish'}}, {'schema': {'name': 'activate_skill'}}],
+                [{'name': 'mcp__device__navigate'}],
+            )
+            self.assertEqual([t['schema']['name'] for t in sys_tools], ['finish'])
+            self.assertEqual(bound, [])
 
     async def test_async_request_cap_evicts_oldest_and_validates_cancel_event(self):
         with self.assertRaises(ValueError):

@@ -42,7 +42,12 @@ def set_runtime_activated(slugs: set[str]) -> None:
 
 
 def isolate_lan_skills(method):
-    """LAN skill instructions last for one turn, including error/cancellation paths."""
+    """LAN skill instructions last for one turn, including error/cancellation paths.
+
+    Intentionally starts with an empty scoped set (altering the L2 prompt
+    fingerprint across LAN/local turn boundaries) so global activated skills
+    never leak into an untrusted or differently scoped peer turn.
+    """
     @wraps(method)
     async def wrapped(self, trigger_event, *args, **kwargs):
         token = _lan_activated.set(set() if trigger_event.get('_lan_peer_ids') else None)
