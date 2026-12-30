@@ -355,53 +355,75 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
             res = await order_engine.handle_payment_hint(provider_id=provider_id, out_trade_no=ev.out_trade_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
-        if bool((res or {}).get('ok')):
-            _webhook_conflict_counts.pop(ev.out_trade_no, None)
+        except (ProviderOperationError, ProviderConfigError, RefundError) as exc:
+            # Gateway query hiccup or refund-side error: never escape as an opaque 500 that breaks
+            # WeChat/Alipay retry protocol; alert and return protocol-exact 503 non-ACK.
+            from commerce.display import publish_payment_alert
+            await publish_payment_alert(
+                'warning',
+                f'支付回调处理异常将由网关重试（provider={provider_id}, out_trade_no={ev.out_trade_no}）：{exc}',
+                {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'error': str(exc)},
+            )
+            res = {'ok': False, 'error': type(exc).__name__, 'detail': str(exc)}
+            retryable_unresolved = True
         else:
-            err_code = str((res or {}).get('error') or '')
-            if err_code in _PERMANENT_UNMATCHED_ERRORS:
-                # Permanent unmatched notification (Core has no record of this out_trade_no):
-                # alert operators and ACK so the gateway does not retry indefinitely.
-                from commerce.display import publish_payment_alert
-                await publish_payment_alert(
-                    'warning',
-                    f'收到未匹配本地订单的支付回调（provider={provider_id}, out_trade_no={ev.out_trade_no}, reason={err_code}）',
-                    {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'error': err_code},
-                )
-            elif bool((res or {}).get('state_conflict')):
-                cnt = _webhook_conflict_counts.get(ev.out_trade_no, 0) + 1
-                _webhook_conflict_counts[ev.out_trade_no] = cnt
-                while len(_webhook_conflict_counts) > 512:
-                    _webhook_conflict_counts.pop(next(iter(_webhook_conflict_counts)), None)
-                if cnt > _MAX_WEBHOOK_CONFLICT_RETRIES:
-                    _webhook_conflict_counts.pop(ev.out_trade_no, None)
+            if bool((res or {}).get('ok')):
+                _webhook_conflict_counts.pop(ev.out_trade_no, None)
+            else:
+                err_code = str((res or {}).get('error') or '')
+                if err_code in _PERMANENT_UNMATCHED_ERRORS:
+                    # Permanent unmatched notification (Core has no record of this out_trade_no):
+                    # alert operators and ACK so the gateway does not retry indefinitely.
                     from commerce.display import publish_payment_alert
                     await publish_payment_alert(
                         'warning',
-                        f'支付回调持续状态冲突已转人工关注（out_trade_no={ev.out_trade_no}, status={(res or {}).get("status")}）',
-                        {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'status': (res or {}).get('status')},
+                        f'收到未匹配本地订单的支付回调（provider={provider_id}, out_trade_no={ev.out_trade_no}, reason={err_code}）',
+                        {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'error': err_code},
                     )
+                elif bool((res or {}).get('state_conflict')):
+                    cnt = _webhook_conflict_counts.get(ev.out_trade_no, 0) + 1
+                    _webhook_conflict_counts[ev.out_trade_no] = cnt
+                    while len(_webhook_conflict_counts) > 512:
+                        _webhook_conflict_counts.pop(next(iter(_webhook_conflict_counts)), None)
+                    if cnt > _MAX_WEBHOOK_CONFLICT_RETRIES:
+                        _webhook_conflict_counts.pop(ev.out_trade_no, None)
+                        from commerce.display import publish_payment_alert
+                        await publish_payment_alert(
+                            'warning',
+                            f'支付回调持续状态冲突已转人工关注（out_trade_no={ev.out_trade_no}, status={(res or {}).get("status")}）',
+                            {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'status': (res or {}).get('status')},
+                        )
+                    else:
+                        retryable_unresolved = True
                 else:
+                    # Transient / eventual-consistency outcome (NOTPAY): return 503 non-ACK so gateway retries cleanly.
                     retryable_unresolved = True
-            else:
-                # Transient / eventual-consistency outcome (NOTPAY): return 503 non-ACK so gateway retries cleanly.
-                retryable_unresolved = True
     elif ev.event_type == 'REFUND' and ev.out_refund_no:
         try:
             res = await order_engine.handle_refund_hint(provider_id=provider_id, out_refund_no=ev.out_refund_no)
         except OrderError as exc:
             raise fastapi.HTTPException(400, str(exc)) from exc
-        if not bool((res or {}).get('ok')) and not bool((res or {}).get('escalated_manual')):
-            err_code = str((res or {}).get('error') or '')
-            if err_code in _PERMANENT_UNMATCHED_ERRORS:
-                from commerce.display import publish_payment_alert
-                await publish_payment_alert(
-                    'warning',
-                    f'收到未匹配本地记录的退款回调（provider={provider_id}, out_refund_no={ev.out_refund_no}, reason={err_code}）',
-                    {'provider_id': provider_id, 'out_refund_no': ev.out_refund_no, 'error': err_code},
-                )
-            else:
-                retryable_unresolved = True
+        except (ProviderOperationError, ProviderConfigError, RefundError) as exc:
+            from commerce.display import publish_payment_alert
+            await publish_payment_alert(
+                'warning',
+                f'退款回调处理异常将由网关重试（provider={provider_id}, out_refund_no={ev.out_refund_no}）：{exc}',
+                {'provider_id': provider_id, 'out_refund_no': ev.out_refund_no, 'error': str(exc)},
+            )
+            res = {'ok': False, 'error': type(exc).__name__, 'detail': str(exc)}
+            retryable_unresolved = True
+        else:
+            if not bool((res or {}).get('ok')) and not bool((res or {}).get('escalated_manual')):
+                err_code = str((res or {}).get('error') or '')
+                if err_code in _PERMANENT_UNMATCHED_ERRORS:
+                    from commerce.display import publish_payment_alert
+                    await publish_payment_alert(
+                        'warning',
+                        f'收到未匹配本地记录的退款回调（provider={provider_id}, out_refund_no={ev.out_refund_no}, reason={err_code}）',
+                        {'provider_id': provider_id, 'out_refund_no': ev.out_refund_no, 'error': err_code},
+                    )
+                else:
+                    retryable_unresolved = True
 
     if retryable_unresolved:
         reason = str((res or {}).get('error') or (res or {}).get('state') or 'unresolved')

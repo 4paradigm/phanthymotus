@@ -41,7 +41,11 @@ _FORBIDDEN_PRICE_KEYS = frozenset({
 
 
 def _strip_price_fields(obj: Any) -> Any:
-    """Defensively strip any price/grant keys LLM might attempt to inject into order params."""
+    """Defensively strip any price/grant keys LLM might attempt to inject into order params.
+
+    Deliberately drops all keys starting with `_` recursively because Core reserves `_`-prefixed
+    fields for signed/internal control metadata (e.g. `_payment_grant`, `_priced_items`).
+    """
     if isinstance(obj, dict):
         return {
             k: _strip_price_fields(v)

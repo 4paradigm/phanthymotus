@@ -331,41 +331,44 @@ class FulfillmentDispatcher:
 
         Returns True if this action_id belonged to a commerce order.
         """
-        order = await asyncio.to_thread(self._store.get_order_by_acp_action_id, action_id)
-        if order is None:
+        initial = await asyncio.to_thread(self._store.get_order_by_acp_action_id, action_id)
+        if initial is None:
             return False
-        if order['status'] not in ('FULFILLING', 'DISPATCHING', 'NEEDS_RECONCILIATION'):
-            return True
 
-        res = result if isinstance(result, dict) else {}
-        expected_nonce = str(order.get('fulfill_nonce') or '')
-        supplied_nonce = str(res.get('fulfill_nonce') or '')
-        if not expected_nonce or supplied_nonce != expected_nonce:
-            await asyncio.to_thread(
-                self._store.append_audit,
-                order['id'],
-                'ACP_NONCE_MISMATCH',
-                actor='security',
-                detail={'action_id': action_id, 'nonce_present': bool(supplied_nonce), 'expected_present': bool(expected_nonce)},
+        async with self._store.order_lock(initial['id']):
+            order = await asyncio.to_thread(self._store.get_order, initial['id'])
+            if order is None or order['status'] not in ('FULFILLING', 'DISPATCHING', 'NEEDS_RECONCILIATION'):
+                return True
+
+            res = result if isinstance(result, dict) else {}
+            expected_nonce = str(order.get('fulfill_nonce') or '')
+            supplied_nonce = str(res.get('fulfill_nonce') or '')
+            if not expected_nonce or supplied_nonce != expected_nonce:
+                await asyncio.to_thread(
+                    self._store.append_audit,
+                    order['id'],
+                    'ACP_NONCE_MISMATCH',
+                    actor='security',
+                    detail={'action_id': action_id, 'nonce_present': bool(supplied_nonce), 'expected_present': bool(expected_nonce)},
+                )
+                return True
+
+            provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
+            raw_outcomes = res.get('item_outcomes')
+            if isinstance(raw_outcomes, list) and raw_outcomes:
+                await self.apply_fulfillment_outcomes(order, raw_outcomes, provider)
+                return True
+
+            if str(status).lower() in ('completed', 'succeeded', 'ok'):
+                all_ok = [{'item_key': it['item_key'], 'status': 'succeeded'} for it in (order.get('items') or [])]
+                await self.apply_fulfillment_outcomes(order, all_ok, provider)
+                return True
+
+            # Driver reported error without granular item_outcomes -> reconcile via fulfill_status before any refund.
+            await self._mark_needs_reconciliation(
+                order, f'ACP status={status} without item_outcomes: {res.get("error", "")}', provider,
             )
             return True
-
-        provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
-        raw_outcomes = res.get('item_outcomes')
-        if isinstance(raw_outcomes, list) and raw_outcomes:
-            await self.apply_fulfillment_outcomes(order, raw_outcomes, provider)
-            return True
-
-        if str(status).lower() in ('completed', 'succeeded', 'ok'):
-            all_ok = [{'item_key': it['item_key'], 'status': 'succeeded'} for it in (order.get('items') or [])]
-            await self.apply_fulfillment_outcomes(order, all_ok, provider)
-            return True
-
-        # Driver reported error without granular item_outcomes -> reconcile via fulfill_status before any refund.
-        await self._mark_needs_reconciliation(
-            order, f'ACP status={status} without item_outcomes: {res.get("error", "")}', provider,
-        )
-        return True
 
     async def _notify_external_oms(
         self, order: dict[str, Any], outcome_status: str, item_outcomes: list[dict[str, Any]]

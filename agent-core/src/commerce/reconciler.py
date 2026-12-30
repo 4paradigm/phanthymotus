@@ -78,6 +78,10 @@ class OrderReconciler:
 
     async def reconcile_order(self, order_id: str) -> dict[str, Any]:
         """Reconcile any stranded non-terminal order (CLOSING, LATE_PAID, REFUNDING, DISPATCHING, FULFILLING, NEEDS_RECONCILIATION)."""
+        async with self._store.order_lock(order_id):
+            return await self._reconcile_order_locked(order_id)
+
+    async def _reconcile_order_locked(self, order_id: str) -> dict[str, Any]:
         order = await asyncio.to_thread(self._store.get_order, order_id)
         if order is None:
             return {'ok': False, 'error': 'order_not_found'}

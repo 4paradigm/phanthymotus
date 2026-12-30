@@ -2462,6 +2462,21 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     r_nf = await _api_pay.payment_webhook(f'{ptype}_1', req)
                     self.assertEqual(r_nf.status_code, 200)
                     self.assertTrue(ok_check(r_nf))
+
+                    # Transient ProviderOperationError during query_order -> protocol-exact 503 non-ACK (never 500)
+                    from payment.adapter import ProviderOperationError as _POE
+                    orig_hint = stub_eng.handle_payment_hint
+
+                    async def _boom_hint(*, provider_id, out_trade_no):
+                        raise _POE('gateway timeout querying order')
+
+                    stub_eng.handle_payment_hint = _boom_hint  # type: ignore[method-assign]
+                    try:
+                        r_err = await _api_pay.payment_webhook(f'{ptype}_1', req)
+                        self.assertEqual(r_err.status_code, 503)
+                        self.assertTrue(fail_check(r_err))
+                    finally:
+                        stub_eng.handle_payment_hint = orig_hint  # type: ignore[method-assign]
             finally:
                 _api_pay.payment_manager = saved_pm
                 _api_pay.order_engine = saved_eng
