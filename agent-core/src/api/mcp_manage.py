@@ -1624,12 +1624,18 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             tool_obj = next((t for t in tools_list if isinstance(t, dict) and t.get('name') == req.tool), None)
             if tool_obj:
                 input_schema = tool_obj.get('inputSchema')
-            # Core Payment Gate on manual/HTTP card calls: block direct paid action without grant
-            from commerce.gate import is_action_payment_blocked, parse_payable_spec
+            # Core Payment Gate on manual/HTTP card calls: strip spoofed internal keys
+            # and block direct paid actions unconditionally when payment is enforced.
+            from commerce.gate import (
+                is_action_payment_blocked,
+                parse_payable_spec,
+                strip_internal_commerce_args,
+            )
+            strip_internal_commerce_args(final_args)
             _payable_spec = parse_payable_spec(input_schema)
-            _blocked, _block_msg = is_action_payment_blocked(
+            _blocked, _block_msg = await asyncio.to_thread(
+                is_action_payment_blocked,
                 mcp_id, req.tool, final_args.get('action'), _payable_spec,
-                has_grant=bool(final_args.get('_payment_grant')),
             )
             if _blocked:
                 return {'code': 403, 'message': _block_msg, 'data': None}

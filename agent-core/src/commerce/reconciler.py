@@ -18,6 +18,7 @@ class OrderReconciler:
     """Runs periodically in Agent Core lifespan to keep payment & fulfillment state consistent."""
 
     MAX_RECONCILE_ATTEMPTS = 5
+    MAX_FULFILLING_WAIT_S = 1800.0  # 30 min hard safety ceiling before escalating to MANUAL_REVIEW
 
     def __init__(
         self,
@@ -94,8 +95,36 @@ class OrderReconciler:
             )
             return {'ok': True, 'resolved': 'not_found_refunded', 'refund_result': rf}
 
+        if drv_status == 'ambiguous':
+            # Driver attempted hardware/cloud dispatch and crashed or errored without an order ID.
+            # NEVER blind-refund and NEVER hang in FULFILLING — escalate straight to MANUAL_REVIEW.
+            manual = await asyncio.to_thread(
+                self._store.transition_order,
+                order['id'],
+                expected_version=order['version'],
+                to_status='MANUAL_REVIEW',
+                actor='reconciler',
+                event_type='DRIVER_DISPATCH_AMBIGUOUS',
+                detail={'driver_response': res},
+            )
+            await publish_payment_alert(
+                'critical',
+                f'订单 {order["id"]} 驱动报告下单结果不明（ambiguous），已转人工复核（禁止盲退）',
+                {'order_id': order['id']},
+            )
+            if manual:
+                await publish_order_update(manual, provider)
+            return {'ok': False, 'escalated': 'MANUAL_REVIEW', 'reason': 'driver_dispatch_ambiguous'}
+
         if drv_status == 'running':
-            self._last_fulfill_poll[order['id']] = time.time()
+            now = time.time()
+            self._last_fulfill_poll[order['id']] = now
+            if status == 'FULFILLING' and (now - float(order.get('updated_at') or now)) >= self.MAX_FULFILLING_WAIT_S:
+                return await self._bump_reconcile_attempt(
+                    order,
+                    f'fulfill_status still running past {int(self.MAX_FULFILLING_WAIT_S)}s safety ceiling',
+                    provider,
+                )
             action_id = str(res.get('action_id') or order.get('acp_action_id') or '')
             if status == 'FULFILLING' and (not action_id or action_id == order.get('acp_action_id')):
                 # Already legitimately brewing; avoid spamming audit log on periodic health polls.

@@ -106,7 +106,9 @@ class GrantIssuer:
             requested_alg = os.environ.get('MOTUS_PAYMENT_GRANT_ALG', '').strip().lower()
             env_hmac = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY', '').strip()
 
-            if requested_alg == 'hmac-sha256' or (env_hmac and requested_alg != 'ed25519') or not _HAS_CRYPTO:
+            # Require explicit MOTUS_PAYMENT_GRANT_ALG=hmac-sha256 opt-in so a stray env var
+            # or missing cryptography package can never silently downgrade from Ed25519 to symmetric HMAC.
+            if requested_alg == 'hmac-sha256':
                 self._alg = 'hmac-sha256'
                 if env_hmac:
                     self._hmac_key = env_hmac.encode('utf-8')
@@ -123,7 +125,23 @@ class GrantIssuer:
                         except OSError:
                             pass
                         self._hmac_key = raw_hex.encode('utf-8')
+                print(
+                    '[commerce/grant] WARNING: payment grant signing is explicitly configured '
+                    'to symmetric hmac-sha256 (dev-only). Use Ed25519 in production.'
+                )
                 return self._alg
+
+            if not _HAS_CRYPTO:
+                raise RuntimeError(
+                    'Ed25519 payment grant signing requires the `cryptography` package. '
+                    'Install `cryptography>=43.0` (production) or explicitly set '
+                    'MOTUS_PAYMENT_GRANT_ALG=hmac-sha256 for local development.'
+                )
+            if env_hmac:
+                print(
+                    '[commerce/grant] WARNING: ignoring MOTUS_PAYMENT_GRANT_HMAC_KEY because '
+                    'MOTUS_PAYMENT_GRANT_ALG is not explicitly set to hmac-sha256; keeping Ed25519.'
+                )
 
             # Ed25519 asymmetric mode: private key stays in commerce root (0600);
             # ONLY the read-only public key is placed in commerce/public/ for driver bind-mounts.

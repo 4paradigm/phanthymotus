@@ -1100,11 +1100,14 @@ async def call_tool(full_name: str, args: dict) -> str:
         args['_trace_id'] = trace_id  # _trace_id 保留给 driver（driver 需要）
 
     # ── Core Payment Gate: 禁止模型绕过收银台直调 x-payable 收费动作 ──────────
-    from commerce.gate import is_action_payment_blocked
+    # Strip any spoofed internal commerce keys (`_payment_grant`, etc.) unconditionally:
+    # LLM/external calls can NEVER lift the Core gate; only FulfillmentDispatcher via
+    # `call_tool_direct()` is allowed to attach Core-minted grants.
+    from commerce.gate import is_action_payment_blocked, strip_internal_commerce_args
+    strip_internal_commerce_args(args)
     _blocked, _block_msg = await asyncio.to_thread(
         is_action_payment_blocked,
         mcp_id, tool_name, args.get('action'), meta.get('payable'),
-        has_grant=bool(args.get('_payment_grant')),
     )
     if _blocked:
         print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")})')

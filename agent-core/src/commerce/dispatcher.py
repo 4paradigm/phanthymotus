@@ -368,18 +368,15 @@ class FulfillmentDispatcher:
             print(f'[commerce/dispatcher] external OMS report_fulfillment failed for {ext_id}: {exc}')
 
     async def kick_next_queued(self, mcp_id: str, tool_name: str) -> None:
-        """Dispatch the oldest PAID_QUEUED order for this device (FIFO)."""
-        queued = await asyncio.to_thread(
-            self._store.list_orders,
-            status='PAID_QUEUED',
+        """Dispatch the true oldest PAID_QUEUED order for this device (FIFO by created_at ASC)."""
+        oldest = await asyncio.to_thread(
+            self._store.get_oldest_order_by_status,
+            'PAID_QUEUED',
             mcp_id=mcp_id,
             tool_name=tool_name,
-            limit=20,
         )
-        if not queued:
+        if not oldest:
             return
-        # list_orders returns DESC; pick oldest (FIFO)
-        oldest = queued[-1]
         self.schedule_dispatch(oldest['id'])
 
 

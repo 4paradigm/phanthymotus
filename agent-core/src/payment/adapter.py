@@ -115,7 +115,7 @@ DEFAULT_RISK_LIMITS: dict[str, Any] = {
 
 
 # Per-provider field schema definitions used by backend validation and UI dynamic forms.
-# Secret fields (`secret: True`) are stored ONLY in payment/secret_store.py (0600) and never returned.
+# Secret fields (`secret: True`) are stored ONLY in payment/vault.py (0600) and never returned.
 PROVIDER_SCHEMAS: dict[str, dict[str, Any]] = {
     'cloud_cashier': {
         'label': '云端收银中转 (推荐·聚合单码)',

@@ -44,7 +44,7 @@ from commerce.pricing import PricingError, PricingService
 from commerce.reconciler import OrderReconciler
 from commerce.refund import RefundEngine, RefundError
 from commerce.store import CommerceStore
-from payment import secret_store
+from payment import vault
 from payment.adapter import ProviderConfigError
 from payment.adapters.mock import MockPaymentAdapter
 from payment.manager import PaymentManager
@@ -202,7 +202,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         # Updating non-secret field with empty secrets preserves existing secrets
         self.providers.update_provider('cloud_prod', display_name='门店云收银V2', secrets={'api_key': ''})
-        loaded = secret_store.load_secrets('cloud_prod')
+        loaded = vault.load_secrets('cloud_prod')
         self.assertEqual(loaded['api_key'], 'super_secret_api_key')
 
         # Plaintext HTTP URL rejected
@@ -603,12 +603,10 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
         )
         self.assertIsNotNone(menu_presented)
 
-        # Direct call without grant is blocked; with grant is allowed
-        blocked, msg = is_action_payment_blocked('armcafe', 'coffee_maker', 'make', payable_spec, has_grant=False)
+        # Direct call on untrusted paths is ALWAYS blocked while payment is enforced
+        blocked, msg = is_action_payment_blocked('armcafe', 'coffee_maker', 'make', payable_spec)
         self.assertTrue(blocked)
         self.assertIn('收费动作', msg)
-        blocked_with_grant, _ = is_action_payment_blocked('armcafe', 'coffee_maker', 'make', payable_spec, has_grant=True)
-        self.assertFalse(blocked_with_grant)
 
     def test_payment_rest_api_enforces_access_token_fail_closed(self):
         app = FastAPI()
@@ -810,6 +808,271 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             png = render_qr_png_bytes('https://example.com/pay/test')
             if png is not None:  # qrcode package installed
                 self.assertTrue(png.startswith(b'\x89PNG\r\n\x1a\n'))
+
+        asyncio.run(run())
+
+    def test_spoofed_payment_grant_blocked_at_core_gate_and_stripped(self):
+        """Prompt-injected LLM/manual calls passing `_payment_grant` MUST be blocked at Core."""
+        from commerce.gate import strip_internal_commerce_args
+
+        coffee_schema = {
+            'type': 'object',
+            'properties': {'action': {'type': 'string'}, 'goods_name': {'type': 'string'}},
+            'x-payable': {
+                'protocol': 'motus.payable/1',
+                'actions': ['make', 'make_latte_art', 'make_batch'],
+                'catalog_action': 'catalog',
+                'quote_action': 'quote',
+                'fulfill_status_action': 'fulfill_status',
+                'require_grant': True,
+            },
+        }
+        payable = parse_payable_spec(coffee_schema)
+        spoofed_args = {
+            'action': 'make',
+            'goods_name': '冰美式',
+            '_payment_grant': {'v': 1, 'sig': 'forged'},
+            '_priced_items': [{'item_key': 'item_0', 'unit_price_fen': 1}],
+            '_total_fen': 1,
+        }
+        strip_internal_commerce_args(spoofed_args)
+        self.assertNotIn('_payment_grant', spoofed_args)
+        self.assertNotIn('_priced_items', spoofed_args)
+        self.assertNotIn('_total_fen', spoofed_args)
+
+        old_reg = dict(mcp_client.registry)
+        mcp_client.registry.clear()
+        mcp_client.registry['armcafe'] = {
+            'url': 'http://127.0.0.1:19999/mcp',
+            'connected': True,
+            'tool_meta': {
+                'mcp__armcafe__coffee_maker': {
+                    'type': 'actuator',
+                    'tool_name': 'coffee_maker',
+                    'payable': payable,
+                },
+            },
+            'input_schemas': {'mcp__armcafe__coffee_maker': coffee_schema},
+        }
+        try:
+            res = asyncio.run(mcp_client.call_tool(
+                'mcp__armcafe__coffee_maker',
+                {'action': 'make', 'goods_name': '冰美式', '_payment_grant': 'x'},
+            ))
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('禁止绕过收银台直调', str(res))
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(old_reg)
+
+    def test_second_payment_after_awaiting_payment_auto_refunds_and_never_swallows(self):
+        """A distinct second paid attempt on a FULFILLED order MUST auto-refund + alert, never swallow."""
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            first_otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', first_otn)
+            paid_res = await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=first_otn, auto_dispatch=False)
+            self.assertTrue(paid_res['paid'])
+            await self.dispatcher.dispatch_order(oid)
+            ord_cur = self.store.get_order(oid)
+            await self.dispatcher.on_acp_complete(
+                ord_cur['acp_action_id'], 'completed',
+                {'order_id': oid, 'fulfill_nonce': ord_cur['fulfill_nonce'],
+                 'item_outcomes': [{'item_key': 'item_0', 'status': 'succeeded'}]},
+            )
+            self.assertEqual(self.store.get_order(oid)['status'], 'FULFILLED')
+
+            # 1. Idempotent webhook retry for the ORIGINAL out_trade_no must NOT refund
+            retry = await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=first_otn, auto_dispatch=False)
+            self.assertTrue(retry.get('idempotent'))
+            self.assertFalse(retry.get('duplicate_payment'))
+
+            # 2. A SECOND distinct out_trade_no settles PAID while order is ALREADY FULFILLED
+            second_otn = f'dup_otn_{oid[-8:]}'
+            adapter = self.providers.get_adapter('mock_main')
+            await adapter.create_qr_order(
+                out_trade_no=second_otn, amount_fen=1800, currency='CNY',
+                description='dup', expires_in_s=180,
+            )
+            now_ts = time.time()
+            with self.store._lock:
+                self.store._connect().execute(
+                    """
+                    INSERT INTO payment_attempts (
+                        id, order_id, out_trade_no, provider_id, amount_fen,
+                        qr_code_url, status, expires_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+                    """,
+                    (f'att_{second_otn}', oid, second_otn, 'mock_main', 1800, f'mockpay://{second_otn}', now_ts + 180, now_ts),
+                )
+                self.store._connect().commit()
+            MockPaymentAdapter.simulate_pay('mock_main', second_otn)
+
+            dup_res = await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=second_otn, auto_dispatch=False)
+            self.assertTrue(dup_res.get('duplicate_payment'))
+            self.assertTrue(dup_res['refund_result']['ok'])
+            self.assertEqual(dup_res['refund_result']['status'], 'SUCCEEDED')
+            # Primary order stays FULFILLED and audit log records DUPLICATE_PAYMENT_REFUNDED
+            final_ord = self.store.get_order(oid)
+            self.assertEqual(final_ord['status'], 'FULFILLED')
+            events = [e['event_type'] for e in self.store.list_audit_log(oid)]
+            self.assertIn('DUPLICATE_PAYMENT_DETECTED', events)
+            self.assertIn('DUPLICATE_PAYMENT_REFUNDED', events)
+
+        asyncio.run(run())
+
+    def test_confirm_change_keeps_proposal_pending_on_close_failure_and_allows_retry(self):
+        """If gateway close fails during MODIFY confirm, proposal stays PENDING and retry succeeds."""
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            prop = await self.engine.request_modify(
+                order_id=oid,
+                new_params={'goods_name': '热拿铁', 'count': 1},
+                current_turn_id='turn_1',
+            )
+            token = prop['confirm_token']
+
+            orig_close = MockPaymentAdapter.close_order
+            calls = {'n': 0}
+
+            async def flaky_close(self_adapter, otn):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise RuntimeError('transient gateway timeout')
+                return await orig_close(self_adapter, otn)
+
+            MockPaymentAdapter.close_order = flaky_close
+            try:
+                with self.assertRaises(OrderError) as ctx:
+                    await self.engine.confirm_change(
+                        order_id=oid, confirm_token=token, current_turn_id='turn_2',
+                    )
+                self.assertEqual(ctx.exception.code, 'close_failed')
+                # Proposal MUST still be PENDING (not CONFIRMED) so retry works!
+                pc = self.store.get_pending_change(token)
+                self.assertEqual(pc['status'], 'PENDING')
+
+                # Retry confirm_change with same token -> closes old order & creates modified order!
+                res2 = await self.engine.confirm_change(
+                    order_id=oid, confirm_token=token, current_turn_id='turn_2',
+                )
+                self.assertEqual(res2['replaced_order_id'], oid)
+                self.assertEqual(self.store.get_order(oid)['status'], 'CANCELLED')
+                self.assertEqual(self.store.get_pending_change(token)['status'], 'CONFIRMED')
+                self.assertEqual(res2['total_fen'], 2000)
+            finally:
+                MockPaymentAdapter.close_order = orig_close
+
+        asyncio.run(run())
+
+    def test_external_oms_ignores_payload_queue_cap_and_kick_next_queued_is_true_fifo(self):
+        """External OMS cannot override Core queue cap via payload; kick_next_queued picks true oldest > 20."""
+        self.providers.add_provider(
+            provider_id='oms_cap',
+            provider_type='external_oms',
+            display_name='OMS Cap Test',
+            merchant_display_name='OMS Cap',
+            config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                    'refund_policy': 'report_failure_only'},
+            secrets={'api_key': 'k_out', 'inbound_verify_key': 'k_cap'},
+        )
+        self.store.upsert_sku_mapping(
+            provider_id='oms_cap', external_sku='EXT_AM',
+            mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', display_name='冰美式',
+        )
+        base_ts = time.time() - 1000
+        for i in range(25):
+            oid = f'ord_fifo_{i:02d}'
+            self.store.create_order_with_attempt(
+                order={
+                    'id': oid, 'status': 'PAID_QUEUED', 'cashier_card_id': 'cashier_1',
+                    'provider_id': 'mock_main', 'mcp_id': 'armcafe', 'tool_name': 'coffee_maker',
+                    'target_action': 'make', 'currency': 'CNY', 'total_fen': 1800, 'paid_fen': 1800,
+                    'quote_hash': f'qh_{i}', 'machine_ref': 'armcafe:eq:12',
+                    'canonical_request': {'action': 'make', 'goods_name': '冰美式'},
+                    'display_code': f'F{i:03d}', 'origin_channel': 'voice',
+                    'expires_at': time.time() + 180,
+                },
+                items=[{
+                    'id': f'oi_{i}', 'item_key': 'item_0', 'sku_id': '101', 'name': '冰美式', 'qty': 1,
+                    'list_price_fen': 1800, 'unit_price_fen': 1800, 'subtotal_fen': 1800, 'allocated_paid_fen': 1800,
+                }],
+            )
+            with self.store._lock:
+                self.store._connect().execute('UPDATE orders SET created_at = ? WHERE id = ?', (base_ts + i, oid))
+                self.store._connect().commit()
+
+        # 1. External OMS passing max_queued_paid_orders=9999 MUST be ignored & blocked by Core cap
+        with self.assertRaises(OrderError) as ctx:
+            asyncio.run(self.engine.ingest_external_order(
+                provider_id='oms_cap',
+                payload={
+                    'external_order_id': 'ext_overflow_1',
+                    'max_queued_paid_orders': 9999,
+                    'paid_fen': 1800,
+                    'items': [{'external_sku': 'EXT_AM', 'qty': 1, 'unit_price_fen': 1800}],
+                },
+                auto_dispatch=False,
+            ))
+        self.assertEqual(ctx.exception.code, 'queue_full')
+
+        # 2. get_oldest_order_by_status returns true oldest (#00) even with 25 queued orders (>20!)
+        oldest = self.store.get_oldest_order_by_status('PAID_QUEUED', mcp_id='armcafe', tool_name='coffee_maker')
+        self.assertIsNotNone(oldest)
+        self.assertEqual(oldest['id'], 'ord_fifo_00')
+
+    def test_grant_issuer_never_silently_downgrades_to_hmac_on_stray_env(self):
+        """A stray MOTUS_PAYMENT_GRANT_HMAC_KEY without explicit MOTUS_PAYMENT_GRANT_ALG must keep Ed25519."""
+        old_alg = os.environ.pop('MOTUS_PAYMENT_GRANT_ALG', None)
+        old_hmac = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY')
+        os.environ['MOTUS_PAYMENT_GRANT_HMAC_KEY'] = 'stray_hmac_secret'
+        try:
+            issuer = GrantIssuer(self.tmpdir / 'commerce_no_downgrade')
+            info = issuer.public_info()
+            self.assertEqual(info['alg'], 'ed25519')
+        finally:
+            if old_alg is not None:
+                os.environ['MOTUS_PAYMENT_GRANT_ALG'] = old_alg
+            if old_hmac is not None:
+                os.environ['MOTUS_PAYMENT_GRANT_HMAC_KEY'] = old_hmac
+            else:
+                os.environ.pop('MOTUS_PAYMENT_GRANT_HMAC_KEY', None)
+
+    def test_reconciler_escalates_ambiguous_driver_status_to_manual_review(self):
+        """When driver fulfill_status reports `ambiguous`, Core escalates straight to MANUAL_REVIEW."""
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+            ord_q = self.store.get_order(oid)
+            self.store.transition_order(
+                oid, expected_version=ord_q['version'], to_status='NEEDS_RECONCILIATION',
+                actor='test', event_type='TEST_AMBIGUOUS',
+            )
+            self.driver_state['fulfill_statuses'][oid] = {
+                'ok': True, 'order_id': oid, 'status': 'ambiguous', 'item_outcomes': [],
+            }
+            res = await self.reconciler.reconcile_order(oid)
+            self.assertEqual(res.get('escalated'), 'MANUAL_REVIEW')
+            final = self.store.get_order(oid)
+            self.assertEqual(final['status'], 'MANUAL_REVIEW')
+            self.assertEqual(final['refunded_fen'], 0)
 
         asyncio.run(run())
 

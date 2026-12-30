@@ -535,20 +535,28 @@ class OrderEngine:
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None:
                 raise OrderError(f'订单不存在：{order_id}', code='not_found')
-            if order['status'] != 'PENDING_CHANGE_CONFIRM':
+            if order['status'] not in ('PENDING_CHANGE_CONFIRM', 'CLOSING'):
                 raise OrderError(
                     f'订单已不在待确认状态（当前为 {order["status"]}），无法执行变更。',
                     code='invalid_state',
                 )
 
-            # Close-Before-Reissue: transition to CLOSING first, then close at gateway
+            # Close-Before-Reissue: transition to CLOSING first, then close at gateway.
+            # Keep pending_change as PENDING until close actually succeeds so transient gateway
+            # errors can be retried cleanly without losing a confirmed MODIFY.
             close_outcome = await self._close_order_at_gateway(
                 order,
                 terminal_on_closed='CANCELLED',
                 actor=f'llm_turn:{current_turn_id}',
                 reason=f'confirmed_{pc["change_type"].lower()}',
+                abort_pending_changes=False,
             )
-            await asyncio.to_thread(self._store.update_pending_change_status, confirm_token, 'CONFIRMED')
+            if close_outcome.get('closed'):
+                await asyncio.to_thread(self._store.update_pending_change_status, confirm_token, 'CONFIRMED')
+                await asyncio.to_thread(self._store.abort_all_pending_changes, order_id)
+            elif close_outcome.get('late_paid'):
+                await asyncio.to_thread(self._store.update_pending_change_status, confirm_token, 'ABORTED')
+                await asyncio.to_thread(self._store.abort_all_pending_changes, order_id)
 
         if close_outcome.get('late_paid'):
             return {
@@ -612,21 +620,25 @@ class OrderEngine:
         terminal_on_closed: str,
         actor: str,
         reason: str,
+        abort_pending_changes: bool = True,
     ) -> dict[str, Any]:
         """Execute atomic Close-Before-Reissue protocol against payment gateway."""
-        closing = await asyncio.to_thread(
-            self._store.transition_order,
-            order['id'],
-            expected_version=order['version'],
-            to_status='CLOSING',
-            expected_from={'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'},
-            actor=actor,
-            event_type='ORDER_CLOSING',
-            detail={'reason': reason},
-        )
-        if closing is None:
-            fresh = await asyncio.to_thread(self._store.get_order, order['id'])
-            return {'closed': False, 'detail': f'CAS conflict; current status={(fresh or {}).get("status")}'}
+        if order['status'] == 'CLOSING':
+            closing = order
+        else:
+            closing = await asyncio.to_thread(
+                self._store.transition_order,
+                order['id'],
+                expected_version=order['version'],
+                to_status='CLOSING',
+                expected_from={'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'},
+                actor=actor,
+                event_type='ORDER_CLOSING',
+                detail={'reason': reason},
+            )
+            if closing is None:
+                fresh = await asyncio.to_thread(self._store.get_order, order['id'])
+                return {'closed': False, 'detail': f'CAS conflict; current status={(fresh or {}).get("status")}'}
 
         provider = await asyncio.to_thread(self._providers.get_provider, closing['provider_id'])
         await publish_order_update(closing, provider)
@@ -697,7 +709,8 @@ class OrderEngine:
 
         if close_res.outcome in ('CLOSED', 'NOT_FOUND'):
             await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSED')
-            await asyncio.to_thread(self._store.abort_all_pending_changes, closing['id'])
+            if abort_pending_changes:
+                await asyncio.to_thread(self._store.abort_all_pending_changes, closing['id'])
             done = await asyncio.to_thread(
                 self._store.transition_order,
                 closing['id'],
@@ -731,9 +744,19 @@ class OrderEngine:
             if attempt is None:
                 return {'ok': False, 'error': 'attempt_not_found'}
 
-            # Idempotent short-circuit if already progressed past payment
-            if order['status'] in ('PAID_QUEUED', 'DISPATCHING', 'FULFILLING', 'FULFILLED'):
-                return {'ok': True, 'already_paid': True, 'order': order}
+            # Idempotent short-circuit ONLY when THIS exact attempt was already marked PAID
+            # (or already refunded as a duplicate). A distinct second attempt arriving on an order
+            # already past AWAITING_PAYMENT MUST NOT be swallowed — it must be auto-refunded.
+            if attempt.get('status') in ('PAID', 'REFUNDED', 'REFUND_PENDING'):
+                if order['status'] == 'LATE_PAID' and attempt.get('status') == 'PAID':
+                    rf = await self._refunds.auto_refund(
+                        order['id'],
+                        reason_code='LATE_PAYMENT_AFTER_CLOSE',
+                        reason_detail='Idempotent retry for LATE_PAID order refund',
+                        out_trade_no=out_trade_no,
+                    )
+                    return {'ok': True, 'late_paid': True, 'refund_result': rf, 'order': order}
+                return {'ok': True, 'already_paid': True, 'idempotent': True, 'order': order}
 
             adapter = await asyncio.to_thread(self._providers.get_adapter, provider_id, require_enabled=False)
             q = await adapter.query_order(out_trade_no)
@@ -813,10 +836,20 @@ class OrderEngine:
                         late['id'],
                         reason_code='LATE_PAYMENT_AFTER_CLOSE',
                         reason_detail='Payment arrived after order closed/expired',
+                        out_trade_no=out_trade_no,
                     )
                     return {'ok': True, 'late_paid': True, 'refund_result': rf}
 
-            return {'ok': True, 'order': order}
+            # Any other post-payment/unexpected state (PAID_QUEUED, DISPATCHING, FULFILLING,
+            # FULFILLED, REFUNDING, PARTIAL_REFUNDING, NEEDS_RECONCILIATION, MANUAL_REVIEW, etc.):
+            # NEVER silently keep a second/late payment — immediately refund THIS specific attempt!
+            dup_rf = await self._refunds.refund_duplicate_attempt(
+                order['id'],
+                out_trade_no=out_trade_no,
+                paid_fen=int(q.paid_fen),
+                reason_detail=f'Second/late payment arrived while order was in {order["status"]}',
+            )
+            return {'ok': True, 'late_paid': True, 'duplicate_payment': True, 'refund_result': dup_rf, 'order': order}
 
     async def handle_refund_hint(self, *, provider_id: str, out_refund_no: str) -> dict[str, Any]:
         """Callback-as-Hint, Query-as-Truth for refund webhooks."""
@@ -963,7 +996,15 @@ class OrderEngine:
                 f'Target tool "{tool_name}" paused by refund circuit breaker: {breaker.get("reason")}',
                 code='circuit_breaker_paused',
             )
-        max_queued = max(1, int(payload.get('max_queued_paid_orders') or 20))
+        # Enforce Core-controlled queue cap (bound cashier card config or Core constant;
+        # NEVER read queue limit from the inbound request body).
+        from commerce.gate import cashier_bindings_from_layout, cashier_card_config
+        bound_cid = cashier_bindings_from_layout()['target_to_cashier'].get((mcp_id, tool_name))
+        max_queued = (
+            max(1, int(cashier_card_config(bound_cid).get('max_queued_paid_orders') or 5))
+            if bound_cid
+            else 20
+        )
         queued_cnt = await asyncio.to_thread(self._store.count_queued_paid_orders, mcp_id, tool_name)
         if queued_cnt >= max_queued:
             raise OrderError('Target fulfillment queue is full', code='queue_full')

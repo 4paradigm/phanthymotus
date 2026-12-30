@@ -239,6 +239,9 @@ class PricingService:
     ) -> dict[str, Any]:
         """Overlay Core authoritative pricebook prices onto a driver's `menu` result.
 
+        Performs synchronous SQLite reads against `orders.db`; callers on the asyncio
+        event loop MUST invoke this via `asyncio.to_thread(...)`.
+
         Ensures fail-closed three-way price consistency: when payment_mode='required',
         unpriced SKUs never leak raw vendor prices to the LLM. Reads `sku_field` from
         the tool's `x-payable.menu_sku_field` contract (default `sku_id`), keeping Core

@@ -893,6 +893,28 @@ class CommerceStore:
     def list_active_orders(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.list_orders(statuses=sorted(NON_TERMINAL_STATUSES), limit=limit)
 
+    def get_oldest_order_by_status(
+        self,
+        status: str,
+        *,
+        mcp_id: str | None = None,
+        tool_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the single oldest order (FIFO by created_at ASC) matching status & device."""
+        with self._lock:
+            conn = self._connect()
+            clauses = ['status = ?']
+            args: list[Any] = [status]
+            if mcp_id:
+                clauses.append('mcp_id = ?')
+                args.append(mcp_id)
+            if tool_name:
+                clauses.append('tool_name = ?')
+                args.append(tool_name)
+            q = f'SELECT * FROM orders WHERE {" AND ".join(clauses)} ORDER BY created_at ASC LIMIT 1'
+            row = conn.execute(q, args).fetchone()
+            return self._hydrate_order(conn, row) if row is not None else None
+
     def count_queued_paid_orders(self, mcp_id: str, tool_name: str) -> int:
         with self._lock:
             row = self._connect().execute(

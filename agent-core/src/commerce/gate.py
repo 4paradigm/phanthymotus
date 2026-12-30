@@ -5,7 +5,9 @@ Enforces the Core half of the Double-Gate architecture:
   2. Hides raw `x-payable.actions` AND internal framework actions (`catalog`, `quote`,
      `fulfill_status`) from the LLM while preserving read-only actions (`menu`, `status`).
   3. Blocks direct `mcp_client.call_tool` / peer / manual execution of gated paid actions
-     unless accompanied by a valid `_payment_grant` or `payment_mode == 'disabled'`.
+     unconditionally when payment is enforced (internal `_payment_grant` args are stripped
+     so prompt-injected LLM/manual calls cannot spoof grants; only `FulfillmentDispatcher`
+     calling `mcp_client.call_tool_direct` dispatches paid actions with Core-minted grants).
 """
 
 from __future__ import annotations
@@ -162,22 +164,40 @@ def is_payment_enforced(
     return bool(payable_spec.get('require_grant', True))
 
 
+# Internal commerce keys that ONLY Core's FulfillmentDispatcher may attach via call_tool_direct.
+INTERNAL_COMMERCE_ARG_KEYS = frozenset({
+    '_payment_grant',
+    '_priced_items',
+    '_total_fen',
+    '_currency',
+    '_machine_ref',
+})
+
+
+def strip_internal_commerce_args(args: dict[str, Any]) -> None:
+    """Defense-in-depth: strip spoofable Core-only commerce args from untrusted LLM/HTTP calls."""
+    for key in INTERNAL_COMMERCE_ARG_KEYS:
+        args.pop(key, None)
+
+
 def is_action_payment_blocked(
     mcp_id: str,
     tool_name: str,
     action: str | None,
     payable_spec: dict[str, Any] | None,
-    *,
-    has_grant: bool = False,
 ) -> tuple[bool, str]:
-    """Check whether a direct call to (mcp_id, tool_name, action) must be blocked by the Core gate."""
+    """Check whether a direct LLM/manual call to (mcp_id, tool_name, action) must be blocked.
+
+    Paid actions are ALWAYS blocked on untrusted entry points (`call_tool`, `/api/mcp/.../call`)
+    whenever payment is enforced — callers cannot spoof `_payment_grant` to lift this gate.
+    Legitimate post-payment dispatch goes exclusively through `FulfillmentDispatcher` ->
+    `mcp_client.call_tool_direct`.
+    """
     if not payable_spec or not action:
         return False, ''
     if action in hidden_payable_framework_actions(payable_spec):
         return True, f'[{tool_name}] 动作 "{action}" 为框架内部报价/对账接口，禁止模型直接调用。'
     if action in payable_spec.get('actions', []):
-        if has_grant:
-            return False, ''
         if is_payment_enforced(mcp_id, tool_name, payable_spec, use_cache=False):
             return (
                 True,
