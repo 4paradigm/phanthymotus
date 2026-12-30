@@ -128,8 +128,10 @@ def build_order_view(order: dict[str, Any], provider: dict[str, Any] | None = No
 
     if pending and pending.get('status') == 'PENDING':
         preview = pending.get('quoted_preview') or {}
+        # Never broadcast confirm_token on public display / DDS / WS channels; keep capability
+        # token strictly on the payment_cashier return value for cross-turn LLM confirmation.
         view['pending_change'] = {
-            'confirm_token': pending['confirm_token'],
+            'has_pending_change': True,
             'change_type': pending['change_type'],
             'summary_text': pending['summary_text'],
             'new_total_fen': preview.get('total_fen'),

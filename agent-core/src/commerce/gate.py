@@ -59,6 +59,8 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
     spec = raw_input_schema['x-payable']
     if not isinstance(spec, dict):
         return _malformed_payable_spec(f'x-payable must be an object, got {type(spec).__name__}')
+    if spec.get('malformed'):
+        return _malformed_payable_spec(str(spec.get('malformed_reason') or 'propagated malformed x-payable'))
     if spec.get('protocol') != 'motus.payable/1':
         return _malformed_payable_spec(f'unsupported protocol {spec.get("protocol")!r}')
     raw_actions = spec.get('actions')

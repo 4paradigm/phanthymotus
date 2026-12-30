@@ -870,13 +870,17 @@ class OrderEngine:
                     event_type='PAYMENT_VERIFIED',
                     detail={'out_trade_no': out_trade_no, 'provider_txn_id': q.provider_txn_id, 'paid_fen': q.paid_fen},
                 )
-                if paid_order is None:
-                    order = await asyncio.to_thread(self._store.get_order, order['id']) or order
-                else:
+                if paid_order is not None:
                     await publish_order_update(paid_order, provider)
                     if auto_dispatch:
                         self._dispatcher.schedule_dispatch(paid_order['id'])
                     return {'ok': True, 'paid': True, 'order': paid_order}
+                # CAS conflict: reload fresh state. Only continue into LATE_PAID if a concurrent
+                # close/cancel/expire moved the order there; NEVER fall through into
+                # refund_duplicate_attempt for the primary attempt that just raced on CAS.
+                order = await asyncio.to_thread(self._store.get_order, order['id']) or order
+                if order['status'] not in ('CLOSING', 'CANCELLED', 'EXPIRED'):
+                    return {'ok': False, 'state_conflict': True, 'status': order['status'], 'order': order}
 
             # Race path: payment arrived AFTER close / cancel / expire -> LATE_PAID + automatic full refund
             if order['status'] in ('CLOSING', 'CANCELLED', 'EXPIRED'):
@@ -891,18 +895,24 @@ class OrderEngine:
                     event_type='LATE_PAYMENT_ARRIVED',
                     detail={'out_trade_no': out_trade_no, 'provider_txn_id': q.provider_txn_id, 'paid_fen': q.paid_fen},
                 )
-                if late:
-                    await publish_order_update(late, provider)
-                    rf = await self._refunds.auto_refund(
-                        late['id'],
-                        reason_code='LATE_PAYMENT_AFTER_CLOSE',
-                        reason_detail='Payment arrived after order closed/expired',
-                        out_trade_no=out_trade_no,
-                    )
-                    return {'ok': True, 'late_paid': True, 'refund_result': rf}
+                if late is None:
+                    fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
+                    return {'ok': False, 'state_conflict': True, 'status': fresh['status'], 'order': fresh}
+                await publish_order_update(late, provider)
+                rf = await self._refunds.auto_refund(
+                    late['id'],
+                    reason_code='LATE_PAYMENT_AFTER_CLOSE',
+                    reason_detail='Payment arrived after order closed/expired',
+                    out_trade_no=out_trade_no,
+                )
+                return {'ok': True, 'late_paid': True, 'refund_result': rf}
 
-            # Any other post-payment/unexpected state (PAID_QUEUED, DISPATCHING, FULFILLING,
-            # FULFILLED, REFUNDING, PARTIAL_REFUNDING, NEEDS_RECONCILIATION, MANUAL_REVIEW, etc.):
+            # Guard against ever treating the primary paid attempt as a duplicate payment.
+            active_otn = (order.get('active_attempt') or {}).get('out_trade_no')
+            if active_otn and out_trade_no == active_otn and int(order.get('paid_fen') or 0) > 0:
+                return {'ok': True, 'idempotent_replay': True, 'order': order}
+
+            # Any other post-payment/unexpected state with a genuinely distinct second out_trade_no:
             # NEVER silently keep a second/late payment — immediately refund THIS specific attempt!
             dup_rf = await self._refunds.refund_duplicate_attempt(
                 order['id'],

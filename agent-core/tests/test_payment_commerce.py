@@ -2092,6 +2092,87 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_malformed_payable_survives_reparse_cas_conflict_never_dup_refunds_and_display_redacts_token(self):
+        """Pin: malformed sentinel survives peer re-parse; handle_payment_hint CAS conflict never triggers
+        duplicate refund on primary attempt; build_order_view omits confirm_token from broadcasts."""
+        from commerce.display import build_order_view
+        from commerce.gate import is_action_payment_blocked, parse_payable_spec
+        import mcp_client as _mc
+
+        # 1. Malformed sentinel round-tripping through parse_payable_spec (as peer/mcp_bridge does)
+        # MUST remain malformed: True and keep blocking all actions & hiding the tool!
+        bad_raw = {'x-payable': {'protocol': 'motus.payable/1.0', 'actions': ['make']}}
+        first = parse_payable_spec(bad_raw)
+        self.assertTrue(first and first.get('malformed'))
+        re_parsed = parse_payable_spec({'x-payable': first})
+        self.assertTrue(re_parsed and re_parsed.get('malformed'))
+        blocked, _ = is_action_payment_blocked('peer1', 'coffee_maker', 'make', re_parsed)
+        self.assertTrue(blocked)
+        self.assertIsNone(_mc.present_to_llm(
+            {'name': 'mcp__peer1__coffee_maker', 'parameters': {'type': 'object', 'properties': {'action': {'enum': ['menu', 'make']}}}},
+            {'mcp_id': 'peer1', 'tool_name': 'coffee_maker', 'action_enum': ['menu', 'make'], 'payable': re_parsed},
+        ))
+
+        async def run():
+            # 2. build_order_view redacts confirm_token from broadcast pending_change
+            c = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = c['order_id']
+            await self.engine.request_cancel(order_id=oid, reason='换一杯', current_turn_id='t_red1')
+            view = build_order_view(self.store.get_order(oid), self.providers.get_provider('mock_main'))
+            self.assertIsNotNone(view['pending_change'])
+            self.assertTrue(view['pending_change'].get('has_pending_change'))
+            self.assertNotIn('confirm_token', view['pending_change'])
+
+            # 3. handle_payment_hint losing CAS on AWAITING_PAYMENT -> PAID_QUEUED (e.g. concurrent
+            # worker already advanced order to PAID_QUEUED) MUST return state_conflict and NEVER
+            # call refund_duplicate_attempt on the primary out_trade_no!
+            c2 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o2 = c2['order_id']
+            otn2 = self.store.get_order(o2)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn2)
+
+            orig_transition = self.store.transition_order
+            orig_refund = MockPaymentAdapter.refund
+            gw_refunds = {'n': 0}
+
+            def cas_race_to_paid(order_id, **kwargs):
+                if kwargs.get('event_type') == 'PAYMENT_VERIFIED':
+                    # Simulate another worker winning the transition just before our CAS:
+                    fresh = self.store.get_order(order_id)
+                    orig_transition(
+                        order_id, expected_version=fresh['version'], to_status='PAID_QUEUED',
+                        updates={'paid_fen': 1800}, actor='concurrent_worker', event_type='CONCURRENT_PAID',
+                    )
+                    return None
+                return orig_transition(order_id, **kwargs)
+
+            async def spy_refund(self_a, **kwargs):
+                gw_refunds['n'] += 1
+                return await orig_refund(self_a, **kwargs)
+
+            self.store.transition_order = cas_race_to_paid
+            MockPaymentAdapter.refund = spy_refund
+            try:
+                res = await self.engine.handle_payment_hint(
+                    provider_id='mock_main', out_trade_no=otn2, auto_dispatch=False,
+                )
+                self.assertTrue(res.get('state_conflict'))
+                self.assertEqual(gw_refunds['n'], 0)
+                self.assertEqual(self.store.get_order(o2)['status'], 'PAID_QUEUED')
+            finally:
+                self.store.transition_order = orig_transition
+                MockPaymentAdapter.refund = orig_refund
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()
