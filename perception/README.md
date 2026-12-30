@@ -3485,6 +3485,49 @@ and six buckets cannot answer "is the room getting darker".
 trimmed and a card whose detector has stopped working look identical from
 downstream, so the level has to be visible from outside.
 
+### vop optional depth input & 3D localization (`image/depth-zlib`)
+
+VOP exposes an optional second `topic_in` port (`image/depth-zlib`, 640×480
+little-endian `uint16` millimetres). When unwired, VOP runs the 2D path with
+zero extra subscriptions or payload bytes. Saved VOP cards on an existing canvas
+keep their older `topicIn` list and must be removed and re-added to expose the
+second port.
+
+Instance config `transform_to_base` (boolean, default `true`) selects the 3D
+output frame when depth is wired:
+
+- `transform_to_base: true` (default) — requires a `motus.camera_mount/1` topic
+  (with `stamp_source: "measurement"` and matching `epoch`/`version`/`child_frame`/`clock_id`
+  for dynamic mounts) or static `extrinsic` declaring `body_from_camera` into
+  `base_link` or `base_footprint`. Adds ~220 B per object (`position_in_base_m`,
+  `size_m`, `frame: "base"`, `parent_frame`, optional `frame_origin`,
+  `mount_accuracy_validated`, `depth_stamp_ms`, `pose_3d_source`, `pose_3d_status`).
+- `transform_to_base: false` — skips mount subscription and outputs directly in
+  the camera optical frame (`position_in_camera_m`, `size_m`, `frame: "camera"`,
+  optional `camera_frame_id`, `depth_stamp_ms`, `pose_3d_source`, `pose_3d_status`,
+  ~160 B per object).
+
+Both modes require explicit RGB↔depth pixel-alignment proof in `camera_info`
+(`vendor.aligned_to_rgb: true`, `vendor.depth_aligned_to_rgb: true`,
+`vendor.registration_to_color: "registered"`, or a `visual_depth` pipeline) with
+no non-zero `rgb_pixel_mapping.offset`, non-empty matching camera IDs, valid
+intrinsics `K` (rescaled via `camera_info._rescale_K` when resolutions differ),
+and capture timestamps within 100 ms. Any unmet precondition fails closed: 2D
+fields are still published, 3D coordinates are omitted, and `pose_3d_status`
+reports the reason (`missing_depth`, `missing_timestamp`,
+`depth_not_registered_to_color`, `unsupported_rgb_pixel_mapping`,
+`depth_timestamp_mismatch`, `invalid_depth_payload`, `invalid_depth_shape`,
+`invalid_frame_shape`, `missing_intrinsics`, `camera_id_mismatch`,
+`missing_mount`, `mount_unavailable`, `mount_timestamp_mismatch`,
+`invalid_mount_matrix`, `insufficient_depth_pixels`, `non_finite_pose`,
+`pose_3d_unavailable`).
+
+To avoid flooding Agent Core's event bus with per-frame JSON, use the
+`get_latest_objects` action (`input_topic`, `name`, `max_age_ms`, default
+2000 ms) to pull the most recent frame on demand instead of wiring VOP's output
+topic into `decision_core`. It fails closed (`not_running`, `no_frames_yet`,
+`stale`, `ambiguous_instance`) when no fresh frame is available.
+
 ### visual_depth outputs metres — this file used to say otherwise
 
 Every payload is in **metres**, with `"scale": "metric"` and `"unit": "m"`.

@@ -198,6 +198,79 @@ def decode_detections(outputs, meta: LetterboxMeta, conf: float) -> tuple[np.nda
     )
 
 
+def _find_mask_protos(outputs, n_mask: int) -> Optional[np.ndarray]:
+    """Find the (n_mask, mh, mw) prototype tensor by shape, never by index."""
+    if n_mask <= 0:
+        return None
+    for array in _as_candidates(outputs):
+        arr = np.asarray(array)
+        if arr.ndim == 4 and arr.shape[0] == 1 and arr.shape[1] == n_mask:
+            return arr[0].astype(np.float32, copy=False)
+        if arr.ndim == 3 and arr.shape[0] == n_mask and arr.shape[1] > 1 and arr.shape[2] > 1:
+            return arr.astype(np.float32, copy=False)
+    return None
+
+
+def decode_detections_with_masks(
+    outputs,
+    meta: LetterboxMeta,
+    conf: float,
+    *,
+    input_size: Optional[tuple[int, int]] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Decode boxes, scores, class IDs, and optional cropped mask logits.
+
+    For segmentation exports (e.g. ``yoloe-26s-seg``) that emit detection rows
+    of width ``6 + M`` alongside an ``(1, M, mh, mw)`` prototype tensor, returns
+    ``mask_logits`` of shape ``(K, ch, cw)`` with letterbox padding cropped off
+    so coordinates map directly onto the original frame ``(meta.orig_h, meta.orig_w)``.
+    Detection-only engines return ``None`` for ``mask_logits``.
+    """
+    rows = _find_detection_rows(outputs)
+    if rows is None:
+        shapes = [tuple(a.shape) for a in _as_candidates(outputs)]
+        raise VisionDecodeError(
+            f"no engine output {shapes} reads as [x1,y1,x2,y2,score,class,...] "
+            "in either orientation — was the engine exported with nms=False?"
+        )
+
+    scores = rows[:, 4].astype(np.float32)
+    keep = scores >= conf
+    if not keep.any():
+        empty = np.empty((0, 4), dtype=np.float32)
+        return empty, np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int32), None
+
+    kept = rows[keep]
+    boxes = undo_letterbox(kept[:, :4], meta)
+    kept_scores = kept[:, 4].astype(np.float32)
+    kept_classes = kept[:, 5].astype(np.int32)
+
+    n_mask = kept.shape[1] - 6
+    protos = _find_mask_protos(outputs, n_mask)
+    if protos is None:
+        return boxes, kept_scores, kept_classes, None
+
+    mh, mw = protos.shape[1], protos.shape[2]
+    coeffs = kept[:, 6:6 + n_mask].astype(np.float32, copy=False)
+    logits = (coeffs @ protos.reshape(n_mask, -1)).reshape(-1, mh, mw)
+
+    inner_w = max(1, round(meta.orig_w * meta.scale))
+    inner_h = max(1, round(meta.orig_h * meta.scale))
+    if input_size is not None:
+        in_w, in_h = int(input_size[0]), int(input_size[1])
+    else:
+        in_w = max(1, inner_w + 2 * int(round(meta.pad_x)))
+        in_h = max(1, inner_h + 2 * int(round(meta.pad_y)))
+
+    sx = mw / float(in_w)
+    sy = mh / float(in_h)
+    px0 = max(0, min(mw - 1, int(round(meta.pad_x * sx))))
+    py0 = max(0, min(mh - 1, int(round(meta.pad_y * sy))))
+    px1 = max(px0 + 1, min(mw, int(round((meta.pad_x + inner_w) * sx))))
+    py1 = max(py0 + 1, min(mh, int(round((meta.pad_y + inner_h) * sy))))
+    return boxes, kept_scores, kept_classes, logits[:, py0:py1, px0:px1]
+
+
 # ── pose decoding ────────────────────────────────────────────────────────────
 #
 # COCO-17, the keypoint set every YOLO pose export uses. Order is part of the
