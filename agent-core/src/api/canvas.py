@@ -329,7 +329,9 @@ async def _change_canvas(req):
             failed = [card for idx, card in enumerate(removed) if idx >= len(receipts) or not receipts[idx]['ok']]
             if failed:
                 devices = '、'.join(f"{card['mcpId']} / {card['toolName']}" for card in failed)
-                raise canvas_library.CanvasConflict(f'设备停止未确认：{devices}。仍在原画布，请检查连接后重试切换')
+                raise canvas_library.CanvasConflict(
+                    f'设备停止未确认：{devices}。仍在原画布，请恢复连接后重试。'
+                    '若已确认对应驱动从未部署，可先另存为开发副本，仅在副本中移除对应卡片后再切换。')
         _check_switch_allowed(req)
         state = await asyncio.to_thread(read_or_write, canvas_library.change)
     except sqlite3.OperationalError as exc:

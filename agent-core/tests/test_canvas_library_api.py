@@ -193,19 +193,45 @@ def test_qq_wiring_obeys_same_protection_as_web():
 
 
 async def test_switch_keeps_original_until_departing_device_confirms(monkeypatch):
-    from api import config as project
+    from api import mcp_manage
     card = {'id': 'screen', 'mcpId': 'display', 'toolName': 'text'}
     config.main['canvas_layout'] = {'cards': [card]}
     await canvas.claim_edit({'session_id': 'session'})
     req = canvas.CanvasChange(action='new', name='空白', session_id='session', generation='')
-    stop = AsyncMock(side_effect=[[{'ok': False}], [{'ok': True}]])
-    monkeypatch.setattr(project, '_stop_cards', stop)
+    stop = AsyncMock(side_effect=[TimeoutError(), {'code': 200, 'data': {'state': 'idle'}}])
+    monkeypatch.setattr(mcp_manage, 'mcp_call_tool', stop)
     with pytest.raises(fastapi.HTTPException, match='仍在原画布'):
         await canvas.change_canvas(req)
     assert config.main['canvas_layout'] == {'cards': [card]}
     assert canvas.library_state()['generation'] == ''
     assert (await canvas.change_canvas(req))['code'] == 200
-    stop.assert_awaited_with([card])
+    assert stop.await_count == 2
+    for call in stop.await_args_list:
+        device, request = call.args
+        assert (device, request.tool, request.arguments) == ('display', 'text', {'action': 'stop', 'instance_id': 'screen'})
+
+
+async def test_never_deployed_card_can_be_removed_from_copy_without_editing_showroom():
+    card = {'id': 'screen', 'mcpId': 'missing-display', 'toolName': 'text'}
+    original = {'cards': [card]}
+    config.main['services'] = {'mcp': []}
+    config.main['canvas_layout'] = original
+    await canvas.claim_edit({'session_id': 'session'})
+
+    async def change(action, generation, **options):
+        request = canvas.CanvasChange(action=action, generation=generation, session_id='session', **options)
+        return (await canvas.change_canvas(request))['library']
+
+    with pytest.raises(fastapi.HTTPException, match='另存为开发副本') as blocked:
+        await change('new', '', name='空白')
+    assert blocked.value.status_code == 409 and 'missing-display / text' in blocked.value.detail
+    assert config.main['canvas_layout'] == original
+    dev = await change('copy', '', name='开发')
+    assert config.main['canvas_layout'] == original
+    await canvas.save_layout(canvas.CanvasLayout(session_id='session', generation=dev['generation'], cards=[]))
+    blank = await change('new', dev['generation'], name='空白')
+    show = await change('switch', blank['generation'], target='showroom')
+    assert show['protected'] and config.main['canvas_layout'] == original
 
 
 async def test_switch_unblocks_after_config_timeout(monkeypatch):
