@@ -47,6 +47,7 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
         'catalog_action': str(spec.get('catalog_action') or 'catalog'),
         'quote_action': str(spec.get('quote_action') or 'quote'),
         'fulfill_status_action': str(spec.get('fulfill_status_action') or 'fulfill_status'),
+        'menu_action': str(spec.get('menu_action') or 'menu'),
         'menu_sku_field': str(spec.get('menu_sku_field') or 'sku_id'),
         'cancel_item_action': spec.get('cancel_item_action'),
         'currency': str(spec.get('currency') or 'CNY'),

@@ -100,7 +100,13 @@ async def get_provider_schemas():
 
 @router.get('/payment/grant-info')
 async def get_grant_info():
-    return await asyncio.to_thread(grant_issuer.public_info)
+    info = await asyncio.to_thread(grant_issuer.public_info)
+    out: dict[str, Any] = {'alg': info.get('alg', 'ed25519')}
+    if 'public_key_b64' in info:
+        out['public_key_b64'] = info['public_key_b64']
+    if 'hmac_key_configured' in info:
+        out['hmac_key_configured'] = bool(info['hmac_key_configured'])
+    return out
 
 
 @router.get('/payment/providers')

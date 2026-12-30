@@ -657,7 +657,7 @@ class RefundEngine:
             if order is None:
                 raise RefundError(f'Order not found: {order_id}', code='not_found')
 
-            out_refund_no = compute_out_refund_no(order_id, [f'dup:{out_trade_no}'], 'LATE_PAYMENT_AFTER_CLOSE')
+            out_refund_no = compute_out_refund_no(order_id, [f'dup:{out_trade_no}'], 'DUPLICATE_PAYMENT')
             await asyncio.to_thread(
                 self._store.append_audit,
                 order_id,

@@ -1331,6 +1331,156 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             mcp_client.registry.clear()
             mcp_client.registry.update(old_reg)
 
+    def test_peer_mcp_bridge_propagates_payable_and_blocks_peer_paid_calls(self):
+        """Real peer/mcp_bridge.refresh_one populates tool_meta['payable'] so Core gate blocks peer paid calls."""
+        from api import peer as peer_api
+        from peer import mcp_bridge, transport as peer_transport
+
+        coffee_payable = {
+            'protocol': 'motus.payable/1',
+            'actions': ['make'],
+            'catalog_action': 'catalog',
+            'quote_action': 'quote',
+            'fulfill_status_action': 'fulfill_status',
+            'menu_action': 'menu',
+            'menu_sku_field': 'makeConfigId',
+            'require_grant': True,
+        }
+        old_reg = dict(mcp_client.registry)
+        # 1. Verify sender side (_acp_meta_for) exports `payable` in acp_meta
+        mcp_client.registry['armcafe'] = {
+            'tool_meta': {
+                'mcp__armcafe__coffee_maker': {'payable': coffee_payable, 'resource': frozenset({'coffee_machine'})},
+            },
+        }
+        exported = peer_api._acp_meta_for([{'name': 'mcp__armcafe__coffee_maker'}])
+        self.assertEqual(exported['mcp__armcafe__coffee_maker']['payable'], coffee_payable)
+
+        # 2. Verify receiver side (mcp_bridge.refresh_one) populates tool_meta[local]['payable']
+        # and mcp_client.call_tool blocks peer paid action BEFORE reaching peer.mcp_bridge.call!
+        peer_id = 'peer_cafe_unit_test_01'
+        peer_dict = {'peer_id': peer_id, 'display_name': 'CafeBot', 'role': 'operator'}
+        orig_ep = mcp_bridge.peer_registry.endpoints_for
+        orig_get = peer_transport.get_json
+        orig_bridge_call = mcp_bridge.call
+        bridge_called = {'n': 0}
+
+        async def fake_get_json(endpoints, path, timeout=8):
+            return {
+                'tools': [{'name': 'mcp__armcafe__coffee_maker', 'description': 'Coffee', 'parameters': {'type': 'object'}}],
+                'acp_meta': exported,
+            }, 'ok'
+
+        async def spy_bridge_call(mid, tname, a):
+            bridge_called['n'] += 1
+            return 'SHOULD_NOT_REACH_PEER'
+
+        mcp_bridge.peer_registry.endpoints_for = lambda pid: ['https://127.0.0.1:19999'] if pid == peer_id else []
+        peer_transport.get_json = fake_get_json
+        mcp_bridge.call = spy_bridge_call
+        try:
+            async def run():
+                n = await mcp_bridge.refresh_one(peer_dict)
+                self.assertEqual(n, 1)
+                mid = mcp_bridge.mcp_id_for(peer_id)
+                local_name = f'mcp__{mid}__coffee_maker'
+                tmeta = mcp_client.registry[mid]['tool_meta'][local_name]
+                self.assertIsNotNone(tmeta.get('payable'))
+                self.assertEqual(tmeta['payable']['actions'], ['make'])
+
+                res = await mcp_client.call_tool(local_name, {'action': 'make', '_payment_grant': 'forged'})
+                self.assertIsInstance(res, mcp_client.ToolCallError)
+                self.assertIn('禁止绕过收银台直调', str(res))
+                self.assertEqual(bridge_called['n'], 0)
+
+            asyncio.run(run())
+        finally:
+            mcp_bridge.peer_registry.endpoints_for = orig_ep
+            peer_transport.get_json = orig_get
+            mcp_bridge.call = orig_bridge_call
+            mcp_client.registry.clear()
+            mcp_client.registry.update(old_reg)
+
+    def test_menu_overlay_uses_declared_menu_action_and_fails_closed_on_error(self):
+        """Menu overlay honours x-payable.menu_action and strips raw vendor prices on DB/overlay error."""
+        from commerce import pricing as pricing_mod
+
+        raw_menu = json.dumps({'ok': True, 'menu': [{'sku_id': '101', 'name': '冰美式', 'price': 99.0}]})
+        payable = parse_payable_spec({
+            'x-payable': {
+                'protocol': 'motus.payable/1',
+                'actions': ['vend'],
+                'menu_action': 'list_drinks',
+                'menu_sku_field': 'sku_id',
+                'require_grant': True,
+            },
+        })
+        self.assertEqual(payable['menu_action'], 'list_drinks')
+
+        old_reg = dict(mcp_client.registry)
+        mcp_client.registry['v_cafe'] = {
+            'url': 'http://127.0.0.1:19997/mcp',
+            'connected': True,
+            'tool_meta': {'mcp__v_cafe__drinks': {'type': 'actuator', 'tool_name': 'drinks', 'payable': payable}},
+            'input_schemas': {'mcp__v_cafe__drinks': {'type': 'object', 'properties': {'action': {'type': 'string'}}}},
+        }
+        orig_jrpc = mcp_client._jrpc
+        orig_overlay = pricing_mod.pricing_service.overlay_menu_prices
+
+        async def fake_jrpc(session, url, method, params):
+            return {'content': [{'type': 'text', 'text': raw_menu}], 'isError': False}
+
+        def failing_overlay(*args, **kwargs):
+            raise RuntimeError('sqlite database is locked')
+
+        mcp_client._jrpc = fake_jrpc
+        pricing_mod.pricing_service.overlay_menu_prices = failing_overlay
+        try:
+            out = asyncio.run(mcp_client.call_tool('mcp__v_cafe__drinks', {'action': 'list_drinks'}))
+            parsed = json.loads(out)
+            # Raw vendor price 99.0 MUST NOT leak on overlay error!
+            self.assertIsNone(parsed['menu'][0]['price'])
+            self.assertEqual(parsed['menu'][0]['price_source'], 'overlay_error')
+            self.assertFalse(parsed['menu'][0]['priced'])
+        finally:
+            mcp_client._jrpc = orig_jrpc
+            pricing_mod.pricing_service.overlay_menu_prices = orig_overlay
+            mcp_client.registry.clear()
+            mcp_client.registry.update(old_reg)
+
+    def test_auto_refund_secondary_fulfill_status_mismatch_escalates_manual_review(self):
+        """If driver fulfill_status contradicts item failure, auto-refund refuses blind refund -> MANUAL_REVIEW."""
+        async def run():
+            created = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False)
+            await self.dispatcher.dispatch_order(oid)
+
+            # Driver's fulfill_status says item_0 actually SUCCEEDED (contradicting claimed failure!)
+            self.driver_state['fulfill_statuses'][oid] = {
+                'ok': True, 'order_id': oid, 'status': 'completed',
+                'item_outcomes': [{'item_key': 'item_0', 'status': 'succeeded'}],
+            }
+            rf = await self.refunds.auto_refund(
+                oid,
+                reason_code='DRIVER_CONFIRMED_ITEM_FAIL',
+                reason_detail='claimed failure',
+                item_keys=['item_0'],
+            )
+            self.assertFalse(rf.get('ok'))
+            self.assertTrue(rf.get('escalated_manual'))
+            final = self.store.get_order(oid)
+            self.assertEqual(final['status'], 'REFUND_MANUAL')
+            self.assertEqual(final['refunded_fen'], 0)
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1238,18 +1238,30 @@ async def call_tool(full_name: str, args: dict) -> str:
     text_result = '\n'.join(texts) or str(result)
 
     # ── Three-way price consistency: 菜单查询结果覆写为 Agent Core 统一价目表 ──
-    if args.get('action') == 'menu' and meta.get('payable') and texts and not result.get('isError'):
+    _payable_meta = meta.get('payable') or {}
+    _menu_action = _payable_meta.get('menu_action', 'menu')
+    if _payable_meta and args.get('action') == _menu_action and texts and not result.get('isError'):
         try:
             parsed_menu = json.loads(texts[0])
-            if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
+        except Exception:
+            parsed_menu = None
+        if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
+            try:
                 from commerce.pricing import pricing_service
-                sku_field = (meta.get('payable') or {}).get('menu_sku_field', 'sku_id')
+                sku_field = _payable_meta.get('menu_sku_field', 'sku_id')
                 overlaid = await asyncio.to_thread(
                     pricing_service.overlay_menu_prices, mcp_id, tool_name, parsed_menu, sku_field=sku_field,
                 )
                 text_result = json.dumps(overlaid, ensure_ascii=False)
-        except Exception:
-            pass
+            except Exception as exc:
+                # Fail-Closed: never leak raw vendor prices to LLM if pricebook overlay fails.
+                print(f'[commerce/pricing] menu overlay failed for {full_name}: {type(exc).__name__}: {exc}')
+                stripped_items = [
+                    {**it, 'price': None, 'price_fen': None, 'priced': False, 'price_source': 'overlay_error'}
+                    if isinstance(it, dict) else it
+                    for it in parsed_menu['menu']
+                ]
+                text_result = json.dumps({**parsed_menu, 'menu': stripped_items}, ensure_ascii=False)
 
     # 更新动态 topic 信息（如 start 工具返回了 topic_out/topic_in）
     if texts:

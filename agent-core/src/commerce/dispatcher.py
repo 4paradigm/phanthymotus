@@ -183,8 +183,10 @@ class FulfillmentDispatcher:
                 # Branch ONLY on explicit structured pre-dispatch error_code from Core transport
                 # or the motus.payable/1 driver contract — NEVER guess from driver prose strings.
                 if err_code == 'PRE_DISPATCH_BUSY':
+                    # 24 attempts with backoff min(15s, 2s*n) spans ~300s (~5 min), covering a full
+                    # external 2-cup brew + arm-park cycle before concluding machine unavailable.
                     attempts = int(dispatching.get('reconcile_attempts') or 0) + 1
-                    if attempts <= 10:
+                    if attempts <= 24:
                         backoff_s = min(15.0, 2.0 * attempts)
                         self._busy_retry_not_before[dispatching['id']] = time.time() + backoff_s
                         requeued = await asyncio.to_thread(
