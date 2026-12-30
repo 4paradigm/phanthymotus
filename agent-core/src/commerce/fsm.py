@@ -1086,10 +1086,28 @@ class OrderEngine:
 
         from commerce.gate import get_payable_spec_for_tool
         payable_spec = get_payable_spec_for_tool(mcp_id, tool_name) or {}
+        declared_actions = list(payable_spec.get('actions') or [])
         target_action = str(payload.get('target_action') or '').strip()
-        if not target_action:
-            declared_actions = list(payable_spec.get('actions') or [])
-            target_action = declared_actions[-1] if declared_actions else 'execute'
+        if target_action:
+            if declared_actions and target_action not in declared_actions:
+                raise OrderError(
+                    f'Unsupported target_action "{target_action}" for {mcp_id}/{tool_name}',
+                    code='invalid_target_action',
+                )
+        else:
+            default_act = str(payable_spec.get('default_action') or '').strip()
+            if default_act and (not declared_actions or default_act in declared_actions):
+                target_action = default_act
+            elif len(declared_actions) == 1:
+                target_action = declared_actions[0]
+            elif len(declared_actions) > 1:
+                raise OrderError(
+                    f'Inbound external order must specify target_action for {mcp_id}/{tool_name} '
+                    f'(declared actions: {", ".join(declared_actions)})',
+                    code='target_action_required',
+                )
+            else:
+                target_action = 'execute'
         quote_action = str(payable_spec.get('quote_action') or 'quote')
 
         quote_params = {'items': local_items_for_quote}

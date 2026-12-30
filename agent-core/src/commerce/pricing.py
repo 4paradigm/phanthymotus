@@ -54,8 +54,8 @@ class PricingService:
         max_unit_price_fen: int = 50000,
         max_order_total_fen: int = 100000,
     ) -> dict[str, Any]:
-        if payment_mode not in ('required', 'disabled'):
-            raise PricingError('payment_mode must be "required" or "disabled"')
+        if payment_mode not in ('required', 'optional', 'disabled'):
+            raise PricingError('payment_mode must be "required", "optional", or "disabled"')
         min_p = int(min_unit_price_fen)
         max_p = int(max_unit_price_fen)
         max_tot = int(max_order_total_fen)

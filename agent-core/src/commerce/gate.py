@@ -72,6 +72,7 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
     return {
         'protocol': 'motus.payable/1',
         'actions': actions,
+        'default_action': str(spec.get('default_action') or '').strip() or None,
         'catalog_action': str(spec.get('catalog_action') or 'catalog'),
         'quote_action': str(spec.get('quote_action') or 'quote'),
         'fulfill_status_action': str(spec.get('fulfill_status_action') or 'fulfill_status'),
@@ -184,12 +185,16 @@ def is_payment_enforced(
         if use_cache
         else commerce_store.get_price_policy(mcp_id, tool_name)
     )
-    if policy.get('payment_mode') == 'disabled':
+    mode = policy.get('payment_mode')
+    if mode == 'disabled':
         return False
-    # Enforced if wired under a payment_cashier OR if driver declares require_grant with default required mode.
+    # Enforced if wired under a payment_cashier; in 'optional' mode only enforce when wired;
+    # in default 'required' mode fail closed whenever driver declares require_grant.
     bindings = cashier_bindings_from_layout()
     if (mcp_id, tool_name) in bindings['target_to_cashier']:
         return True
+    if mode == 'optional':
+        return False
     return bool(payable_spec.get('require_grant', True))
 
 

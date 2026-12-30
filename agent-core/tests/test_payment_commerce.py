@@ -2171,14 +2171,36 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 self.store.transition_order = orig_transition
                 MockPaymentAdapter.refund = orig_refund
 
-            # 4. GrantIssuer.public_info() never exposes host filesystem paths
+            # 4. GrantIssuer.public_info() never exposes host filesystem paths and export_verification_material is removed
             pinfo = self.issuer.public_info()
             self.assertNotIn('data_dir', pinfo)
             self.assertNotIn('public_key_path', pinfo)
             self.assertNotIn('hmac_key_path', pinfo)
+            self.assertFalse(hasattr(self.issuer, 'export_verification_material'))
+
+            # 4b. _sanitize_order_for_api strips confirm_token from HTTP order read responses
+            import api.payment as _api_pay
+            san = _api_pay._sanitize_order_for_api(self.store.get_order(oid))
+            self.assertNotIn('confirm_token', san.get('pending_change') or {})
+
+            # 4c. payment_mode == 'optional' does not enforce on unwired tools
+            import commerce.gate as _gate_mod
+            saved_gate_store = _gate_mod.commerce_store
+            _gate_mod.commerce_store = self.store
+            self.pricing.set_policy(mcp_id='armcafe', tool_name='coffee_maker', payment_mode='optional')
+            self.store.warm_policy_cache()
+            try:
+                self.assertFalse(_gate_mod.is_payment_enforced(
+                    'armcafe', 'coffee_maker',
+                    {'protocol': 'motus.payable/1', 'actions': ['make'], 'require_grant': True},
+                    use_cache=False,
+                ))
+            finally:
+                self.pricing.set_policy(mcp_id='armcafe', tool_name='coffee_maker', payment_mode='required')
+                self.store.warm_policy_cache()
+                _gate_mod.commerce_store = saved_gate_store
 
             # 5. Unsigned Mock provider on POST /api/payment/webhook/{id} enforces require_browser (401/403)
-            import api.payment as _api_pay
             import auth as _auth_mod
             import fastapi
             saved_pm = _api_pay.payment_manager

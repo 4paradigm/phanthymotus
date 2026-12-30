@@ -440,12 +440,21 @@ async def get_active_orders():
     }
 
 
+def _sanitize_order_for_api(order: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal confirm_token capability from HTTP order read responses."""
+    out = dict(order)
+    pc = out.get('pending_change')
+    if isinstance(pc, dict) and 'confirm_token' in pc:
+        out['pending_change'] = {k: v for k, v in pc.items() if k != 'confirm_token'}
+    return out
+
+
 @router.get('/orders')
 async def list_orders(status: str | None = None, limit: int = 50):
     orders = await asyncio.to_thread(commerce_store.list_orders, status=status, limit=max(1, min(200, limit)))
     breakers = await asyncio.to_thread(commerce_store.list_paused_breakers)
     return {
-        'orders': orders,
+        'orders': [_sanitize_order_for_api(o) for o in orders],
         'paused_breakers': breakers,
         'avatar_screen_connected': _avatar_screen_connected(),
     }
@@ -457,7 +466,7 @@ async def get_order_detail(order_id: str):
     if order is None:
         raise fastapi.HTTPException(404, f'Order not found: {order_id}')
     audit = await asyncio.to_thread(commerce_store.list_audit_log, order_id)
-    return {'order': order, 'audit_log': audit}
+    return {'order': _sanitize_order_for_api(order), 'audit_log': audit}
 
 
 @router.post('/orders/{order_id}/manual-refund')

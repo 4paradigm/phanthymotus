@@ -208,13 +208,6 @@ class GrantIssuer:
             info['hmac_key_configured'] = bool(self._hmac_key)
         return info
 
-    def export_verification_material(self) -> dict[str, Any]:
-        """For tests / same-host bootstrap: return algorithm + verifier key."""
-        alg = self._ensure_keys()
-        if alg == 'ed25519':
-            return {'alg': 'ed25519', 'public_key_b64': self._ed_pub_b64}
-        return {'alg': 'hmac-sha256', 'hmac_key': self._hmac_key.decode('utf-8')}
-
     def issue(
         self,
         *,

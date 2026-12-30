@@ -640,12 +640,16 @@ async def lifespan(app):
     # 注册 AgentCore 自身为 MCP（含 decision_core 工具）
     await loop.run_in_executor(None, _register_core_mcp)
 
-    # 预先初始化支付放行凭证公钥（仅写入 commerce/public/）并预热价目策略缓存（避免热路径同步读库）
-    from commerce.grant import grant_issuer
-    from commerce.store import commerce_store
-    _grant_info = await loop.run_in_executor(None, grant_issuer.public_info)
-    await loop.run_in_executor(None, commerce_store.warm_policy_cache)
-    print(f'[startup] commerce payment grant ready (alg={_grant_info.get("alg")})')
+    # 预先初始化支付放行凭证公钥（仅写入 commerce/public/）并预热价目策略缓存（避免热路径同步读库）。
+    # 若精简镜像缺少 cryptography 等依赖，降级告警而非阻断整个机器人启动（收费派单仍 Fail-Closed）。
+    try:
+        from commerce.grant import grant_issuer
+        from commerce.store import commerce_store
+        _grant_info = await loop.run_in_executor(None, grant_issuer.public_info)
+        await loop.run_in_executor(None, commerce_store.warm_policy_cache)
+        print(f'[startup] commerce payment grant ready (alg={_grant_info.get("alg")})')
+    except Exception as _ce:
+        print(f'[startup] CRITICAL: commerce payment init degraded ({type(_ce).__name__}: {_ce}); paid dispatch remains fail-closed')
 
     # 注册 /decision_core 与 /payment/orders output topic 到 inspection
     from api.inspection import register_topic_internal
