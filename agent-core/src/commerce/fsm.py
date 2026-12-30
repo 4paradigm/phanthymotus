@@ -722,9 +722,19 @@ class OrderEngine:
             return {'closed': False, 'detail': str(exc)}
 
         if close_res.outcome == 'ALREADY_PAID':
-            # Race! Customer paid right as close was sent -> verify amount & initiate automatic full refund.
+            # Race! Customer may have paid right as close was sent -> enforce Query-as-Truth:
+            # NEVER book paid_fen or trigger auto-refund on an unverified guessed amount.
             q = await adapter.query_order(out_trade_no)
-            verified_paid_fen = int(q.paid_fen) if q.state == 'PAID' and q.paid_fen > 0 else int(attempt['amount_fen'])
+            if q.state != 'PAID' or int(q.paid_fen or 0) <= 0:
+                return {
+                    'closed': False,
+                    'late_paid': False,
+                    'detail': (
+                        f'close_order reported ALREADY_PAID but query_order returned '
+                        f'state={q.state!r}, paid_fen={q.paid_fen!r}; staying in CLOSING for reconciler'
+                    ),
+                }
+            verified_paid_fen = int(q.paid_fen)
             await asyncio.to_thread(
                 self._store.update_attempt,
                 out_trade_no,
@@ -940,7 +950,7 @@ class OrderEngine:
             out_trade_no = attempt['out_trade_no']
             adapter = await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=False)
             q = await adapter.query_order(out_trade_no)
-            if q.state == 'PAID':
+            if q.state == 'PAID' and int(q.paid_fen or 0) > 0:
                 await asyncio.to_thread(
                     self._store.update_attempt, out_trade_no, status='PAID',
                     provider_txn_id=q.provider_txn_id, paid_at=q.paid_at or time.time(),
@@ -948,7 +958,7 @@ class OrderEngine:
                 late = await asyncio.to_thread(
                     self._store.transition_order,
                     order['id'], expected_version=order['version'], to_status='LATE_PAID',
-                    expected_from={'CLOSING'}, updates={'paid_fen': int(q.paid_fen or attempt['amount_fen'])},
+                    expected_from={'CLOSING'}, updates={'paid_fen': int(q.paid_fen)},
                     actor='reconciler', event_type='CLOSING_RECOVERED_LATE_PAID',
                 )
                 if late:

@@ -1880,6 +1880,169 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_duplicate_needs_manual_retry_uses_dup_trade_no_malformed_payable_fails_closed_close_race_query_truth_and_golden_hash(self):
+        """Pin golden quote_hash vector, malformed x-payable fail-closed, DUPLICATE_PAYMENT NEEDS_MANUAL retry,
+        and close-race Query-as-Truth (staying in CLOSING when query_order has not confirmed PAID)."""
+        from commerce.gate import (
+            find_payable_target_for_cashier,
+            is_action_payment_blocked,
+            parse_payable_spec,
+        )
+        from commerce.grant import compute_quote_hash
+        from payment.adapter import CloseOrderResult, QueryOrderResult
+        import uuid
+
+        # 1. Golden cross-repo compute_quote_hash vector (must stay byte-identical to driver test)
+        golden = compute_quote_hash(
+            currency='CNY',
+            machine_ref='armcafe:eq:12',
+            items_priced=[
+                {'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800},
+                {'item_key': 'item_1', 'sku_id': '102', 'qty': 1, 'unit_price_fen': 2000, 'subtotal_fen': 2000},
+            ],
+            total_fen=3800,
+            canonical_request={
+                'action': 'make_batch', 'equipment_id': 12,
+                'items': [
+                    {'item_key': 'item_0', 'makeConfigId': 101, 'count': 1},
+                    {'item_key': 'item_1', 'makeConfigId': 102, 'count': 1},
+                ],
+            },
+        )
+        self.assertEqual(golden, 'sha256:59e5790b7943d6e2e0b9d0fc6f2f6b0e1ec3f28a6a748143b647ef6390f6629c')
+
+        # 2. Malformed x-payable declarations MUST fail closed (never return None)
+        import mcp_client as _mc
+        for bad_schema in (
+            {'x-payable': {'protocol': 'motus.payable/1.0', 'actions': ['make']}},
+            {'x-payable': {'protocol': 'motus.payable/1', 'actions': 'make'}},
+            {'x-payable': {'protocol': 'motus.payable/1', 'actions': []}},
+            {'x-payable': True},
+        ):
+            parsed = parse_payable_spec(bad_schema)
+            self.assertIsNotNone(parsed)
+            self.assertTrue(parsed.get('malformed'))
+            blocked, _ = is_action_payment_blocked('armcafe', 'coffee_maker', 'make', parsed)
+            self.assertTrue(blocked)
+            blocked_menu, _ = is_action_payment_blocked('armcafe', 'coffee_maker', 'menu', parsed)
+            self.assertTrue(blocked_menu)
+            presented = _mc.present_to_llm(
+                {'name': 'mcp__armcafe__coffee_maker', 'parameters': {'type': 'object', 'properties': {'action': {'enum': ['menu', 'make']}}}},
+                {'mcp_id': 'armcafe', 'tool_name': 'coffee_maker', 'action_enum': ['menu', 'make'], 'payable': parsed},
+            )
+            self.assertIsNone(presented)
+
+        # Unwired / empty cashier_card_id fails closed
+        self.assertIsNone(find_payable_target_for_cashier('', 'coffee_maker', registry={}))
+
+        async def run():
+            # 3. DUPLICATE_PAYMENT refund stuck in NEEDS_MANUAL retried via manual_refund MUST refund the
+            # DUPLICATE attempt's out_trade_no + total_fen, leaving primary FULFILLED order untouched!
+            c1 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o1 = c1['order_id']
+            primary_otn = self.store.get_order(o1)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', primary_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=primary_otn, auto_dispatch=False)
+            ord_paid = self.store.get_order(o1)
+            self.store.transition_order(
+                o1, expected_version=ord_paid['version'], to_status='FULFILLED',
+                actor='test', event_type='FULFILLED',
+            )
+
+            # Second distinct out_trade_no arrives on the same order (different amount 2000 fen)
+            dup_otn = f'pm_dup_{uuid.uuid4().hex[:10]}'
+            now_ts = time.time()
+            MockPaymentAdapter._orders[('mock_main', dup_otn)] = {
+                'out_trade_no': dup_otn, 'amount_fen': 2000, 'paid_fen': 2000, 'currency': 'CNY',
+                'state': 'PAID', 'provider_txn_id': 'txn_dup_1', 'paid_at': now_ts, 'expires_at': now_ts + 180,
+            }
+            with self.store._lock:
+                self.store._connect().execute(
+                    'INSERT INTO payment_attempts (id, order_id, out_trade_no, provider_id, amount_fen, qr_code_url, status, expires_at, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, "OPEN", ?, ?)',
+                    (f'att_{dup_otn}', o1, dup_otn, 'mock_main', 2000, f'mockpay://{dup_otn}', now_ts + 180, now_ts),
+                )
+                self.store._connect().commit()
+
+            orig_refund = MockPaymentAdapter.refund
+            refund_calls: list[dict] = []
+
+            async def fail_once_refund(self_a, **kwargs):
+                raise RuntimeError('transient timeout')
+
+            MockPaymentAdapter.refund = fail_once_refund
+            try:
+                dup_esc = await self.engine.handle_payment_hint(
+                    provider_id='mock_main', out_trade_no=dup_otn, auto_dispatch=False,
+                )
+                self.assertTrue(dup_esc.get('duplicate_payment'))
+                self.assertEqual(((dup_esc.get('refund_result') or {}).get('refund') or {}).get('status'), 'NEEDS_MANUAL')
+            finally:
+                MockPaymentAdapter.refund = orig_refund
+
+            async def spy_refund(self_a, **kwargs):
+                refund_calls.append(dict(kwargs))
+                return await orig_refund(self_a, **kwargs)
+
+            MockPaymentAdapter.refund = spy_refund
+            try:
+                retried = await self.refunds.manual_refund(o1, reason='retry duplicate manual refund')
+                self.assertTrue(retried['ok'])
+                self.assertTrue(retried.get('duplicate_payment'))
+                self.assertEqual(len(refund_calls), 1)
+                self.assertEqual(refund_calls[0]['out_trade_no'], dup_otn)
+                self.assertEqual(refund_calls[0]['refund_fen'], 2000)
+                self.assertEqual(refund_calls[0]['total_fen'], 2000)
+                # Primary order stays FULFILLED with refunded_fen == 0!
+                after = self.store.get_order(o1)
+                self.assertEqual(after['status'], 'FULFILLED')
+                self.assertEqual(after['refunded_fen'], 0)
+            finally:
+                MockPaymentAdapter.refund = orig_refund
+
+            # 4. Close-race ALREADY_PAID where query_order does NOT confirm PAID -> stays in CLOSING, zero refund!
+            c2 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o2 = c2['order_id']
+            orig_close = MockPaymentAdapter.close_order
+            orig_query = MockPaymentAdapter.query_order
+            gw_refunds = {'n': 0}
+
+            async def race_close(self_a, out_trade_no):
+                return CloseOrderResult(outcome='ALREADY_PAID', detail='race')
+
+            async def unconfirmed_query(self_a, out_trade_no):
+                return QueryOrderResult(out_trade_no=out_trade_no, state='OPEN', paid_fen=0)
+
+            async def count_refund(self_a, **kwargs):
+                gw_refunds['n'] += 1
+                return await orig_refund(self_a, **kwargs)
+
+            MockPaymentAdapter.close_order = race_close
+            MockPaymentAdapter.query_order = unconfirmed_query
+            MockPaymentAdapter.refund = count_refund
+            try:
+                out = await self.engine.expire_order(o2)
+                self.assertFalse(out.get('closed'))
+                self.assertFalse(out.get('late_paid'))
+                self.assertEqual(gw_refunds['n'], 0)
+                o2_after = self.store.get_order(o2)
+                self.assertEqual(o2_after['status'], 'CLOSING')
+                self.assertEqual(o2_after['paid_fen'], 0)
+            finally:
+                MockPaymentAdapter.close_order = orig_close
+                MockPaymentAdapter.query_order = orig_query
+                MockPaymentAdapter.refund = orig_refund
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

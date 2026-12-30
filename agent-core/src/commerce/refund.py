@@ -513,27 +513,42 @@ class RefundEngine:
         paid_fen = int(order.get('paid_fen') or 0)
         already_refunded = int(order.get('refunded_fen') or 0)
         remaining_fen = paid_fen - already_refunded
-        if remaining_fen <= 0:
-            raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
 
-        # Check if retrying an existing NEEDS_MANUAL refund
-        existing_manual = next(
-            (r for r in (order.get('refunds') or []) if r['status'] == 'NEEDS_MANUAL'),
-            None,
+        # Check if retrying an existing NEEDS_MANUAL refund (prefer primary refunds first,
+        # or retry a DUPLICATE_PAYMENT NEEDS_MANUAL row against its OWN attempt/amount).
+        all_refunds = order.get('refunds') or []
+        existing_manual = (
+            next((r for r in all_refunds if r['status'] == 'NEEDS_MANUAL' and r.get('reason_code') != 'DUPLICATE_PAYMENT'), None)
+            or next((r for r in all_refunds if r['status'] == 'NEEDS_MANUAL'), None)
         )
         attempt = order.get('active_attempt') or {}
         out_trade_no = attempt.get('out_trade_no') or order.get('external_order_id') or order['id']
+        gateway_total_fen = paid_fen
+        is_dup_manual = False
 
         if existing_manual and item_keys is None and amount_fen is None:
+            is_dup_manual = existing_manual.get('reason_code') == 'DUPLICATE_PAYMENT'
+            if not is_dup_manual and remaining_fen <= 0:
+                raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
             out_refund_no = existing_manual['out_refund_no']
             refund_fen = int(existing_manual['refund_fen'])
             target_keys = list(existing_manual.get('item_keys') or [])
+            # Always bind gateway refund to THIS refund row's own out_trade_no and attempt total.
+            out_trade_no = existing_manual.get('out_trade_no') or out_trade_no
+            if is_dup_manual:
+                matched_att = next(
+                    (a for a in (order.get('attempts') or []) if a.get('out_trade_no') == out_trade_no),
+                    None,
+                )
+                gateway_total_fen = int((matched_att or {}).get('amount_fen') or refund_fen)
         else:
+            if remaining_fen <= 0:
+                raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
             # Exclude balances already reserved by PENDING / NEEDS_MANUAL / REPORTED primary refunds
             # so opening a new distinct out_refund_no can never exceed paid_fen.
             reserved_fen = sum(
                 int(r.get('refund_fen') or 0)
-                for r in (order.get('refunds') or [])
+                for r in all_refunds
                 if r.get('reason_code') != 'DUPLICATE_PAYMENT'
                 and r.get('status') in ('PENDING', 'NEEDS_MANUAL', 'REPORTED')
             )
@@ -604,9 +619,9 @@ class RefundEngine:
             out_trade_no=out_trade_no,
             out_refund_no=out_refund_no,
             refund_fen=refund_fen,
-            total_fen=paid_fen,
+            total_fen=gateway_total_fen,
             reason=f'MANUAL: {clean_reason}'[:120],
-            metadata={'order_id': order['id'], 'operator_note': operator_note},
+            metadata={'order_id': order['id'], 'item_keys': target_keys, 'operator_note': operator_note},
         )
         if gw_res.status == 'SUCCEEDED':
             rf = await asyncio.to_thread(
@@ -618,6 +633,15 @@ class RefundEngine:
                 actor='operator',
             )
             fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
+            if is_dup_manual:
+                await asyncio.to_thread(
+                    self._store.append_audit,
+                    order['id'],
+                    'DUPLICATE_PAYMENT_REFUNDED',
+                    actor='operator',
+                    detail={'out_trade_no': out_trade_no, 'out_refund_no': out_refund_no, 'reason': clean_reason},
+                )
+                return {'ok': True, 'duplicate_payment': True, 'refund': rf, 'order': fresh}
             done_status = 'PARTIAL_REFUNDED' if int(fresh['refunded_fen']) < int(fresh['paid_fen']) else 'REFUNDED'
             final_order = await asyncio.to_thread(
                 self._store.transition_order,

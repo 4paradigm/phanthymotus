@@ -759,6 +759,7 @@ def _register_internal_mcps():
                         'read_only': declared_read_only(tool, act),
                         'mcp_id': mcp_id,
                         'tool_name': tool_name,
+                        'payable': parse_payable_spec(raw_input),
                     }
                     split_map[sname] = {'tool': tool_name, 'action': act}
                     group.append(sname)
@@ -1361,6 +1362,8 @@ def present_to_llm(schema: dict, meta: dict | None, split_action: str | None = N
     # 收费模式时对 LLM 隐藏直接付费执行动作（如 coffee_maker.make），只保留只读菜单/状态。
     payable = meta.get('payable')
     if payable:
+        if payable.get('malformed'):
+            return None
         from commerce.gate import hidden_payable_framework_actions, is_payment_enforced
         hidden_actions = set(hidden_payable_framework_actions(payable))
         enforced = is_payment_enforced(meta.get('mcp_id', ''), meta.get('tool_name', ''), payable)

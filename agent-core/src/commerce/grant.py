@@ -98,6 +98,15 @@ class GrantIssuer:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def _private_dir(self) -> pathlib.Path:
+        p = self._dir() / 'private'
+        p.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+        return p
+
     def _ensure_keys(self) -> str:
         with self._lock:
             if self._alg is not None:
@@ -113,10 +122,13 @@ class GrantIssuer:
                 if env_hmac:
                     self._hmac_key = env_hmac.encode('utf-8')
                 else:
-                    # Dev-only symmetric fallback: NEVER place signing keys in commerce/public/.
-                    key_path = self._dir() / 'grant_hmac.key'
+                    # Dev-only symmetric fallback: store inside 0700 commerce/private/ (NEVER commerce/public/).
+                    key_path = self._private_dir() / 'grant_hmac.key'
+                    legacy_hmac = self._dir() / 'grant_hmac.key'
                     if key_path.exists():
                         self._hmac_key = key_path.read_text(encoding='utf-8').strip().encode('utf-8')
+                    elif legacy_hmac.exists():
+                        self._hmac_key = legacy_hmac.read_text(encoding='utf-8').strip().encode('utf-8')
                     else:
                         raw_hex = secrets.token_hex(32)
                         key_path.write_text(raw_hex + '\n', encoding='utf-8')
@@ -143,15 +155,17 @@ class GrantIssuer:
                     'MOTUS_PAYMENT_GRANT_ALG is not explicitly set to hmac-sha256; keeping Ed25519.'
                 )
 
-            # Ed25519 asymmetric mode: private key stays in commerce root (0600);
+            # Ed25519 asymmetric mode: private key stays in 0700 commerce/private/ (0600 file);
             # ONLY the read-only public key is placed in commerce/public/ for driver bind-mounts.
             self._alg = 'ed25519'
-            priv_path = self._dir() / 'grant_private.key'
+            priv_path = self._private_dir() / 'grant_private.key'
+            legacy_priv = self._dir() / 'grant_private.key'
             pub_dir = self._dir() / 'public'
             pub_dir.mkdir(parents=True, exist_ok=True)
             pub_path = pub_dir / 'grant_public.key'
-            if priv_path.exists():
-                raw_priv = base64.b64decode(priv_path.read_text(encoding='utf-8').strip())
+            existing_priv = priv_path if priv_path.exists() else (legacy_priv if legacy_priv.exists() else None)
+            if existing_priv is not None:
+                raw_priv = base64.b64decode(existing_priv.read_text(encoding='utf-8').strip())
                 self._ed_priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw_priv)
             else:
                 self._ed_priv = ed25519.Ed25519PrivateKey.generate()
@@ -186,7 +200,7 @@ class GrantIssuer:
             info['public_key_path'] = str(self._dir() / 'public' / 'grant_public.key')
         else:
             info['hmac_key_configured'] = bool(self._hmac_key)
-            info['hmac_key_path'] = str(self._dir() / 'grant_hmac.key')
+            info['hmac_key_path'] = str(self._private_dir() / 'grant_hmac.key')
         return info
 
     def export_verification_material(self) -> dict[str, Any]:

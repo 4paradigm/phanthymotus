@@ -29,18 +29,44 @@ current_origin_channel_var: contextvars.ContextVar[str] = contextvars.ContextVar
 )
 
 
+def _malformed_payable_spec(reason: str) -> dict[str, Any]:
+    """Fail-Closed sentinel returned whenever a tool declares `x-payable` with invalid syntax."""
+    print(f'[commerce/gate] WARNING: malformed x-payable schema ({reason}); failing closed')
+    return {
+        'protocol': 'motus.payable/1',
+        'malformed': True,
+        'malformed_reason': reason,
+        'actions': ['*'],
+        'catalog_action': 'catalog',
+        'quote_action': 'quote',
+        'fulfill_status_action': 'fulfill_status',
+        'menu_action': 'menu',
+        'menu_sku_field': 'sku_id',
+        'cancel_item_action': None,
+        'currency': 'CNY',
+        'cancellable_after_fulfill_start': False,
+        'supports_partial_fulfill': False,
+        'require_grant': True,
+    }
+
+
 def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return normalized `x-payable` spec if valid (`motus.payable/1`), else None."""
+    """Return normalized `x-payable` spec if present; malformed declarations Fail-Closed."""
     if not isinstance(raw_input_schema, dict):
         return None
-    spec = raw_input_schema.get('x-payable')
+    if 'x-payable' not in raw_input_schema or raw_input_schema['x-payable'] is None:
+        return None
+    spec = raw_input_schema['x-payable']
     if not isinstance(spec, dict):
-        return None
+        return _malformed_payable_spec(f'x-payable must be an object, got {type(spec).__name__}')
     if spec.get('protocol') != 'motus.payable/1':
-        return None
-    actions = [str(a) for a in (spec.get('actions') or []) if isinstance(a, str) and a]
+        return _malformed_payable_spec(f'unsupported protocol {spec.get("protocol")!r}')
+    raw_actions = spec.get('actions')
+    if not isinstance(raw_actions, list):
+        return _malformed_payable_spec(f'actions must be a non-empty list, got {type(raw_actions).__name__}')
+    actions = [str(a) for a in raw_actions if isinstance(a, str) and a]
     if not actions:
-        return None
+        return _malformed_payable_spec('actions list is empty')
     return {
         'protocol': 'motus.payable/1',
         'actions': actions,
@@ -198,6 +224,12 @@ def is_action_payment_blocked(
     """
     if not payable_spec:
         return False, ''
+    if payable_spec.get('malformed'):
+        return (
+            True,
+            f'[{tool_name}] 的 x-payable 协议声明格式无效（{payable_spec.get("malformed_reason", "malformed")}），'
+            '安全起见已 Fail-Closed 拒绝直接调用。',
+        )
     if not action:
         if is_payment_enforced(mcp_id, tool_name, payable_spec, use_cache=False):
             return (
@@ -266,13 +298,15 @@ def find_payable_target_for_cashier(
     registry: dict[str, Any],
     layout: dict[str, Any] | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
-    """Resolve `target_tool` (short name or `mcp__id__tool`) wired under `cashier_card_id`."""
+    """Resolve `target_tool` (short name or `mcp__id__tool`) wired under `cashier_card_id`.
+
+    Fail-Closed: only returns targets explicitly wired to THIS cashier card (never reaches
+    across other cashiers' bindings when unwired) and rejects malformed `x-payable` specs.
+    """
+    if not cashier_card_id:
+        return None
     bindings = cashier_bindings_from_layout(layout)
     targets = bindings['cashier_to_targets'].get(cashier_card_id, [])
-    if not targets and not cashier_card_id:
-        # Fallback if a single cashier is wired on canvas
-        all_t = [t for ts in bindings['cashier_to_targets'].values() for t in ts]
-        targets = all_t
 
     clean = str(target_tool or '').strip()
     for t in targets:
@@ -281,6 +315,6 @@ def find_payable_target_for_cashier(
         full = f'mcp__{mcp_id}__{tool_name}'
         if clean in (tool_name, full):
             payable = get_payable_spec_for_tool(mcp_id, tool_name, registry=registry)
-            if payable:
+            if payable and not payable.get('malformed'):
                 return mcp_id, tool_name, payable
     return None

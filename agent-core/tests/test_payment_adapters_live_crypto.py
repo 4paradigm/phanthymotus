@@ -965,7 +965,10 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
             self.assertEqual(info['alg'], 'ed25519')
             self.assertTrue(key_file.exists())
             self.assertFalse((tmpdir / 'commerce_data' / 'public' / 'grant_private.key').exists())
-            self.assertTrue((tmpdir / 'commerce_data' / 'grant_private.key').exists())
+            priv_dir = tmpdir / 'commerce_data' / 'private'
+            self.assertTrue((priv_dir / 'grant_private.key').exists())
+            import stat
+            self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
 
             # Fake ArmCafe cloud: returns 423 busy on first dispatch attempt, then 200;
             # cup 1 FAILS, cup 2 MAKING -> SUCCESS!
@@ -1101,6 +1104,77 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
                 os.environ.pop('MOTUS_PAYMENT_GRANT_ALG', None)
             else:
                 os.environ['MOTUS_PAYMENT_GRANT_ALG'] = old_env_alg
+
+    def test_all_adapters_reject_missing_empty_secret_and_bad_webhook_signatures(self):
+        """Negative signature matrix: every production adapter rejects missing/empty secret,
+        missing headers, stale replay timestamps, and forged signatures."""
+        from payment.adapter import ProviderConfigError, ProviderOperationError
+        from payment.adapters.aggregator import AggregatorAdapter
+        from payment.adapters.alipay_f2f import AlipayF2fAdapter
+        from payment.adapters.cloud_cashier import CloudCashierAdapter
+        from payment.adapters.external_oms import ExternalOmsAdapter
+        from payment.adapters.wechat_native import WechatNativeAdapter
+
+        async def run():
+            now_ts = str(int(time.time()))
+            stale_ts = str(int(time.time()) - 900)
+            body = b'{"event_type":"PAYMENT","out_trade_no":"pm_1"}'
+            reject_exc = (ProviderOperationError, ProviderConfigError)
+
+            # 1. WeChat Native v3
+            wx = WechatNativeAdapter('wx_neg', config={'mchid': '1', 'appid': 'a'}, secrets={})
+            with self.assertRaises(reject_exc):
+                await wx.verify_webhook(headers={}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                await wx.verify_webhook(
+                    headers={'Wechatpay-Timestamp': stale_ts, 'Wechatpay-Nonce': 'n', 'Wechatpay-Signature': 'bad', 'Wechatpay-Serial': 's'},
+                    raw_body=body,
+                )
+
+            # 2. Alipay F2F
+            ali = AlipayF2fAdapter('ali_neg', config={'app_id': '1'}, secrets={})
+            with self.assertRaises(reject_exc):
+                await ali.verify_webhook(headers={}, raw_body=b'out_trade_no=pm_1&trade_status=TRADE_SUCCESS')
+            with self.assertRaises(reject_exc):
+                await ali.verify_webhook(headers={}, raw_body=b'out_trade_no=pm_1&sign=forged')
+
+            # 3. Aggregator (HMAC & RSA)
+            agg_empty = AggregatorAdapter('agg_neg', config={'base_url': 'https://agg.example.com', 'auth_mode': 'hmac'}, secrets={})
+            with self.assertRaises(reject_exc):
+                await agg_empty.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
+            agg = AggregatorAdapter('agg_neg2', config={'base_url': 'https://agg.example.com', 'auth_mode': 'hmac'}, secrets={'hmac_secret': 'topsecret'})
+            with self.assertRaises(reject_exc):
+                await agg.verify_webhook(headers={}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                await agg.verify_webhook(headers={'X-Timestamp': stale_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                await agg.verify_webhook(headers={'X-Timestamp': now_ts, 'X-Signature': 'deadbeef'}, raw_body=body)
+
+            # 4. Cloud Cashier
+            cc_empty = CloudCashierAdapter('cc_neg', config={'base_url': 'https://cc.example.com'}, secrets={})
+            with self.assertRaises(reject_exc):
+                await cc_empty.verify_webhook(headers={'X-Cashier-Timestamp': now_ts, 'X-Cashier-Signature': 'bad'}, raw_body=body)
+            cc = CloudCashierAdapter('cc_neg2', config={'base_url': 'https://cc.example.com'}, secrets={'server_verify_key': 'sec'})
+            with self.assertRaises(reject_exc):
+                await cc.verify_webhook(headers={}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                await cc.verify_webhook(headers={'X-Cashier-Timestamp': stale_ts, 'X-Cashier-Signature': 'bad'}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                await cc.verify_webhook(headers={'X-Cashier-Timestamp': now_ts, 'X-Cashier-Signature': 'bad'}, raw_body=body)
+
+            # 5. External OMS
+            oms_empty = ExternalOmsAdapter('oms_neg', config={'base_url': 'https://oms.example.com'}, secrets={})
+            with self.assertRaises(reject_exc):
+                oms_empty.verify_inbound_signature(headers={'X-Oms-Timestamp': now_ts, 'X-Oms-Signature': 'bad'}, raw_body=body)
+            oms = ExternalOmsAdapter('oms_neg2', config={'base_url': 'https://oms.example.com'}, secrets={'inbound_verify_key': 'oms_sec'})
+            with self.assertRaises(reject_exc):
+                oms.verify_inbound_signature(headers={}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                oms.verify_inbound_signature(headers={'X-Oms-Timestamp': stale_ts, 'X-Oms-Signature': 'bad'}, raw_body=body)
+            with self.assertRaises(reject_exc):
+                oms.verify_inbound_signature(headers={'X-Oms-Timestamp': now_ts, 'X-Oms-Signature': 'bad'}, raw_body=body)
+
+        asyncio.run(run())
 
 
 if __name__ == '__main__':
