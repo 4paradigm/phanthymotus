@@ -1479,6 +1479,12 @@ class TrajectoryPlanner:
                 pose_parts.append(pname)
                 tasks.append(TaskTarget(part=pname, mode="pose", position=p_end))
             elif stype == "movej":
+                if sub.get("target") is None:
+                    raise PlanError(
+                        "missing_field",
+                        f"parallel movej step for {pname!r} requires 'target'",
+                        template={"type": "movej", "part": pname, "mode": "absolute", "target": {"<joint>": 0.0}},
+                    )
                 q_jgoal, _ = self._resolve_movej_goal(
                     q_cur,
                     part=pname,
@@ -1492,6 +1498,12 @@ class TrajectoryPlanner:
                 joint_interp[pname] = (q_s_part, q_g_part, j_mask)
                 tasks.append(TaskTarget(part=pname, mode="joint", joint_values=q_g_part, joint_mask=j_mask))
             elif stype == "aperture":
+                if sub.get("value") is None:
+                    raise PlanError(
+                        "missing_field",
+                        f"parallel aperture step for {pname!r} requires numeric 'value'",
+                        template={"type": "aperture", "part": pname, "value": 0.5},
+                    )
                 tasks.append(TaskTarget(part=pname, mode="aperture", aperture_value=float(sub["value"])))
             else:
                 raise PlanError("unsupported_parallel_step", f"parallel step type {stype!r} not supported in coupled group")

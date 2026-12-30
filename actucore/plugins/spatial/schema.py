@@ -124,7 +124,7 @@ def build_tool_schema(
                 },
                 "quat_xyzw": {
                     "type": "array",
-                    "description": "可选四元数 [qx,qy,qz,qw]（留空 3-DoF；relative 传 [0,0,0,1] 锁姿平移）",
+                    "description": "可选四元数 [qx,qy,qz,qw]（一般动作一律留空走 3-DoF；仅端水/保持工具朝向平移等明确需要锁姿时才传 [0,0,0,1]）",
                 },
                 "target": {
                     "type": "object",

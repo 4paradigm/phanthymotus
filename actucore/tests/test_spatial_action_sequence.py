@@ -1798,6 +1798,13 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
         ]}],
     })
     assert bad_par_axis["ok"] is False and bad_par_axis["error_code"] == "uncontrollable_axis"
+    # Parallel movej missing 'target' returns structured missing_field + template instead of raw KeyError
+    bad_par_mj = p_clean.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "steps": [{"parallel": [{"type": "movej", "part": "right_arm"}]}],
+    })
+    assert bad_par_mj["ok"] is False and bad_par_mj["error_code"] == "missing_field" and "template" in bad_par_mj
     loop_pp = p_clean.dispatch("action_sequence", {
         "action": "execute",
         "steps": [{"type": "loop", "repeat": -1, "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}]}],
