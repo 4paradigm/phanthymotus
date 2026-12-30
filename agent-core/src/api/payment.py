@@ -202,21 +202,24 @@ async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
 
     # Also include discovered x-payable tools from registered MCPs so empty catalogs appear in UI.
     import config
+    import mcp_client
+    from commerce.gate import get_payable_spec_for_tool
     payable_tools = []
     for m in config.main.get('services', {}).get('mcp', []) or []:
         mid = m.get('id', '')
         for t in m.get('tools', []) or []:
             if not isinstance(t, dict):
                 continue
-            spec = parse_payable_spec(t.get('inputSchema'))
-            if spec:
+            tname = t.get('name', '')
+            spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
+            if spec and not spec.get('malformed'):
                 payable_tools.append({
                     'mcp_id': mid,
                     'mcp_name': m.get('name', mid),
-                    'tool_name': t.get('name', ''),
+                    'tool_name': tname,
                     'currency': spec.get('currency', 'CNY'),
                     'actions': spec.get('actions', []),
-                    'policy': await asyncio.to_thread(commerce_store.get_price_policy, mid, t.get('name', '')),
+                    'policy': await asyncio.to_thread(commerce_store.get_price_policy, mid, tname),
                 })
 
     return {
@@ -232,6 +235,7 @@ async def sync_prices(request: fastapi.Request):
     require_browser(request)
     import config
     import mcp_client
+    from commerce.gate import get_payable_spec_for_tool
 
     synced: list[dict[str, Any]] = []
     for m in config.main.get('services', {}).get('mcp', []) or []:
@@ -241,13 +245,14 @@ async def sync_prices(request: fastapi.Request):
         for t in m.get('tools', []) or []:
             if not isinstance(t, dict):
                 continue
-            spec = parse_payable_spec(t.get('inputSchema'))
-            if not spec:
+            tname = t.get('name', '')
+            spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
+            if not spec or spec.get('malformed'):
                 continue
             items = await pricing_service.sync_catalog_for_tool(
-                mid, t['name'], catalog_action=spec.get('catalog_action', 'catalog'),
+                mid, tname, catalog_action=spec.get('catalog_action', 'catalog'),
             )
-            synced.append({'mcp_id': mid, 'tool_name': t['name'], 'count': len(items)})
+            synced.append({'mcp_id': mid, 'tool_name': tname, 'count': len(items)})
     return {'synced': synced}
 
 
@@ -323,9 +328,13 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
     headers = dict(request.headers)
     try:
         adapter = await asyncio.to_thread(payment_manager.get_adapter, provider_id, require_enabled=False)
-        ev = await adapter.verify_webhook(headers=headers, raw_body=raw_body)
     except ProviderConfigError as exc:
         raise fastapi.HTTPException(404, str(exc)) from exc
+    # Never let the signature-authenticated webhook auth exemption cover unsigned dev Mock providers.
+    if adapter.provider_type == 'mock':
+        require_browser(request)
+    try:
+        ev = await adapter.verify_webhook(headers=headers, raw_body=raw_body)
     except ProviderOperationError as exc:
         raise fastapi.HTTPException(403, str(exc)) from exc
 

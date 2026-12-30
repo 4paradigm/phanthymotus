@@ -62,20 +62,6 @@ class RefundEngine:
             self._order_locks[order_id] = lock
         return lock
 
-    def bind(
-        self,
-        *,
-        store: CommerceStore | None = None,
-        providers: PaymentManager | None = None,
-        driver_caller: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
-    ) -> None:
-        if store is not None:
-            self._store = store
-        if providers is not None:
-            self._providers = providers
-        if driver_caller is not None:
-            self._driver_caller = driver_caller
-
     async def _call_driver(self, mcp_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if self._driver_caller is not None:
             return await self._driver_caller(mcp_id, tool_name, args)

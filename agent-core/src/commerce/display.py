@@ -169,9 +169,21 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
             return None
         safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', out_trade_no)[:64]
         base_dir = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else tempfile.gettempdir()
-        out_path = os.path.join(base_dir, f'motus_pay_qr_{safe_id}.png')
-        with open(out_path, 'wb') as fh:
-            fh.write(png_bytes)
+        fd, out_path = tempfile.mkstemp(prefix=f'motus_pay_qr_{safe_id}_', suffix='.png', dir=base_dir)
+        owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            owned = False
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(png_bytes)
+        except BaseException:
+            if owned:
+                os.close(fd)
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+            raise
         return out_path
 
     png_path = await asyncio.to_thread(_write_qr_png)

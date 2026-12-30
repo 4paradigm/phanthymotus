@@ -41,26 +41,6 @@ class FulfillmentDispatcher:
         self._busy_retry_not_before: dict[str, float] = {}
         self._last_oms_err: dict[str, str] = {}
 
-    def bind(
-        self,
-        *,
-        store: CommerceStore | None = None,
-        providers: PaymentManager | None = None,
-        issuer: GrantIssuer | None = None,
-        refunds: RefundEngine | None = None,
-        driver_caller: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
-    ) -> None:
-        if store is not None:
-            self._store = store
-        if providers is not None:
-            self._providers = providers
-        if issuer is not None:
-            self._issuer = issuer
-        if refunds is not None:
-            self._refunds = refunds
-        if driver_caller is not None:
-            self._driver_caller = driver_caller
-
     def _lock_for(self, mcp_id: str, tool_name: str) -> asyncio.Lock:
         key = (mcp_id, tool_name)
         lock = self._device_locks.get(key)

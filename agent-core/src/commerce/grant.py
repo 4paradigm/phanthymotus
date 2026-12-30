@@ -199,14 +199,13 @@ class GrantIssuer:
             return self._alg
 
     def public_info(self) -> dict[str, Any]:
+        """Return safe public metadata only (never expose host filesystem key paths)."""
         alg = self._ensure_keys()
-        info: dict[str, Any] = {'alg': alg, 'data_dir': str(self._dir())}
+        info: dict[str, Any] = {'alg': alg}
         if alg == 'ed25519':
             info['public_key_b64'] = self._ed_pub_b64
-            info['public_key_path'] = str(self._dir() / 'public' / 'grant_public.key')
         else:
             info['hmac_key_configured'] = bool(self._hmac_key)
-            info['hmac_key_path'] = str(self._private_dir() / 'grant_hmac.key')
         return info
 
     def export_verification_material(self) -> dict[str, Any]:

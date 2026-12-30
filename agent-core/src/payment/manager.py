@@ -62,9 +62,6 @@ class PaymentManager:
             self._store = commerce_store
         return self._store
 
-    def bind_store(self, store) -> None:
-        self._store = store
-
     def list_schemas(self) -> dict[str, Any]:
         """Return provider schemas, hiding Mock unless ALLOW_MOCK_PAYMENT=1."""
         mock_ok = is_mock_payment_allowed()

@@ -41,9 +41,6 @@ class PricingService:
     def __init__(self, store: CommerceStore | None = None):
         self._store = store or commerce_store
 
-    def bind_store(self, store: CommerceStore) -> None:
-        self._store = store
-
     def get_policy(self, mcp_id: str, tool_name: str) -> dict[str, Any]:
         return self._store.get_price_policy(mcp_id, tool_name)
 

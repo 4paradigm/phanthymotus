@@ -2171,6 +2171,40 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 self.store.transition_order = orig_transition
                 MockPaymentAdapter.refund = orig_refund
 
+            # 4. GrantIssuer.public_info() never exposes host filesystem paths
+            pinfo = self.issuer.public_info()
+            self.assertNotIn('data_dir', pinfo)
+            self.assertNotIn('public_key_path', pinfo)
+            self.assertNotIn('hmac_key_path', pinfo)
+
+            # 5. Unsigned Mock provider on POST /api/payment/webhook/{id} enforces require_browser (401/403)
+            import api.payment as _api_pay
+            import auth as _auth_mod
+            import fastapi
+            saved_pm = _api_pay.payment_manager
+            saved_tok = _auth_mod._token
+            saved_enabled = _auth_mod._auth_enabled
+            _api_pay.payment_manager = self.providers
+            _auth_mod._token = 'secret_test_token'
+            _auth_mod._auth_enabled = True
+            try:
+                fake_req = fastapi.Request({
+                    'type': 'http', 'method': 'POST', 'path': '/api/payment/webhook/mock_main',
+                    'headers': [], 'query_string': b'', 'client': ('10.0.0.5', 12345),
+                })
+
+                async def _body():
+                    return b'{"event_type":"PAYMENT","out_trade_no":"pm_1"}'
+
+                fake_req.body = _body  # type: ignore[method-assign]
+                with self.assertRaises(fastapi.HTTPException) as wh_exc:
+                    await _api_pay.payment_webhook('mock_main', fake_req)
+                self.assertIn(wh_exc.exception.status_code, (401, 403))
+            finally:
+                _api_pay.payment_manager = saved_pm
+                _auth_mod._token = saved_tok
+                _auth_mod._auth_enabled = saved_enabled
+
         asyncio.run(run())
 
 
