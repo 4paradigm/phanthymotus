@@ -2227,6 +2227,51 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 _auth_mod._token = saved_tok
                 _auth_mod._auth_enabled = saved_enabled
 
+            # 6. Degraded GrantIssuer.issue() raising RuntimeError refunds safely instead of stranding DISPATCHING
+            c3 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o3 = c3['order_id']
+            otn3 = self.store.get_order(o3)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn3)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn3, auto_dispatch=False)
+
+            class _BrokenIssuer:
+                def issue(self, **kwargs):
+                    raise RuntimeError('cryptography missing')
+
+            bad_disp = FulfillmentDispatcher(
+                store=self.store, providers=self.providers, issuer=_BrokenIssuer(),
+                refunds=self.refunds, driver_caller=self.driver_caller,
+            )
+            dres = await bad_disp.dispatch_order(o3)
+            self.assertTrue(dres.get('grant_sign_failed'))
+            self.assertEqual(self.store.get_order(o3)['status'], 'REFUNDED')
+
+            # 7. OrderReconciler.tick() recovers a stale DISPATCHING order in-band (without restart)
+            c4 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o4 = c4['order_id']
+            otn4 = self.store.get_order(o4)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn4)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn4, auto_dispatch=False)
+            ord4 = self.store.get_order(o4)
+            self.store.transition_order(
+                o4, expected_version=ord4['version'], to_status='DISPATCHING',
+                expected_from={'PAID_QUEUED'}, actor='test', event_type='STRANDED_DISPATCH',
+            )
+            with self.store._lock:
+                self.store._connect().execute('UPDATE orders SET updated_at = ? WHERE id = ?', (time.time() - 120, o4))
+                self.store._connect().commit()
+            await self.reconciler.tick()
+            # Driver fulfill_status returned not_found -> safely auto-refunded!
+            self.assertEqual(self.store.get_order(o4)['status'], 'REFUNDED')
+
         asyncio.run(run())
 
 

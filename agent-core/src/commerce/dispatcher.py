@@ -68,6 +68,10 @@ class FulfillmentDispatcher:
         def _done(t: asyncio.Task) -> None:
             self._active_tasks.discard(t)
             self._pending_order_ids.discard(order_id)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    print(f'[commerce/dispatcher] unhandled dispatch task error for {order_id}: {type(exc).__name__}: {exc}')
 
         task.add_done_callback(_done)
         return task
@@ -117,16 +121,32 @@ class FulfillmentDispatcher:
             provider = await asyncio.to_thread(self._providers.get_provider, dispatching['provider_id'])
             await publish_order_update(dispatching, provider)
 
-            grant = self._issuer.issue(
-                order_id=dispatching['id'],
-                mcp_id=dispatching['mcp_id'],
-                tool=dispatching['tool_name'],
-                quote_hash=dispatching['quote_hash'],
-                paid_fen=int(dispatching['paid_fen']),
-                currency=dispatching['currency'],
-                fulfill_nonce=fulfill_nonce,
-                jti=grant_jti,
-            )
+            try:
+                grant = self._issuer.issue(
+                    order_id=dispatching['id'],
+                    mcp_id=dispatching['mcp_id'],
+                    tool=dispatching['tool_name'],
+                    quote_hash=dispatching['quote_hash'],
+                    paid_fen=int(dispatching['paid_fen']),
+                    currency=dispatching['currency'],
+                    fulfill_nonce=fulfill_nonce,
+                    jti=grant_jti,
+                )
+            except Exception as exc:
+                # No driver RPC has been issued yet (definitely not sent); refund safely instead
+                # of stranding the paid order in DISPATCHING if grant signing is degraded.
+                print(f'[commerce/dispatcher] CRITICAL: grant signing failed for {dispatching["id"]}: {type(exc).__name__}: {exc}')
+                try:
+                    rf = await self._refunds.auto_refund(
+                        dispatching['id'],
+                        reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                        reason_detail=f'Failed to sign payment grant before dispatch: {exc}',
+                    )
+                    return {'ok': False, 'grant_sign_failed': True, 'refund_result': rf}
+                except Exception as rf_exc:
+                    return await self._mark_needs_reconciliation(
+                        dispatching, f'grant signing failed ({exc}) and refund error ({rf_exc})', provider,
+                    )
 
             # Build frozen execution payload with Core-locked item prices for driver verification & cloud ledger sync.
             canonical_req = dict(dispatching['canonical_request'])

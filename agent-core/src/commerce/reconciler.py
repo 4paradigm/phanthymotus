@@ -24,6 +24,9 @@ class OrderReconciler:
     # Window after CANCELLED/EXPIRED during which polling-only deployments re-check gateway
     # truth for stray late payments that settled seconds after close/expiry.
     LATE_PAYMENT_POLL_WINDOW_S = 900.0
+    # Threshold after which an order stuck in DISPATCHING (exceeding 30s driver RPC timeout)
+    # is reconciled in-band without waiting for an Agent Core restart.
+    DISPATCHING_STALE_S = 45.0
 
     def __init__(
         self,
@@ -304,6 +307,11 @@ class OrderReconciler:
                     continue
 
                 # 6. Reconcile ambiguous DISPATCHING / NEEDS_RECONCILIATION or long-running FULFILLING
+                if status == 'DISPATCHING':
+                    if (now - float(order.get('updated_at') or 0)) >= self.DISPATCHING_STALE_S:
+                        await self.reconcile_order(order['id'])
+                    continue
+
                 if status == 'NEEDS_RECONCILIATION':
                     await self.reconcile_order(order['id'])
                     continue

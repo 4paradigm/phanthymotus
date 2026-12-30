@@ -79,10 +79,10 @@ def _default_commerce_dir() -> pathlib.Path:
 class GrantIssuer:
     """Issues short-lived, single-use signed `_payment_grant` tokens for paid fulfillment.
 
-    Uses Ed25519 asymmetric signing when `cryptography` is installed (Core holds the
-    private key; drivers only need the read-only public key), or HMAC-SHA256 when
-    explicitly selected via `MOTUS_PAYMENT_GRANT_ALG=hmac-sha256` / `MOTUS_PAYMENT_GRANT_HMAC_KEY`
-    or when `cryptography` is unavailable.
+    Requires Ed25519 asymmetric signing (`cryptography>=43.0`) by default (Core holds the
+    private key in `0700` `commerce/private/`; drivers only read `commerce/public/grant_public.key`).
+    Symmetric HMAC-SHA256 is dev-only and requires explicit `MOTUS_PAYMENT_GRANT_ALG=hmac-sha256`
+    opt-in — missing `cryptography` fails closed rather than silently downgrading.
     """
 
     def __init__(self, data_dir: pathlib.Path | str | None = None):
