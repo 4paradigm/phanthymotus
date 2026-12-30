@@ -236,6 +236,11 @@ def check_tool_permission(peer_id: str, tool_name: str) -> tuple[bool, str]:
     separate authority over what a remote machine may reach at all.
     """
     peer = store.get(peer_id)
+    return check_tool_permission_for_peer(peer, tool_name)
+
+
+def check_tool_permission_for_peer(peer: dict | None, tool_name: str) -> tuple[bool, str]:
+    """Evaluate a previously loaded permission snapshot without database I/O."""
     if peer is None:
         return False, 'unknown_peer'
     if peer['role'] == 'blocked':

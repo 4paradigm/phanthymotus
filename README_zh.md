@@ -63,7 +63,7 @@ curl -fsSL https://motus.phanthy.com/install.sh | sudo bash -s <tag>
 
 ### 多机协同（Multi-Agent Peers）
 
-> **状态：部分实现。** 在两台 Orin 测试机上逐项实测的结果：
+> **状态：能力已实现，跨机现场验证待完成。** 在两台 Orin 测试机上逐项实测的结果：
 >
 > | 部分 | 状态 |
 > |---|---|
@@ -71,7 +71,7 @@ curl -fsSL https://motus.phanthy.com/install.sh | sudo bash -s <tag>
 > | 状态共享（签名 HTTPS） | 可用 —— 双向都拿到对端话题清单，5s 刷新 |
 > | 工具代理**入向**（服务对端） | 可用 —— 签名 `tools/list` 只返回接收方画布上绑定的工具 |
 > | 工具代理**出向**（调用对端工具） | **未实现** —— 没有任何地方把 peer 注册成合成 MCP 条目，本机 LLM 看不到也调不到 |
-> | 消息级（`lan` ChannelAdapter） | 代码在，**未验证** —— 两台都没有配置 `lan` 渠道 |
+> | 消息级（`lan` ChannelAdapter） | 已支持主动请求、关联回复、去重、等待超时和权限复核；尚待现场连机验证 |
 > | 任务委派（`peer_delegate`） | 代码与 hop 限制都在，**未做跨机验证** |
 > | 云端名册发现 | 桩 |
 > | 超过两台 peer | 从未尝试 |

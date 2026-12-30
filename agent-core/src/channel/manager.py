@@ -257,6 +257,7 @@ class ChannelManager:
         self._chat_only_pending: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._starting: set[str] = set()
         self._mention_rate: dict[tuple, list[float]] = {}
+        self._lan_message_rate: dict[tuple, list[float]] = {}
 
     def get_adapter(self, channel_id: str) -> ChannelAdapter | None:
         return self._adapters.get(channel_id)
@@ -273,7 +274,7 @@ class ChannelManager:
 
     def _record_trusted_bot_message(self, payload: dict):
         message_id = payload.get('message_id', '')
-        if not message_id or not payload.get('trusted_bot_id'):
+        if not message_id or not (payload.get('trusted_bot_id') or payload.get('lan_peer_id')):
             return
         self._trusted_bot_messages[message_id] = dict(payload)
         while len(self._trusted_bot_messages) > _TRUSTED_MESSAGE_LIMIT:
@@ -287,21 +288,58 @@ class ChannelManager:
     def consume_trusted_bot_message(self, message_id: str):
         self._trusted_bot_messages.pop(message_id, None)
 
+    def reply_context(self, channel_id: str, source_message_id: str) -> dict | None:
+        """Look up the stored reply context for a triggering message."""
+        if not channel_id or not source_message_id:
+            return None
+        return self._reply_contexts_for_message(source_message_id, channel_id).get(channel_id)
+
+    @staticmethod
+    def lan_reply_policy_error(ctx: dict | None, *, expect_reply: bool = False,
+                               files=None, mention_open_id: str = '',
+                               trusted_bot_id: str = '', peer: str = '',
+                               target_channel_id: str = '',
+                               wait_timeout_s: float = 0) -> str:
+        """Single source of truth for LAN reply restrictions (LLM gate + manager)."""
+        if expect_reply:
+            return 'Error: LAN peer replies are final; pass expect_reply=false.'
+        if ctx and ctx.get('expect_reply') is False:
+            return 'Error: LAN message is final; do not reply to it.'
+        if (files or mention_open_id or trusted_bot_id or peer
+                or target_channel_id or wait_timeout_s):
+            return 'Error: LAN replies are text-only and scoped to their source peer.'
+        return ''
+
+    def _rate_limit_allowed(self, bucket: dict, key: tuple,
+                            window_s: float, max_count: int) -> bool:
+        """Generic rolling-window limiter shared by proactive Feishu and LAN paths."""
+        now = time.time()
+        window = [ts for ts in bucket.get(key, []) if now - ts < window_s]
+        if len(window) >= max_count:
+            bucket[key] = window
+            return False
+        window.append(now)
+        bucket[key] = window
+        return True
+
     def _trusted_bot_mention_allowed(self, channel_id: str, chat_id: str, open_id: str) -> bool:
         """Rolling rate limit for proactive A2A @ requests (trusted_bot_id path only).
 
         A reactive reply (source_message_id) is bounded by an actual inbound message and
         doesn't need this; a proactive @ has nothing upstream bounding how often it fires.
         """
-        now = time.time()
-        key = (channel_id, chat_id, open_id)
-        window = [ts for ts in self._mention_rate.get(key, []) if now - ts < _MENTION_RATE_WINDOW]
-        if len(window) >= _MENTION_RATE_MAX:
-            self._mention_rate[key] = window
-            return False
-        window.append(now)
-        self._mention_rate[key] = window
-        return True
+        return self._rate_limit_allowed(
+            self._mention_rate, (channel_id, chat_id, open_id),
+            _MENTION_RATE_WINDOW, _MENTION_RATE_MAX,
+        )
+
+    def _lan_message_allowed(self, channel_id: str, peer_id: str) -> bool:
+        """Bound LAN command bursts using the adapter's shared rate-limit constants."""
+        from channel.adapters.lan import RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S
+        return self._rate_limit_allowed(
+            self._lan_message_rate, (channel_id, peer_id),
+            RATE_LIMIT_WINDOW_S, RATE_LIMIT_MAX,
+        )
 
     # ── Per-chat context recap ───────────────────────────────────────────────
     #
@@ -358,7 +396,8 @@ class ChannelManager:
 
     def _set_last_context(self, channel_id: str, chat_id: str, user_id: str, *,
                           message_id: str = '', sender_type: str = 'user',
-                          chat_type: str = '', expect_reply: bool | None = None):
+                          chat_type: str = '', expect_reply: bool | None = None,
+                          lan_message_id: str = '', lan_reply_channel_id: str = ''):
         """Persist conversation context for a channel.
 
         带 ts —— 「最近一次会话」必须靠时间戳判断：dict 就地更新不改插入顺序，
@@ -373,6 +412,9 @@ class ChannelManager:
             'expect_reply': expect_reply,
             'ts': time.time(),
         }
+        if lan_message_id:
+            entry.update(lan_message_id=lan_message_id,
+                         lan_reply_channel_id=lan_reply_channel_id)
         ctx = self._get_last_context()
         ctx[channel_id] = entry
         config.main['channel_last_context'] = ctx
@@ -415,8 +457,10 @@ class ChannelManager:
         return found
 
     def resolve_reply_instance(self, instance_ids: list[str], source_message_id: str = '',
-                               *, trusted_bot_id: str = '') -> tuple[str, str]:
+                               *, trusted_bot_id: str = '', peer: str = '') -> tuple[str, str]:
         """Resolve a unique destination among wired reply cards, never by wire order."""
+        if peer and (source_message_id or trusted_bot_id):
+            return '', 'Error: LAN peer requests cannot combine reply or Feishu targets.'
         if source_message_id and trusted_bot_id:
             return '', 'Error: provide source_message_id or trusted_bot_id, not both; no message was sent.'
 
@@ -425,6 +469,15 @@ class ChannelManager:
             target, error = self.resolve_target_channel(instance_id, allow_fallback=False)
             if not error:
                 cards.setdefault(target, instance_id)
+
+        if peer:
+            lan_owners = [ch['id'] for ch in _get_channel_configs()
+                          if ch['id'] in cards and ch.get('platform') == 'lan']
+            if not lan_owners:
+                return '', 'Error: no LAN channel_reply card is connected to decision_core; no message was sent.'
+            if len(lan_owners) > 1:
+                return '', 'Error: multiple LAN channel_reply cards are connected; no message was sent.'
+            return cards[lan_owners[0]], ''
 
         if trusted_bot_id:
             # Trusted IDs are local to a channel. Two cards for the same channel
@@ -811,8 +864,14 @@ class ChannelManager:
                 self._inactive_logged.add(msg.channel_id)
                 print(f'[channel] {msg.channel_id} message discarded: no channel_request card '
                       f'on the canvas is configured for this channel')
-            return
+            return False
         private_chat = chat_only.enabled(get_channel_config(msg.channel_id))
+        if private_chat and msg.platform == 'lan':
+            if msg.channel_id not in self._inactive_logged:
+                self._inactive_logged.add(msg.channel_id)
+                print(f'[channel] {msg.channel_id} message discarded: '
+                      'chat_only mode is not supported for LAN peer channels')
+            return False
         if private_chat:
             from channel.qq_canvas import input_ready
             if not input_ready(msg.channel_id):
@@ -820,13 +879,19 @@ class ChannelManager:
                     self._inactive_logged.add(msg.channel_id)
                     print(f'[channel] {msg.channel_id} message discarded: '
                           'robot project stopped or Canvas input is not ready')
-                return
+                return False
         self._inactive_logged.discard(msg.channel_id)
 
         is_bot = msg.sender_type in ('bot', 'app')
         trusted_bot_id = self._trusted_bot_id(msg) if is_bot else ''
         if private_chat:
             user = {'role': 'viewer'}
+        elif is_bot and msg.platform == 'lan':
+            from peer import store
+            peer = await asyncio.to_thread(store.get, msg.user_id)
+            if not peer or peer['role'] not in ('viewer', 'operator'):
+                return False
+            user = {'role': peer['role']}
         elif is_bot:
             # Bot 不写入人员 ACL；只有精确匹配配置的可信 Bot 继承普通输入权限。
             user = {'role': 'operator' if trusted_bot_id else 'viewer'}
@@ -873,6 +938,8 @@ class ChannelManager:
             sender_type=msg.sender_type,
             chat_type=msg.chat_type,
             expect_reply=msg.expect_reply,
+            lan_message_id=msg.lan_message_id,
+            lan_reply_channel_id=msg.lan_reply_channel_id,
         )
         self._record_chat_exchange(msg.channel_id, msg.chat_id, 'user', msg.text,
                                    user_label=msg.display_name or msg.user_id)
@@ -900,7 +967,9 @@ class ChannelManager:
             payload['files'] = files
         if private_chat:
             payload['chat_only'] = True
-        if trusted_bot_id:
+        if is_bot and msg.platform == 'lan' and not private_chat:
+            payload['lan_peer_id'] = msg.user_id
+        if trusted_bot_id or payload.get('lan_peer_id'):
             self._record_trusted_bot_message(payload)
         body = json.dumps(payload, ensure_ascii=False)
         if private_chat:
@@ -938,9 +1007,46 @@ class ChannelManager:
                               mention_open_id: str = '',
                               source_message_id: str = '',
                               expect_reply: bool = False,
-                              trusted_bot_id: str = '') -> str:
+                              trusted_bot_id: str = '', peer: str = '',
+                              target_channel_id: str = '', wait_timeout_s: float = 0,
+                              cancel_event: asyncio.Event | None = None) -> str:
         """Send text and/or attachments to the source message's exact chat context.
         Called by channel_reply tool dispatch."""
+        if peer:
+            if source_message_id or trusted_bot_id or mention_open_id or files:
+                return 'Error: LAN peer requests cannot combine reply/Feishu targets or files.'
+            adapter = self._adapters.get(channel_id)
+            if not adapter or adapter.platform != 'lan' or not adapter.is_running:
+                return 'Error: select a running LAN channel on the output card.'
+            import math
+            from channel.adapters.lan import MAX_REPLY_WAIT_S
+            if (isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float))
+                    or not math.isfinite(wait_timeout_s)
+                    or not 0 <= wait_timeout_s <= MAX_REPLY_WAIT_S):
+                return (f'Error: wait_timeout_s must be between 0 and '
+                        f'{MAX_REPLY_WAIT_S} seconds.')
+            if wait_timeout_s and not expect_reply:
+                return 'Error: waiting for a LAN result requires expect_reply=true.'
+            if (not isinstance(target_channel_id, str) or len(target_channel_id) > 256
+                    or not isinstance(peer, str) or not isinstance(expect_reply, bool)):
+                return 'Error: invalid LAN destination or expect_reply.'
+            from peer import naming, store
+            paired = await asyncio.to_thread(store.list_peers)
+            destination, error = naming.resolve(peer, paired)
+            if destination is None:
+                return f'Error: {error}'
+            if not self._lan_message_allowed(channel_id, destination['peer_id']):
+                return 'Error: LAN proactive message rate limit reached; wait before retrying.'
+            try:
+                result = await adapter.request(
+                    destination['peer_id'], text, expect_reply=expect_reply,
+                    target_channel_id=target_channel_id, wait_timeout_s=wait_timeout_s,
+                    cancel_event=cancel_event)
+            except Exception as error:
+                return f'Error: LAN send failed: {error}'
+            return json.dumps(result, ensure_ascii=False)
+        if target_channel_id or wait_timeout_s:
+            return 'Error: target_channel_id and wait_timeout_s require a LAN peer target.'
         if source_message_id and trusted_bot_id:
             return 'Error: provide source_message_id or trusted_bot_id, not both; no message was sent.'
 
@@ -983,11 +1089,12 @@ class ChannelManager:
         elif not source_message_id:
             return (
                 'Error: missing source_message_id; no message was sent.\n'
-                'Cause: replies need the exact triggering message; proactive bot messages need '
-                'trusted_bot_id.'
+                'Cause: replies need the exact triggering message_id as source_message_id. '
+                'For a proactive LAN message, set peer to the paired robot name or ID; '
+                'for a proactive Feishu/Fanshi+ bot message, set trusted_bot_id.'
             )
         else:
-            ctx = self._reply_contexts_for_message(source_message_id, channel_id).get(channel_id)
+            ctx = self.reply_context(channel_id, source_message_id)
             if not ctx:
                 return (
                     'Error: unknown or expired source_message_id; no message was sent.\n'
@@ -1001,6 +1108,14 @@ class ChannelManager:
                 f'Cause: The channel adapter failed to start, was stopped, or the connection dropped.\n'
                 f'Solution: Go to Settings → Channels and click Restart for this channel.'
             )
+
+        if adapter.platform == 'lan':
+            lan_err = self.lan_reply_policy_error(
+                ctx, expect_reply=expect_reply, files=files,
+                mention_open_id=mention_open_id, trusted_bot_id=trusted_bot_id,
+            )
+            if lan_err:
+                return lan_err
 
         if mention_open_id:
             ch_cfg = get_channel_config(channel_id) or {}
@@ -1051,7 +1166,8 @@ class ChannelManager:
                 files=attachments,
                 mention_open_id=mention_open_id,
                 expect_reply=expect_reply,
-                reply_to_message_id=ctx.get('message_id', ''),
+                reply_to_message_id=ctx.get('lan_message_id', ctx.get('message_id', '')),
+                target_channel_id=ctx.get('lan_reply_channel_id', ''),
             ))
             parts = []
             if text:
@@ -1099,14 +1215,16 @@ class ChannelManager:
     async def send_reply(self, instance_id: str = '', text: str = '',
                          files: list | None = None, *, mention_open_id: str = '',
                          source_message_id: str = '', expect_reply: bool = False,
-                         trusted_bot_id: str = '') -> str:
+                         trusted_bot_id: str = '', peer: str = '',
+                         target_channel_id: str = '', wait_timeout_s: float = 0,
+                         cancel_event: asyncio.Event | None = None) -> str:
         """channel_reply 的统一出口：先按卡片实例配置解析目标 channel，再发送。
 
         画布上给输出卡片选的 channel 必须真正决定回复去向——之前两条 dispatch
         路径都用「最后一个有上下文的 channel」猜目标，卡片配置形同装饰。
         """
         channel_id, err = self.resolve_target_channel(
-            instance_id, allow_fallback=not trusted_bot_id,
+            instance_id, allow_fallback=not (trusted_bot_id or peer),
         )
         if err:
             return err
@@ -1118,6 +1236,8 @@ class ChannelManager:
             source_message_id=source_message_id,
             expect_reply=expect_reply,
             trusted_bot_id=trusted_bot_id,
+            peer=peer, target_channel_id=target_channel_id,
+            wait_timeout_s=wait_timeout_s, cancel_event=cancel_event,
         )
 
     # ── Status ───────────────────────────────────────────────────────────────

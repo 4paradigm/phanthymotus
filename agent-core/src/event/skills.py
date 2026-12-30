@@ -11,6 +11,8 @@ set_progress_report 系统工具。
 
 import sqlite3
 import typing
+from contextvars import ContextVar
+from functools import wraps
 
 import config
 
@@ -23,6 +25,12 @@ import config
 # 和 UI 的 active 一样是全局状态、不跟会话走：清空历史本来就不清它，重启也不该清。
 _RUNTIME_KEY = 'skills_runtime_activated'
 _runtime_activated: set[str] = set(config.main.get(_RUNTIME_KEY, []))
+_lan_activated: ContextVar[set[str] | None] = ContextVar('lan_activated_skills', default=None)
+
+
+def runtime_activated() -> set[str]:
+    scoped = _lan_activated.get()
+    return _runtime_activated if scoped is None else scoped
 
 
 def set_runtime_activated(slugs: set[str]) -> None:
@@ -31,6 +39,23 @@ def set_runtime_activated(slugs: set[str]) -> None:
     config.main[_RUNTIME_KEY] = sorted(slugs)
     _runtime_activated.clear()
     _runtime_activated.update(slugs)
+
+
+def isolate_lan_skills(method):
+    """LAN skill instructions last for one turn, including error/cancellation paths.
+
+    Intentionally starts with an empty scoped set (altering the L2 prompt
+    fingerprint across LAN/local turn boundaries) so global activated skills
+    never leak into an untrusted or differently scoped peer turn.
+    """
+    @wraps(method)
+    async def wrapped(self, trigger_event, *args, **kwargs):
+        token = _lan_activated.set(set() if trigger_event.get('_lan_peer_ids') else None)
+        try:
+            return await method(self, trigger_event, *args, **kwargs)
+        finally:
+            _lan_activated.reset(token)
+    return wrapped
 
 # 自动播报运行时覆盖（内存态，重启清空）。None = 跟随全局配置 event.llm.auto_narration。
 # 唯一写者是 set_auto_narration 工具 —— 技能不再预先声明要不要播报（原先的
@@ -70,7 +95,7 @@ def visible_skills() -> list[dict]:
 def get_active_skills() -> list[dict]:
     """获取 LLM 已加载的技能（可见 + runtime activated，含完整 instruction）。"""
     return [s for s in installed_skills()
-            if s.get('active', False) and s['slug'] in _runtime_activated]
+            if s.get('active', False) and s['slug'] in runtime_activated()]
 
 
 # ── DB 激活状态操作（供 API 调用） ──────────────────────────────────────────────
@@ -111,22 +136,30 @@ class Tools:
         skill = next((s for s in avail if s['slug'] == slug), None)
         if not skill:
             return f'技能 "{slug}" 不可用。可用技能: {", ".join(s["slug"] for s in avail)}'
-        try:
-            set_runtime_activated(_runtime_activated | {slug})
-        except (sqlite3.Error, OSError) as error:
-            return f'技能「{skill["name"]}」未激活：保存加载状态失败（{error}）。'
+        scoped = _lan_activated.get()
+        if scoped is not None:
+            scoped.add(slug)
+        else:
+            try:
+                set_runtime_activated(_runtime_activated | {slug})
+            except (sqlite3.Error, OSError) as error:
+                return f'技能「{skill["name"]}」未激活：保存加载状态失败（{error}）。'
         return f'已激活技能「{skill["name"]}」。完整指令已注入，请立即根据指令执行任务，不要 finish。'
 
     async def deactivate_skill(self,
         slug: typing.Annotated[str, '要停用的技能 slug'],
     ):
         """停用一个已激活的技能，从上下文中移除其指令以节省空间。当你不再需要某个技能时调用。"""
-        if slug not in _runtime_activated:
+        if slug not in runtime_activated():
             return f'技能 "{slug}" 未处于激活状态。'
-        try:
-            set_runtime_activated(_runtime_activated - {slug})
-        except (sqlite3.Error, OSError) as error:
-            return f'技能「{slug}」未停用：保存加载状态失败（{error}）。'
+        scoped = _lan_activated.get()
+        if scoped is not None:
+            scoped.discard(slug)
+        else:
+            try:
+                set_runtime_activated(_runtime_activated - {slug})
+            except (sqlite3.Error, OSError) as error:
+                return f'技能「{slug}」未停用：保存加载状态失败（{error}）。'
         return f'已停用技能「{slug}」，其指令已从上下文移除。'
 
     async def skill_file(self,
