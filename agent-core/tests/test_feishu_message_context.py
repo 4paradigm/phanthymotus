@@ -317,9 +317,12 @@ async def test_settings(bot, monkeypatch, switch):
     assert feishu_images.context_image_settings({}) == dict(read_context_images=True, context_message_limit=15)
     cfg = {'app_id': 'app', switch: False, 'context_message_limit': 3}
     entry = (await channel.add_channel(channel.AddChannelReq(id='fs', platform='feishu', config=cfg)))['channel']
+    assert entry['config'] == {}  # main 的 API 返回脱敏视图，原配置只从内部读取。
+    entry = channels.get_channel_config('fs')
     assert entry['config'] == dict(app_id='app', read_context_images=False, context_message_limit=3)
     for updates in ({'enabled': False}, {'context_message_limit': 7}, {'config': {'context_message_limit': 8}}):
-        await channel.update_channel('fs', channel.UpdateChannelReq(**updates))
+        result = await channel.update_channel('fs', channel.UpdateChannelReq(**updates))
+        assert result['channel']['config'] == {}
     status = channel.list_channels()['channels'][0]
     assert status['context_message_limit'] == 8 and not status['read_context_images']
     assert 'config' not in status and 'app_id' not in status

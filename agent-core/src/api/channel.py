@@ -18,6 +18,7 @@ import asyncio
 from typing import Annotated
 
 import fastapi
+from fastapi.responses import PlainTextResponse
 from pydantic import AliasChoices, BaseModel, Field
 
 from channel.adapters import feishu_images
@@ -36,6 +37,7 @@ _ImageLimit = Annotated[int, Field(ge=1, le=feishu_images.MAX_IMAGES, strict=Tru
 
 
 # ── Channel CRUD ─────────────────────────────────────────────────────────────
+
 
 @router.get('/list')
 def list_channels():
@@ -206,9 +208,12 @@ async def qq_group(channel_id: str, req: QQGroupSetting):
         raise fastapi.HTTPException(404, 'QQ channel not found')
     _qq_idle(channel_id)
     if entry['config'].get('group_enabled') != req.group_enabled:
-        await asyncio.to_thread(
-            update_channel_config, channel_id,
-            config={**entry['config'], 'group_enabled': req.group_enabled})
+        try:
+            await asyncio.to_thread(
+                update_channel_config, channel_id,
+                config={**entry['config'], 'group_enabled': req.group_enabled})
+        except ValueError as e:
+            raise fastapi.HTTPException(400, str(e)) from e
         await manager.restart_adapter(channel_id, retries=1)
     return {'group_enabled': req.group_enabled}
 
@@ -271,6 +276,21 @@ async def qr_session(platform: str, action: str, req: QRSessionRef, response: fa
         session.cancel()
     # QQ's snapshot reads the adapter and the Canvas wiring, so keep it off the loop.
     return await asyncio.to_thread(session.snapshot)
+
+
+# ── Webhook dispatch ─────────────────────────────────────────────────────────
+
+
+@router.api_route('/webhook/{platform}/{channel_id}/{callback_path:path}',
+                  methods=['GET', 'POST'], include_in_schema=False)
+async def channel_webhook(request: fastapi.Request, platform: str,
+                          channel_id: str, callback_path: str):
+    # This prefix is exempt from dashboard auth. Each adapter must authenticate
+    # its callback before reading the body or returning a verification challenge.
+    adapter = manager.get_adapter(channel_id)
+    if adapter is None or adapter.platform != platform or not adapter.is_running:
+        return PlainTextResponse('', status_code=404, headers={'Cache-Control': 'no-store'})
+    return await adapter.handle_callback(request, callback_path)
 
 
 # ── User Management ──────────────────────────────────────────────────────────

@@ -21,6 +21,7 @@ dependencies = [
     "qrcode>=7.4.2",
     "zeroconf>=0.136.0",
     "bleak>=0.21.0",
+    "cryptography>=43.0",
 ]
 
 # BLE *advertising* (peripheral mode) is deliberately NOT declared here.

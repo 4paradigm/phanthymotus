@@ -14,7 +14,7 @@
 # rebuild always means re-pinning.
 #
 # What each output is pinned in:
-#   ort, sherpa  perception/deploy/driveos/requirements.lock
+#   ort, sherpa  perception/deploy/driveos/requirements.cuda.lock
 #   whisper      perception/utils/install_whisper_turbo.py  DOS70_RUNTIME
 set -euo pipefail
 RECIPE=${1:?recipe: ort | sherpa | whisper}

@@ -27,6 +27,7 @@ from pathlib import Path
 
 import httpx
 
+from . import anthropic_wire as aw
 from . import tools as tk
 from .components import ComponentContext
 from .config import Config
@@ -502,7 +503,7 @@ def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int,
     )
 
 
-def _sanitize(messages: list[dict]) -> list[dict]:
+def _sanitize(messages: list[dict], keep: tuple[str, ...] = ()) -> list[dict]:
     """Prepare the transcript for sending: drop bookkeeping, fix truncation.
 
     Two jobs, both required on every request:
@@ -510,6 +511,8 @@ def _sanitize(messages: list[dict]) -> list[dict]:
     - **Strip `_`-prefixed keys.** The loop stashes bookkeeping on the assistant
       message (`_finish_reason`, `_empty_reason`) for the trace. Those are not
       part of the wire format and a strict gateway rejects unknown fields.
+      `keep` names bookkeeping the caller converts itself: the native Claude
+      path keeps `_blocks` (the signed thinking it must replay).
     - **Drop a trailing assistant message whose tool_calls were never answered.**
       The API rejects the whole request if any `tool_call_id` is unanswered, so
       any path that can truncate the transcript — timeout, exception
@@ -518,7 +521,8 @@ def _sanitize(messages: list[dict]) -> list[dict]:
     if not messages:
         return messages
     out = [
-        {k: v for k, v in m.items() if not k.startswith("_")} for m in messages
+        {k: v for k, v in m.items() if not k.startswith("_") or k in keep}
+        for m in messages
     ]
     while out and out[-1].get("role") == "assistant" and out[-1].get("tool_calls"):
         answered = {
@@ -531,6 +535,19 @@ def _sanitize(messages: list[dict]) -> list[dict]:
     return out
 
 
+def wire_for(config: Config) -> str:
+    """Which API a review talks: `LLM_WIRE`, or by model when it is "auto".
+
+    Claude goes native because only that path caches (anthropic_wire). The
+    fallback and second-opinion models are separate agents, so a GPT fallback
+    is decided on its own name and stays on chat-completions.
+    """
+    wire = (config.llm_wire or "auto").lower()
+    if wire in ("openai", "anthropic"):
+        return wire
+    return "anthropic" if "claude" in config.llm_model.lower() else "openai"
+
+
 class ReviewAgent:
     """One review: bounded rounds of tool use, ending in a written review."""
 
@@ -540,6 +557,10 @@ class ReviewAgent:
     # 12-24 one review took 11 of them in a row. A class default so agents built
     # without __init__ (the tests) start unrelaxed too.
     _relaxed = False
+    # "openai" (chat-completions) or "anthropic" (native Messages, for prompt
+    # caching — see anthropic_wire). A class default so agents built without
+    # __init__ (the tests) stay on the OpenAI path they were written for.
+    _wire = "openai"
 
     def __init__(
         self,
@@ -557,7 +578,10 @@ class ReviewAgent:
         self._facts = facts
         self._sb = tk.Sandbox(worktree, base_ref=facts.base_ref, views=views,
                               doc_hosts=config.doc_fetch_hosts or None)
-        self._endpoint = chat_completions_url(config.llm_base_url)
+        self._wire = wire_for(config)
+        self._endpoint = (aw.messages_url(config.llm_base_url)
+                          if self._wire == "anthropic"
+                          else chat_completions_url(config.llm_base_url))
         # Hard deadline bounds the whole review including the forced finish;
         # `_soft_deadline` is what the round loop stops at, so the reserve is
         # still there to write with. Retry backoff checks the hard one — a retry
@@ -777,6 +801,14 @@ class ReviewAgent:
 
     def _request_body(self, messages: list[dict], tool_choice,
                       relaxed: bool = False) -> dict:
+        if self._wire == "anthropic":
+            # `relaxed` drops effort here too: it is the one field a failover
+            # could turn into the `budget_tokens` Opus 5.5 rejects.
+            return aw.to_messages_body(
+                _sanitize(messages, keep=("_blocks",)), tk.SCHEMAS, tool_choice,
+                model=self._cfg.llm_model, max_tokens=self._cfg.llm_max_tokens,
+                effort="" if relaxed else self._cfg.llm_reasoning_effort,
+            )
         body = {
             "model": self._cfg.llm_model,
             "messages": _sanitize(messages),
@@ -827,6 +859,8 @@ class ReviewAgent:
             elapsed=round(time.monotonic() - started, 2),
             prompt_tokens=usage.get("prompt_tokens"),
             cached_tokens=prompt_details.get("cached_tokens"),
+            # Native Claude path only: tokens written to the cache this round.
+            cache_write_tokens=usage.get("cache_creation_tokens"),
             completion_tokens=usage.get("completion_tokens"),
             reasoning_tokens=completion_details.get("reasoning_tokens"),
             # The model sometimes narrates alongside its tool calls; that text is
@@ -917,15 +951,18 @@ class ReviewAgent:
         # its main upstream and retry on a stricter one, which answered 400 to
         # requests the first had accepted (the router operator's diagnosis,
         # 12-24). The stream is folded back into the usual response shape.
+        native = self._wire == "anthropic"
         body["stream"] = True
-        body["stream_options"] = {"include_usage": True}
-        async with client.stream(
-            "POST", self._endpoint,
-            headers={
+        if native:
+            hdrs = aw.headers(self._cfg.llm_api_key)
+        else:
+            body["stream_options"] = {"include_usage": True}
+            hdrs = {
                 "Authorization": f"Bearer {self._cfg.llm_api_key}",
                 "Content-Type": "application/json",
-            },
-            json=body,
+            }
+        async with client.stream(
+            "POST", self._endpoint, headers=hdrs, json=body,
         ) as resp:
             rid = request_id(resp)
             ctype = resp.headers.get("content-type", "")
@@ -937,11 +974,26 @@ class ReviewAgent:
                 # 1 column 1", hiding the cause.
                 await resp.aread()
                 data = describe_http_failure(resp, self._endpoint)
+                if native:
+                    data = aw.message_to_chat(data)
+            elif native:
+                data = aw.assemble_messages_stream(
+                    [line async for line in resp.aiter_lines()],
+                    self._endpoint, rid,
+                )
             else:
                 data = assemble_stream(
                     [line async for line in resp.aiter_lines()],
                     self._endpoint, rid,
                 )
+        # Natively a policy refusal is a stop_reason, not an error. Raised so
+        # it reads as one (is_refusal matches "content_filter") and the worker
+        # falls back to LLM_FALLBACK_MODEL as it does on the OpenAI path.
+        if native and (data.get("choices") or [{}])[0].get("finish_reason") == "content_filter":
+            message = f"content_filter: {self._cfg.llm_model} declined (stop_reason=refusal)"
+            if rid:
+                message += f" [x-oneapi-request-id: {rid}]"
+            raise RuntimeError(message)
         try:
             msg = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as e:
@@ -953,6 +1005,8 @@ class ReviewAgent:
         # The SDK-less path needs the same defensive fixups agent-core applies:
         # some models emit tool_calls: null, or entries missing `function`.
         out = {"role": "assistant", "content": msg.get("content") or ""}
+        if msg.get("_blocks"):
+            out["_blocks"] = msg["_blocks"]
         # Bookkeeping like `_finish_reason`, so it is stripped before sending. It
         # is traced on every round, not only on failures: a slow round that
         # still succeeded (the ~128 s failover) is worth a report too.

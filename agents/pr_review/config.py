@@ -59,6 +59,11 @@ class Config:
     # Sent as `reasoning_effort` ("low" | "medium" | "high") when set; empty
     # leaves the gateway's default, which for Claude is its maximum thinking.
     llm_reasoning_effort: str = ""
+    # "auto" (default): Claude models use the native Messages API, everything
+    # else chat-completions. The router drops `cache_control` when it translates
+    # chat-completions to Claude, so only the native path gets prompt caching
+    # (agents/pr_review/anthropic_wire.py). "openai" / "anthropic" force one.
+    llm_wire: str = "auto"
     # Whether a bare `/request_bot_review` also runs the tests and the LLM
     # review. Off: it builds, and `review` asks for the rest — most triggers are
     # authors iterating on a build, and a 10-minute review on each of them is
@@ -260,6 +265,7 @@ def load_config() -> Config:
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
         llm_max_tokens=_env_int("LLM_MAX_TOKENS", 32000),
         llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "").strip(),
+        llm_wire=os.environ.get("LLM_WIRE", "auto").strip(),
         review_by_default=_env_bool("REVIEW_BY_DEFAULT", False),
         doc_fetch_hosts=tuple(
             h.strip().lower() for h in os.environ.get("DOC_FETCH_HOSTS", "").split(",")

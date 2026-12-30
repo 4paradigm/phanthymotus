@@ -21,6 +21,9 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Awaitable
 
+from starlette.requests import Request
+from starlette.responses import Response
+
 
 # 附件类别 → 各平台据此选择上传/发送接口
 KIND_IMAGE = 'image'
@@ -109,6 +112,10 @@ class PartialSendError(RuntimeError):
         super().__init__('\n'.join(parts))
 
 
+class ChannelConfigError(ValueError):
+    """Invalid local configuration; retrying startup cannot repair it."""
+
+
 class ChannelAdapter(ABC):
     """消息平台适配器基类。"""
 
@@ -124,6 +131,27 @@ class ChannelAdapter(ABC):
     # 飞书是；局域网 peer 不是 —— 它的信任来自 `peers` 表里配对时钉住的公钥，
     # 所以 lan channel 不该出现 trusted_bots 字段。
     USES_TRUSTED_BOTS: bool = False
+
+    # Only explicitly labelled public fields appear under /list detail.
+    DISPLAY_NAME: str = ''
+    STATUS_CONFIG_FIELDS: dict[str, str] = {}
+
+    @classmethod
+    def normalize_config(cls, channel_id: str, config: dict) -> dict:
+        """Validate and normalize the configuration before saving it."""
+        return config
+
+    @classmethod
+    def public_config(cls, config: dict) -> dict:
+        """Return the configuration exposed by the add and update endpoints."""
+        # Opt in to individual public fields rather than exposing bot credentials.
+        return {}
+
+    def attachment_error(self, attachment: Attachment) -> str:
+        """Return a pre-send validation error, or an empty string if supported."""
+        if attachment.kind not in self.SUPPORTED_FILE_KINDS:
+            return f'{self.platform} adapter cannot send {attachment.kind}'
+        return ''
 
     def __init__(self, channel_id: str, platform: str, config: dict,
                  on_message: OnMessageCallback):
@@ -153,6 +181,14 @@ class ChannelAdapter(ABC):
     @property
     def is_running(self) -> bool:
         return self._running
+
+    async def handle_callback(self, request: Request, path: str) -> Response:
+        """Handle a webhook's opaque path and request, including authentication.
+
+        Adapters own their callback credentials, protocol and response codes.
+        Platforms without HTTP callbacks reject the route by default.
+        """
+        return Response(status_code=404, headers={'Cache-Control': 'no-store'})
 
     @abstractmethod
     async def start(self) -> None:

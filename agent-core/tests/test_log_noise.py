@@ -65,6 +65,20 @@ class TestAccessFilter(unittest.TestCase):
 
     # ── what it must never remove ────────────────────────────────────────────
 
+    def test_webhook_is_kept_without_its_credentials(self):
+        key = 'x' * 48
+        for platform, status in (('fanshi', 200), ('other', 404)):
+            with self.subTest(platform=platform, status=status):
+                path = f'/api/channel/webhook/{platform}/qa/robot/{key}'
+                record = logging.LogRecord(
+                    'uvicorn.access', logging.INFO, __file__, 0, '%s - "%s %s %s" %d',
+                    ('127.0.0.1:1', 'POST', path, 'HTTP/1.1', status), None,
+                )
+                self.assertTrue(self.filt.filter(record))
+                self.assertNotIn(key, record.getMessage())
+                self.assertEqual(record.getMessage(),
+                                  f'127.0.0.1:1 - "POST /api/channel/webhook/{platform}/qa/[redacted] HTTP/1.1" {status}')
+
     def test_a_failing_poll_is_always_kept(self):
         """最重要的一条：把失败也滤掉，等于把故障变成沉默。"""
         for code in ('400 Bad Request', '401 Unauthorized', '403 Forbidden',

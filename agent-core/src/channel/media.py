@@ -24,6 +24,7 @@ _DEPLOY_DATA_MOUNT = '/work/resource'
 
 # 平台上限（字节）。飞书：图片 10MB、文件 30MB。
 LIMITS: dict[str, dict[str, int]] = {
+    'fanshi':   {KIND_IMAGE: 749_997, '_default': 20 * 1024 * 1024},  # Base64 < 1,000,000 bytes
     'feishu':   {KIND_IMAGE: 10 * 1024 * 1024, '_default': 30 * 1024 * 1024},
     'telegram': {KIND_IMAGE: 10 * 1024 * 1024, '_default': 50 * 1024 * 1024},
     'slack':    {'_default': 1024 * 1024 * 1024},
@@ -112,9 +113,10 @@ def resolve_outbound(files: list, platform: str) -> tuple[list[Attachment], list
         kind = infer_kind(str(p), mime)
         cap = limit_for(platform, kind)
         if size > cap:
+            limit = f'{cap} bytes' if cap < 1_000_000 else f'{cap / 1e6:.0f}MB'
             errors.append(
                 f'{p}: {size / 1e6:.1f}MB exceeds the {platform} limit for {kind} '
-                f'({cap / 1e6:.0f}MB). Compress or downscale it first.'
+                f'({limit}). Compress or downscale it first.'
             )
             continue
 

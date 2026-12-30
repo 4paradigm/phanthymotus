@@ -11,10 +11,11 @@ pre/post-processing; everything below is the common part:
     CUDA stream / buffers      → CudaRuntime
     deserialize / execute      → TensorRTEngine
 
-Works with TensorRT 8.5 (JetPack 5.1.1) and TensorRT 10 (JetPack 6.x): both
-expose the tensor-name based API (num_io_tensors, set_tensor_address,
-execute_async_v3) that this module relies on. `tensorrt` itself is imported
-lazily so importing this module on a non-Jetson host is harmless.
+Works with TensorRT 8.5 (JetPack 5.1.1) and TensorRT 10 (JetPack 6.x / 7.x,
+DRIVE OS 7): both expose the tensor-name based API (num_io_tensors,
+set_tensor_address, execute_async_v3) that this module relies on. `tensorrt`
+itself is imported lazily so importing this module on a non-Jetson host is
+harmless.
 """
 
 from __future__ import annotations
@@ -24,8 +25,11 @@ import ctypes.util
 import json
 import logging
 import math
+import os
+import queue
 import re
 import threading
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +44,9 @@ __all__ = [
     "normalize_family",
     "trt_dtype_to_numpy",
     "read_engine_file",
+    "load_cuda_runtime",
+    "shared_trt_logger",
+    "trt_init_lock",
     "CudaRuntime",
     "TensorRTEngine",
 ]
@@ -62,6 +69,7 @@ _TRT_FAMILIES = {8: "jp511", 10: "jp61"}
 _FAMILY_ALIASES = {
     "511": "jp511", "jp511": "jp511", "jp5": "jp511",
     "61": "jp61", "jp61": "jp61", "jp6": "jp61",
+    "71": "jp71", "jp71": "jp71", "jp7.1": "jp71", "jetson-jp7.1": "jp71",
     "dos70": "dos70", "driveos7": "dos70", "driveos-7": "dos70",
 }
 
@@ -73,6 +81,20 @@ _FAMILY_ALIASES = {
 # runtime — like the TensorRT version — not an image ENV or build argument.
 _DRIVEOS_FAMILY = "dos70"
 _DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
+
+# NVIDIA JetPack 7.x (L4T R38.x/R39.x, Jetson Thor, Ubuntu 24.04) also runs
+# TensorRT 10, so the major alone would hand it Orin (jp61 / TRT 10.4) plans,
+# which do not load on Thor (sm_110). The 6.8.x-tegra kernel says "JetPack 7";
+# which bundle then follows from the TensorRT *in this image*, not from the
+# host: the jp71 image carries its own CUDA 13.0 + TensorRT 10.13 (the nvidia
+# runtime injects only libcuda), a plan only loads on the TensorRT that built
+# it, and a newer driver runs older CUDA. So a jp7.1 image is just as valid on
+# a JetPack 7.2 host (R39, driver 595, measured on `thor`) — which is exactly
+# what resource-center serves one (lib/arch.ts keepBestMinorLine) — and keying
+# on the host driver would refuse an image that works. A TensorRT with no
+# bundle (a future jp7.2 image's 10.16) is refused by name instead.
+_JP7_FAMILIES = {"10.13": "jp71"}
+_JP7_KERNEL_RE = re.compile(r"\b6\.8\.\d+\S*-tegra\b")
 
 
 def _kernel_string() -> str:
@@ -88,6 +110,11 @@ def on_driveos() -> bool:
     return bool(_DRIVEOS_KERNEL_RE.search(_kernel_string()))
 
 
+def on_jp7() -> bool:
+    """True on an NVIDIA JetPack 7 host (6.8.x-tegra kernel, L4T R38.x/R39.x)."""
+    return bool(_JP7_KERNEL_RE.search(_kernel_string()))
+
+
 def tensorrt_version() -> str:
     """Return the importable TensorRT version string (raises TensorRTError)."""
     try:
@@ -97,8 +124,21 @@ def tensorrt_version() -> str:
     return str(getattr(tensorrt, "__version__", ""))
 
 
+def _jp7_family(version_text: str) -> str:
+    """The JetPack 7 bundle family for this image's TensorRT, or raise."""
+    minor = ".".join(version_text.split(".")[:2])
+    family = _JP7_FAMILIES.get(minor)
+    if family is None:
+        known = ", ".join(f"TensorRT {v} → {f}" for v, f in _JP7_FAMILIES.items())
+        raise TensorRTError(
+            f"no JetPack 7 engine bundle for TensorRT {version_text} ({known}); "
+            f"build one with perception/tools/build_engine.py in this image"
+        )
+    return family
+
+
 def tensorrt_family(version: str | None = None) -> str:
-    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"dos70").
+    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"jp71"/"dos70").
 
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
@@ -109,6 +149,10 @@ def tensorrt_family(version: str | None = None) -> str:
     not guaranteed portable across TensorRT majors, so the warning is the only
     thing standing between a silent mismatch and a confusing runtime failure —
     when it appears, build engines for that major.
+
+    JetPack 7 (6.8.x-tegra) is the exception: its image ships its own TensorRT,
+    so the family is looked up by that TensorRT's minor (`_JP7_FAMILIES`) and
+    one with no bundle is refused by name.
     """
     text = tensorrt_version() if version is None else str(version)
     try:
@@ -117,7 +161,12 @@ def tensorrt_family(version: str | None = None) -> str:
         raise TensorRTError(f"Unsupported TensorRT version: {text or 'unknown'}") from error
     newest_major = max(_TRT_FAMILIES)
     if major > newest_major:
-        newest = _TRT_FAMILIES[newest_major]
+        if on_driveos():
+            newest = _DRIVEOS_FAMILY
+        elif on_jp7():
+            return _jp7_family(text)
+        else:
+            newest = _TRT_FAMILIES[newest_major]
         log.warning(
             "[tensorrt] TensorRT %s is newer than any engine family we ship; "
             "using '%s' engines, which were built for TensorRT %d. Plans are not "
@@ -128,8 +177,11 @@ def tensorrt_family(version: str | None = None) -> str:
     family = _TRT_FAMILIES.get(major)
     if family is None:
         raise TensorRTError(f"Unsupported TensorRT version: {text}")
-    if major == 10 and on_driveos():
-        return _DRIVEOS_FAMILY
+    if major == 10:
+        if on_driveos():
+            return _DRIVEOS_FAMILY
+        if on_jp7():
+            return _jp7_family(text)
     return family
 
 
@@ -192,10 +244,87 @@ _TRT_SUPPRESSED = (
     "is not in profile",
 )
 
+# TensorRT 10.x registers one global logger behind an internal C++ mutex, and
+# its pybind11 bindings (`Runtime`, `deserialize_cuda_engine`) hold the Python
+# GIL while acquiring that mutex. If a Python `ILogger.log()` callback calls
+# `logging` directly (which releases the GIL during `write()`), concurrent
+# engine loads across vision plugins trigger an AB-BA deadlock (thread A holds
+# TRT's mutex waiting for the GIL; thread B holds the GIL waiting for TRT's
+# mutex). Enqueuing messages onto a C-backed SimpleQueue (qsize/put_nowait
+# never acquire a Python lock, never release the GIL, never perform I/O) and
+# draining on a dedicated thread avoids the deadlock; sharing one logger per
+# `tensorrt` module also satisfies TensorRT 10's single-logger invariant.
+#
+# Verified on Jetson Thor (JetPack 7.1, TensorRT 10.13.3): 5-thread concurrent
+# load + inference across vop, depth, pose, ocr, and sensevoice-gpu completed
+# in 2,298 ms with zero deadlocks (reproducing the hang reliably without this
+# lock + async logger).
+_TRT_INIT_LOCK = threading.Lock()
+# WeakKeyDictionary avoids leaking per-test fake `tensorrt` modules; the real
+# `sys.modules["tensorrt"]` module is never collected and each engine also keeps
+# a strong reference to `self._logger`.
+_TRT_LOGGERS_BY_MODULE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Soft cap + best-effort drop counter (kept lock-free so ILogger.log() never
+# blocks or releases the GIL; minor overshoot/under-count only affects the
+# warning count).
+_TRT_LOG_MAX_QUEUED = 4096
+_TRT_LOG_QUEUE: queue.SimpleQueue[tuple[int, str]] = queue.SimpleQueue()
+_TRT_LOG_DROPPED = 0
+_TRT_LOG_DRAIN_PID: int | None = None
+
+
+def _reset_trt_state_after_fork() -> None:
+    """Reinitialize module-global TensorRT lock/queue state in a fork()ed child.
+
+    If another thread held `_TRT_INIT_LOCK` during `fork()` (e.g. ASR forking
+    its VAD worker while a vision plugin deserializes an engine), the child
+    would inherit a permanently locked mutex and dead drain thread.
+    """
+    global _TRT_INIT_LOCK, _TRT_LOG_QUEUE, _TRT_LOG_DROPPED, _TRT_LOG_DRAIN_PID
+    _TRT_INIT_LOCK = threading.Lock()
+    _TRT_LOG_QUEUE = queue.SimpleQueue()
+    _TRT_LOG_DROPPED = 0
+    _TRT_LOG_DRAIN_PID = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_trt_state_after_fork)
+
+
+def _ensure_trt_log_drain() -> None:
+    global _TRT_LOG_DRAIN_PID
+    pid = os.getpid()
+    if _TRT_LOG_DRAIN_PID == pid:
+        return
+
+    def _drain() -> None:
+        global _TRT_LOG_DROPPED
+        while True:
+            level, text = _TRT_LOG_QUEUE.get()
+            dropped = _TRT_LOG_DROPPED
+            if dropped:
+                _TRT_LOG_DROPPED -= dropped
+                try:
+                    log.warning(
+                        "[TRT] dropped ~%d log message(s) (queue full at %d)",
+                        dropped,
+                        _TRT_LOG_MAX_QUEUED,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                log.log(level, "[TRT] %s", text)
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_drain, name="trt-log-drain", daemon=True).start()
+    _TRT_LOG_DRAIN_PID = pid
+
 
 def _make_logger(trt):
     """A TensorRT logger that drops known per-inference noise and routes the rest
-    into this module's logger, so it carries a timestamp like everything else."""
+    through a non-blocking queue into this module's logger, so it carries a
+    timestamp like everything else without ever releasing the GIL inside TRT."""
     severities = {}
     try:
         base = trt.ILogger
@@ -207,11 +336,15 @@ def _make_logger(trt):
             base.__init__(self)
 
         def log(self, severity, msg):
+            global _TRT_LOG_DROPPED
             text = str(msg)
             if any(noise in text for noise in _TRT_SUPPRESSED):
                 return
+            if _TRT_LOG_QUEUE.qsize() >= _TRT_LOG_MAX_QUEUED:
+                _TRT_LOG_DROPPED += 1
+                return
             level = severities.get(severity, logging.INFO)
-            log.log(level, "[TRT] %s", text)
+            _TRT_LOG_QUEUE.put_nowait((level, text))
 
     severities.update({
         trt.Logger.INTERNAL_ERROR: logging.ERROR,
@@ -221,6 +354,41 @@ def _make_logger(trt):
         trt.Logger.VERBOSE: logging.DEBUG,
     })
     return _FilteredLogger()
+
+
+def trt_init_lock() -> threading.Lock:
+    """Return the live process-wide lock serializing TensorRT runtime/engine init.
+
+    Always fetch through this accessor rather than caching `_TRT_INIT_LOCK` at
+    import time, so callers see the fresh lock installed after `fork()`.
+    Never call `shared_trt_logger()` while holding this lock (non-reentrant).
+    """
+    return _TRT_INIT_LOCK
+
+
+def shared_trt_logger(trt):
+    """Return one process-wide TensorRT logger for `trt` (thread-safe).
+
+    Shared across all TensorRT call sites (`TensorRTEngine`, `KokoroTRT`,
+    `TensorRTCudaSession`) to uphold TensorRT 10's single-logger invariant.
+    """
+    with trt_init_lock():
+        # Always verify the drain thread belongs to the current PID even when
+        # returning a cached logger (a fork()ed child inherits the cache dict
+        # without the parent's background drain thread).
+        _ensure_trt_log_drain()
+        try:
+            cached = _TRT_LOGGERS_BY_MODULE.get(trt)
+        except TypeError:
+            cached = None
+        if cached is not None:
+            return cached
+        logger = _make_logger(trt)
+        try:
+            _TRT_LOGGERS_BY_MODULE[trt] = logger
+        except TypeError:
+            pass
+        return logger
 
 
 def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
@@ -249,6 +417,36 @@ def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
 
 # ── CUDA runtime ─────────────────────────────────────────────────────────────
 
+_CUDART_CANDIDATES = (
+    "libcudart.so",
+    "libcudart.so.13",
+    "libcudart.so.12",
+    "libcudart.so.11.0",
+)
+
+
+def load_cuda_runtime():
+    """Load libcudart via direct dlopen() before falling back to find_library().
+
+    On Linux `ctypes.util.find_library()` forks `/sbin/ldconfig -p` over a pipe,
+    which races with concurrent multiprocessing forks (e.g. ASR's VAD worker)
+    and can hang engine startup forever waiting for EOF on an inherited fd.
+    """
+    last_error: OSError | None = None
+    for candidate in _CUDART_CANDIDATES:
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError as error:
+            last_error = error
+    library = ctypes.util.find_library("cudart")
+    if library:
+        try:
+            return ctypes.CDLL(library)
+        except OSError as error:
+            last_error = error
+    raise TensorRTError("CUDA Runtime library could not be loaded") from last_error
+
+
 class CudaRuntime:
     """Minimal checked wrapper around the CUDA Runtime C API (one stream)."""
 
@@ -258,11 +456,7 @@ class CudaRuntime:
 
     def __init__(self, device_id: int = 0):
         self._device_id = int(device_id)
-        library = ctypes.util.find_library("cudart") or "libcudart.so"
-        try:
-            self._lib = ctypes.CDLL(library)
-        except OSError as error:
-            raise TensorRTError("CUDA Runtime library could not be loaded") from error
+        self._lib = load_cuda_runtime()
         self._bind()
         self._stream = ctypes.c_void_p()
         self._set_device()
@@ -404,32 +598,33 @@ class TensorRTEngine:
         self.metadata, serialized = read_engine_file(self.path)
         try:
             self._cuda = CudaRuntime(device_id)
-            # Kept on the instance, not passed inline: TensorRT holds a bare
-            # pointer to the logger, so letting a Python-side one be collected
-            # segfaults the process at a random later inference.
-            self._logger = _make_logger(trt)
-            self._runtime = trt.Runtime(self._logger)
-            self._engine = self._runtime.deserialize_cuda_engine(serialized)
-            del serialized
-            if self._engine is None:
-                # Overwhelmingly this is a version mismatch: an engine plan is
-                # tied to the exact TensorRT that built it, and the reason it
-                # does not match is almost never visible from here — the
-                # detail sits in TensorRT's own log line, which lands in the
-                # container log well above this traceback and is easy to miss.
-                # Say the runtime version so the two numbers can be compared
-                # without going looking.
-                raise TensorRTError(
-                    f"failed to deserialize TensorRT engine: {self.path}. "
-                    f"This runtime is TensorRT {tensorrt_version()}; an engine "
-                    f"plan only loads on the version that built it, so a "
-                    f"bundle built elsewhere must be rebuilt against this one "
-                    f"(see the preceding [TRT] [E] line for the version it "
-                    f"expects)."
-                )
-            self._context = self._engine.create_execution_context()
-            if self._context is None:
-                raise TensorRTError(f"failed to create TensorRT context: {self.path}")
+            # Reuse one process-wide logger and serialize runtime creation /
+            # deserialization so concurrent plugin starts cannot race on
+            # TensorRT 10's internal global logger mutex.
+            self._logger = shared_trt_logger(trt)
+            with trt_init_lock():
+                self._runtime = trt.Runtime(self._logger)
+                self._engine = self._runtime.deserialize_cuda_engine(serialized)
+                del serialized
+                if self._engine is None:
+                    # Overwhelmingly this is a version mismatch: an engine plan is
+                    # tied to the exact TensorRT that built it, and the reason it
+                    # does not match is almost never visible from here — the
+                    # detail sits in TensorRT's own log line, which lands in the
+                    # container log well above this traceback and is easy to miss.
+                    # Say the runtime version so the two numbers can be compared
+                    # without going looking.
+                    raise TensorRTError(
+                        f"failed to deserialize TensorRT engine: {self.path}. "
+                        f"This runtime is TensorRT {tensorrt_version()}; an engine "
+                        f"plan only loads on the version that built it, so a "
+                        f"bundle built elsewhere must be rebuilt against this one "
+                        f"(see the preceding [TRT] [E] line for the version it "
+                        f"expects)."
+                    )
+                self._context = self._engine.create_execution_context()
+                if self._context is None:
+                    raise TensorRTError(f"failed to create TensorRT context: {self.path}")
 
             names = [
                 self._engine.get_tensor_name(index)

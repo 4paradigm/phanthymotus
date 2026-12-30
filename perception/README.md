@@ -9,6 +9,11 @@ Connects to Agent Core via MCP tool calls and exchanges
 audio, images and results over ROS2 DDS topics. On Jetson the vision models and
 the local TTS engines run on TensorRT.
 
+**Platform lines:**
+- **JetPack 5.11 / 6.1 (Orin, ROS 2 Humble):** `perception/Dockerfile.jetson` (`./deploy/build_perception.sh --jp-version 5.11|6.1`)
+- **JetPack 7.1 (Thor, L4T R38.x, ROS 2 Jazzy, CUDA 13.0):** `perception/Dockerfile.jazzy` (`LINE=jp71`) (`./deploy/build_perception.sh --jp-version 7.1`) — see [deploy/jp71/README.md](deploy/jp71/README.md)
+- **DRIVE OS 7.0 (Thor, ROS 2 Jazzy, CUDA 12.8):** `perception/Dockerfile.jazzy` (`LINE=driveos`) (`./deploy/build_perception.sh --driveos-version 7.0`) — see [deploy/driveos/README.md](deploy/driveos/README.md)
+
 ## Audio Requirements for ASR
 
 The ASR plugin (VAD + speech recognition) has strict requirements on the audio stream it receives. Any mic driver that does not meet these requirements will produce no output.

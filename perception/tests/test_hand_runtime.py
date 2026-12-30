@@ -462,7 +462,7 @@ def test_the_merged_bone_table_has_no_out_of_range_index():
 def test_every_platform_line_is_published_and_pinned():
     from utils.model_downloader import HAND_MODEL_BUNDLES
 
-    assert set(HAND_MODEL_BUNDLES) == {"jp61", "jp511", "dos70"}
+    assert set(HAND_MODEL_BUNDLES) == {"jp61", "jp511", "dos70", "jp71"}
     for family, entry in HAND_MODEL_BUNDLES.items():
         assert entry["files"], family
         for name, meta in entry["files"].items():

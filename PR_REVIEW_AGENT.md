@@ -500,9 +500,26 @@ behaviour). Most triggers are authors iterating on a build, and a multi-minute
 review on each of them is what kept the queue 30 deep. A build-only job never
 counts as "already reviewed" when a review is asked for later.
 
-**Thinking budget.** `LLM_REASONING_EFFORT` is sent as `reasoning_effort` —
-the only thinking control the router honours. Unset, Claude runs at its
-maximum and spends its whole output budget thinking each round.
+**Thinking budget.** `LLM_REASONING_EFFORT` is sent as `reasoning_effort` on
+chat-completions and as `output_config.effort` on the native Claude path below.
+Unset, Claude runs at its maximum and spends its whole output budget thinking
+each round.
+
+**Claude goes over the native Messages API, because only that path caches.**
+The router translates chat-completions into a Claude request and drops
+`cache_control` on the way — top level, on a content part or on the message, the
+probe on 12-29 got zero cache writes and zero reads in all three. The router
+operator measured the cost on our key: 23% cache hits, 75.6% of ~6,700 calls a
+day billed at full input price. Its native `/v1/messages` honours top-level
+`cache_control`, so with `LLM_WIRE=auto` (the default) a Claude model is sent
+there, with automatic caching on; anything else (the GPT fallback) stays on
+chat-completions. Measured live on 12-29 with this code: round 1 writes the
+29k-token prefix, rounds 2–4 read 29,142 / 30,344 / 31,515 tokens back and write
+only the ~1.2k the round added. `anthropic_wire.py` converts at the edge, so the
+loop still holds an OpenAI-shaped transcript; it replays each turn's signed
+thinking blocks (`_blocks`), and the forced `finish_review` offers that one tool
+with `auto`, since a pinned `tool_choice` is refused while thinking is on.
+`LLM_WIRE=openai` forces the old path back.
 
 **Driver PRs are tested too** (`TEST_COMPONENTS` includes `drivers`). For each
 driver the job built, its image runs `<driver>/tests/` plus the root `tests/`
@@ -701,8 +718,10 @@ then `grep 'port: 15793' in driver.yaml` — visibly verifying the port against 
 other `driver.yaml` files rather than the wrong table in `README.md`.
 
 The per-round token line doubles as the only way to confirm prefix caching works:
-`cached_tokens` climbs 0 → 3,200 → 14,464 → 22,144 → 27,264 across a five-round
-review, which is the stable-system-prompt design paying off.
+`cached_tokens` (read) should be close to the previous round's `prompt_tokens`
+from round 2 on, with `cache_write_tokens` only the round's new tail. Zero reads
+on a Claude review mean the request went over chat-completions again (see
+`LLM_WIRE` above).
 
 Events are appended to `logs/<job_id>/review.jsonl` as they happen and tailed by
 the same cursor mechanism as a build log, so a review in progress can be watched
