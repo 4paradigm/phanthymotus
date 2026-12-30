@@ -654,7 +654,12 @@ class TrajectoryPlanner:
                             parent_part=parent_p,
                             shortfall_m=round(float(ik_res.max_pos_err_m), 4),
                             suggested_parent_adjustment=suggested_parent,
-                            hint=f"Adjust upstream part '{parent_p}' first (move/movej to suggested_parent_adjustment), or execute ['{parent_p}', '{part}'] in parallel.",
+                            hint=(
+                                f"Adjust upstream part '{parent_p}' first (move/movej to suggested_parent_adjustment), "
+                                f"or execute ['{parent_p}', '{part}'] in parallel. "
+                                f"If the user asked to keep '{parent_p}' stationary, do NOT move '{parent_p}' — "
+                                f"shorten the step or raise/adjust target height to stay within '{part}' reach_m."
+                            ),
                         )
             fk_best = self.tree.forward_kinematics(ik_res.q_next, q_obs)
             p_best = self.tree.part_pose(first_p, fk_best)[0] if self.tree.parts[first_p].tip_link in fk_best else p0
