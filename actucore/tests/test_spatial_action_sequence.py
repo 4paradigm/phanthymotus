@@ -1805,6 +1805,24 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
         "steps": [{"parallel": [{"type": "movej", "part": "right_arm"}]}],
     })
     assert bad_par_mj["ok"] is False and bad_par_mj["error_code"] == "missing_field" and "template" in bad_par_mj
+    # control/eef auto-dispatches part task_kind when mode is omitted and accepts dict target for joint tasks
+    ok_align, err_align = p_clean._engine.ingest_eef_message(
+        {
+            "obs_stamp_ms": int(time.time() * 1000),
+            "frame": "base",
+            "tasks": {
+                "head": {"position": [1.0, 0.2, 1.4]},
+                "right_gripper": {"value": 0.6},
+                "right_arm": {"mode": "joint", "target": {"r_j1": 0.1}},
+            },
+        },
+        p_clean._q_meas,
+    )
+    assert ok_align is True, err_align
+    by_part = {t.part: t for t in p_clean._engine._stream_tasks}
+    assert by_part["head"].mode == "look_at"
+    assert by_part["right_gripper"].mode == "aperture" and by_part["right_gripper"].aperture_value == pytest.approx(0.6)
+    assert by_part["right_arm"].mode == "joint" and by_part["right_arm"].joint_values[0] == pytest.approx(0.1)
     loop_pp = p_clean.dispatch("action_sequence", {
         "action": "execute",
         "steps": [{"type": "loop", "repeat": -1, "steps": [{"type": "movej", "part": "right_arm", "target": {"r_j1": 0.05}}]}],

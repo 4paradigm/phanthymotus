@@ -270,9 +270,12 @@ class MotionEngine:
                 return False, f"unknown part {pname!r} in control/eef"
             if not isinstance(spec, dict):
                 return False, f"task for {pname!r} must be an object"
-            mode_raw = str(spec.get("mode") or msg.get("mode") or "pose").strip().lower()
-            if mode_raw == "eef_pose":
-                mode_raw = "pose"
+            pspec = self.tree.parts[pname]
+            mode_raw = str(spec.get("mode") or msg.get("mode") or pspec.task_kind).strip().lower()
+            if mode_raw in ("eef_pose", "move"):
+                mode_raw = pspec.task_kind
+            elif mode_raw == "movej":
+                mode_raw = "joint"
             elif mode_raw == "eef_velocity":
                 mode_raw = "velocity"
             elif mode_raw == "eef_delta":
@@ -326,10 +329,10 @@ class MotionEngine:
                     parsed.append(TaskTarget(part=pname, mode="velocity", linear_vel=lin_b, angular_vel=ang_b))
 
                 elif mode_raw == "look_at":
-                    t_m = spec.get("target_m") if spec.get("target_m") is not None else spec.get("position")
+                    t_m = spec.get("position") if spec.get("position") is not None else spec.get("target_m")
                     if t_m is None:
-                        return False, f"look_at task for {pname!r} requires target_m"
-                    _vec3(t_m, "target_m")
+                        return False, f"look_at task for {pname!r} requires position (or target_m)"
+                    _vec3(t_m, "position")
                     p0, R0 = self.tree.part_pose(pname, fk)
                     p_des, _, _ = self.frames.transform_pose_to_base(frame, t_m, None, current_pos=p0, current_R=R0)
                     parsed.append(TaskTarget(part=pname, mode="look_at", position=p_des))
@@ -343,23 +346,44 @@ class MotionEngine:
                     parsed.append(TaskTarget(part=pname, mode="aperture", aperture_value=av))
 
                 elif mode_raw == "joint":
-                    vals = spec.get("values") if spec.get("values") is not None else spec.get("target")
-                    if not isinstance(vals, (list, tuple)) or not vals:
-                        return False, f"joint task for {pname!r} requires non-empty values list"
+                    vals = spec.get("target") if spec.get("target") is not None else spec.get("values")
                     arr_list: list[float] = []
                     mask_list: list[bool] = []
-                    for v in vals:
-                        if v is None:
-                            arr_list.append(0.0)
-                            mask_list.append(False)
-                        else:
-                            if isinstance(v, bool):
-                                return False, f"joint value for {pname!r} must be number, not bool"
-                            fv = float(v)
-                            if not np.isfinite(fv):
-                                return False, f"joint value for {pname!r} must be finite"
-                            arr_list.append(fv)
-                            mask_list.append(True)
+                    if isinstance(vals, dict):
+                        if not vals:
+                            return False, f"joint task for {pname!r} requires non-empty target dict or values list"
+                        part_jnames = list(pspec.joint_names)
+                        unknown_j = [k for k in vals if k not in part_jnames]
+                        if unknown_j:
+                            return False, f"unknown joint(s) {unknown_j} for part {pname!r}"
+                        for jn in part_jnames:
+                            v = vals.get(jn)
+                            if v is None:
+                                arr_list.append(0.0)
+                                mask_list.append(False)
+                            else:
+                                if isinstance(v, bool):
+                                    return False, f"joint value for {jn!r} must be number, not bool"
+                                fv = float(v)
+                                if not np.isfinite(fv):
+                                    return False, f"joint value for {jn!r} must be finite"
+                                arr_list.append(fv)
+                                mask_list.append(True)
+                    elif isinstance(vals, (list, tuple)) and vals:
+                        for v in vals:
+                            if v is None:
+                                arr_list.append(0.0)
+                                mask_list.append(False)
+                            else:
+                                if isinstance(v, bool):
+                                    return False, f"joint value for {pname!r} must be number, not bool"
+                                fv = float(v)
+                                if not np.isfinite(fv):
+                                    return False, f"joint value for {pname!r} must be finite"
+                                arr_list.append(fv)
+                                mask_list.append(True)
+                    else:
+                        return False, f"joint task for {pname!r} requires non-empty target dict or values list"
                     parsed.append(TaskTarget(part=pname, mode="joint", joint_values=np.asarray(arr_list, dtype=float), joint_mask=np.asarray(mask_list, dtype=bool)))
                 else:
                     return False, f"unsupported control/eef task mode {mode_raw!r}"
