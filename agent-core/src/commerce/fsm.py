@@ -1088,7 +1088,8 @@ class OrderEngine:
             expected_qty_by_sku[sku_id] = expected_qty_by_sku.get(sku_id, 0) + qty
             local_items_for_quote.append({'sku_id': sku_id, 'qty': qty, 'count': qty})
 
-        assert mapped_target is not None
+        if mapped_target is None:
+            raise OrderError('External order did not resolve to any mapped target tool', code='bad_payload')
         mcp_id, tool_name = mapped_target
 
         # Enforce Core circuit breaker, queue cap, and price policy guardrails on external OMS orders!
@@ -1135,29 +1136,37 @@ class OrderEngine:
                 )
 
         from commerce.gate import get_payable_spec_for_tool
-        payable_spec = get_payable_spec_for_tool(mcp_id, tool_name) or {}
+        payable_spec = get_payable_spec_for_tool(mcp_id, tool_name)
+        if not payable_spec or payable_spec.get('malformed'):
+            raise OrderError(
+                f'Target tool {mcp_id}/{tool_name} has no valid x-payable declaration; refusing external OMS order',
+                code='not_payable_tool',
+            )
         declared_actions = list(payable_spec.get('actions') or [])
+        if not declared_actions:
+            raise OrderError(
+                f'Target tool {mcp_id}/{tool_name} declares no payable actions; refusing external OMS order',
+                code='not_payable_tool',
+            )
         target_action = str(payload.get('target_action') or '').strip()
         if target_action:
-            if declared_actions and target_action not in declared_actions:
+            if target_action not in declared_actions:
                 raise OrderError(
                     f'Unsupported target_action "{target_action}" for {mcp_id}/{tool_name}',
                     code='invalid_target_action',
                 )
         else:
             default_act = str(payable_spec.get('default_action') or '').strip()
-            if default_act and (not declared_actions or default_act in declared_actions):
+            if default_act and default_act in declared_actions:
                 target_action = default_act
             elif len(declared_actions) == 1:
                 target_action = declared_actions[0]
-            elif len(declared_actions) > 1:
+            else:
                 raise OrderError(
                     f'Inbound external order must specify target_action for {mcp_id}/{tool_name} '
                     f'(declared actions: {", ".join(declared_actions)})',
                     code='target_action_required',
                 )
-            else:
-                target_action = 'execute'
         quote_action = str(payable_spec.get('quote_action') or 'quote')
 
         quote_params = {'items': local_items_for_quote}
@@ -1284,14 +1293,20 @@ class OrderEngine:
             self._dispatcher.schedule_dispatch(saved['id'])
         return {'ok': True, 'order': saved}
 
-    async def get_order_status(self, order_id: str | None = None) -> dict[str, Any]:
+    async def get_order_status(
+        self, order_id: str | None = None, *, cashier_card_id: str | None = None,
+    ) -> dict[str, Any]:
         if order_id:
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None:
                 return {'ok': False, 'error': f'未找到订单 {order_id}'}
+            if cashier_card_id and order.get('cashier_card_id') != cashier_card_id:
+                return {'ok': False, 'error': '不允许跨收银台卡片查询其他收银台的订单。'}
             provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
             return {'ok': True, 'order': build_order_view(order, provider)}
         active = await asyncio.to_thread(self._store.list_active_orders, 10)
+        if cashier_card_id:
+            active = [o for o in active if o.get('cashier_card_id') == cashier_card_id]
         views = []
         for o in active:
             p = await asyncio.to_thread(self._providers.get_provider, o['provider_id'])

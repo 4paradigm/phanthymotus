@@ -160,7 +160,34 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
         self.pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='102',
                                unit_price_fen=2000, display_name='热拿铁')
 
+        # Register armcafe/coffee_maker x-payable spec in live registry (restored in tearDown)
+        self._saved_armcafe_reg = mcp_client.registry.get('armcafe')
+        mcp_client.registry['armcafe'] = {
+            'online': True,
+            'transport': 'http',
+            'tool_meta': {
+                'mcp__armcafe__coffee_maker': {
+                    'tool_name': 'coffee_maker',
+                    'payable': {
+                        'protocol': 'motus.payable/1',
+                        'actions': ['make', 'make_latte_art', 'make_batch'],
+                        'default_action': 'make_batch',
+                        'catalog_action': 'catalog',
+                        'quote_action': 'quote',
+                        'fulfill_status_action': 'fulfill_status',
+                        'currency': 'CNY',
+                        'require_grant': True,
+                    },
+                },
+            },
+            'input_schemas': {},
+        }
+
     def tearDown(self):
+        if self._saved_armcafe_reg is None:
+            mcp_client.registry.pop('armcafe', None)
+        else:
+            mcp_client.registry['armcafe'] = self._saved_armcafe_reg
         self.store.close()
 
     # ── 1. Provider Security & Credential Isolation ──────────────────────────
@@ -2832,6 +2859,88 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 self.assertEqual(self.store.get_order(o_cl['order_id'])['status'], 'CANCELLED')
             finally:
                 self.providers.get_adapter = orig_get_ad  # type: ignore[assignment]
+
+        asyncio.run(run())
+
+    def test_dispatch_reconcile_order_lock_external_oms_payable_and_status_isolation(self):
+        """Pin dispatch_order/reconcile_order shared order_lock, external OMS x-payable guard, and order_status isolation."""
+        async def run():
+            # 1. dispatch_order holds shared order_lock(order_id) so reconcile_order serializes cleanly
+            entered_rpc = asyncio.Event()
+            release_rpc = asyncio.Event()
+            reconcile_blocked_until_rpc_done = {'value': False}
+
+            async def _slow_dispatch_driver(mcp_id, tool_name, args):
+                if args.get('action') == 'quote':
+                    return await self._driver_call(mcp_id, tool_name, args)
+                if args.get('action') == 'fulfill_status':
+                    return {'ok': True, 'status': 'running', 'item_outcomes': []}
+                entered_rpc.set()
+                await release_rpc.wait()
+                return {'action_id': 'acp_locked_ok'}
+
+            disp_lock = FulfillmentDispatcher(
+                store=self.store, providers=self.providers, refunds=self.refunds,
+                issuer=self.issuer, driver_caller=_slow_dispatch_driver,
+            )
+            rec_lock = OrderReconciler(
+                store=self.store, providers=self.providers, engine=self.engine,
+                dispatcher=disp_lock, refunds=self.refunds, driver_caller=_slow_dispatch_driver,
+            )
+            o_lk = await self.engine.create_order(
+                cashier_card_id='card_lk', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            o_lk_otn = self.store.get_order(o_lk['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_lk_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_lk_otn, auto_dispatch=False)
+
+            t_disp = asyncio.create_task(disp_lock.dispatch_order(o_lk['order_id']))
+            await asyncio.wait_for(entered_rpc.wait(), timeout=5.0)
+            # Start reconcile_order while dispatch_order is mid-RPC: MUST wait for order_lock!
+            t_rec = asyncio.create_task(rec_lock.reconcile_order(o_lk['order_id']))
+            await asyncio.sleep(0.03)
+            self.assertFalse(t_rec.done())
+            reconcile_blocked_until_rpc_done['value'] = not t_rec.done()
+            release_rpc.set()
+            d_res, r_res = await asyncio.wait_for(asyncio.gather(t_disp, t_rec), timeout=5.0)
+            self.assertTrue(reconcile_blocked_until_rpc_done['value'])
+            self.assertEqual(d_res.get('status'), 'FULFILLING')
+            self.assertEqual(self.store.get_order(o_lk['order_id'])['status'], 'FULFILLING')
+
+            # 2. External OMS rejects a mapped tool that declares NO x-payable spec (never defaults to 'execute')
+            self.providers.add_provider(
+                provider_id='oms_nopay',
+                provider_type='external_oms',
+                display_name='NoPay OMS',
+                merchant_display_name='Test',
+                config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                        'refund_policy': 'auto_refund_via_oms'},
+                secrets={'inbound_verify_key': 'k_np', 'api_key': 'k_cb'},
+            )
+            self.pricing.set_price(mcp_id='ungated_dev', tool_name='plain_tool', sku_id='999',
+                                   unit_price_fen=1000, display_name='Plain')
+            self.store.upsert_sku_mapping(
+                provider_id='oms_nopay', external_sku='ext_999',
+                mcp_id='ungated_dev', tool_name='plain_tool', sku_id='999', display_name='Plain',
+            )
+            with self.assertRaises(OrderError) as np_exc:
+                await self.engine.ingest_external_order(
+                    provider_id='oms_nopay',
+                    payload={
+                        'external_order_id': 'ext_ord_nopay_1',
+                        'paid_fen': 1000,
+                        'items': [{'external_sku': 'ext_999', 'qty': 1, 'unit_price_fen': 1000}],
+                    },
+                    auto_dispatch=False,
+                )
+            self.assertEqual(np_exc.exception.code, 'not_payable_tool')
+
+            # 3. order_status enforces cross-cashier isolation when cashier_card_id is bound
+            st_res = await self.engine.get_order_status(order_id=o_lk['order_id'], cashier_card_id='other_cashier')
+            self.assertFalse(st_res['ok'])
+            self.assertIn('不允许跨收银台卡片', st_res['error'])
 
         asyncio.run(run())
 

@@ -86,7 +86,7 @@ class FulfillmentDispatcher:
             self._busy_retry_not_before.pop(order_id, None)
             return {'ok': False, 'skipped': f'status={order["status"]}'}
 
-        async with self._lock_for(order['mcp_id'], order['tool_name']):
+        async with self._lock_for(order['mcp_id'], order['tool_name']), self._store.order_lock(order_id):
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None or order['status'] != 'PAID_QUEUED':
                 self._busy_retry_not_before.pop(order_id, None)

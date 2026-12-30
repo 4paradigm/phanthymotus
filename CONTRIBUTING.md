@@ -126,7 +126,7 @@ All paths relative to `agent-core/`:
 
 - **Cross-repo contract**: Drivers opt into payment gating by declaring `x-payable` (`protocol: "motus.payable/1"`) in their MCP `inputSchema`; see `phanthymotus-driver/README_dev.md` § "Payable Devices (motus.payable/1)" for the full schema, Ed25519 grant verification, and `PRE_DISPATCH_*` error-code specification.
 - **Canvas & DDS**: The internal `payment_cashier` card connects `decision_core` → `payment_cashier` → `x-payable` devices via `payableConnections`, emits order updates on DDS topic `/payment/orders` (`data/json`) and system hooks `on_order_updated` / `on_order_closed`.
-- **Auth boundaries**: All `/api/payment/*` and `/api/orders/*` mutating routes enforce `require_browser`; only `POST /api/payment/webhook/{provider_id}` and `POST /api/commerce/external/{provider_id}/orders` are exempted in `src/auth.py` and verify cryptographic provider signatures before querying gateway truth or creating orders.
+- **Auth boundaries**: All `/api/payment/*` and `/api/orders/*` mutating routes enforce `require_browser`; only `POST /api/payment/webhook/{provider_id}` and `POST /api/commerce/external/{provider_id}/orders` are exempted in `src/auth.py` and verify cryptographic provider signatures before querying gateway truth or creating orders. Runtime payment secrets and Ed25519 signing keys (`**/resource/commerce/`, `**/commerce/private/`, `**/commerce/credentials/`) are gitignored and must never be committed.
 
 ## MCP Protocol
 

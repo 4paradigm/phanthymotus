@@ -244,8 +244,12 @@ async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware:
         from commerce.gate import get_payable_spec_for_tool, is_action_payment_blocked
         payable_spec = get_payable_spec_for_tool(binding.mcp_id, binding.tool, registry=mcp_client.registry)
         if payable_spec:
-            blocked, reason = is_action_payment_blocked(
-                binding.mcp_id, binding.tool, args.get('action'), payable_spec,
+            # Check effective action (args['action'] injected from binding.action in fire(), with
+            # binding.action fallback); run off event loop because is_action_payment_blocked reads SQLite policy.
+            effective_action = args.get('action') or binding.action
+            blocked, reason = await asyncio.to_thread(
+                is_action_payment_blocked,
+                binding.mcp_id, binding.tool, effective_action, payable_spec,
             )
             if blocked:
                 raise PermissionError(reason)

@@ -1317,7 +1317,16 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
 
         if action == 'order_status':
             order_id = str(req.arguments.get('order_id') or '').strip() or None
-            res = await order_engine.get_order_status(order_id=order_id)
+            if order_id and bound_cashier_id:
+                from commerce.store import commerce_store
+                existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+                err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+                if err_msg:
+                    return {'code': 200, 'data': {'error': err_msg}}
+            res = await order_engine.get_order_status(
+                order_id=order_id,
+                cashier_card_id=bound_cashier_id or None,
+            )
             return {'code': 200, 'data': {'result': res}}
 
         return {'code': 200, 'data': {'error': f'Unsupported payment_cashier action: {action}'}}
