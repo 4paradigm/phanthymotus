@@ -698,6 +698,10 @@ function _renderOrders(host) {
         </span>
       `).join('');
       const canManualRefund = canManualRefundOrder(o);
+      const manualRetryBtns = (o.refunds || [])
+        .filter(r => r.status === 'NEEDS_MANUAL' && r.out_refund_no)
+        .map(r => `<button class="btn-ghost btn-sm btn-danger" data-oact="retry-manual-refund" data-out-refund-no="${_esc(r.out_refund_no)}">重试退款(${_esc(r.out_refund_no.slice(-6))})</button>`)
+        .join('');
       return `
         <div class="payment-order-card" data-order-id="${_esc(o.id)}" data-provider-id="${_esc(o.provider_id)}" data-out-trade="${_esc(att?.out_trade_no || '')}">
           <div class="payment-order-main">
@@ -723,6 +727,7 @@ function _renderOrders(host) {
                 : ''}
               ${isOrderReconcilable(o.status)
                 ? '<button class="btn-ghost btn-sm" data-oact="reconcile">立即对账</button>' : ''}
+              ${manualRetryBtns}
               ${canManualRefund
                 ? '<button class="btn-ghost btn-sm btn-danger" data-oact="manual-refund">人工退款</button>' : ''}
             </div>
@@ -768,6 +773,15 @@ function _renderOrders(host) {
           await _apiJson(`/api/payment/mock/${encodeURIComponent(providerId)}/orders/${encodeURIComponent(outTrade)}/expire`, { method: 'POST' });
         } else if (act === 'reconcile') {
           await _apiJson(`/api/orders/${encodeURIComponent(orderId)}/reconcile`, { method: 'POST' });
+        } else if (act === 'retry-manual-refund') {
+          const outRefundNo = btn.dataset.outRefundNo || '';
+          const reason = prompt(`请输入重试人工退款（${outRefundNo}）的原因（必填，将记入审计日志）：`);
+          if (!reason || !reason.trim()) { btn.disabled = false; return; }
+          await _apiJson(`/api/orders/${encodeURIComponent(orderId)}/manual-refund`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: reason.trim(), out_refund_no: outRefundNo }),
+          });
         } else if (act === 'manual-refund') {
           const reason = prompt('请输入人工售后退款原因（必填，将记入审计日志）：');
           if (!reason || !reason.trim()) { btn.disabled = false; return; }

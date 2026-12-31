@@ -144,6 +144,7 @@ class OrderEngine:
             'canonical_request': canonical_request,
             'quote_hash': quote_hash,
             'quote_expires_in_s': int(quote_res.get('expires_in_s') or 180),
+            'quoted_at': time.time(),
         }
 
     @staticmethod
@@ -221,8 +222,16 @@ class OrderEngine:
         except ProviderConfigError as exc:
             raise OrderError(f'支付通道不可用：{exc}', code='provider_unavailable') from exc
 
-        # 4. Quote from driver + authoritative Core pricebook lock (reuse preflight quote if provided)
-        quoted = prequoted if prequoted is not None else await self._quote_and_price(
+        # 4. Quote from driver + authoritative Core pricebook lock.
+        #    Reuse preflight quote only if it has not expired (with a 5s safety margin)
+        #    while waiting for the gateway to close the replaced order.
+        use_prequoted = False
+        if prequoted is not None:
+            quoted_at = float(prequoted.get('quoted_at') or 0.0)
+            q_ttl = int(prequoted.get('quote_expires_in_s') or 180)
+            if quoted_at <= 0.0 or (time.time() - quoted_at) < max(5.0, float(q_ttl) - 5.0):
+                use_prequoted = True
+        quoted = prequoted if use_prequoted else await self._quote_and_price(
             mcp_id=mcp_id,
             tool_name=tool_name,
             target_action=target_action,
@@ -767,18 +776,26 @@ class OrderEngine:
 
         out_trade_no = attempt['out_trade_no']
         await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSING')
-        adapter = await asyncio.to_thread(self._providers.get_adapter, closing['provider_id'], require_enabled=False)
-
         try:
+            adapter = await asyncio.to_thread(
+                self._providers.get_adapter, closing['provider_id'], require_enabled=False,
+            )
             close_res = await adapter.close_order(out_trade_no)
         except Exception as exc:
-            # Revert CLOSING back to AWAITING_PAYMENT? Better: stay cautious and let reconciler query truth.
+            # Stay in CLOSING cautiously so reconciler verifies gateway truth cleanly instead of leaking 500.
             return {'closed': False, 'detail': str(exc)}
 
         if close_res.outcome == 'ALREADY_PAID':
             # Race! Customer may have paid right as close was sent -> enforce Query-as-Truth:
             # NEVER book paid_fen or trigger auto-refund on an unverified guessed amount.
-            q = await adapter.query_order(out_trade_no)
+            try:
+                q = await adapter.query_order(out_trade_no)
+            except Exception as exc:
+                return {
+                    'closed': False,
+                    'late_paid': False,
+                    'detail': f'close_order reported ALREADY_PAID but query_order failed: {exc}; staying in CLOSING for reconciler',
+                }
             if q.state != 'PAID' or int(q.paid_fen or 0) <= 0:
                 return {
                     'closed': False,

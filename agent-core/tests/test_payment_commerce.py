@@ -2015,9 +2015,18 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 refund_calls.append(dict(kwargs))
                 return await orig_refund(self_a, **kwargs)
 
+            dup_rf_no = ((dup_esc.get('refund_result') or {}).get('refund') or {}).get('out_refund_no')
             MockPaymentAdapter.refund = spy_refund
             try:
-                retried = await self.refunds.manual_refund(o1, reason='retry duplicate manual refund')
+                # Omitting out_refund_no when primary balance also remains MUST NOT silently redirect to duplicate row!
+                with self.assertRaises(RefundError) as amb_err:
+                    await self.refunds.manual_refund(o1, reason='ambiguous unqualified refund')
+                self.assertEqual(amb_err.exception.code, 'ambiguous_manual_refund')
+
+                # Explicitly targeting out_refund_no retries ONLY the duplicate-payment refund cleanly!
+                retried = await self.refunds.manual_refund(
+                    o1, reason='retry duplicate manual refund', out_refund_no=dup_rf_no,
+                )
                 self.assertTrue(retried['ok'])
                 self.assertTrue(retried.get('duplicate_payment'))
                 self.assertEqual(len(refund_calls), 1)
@@ -3445,13 +3454,140 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             orig_get_adapter = self.providers.get_adapter
             self.providers.get_adapter = lambda pid, **kw: _PendingRefundAdapter()  # type: ignore[assignment]
             try:
-                dup_res = await self.refunds.manual_refund(o_dup_id, reason='retry duplicate refund')
+                dup_res = await self.refunds.manual_refund(
+                    o_dup_id, reason='retry duplicate refund', out_refund_no='rf_dup_pending_test',
+                )
             finally:
                 self.providers.get_adapter = orig_get_adapter  # type: ignore[assignment]
             self.assertTrue(dup_res['ok'])
             self.assertTrue(dup_res.get('duplicate_payment'))
             self.assertTrue(dup_res.get('pending'))
             self.assertEqual(self.store.get_order(o_dup_id)['status'], 'FULFILLED')
+
+        asyncio.run(run())
+
+    def test_driver_accepted_sticky_guard_close_errors_and_prequote_expiry(self):
+        async def run():
+            # 1. CRITICAL MONEY SAFETY: DISPATCHING (acp_action_id=NULL) -> running (FULFILLING,
+            #    driver_accepted_at set, acp_action_id still NULL) -> transient RPC error
+            #    (NEEDS_RECONCILIATION) -> driver restart returns not_found -> MUST escalate to
+            #    MANUAL_REVIEW with ZERO auto-refund!
+            c1 = await self.engine.create_order(
+                cashier_card_id='card_acc', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            o1 = c1['order_id']
+            otn1 = self.store.get_order(o1)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn1)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn1, auto_dispatch=False)
+            ord1 = self.store.get_order(o1)
+            self.store.transition_order(
+                o1, expected_version=ord1['version'], to_status='DISPATCHING',
+                expected_from={'PAID_QUEUED'}, actor='test',
+            )
+            self.assertIsNone(self.store.get_order(o1).get('acp_action_id'))
+            self.assertIsNone(self.store.get_order(o1).get('driver_accepted_at'))
+
+            driver_responses = [
+                {'status': 'running'},                      # 1st sweep: driver accepted (no action_id returned!)
+                RuntimeError('driver connection reset'),    # 2nd sweep: transient error -> NEEDS_RECONCILIATION
+                {'status': 'not_found'},                    # 3rd sweep: driver restarted & lost memory!
+            ]
+            orig_rec_caller = self.reconciler._driver_caller
+
+            async def seq_driver(mcp_id, tool_name, args):
+                nxt = driver_responses.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return nxt
+
+            self.reconciler._driver_caller = seq_driver
+            try:
+                r1 = await self.reconciler.reconcile_order(o1)
+                self.assertEqual(r1.get('resolved'), 'running')
+                after_run = self.store.get_order(o1)
+                self.assertEqual(after_run['status'], 'FULFILLING')
+                self.assertIsNone(after_run.get('acp_action_id'))
+                self.assertIsNotNone(after_run.get('driver_accepted_at'))
+
+                r2 = await self.reconciler.reconcile_order(o1)
+                self.assertTrue(r2.get('retrying'))
+                after_err = self.store.get_order(o1)
+                self.assertEqual(after_err['status'], 'NEEDS_RECONCILIATION')
+                self.assertIsNotNone(after_err.get('driver_accepted_at'))
+
+                r3 = await self.reconciler.reconcile_order(o1)
+                self.assertEqual(r3.get('escalated'), 'MANUAL_REVIEW')
+                final_o1 = self.store.get_order(o1)
+                self.assertEqual(final_o1['status'], 'MANUAL_REVIEW')
+                self.assertEqual(final_o1['refunded_fen'], 0)
+                self.assertEqual(final_o1['refunds'], [])
+            finally:
+                self.reconciler._driver_caller = orig_rec_caller
+
+            # 2. _close_order_at_gateway wraps ALREADY_PAID query_order failure cleanly (OrderError close_failed, not 500)
+            from payment.adapter import CloseOrderResult, ProviderOperationError
+            c2 = await self.engine.create_order(
+                cashier_card_id='card_acc', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '拿铁'}, origin_channel='voice',
+            )
+            o2 = c2['order_id']
+            prop2 = await self.engine.request_cancel(order_id=o2, reason='test close err', current_turn_id='t1')
+
+            class _FlakyCloseAdapter:
+                async def close_order(self, out_trade_no):
+                    return CloseOrderResult(outcome='ALREADY_PAID', detail='already paid')
+                async def query_order(self, out_trade_no):
+                    raise ProviderOperationError('gateway timeout during ALREADY_PAID query', code='gateway_timeout')
+
+            orig_get_adapter = self.providers.get_adapter
+            self.providers.get_adapter = lambda pid, **kw: _FlakyCloseAdapter()  # type: ignore[assignment]
+            try:
+                with self.assertRaises(OrderError) as close_exc:
+                    await self.engine.confirm_change(
+                        order_id=o2, confirm_token=prop2['confirm_token'], current_turn_id='t2',
+                    )
+                self.assertEqual(close_exc.exception.code, 'close_failed')
+                self.assertEqual(self.store.get_order(o2)['status'], 'CLOSING')
+            finally:
+                self.providers.get_adapter = orig_get_adapter  # type: ignore[assignment]
+
+            # 3. create_order refreshes stale prequoted dict instead of shipping expired quote_hash
+            quote_calls = 0
+            orig_eng_caller = self.engine._driver_caller
+
+            async def counting_caller(mcp_id, tool_name, args):
+                nonlocal quote_calls
+                if args.get('action') == 'quote':
+                    quote_calls += 1
+                return await orig_eng_caller(mcp_id, tool_name, args)
+
+            self.engine._driver_caller = counting_caller
+            try:
+                stale_prequote = {
+                    'priced_items': [{
+                        'item_key': 'item_0', 'sku_id': '101', 'name': '冰美式', 'qty': 1,
+                        'list_price_fen': 1800, 'unit_price_fen': 1800, 'subtotal_fen': 1800,
+                        'allocated_paid_fen': 1800, 'spec': {},
+                    }],
+                    'total_fen': 1800, 'currency': 'CNY', 'machine_ref': 'armcafe_mock',
+                    'canonical_request': {'action': 'make', 'goods_name': '冰美式'},
+                    'quote_hash': 'sha256:stale_hash',
+                    'quote_expires_in_s': 30,
+                    'quoted_at': time.time() - 40.0,  # already expired!
+                }
+                c3 = await self.engine.create_order(
+                    cashier_card_id='card_acc', provider_id='mock_main',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式'}, origin_channel='voice',
+                    prequoted=stale_prequote,
+                )
+                self.assertEqual(quote_calls, 1)
+                self.assertNotEqual(self.store.get_order(c3['order_id'])['quote_hash'], 'sha256:stale_hash')
+            finally:
+                self.engine._driver_caller = orig_eng_caller
 
         asyncio.run(run())
 

@@ -376,6 +376,7 @@ class RefundEngine:
                 fresh['id'],
                 expected_version=fresh['version'],
                 to_status='MANUAL_REVIEW',
+                expected_from=AUTO_REFUND_ALLOWED_FROM,
                 actor='refund_engine',
                 event_type='FAILURE_REPORTED_TO_EXTERNAL_OMS',
                 detail={'out_refund_no': out_refund_no, 'detail': gw_res.detail},
@@ -496,6 +497,7 @@ class RefundEngine:
         item_keys: list[str] | None = None,
         amount_fen: int | None = None,
         operator_note: str = '',
+        out_refund_no: str | None = None,
     ) -> dict[str, Any]:
         """Operator-initiated refund (API must enforce require_browser / ACCESS_TOKEN)."""
         clean_reason = str(reason or '').strip()
@@ -509,6 +511,7 @@ class RefundEngine:
                 item_keys=item_keys,
                 amount_fen=amount_fen,
                 operator_note=operator_note,
+                explicit_out_refund_no=out_refund_no,
             )
 
     async def _manual_refund_locked(
@@ -519,6 +522,7 @@ class RefundEngine:
         item_keys: list[str] | None = None,
         amount_fen: int | None = None,
         operator_note: str = '',
+        explicit_out_refund_no: str | None = None,
     ) -> dict[str, Any]:
         order = await asyncio.to_thread(self._store.get_order, order_id)
         if order is None:
@@ -528,38 +532,64 @@ class RefundEngine:
         already_refunded = int(order.get('refunded_fen') or 0)
         remaining_fen = paid_fen - already_refunded
 
-        # Check if retrying an existing NEEDS_MANUAL refund (prefer primary refunds first,
-        # or retry a DUPLICATE_PAYMENT NEEDS_MANUAL row against its OWN attempt/amount).
+        # Match an existing NEEDS_MANUAL refund row ONLY when explicitly targeted (via out_refund_no
+        # or exact item_keys/amount_fen match) OR when it is the sole unambiguous refund covering
+        # 100% of remaining refundable balance — NEVER silently redirect an unqualified refund request
+        # onto a partial or DUPLICATE_PAYMENT NEEDS_MANUAL row when other balance remains.
         all_refunds = order.get('refunds') or []
-        existing_manual = (
-            next((r for r in all_refunds if r['status'] == 'NEEDS_MANUAL' and r.get('reason_code') != 'DUPLICATE_PAYMENT'), None)
-            or next((r for r in all_refunds if r['status'] == 'NEEDS_MANUAL'), None)
-        )
+        manual_rows = [r for r in all_refunds if r['status'] == 'NEEDS_MANUAL']
         attempt = order.get('active_attempt') or {}
         out_trade_no = attempt.get('out_trade_no') or order.get('external_order_id') or order['id']
         gateway_total_fen = paid_fen
         is_dup_manual = False
 
-        matches_existing_manual = bool(
-            existing_manual
-            and (
-                (item_keys is None and amount_fen is None)
-                or (
-                    item_keys is not None
-                    and set(item_keys) == set(existing_manual.get('item_keys') or [])
-                    and (amount_fen is None or int(amount_fen) == int(existing_manual['refund_fen']))
+        selected_manual: dict[str, Any] | None = None
+        clean_explicit_rf = str(explicit_out_refund_no or '').strip()
+        if clean_explicit_rf:
+            selected_manual = next((r for r in manual_rows if r['out_refund_no'] == clean_explicit_rf), None)
+            if selected_manual is None:
+                raise RefundError(
+                    f'未找到状态为 NEEDS_MANUAL 的退款单：{clean_explicit_rf}',
+                    code='refund_not_found',
                 )
+        elif item_keys is not None:
+            selected_manual = next(
+                (
+                    r for r in manual_rows
+                    if r.get('reason_code') != 'DUPLICATE_PAYMENT'
+                    and set(item_keys) == set(r.get('item_keys') or [])
+                    and (amount_fen is None or int(amount_fen) == int(r['refund_fen']))
+                ),
+                None,
             )
-        )
-        if matches_existing_manual and existing_manual is not None:
-            is_dup_manual = existing_manual.get('reason_code') == 'DUPLICATE_PAYMENT'
+        elif amount_fen is None and manual_rows:
+            if len(manual_rows) == 1:
+                sole = manual_rows[0]
+                is_sole_dup = sole.get('reason_code') == 'DUPLICATE_PAYMENT'
+                if (not is_sole_dup and int(sole['refund_fen']) == remaining_fen) or (is_sole_dup and remaining_fen <= 0):
+                    selected_manual = sole
+                else:
+                    raise RefundError(
+                        f'订单存在待人工重试的退款单（{sole["out_refund_no"]}）且仍有其他可退余额；'
+                        '请显式指定 out_refund_no 重试该笔退款，或指定 item_keys / amount_fen 发起新退款。',
+                        code='ambiguous_manual_refund',
+                    )
+            else:
+                ids = ', '.join(r['out_refund_no'] for r in manual_rows)
+                raise RefundError(
+                    f'订单存在多笔待人工重试的退款单（{ids}），请显式指定 out_refund_no，或指定 item_keys / amount_fen。',
+                    code='ambiguous_manual_refund',
+                )
+
+        if selected_manual is not None:
+            is_dup_manual = selected_manual.get('reason_code') == 'DUPLICATE_PAYMENT'
             if not is_dup_manual and remaining_fen <= 0:
                 raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
-            out_refund_no = existing_manual['out_refund_no']
-            refund_fen = int(existing_manual['refund_fen'])
-            target_keys = list(existing_manual.get('item_keys') or [])
+            out_refund_no = selected_manual['out_refund_no']
+            refund_fen = int(selected_manual['refund_fen'])
+            target_keys = list(selected_manual.get('item_keys') or [])
             # Always bind gateway refund to THIS refund row's own out_trade_no and attempt total.
-            out_trade_no = existing_manual.get('out_trade_no') or out_trade_no
+            out_trade_no = selected_manual.get('out_trade_no') or out_trade_no
             if is_dup_manual:
                 matched_att = next(
                     (a for a in (order.get('attempts') or []) if a.get('out_trade_no') == out_trade_no),

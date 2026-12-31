@@ -1332,6 +1332,11 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
         return {'code': 200, 'data': {'error': f'Unsupported payment_cashier action: {action}'}}
     except OrderError as exc:
         return {'code': 200, 'data': {'error': str(exc), 'code': exc.code}}
+    except Exception as exc:
+        from payment.adapter import ProviderConfigError, ProviderOperationError
+        if isinstance(exc, (ProviderConfigError, ProviderOperationError)):
+            return {'code': 200, 'data': {'error': str(exc), 'code': getattr(exc, 'code', 'provider_error')}}
+        raise
 
 
 @router.post('/{mcp_id}/call')

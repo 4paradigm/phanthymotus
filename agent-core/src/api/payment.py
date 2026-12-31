@@ -86,6 +86,7 @@ class ManualRefundReq(BaseModel):
     item_keys: list[str] | None = None
     amount_fen: int | None = None
     operator_note: str = ''
+    out_refund_no: str | None = None
 
 
 # ── Providers ────────────────────────────────────────────────────────────────
@@ -580,6 +581,7 @@ async def manual_refund_order(order_id: str, req: ManualRefundReq, request: fast
             item_keys=req.item_keys,
             amount_fen=req.amount_fen,
             operator_note=req.operator_note,
+            out_refund_no=req.out_refund_no,
         )
     except RefundError as exc:
         raise fastapi.HTTPException(400, str(exc)) from exc

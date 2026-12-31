@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS orders (
     grant_jti          TEXT,
     fulfill_nonce      TEXT,
     acp_action_id        TEXT,
+    driver_accepted_at   REAL,
     reconcile_attempts   INTEGER NOT NULL DEFAULT 0,
     dispatch_busy_attempts INTEGER NOT NULL DEFAULT 0,
     expires_at           REAL NOT NULL,
@@ -324,10 +325,12 @@ class CommerceStore:
             conn.execute('PRAGMA foreign_keys=ON;')
             conn.execute('PRAGMA busy_timeout=5000;')
             conn.executescript(_SCHEMA_SQL)
-            # Idempotent migration for existing orders.db files created before dispatch_busy_attempts.
+            # Idempotent migrations for existing orders.db files.
             cols = {r['name'] for r in conn.execute('PRAGMA table_info(orders)').fetchall()}
             if 'dispatch_busy_attempts' not in cols:
                 conn.execute('ALTER TABLE orders ADD COLUMN dispatch_busy_attempts INTEGER NOT NULL DEFAULT 0')
+            if 'driver_accepted_at' not in cols:
+                conn.execute('ALTER TABLE orders ADD COLUMN driver_accepted_at REAL')
             self._conn = conn
             return conn
 
@@ -1026,8 +1029,8 @@ class CommerceStore:
         now = time.time()
         allowed_cols = {
             'paid_fen', 'refunded_fen', 'active_attempt_id', 'grant_jti',
-            'fulfill_nonce', 'acp_action_id', 'reconcile_attempts',
-            'dispatch_busy_attempts', 'expires_at',
+            'fulfill_nonce', 'acp_action_id', 'driver_accepted_at',
+            'reconcile_attempts', 'dispatch_busy_attempts', 'expires_at',
         }
         with self._lock:
             conn = self._connect()

@@ -13,6 +13,10 @@ from commerce.refund import RefundEngine, refund_engine
 from commerce.store import CommerceStore, RECONCILABLE_STATUSES, commerce_store
 from payment.manager import PaymentManager, payment_manager
 
+# Source states eligible for hardware fulfillment reconciliation transitions;
+# prevents any stale reconciler call from dragging FULFILLED / REFUNDED orders backwards.
+_RECONCILE_ALLOWED_FROM = frozenset({'DISPATCHING', 'FULFILLING', 'NEEDS_RECONCILIATION'})
+
 
 class OrderReconciler:
     """Runs periodically in Agent Core lifespan to keep payment & fulfillment state consistent."""
@@ -125,25 +129,34 @@ class OrderReconciler:
         outcomes = res.get('item_outcomes') or []
 
         if drv_status == 'not_found':
-            # Safety invariant: ONLY auto-refund on `not_found` when Core never received a driver
-            # acceptance (`acp_action_id` empty and status is DISPATCHING / NEEDS_RECONCILIATION).
-            # A FULFILLING order (or any order with `acp_action_id`) was already accepted by the
-            # driver — if the driver later reports `not_found` (e.g. driver restart/state loss),
-            # NEVER blind-refund; escalate straight to MANUAL_REVIEW + critical alert.
-            if status == 'FULFILLING' or bool(order.get('acp_action_id')):
+            # Safety invariant: ONLY auto-refund on `not_found` when Core has NEVER observed driver
+            # acceptance (`driver_accepted_at` is NULL, `acp_action_id` is empty, and status is not
+            # FULFILLING). Once a driver accepts or reports `running`, `driver_accepted_at` stays
+            # persisted even across FULFILLING -> NEEDS_RECONCILIATION retries, so a later driver
+            # restart/state loss returning `not_found` NEVER blind-refunds a dispensed order.
+            if status == 'FULFILLING' or bool(order.get('acp_action_id')) or bool(order.get('driver_accepted_at')):
                 manual = await asyncio.to_thread(
                     self._store.transition_order,
                     order['id'],
                     expected_version=order['version'],
                     to_status='MANUAL_REVIEW',
+                    expected_from=_RECONCILE_ALLOWED_FROM,
                     actor='reconciler',
                     event_type='FULFILLING_DRIVER_NOT_FOUND',
-                    detail={'acp_action_id': order.get('acp_action_id'), 'driver_response': res},
+                    detail={
+                        'acp_action_id': order.get('acp_action_id'),
+                        'driver_accepted_at': order.get('driver_accepted_at'),
+                        'driver_response': res,
+                    },
                 )
                 await publish_payment_alert(
                     'critical',
-                    f'订单 {order["id"]} 已派单（{status} / acp={order.get("acp_action_id") or "-"}）但驱动回报 not_found，已转人工复核（禁止盲退）',
-                    {'order_id': order['id'], 'acp_action_id': order.get('acp_action_id')},
+                    f'订单 {order["id"]} 已被驱动受理（{status} / acp={order.get("acp_action_id") or "-"}）但驱动回报 not_found，已转人工复核（禁止盲退）',
+                    {
+                        'order_id': order['id'],
+                        'acp_action_id': order.get('acp_action_id'),
+                        'driver_accepted_at': order.get('driver_accepted_at'),
+                    },
                 )
                 if manual:
                     await publish_order_update(manual, provider)
@@ -165,6 +178,7 @@ class OrderReconciler:
                 order['id'],
                 expected_version=order['version'],
                 to_status='MANUAL_REVIEW',
+                expected_from=_RECONCILE_ALLOWED_FROM,
                 actor='reconciler',
                 event_type='DRIVER_DISPATCH_AMBIGUOUS',
                 detail={'driver_response': res},
@@ -188,15 +202,20 @@ class OrderReconciler:
                     provider,
                 )
             action_id = str(res.get('action_id') or order.get('acp_action_id') or '')
-            if status == 'FULFILLING' and (not action_id or action_id == order.get('acp_action_id')):
-                # Already legitimately brewing; avoid spamming audit log on periodic health polls.
+            has_accepted = bool(order.get('driver_accepted_at'))
+            if status == 'FULFILLING' and has_accepted and (not action_id or action_id == order.get('acp_action_id')):
+                # Already legitimately brewing with persisted driver_accepted_at; avoid audit spam.
                 return {'ok': True, 'resolved': 'running', 'order': order}
+            upd_fields: dict[str, Any] = {'driver_accepted_at': order.get('driver_accepted_at') or now}
+            if action_id:
+                upd_fields['acp_action_id'] = action_id
             updated = await asyncio.to_thread(
                 self._store.transition_order,
                 order['id'],
                 expected_version=order['version'],
                 to_status='FULFILLING',
-                updates={'acp_action_id': action_id} if action_id else None,
+                expected_from=_RECONCILE_ALLOWED_FROM,
+                updates=upd_fields,
                 actor='reconciler',
                 event_type='RECONCILED_RUNNING',
                 detail={'action_id': action_id},
@@ -283,6 +302,7 @@ class OrderReconciler:
                 order['id'],
                 expected_version=order['version'],
                 to_status='MANUAL_REVIEW',
+                expected_from=_RECONCILE_ALLOWED_FROM,
                 updates={'reconcile_attempts': attempts},
                 actor='reconciler',
                 event_type='RECONCILE_EXHAUSTED',
@@ -302,6 +322,7 @@ class OrderReconciler:
             order['id'],
             expected_version=order['version'],
             to_status='NEEDS_RECONCILIATION',
+            expected_from=_RECONCILE_ALLOWED_FROM,
             updates={'reconcile_attempts': attempts},
             actor='reconciler',
             event_type='RECONCILE_RETRY',
