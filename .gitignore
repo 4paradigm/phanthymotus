@@ -40,6 +40,7 @@ resource/frame_rgb.jpg
 #                     （生产默认落在仓库外的 /opt/phanthy-motus/data/commerce/）
 **/resource/commerce/
 **/commerce/private/
+**/commerce/secrets/
 **/commerce/credentials/
 **/grant_private.key
 **/grant_hmac.key

@@ -1283,7 +1283,7 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
         os.environ['MOTUS_PAYMENT_GRANT_ALG'] = 'ed25519'
         try:
             create_count = 0
-            payment_state = {'status': 'WAIT_PAY', 'paidAmount': 0.0}
+            payment_state = {'tradeState': 'NOT_PAY', 'makeState': 'WAIT_MAKE', 'totalPrice': 12.0}
             otd_polls = {'cnt': 0}
 
             def fake_incafe_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
@@ -1312,16 +1312,17 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
                         'result': {
                             'orderUUID': 'vend_uuid_live_1',
                             'orderCode': 'IC20261231001',
-                            'tradeType': 'WECHAT',
+                            'deviceSn': 'CA1CNP-20261208-0001',
+                            'tradeType': 'WECHAT_MCH_ID',
                             'isFree': False,
-                            'qrCodeUrl': 'weixin://wxpay/bizpayurl?pr=LIVE_INCAFE',
+                            'qrCodeUrl': 'https://coffee.qarmbot.cn/api/order/place/qrcode/vend_uuid_live_1/qrcode.png',
                             'duration': 300,
                             'totalPrice': 12.0,
                             'items': [{'otdUUID': 'otd_live_1'}],
                         },
                     }
                 if url.endswith('/order/place/status'):
-                    return {'code': 200, 'result': {'orderUUID': payload['orderUUID'], **payment_state}}
+                    return {'code': 200, 'result': {'orderUUID': payload['orderUUID'], 'orderCode': 'IC20261231001', **payment_state}}
                 if url.endswith('/order/place/otdstatus'):
                     otd_polls['cnt'] += 1
                     return {'code': 200, 'result': {'makeState': 'MAKING' if otd_polls['cnt'] == 1 else 'SUCCESS'}}
@@ -1399,12 +1400,19 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
                 oid = created['order_id']
                 ord_rec = store.get_order(oid)
                 self.assertEqual(ord_rec['vendor_order_id'], 'vend_uuid_live_1')
-                self.assertEqual(ord_rec['active_attempt']['qr_code_url'], 'weixin://wxpay/bizpayurl?pr=LIVE_INCAFE')
+                self.assertEqual(
+                    ord_rec['active_attempt']['qr_code_url'],
+                    'https://coffee.qarmbot.cn/api/order/place/qrcode/vend_uuid_live_1/qrcode.png',
+                )
+                self.assertEqual(ord_rec['active_attempt']['qr_render_mode'], 'image_url')
+                from commerce.display import build_order_view
+                view = build_order_view(ord_rec)
+                self.assertEqual(view['payment']['qr_render_mode'], 'image_url')
                 otn = ord_rec['active_attempt']['out_trade_no']
 
-                # 2. Customer scans WeChat QR & pays -> poll detects PAID
-                payment_state['status'] = 'PAID'
-                payment_state['paidAmount'] = 12.0
+                # 2. Customer scans WeChat PNG QR & pays -> poll detects tradeState=SUCCESS
+                payment_state['tradeState'] = 'SUCCESS'
+                payment_state['totalPrice'] = 12.0
                 paid = await engine.handle_payment_hint(provider_id='incafe_live', out_trade_no=otn, auto_dispatch=False)
                 self.assertTrue(paid['paid'])
 

@@ -338,6 +338,7 @@ class OrderEngine:
             'provider_id': provider_id,
             'amount_fen': final_total_fen,
             'qr_code_url': qr.qr_code_url,
+            'qr_render_mode': qr.qr_render_mode,
             'provider_order_id': qr.provider_order_id,
             'status': 'OPEN',
             'expires_at': expires_at,

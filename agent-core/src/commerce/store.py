@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
     provider_id        TEXT NOT NULL,
     amount_fen         INTEGER NOT NULL CHECK (amount_fen > 0),
     qr_code_url        TEXT NOT NULL,
+    qr_render_mode     TEXT NOT NULL DEFAULT 'encode_qr',
     provider_order_id  TEXT,
     provider_txn_id    TEXT,
     status             TEXT NOT NULL,
@@ -337,6 +338,9 @@ class CommerceStore:
                 conn.execute('ALTER TABLE orders ADD COLUMN vendor_order_id TEXT')
             if 'auto_fulfills_on_pay' not in cols:
                 conn.execute('ALTER TABLE orders ADD COLUMN auto_fulfills_on_pay INTEGER NOT NULL DEFAULT 0')
+            att_cols = {r['name'] for r in conn.execute('PRAGMA table_info(payment_attempts)').fetchall()}
+            if 'qr_render_mode' not in att_cols:
+                conn.execute("ALTER TABLE payment_attempts ADD COLUMN qr_render_mode TEXT NOT NULL DEFAULT 'encode_qr'")
             self._conn = conn
             return conn
 
@@ -655,8 +659,6 @@ class CommerceStore:
             'updated_at': 0.0,
         }
 
-    _default_price_policy = default_price_policy
-
     def warm_policy_cache(self) -> None:
         """Preload/refresh all persisted price policies into memory (call off event loop)."""
         with self._lock:
@@ -664,11 +666,16 @@ class CommerceStore:
             self._policy_cache = {(r['mcp_id'], r['tool_name']): dict(r) for r in rows}
 
     def get_price_policy_cached(self, mcp_id: str, tool_name: str) -> dict[str, Any]:
-        """Zero-SQLite in-memory lookup safe for synchronous prompt/schema presentation on event loop."""
+        """Zero-SQLite in-memory lookup safe for synchronous prompt/schema presentation on event loop.
+
+        Note: `OrderReconciler.tick()` refreshes this cache every 10s, so toggling a device's
+        `payment_mode` to `disabled` can take up to 10s to appear in prompt presentation
+        (while runtime call gates always read SQLite directly).
+        """
         cached = self._policy_cache.get((mcp_id, tool_name))
         if cached is not None:
             return dict(cached)
-        return self._default_price_policy(mcp_id, tool_name)
+        return self.default_price_policy(mcp_id, tool_name)
 
     def get_price_policy(self, mcp_id: str, tool_name: str) -> dict[str, Any]:
         with self._lock:
@@ -680,7 +687,7 @@ class CommerceStore:
                 d = dict(row)
                 self._policy_cache[(mcp_id, tool_name)] = dict(d)
                 return d
-            return self._default_price_policy(mcp_id, tool_name)
+            return self.default_price_policy(mcp_id, tool_name)
 
     def list_price_policies(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -862,13 +869,14 @@ class CommerceStore:
                         """
                         INSERT INTO payment_attempts (
                             id, order_id, out_trade_no, provider_id, amount_fen,
-                            qr_code_url, provider_order_id, provider_txn_id,
+                            qr_code_url, qr_render_mode, provider_order_id, provider_txn_id,
                             status, expires_at, paid_at, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             attempt['id'], order['id'], attempt['out_trade_no'], attempt['provider_id'],
                             int(attempt['amount_fen']), attempt['qr_code_url'],
+                            str(attempt.get('qr_render_mode') or 'encode_qr'),
                             attempt.get('provider_order_id', ''), attempt.get('provider_txn_id', ''),
                             attempt['status'], float(attempt['expires_at']), attempt.get('paid_at'), now,
                         ),
@@ -977,19 +985,22 @@ class CommerceStore:
         Used by OrderReconciler in polling-only deployments (no public webhook) to catch
         payments that settled at the gateway seconds after close/expiry and auto-refund them.
         """
+        now = time.time()
         with self._lock:
             rows = self._connect().execute(
                 """
-                SELECT o.id AS order_id, o.provider_id, a.out_trade_no, o.updated_at
+                SELECT o.id AS order_id, o.provider_id, a.out_trade_no, o.updated_at, a.status AS attempt_status, a.expires_at
                 FROM orders o
                 JOIN payment_attempts a ON a.order_id = o.id
                 WHERE o.status IN ('CANCELLED', 'EXPIRED')
-                  AND o.updated_at >= ?
-                  AND a.status IN ('OPEN', 'CLOSING', 'CLOSED', 'UNREVOKED')
+                  AND (
+                      (a.status IN ('OPEN', 'CLOSING', 'CLOSED') AND o.updated_at >= ?)
+                      OR (a.status = 'UNREVOKED' AND (o.updated_at >= ? OR a.expires_at >= ?))
+                  )
                 ORDER BY o.updated_at DESC
                 LIMIT ?
                 """,
-                (float(since_ts), int(limit)),
+                (float(since_ts), float(since_ts), float(now - 120.0), int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
 

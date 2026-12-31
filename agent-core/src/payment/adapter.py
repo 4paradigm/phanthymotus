@@ -59,6 +59,7 @@ class QrOrderResult:
     vendor_item_refs: dict[str, str] = field(default_factory=dict)
     vendor_total_fen: int | None = None
     auto_fulfills_on_pay: bool = False
+    qr_render_mode: str = 'encode_qr'  # 'encode_qr' (QR text payload) | 'image_url' (direct PNG/image URL)
 
 
 @dataclass

@@ -1068,7 +1068,7 @@ async def _handle_agentcore_call(req: MCPCallRequest):
     return {'code': 200, 'data': None}
 
 
-async def _handle_payment_cashier_call(req: MCPCallRequest):
+async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool = False):
     """Handle lifecycle and LLM order actions for the internal `payment_cashier` card."""
     from commerce.fsm import OrderError, order_engine
     from commerce.gate import (
@@ -1084,6 +1084,15 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
     action = str(req.arguments.get('action') or 'info').strip()
     bound_cashier_id = current_cashier_card_id_var.get() or ''
     is_lifecycle_action = action in ('config', 'stop', 'info', 'start')
+    # Fail-Closed: HTTP `/api/mcp/agentcore/call` is ONLY for canvas lifecycle actions
+    # (`config`/`start`/`stop`/`info`). Order actions must execute via Core-bound LLM turns
+    # (`event/llm.py`, which sets `current_cashier_card_id_var`) or `/api/orders/*`.
+    if from_http and not is_lifecycle_action:
+        return {
+            'code': 403,
+            'message': 'payment_cashier order actions cannot be invoked directly over /api/mcp/agentcore/call',
+            'data': None,
+        }
     # For LLM order actions, Core-bound cashier card context takes strict precedence over
     # model-controllable arguments['instance_id'] so the LLM cannot spoof a sibling cashier card.
     if not is_lifecycle_action and bound_cashier_id:
@@ -1217,7 +1226,8 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
             return {'code': 200, 'data': {'result': res}}
 
         def _check_order_belongs_to_bound_cashier(existing_ord):
-            if bound_cashier_id and existing_ord and existing_ord.get('cashier_card_id') != bound_cashier_id:
+            effective_cid = bound_cashier_id or instance_id
+            if effective_cid and existing_ord and existing_ord.get('cashier_card_id') != effective_cid:
                 return '不允许跨收银台卡片操作其他收银台的订单。'
             return None
 
@@ -1341,7 +1351,8 @@ async def _handle_payment_cashier_call(req: MCPCallRequest):
 
 @router.post('/{mcp_id}/call')
 async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
-                        timeout_s: typing.Optional[float] = None):
+                        timeout_s: typing.Optional[float] = None,
+                        request: fastapi.Request = None):
     """Call a tool on an MCP server and return the result.
 
     `timeout_s` bounds the whole request. **默认仍然是不限时**，而那对 `start`
@@ -1534,7 +1545,7 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                 return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/remote_control/image', 'format': 'image/jpeg'}]}}
             return {'code': 200, 'data': None}
         if req.tool == 'payment_cashier':
-            return await _handle_payment_cashier_call(req)
+            return await _handle_payment_cashier_call(req, from_http=request is not None)
         return await _handle_agentcore_call(req)
 
     # ── Handle internal channel MCP ──

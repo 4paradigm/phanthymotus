@@ -688,7 +688,11 @@ function _renderOrders(host) {
       let qrHtml = '';
       if (att?.qr_code_url && isOrderQrVisible(o.status)) {
         try {
-          qrHtml = `<div class="pay-order-qr">${qrSvg(att.qr_code_url, { margin: 1 })}</div>`;
+          if (att.qr_render_mode === 'image_url' && /^https:\/\//i.test(att.qr_code_url)) {
+            qrHtml = `<div class="pay-order-qr"><img src="${_esc(att.qr_code_url)}" alt="付款二维码" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:contain;" /></div>`;
+          } else {
+            qrHtml = `<div class="pay-order-qr">${qrSvg(att.qr_code_url, { margin: 1 })}</div>`;
+          }
         } catch { qrHtml = ''; }
       }
       const itemsHtml = (o.items || []).map(it => `

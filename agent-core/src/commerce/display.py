@@ -131,6 +131,7 @@ def build_order_view(order: dict[str, Any], provider: dict[str, Any] | None = No
         view['payment'] = {
             'out_trade_no': attempt['out_trade_no'],
             'qr_code_url': attempt['qr_code_url'],
+            'qr_render_mode': attempt.get('qr_render_mode') or 'encode_qr',
             'provider_label': provider_label,
             'attempt_status': attempt['status'],
             'expires_at': attempt['expires_at'],
@@ -164,6 +165,7 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
         return
     payment = view.get('payment') or {}
     qr_url = str(payment.get('qr_code_url') or '')
+    qr_render_mode = str(payment.get('qr_render_mode') or 'encode_qr')
     out_trade_no = str(payment.get('out_trade_no') or '')
     if not qr_url or not out_trade_no or out_trade_no in _sent_channel_qrs or out_trade_no in _inflight_channel_qrs:
         return
@@ -173,8 +175,26 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
     channel_id, source_message_id = parts[1], parts[2]
     _inflight_channel_qrs.add(out_trade_no)
 
+    def _fetch_qr_image_bytes(image_url: str) -> bytes | None:
+        """Download a vendor-hosted PNG QR image directly (NEVER double-encode image_url into a QR)."""
+        from urllib.parse import urlparse
+        from urllib.request import Request, urlopen
+        parsed = urlparse(image_url)
+        if parsed.scheme != 'https' or not parsed.hostname:
+            return None
+        try:
+            req = Request(image_url, headers={'User-Agent': 'PhanthyMotus/1.0'})
+            with urlopen(req, timeout=10) as resp:
+                data = resp.read(512 * 1024 + 1)
+                if not data or len(data) > 512 * 1024:
+                    return None
+                return data
+        except Exception as exc:
+            print(f'[commerce/display] WARNING: failed to fetch hosted QR image ({exc}); falling back to URL text')
+            return None
+
     def _write_qr_png() -> str | None:
-        png_bytes = render_qr_png_bytes(qr_url)
+        png_bytes = _fetch_qr_image_bytes(qr_url) if qr_render_mode == 'image_url' else render_qr_png_bytes(qr_url)
         if not png_bytes:
             return None
         safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', out_trade_no)[:64]

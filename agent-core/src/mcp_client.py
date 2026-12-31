@@ -424,12 +424,18 @@ def _to_openai_schema(mcp_id: str, tool: dict) -> list[dict]:
     action_params = input_schema.get('x-action-params')
 
     if not action_params:
-        # 无拆分，保持原有行为
+        # Strip framework-only `x-hooks` (which may carry per-process `_hook_token` secrets)
+        # from the LLM-facing parameters copy while leaving raw `tool['inputSchema']` untouched
+        # for `hooks.register()`.
+        llm_params = (
+            {k: v for k, v in input_schema.items() if k != 'x-hooks'}
+            if isinstance(input_schema, dict) else input_schema
+        )
         name = f'mcp__{mcp_id}__{tool["name"]}'
         return [{
             'name':        name,
             'description': tool.get('description', ''),
-            'parameters':  input_schema,
+            'parameters':  llm_params,
         }]
 
     # 按 action 拆分：每个 action 生成独立的 function schema
@@ -1354,6 +1360,12 @@ def present_to_llm(schema: dict, meta: dict | None, split_action: str | None = N
     """
     meta = meta or {}
     tool_type = meta.get('type')
+    # Defense-in-depth: never expose driver `x-hooks` (which may contain `_hook_token`) to the LLM.
+    if isinstance(schema.get('parameters'), dict) and 'x-hooks' in schema['parameters']:
+        schema = {
+            **schema,
+            'parameters': {k: v for k, v in schema['parameters'].items() if k != 'x-hooks'},
+        }
 
     if tool_type == 'processor':
         if split_action is not None:

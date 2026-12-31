@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 from commerce.gate import get_payable_spec_for_tool
 from payment.adapter import (
@@ -132,6 +133,17 @@ class DriverHostedAdapter(PaymentAdapter):
 
         dur = int(res.get('expires_in_s') or expires_in_s or 180)
         auto_fulfills = bool(res.get('auto_fulfills_on_pay', hosted.get('auto_fulfills_on_pay', True)))
+        raw_render_mode = str(res.get('qr_render_mode') or '').strip().lower()
+        if raw_render_mode in ('image_url', 'encode_qr'):
+            qr_render_mode = raw_render_mode
+        else:
+            parsed_qr = urlparse(qr_url)
+            qr_path = (parsed_qr.path or '').lower()
+            qr_render_mode = (
+                'image_url'
+                if parsed_qr.scheme == 'https' and qr_path.endswith(('.png', '.jpg', '.jpeg', '.webp', '.svg'))
+                else 'encode_qr'
+            )
         return QrOrderResult(
             out_trade_no=out_trade_no,
             qr_code_url=qr_url,
@@ -141,6 +153,7 @@ class DriverHostedAdapter(PaymentAdapter):
             vendor_item_refs=vendor_item_refs,
             vendor_total_fen=vendor_total_fen,
             auto_fulfills_on_pay=auto_fulfills,
+            qr_render_mode=qr_render_mode,
         )
 
     async def query_order(self, out_trade_no: str) -> QueryOrderResult:

@@ -3855,6 +3855,32 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 )
                 self.assertTrue(late_res.get('late_paid'))
                 self.assertEqual(self.store.get_order(o2)['status'], 'REFUND_MANUAL')
+
+                # 7. _to_openai_schema & present_to_llm NEVER leak x-hooks / _hook_token to LLM;
+                #    HTTP /api/mcp/agentcore/call rejects payment_cashier order actions with 403!
+                from api import mcp_manage
+                secret_tool = {
+                    'name': 'avatar_screen',
+                    'description': 'screen',
+                    'inputSchema': {
+                        'type': 'object',
+                        'properties': {'action': {'type': 'string', 'enum': ['start', 'stop']}},
+                        'x-hooks': {'on_order_updated': {'action': 'order_overlay', 'params': {'_hook_token': 'super_secret_tok'}}},
+                    },
+                }
+                oai = mcp_client._to_openai_schema('office', secret_tool)[0]
+                self.assertNotIn('x-hooks', oai['parameters'])
+                presented = mcp_client.present_to_llm(
+                    {'name': 'mcp__office__avatar_screen', 'parameters': dict(secret_tool['inputSchema'])},
+                    {'type': 'actuator'},
+                )
+                self.assertNotIn('x-hooks', presented['parameters'])
+
+                http_denied = await mcp_manage._handle_payment_cashier_call(
+                    mcp_manage.MCPCallRequest(tool='payment_cashier', arguments={'action': 'order_create', 'instance_id': 'c1'}),
+                    from_http=True,
+                )
+                self.assertEqual(http_denied['code'], 403)
             finally:
                 self.providers._driver_caller = orig_pm_caller
                 self.engine._driver_caller = orig_eng_caller
