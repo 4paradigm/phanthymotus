@@ -142,13 +142,14 @@ def solve(
             w_cand = np.where(small_w, np.float32(0.0), w_cand)
 
     # Roll out true (v_cand, vy_cand, w_cand) over eff_horizon, then continue straight
-    # along the rotated travel vector if needed so every candidate probes at least
-    # min_probe_m ahead. Scale probe distance with speed so fast cruises (0.8-1.0 m/s)
-    # initiate smooth detours ~1.8-2.2 m before obstacles instead of late swerves.
-    speed_probe_m = 2.2 * max(float(v_cur), float(v_max) * 0.75)
-    base_probe_m = min(2.20, max(1.15, float(stop_line) + 0.55, speed_probe_m))
+    # along the rotated travel vector up to min_probe_m. At brisk cruise speed (v_cur),
+    # probe further ahead (up to 2.20 m) so open-corridor obstacles trigger early smooth
+    # detours; never inflate probe distance from v_max when moving slowly or stopped.
+    base_probe_m = max(1.15, float(stop_line) + 0.55)
+    speed_probe_m = min(2.20, 2.2 * max(0.0, float(v_cur)))
+    eff_probe_m = max(base_probe_m, speed_probe_m)
     goal_probe_m = max(0.25, float(goal_dist) + 0.15)
-    min_probe_m = min(base_probe_m, goal_probe_m)
+    min_probe_m = min(eff_probe_m, goal_probe_m)
     eff_horizon = float(horizon_s)
     speed_cand = np.hypot(v_cand, vy_cand)
     max_arc_len = max(min_probe_m, float(v_hi) * eff_horizon)
@@ -260,6 +261,19 @@ def solve(
         arc_turn = np.abs(wt[:, -1] - np.float32(goal_yaw))
         feasible = ok_arc & (arc_turn <= np.float32(1.15))
         if not np.any(feasible):
+            if min_probe_m > base_probe_m + 1e-3:
+                return solve(
+                    obstacles, goal_yaw, goal_dist,
+                    v_cur=min(float(v_cur), 0.50), w_cur=w_cur,
+                    v_max=min(float(v_max), 0.50), w_max=w_max, vy_max=vy_max,
+                    v_floor=v_floor, w_floor=w_floor, vy_floor=vy_floor,
+                    half_width=half_width, rear=rear, margin=margin,
+                    braking=braking, hold=hold, stop_line=stop_line,
+                    horizon_s=horizon_s, steps=steps,
+                    nominal_v=(min(float(nominal_v), 0.50) if nominal_v is not None else None),
+                    nominal_w=nominal_w, side_coverage=side_coverage,
+                    dv_max=dv_max, dw_max=dw_max,
+                )
             return None
         # Braking-distance check against actual travel before any obstacle inside body_r.
         stop_dist = (v_cand * v_cand) / np.float32(2.0 * max(0.1, braking)) + v_cand * np.float32(hold)

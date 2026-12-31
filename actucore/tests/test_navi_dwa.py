@@ -135,3 +135,28 @@ def test_visual_mode_bypasses_dwa_while_place_mode_uses_it(monkeypatch):
     vx_place, _ = reactive.command(corridor, 0.0, 3.0, reactive.Avoidance(), use_dwa=True, **common)
     assert vx_place > 0.0
     assert len(calls) == 1, "place mode (use_dwa=True) should invoke DWA"
+
+
+def test_dwa_doorway_with_opposite_corridor_wall_slows_smoothly_without_deadlock():
+    """In fast mode (v_max=1.0), approaching a passable doorway with an opposite
+    corridor wall 1.65 m ahead must slow smoothly through the doorway from both
+    standstill (v_cur=0) and cruise speed (v_cur=0.9) instead of returning None."""
+    pts = []
+    for y in np.linspace(-2.0, -0.45, 30):
+        pts.append((0.5, y))
+    for y in np.linspace(0.45, 2.0, 30):
+        pts.append((0.5, y))
+    for y in np.linspace(-2.0, 2.0, 60):
+        pts.append((1.65, y))
+    obs = np.array(pts, dtype=np.float32)
+
+    for v_cur in (0.0, 0.90):
+        res = dwa.solve(
+            obs, goal_yaw=0.25, goal_dist=2.0,
+            v_cur=v_cur, w_cur=0.0, v_max=1.0, w_max=0.8,
+            half_width=0.30, rear=0.56, stop_line=0.55,
+        )
+        assert res is not None, f"doorway deadlocked at v_cur={v_cur}"
+        assert res.vx >= 0.15, f"expected forward doorway entry, got vx={res.vx}"
+        if v_cur >= 0.85:
+            assert res.vx <= 0.55, f"expected smooth speed step-down at doorway, got vx={res.vx}"
