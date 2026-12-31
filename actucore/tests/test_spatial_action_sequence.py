@@ -2361,6 +2361,7 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     })
     assert fail_exec["ok"] is False and fail_exec.get("failed_step_index") == 1
     assert fail_exec.get("failed_step_target") == [2.5, 0.0, 1.0]
+    assert isinstance(fail_exec.get("reached_position_m"), list) and len(fail_exec["reached_position_m"]) == 3
     fail_par = p_diag.dispatch("action_sequence", {
         "action": "execute",
         "dry_run": True,
@@ -2374,7 +2375,7 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
         ],
     })
     assert fail_par["ok"] is False and fail_par.get("failed_step_index") == 0
-    assert "collision_hint" in fail_par and "part_errors_m" in fail_par
+    assert "collision_hint" in fail_par and "part_errors_m" in fail_par and "reached_positions_m" in fail_par
 
     # 6. _handle_stop resets _q_startup and never raises 'cannot join current thread' when invoked from worker
     import threading

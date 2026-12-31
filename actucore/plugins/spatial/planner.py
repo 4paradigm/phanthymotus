@@ -7,9 +7,10 @@ Supports:
 - ``spline``: C2 multi-waypoint Catmull-Rom cubic spline (MoveP)
 - ``execute``: serial + ``[a, b]`` / ``{"parallel": [...], "lock_relative_pose": true}``
   + ``blend_radius_m`` + ``stop_on_contact`` + ``wait`` + ``repeat`` / ``ping_pong``
-- ``dry_run`` + structured actionable diagnostics (``out_of_reach`` with
-  ``shortfall_m`` and ``shortfall_vec_m``, ``parent_part_adjustment_required`` with
-  ``suggested_parent_adjustment``, ``self_collision`` with ``pair`` and ``clearance_m``).
+- Structured actionable diagnostics (``out_of_reach`` with ``reached_position_m``,
+  ``shortfall_m``, ``shortfall_vec_m``, and ``blocking_collision``;
+  ``parent_part_adjustment_required`` with ``suggested_parent_adjustment``;
+  ``self_collision`` with ``pair`` and ``clearance_m``).
 """
 
 from __future__ import annotations
@@ -118,6 +119,21 @@ class TrajectoryPlanner:
         self.max_torso_tilt_rad = max(math.radians(5.0), float(max_torso_tilt_rad))
 
     # ── Helpers ──────────────────────────────────────────────────────────────
+
+    def _blocking_collision_info(self, fk: dict[str, np.ndarray]) -> dict[str, Any] | None:
+        """Return the tightest active collision pair near margin_m, if any, for actionable IK failure diagnostics."""
+        if self.collision is None or not self.collision.enabled:
+            return None
+        _, _, close_pairs = self.collision.evaluate(fk)
+        if not close_pairs:
+            return None
+        tightest = min(close_pairs, key=lambda c: c.clearance_m)
+        if tightest.clearance_m < self.collision.margin_m + 0.025:
+            return {
+                "pair": [tightest.link_a, tightest.link_b],
+                "clearance_m": round(float(tightest.clearance_m), 4),
+            }
+        return None
 
     def _check_path_collision(
         self,
@@ -612,6 +628,10 @@ class TrajectoryPlanner:
             first_p = target_parts[0]
             p0 = p_starts[first_p][0]
             p_des = p_goals[first_p][0]
+            fk_best = self.tree.forward_kinematics(ik_res.q_next, q_obs)
+            p_best = self.tree.part_pose(first_p, fk_best)[0] if self.tree.parts[first_p].tip_link in fk_best else p0
+            reached_pos = [round(float(v), 4) for v in p_best]
+            block_col = self._blocking_collision_info(fk_best)
             # Tier-2 read-only diagnostic probe: check if adjusting upstream shared ancestor makes target reachable
             ancestor_parts = [pn for pn, ps in self.tree.parts.items() if ps.cost_tier == 1]
             if self.tree.shared_ancestor_indices and not any(pn in ancestor_parts for pn in target_parts):
@@ -639,6 +659,9 @@ class TrajectoryPlanner:
                         if parent_p in self.tree.parts and self.tree.parts[parent_p].tip_link in fk_probe:
                             tp, _ = self.tree.part_pose(parent_p, fk_probe)
                             suggested_parent["position_m"] = [round(float(v), 4) for v in tp]
+                        extra_diag: dict[str, Any] = {"reached_position_m": reached_pos}
+                        if block_col is not None:
+                            extra_diag["blocking_collision"] = block_col
                         raise PlanError(
                             "parent_part_adjustment_required",
                             f"{part} cannot reach target at current {parent_p} pose (shortfall={ik_res.max_pos_err_m:.4f} m), "
@@ -651,19 +674,22 @@ class TrajectoryPlanner:
                                 f"Adjust upstream part '{parent_p}' first (move/movej to suggested_parent_adjustment), "
                                 f"or execute ['{parent_p}', '{part}'] in parallel. "
                                 f"If the user asked to keep '{parent_p}' stationary, do NOT move '{parent_p}' — "
-                                f"shorten the step or raise/adjust target height to stay within '{part}' reach_m."
+                                f"adjust target toward reached_position_m {reached_pos} to stay collision-free within '{part}' reach_m."
                             ),
+                            **extra_diag,
                         )
-            fk_best = self.tree.forward_kinematics(ik_res.q_next, q_obs)
-            p_best = self.tree.part_pose(first_p, fk_best)[0] if self.tree.parts[first_p].tip_link in fk_best else p0
             shortfall_vec = [round(float(v), 4) for v in (p_des - p_best)]
+            extra_oor: dict[str, Any] = {"reached_position_m": reached_pos}
+            if block_col is not None:
+                extra_oor["blocking_collision"] = block_col
             raise PlanError(
                 "out_of_reach",
                 f"target unreachable (pos_err={ik_res.max_pos_err_m:.4f} m, rot_err={ik_res.max_rot_err_rad:.3f} rad)",
                 part=part,
                 shortfall_m=round(float(ik_res.max_pos_err_m), 4),
                 shortfall_vec_m=shortfall_vec,
-                hint="target is outside current workspace; choose a closer target (or reposition robot base along shortfall_vec_m if mobile)",
+                hint=f"target is outside current workspace (closest reachable point: {reached_pos}); choose a closer target (or reposition robot base along shortfall_vec_m if mobile)",
+                **extra_oor,
             )
 
         q_goal = ik_res.q_next
@@ -1555,6 +1581,7 @@ class TrajectoryPlanner:
             det: dict[str, Any] = {}
             fk_ref = self.tree.forward_kinematics(q_ref, q_obs)
             per_part: dict[str, float] = {}
+            reached_parts: dict[str, list[float]] = {}
             pose_pts: list[tuple[str, np.ndarray]] = []
             for t in tasks:
                 if t.mode == "pose" and t.part in goals:
@@ -1562,9 +1589,15 @@ class TrajectoryPlanner:
                     p_des, p_mask, _ = goals[t.part]
                     err_v = (p_des - p_act) * p_mask.astype(float)
                     per_part[t.part] = round(float(np.linalg.norm(err_v)), 4)
+                    reached_parts[t.part] = [round(float(v), 4) for v in p_act]
                     pose_pts.append((t.part, p_des))
             if per_part:
                 det["part_errors_m"] = per_part
+            if reached_parts:
+                det["reached_positions_m"] = reached_parts
+            block_col = self._blocking_collision_info(fk_ref)
+            if block_col is not None:
+                det["blocking_collision"] = block_col
             for i_a in range(len(pose_pts)):
                 for i_b in range(i_a + 1, len(pose_pts)):
                     pa, va = pose_pts[i_a]
