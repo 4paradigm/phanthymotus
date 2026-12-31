@@ -549,6 +549,34 @@ class TrajectoryPlanner:
 
     # ── Single-Action Planners ───────────────────────────────────────────────
 
+    def _parse_elbow_position(
+        self,
+        frame: str,
+        raw: Any,
+        *,
+        part: str,
+        fk0: dict[str, np.ndarray],
+        current_R: np.ndarray,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Parse optional 3D mid-chain/elbow guidance [x,y,z] into (p_elbow_0, p_elbow_des) in base frame."""
+        if raw is None:
+            return None, None
+        if not isinstance(raw, (list, tuple, np.ndarray)) or len(raw) != 3:
+            raise PlanError("invalid_elbow_position", "elbow_position must be a 3-element [x, y, z] list in meters")
+        vals: list[float] = []
+        for v in raw:
+            if v is None or isinstance(v, bool) or not math.isfinite(float(v)):
+                raise PlanError("invalid_elbow_position", "elbow_position entries must be finite numbers [x, y, z]")
+            vals.append(float(v))
+        mid_link = self.tree.part_mid_link(part)
+        if mid_link is None or mid_link not in fk0:
+            return None, None
+        p_mid0 = fk0[mid_link][:3, 3].copy()
+        p_elbow_des, _, _ = self.frames.transform_pose_to_base(
+            frame, vals, None, current_pos=p_mid0, current_R=current_R
+        )
+        return p_mid0, p_elbow_des
+
     def plan_move(
         self,
         q_start: np.ndarray,
@@ -557,6 +585,7 @@ class TrajectoryPlanner:
         frame: str = "base",
         position: Iterable[float | None] | None = None,
         quat_xyzw: Iterable[float] | None = None,
+        elbow_position: Iterable[float] | None = None,
         motion: str = "auto",
         speed: float = 0.5,
         stop_on_contact: bool = False,
@@ -601,6 +630,7 @@ class TrajectoryPlanner:
         tasks: list[TaskTarget] = []
         p_starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         p_goals: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+        elbow_pairs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
         for pname in target_parts:
             p0, R0 = self.tree.part_pose(pname, fk0)
@@ -608,6 +638,11 @@ class TrajectoryPlanner:
             p_des, p_mask, R_des = self.frames.transform_pose_to_base(
                 frame, position, quat_xyzw, current_pos=p0, current_R=R0
             )
+            p_eb0, p_eb_des = self._parse_elbow_position(
+                frame, elbow_position, part=pname, fk0=fk0, current_R=R0
+            )
+            if p_eb0 is not None and p_eb_des is not None:
+                elbow_pairs[pname] = (p_eb0, p_eb_des)
             # Fail-closed if user constrains an uncontrollable axis on any underactuated pose part
             pspec = self.tree.parts[pname]
             if pspec.task_kind == "pose":
@@ -623,7 +658,16 @@ class TrajectoryPlanner:
                                 hint=f"pass null for uncontrollable axes, e.g. position=[null, null, {p_des[2]:.3f}]",
                             )
             p_goals[pname] = (p_des, p_mask, R_des)
-            tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+            tasks.append(
+                TaskTarget(
+                    part=pname,
+                    mode="pose",
+                    position=p_des,
+                    pos_mask=p_mask,
+                    rotation=R_des,
+                    elbow_position=p_eb_des,
+                )
+            )
 
         # Solve goal IK strictly for the commanded part(s) (never silently move torso)
         ik_res = self.solver.solve_ik(q_start, tasks, q_obs=q_obs, allow_shared_ancestors=False)
@@ -719,7 +763,21 @@ class TrajectoryPlanner:
                     p_des, p_mask, R_des = p_goals[pn]
                     p_mid = (1.0 - a) * p0 + a * p_des
                     R_mid = _slerp(R0, R_des, a) if R_des is not None else None
-                    step_tasks.append(TaskTarget(part=pn, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
+                    eb_mid = (
+                        (1.0 - a) * elbow_pairs[pn][0] + a * elbow_pairs[pn][1]
+                        if pn in elbow_pairs
+                        else None
+                    )
+                    step_tasks.append(
+                        TaskTarget(
+                            part=pn,
+                            mode="pose",
+                            position=p_mid,
+                            pos_mask=p_mask,
+                            rotation=R_mid,
+                            elbow_position=eb_mid,
+                        )
+                    )
                 sr = self.solver.solve_ik(
                     q_cur, step_tasks, q_obs=q_obs, allow_shared_ancestors=False, max_iters=35, restarts=0
                 )
@@ -1667,6 +1725,7 @@ class TrajectoryPlanner:
                 frame=str(step.get("frame", default_frame)),
                 position=step.get("position"),
                 quat_xyzw=step.get("quat_xyzw"),
+                elbow_position=step.get("elbow_position"),
                 motion=str(step.get("motion", "auto")),
                 speed=step_speed,
                 stop_on_contact=step_soc,
@@ -1778,6 +1837,7 @@ class TrajectoryPlanner:
         tasks: list[TaskTarget] = []
         starts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         goals: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+        elbow_pairs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         arc_specs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, np.ndarray]] = {}
         joint_interp: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         pose_parts: list[str] = []
@@ -1803,9 +1863,15 @@ class TrajectoryPlanner:
                     )
                     tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
                 else:
+                    sub_frame = str(sub.get("frame", default_frame))
                     p_des, p_mask, R_des = self.frames.transform_pose_to_base(
-                        str(sub.get("frame", default_frame)), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
+                        sub_frame, sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
                     )
+                    p_eb0, p_eb_des = self._parse_elbow_position(
+                        sub_frame, sub.get("elbow_position"), part=pname, fk0=fk0, current_R=R0
+                    )
+                    if p_eb0 is not None and p_eb_des is not None:
+                        elbow_pairs[pname] = (p_eb0, p_eb_des)
                     if pspec.task_kind == "pose":
                         axis_names = ("x", "y", "z")
                         for ax_i in range(3):
@@ -1821,7 +1887,16 @@ class TrajectoryPlanner:
                     starts[pname] = (p0, R0)
                     goals[pname] = (p_des, p_mask, R_des)
                     pose_parts.append(pname)
-                    tasks.append(TaskTarget(part=pname, mode="pose", position=p_des, pos_mask=p_mask, rotation=R_des))
+                    tasks.append(
+                        TaskTarget(
+                            part=pname,
+                            mode="pose",
+                            position=p_des,
+                            pos_mask=p_mask,
+                            rotation=R_des,
+                            elbow_position=p_eb_des,
+                        )
+                    )
             elif stype == "arc":
                 p0, R0 = self.tree.part_pose(pname, fk0)
                 arc_obj = sub.get("arc") if isinstance(sub.get("arc"), dict) else sub
@@ -2003,7 +2078,21 @@ class TrajectoryPlanner:
                     p_des, p_mask, R_des = goals[t.part]
                     p_mid = (1.0 - a) * p0 + a * p_des
                     R_mid = _slerp(R0, R_des, a) if R_des is not None else None
-                    step_tasks.append(TaskTarget(part=t.part, mode="pose", position=p_mid, pos_mask=p_mask, rotation=R_mid))
+                    eb_mid = (
+                        (1.0 - a) * elbow_pairs[t.part][0] + a * elbow_pairs[t.part][1]
+                        if t.part in elbow_pairs
+                        else None
+                    )
+                    step_tasks.append(
+                        TaskTarget(
+                            part=t.part,
+                            mode="pose",
+                            position=p_mid,
+                            pos_mask=p_mask,
+                            rotation=R_mid,
+                            elbow_position=eb_mid,
+                        )
+                    )
                 elif t.mode == "joint" and t.part in joint_interp:
                     qs_p, qg_p, jm_p = joint_interp[t.part]
                     step_tasks.append(TaskTarget(part=t.part, mode="joint", joint_values=(1.0 - a) * qs_p + a * qg_p, joint_mask=jm_p))

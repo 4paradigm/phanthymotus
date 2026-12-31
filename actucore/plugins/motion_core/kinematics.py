@@ -966,6 +966,39 @@ class KinematicTree:
         B_horiz = np.vstack([self.base_forward_vec, self.base_left_vec])
         return B_horiz @ w_err, B_horiz @ J_full[3:, :]
 
+    def part_mid_link(self, part_name: str) -> str | None:
+        """Return the geometric mid-chain link name (e.g. elbow) for a >=3 DoF pose part, else None."""
+        spec = self.parts.get(part_name)
+        if spec is None or spec.task_kind != "pose" or len(spec.act_indices) < 3:
+            return None
+        # Compute cumulative kinematic arc length along the chain from root joint to tip_link
+        chain_links: list[tuple[str, float]] = []
+        cum = 0.0
+        for k, idx in enumerate(spec.act_indices):
+            uj = self.joints.get(self.act_joint_names[idx])
+            if uj is None:
+                continue
+            if k > 0:
+                cum += float(np.linalg.norm(uj.origin_xyz))
+            chain_links.append((uj.child, cum))
+        if not chain_links:
+            return None
+        # Add fixed-joint distance from last actuated child to tip_link
+        tip_dist = cum
+        cur_link = spec.tip_link
+        last_act_child = chain_links[-1][0]
+        while cur_link and cur_link != last_act_child:
+            pj = self.parent_joint_by_link.get(cur_link)
+            if pj is None:
+                break
+            tip_dist += float(np.linalg.norm(pj.origin_xyz))
+            cur_link = pj.parent
+        if tip_dist > 1e-4:
+            half = 0.5 * tip_dist
+            return min(chain_links, key=lambda item: abs(item[1] - half))[0]
+        mid_j = self.joints.get(self.act_joint_names[spec.act_indices[len(spec.act_indices) // 2]])
+        return mid_j.child if mid_j is not None else None
+
     def chain_landmarks_m(self, fk: dict[str, np.ndarray]) -> dict[str, list[float]]:
         """Embodiment-agnostic 3D kinematic chain landmarks in base_link frame."""
         out: dict[str, list[float]] = {
@@ -985,11 +1018,11 @@ class KinematicTree:
             # midpoint 3D coordinates using standard kinematic names (never body-part labels).
             if spec.task_kind == "pose" and spec.cost_tier == 0 and len(spec.act_indices) >= 3:
                 root_j = self.joints.get(self.act_joint_names[spec.act_indices[0]])
-                mid_j = self.joints.get(self.act_joint_names[spec.act_indices[len(spec.act_indices) // 2]])
                 if root_j is not None and root_j.child in fk:
                     out[f"{pname}_root"] = [round(float(v), 4) for v in fk[root_j.child][:3, 3]]
-                if mid_j is not None and mid_j.child in fk:
-                    out[f"{pname}_mid"] = [round(float(v), 4) for v in fk[mid_j.child][:3, 3]]
+                mid_link = self.part_mid_link(pname)
+                if mid_link is not None and mid_link in fk:
+                    out[f"{pname}_mid"] = [round(float(v), 4) for v in fk[mid_link][:3, 3]]
         return out
 
     def active_indices_for_parts(self, part_names: Iterable[str], *, include_shared: bool = False) -> set[int]:

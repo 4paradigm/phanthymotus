@@ -640,7 +640,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     tool_schema = plugin.get_tools()[0]["inputSchema"]
     assert "dry_run" not in tool_schema["properties"] and "motion" not in tool_schema["properties"]
     assert tool_schema["x-action-params"]["move"]["params"] == [
-        "part", "frame", "position", "quat_xyzw", "speed",
+        "part", "frame", "position", "quat_xyzw", "elbow_position", "speed",
     ]
     assert tool_schema["x-action-params"]["movej"]["params"] == ["part", "target", "mode", "speed"]
     assert tool_schema["x-action-params"]["execute"]["params"] == ["steps", "tracks", "repeat", "ping_pong", "speed", "frame"]
@@ -2551,6 +2551,90 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     fk_hd0 = p_hd._tree.forward_kinematics(np.zeros(p_hd._tree.dof, dtype=float))
     safe_hd0, _, _ = p_hd._collision.evaluate(fk_hd0, moved_links=frozenset({"head_link"}))
     assert safe_hd0 is True
+
+
+def test_elbow_position_nullspace_guidance():
+    """Optional elbow_position steers a redundant arm's mid-link in nullspace without degrading hand accuracy."""
+    urdf_4dof = """
+    <robot name="redundant_arm">
+      <link name="base_link"/>
+      <link name="sh1"/><link name="sh2"/><link name="sh3"/>
+      <link name="elbow_link"/><link name="ee_link"/>
+      <joint name="j1" type="revolute">
+        <parent link="base_link"/><child link="sh1"/>
+        <origin xyz="0 0 1.0"/><axis xyz="0 1 0"/>
+        <limit lower="-2.8" upper="2.8" effort="20" velocity="2.0"/>
+      </joint>
+      <joint name="j2" type="revolute">
+        <parent link="sh1"/><child link="sh2"/>
+        <origin xyz="0 0 0"/><axis xyz="1 0 0"/>
+        <limit lower="-2.8" upper="2.8" effort="20" velocity="2.0"/>
+      </joint>
+      <joint name="j3" type="revolute">
+        <parent link="sh2"/><child link="sh3"/>
+        <origin xyz="0 0 0"/><axis xyz="0 0 1"/>
+        <limit lower="-2.8" upper="2.8" effort="20" velocity="2.0"/>
+      </joint>
+      <joint name="j4" type="revolute">
+        <parent link="sh3"/><child link="elbow_link"/>
+        <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/>
+        <limit lower="-2.6" upper="2.6" effort="20" velocity="2.0"/>
+      </joint>
+      <joint name="ee_fixed" type="fixed">
+        <parent link="elbow_link"/><child link="ee_link"/>
+        <origin xyz="0.30 0 0"/>
+      </joint>
+    </robot>
+    """
+    desc = {
+        "control_interface": "motus.control/1",
+        "mode": "joint_position",
+        "dof": 4,
+        "joint_names": ["j1", "j2", "j3", "j4"],
+        "groups": [{"name": "arm", "offset": 0, "count": 4, "tip_link": "ee_link", "task_kind": "pose"}],
+    }
+    p = SpatialActionSequencePlugin({"self_collision_check": False})
+    p.load_model(urdf_4dof, desc)
+    p.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": desc})
+    q0 = np.array([0.0, 0.0, 0.0, 0.5], dtype=float)
+    p.update_joint_state(desc["joint_names"], q0.tolist(), stamp_ms=int(time.time() * 1000))
+    mid_link = p._tree.part_mid_link("arm")
+    assert mid_link is not None
+
+    hand_target = [0.42, 0.0, 1.0]
+    plan_up = p._planner.plan_move(
+        q0, part="arm", frame="base", position=hand_target, elbow_position=[0.21, 0.0, 1.25], speed=0.5
+    )
+    plan_side = p._planner.plan_move(
+        q0, part="arm", frame="base", position=hand_target, elbow_position=[0.21, 0.25, 1.0], speed=0.5
+    )
+    q_up = plan_up.segments[-1].waypoints[-1]
+    q_side = plan_side.segments[-1].waypoints[-1]
+    fk_up = p._tree.forward_kinematics(q_up)
+    fk_side = p._tree.forward_kinematics(q_side)
+    # Both reach the exact same hand target within 5 mm
+    assert float(np.linalg.norm(p._tree.part_pose("arm", fk_up)[0] - np.array(hand_target))) < 0.005
+    assert float(np.linalg.norm(p._tree.part_pose("arm", fk_side)[0] - np.array(hand_target))) < 0.005
+    # Mid-link visibly shifts toward each requested elbow_position
+    mid_up = fk_up[mid_link][:3, 3]
+    mid_side = fk_side[mid_link][:3, 3]
+    assert float(mid_up[2] - mid_side[2]) > 0.06, f"expected elbow-up higher z: up={mid_up}, side={mid_side}"
+    assert float(mid_side[1] - mid_up[1]) > 0.06, f"expected elbow-side larger y: up={mid_up}, side={mid_side}"
+
+    # Invalid elbow_position is rejected fail-closed
+    bad = p.dispatch("action_sequence", {"action": "move", "part": "arm", "position": hand_target, "elbow_position": [0.1, None, 1.0]})
+    assert bad["ok"] is False and bad["error_code"] == "invalid_elbow_position"
+
+    # Also supported inside execute parallel steps
+    plan_par = p._planner.plan_execute(
+        q0,
+        steps=[{"parallel": [{"type": "move", "part": "arm", "position": hand_target, "elbow_position": [0.21, 0.25, 1.0]}]}],
+        speed=0.5,
+    )
+    fk_par = p._tree.forward_kinematics(plan_par.segments[-1].waypoints[-1])
+    assert float(np.linalg.norm(p._tree.part_pose("arm", fk_par)[0] - np.array(hand_target))) < 0.01
+    assert float(fk_par[mid_link][1, 3]) > 0.06
+
 
 
 

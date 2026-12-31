@@ -46,6 +46,7 @@ class TaskTarget:
     aperture_value: float | None = None
     joint_values: np.ndarray | None = None
     joint_mask: np.ndarray | None = None
+    elbow_position: np.ndarray | None = None
 
 
 @dataclass
@@ -439,6 +440,20 @@ class WholeBodyQPSolver:
                     w_r = 0.6 * wt
                     H += w_r * (Jr.T @ Jr)
                     g -= w_r * (Jr.T @ (rot_gain * e_r))
+                if task.elbow_position is not None:
+                    mid_link = self.tree.part_mid_link(task.part)
+                    if mid_link is not None and mid_link in fk:
+                        p_mid = fk[mid_link][:3, 3]
+                        J_mid = self.tree.link_jacobian(mid_link, fk)[:3, :]
+                        e_elbow = task.elbow_position - p_mid
+                        e_norm = float(np.linalg.norm(e_elbow))
+                        if e_norm > 0.15:
+                            e_elbow = e_elbow * (0.15 / e_norm)
+                        # Soft nullspace guidance: strong vs joint damping (~10x) yet bounded
+                        # vs primary pose weight so end-effector accuracy stays within tolerance.
+                        w_elbow = 0.02 * wt
+                        H += w_elbow * (J_mid.T @ J_mid)
+                        g -= w_elbow * (J_mid.T @ (pos_gain * e_elbow))
 
         # Bimanual relative-pose hard lock: T_B^-1 T_A == const (keep p_A - p_B and R_A R_B^T fixed)
         if lock_relative_pair is not None:
@@ -551,6 +566,8 @@ class WholeBodyQPSolver:
         base_inertia = self.tree.joint_effective_inertia(fk0)
         best_metric = float("inf")
         stagnant = 0
+        has_elbow = any(t.elbow_position is not None for t in tasks)
+        elbow_settle_iters = 0
         for _ in range(max_iters):
             res = self.step(
                 q,
@@ -565,16 +582,19 @@ class WholeBodyQPSolver:
             q = res.q_next
             any_torso = any_torso or res.recruited_shared_ancestor
             if res.feasible and res.max_pos_err_m <= pos_tol_m and res.max_rot_err_rad <= rot_tol_rad:
-                return QPSolveResult(
-                    qd=res.qd,
-                    q_next=q,
-                    converged=True,
-                    max_pos_err_m=res.max_pos_err_m,
-                    max_rot_err_rad=res.max_rot_err_rad,
-                    min_clearance_m=res.min_clearance_m,
-                    recruited_shared_ancestor=any_torso,
-                    feasible=res.feasible,
-                )
+                if not has_elbow or float(np.linalg.norm(res.qd)) < 0.03 or elbow_settle_iters >= 15:
+                    return QPSolveResult(
+                        qd=res.qd,
+                        q_next=q,
+                        converged=True,
+                        max_pos_err_m=res.max_pos_err_m,
+                        max_rot_err_rad=res.max_rot_err_rad,
+                        min_clearance_m=res.min_clearance_m,
+                        recruited_shared_ancestor=any_torso,
+                        feasible=res.feasible,
+                    )
+                elbow_settle_iters += 1
+                continue
             metric = res.max_pos_err_m + 0.2 * res.max_rot_err_rad
             if metric < best_metric - 2e-4:
                 best_metric = metric

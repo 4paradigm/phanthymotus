@@ -382,7 +382,7 @@ class SpatialActionSequencePlugin:
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
-    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "tracks", "workspace_bounds_m"})
+    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "elbow_position", "target", "steps", "tracks", "workspace_bounds_m"})
     _OPT_SCALAR_FIELDS = frozenset({"speed", "repeat"})
     _BOOL_FIELDS = frozenset({"ping_pong", "include_joints"})
 
@@ -999,6 +999,7 @@ class SpatialActionSequencePlugin:
                 frame=str(args.get("frame") or "base"),
                 position=args.get("position"),
                 quat_xyzw=args.get("quat_xyzw"),
+                elbow_position=args.get("elbow_position"),
                 motion="auto",
                 speed=float(args.get("speed") if args.get("speed") is not None else DEFAULT_SPEED_SCALE),
                 stop_on_contact=False,

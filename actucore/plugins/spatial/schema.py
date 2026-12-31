@@ -127,6 +127,10 @@ def build_tool_schema(
                     "type": "array",
                     "description": "可选四元数 [qx,qy,qz,qw]（一般动作一律留空走 3-DoF；仅端水/保持工具朝向平移等明确需要锁姿时才传 [0,0,0,1]）",
                 },
+                "elbow_position": {
+                    "type": "array",
+                    "description": "可选中段连杆/肘部 3D 引导坐标 [x,y,z]（米，与 frame 一致；用于冗余臂在零空间控制肘部外展/抬肘构型，如头顶比心、敬礼，不影响末端位置精度）",
+                },
                 "target": {
                     "type": "object",
                     "description": "纯关节目标：{\"关节名\": 值} 或 [q1,q2,...]（单位 m/rad，支持 null 保持）",
@@ -168,7 +172,7 @@ def build_tool_schema(
                     "description": "只读查询全机空间状态（不动真机）：默认返回精简摘要（running、motion_status、base_frame.axes、workspace_bounds_m、frames、chain_landmarks_m 及各 part 位姿/home_joints/reach_m/aim/joint_names）；需逐关节 value/axis_in_base/limits 做 movej 微调时传 include_joints=true。",
                 },
                 "move": {
-                    "params": ["part", "frame", "position", "quat_xyzw", "speed"],
+                    "params": ["part", "frame", "position", "quat_xyzw", "elbow_position", "speed"],
                     "description": "单步空间移动（严格只动所选 part，不擅自动上游共享链；自动选直线/关节路径，遇自碰撞自动 Bi-RRT 绕障；不可达时返回 parent_part_adjustment_required+suggested_parent_adjustment 或 out_of_reach+shortfall_vec_m）：一般动作留空 quat_xyzw 走 3-DoF；task_kind='look_at' 部件转向或注视任意方向/点位**必须用 move(part, frame='base', position=[x,y,z])**（按 base_frame.axes 传目标点即可自动解算并限幅，勿改用 movej 猜测关节正负号）；受限轴部件对不可控轴传 null；part='all' 仅限 frame='relative'。",
                 },
                 "movej": {
