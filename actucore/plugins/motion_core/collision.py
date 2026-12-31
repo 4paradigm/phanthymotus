@@ -295,14 +295,34 @@ class CollisionChecker:
                     caps.append(Capsule(lname, p1, p2, r))
                     covered_links.add(lname)
 
-        # Scale-aware kinematic-bone fallback for links with only <mesh> geometry
+        # Scale-aware kinematic-bone fallback for links with only <mesh> or missing geometry.
         # Scales smoothly from desktop mini-arms (~0.35 m reach -> 18 mm) to full humanoids (~1.2 m -> 45-60 mm).
         base_r = max(0.018, min(0.055, 0.038 * float(self.tree.max_reach_m)))
         heavy_r = min(0.06, 1.33 * base_r)
         tip_r = max(0.012, min(0.025, 0.55 * base_r))
+        # Protective housing envelope for geometry-less look_at (head/camera) links so arms
+        # never clip a robot's head helmet when URDF omits <collision> on the head.
+        head_r = max(0.06, min(0.11, 0.075 * float(self.tree.max_reach_m)))
+        head_links: set[str] = set()
+        for p in self.tree.parts.values():
+            if p.task_kind == "look_at" and p.act_indices:
+                last_uj = self.tree.joints.get(self.tree.act_joint_names[p.act_indices[-1]])
+                if last_uj is not None:
+                    head_links.add(last_uj.child)
         tip_links = {p.tip_link for p in self.tree.parts.values()}
         for lname in sorted(self.tree.links):
             if lname in covered_links:
+                continue
+            if lname in head_links:
+                caps.append(
+                    Capsule(
+                        lname,
+                        np.array([0.0, 0.0, 0.04], dtype=float),
+                        np.array([0.0, 0.0, 0.12], dtype=float),
+                        head_r,
+                    )
+                )
+                covered_links.add(lname)
                 continue
             inertial = self.tree.inertials.get(lname)
             mass = float(inertial.mass) if inertial is not None else 0.0
@@ -376,7 +396,17 @@ class CollisionChecker:
                         a, b = sorted((la, lb))
                         excluded.add((a, b))
 
-        # 3. Explicit driver-declared disabled collision pairs (SRDF-style)
+        # 3. Exclude 2-hop neck-gimbal mount for look_at (head) parts so a protective
+        #    head-housing capsule never false-trips against its own neck mounting torso link.
+        for p in self.tree.parts.values():
+            if p.task_kind == "look_at" and p.act_indices:
+                first_uj = self.tree.joints.get(self.tree.act_joint_names[p.act_indices[0]])
+                last_uj = self.tree.joints.get(self.tree.act_joint_names[p.act_indices[-1]])
+                if first_uj is not None and last_uj is not None:
+                    a, b = sorted((first_uj.parent, last_uj.child))
+                    excluded.add((a, b))
+
+        # 4. Explicit driver-declared disabled collision pairs (SRDF-style)
         for pair in self.tree.descriptor.get("disabled_collision_pairs") or ():
             if isinstance(pair, (list, tuple)) and len(pair) == 2:
                 a, b = sorted((str(pair[0]), str(pair[1])))

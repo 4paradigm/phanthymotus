@@ -2542,6 +2542,16 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     finally:
         plugin._planner._check_path_collision = orig_check
 
+    # 10. Geometry-less look_at head link gets protective housing capsule (>= 6 cm) without self-tripping neck mount
+    no_head_geo = re.sub(r"<link name=\"head_link\">.*?</link>", "<link name=\"head_link\"/>", massless_urdf, flags=re.S)
+    p_hd = SpatialActionSequencePlugin({"self_collision_check": True})
+    p_hd.load_model(no_head_geo, massless_desc)
+    head_caps = [c for c in p_hd._collision.capsules if c.link == "head_link"]
+    assert head_caps and head_caps[0].radius >= 0.06
+    fk_hd0 = p_hd._tree.forward_kinematics(np.zeros(p_hd._tree.dof, dtype=float))
+    safe_hd0, _, _ = p_hd._collision.evaluate(fk_hd0, moved_links=frozenset({"head_link"}))
+    assert safe_hd0 is True
+
 
 
 
