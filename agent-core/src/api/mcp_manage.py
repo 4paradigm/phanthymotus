@@ -17,6 +17,16 @@ from tool_config import (missing_required_config, plan_config_calls,
 router = fastapi.APIRouter(prefix='/mcp', tags=['mcp'])
 
 _mcp_write_lock = asyncio.Lock()  # 防止并发 ping 的 read-modify-write race condition
+_bg_sync_tasks: set[asyncio.Task] = set()
+
+
+def _on_bg_sync_done(task: asyncio.Task) -> None:
+    _bg_sync_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        print(f'[commerce/pricing] background catalog sync failed ({task.get_name()}): {exc}')
 
 
 async def _notify_inspector(mcp_id: str, topic_out: list, topic_in: list | None = None) -> None:
@@ -684,13 +694,18 @@ async def _do_ping(mcp_id: str) -> dict:
     # validated against the old one until agent-core restarted. The churn this
     # repo just removed had been accidentally serving as that refresh.
     input_schemas = {}
+    from commerce.gate import parse_payable_spec
+    payable_tools_to_sync: list[tuple[str, str]] = []
     for tool in caps['tools']:
         tool_schemas = mcp_client._to_openai_schema(mcp_id, tool)
+        raw_input_schema = tool.get('inputSchema') or {}
+        payable_spec = parse_payable_spec(raw_input_schema)
+        if payable_spec and tool.get('name'):
+            payable_tools_to_sync.append((tool['name'], payable_spec.get('catalog_action', 'catalog')))
 
         if len(tool_schemas) == 1:
             schema = tool_schemas[0]
             schemas[schema['name']] = schema
-            raw_input_schema = tool.get('inputSchema') or {}
             input_schemas[schema['name']] = raw_input_schema
             action_enum = raw_input_schema.get('properties', {}).get('action', {}).get('enum')
             tool_meta_map[schema['name']] = {
@@ -699,6 +714,9 @@ async def _do_ping(mcp_id: str) -> dict:
                 'has_config_schema': bool(tool.get('configSchema')),
                 'completion': raw_input_schema.get('x-completion'),
                 'resource': mcp_client.parse_resources(raw_input_schema.get('x-resource')),
+                'payable': payable_spec,
+                'mcp_id': mcp_id,
+                'tool_name': tool.get('name', ''),
             }
         else:
             group = []
@@ -712,9 +730,11 @@ async def _do_ping(mcp_id: str) -> dict:
                     'type': tool.get('type'),
                     'action_enum': None,
                     'has_config_schema': bool(tool.get('configSchema')),
-                    'completion': (tool.get('inputSchema') or {}).get('x-completion'),
-                    'resource': mcp_client.parse_resources(
-                        (tool.get('inputSchema') or {}).get('x-resource')),
+                    'completion': raw_input_schema.get('x-completion'),
+                    'resource': mcp_client.parse_resources(raw_input_schema.get('x-resource')),
+                    'payable': payable_spec,
+                    'mcp_id': mcp_id,
+                    'tool_name': tool.get('name', ''),
                 }
                 action_name = schema['name'].split('__')[-1]
                 split_map[schema['name']] = {
@@ -757,12 +777,15 @@ async def _do_ping(mcp_id: str) -> dict:
         'input_schemas': input_schemas,
     })
 
-    # Register system hooks from x-hooks declarations
+    # Register/sync system hooks from x-hooks declarations (refreshes rotated params
+    # in place and prunes hooks removed by an updated driver schema).
     import hooks
-    for tool in caps['tools']:
-        x_hooks = (tool.get('inputSchema') or {}).get('x-hooks')
-        if x_hooks and isinstance(x_hooks, dict):
-            hooks.register(mcp_id, tool.get('name', ''), x_hooks)
+    device_tool_hooks = [
+        (tool.get('name', ''), (tool.get('inputSchema') or {}).get('x-hooks'))
+        for tool in caps['tools']
+        if isinstance(tool, dict)
+    ]
+    hooks.sync_device(mcp_id, device_tool_hooks)
 
     # Notify inspection module about all topics from this device
     asyncio.create_task(_notify_inspector(mcp_id, topic_out, topic_in))
@@ -770,6 +793,15 @@ async def _do_ping(mcp_id: str) -> dict:
     # Auto-restore saved configs when device comes online (first ping or after offline)
     if not was_online:
         asyncio.create_task(_restore_saved_configs(mcp_id, url, caps['tools']))
+        if payable_tools_to_sync:
+            from commerce.pricing import pricing_service
+            for _pt_name, _pt_cat in payable_tools_to_sync:
+                _sync_task = asyncio.create_task(
+                    pricing_service.sync_catalog_for_tool(mcp_id, _pt_name, _pt_cat),
+                    name=f'commerce-sync:{mcp_id}:{_pt_name}',
+                )
+                _bg_sync_tasks.add(_sync_task)
+                _sync_task.add_done_callback(_on_bg_sync_done)
 
     # Do a full connect the first time we see this device.
     #
@@ -1039,9 +1071,302 @@ async def _handle_agentcore_call(req: MCPCallRequest):
     return {'code': 200, 'data': None}
 
 
+async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool = False):
+    """Handle lifecycle and LLM order actions for the internal `payment_cashier` card."""
+    from commerce.fsm import OrderError, order_engine
+    from commerce.gate import (
+        cashier_bindings_from_layout,
+        cashier_card_config,
+        current_cashier_card_id_var,
+        current_origin_channel_var,
+        current_turn_id_var,
+        find_payable_target_for_cashier,
+        is_reconciler_healthy,
+    )
+    from payment.manager import payment_manager
+
+    action = str(req.arguments.get('action') or 'info').strip()
+    bound_cashier_id = current_cashier_card_id_var.get() or ''
+    is_lifecycle_action = action in ('config', 'stop', 'info', 'start')
+    # Fail-Closed: HTTP `/api/mcp/agentcore/call` is ONLY for canvas lifecycle actions
+    # (`config`/`start`/`stop`/`info`). Order actions must execute via Core-bound LLM turns
+    # (`event/llm.py`, which sets `current_cashier_card_id_var`) or `/api/orders/*`.
+    if from_http and not is_lifecycle_action:
+        return fastapi.responses.JSONResponse(
+            status_code=403,
+            content={
+                'code': 403,
+                'message': 'payment_cashier order actions cannot be invoked directly over /api/mcp/agentcore/call',
+                'data': None,
+            },
+        )
+    # Fail-Closed: for ALL non-lifecycle order actions, Core-bound `current_cashier_card_id_var`
+    # MUST be present (set by `event/llm.py` from canvas wiring); never fall back to model-supplied
+    # arguments['instance_id'], otherwise an unbound caller could spoof a sibling cashier card.
+    if not is_lifecycle_action:
+        if not bound_cashier_id:
+            return {
+                'code': 403,
+                'message': 'payment_cashier order actions require Core-bound cashier card context',
+                'data': {
+                    'error': 'payment_cashier order actions require Core-bound cashier card context',
+                    'code': 'missing_cashier_binding',
+                },
+            }
+        instance_id = bound_cashier_id
+    else:
+        instance_id = str(req.arguments.get('instance_id') or '').strip()
+    card_cfg = await asyncio.to_thread(cashier_card_config, instance_id)
+    provider_id = card_cfg['payment_provider_id']
+
+    if action == 'config':
+        return {'code': 200, 'data': 'config saved'}
+
+    if action == 'stop':
+        return {'code': 200, 'data': {'state': 'idle'}}
+
+    if action == 'info':
+        from commerce.grant import grant_issuer
+        bindings = await asyncio.to_thread(cashier_bindings_from_layout)
+        targets = bindings['cashier_to_targets'].get(instance_id, [])
+        provider = await asyncio.to_thread(payment_manager.get_provider, provider_id) if provider_id else None
+        issuer_err = ''
+        try:
+            await asyncio.to_thread(grant_issuer.public_info)
+        except Exception as exc:
+            issuer_err = str(exc)
+        rec_ok, rec_err = is_reconciler_healthy()
+        return {'code': 200, 'data': {
+            'state': 'running' if (provider and provider.get('enabled') and not issuer_err and rec_ok) else 'idle',
+            'provider_id': provider_id,
+            'provider_name': (provider or {}).get('display_name', ''),
+            'is_mock': bool((provider or {}).get('is_mock')),
+            'wired_targets': [f'{t["mcp_id"]}/{t["tool_name"]}' for t in targets],
+            'order_timeout_s': card_cfg['order_timeout_s'],
+            'confirm_timeout_s': card_cfg['confirm_timeout_s'],
+            'max_queued_paid_orders': card_cfg['max_queued_paid_orders'],
+            'grant_issuer_error': issuer_err or None,
+            'reconciler_error': rec_err or None,
+            'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
+        }}
+
+    if action == 'start':
+        from commerce.grant import grant_issuer
+        rec_ok, rec_err = is_reconciler_healthy()
+        if not rec_ok:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'后台对账服务未运行，无法启动收银阀门：{rec_err}',
+            }}
+        try:
+            await asyncio.to_thread(grant_issuer.public_info)
+        except Exception as exc:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'支付凭证签名器未就绪，无法启动收银阀门：{exc}',
+            }}
+        if not provider_id:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': 'payment_cashier 尚未绑定支付通道：请点卡片右上角 ⚙ 选择支付通道（需先在 设置 → 支付管理 中添加）。',
+            }}
+        provider = await asyncio.to_thread(payment_manager.get_provider, provider_id)
+        if not provider:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'支付通道 "{provider_id}" 不存在，请重新选择。',
+            }}
+        if not provider.get('enabled'):
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'支付通道 "{provider["display_name"]}" 已停用，请先在 设置 → 支付管理 中启用。',
+            }}
+        return {'code': 200, 'data': {
+            'state': 'running',
+            'provider_id': provider_id,
+            'provider_name': provider['display_name'],
+            'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
+        }}
+
+    # ── Safe LLM order actions ───────────────────────────────────────────────
+    # Fail-closed turn_id: NEVER fabricate a per-call timestamp ID when turn context is absent,
+    # otherwise same-turn self-confirm checks would silently disable themselves outside LLM turns.
+    turn_id = current_turn_id_var.get() or ''
+    origin_channel = current_origin_channel_var.get() or 'voice'
+
+    try:
+        if action == 'order_create':
+            bindings = await asyncio.to_thread(cashier_bindings_from_layout)
+            if instance_id not in bindings['wired_cashiers']:
+                return {'code': 200, 'data': {
+                    'error': '当前收银阀门未在画布上连接任何 x-payable 付费设备卡片（禁止跨卡片借用其他收银台）。',
+                }}
+            if not provider_id:
+                provider_id = await asyncio.to_thread(payment_manager.get_default_provider_id) or ''
+            if not provider_id:
+                return {'code': 200, 'data': {'error': '收银阀门未绑定支付通道，请管理员在画布卡片 ⚙ 中配置。'}}
+
+            target_tool = str(req.arguments.get('target_tool') or '').strip()
+            if not target_tool:
+                wired = bindings['cashier_to_targets'].get(instance_id, [])
+                if len(wired) == 1:
+                    target_tool = wired[0]['tool_name']
+                elif not wired:
+                    return {'code': 200, 'data': {'error': '当前收银阀门下方未连接任何 x-payable 付费设备卡片。'}}
+                else:
+                    names = ', '.join(t['tool_name'] for t in wired)
+                    return {'code': 200, 'data': {'error': f'绑定了多个付费设备，请显式指定 target_tool：{names}'}}
+
+            resolved = await asyncio.to_thread(
+                find_payable_target_for_cashier,
+                instance_id,
+                target_tool,
+                registry=mcp_client.registry,
+            )
+            if resolved is None:
+                return {'code': 200, 'data': {
+                    'error': f'未找到连在当前收银阀门下的付费工具 "{target_tool}"（请确认画布已用金色放行线连接）。',
+                }}
+            tgt_mcp_id, tgt_tool_name, payable_spec = resolved
+            target_action = str(req.arguments.get('target_action') or '').strip()
+            if target_action not in payable_spec.get('actions', []):
+                return {'code': 200, 'data': {
+                    'error': f'不支持的收费动作 "{target_action}"，可选：{", ".join(payable_spec.get("actions", []))}',
+                }}
+            params = req.arguments.get('params')
+            if not isinstance(params, dict):
+                return {'code': 200, 'data': {'error': 'params 必须是 JSON 对象'}}
+
+            res = await order_engine.create_order(
+                cashier_card_id=instance_id or 'payment_cashier',
+                provider_id=provider_id,
+                mcp_id=tgt_mcp_id,
+                tool_name=tgt_tool_name,
+                target_action=target_action,
+                params=params,
+                origin_channel=origin_channel,
+                order_timeout_s=card_cfg['order_timeout_s'],
+                max_queued_paid_orders=card_cfg['max_queued_paid_orders'],
+                quote_action=payable_spec.get('quote_action', 'quote'),
+                currency=payable_spec.get('currency', 'CNY'),
+                actor=f'llm_turn:{turn_id or "direct"}',
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        async def _load_owned_order(order_id: str) -> tuple[dict[str, typing.Any] | None, str | None]:
+            from commerce.store import commerce_store
+            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            if existing_ord and bound_cashier_id and existing_ord.get('cashier_card_id') != bound_cashier_id:
+                return existing_ord, '不允许跨收银台卡片操作其他收银台的订单。'
+            return existing_ord, None
+
+        async def _quote_action_for(existing_ord: dict[str, typing.Any] | None) -> str:
+            if not existing_ord:
+                return 'quote'
+            res_tgt = await asyncio.to_thread(
+                find_payable_target_for_cashier,
+                existing_ord.get('cashier_card_id') or instance_id,
+                existing_ord.get('tool_name', ''),
+                registry=mcp_client.registry,
+            )
+            return res_tgt[2].get('quote_action', 'quote') if res_tgt else 'quote'
+
+        if action == 'order_request_cancel':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            reason = str(req.arguments.get('reason') or 'customer requested cancel').strip()
+            if not order_id:
+                return {'code': 200, 'data': {'error': 'order_id is required'}}
+            _, err_msg = await _load_owned_order(order_id)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
+            res = await order_engine.request_cancel(
+                order_id=order_id,
+                reason=reason,
+                current_turn_id=turn_id,
+                confirm_timeout_s=card_cfg['confirm_timeout_s'],
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_request_modify':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            new_params = req.arguments.get('new_params')
+            target_action = req.arguments.get('target_action')
+            if not order_id or not isinstance(new_params, dict):
+                return {'code': 200, 'data': {'error': 'order_id and new_params (object) are required'}}
+            existing_ord, err_msg = await _load_owned_order(order_id)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
+            quote_action = await _quote_action_for(existing_ord)
+            res = await order_engine.request_modify(
+                order_id=order_id,
+                new_params=new_params,
+                current_turn_id=turn_id,
+                target_action=str(target_action).strip() if target_action else None,
+                quote_action=quote_action,
+                confirm_timeout_s=card_cfg['confirm_timeout_s'],
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_confirm_change':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            confirm_token = str(req.arguments.get('confirm_token') or '').strip()
+            if not order_id or not confirm_token:
+                return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
+            existing_ord, err_msg = await _load_owned_order(order_id)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
+            quote_action = await _quote_action_for(existing_ord)
+            res = await order_engine.confirm_change(
+                order_id=order_id,
+                confirm_token=confirm_token,
+                current_turn_id=turn_id,
+                order_timeout_s=card_cfg['order_timeout_s'],
+                max_queued_paid_orders=card_cfg['max_queued_paid_orders'],
+                quote_action=quote_action,
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_abort_change':
+            order_id = str(req.arguments.get('order_id') or '').strip()
+            confirm_token = str(req.arguments.get('confirm_token') or '').strip()
+            if not order_id or not confirm_token:
+                return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
+            _, err_msg = await _load_owned_order(order_id)
+            if err_msg:
+                return {'code': 200, 'data': {'error': err_msg}}
+            res = await order_engine.abort_change(
+                order_id=order_id,
+                confirm_token=confirm_token,
+                current_turn_id=turn_id,
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        if action == 'order_status':
+            order_id = str(req.arguments.get('order_id') or '').strip() or None
+            if order_id and bound_cashier_id:
+                _, err_msg = await _load_owned_order(order_id)
+                if err_msg:
+                    return {'code': 200, 'data': {'error': err_msg}}
+            res = await order_engine.get_order_status(
+                order_id=order_id,
+                cashier_card_id=bound_cashier_id or None,
+            )
+            return {'code': 200, 'data': {'result': res}}
+
+        return {'code': 200, 'data': {'error': f'Unsupported payment_cashier action: {action}'}}
+    except OrderError as exc:
+        return {'code': 200, 'data': {'error': str(exc), 'code': exc.code}}
+    except Exception as exc:
+        from payment.adapter import ProviderConfigError, ProviderOperationError
+        if isinstance(exc, (ProviderConfigError, ProviderOperationError)):
+            return {'code': 200, 'data': {'error': str(exc), 'code': getattr(exc, 'code', 'provider_error')}}
+        raise
+
+
 @router.post('/{mcp_id}/call')
 async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
-                        timeout_s: typing.Optional[float] = None):
+                        timeout_s: typing.Optional[float] = None,
+                        request: fastapi.Request = None):
     """Call a tool on an MCP server and return the result.
 
     `timeout_s` bounds the whole request. **默认仍然是不限时**，而那对 `start`
@@ -1233,6 +1558,12 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             elif action == 'info':
                 return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/remote_control/image', 'format': 'image/jpeg'}]}}
             return {'code': 200, 'data': None}
+        if req.tool == 'payment_cashier':
+            # Auth contract: FastAPI always injects `request: fastapi.Request` for HTTP POST
+            # `/api/mcp/agentcore/call` (restricting HTTP callers to lifecycle actions only),
+            # whereas internal in-process LLM dispatch (`mcp_client._dispatch_internal`) invokes
+            # `mcp_call_tool` directly with `request=None` alongside Core-bound `current_cashier_card_id_var`.
+            return await _handle_payment_cashier_call(req, from_http=request is not None)
         return await _handle_agentcore_call(req)
 
     # ── Handle internal channel MCP ──
@@ -1386,8 +1717,21 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             tool_obj = next((t for t in tools_list if isinstance(t, dict) and t.get('name') == req.tool), None)
             if tool_obj:
                 input_schema = tool_obj.get('inputSchema')
+            # Core Payment Gate on manual/HTTP card calls: read live registry payable spec
+            # first (so absent/stale persisted inputSchema can never fail open), strip spoofed
+            # internal keys, and block direct paid actions unconditionally when enforced.
+            import mcp_client as _mc
+            from commerce.gate import enforce_tool_call_payment_gate
+            final_args, _blocked, _block_msg = await enforce_tool_call_payment_gate(
+                mcp_id,
+                req.tool,
+                final_args,
+                registry=_mc.registry,
+                fallback_input_schema=input_schema,
+            )
+            if _blocked:
+                return {'code': 403, 'message': _block_msg, 'data': None}
             if input_schema:
-                import mcp_client as _mc
                 final_args, transfer_error = await _mc._transfer_file_args(
                     mcp_id, target['url'], input_schema, final_args)
                 if transfer_error:

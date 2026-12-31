@@ -30,6 +30,7 @@ class HookBinding:
 
 _registry: dict[str, list[HookBinding]] = {}
 _fire_log: deque = deque(maxlen=30)
+_fail_closed_counts: dict[tuple[str, str, str, str], int] = {}
 
 
 def register(mcp_id: str, tool_name: str, x_hooks: dict):
@@ -46,11 +47,41 @@ def register(mcp_id: str, tool_name: str, x_hooks: dict):
         binding = HookBinding(mcp_id=mcp_id, tool=tool_name, action=action, params=params)
         if hook_id not in _registry:
             _registry[hook_id] = []
-        # Avoid duplicate bindings (same mcp_id + tool + action)
-        existing = [(b.mcp_id, b.tool, b.action) for b in _registry[hook_id]]
-        if (mcp_id, tool_name, action) not in existing:
+        # Deduplicate by (mcp_id, tool, action), refreshing params in-place so rotated
+        # per-process hook tokens survive driver container restarts without restarting Core.
+        matched = next(
+            (b for b in _registry[hook_id] if (b.mcp_id, b.tool, b.action) == (mcp_id, tool_name, action)),
+            None,
+        )
+        if matched is not None:
+            if matched.params != (params or {}):
+                matched.params = dict(params or {})
+                print(f'[hooks] refreshed params: {hook_id} → {mcp_id}/{tool_name}.{action}')
+        else:
             _registry[hook_id].append(binding)
             print(f'[hooks] registered: {hook_id} → {mcp_id}/{tool_name}.{action}')
+
+
+def sync_device(mcp_id: str, tool_hooks: list[tuple[str, Any]]):
+    """Synchronize all x-hooks for a device: refresh rotated params in place and prune removed actions."""
+    desired: set[tuple[str, str, str]] = set()
+    for tool_name, x_hooks in tool_hooks:
+        if not isinstance(x_hooks, dict) or not x_hooks:
+            continue
+        register(mcp_id, tool_name, x_hooks)
+        for hook_id, spec in x_hooks.items():
+            if isinstance(spec, dict):
+                desired.add((hook_id, tool_name, spec.get('action', '')))
+    for hook_id in list(_registry.keys()):
+        before = len(_registry[hook_id])
+        _registry[hook_id] = [
+            b for b in _registry[hook_id]
+            if b.mcp_id != mcp_id or (hook_id, b.tool, b.action) in desired
+        ]
+        if len(_registry[hook_id]) != before:
+            print(f'[hooks] pruned {before - len(_registry[hook_id])} stale binding(s) for {mcp_id} on {hook_id}')
+        if not _registry[hook_id]:
+            del _registry[hook_id]
 
 
 def unregister_device(mcp_id: str):
@@ -224,7 +255,36 @@ async def fire(hook_id: str, extra_params: dict | None = None, exclude_mcp_id: s
 
 
 async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware: bool = False) -> Any:
-    """Execute a single hook binding via direct tool call."""
+    """Execute a single hook binding via direct tool call.
+
+    Defense-in-depth: hooks are registered from driver-supplied `x-hooks` schemas, so enforce
+    Core's `x-payable` gate and strip grant keys before calling `call_tool_direct` (while
+    preserving `_hook_token` / `_core_hook` required by display hooks such as `avatar_screen`).
+    """
+    try:
+        from commerce.gate import enforce_tool_call_payment_gate
+        args, blocked, reason = await enforce_tool_call_payment_gate(
+            binding.mcp_id,
+            binding.tool,
+            args,
+            registry=mcp_client.registry,
+            fallback_action=binding.action,
+            authoritative_action=binding.action or None,
+            keep_hook_keys=True,
+        )
+        if blocked:
+            raise PermissionError(reason)
+    except PermissionError:
+        raise
+    except Exception as exc:
+        # Fail closed: never allow an unexpected error in the payment gate to let a driver
+        # x-hooks declaration bypass Core's x-payable check (bounded LRU throttle to avoid log floods).
+        from commerce.gate import bump_throttled_count
+        _fc_key = (binding.mcp_id, binding.tool, binding.action, type(exc).__name__)
+        cnt = bump_throttled_count(_fail_closed_counts, _fc_key)
+        if cnt == 1 or cnt == 10 or cnt % 50 == 0:
+            print(f'[hooks] FAIL-CLOSED: payment gate check failed for {binding.mcp_id}/{binding.tool}: {exc} [count={cnt}]')
+        raise PermissionError(f'Payment gate check failed for hook {binding.mcp_id}/{binding.tool}: {exc}') from exc
     if barrier_aware:
         return await mcp_client.call_tool_hook(binding.mcp_id, binding.tool, args, barrier_aware=True)
     return await mcp_client.call_tool_direct(binding.mcp_id, binding.tool, args)

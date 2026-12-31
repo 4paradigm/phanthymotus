@@ -36,6 +36,16 @@ resource/frame_rgb.jpg
 **/resource/certs/
 **/resource/channel_files/
 **/resource/qq-credentials/
+#   commerce       —— 本地开发态运行时订单账本 orders.db、Ed25519 签名私钥 private/ 与支付凭据 vault
+#                     （生产默认落在仓库外的 /opt/phanthy-motus/data/commerce/）
+**/resource/commerce/
+**/commerce/private/
+**/commerce/secrets/
+**/commerce/credentials/
+**/grant_private.key
+**/grant_hmac.key
+**/orders.db-wal
+**/orders.db-shm
 
 # llm_bench 的实际配置里有明文密钥，只有 bench.yaml.example 进库。
 # 这个模式只匹配 bench.yaml 本身，不影响 bench.yaml.example。

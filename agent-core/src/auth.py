@@ -6,6 +6,7 @@ Read once at startup. Restart container to apply .env changes.
 """
 
 import pathlib
+import re
 
 from fastapi import Request, WebSocket
 from fastapi.responses import JSONResponse
@@ -100,6 +101,15 @@ async def auth_middleware(request: Request, call_next):
             and request.method == 'POST' and _from_loopback(request)):
         return await call_next(request)
     if path.startswith('/api/channel/webhook/'):
+        return await call_next(request)
+    # Payment gateway webhooks & external OMS inbound orders authenticate via
+    # provider-specific cryptographic signatures (HMAC/platform certs), not ACCESS_TOKEN.
+    # Invariant: every path exempted here MUST verify its provider signature inside
+    # `api/payment.py::payment_webhook` or `api/payment.py::external_oms_order` (returning 403 on unknown/invalid).
+    if request.method == 'POST' and '..' not in path and '%2e' not in path.lower() and (
+        re.fullmatch(r'/api/payment/webhook/[^/]+', path)
+        or re.fullmatch(r'/api/commerce/external/[^/]+/orders', path)
+    ):
         return await call_next(request)
     # MCP registration from driver containers
     if path == '/api/mcp' and request.method == 'POST':

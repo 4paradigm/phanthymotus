@@ -170,10 +170,23 @@ async def refresh_one(peer: dict) -> int:
         # tool call blocked all local actuation. A malformed `resource` from the far
         # side falls back to None via parse_resources, i.e. to that same
         # conservative reading, never to "conflicts with nothing".
+        from commerce.gate import parse_payable_spec
         remote_meta = acp_meta.get(remote) or {}
+        raw_payable = remote_meta.get('payable')
+        if isinstance(raw_payable, dict):
+            payable_spec = parse_payable_spec({'x-payable': raw_payable})
+        else:
+            payable_spec = (
+                parse_payable_spec(schema.get('inputSchema'))
+                or parse_payable_spec(schema.get('parameters'))
+                or parse_payable_spec(schema)
+            )
         tool_meta[local] = {
             'completion': remote_meta.get('completion'),
             'resource': mcp_client.parse_resources(remote_meta.get('resource')),
+            'payable': payable_spec,
+            'mcp_id': mcp_id,
+            'tool_name': tool,
         }
 
     mcp_client.registry[mcp_id] = {

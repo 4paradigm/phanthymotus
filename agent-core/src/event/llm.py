@@ -1818,6 +1818,7 @@ class Event:
         self._subagent_mgr = None             # SubagentManager instance
         self._bound_instance_ids: dict = {}   # full_name → card_id (canvas binding)
         self._bound_reply_instances: list[str] = []
+        self._bound_cashier_instances: list[str] = []
 
     async def __aenter__(self):
         global _event_instance
@@ -1936,13 +1937,19 @@ class Event:
         cards = layout.get('cards', [])
         exec_conns = layout.get('execConnections', [])
 
-        # 找到 agentcore 卡片的 cardId
-        core_card_ids = {c['id'] for c in cards if c.get('mcpId') == 'agentcore'}
+        # 找到 agentcore 的 decision_core 卡片 cardId（排除同属 agentcore 的 payment_cashier 等）
+        core_card_ids = {
+            c['id'] for c in cards
+            if c.get('mcpId') == 'agentcore' and c.get('toolName') in (None, '', 'decision_core')
+        }
 
         # 从 executor connections 直接收集绑定的工具 schemas
         schemas = []
+        seen_schema_names = set()
         self._bound_instance_ids = {}  # full_name → card_id (for multiInstance tools)
         self._bound_reply_instances = []
+        self._bound_cashier_instances = []
+        wired_cashier_ids = []
         for ec in exec_conns:
             if ec.get('fromCardId') not in core_card_ids:
                 continue
@@ -1951,12 +1958,16 @@ class Event:
             card_id = ec.get('toCardId', '')
             if not mcp_id or not tool_name:
                 continue
+            if mcp_id == 'agentcore' and tool_name == 'payment_cashier' and card_id:
+                wired_cashier_ids.append(card_id)
+                if card_id not in self._bound_cashier_instances:
+                    self._bound_cashier_instances.append(card_id)
             # 从 mcp_client registry 中取该工具的 schema
             info = mcp_client.registry.get(mcp_id)
             if not info or not info.get('online'):
                 continue
             full_name = f"mcp__{mcp_id}__{tool_name}"
-            if card_id and full_name != 'mcp__channel__channel_reply':
+            if card_id and full_name not in ('mcp__channel__channel_reply', 'mcp__agentcore__payment_cashier'):
                 self._bound_instance_ids[full_name] = card_id
             # present_to_llm 而不是直接用生料：它负责滤掉 processor 的系统 action
             # （start/stop/config/info —— 插件生命周期归画布管，不归 LLM 管）并注入
@@ -1978,7 +1989,9 @@ class Event:
                             self._bound_reply_instances.append(card_id)
                         if already_exposed:
                             continue
-                    schemas.append(presented)
+                    if presented['name'] not in seen_schema_names:
+                        seen_schema_names.add(presented['name'])
+                        schemas.append(presented)
             else:
                 # 检查是否有拆分的子工具（x-action-params 拆分）
                 for split_name in info.get('tool_groups', {}).get(tool_name, []):
@@ -1988,11 +2001,50 @@ class Event:
                     presented = mcp_client.present_to_llm(
                         s, _meta.get(split_name),
                         split_action=_split.get(split_name, {}).get('action'))
-                    if presented is None:
+                    if presented is None or presented['name'] in seen_schema_names:
                         continue
+                    seen_schema_names.add(presented['name'])
                     schemas.append(presented)
                     if card_id:
                         self._bound_instance_ids[split_name] = card_id
+
+        # 经由 payment_cashier 放行的 x-payable 卡片：向 LLM 暴露其只读动作（如 menu/status），
+        # 同时由 present_to_llm 裁掉收费执行动作与内部报价动作。
+        if wired_cashier_ids:
+            payable_conns = layout.get('payableConnections', []) or []
+            card_by_id = {c.get('id'): c for c in cards if isinstance(c, dict) and c.get('id')}
+            for pc in payable_conns:
+                if pc.get('fromCardId') not in wired_cashier_ids:
+                    continue
+                to_card = card_by_id.get(pc.get('toCardId')) or {}
+                pmcp_id = pc.get('toMcpId') or to_card.get('mcpId') or ''
+                ptool = pc.get('toToolName') or to_card.get('toolName') or ''
+                if not pmcp_id or not ptool:
+                    continue
+                pinfo = mcp_client.registry.get(pmcp_id)
+                if not pinfo or not pinfo.get('online'):
+                    continue
+                pfull = f"mcp__{pmcp_id}__{ptool}"
+                pmeta = pinfo.get('tool_meta', {})
+                psplit = pinfo.get('split_map', {})
+                pschema = pinfo.get('schemas', {}).get(pfull)
+                if pschema:
+                    presented = mcp_client.present_to_llm(pschema, pmeta.get(pfull))
+                    if presented is not None and presented['name'] not in seen_schema_names:
+                        seen_schema_names.add(presented['name'])
+                        schemas.append(presented)
+                else:
+                    for split_name in pinfo.get('tool_groups', {}).get(ptool, []):
+                        s = pinfo.get('schemas', {}).get(split_name)
+                        if not s:
+                            continue
+                        presented = mcp_client.present_to_llm(
+                            s, pmeta.get(split_name),
+                            split_action=psplit.get(split_name, {}).get('action'))
+                        if presented is None or presented['name'] in seen_schema_names:
+                            continue
+                        seen_schema_names.add(presented['name'])
+                        schemas.append(presented)
 
         # Peer tools are deliberately **not** added here. They reach the model
         # through the `peer_tools` / `peer_call` pair instead (peer/delegation.py),
@@ -2755,6 +2807,15 @@ class Event:
 
         # 性能追踪（开放 span 式）
         _trace_id = str(uuid4())
+        from commerce.gate import current_origin_channel_var, current_turn_id_var
+        current_turn_id_var.set(_trace_id)
+        _chan_ids = _trigger_channel_ids(trigger_event)
+        _chan_msg_ids = trigger_event.get('_channel_message_ids') or []
+        if _chan_ids:
+            _origin_ch = f'channel:{_chan_ids[0]}' + (f':{_chan_msg_ids[0]}' if _chan_msg_ids else '')
+        else:
+            _origin_ch = str(trigger_event.get('source') or 'voice')
+        current_origin_channel_var.set(_origin_ch)
         _turn_start_ts = time.time()
         _spans = []  # 收集所有 span
         _spans_committed = 0  # 已落盘的 span 数（turn 跑到一半也提交，见 _flush_spans）
@@ -2838,6 +2899,7 @@ class Event:
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
         bound_reply_instances = self._bound_reply_instances
+        bound_cashier_instances = self._bound_cashier_instances
         system_tools = list(self._sys_tools.values())
         from event.desktop import search_configured
         if not search_configured():
@@ -3235,6 +3297,29 @@ class Event:
                                     source_message_id=args.get('source_message_id', ''),
                                     trusted_bot_id=args.get('trusted_bot_id', ''),
                                 )
+                        is_cashier_tool = (
+                            name == 'mcp__agentcore__payment_cashier'
+                            or name.startswith('mcp__agentcore__payment_cashier__')
+                        )
+                        bound_cashier_id = ''
+                        if is_cashier_tool and bound_cashier_instances:
+                            if len(bound_cashier_instances) == 1:
+                                bound_cashier_id = bound_cashier_instances[0]
+                            else:
+                                from commerce.gate import resolve_cashier_instance
+                                bound_cashier_id, route_error = await asyncio.to_thread(
+                                    resolve_cashier_instance,
+                                    bound_cashier_instances,
+                                    action=str(args.get('action') or ''),
+                                    target_tool=str(args.get('target_tool') or ''),
+                                    order_id=str(args.get('order_id') or ''),
+                                )
+                        elif is_cashier_tool:
+                            bound_cashier_id = self._bound_instance_ids.get(name, '')
+                        if is_cashier_tool and bound_cashier_id:
+                            # Always overwrite model-supplied instance_id with the Core-bound cashier
+                            # card_id so the LLM cannot spoof a sibling cashier card's bindings/provider.
+                            args['instance_id'] = bound_cashier_id
                         elif name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
                         if name != 'mcp__channel__channel_reply' and _is_utterance(name):
@@ -3244,6 +3329,13 @@ class Event:
                         if route_error:
                             _dispatch_ok = False
                             result = route_error
+                        elif is_cashier_tool and bound_cashier_id:
+                            from commerce.gate import current_cashier_card_id_var
+                            _cashier_tok = current_cashier_card_id_var.set(bound_cashier_id)
+                            try:
+                                result = await mcp_client.call_tool(name, args)
+                            finally:
+                                current_cashier_card_id_var.reset(_cashier_tok)
                         else:
                             result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方

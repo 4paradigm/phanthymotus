@@ -931,6 +931,8 @@ def _acp_meta_for(schemas: list[dict]) -> dict:
             # frozenset is not JSON; sorted list keeps it stable across refreshes so
             # a bridge diff does not churn.
             entry['resource'] = sorted(resource)
+        if meta.get('payable'):
+            entry['payable'] = meta['payable']
         if entry:
             out[name] = entry
     return out

@@ -185,7 +185,7 @@ export function renderSidebar(mcps, topicStatuses = {}) {
 
 // ── Section builders ──────────────────────────────────────────────────────────
 
-const _TYPE_ORDER = ['controller', 'sensor', 'actuator', 'processor', ''];
+const _TYPE_ORDER = ['controller', 'cashier', 'sensor', 'actuator', 'processor', ''];
 
 function _buildSection(mcp) {
   const name = mcp.server_name || mcp.name || mcp.id;
@@ -1112,6 +1112,37 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
         key, savedValues[key] || '');
     } else if (def.format === 'llm-source') {
       input = _llmSourceInput(key, savedValues[key] ?? def.default ?? 'cloud');
+    } else if (def.format === 'payment-provider-select') {
+      input = document.createElement('select');
+      input.className = 'tool-config-input';
+      input.dataset.key = key;
+      const saved = savedValues[key] || '';
+      const loadingOpt = document.createElement('option');
+      loadingOpt.value = '';
+      loadingOpt.textContent = '加载支付通道中…';
+      input.appendChild(loadingOpt);
+      fetch('/api/payment/providers').then(r => r.json()).then(data => {
+        input.innerHTML = '';
+        const providers = data.providers || [];
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = providers.length ? '-- 请选择支付通道 --' : '-- 请先在 设置 → 支付管理 添加通道 --';
+        input.appendChild(placeholder);
+        for (const p of providers) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.textContent = `${p.display_name} (${p.provider_type})${p.is_mock ? ' [MOCK]' : ''}${p.enabled ? '' : ' [已停用]'}`;
+          if (saved === p.id) opt.selected = true;
+          input.appendChild(opt);
+        }
+        if (saved) input.value = saved;
+      }).catch(() => {
+        input.innerHTML = '';
+        const errOpt = document.createElement('option');
+        errOpt.value = '';
+        errOpt.textContent = '加载支付通道失败';
+        input.appendChild(errOpt);
+      });
     } else if (def.format === 'channel-select') {
       input = document.createElement('select');
       input.className = 'tool-config-input';
@@ -1508,6 +1539,37 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
         key, vals[key] || '');
     } else if (def.format === 'llm-source') {
       input = _llmSourceInput(key, savedValues[key] ?? def.default ?? 'cloud');
+    } else if (def.format === 'payment-provider-select') {
+      input = document.createElement('select');
+      input.className = 'tool-config-input';
+      input.dataset.key = key;
+      const saved = vals[key] || '';
+      const loadingOpt = document.createElement('option');
+      loadingOpt.value = '';
+      loadingOpt.textContent = '加载支付通道中…';
+      input.appendChild(loadingOpt);
+      fetch('/api/payment/providers').then(r => r.json()).then(data => {
+        input.innerHTML = '';
+        const providers = data.providers || [];
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = providers.length ? '-- 请选择支付通道 --' : '-- 请先在 设置 → 支付管理 添加通道 --';
+        input.appendChild(placeholder);
+        for (const p of providers) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.textContent = `${p.display_name} (${p.provider_type})${p.is_mock ? ' [MOCK]' : ''}${p.enabled ? '' : ' [已停用]'}`;
+          if (saved === p.id) opt.selected = true;
+          input.appendChild(opt);
+        }
+        if (saved) input.value = saved;
+      }).catch(() => {
+        input.innerHTML = '';
+        const errOpt = document.createElement('option');
+        errOpt.value = '';
+        errOpt.textContent = '加载支付通道失败';
+        input.appendChild(errOpt);
+      });
     } else if (def.format === 'channel-select') {
       input = document.createElement('select');
       input.className = 'tool-config-input';

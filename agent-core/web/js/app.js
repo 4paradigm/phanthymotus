@@ -18,6 +18,7 @@ import { initAccount }       from './account.js';
 import { initHistory }       from './history.js';
 import { initNetwork }       from './network.js';
 import { initChannels }      from './channels.js';
+import { initPayments }      from './payments.js';
 import { initPeers }         from './peers.js';
 import { initMobile }        from './mobile.js';
 import { initPerformance }   from './performance.js';
@@ -56,6 +57,7 @@ async function main() {
   initHistory();
   initNetwork();
   initChannels();
+  initPayments();
   initPeers();
   initPerformance();
   initBenchmark();

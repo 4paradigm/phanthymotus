@@ -94,7 +94,7 @@ See the [architecture diagram](README.md#architecture) for how these layers conn
 - **Data Plane**: ROS2 DDS → `ros2_bridge.py` (daemon thread) → `inspection.py` fan-out → WebSocket `/ws/bus/{topic}`
 - **Control Plane**: MCP HTTP JSON-RPC 2.0 (Agent Core → hardware/perception)
 - **Activity Stream**: WebSocket `/ws/motus` (real-time agent decision broadcast)
-- **Tool Types**: every MCP tool declares a `type` — `sensor`, `actuator`, `processor`, or `resource`. The type drives dispatch behaviour: consecutive `sensor` calls are batched in parallel, while `actuator` and `processor` calls pass through the ACP barrier and wait for pending actions to complete first (`_needs_barrier()` in `agent-core/src/event/llm.py`). Tools with no declared type default to barrier-guarded
+- **Tool Types**: every MCP tool declares a `type` — `sensor`, `actuator`, `processor`, `resource`, or `cashier` (internal payment-gate card rendered with dedicated canvas wiring ports). The type drives dispatch behaviour: consecutive `sensor` calls are batched in parallel, while `actuator`, `processor`, and `cashier` calls pass through the ACP barrier and wait for pending actions to complete first (`_needs_barrier()` in `agent-core/src/event/llm.py`). Tools with no declared type default to barrier-guarded
 
 ### Core Flow
 
@@ -116,8 +116,18 @@ All paths relative to `agent-core/`:
 | `src/api/inspection.py` | DDS topic monitoring, WS `/ws/bus/{topic}` |
 | `src/api/mcp_manage.py` | MCP device registration + tool discovery |
 | `src/api/canvas.py` | Visual canvas state persistence |
+| `src/api/payment.py` | Payment provider, unified pricing, order/refund & signed webhook/external-OMS routes |
+| `src/commerce/` | Order FSM (`fsm.py`), pricebook (`pricing.py`), Ed25519 grant issuer (`grant.py`), double gate (`gate.py`), fulfillment dispatcher, auto-refund & reconciler |
+| `src/payment/` | Payment provider adapters (WeChat Native v3, Alipay F2F, aggregator, cloud cashier, external OMS, mock) & `0600` credential vault (`vault.py`) |
 | `src/config.py` | SQLite ConfigDB, seeds defaults and de-dupes the MCP list on startup |
 | `src/prompt.py` | Layered prompt construction (L1 system → L4 trigger) |
+
+### Commerce & Payable Devices (`motus.payable/1`)
+
+- **Cross-repo contract**: Drivers opt into payment gating by declaring `x-payable` (`protocol: "motus.payable/1"`) in their MCP `inputSchema`; see `phanthymotus-driver/README_dev.md` § "Payable Devices (motus.payable/1)" for the full schema, Ed25519 grant verification, and `PRE_DISPATCH_*` error-code specification.
+- **Canvas & DDS**: The internal `payment_cashier` card connects `decision_core` → `payment_cashier` → `x-payable` devices via `payableConnections`, emits order updates on DDS topic `/payment/orders` (`data/json`) and system hooks `on_order_updated` / `on_order_closed`.
+- **Auth boundaries**: All `/api/payment/*` and `/api/orders/*` mutating routes enforce `require_browser`; HTTP `POST /api/mcp/agentcore/call` rejects `payment_cashier` order actions with HTTP `403` (only canvas lifecycle actions are allowed over HTTP; LLM order calls run in-process with Core-bound `current_cashier_card_id_var`); only `POST /api/payment/webhook/{provider_id}` and `POST /api/commerce/external/{provider_id}/orders` are exempted in `src/auth.py` and verify cryptographic provider signatures before querying gateway truth or creating orders. Runtime payment secrets and Ed25519 signing keys (`**/resource/commerce/`, `**/commerce/private/`, `**/commerce/credentials/`) are gitignored and must never be committed.
+- **Provisional hardware timing thresholds**: `OrderReconciler` (`MAX_FULFILLING_WAIT_S=1800`, `DISPATCHING_STALE_S=45`, `CREATING_STALE_S=45`), `FulfillmentDispatcher` (`PRE_DISPATCH_BUSY` 24-retry / `min(15s, 2s*n)` backoff), and `payment_cashier` defaults (`order_timeout_s=180`, `confirm_timeout_s=30`) are currently uncalibrated provisional values (all timeout/ambiguous paths escalate to `MANUAL_REVIEW` rather than blind-refunding) and MUST be calibrated against a recorded physical QarmBot ArmCafe end-to-end run before enabling `ARMCAFE_PAYMENT_REQUIRED=1` in unattended production.
 
 ## MCP Protocol
 
@@ -179,7 +189,7 @@ All runtime configuration is managed through the Web UI and persisted to SQLite 
 ## Code Style
 
 - Python: Follow PEP 8, use type hints where practical
-- JavaScript: No build step required, vanilla JS
+- JavaScript: No build step required, vanilla JS (run unit tests with `node --test agent-core/web/js/*.test.mjs`)
 - Keep dependencies minimal
 
 ## License

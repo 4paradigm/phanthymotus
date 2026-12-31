@@ -10395,3 +10395,286 @@ html, body {
 @media (max-width: 760px) {
   .bm-tl-r { grid-template-columns: 1fr 52px 1fr; gap: 6px; }
 }
+
+/* ── Payment Cashier Card, Payable Ports & Unified Payment Modal ─────────────── */
+.cap-type-badge.cashier {
+  background: rgba(194, 120, 3, 0.14);
+  color: #B45309;
+  border: 1px solid rgba(194, 120, 3, 0.28);
+}
+.cap-payable-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 17px;
+  height: 17px;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  background: rgba(194, 120, 3, 0.14);
+  color: #B45309;
+  border: 1px solid rgba(194, 120, 3, 0.35);
+  vertical-align: middle;
+}
+.canvas-card.cashier {
+  border-color: rgba(194, 120, 3, 0.45);
+}
+.canvas-card.payable-target {
+  box-shadow: 0 0 0 2px rgba(194, 120, 3, 0.55), 0 4px 16px rgba(194, 120, 3, 0.18);
+}
+.canvas-port.payable {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  border: 2px solid #C27803;
+}
+.canvas-port.payable::after {
+  border-radius: 2px;
+  background: #C27803;
+  inset: 3px;
+}
+.canvas-port.payable:hover {
+  transform: scale(1.25);
+  border-color: #92400E;
+  box-shadow: 0 0 0 3px rgba(194, 120, 3, 0.2), 0 2px 8px rgba(0, 0, 0, 0.15);
+}
+.canvas-port.payable:hover::after { background: #92400E; }
+
+.connector-line.payable-conn {
+  stroke: #C27803;
+  color: #C27803;
+  stroke-dasharray: 8 4;
+}
+.connector-line.payable-conn:hover {
+  stroke: #92400E;
+  color: #92400E;
+}
+.connector-temp.payable-temp {
+  stroke: #C27803;
+}
+
+.payment-modal {
+  width: min(920px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+.payment-tabs {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  margin-right: 12px;
+}
+.payment-tab-btn {
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.payment-tab-btn.active {
+  background: var(--accent-soft, rgba(59, 130, 246, 0.12));
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.payment-body {
+  overflow-y: auto;
+  padding: 16px;
+}
+.payment-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.payment-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.payment-provider-list,
+.payment-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.payment-provider-card,
+.payment-order-card,
+.payment-form-card,
+.payment-price-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--bg-card);
+  margin-bottom: 10px;
+}
+.payment-order-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+}
+.payment-order-main { flex: 1; min-width: 0; }
+.pay-order-qr {
+  width: 112px;
+  height: 112px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px;
+  background: #fff;
+}
+.pay-order-qr svg { width: 100%; height: 100%; display: block; }
+.payment-provider-title,
+.payment-order-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.payment-provider-meta,
+.payment-order-money {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.payment-order-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pay-item-chip {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--bg-subtle, rgba(0, 0, 0, 0.04));
+  border: 1px solid var(--border);
+}
+.payment-provider-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.pay-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.pay-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.pay-badge.ok { background: rgba(5, 150, 105, 0.14); color: #047857; }
+.pay-badge.warn { background: rgba(217, 119, 6, 0.15); color: #B45309; }
+.pay-badge.err { background: rgba(220, 38, 38, 0.14); color: #B91C1C; }
+.pay-badge.primary { background: rgba(37, 99, 235, 0.14); color: #1D4ED8; }
+.pay-badge.muted { background: rgba(100, 116, 139, 0.14); color: var(--text-muted); }
+.pay-unpriced { color: #B91C1C; }
+.payment-health-note {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.payment-health-note.error { color: #B91C1C; }
+.payment-alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(220, 38, 38, 0.4);
+  background: rgba(220, 38, 38, 0.08);
+  color: #991B1B;
+  font-size: 12.5px;
+}
+.payment-form-title {
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.payment-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.payment-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.payment-field.span-2 { grid-column: span 2; }
+.payment-field input,
+.payment-field select,
+.payment-field textarea {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input, var(--bg-card));
+  color: var(--text);
+  font-size: 12.5px;
+}
+.payment-risk-details {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.payment-form-checks {
+  display: flex;
+  gap: 16px;
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+.payment-form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.payment-price-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.payment-policy-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+}
+.payment-policy-controls input { width: 78px; padding: 3px 6px; }
+.payment-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.payment-table th,
+.payment-table td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+}
+@media (max-width: 720px) {
+  .payment-form-grid { grid-template-columns: 1fr; }
+  .payment-field.span-2 { grid-column: span 1; }
+}

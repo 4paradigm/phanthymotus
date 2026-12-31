@@ -53,6 +53,7 @@
           <button class="settings-dropdown-item" data-target="btn-history"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5V10H9"/><path d="M12 8v4.3l3 1.8"/></svg></span>历史日志</button>
           <button class="settings-dropdown-item" data-target="btn-agent-def"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.8v1.7M15 2.8v1.7M9 19.5v1.7M15 19.5v1.7M2.8 9h1.7M2.8 15h1.7M19.5 9h1.7M19.5 15h1.7"/></svg></span>智能体定义</button>
           <button class="settings-dropdown-item" data-target="btn-channels"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4.5H4A1.5 1.5 0 0 0 2.5 6v8.5A1.5 1.5 0 0 0 4 16h3.5l4 3.5V16H20a1.5 1.5 0 0 0 1.5-1.5V6A1.5 1.5 0 0 0 20 4.5z"/></svg></span>渠道</button>
+          <button class="settings-dropdown-item" data-target="btn-payments"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M2.5 10h19"/><path d="M6.5 15h4"/></svg></span>支付管理</button>
           <button class="settings-dropdown-item" data-target="btn-peers"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 20.5v-1.6a3.6 3.6 0 0 0-3.6-3.6H6.1a3.6 3.6 0 0 0-3.6 3.6v1.6"/><circle cx="9" cy="7.5" r="3.6"/><path d="M21.5 20.5v-1.6a3.6 3.6 0 0 0-2.7-3.5"/><path d="M16.2 4.1a3.6 3.6 0 0 1 0 6.9"/></svg></span>多机协同</button>
           <button class="settings-dropdown-item" data-target="btn-deploy"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3.5 7.5v9L12 21l8.5-4.5v-9L12 3z"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/></svg></span>部署</button>
           <button class="settings-dropdown-item" data-target="btn-performance"><span class="settings-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3 7 4-14 3 7h4"/></svg></span>性能</button>
@@ -75,6 +76,7 @@
       <button class="btn-ghost topbar-btn hidden" id="btn-skills">技能</button>
       <button class="btn-ghost topbar-btn hidden" id="btn-solutions">解决方案</button>
       <button class="btn-ghost topbar-btn hidden" id="btn-channels">渠道</button>
+      <button class="btn-ghost topbar-btn hidden" id="btn-payments">支付管理</button>
       <button class="btn-ghost topbar-btn hidden" id="btn-peers">多机协同</button>
       <button class="btn-ghost topbar-btn hidden" id="btn-reset">重置</button>
       <button class="btn-ghost topbar-btn hidden" id="btn-deploy">部署 ▾</button>
@@ -143,6 +145,9 @@
             </marker>
             <marker id="exec-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="strokeWidth">
               <path d="M0,0 L6,3 L0,6 Z" style="fill:#059669"/>
+            </marker>
+            <marker id="payable-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L6,3 L0,6 Z" style="fill:#C27803"/>
             </marker>
           </defs>
         </svg>
@@ -235,6 +240,11 @@
         <button class="settings-item" data-action="channels">
           <span class="settings-item-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4.5H4A1.5 1.5 0 0 0 2.5 6v8.5A1.5 1.5 0 0 0 4 16h3.5l4 3.5V16H20a1.5 1.5 0 0 0 1.5-1.5V6A1.5 1.5 0 0 0 20 4.5z"/></svg></span>
           <span class="settings-item-label">渠道</span>
+          <span class="settings-item-arrow">›</span>
+        </button>
+        <button class="settings-item" data-action="payments">
+          <span class="settings-item-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M2.5 10h19"/><path d="M6.5 15h4"/></svg></span>
+          <span class="settings-item-label">支付管理</span>
           <span class="settings-item-arrow">›</span>
         </button>
         <button class="settings-item" data-action="peers">
@@ -876,6 +886,26 @@
           <button class="btn-primary btn-sm" id="channel-user-form-add">Add</button>
         </div>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Payment Management Modal (Unified: Providers + Pricing + Orders/Refunds) -->
+<div class="modal-overlay hidden" id="payment-overlay">
+  <div class="modal payment-modal">
+    <div class="modal-header">
+      <span class="modal-title">支付管理</span>
+      <div class="payment-tabs">
+        <button class="payment-tab-btn active" data-tab="providers">支付通道</button>
+        <button class="payment-tab-btn" data-tab="pricing">商品与定价</button>
+        <button class="payment-tab-btn" data-tab="orders">订单与售后退款</button>
+      </div>
+      <button class="btn-icon" id="payment-close">✕</button>
+    </div>
+    <div class="modal-body payment-body">
+      <div class="payment-tab-panel" data-panel="providers" id="payment-providers-panel"></div>
+      <div class="payment-tab-panel hidden" data-panel="pricing" id="payment-pricing-panel"></div>
+      <div class="payment-tab-panel hidden" data-panel="orders" id="payment-orders-panel"></div>
     </div>
   </div>
 </div>
