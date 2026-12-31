@@ -733,8 +733,8 @@ class SavedNavigationNode(Node):
                 # Cold-start consensus guard: prevent single-frame low-inlier or
                 # proximity-only (loop=0) false relocalizations from locking a wrong
                 # initial pose. RGB cold starts require a global BoW loop closure
-                # (loop_id > 0); high-confidence matches (inliers >= 45) lock
-                # immediately, weaker matches require a 2nd consistent match within 6 s.
+                # (loop_id > 0); high-confidence matches (inliers >= 35) lock
+                # immediately, weaker matches require a 2nd consistent match within 12 s.
                 loop_id = int(diag.get('loop_closure_id') or 0)
                 inliers = int(diag.get('visual_inliers') or 0)
                 if self._has_rgb_sub and loop_id <= 0:
@@ -745,10 +745,10 @@ class SavedNavigationNode(Node):
                         float(map_from_body[0, 3]), float(map_from_body[1, 3]),
                     )
                     return
-                if self._has_rgb_sub and inliers < 45:
+                if self._has_rgb_sub and inliers < 35:
                     cand = getattr(self, '_cold_candidate', None)
                     confirmed = False
-                    if cand is not None and (received_mono - cand[3]) <= 6.0:
+                    if cand is not None and (received_mono - cand[3]) <= 12.0:
                         try:
                             cand_pred = cand[1] @ np.linalg.solve(cand[2], odom_at_match)
                             c_xy = math.hypot(
