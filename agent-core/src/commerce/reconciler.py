@@ -22,14 +22,16 @@ class OrderReconciler:
     """Runs periodically in Agent Core lifespan to keep payment & fulfillment state consistent."""
 
     MAX_RECONCILE_ATTEMPTS = 5
-    # Conservative estimated ceiling (3x the 600s default driver order_timeout_s) before
-    # escalating a perpetually-running FULFILLING order to MANUAL_REVIEW.
+    # PROVISIONAL / UNMEASURED on physical QarmBot ArmCafe (calibrate during real-machine run
+    # before enabling ARMCAFE_PAYMENT_REQUIRED=1): conservative estimated ceiling (3x the 600s
+    # default driver order_timeout_s) before escalating a stuck FULFILLING order to MANUAL_REVIEW.
     MAX_FULFILLING_WAIT_S = 1800.0
     # Window after CANCELLED/EXPIRED during which polling-only deployments re-check gateway
     # truth for stray late payments that settled seconds after close/expiry.
     LATE_PAYMENT_POLL_WINDOW_S = 900.0
-    # Threshold after which an order stuck in DISPATCHING (exceeding 30s driver RPC timeout)
-    # is reconciled in-band without waiting for an Agent Core restart.
+    # PROVISIONAL / UNMEASURED on physical hardware: threshold after which an order stuck in
+    # DISPATCHING (exceeding 30s dispatch RPC timeout + 15s headroom) is reconciled in-band
+    # without waiting for an Agent Core restart.
     DISPATCHING_STALE_S = 45.0
 
     def __init__(
@@ -119,7 +121,7 @@ class OrderReconciler:
 
         provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
         from commerce.gate import get_payable_spec_for_tool
-        spec = get_payable_spec_for_tool(order['mcp_id'], order['tool_name']) or {}
+        spec = await asyncio.to_thread(get_payable_spec_for_tool, order['mcp_id'], order['tool_name']) or {}
         fulfill_status_action = str(spec.get('fulfill_status_action') or 'fulfill_status')
         try:
             res = await self._call_driver(
@@ -353,11 +355,13 @@ class OrderReconciler:
     async def tick(self) -> None:
         """One reconciliation sweep (testable directly without sleeping)."""
         now = time.time()
-        # Periodically refresh in-memory price_policy cache off the event loop so cross-process
-        # DB updates propagate without blocking prompt presentation.
+        # Periodically refresh in-memory price_policy & canvas cashier-binding caches off the
+        # event loop so cross-process / indirect DB updates propagate without blocking prompt presentation.
         if (now - self._last_policy_refresh) >= 10.0:
             self._last_policy_refresh = now
+            from commerce.gate import warm_cashier_bindings_cache
             await asyncio.to_thread(self._store.warm_policy_cache)
+            await asyncio.to_thread(warm_cashier_bindings_cache)
 
         # Poll all PENDING refunds across all orders (including duplicate-payment refunds attached
         # to already-FULFILLED orders which are excluded from list_active_orders).

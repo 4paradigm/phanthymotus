@@ -51,6 +51,34 @@ _SWEEP_INTERVAL = 10.0                  # background expiry check cadence
 _last_release_reason = ''
 
 _layout_rev = 0                         # bumped on every canvas_layout write
+_layout_refresh_tasks: set[asyncio.Task] = set()
+
+
+def _refresh_commerce_bindings_cache(layout: Optional[dict] = None) -> None:
+    """Keep commerce.gate's in-memory cashier bindings cache in sync with canvas_layout."""
+    try:
+        from commerce.gate import warm_cashier_bindings_cache
+        if layout is not None:
+            warm_cashier_bindings_cache(layout)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            warm_cashier_bindings_cache()
+            return
+        task = loop.create_task(asyncio.to_thread(warm_cashier_bindings_cache))
+        _layout_refresh_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            _layout_refresh_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    print(f'[canvas] commerce bindings cache refresh error: {type(exc).__name__}: {exc}')
+
+        task.add_done_callback(_done)
+    except Exception:
+        pass
 
 
 def _broadcast(event: dict) -> None:
@@ -78,7 +106,7 @@ def _broadcast_editor(reason: str) -> None:
                 'payload': {'editor': _editor_session, 'reason': reason}})
 
 
-def notify_layout_changed(session_id: str = '') -> None:
+def notify_layout_changed(session_id: str = '', layout: Optional[dict] = None) -> None:
     """Tell every client the saved layout changed, so readers can reload.
 
     `session_id` is the writer — clients use it to ignore the echo of their own
@@ -86,6 +114,7 @@ def notify_layout_changed(session_id: str = '') -> None:
     """
     global _layout_rev
     _layout_rev += 1
+    _refresh_commerce_bindings_cache(layout)
     _broadcast({'type': 'canvas_layout',
                 'payload': {'editor': session_id, 'rev': _layout_rev}})
 
@@ -360,7 +389,7 @@ async def save_layout(layout: CanvasLayout):
     # walks the saved cards — so its plugin instance would keep running forever.
     from api.config import stop_removed_cards
     await stop_removed_cards(old_cards, save_data.get('cards', []))
-    notify_layout_changed(session_id or '')
+    notify_layout_changed(session_id or '', layout=save_data)
     return {'code': 200}
 
 

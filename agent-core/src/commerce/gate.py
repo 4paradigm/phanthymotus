@@ -17,10 +17,50 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import threading
 from typing import Any
 
 import config
 from commerce.store import commerce_store
+
+
+_cashier_bindings_lock = threading.Lock()
+_cashier_bindings_cache: dict[str, Any] | None = None
+
+
+def _empty_cashier_bindings() -> dict[str, Any]:
+    return {
+        'wired_cashiers': set(),
+        'cashier_to_targets': {},
+        'target_to_cashier': {},
+        'target_to_cashiers': {},
+    }
+
+
+def _copy_cashier_bindings(b: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'wired_cashiers': set(b.get('wired_cashiers') or ()),
+        'cashier_to_targets': {k: [dict(it) for it in v] for k, v in (b.get('cashier_to_targets') or {}).items()},
+        'target_to_cashier': dict(b.get('target_to_cashier') or {}),
+        'target_to_cashiers': {k: list(v) for k, v in (b.get('target_to_cashiers') or {}).items()},
+    }
+
+
+def warm_cashier_bindings_cache(layout: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Compute and cache canvas cashier bindings in memory (call off event loop when layout is None)."""
+    bindings = cashier_bindings_from_layout(layout)
+    with _cashier_bindings_lock:
+        global _cashier_bindings_cache
+        _cashier_bindings_cache = _copy_cashier_bindings(bindings)
+    return bindings
+
+
+def get_cashier_bindings_cached() -> dict[str, Any]:
+    """Zero-SQLite in-memory lookup of canvas cashier bindings safe for synchronous prompt presentation."""
+    with _cashier_bindings_lock:
+        if _cashier_bindings_cache is None:
+            return _empty_cashier_bindings()
+        return _copy_cashier_bindings(_cashier_bindings_cache)
 
 
 # Propagated by event/llm.py per turn so order_request_*/order_confirm_change
@@ -143,6 +183,7 @@ def cashier_bindings_from_layout(layout: dict[str, Any] | None = None) -> dict[s
     """Inspect canvas_layout and return active cashier chains:
        decision_core --(execConnections)--> payment_cashier --(payableConnections)--> x-payable card.
     """
+    from_db = layout is None
     if layout is None:
         layout = config.main.get('canvas_layout', {}) or {}
     cards = layout.get('cards', []) or []
@@ -186,16 +227,25 @@ def cashier_bindings_from_layout(layout: dict[str, Any] | None = None) -> dict[s
             if from_id not in cids:
                 cids.append(from_id)
 
-    return {
+    result = {
         'wired_cashiers': wired_cashiers,
         'cashier_to_targets': cashier_to_targets,
         'target_to_cashier': target_to_cashier,
         'target_to_cashiers': target_to_cashiers,
     }
+    if from_db:
+        with _cashier_bindings_lock:
+            global _cashier_bindings_cache
+            _cashier_bindings_cache = _copy_cashier_bindings(result)
+    return result
 
 
 def cashier_card_config(card_id: str) -> dict[str, Any]:
-    """Read local instance config for a placed payment_cashier card."""
+    """Read local instance config for a placed payment_cashier card (call off event loop).
+
+    Defaults (`order_timeout_s=180`, `confirm_timeout_s=30`) are provisional/unmeasured pending
+    physical QarmBot ArmCafe end-to-end calibration before enabling `ARMCAFE_PAYMENT_REQUIRED=1`.
+    """
     saved = config.main.get(f'tool_config:agentcore:payment_cashier:{card_id}', None) or {}
     return {
         'payment_provider_id': str(saved.get('payment_provider_id') or '').strip(),
@@ -214,8 +264,9 @@ def is_payment_enforced(
 ) -> bool:
     """True if paid actions on (mcp_id, tool_name) MUST go through payment_cashier.
 
-    Defaults to zero-SQLite in-memory policy lookup (`use_cache=True`) so calling this
-    from synchronous `present_to_llm` on the async event loop never blocks on SQLite.
+    Defaults to strictly zero-SQLite in-memory policy AND layout-binding lookup (`use_cache=True`)
+    so calling this from synchronous `present_to_llm` or menu-overlay on the async event loop
+    never blocks on SQLite. Runtime call gates pass `use_cache=False` inside `asyncio.to_thread`.
     """
     if not payable_spec:
         return False
@@ -229,7 +280,11 @@ def is_payment_enforced(
         return False
     # Enforced if wired under a payment_cashier; in 'optional' mode only enforce when wired;
     # in default 'required' mode fail closed whenever driver declares require_grant.
-    bindings = cashier_bindings_from_layout()
+    bindings = (
+        get_cashier_bindings_cached()
+        if use_cache
+        else cashier_bindings_from_layout()
+    )
     if (mcp_id, tool_name) in bindings['target_to_cashier']:
         return True
     if mode == 'optional':
@@ -282,21 +337,24 @@ async def enforce_tool_call_payment_gate(
     """
     sanitized = dict(args or {})
     strip_internal_commerce_args(sanitized, keep_hook_keys=keep_hook_keys)
-    payable_spec = (
-        get_payable_spec_for_tool(mcp_id, tool_name, registry=registry)
-        or fallback_payable_spec
-        or parse_payable_spec(fallback_input_schema)
-    )
-    if not payable_spec:
-        return sanitized, False, ''
-    effective_action = sanitized.get('action') or fallback_action
-    blocked, reason = await asyncio.to_thread(
-        is_action_payment_blocked,
-        mcp_id,
-        tool_name,
-        effective_action,
-        payable_spec,
-    )
+
+    def _resolve_and_check() -> tuple[bool, str]:
+        payable_spec = (
+            get_payable_spec_for_tool(mcp_id, tool_name, registry=registry)
+            or fallback_payable_spec
+            or parse_payable_spec(fallback_input_schema)
+        )
+        if not payable_spec:
+            return False, ''
+        effective_action = sanitized.get('action') or fallback_action
+        return is_action_payment_blocked(
+            mcp_id,
+            tool_name,
+            effective_action,
+            payable_spec,
+        )
+
+    blocked, reason = await asyncio.to_thread(_resolve_and_check)
     return sanitized, blocked, reason
 
 

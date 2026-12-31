@@ -643,10 +643,12 @@ async def lifespan(app):
     # 预先初始化支付放行凭证公钥（仅写入 commerce/public/）并预热价目策略缓存（避免热路径同步读库）。
     # 若精简镜像缺少 cryptography 等依赖，降级告警而非阻断整个机器人启动（收费派单仍 Fail-Closed）。
     try:
+        from commerce.gate import warm_cashier_bindings_cache
         from commerce.grant import grant_issuer
         from commerce.store import commerce_store
         _grant_info = await loop.run_in_executor(None, grant_issuer.public_info)
         await loop.run_in_executor(None, commerce_store.warm_policy_cache)
+        await loop.run_in_executor(None, warm_cashier_bindings_cache)
         print(f'[startup] commerce payment grant ready (alg={_grant_info.get("alg")})')
     except Exception as _ce:
         print(f'[startup] CRITICAL: commerce payment init degraded ({type(_ce).__name__}: {_ce}); paid dispatch remains fail-closed')

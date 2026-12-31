@@ -207,9 +207,11 @@ class FulfillmentDispatcher:
                 # Branch ONLY on explicit structured pre-dispatch error_code from Core transport
                 # or the motus.payable/1 driver contract — NEVER guess from driver prose strings.
                 if err_code == 'PRE_DISPATCH_BUSY':
-                    # Dedicated counter (distinct from reconcile_attempts). Estimated budget: 24 retries
-                    # with backoff min(15s, 2s*n) spans ~300s (~5 min), conservatively covering an
-                    # external 2-cup brew + arm-park cycle before concluding machine unavailable.
+                    # Dedicated counter (distinct from reconcile_attempts).
+                    # PROVISIONAL / UNMEASURED on physical QarmBot ArmCafe (calibrate during real-machine
+                    # run before enabling ARMCAFE_PAYMENT_REQUIRED=1): 24 retries with backoff min(15s, 2s*n)
+                    # spans ~300s (~5 min), conservatively covering an external 2-cup brew + arm-park cycle
+                    # before concluding machine unavailable.
                     attempts = int(dispatching.get('dispatch_busy_attempts') or 0) + 1
                     if attempts <= 24:
                         backoff_s = min(15.0, 2.0 * attempts)
@@ -341,15 +343,20 @@ class FulfillmentDispatcher:
 
         if failed_keys:
             from commerce.gate import get_payable_spec_for_tool
-            spec = get_payable_spec_for_tool(fresh['mcp_id'], fresh['tool_name']) or {}
+            spec = await asyncio.to_thread(get_payable_spec_for_tool, fresh['mcp_id'], fresh['tool_name']) or {}
             fs_action = str(spec.get('fulfill_status_action') or 'fulfill_status')
-            rf = await self._refunds.auto_refund(
-                fresh['id'],
-                reason_code='DRIVER_CONFIRMED_ITEM_FAIL',
-                reason_detail=f'Failed items: {", ".join(failed_keys)}',
-                item_keys=failed_keys,
-                fulfill_status_action=fs_action,
-            )
+            try:
+                rf = await self._refunds.auto_refund(
+                    fresh['id'],
+                    reason_code='DRIVER_CONFIRMED_ITEM_FAIL',
+                    reason_detail=f'Failed items: {", ".join(failed_keys)}',
+                    item_keys=failed_keys,
+                    fulfill_status_action=fs_action,
+                )
+            except Exception as exc:
+                return await self._mark_needs_reconciliation(
+                    fresh, f'auto_refund failed for {failed_keys}: {type(exc).__name__}: {exc}', provider,
+                )
             await self._notify_external_oms(fresh, 'PARTIAL_FAILED' if succeeded_keys else 'FAILED', item_outcomes)
             await self.kick_next_queued(fresh['mcp_id'], fresh['tool_name'])
             return {'ok': rf.get('ok', False), 'failed_items': failed_keys, 'refund_result': rf}

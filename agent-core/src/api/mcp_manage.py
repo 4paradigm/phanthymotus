@@ -1112,7 +1112,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
         instance_id = bound_cashier_id
     else:
         instance_id = str(req.arguments.get('instance_id') or '').strip()
-    card_cfg = cashier_card_config(instance_id)
+    card_cfg = await asyncio.to_thread(cashier_card_config, instance_id)
     provider_id = card_cfg['payment_provider_id']
 
     if action == 'config':
@@ -1123,7 +1123,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
 
     if action == 'info':
         from commerce.grant import grant_issuer
-        bindings = cashier_bindings_from_layout()
+        bindings = await asyncio.to_thread(cashier_bindings_from_layout)
         targets = bindings['cashier_to_targets'].get(instance_id, [])
         provider = await asyncio.to_thread(payment_manager.get_provider, provider_id) if provider_id else None
         issuer_err = ''
@@ -1184,7 +1184,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
 
     try:
         if action == 'order_create':
-            bindings = cashier_bindings_from_layout()
+            bindings = await asyncio.to_thread(cashier_bindings_from_layout)
             if instance_id not in bindings['wired_cashiers']:
                 return {'code': 200, 'data': {
                     'error': '当前收银阀门未在画布上连接任何 x-payable 付费设备卡片（禁止跨卡片借用其他收银台）。',
@@ -1205,8 +1205,11 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
                     names = ', '.join(t['tool_name'] for t in wired)
                     return {'code': 200, 'data': {'error': f'绑定了多个付费设备，请显式指定 target_tool：{names}'}}
 
-            resolved = find_payable_target_for_cashier(
-                instance_id, target_tool, registry=mcp_client.registry,
+            resolved = await asyncio.to_thread(
+                find_payable_target_for_cashier,
+                instance_id,
+                target_tool,
+                registry=mcp_client.registry,
             )
             if resolved is None:
                 return {'code': 200, 'data': {
@@ -1274,7 +1277,8 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             if err_msg:
                 return {'code': 200, 'data': {'error': err_msg}}
             if existing_ord:
-                res_tgt = find_payable_target_for_cashier(
+                res_tgt = await asyncio.to_thread(
+                    find_payable_target_for_cashier,
                     existing_ord.get('cashier_card_id') or instance_id,
                     existing_ord.get('tool_name', ''),
                     registry=mcp_client.registry,
@@ -1303,7 +1307,8 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             if err_msg:
                 return {'code': 200, 'data': {'error': err_msg}}
             if existing_ord:
-                res_tgt = find_payable_target_for_cashier(
+                res_tgt = await asyncio.to_thread(
+                    find_payable_target_for_cashier,
                     existing_ord.get('cashier_card_id') or instance_id,
                     existing_ord.get('tool_name', ''),
                     registry=mcp_client.registry,

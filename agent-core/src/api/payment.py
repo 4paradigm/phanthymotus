@@ -195,18 +195,14 @@ async def toggle_provider(provider_id: str, req: ToggleProviderReq, request: fas
 
 # ── Unified Pricing ──────────────────────────────────────────────────────────
 
-@router.get('/payment/prices')
-async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
-    prices = await asyncio.to_thread(commerce_store.list_prices, mcp_id, tool_name)
-    policies = await asyncio.to_thread(commerce_store.list_price_policies)
-    audit = await asyncio.to_thread(commerce_store.list_price_audit, 30)
-
-    # Also include discovered x-payable tools from registered MCPs so empty catalogs appear in UI.
+def _discover_payable_tools_sync(policies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sync helper run off the event loop to inspect persisted MCP configs + live registry."""
     import config
     import mcp_client
     from commerce.gate import get_payable_spec_for_tool
+
     policy_by_key = {(p['mcp_id'], p['tool_name']): p for p in policies}
-    payable_tools = []
+    payable_tools: list[dict[str, Any]] = []
     for m in config.main.get('services', {}).get('mcp', []) or []:
         mid = m.get('id', '')
         for t in m.get('tools', []) or []:
@@ -224,6 +220,37 @@ async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
                     'actions': spec.get('actions', []),
                     'policy': pol,
                 })
+    return payable_tools
+
+
+def _collect_online_payable_sync_targets() -> list[tuple[str, str, str]]:
+    """Sync helper run off the event loop to list online payable tools for catalog sync."""
+    import config
+    import mcp_client
+    from commerce.gate import get_payable_spec_for_tool
+
+    targets: list[tuple[str, str, str]] = []
+    for m in config.main.get('services', {}).get('mcp', []) or []:
+        mid = m.get('id', '')
+        if not (mcp_client.registry.get(mid) or {}).get('online'):
+            continue
+        for t in m.get('tools', []) or []:
+            if not isinstance(t, dict):
+                continue
+            tname = t.get('name', '')
+            spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
+            if not spec or spec.get('malformed'):
+                continue
+            targets.append((mid, tname, str(spec.get('catalog_action') or 'catalog')))
+    return targets
+
+
+@router.get('/payment/prices')
+async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
+    prices = await asyncio.to_thread(commerce_store.list_prices, mcp_id, tool_name)
+    policies = await asyncio.to_thread(commerce_store.list_price_policies)
+    audit = await asyncio.to_thread(commerce_store.list_price_audit, 30)
+    payable_tools = await asyncio.to_thread(_discover_payable_tools_sync, policies)
 
     return {
         'prices': prices,
@@ -236,26 +263,13 @@ async def list_prices(mcp_id: str | None = None, tool_name: str | None = None):
 @router.post('/payment/prices/sync')
 async def sync_prices(request: fastapi.Request):
     require_browser(request)
-    import config
-    import mcp_client
-    from commerce.gate import get_payable_spec_for_tool
-
+    targets = await asyncio.to_thread(_collect_online_payable_sync_targets)
     synced: list[dict[str, Any]] = []
-    for m in config.main.get('services', {}).get('mcp', []) or []:
-        mid = m.get('id', '')
-        if not (mcp_client.registry.get(mid) or {}).get('online'):
-            continue
-        for t in m.get('tools', []) or []:
-            if not isinstance(t, dict):
-                continue
-            tname = t.get('name', '')
-            spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
-            if not spec or spec.get('malformed'):
-                continue
-            items = await pricing_service.sync_catalog_for_tool(
-                mid, tname, catalog_action=spec.get('catalog_action', 'catalog'),
-            )
-            synced.append({'mcp_id': mid, 'tool_name': tname, 'count': len(items)})
+    for mid, tname, catalog_action in targets:
+        items = await pricing_service.sync_catalog_for_tool(
+            mid, tname, catalog_action=catalog_action,
+        )
+        synced.append({'mcp_id': mid, 'tool_name': tname, 'count': len(items)})
     return {'synced': synced}
 
 

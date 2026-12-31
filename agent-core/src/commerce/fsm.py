@@ -42,6 +42,39 @@ def _items_summary(items: list[dict[str, Any]]) -> str:
     return '、'.join(f'{it["name"]}×{it["qty"]}' for it in items)
 
 
+def _allocate_paid_fen_with_floor(
+    priced_items: list[dict[str, Any]],
+    paid_fen: int,
+    *,
+    error_label: str = 'Order',
+    error_code: str = 'price_out_of_bounds',
+) -> None:
+    """Proportionally allocate `paid_fen` across `priced_items` by `subtotal_fen`,
+    guaranteeing every item receives >= 1 fen so partial-item refunds can never round to 0."""
+    n_items = len(priced_items)
+    if n_items <= 0:
+        return
+    if paid_fen < n_items:
+        raise OrderError(
+            f'{error_label} paid_fen ({paid_fen}) cannot allocate at least 1 fen to each of {n_items} items',
+            code=error_code,
+        )
+    base_sum = sum(max(0, int(it.get('subtotal_fen') or 0)) for it in priced_items) or 1
+    remaining = paid_fen - n_items
+    base_shares = [1] * n_items
+    extra_used = 0
+    for idx, it in enumerate(priced_items):
+        if idx == n_items - 1:
+            add = max(0, remaining - extra_used)
+        else:
+            add = (remaining * max(0, int(it.get('subtotal_fen') or 0))) // base_sum
+            add = max(0, min(add, remaining - extra_used))
+            extra_used += add
+        base_shares[idx] += add
+    for it, share in zip(priced_items, base_shares):
+        it['allocated_paid_fen'] = share
+
+
 class OrderEngine:
     """Core order state machine used by payment_cashier tools, webhooks, external OMS, and reconciler."""
 
@@ -175,7 +208,7 @@ class OrderEngine:
         """Create an unpaid order, generate a dynamic QR code, push to display, and return immediately."""
         # 0. Verify target_action against x-payable allowlist AND grant issuer readiness upfront
         #    so degraded crypto/key storage refuses to take customer money instead of charge-and-refund.
-        self._validate_target_action(mcp_id, tool_name, target_action)
+        await asyncio.to_thread(self._validate_target_action, mcp_id, tool_name, target_action)
         try:
             await asyncio.to_thread(self._issuer.public_info)
         except Exception as exc:
@@ -262,7 +295,7 @@ class OrderEngine:
         qr_metadata: dict[str, Any] = {'order_id': order_id, 'mcp_id': mcp_id, 'tool_name': tool_name}
         if adapter.provider_type == 'driver_hosted':
             from commerce.gate import get_payable_spec_for_tool
-            payable_spec = get_payable_spec_for_tool(mcp_id, tool_name) or {}
+            payable_spec = await asyncio.to_thread(get_payable_spec_for_tool, mcp_id, tool_name) or {}
             hosted_spec = payable_spec.get('hosted_payment')
             if not (isinstance(hosted_spec, dict) and hosted_spec.get('supported')):
                 raise OrderError(
@@ -320,17 +353,15 @@ class OrderEngine:
                         f'[{_fmt_yuan(min_bound)}, {_fmt_yuan(max_bound)}]，已拒绝出码。',
                         code='vendor_price_out_of_bounds',
                     )
-                # Proportionally allocate vendor_total_fen across items and recompute Ed25519 quote_hash.
-                base_sum = sum(int(it['subtotal_fen']) for it in final_priced_items) or 1
-                running = 0
-                for idx, it in enumerate(final_priced_items):
-                    if idx == len(final_priced_items) - 1:
-                        alloc = v_total - running
-                    else:
-                        alloc = int(round(v_total * int(it['subtotal_fen']) / base_sum))
-                        alloc = max(0, min(alloc, v_total - running))
-                        running += alloc
-                    it['allocated_paid_fen'] = alloc
+                # Proportionally allocate vendor_total_fen across items with >= 1 fen floor per item
+                # (matching external-OMS allocation so partial refunds can never round to 0) and
+                # recompute the Ed25519 quote_hash.
+                _allocate_paid_fen_with_floor(
+                    final_priced_items,
+                    v_total,
+                    error_label='Vendor hosted',
+                    error_code='vendor_price_out_of_bounds',
+                )
                 final_total_fen = v_total
                 final_quote_hash = compute_quote_hash(
                     currency=quoted['currency'],
@@ -509,7 +540,7 @@ class OrderEngine:
             )
 
         action_to_quote = target_action or order['target_action']
-        self._validate_target_action(order['mcp_id'], order['tool_name'], action_to_quote)
+        await asyncio.to_thread(self._validate_target_action, order['mcp_id'], order['tool_name'], action_to_quote)
         preview = await self._quote_and_price(
             mcp_id=order['mcp_id'],
             tool_name=order['tool_name'],
@@ -1328,12 +1359,16 @@ class OrderEngine:
         # Enforce Core-controlled queue cap (strictest / minimum cap across all cashier cards wired
         # to this target, or Core constant; NEVER read queue limit from the inbound request body).
         from commerce.gate import cashier_bindings_from_layout, cashier_card_config
-        bound_cids = cashier_bindings_from_layout()['target_to_cashiers'].get((mcp_id, tool_name)) or []
-        max_queued = (
-            min(max(1, int(cashier_card_config(cid).get('max_queued_paid_orders') or 5)) for cid in bound_cids)
-            if bound_cids
-            else 20
-        )
+
+        def _resolve_ext_queue_cap() -> int:
+            bound_cids = cashier_bindings_from_layout()['target_to_cashiers'].get((mcp_id, tool_name)) or []
+            return (
+                min(max(1, int(cashier_card_config(cid).get('max_queued_paid_orders') or 5)) for cid in bound_cids)
+                if bound_cids
+                else 20
+            )
+
+        max_queued = await asyncio.to_thread(_resolve_ext_queue_cap)
         queued_cnt = await asyncio.to_thread(self._store.count_queued_paid_orders, mcp_id, tool_name)
         if queued_cnt >= max_queued:
             raise OrderError('Target fulfillment queue is full', code='queue_full')
@@ -1362,7 +1397,7 @@ class OrderEngine:
                 )
 
         from commerce.gate import get_payable_spec_for_tool
-        payable_spec = get_payable_spec_for_tool(mcp_id, tool_name)
+        payable_spec = await asyncio.to_thread(get_payable_spec_for_tool, mcp_id, tool_name)
         if not payable_spec or payable_spec.get('malformed'):
             raise OrderError(
                 f'Target tool {mcp_id}/{tool_name} has no valid x-payable declaration; refusing external OMS order',
@@ -1468,25 +1503,12 @@ class OrderEngine:
         if paid_fen != computed_total:
             # Proportionally allocate paid_fen across items if external OMS applied coupons/discounts,
             # guaranteeing every item receives >= 1 fen so partial-item refunds can never round to 0.
-            n_items = len(priced_items)
-            if paid_fen < n_items:
-                raise OrderError(
-                    f'External order paid_fen ({paid_fen}) cannot allocate at least 1 fen to each of {n_items} items',
-                    code='price_out_of_bounds',
-                )
-            remaining = paid_fen - n_items
-            base_shares = [1] * n_items
-            extra_used = 0
-            for idx, pit in enumerate(priced_items):
-                if idx == n_items - 1:
-                    add = max(0, remaining - extra_used)
-                else:
-                    add = (remaining * pit['subtotal_fen']) // max(1, computed_total)
-                    add = max(0, min(add, remaining - extra_used))
-                    extra_used += add
-                base_shares[idx] += add
-            for pit, share in zip(priced_items, base_shares):
-                pit['allocated_paid_fen'] = share
+            _allocate_paid_fen_with_floor(
+                priced_items,
+                paid_fen,
+                error_label='External order',
+                error_code='price_out_of_bounds',
+            )
 
         quote_hash = compute_quote_hash(
             currency=currency,

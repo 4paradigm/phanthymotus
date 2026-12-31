@@ -61,12 +61,12 @@ class DriverHostedAdapter(PaymentAdapter):
         return await mcp_client.call_tool_direct(mcp_id, tool_name, args, timeout_s=20.0)
 
     @staticmethod
-    def _resolve_hosted_spec(
+    async def _resolve_hosted_spec(
         mcp_id: str,
         tool_name: str,
         fallback: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        payable = get_payable_spec_for_tool(mcp_id, tool_name)
+        payable = await asyncio.to_thread(get_payable_spec_for_tool, mcp_id, tool_name)
         hosted = (payable or {}).get('hosted_payment') if isinstance(payable, dict) else None
         if isinstance(hosted, dict) and hosted.get('supported'):
             return hosted
@@ -94,7 +94,7 @@ class DriverHostedAdapter(PaymentAdapter):
         if not mcp_id or not tool_name:
             raise ProviderConfigError('driver_hosted requires mcp_id and tool_name in metadata')
 
-        hosted = self._resolve_hosted_spec(mcp_id, tool_name, fallback=meta.get('hosted_spec'))
+        hosted = await self._resolve_hosted_spec(mcp_id, tool_name, fallback=meta.get('hosted_spec'))
         create_action = str(hosted.get('create_order_action') or 'hosted_create_order')
         res = await self._call_driver(mcp_id, tool_name, {
             'action': create_action,
@@ -168,7 +168,7 @@ class DriverHostedAdapter(PaymentAdapter):
         if not vendor_order_id:
             return QueryOrderResult(out_trade_no=out_trade_no, state='UNKNOWN')
 
-        hosted = self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
+        hosted = await self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
         query_action = str(hosted.get('query_payment_action') or 'hosted_query_payment')
         try:
             res = await self._call_driver(order['mcp_id'], order['tool_name'], {
@@ -214,7 +214,7 @@ class DriverHostedAdapter(PaymentAdapter):
         vendor_order_id = str(
             (attempt or {}).get('provider_order_id') or order.get('vendor_order_id') or ''
         ).strip()
-        hosted = self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
+        hosted = await self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
         allow_unrevoked = str(self.config.get('allow_unrevoked_close') or 'allow_with_late_poll')
 
         if vendor_order_id and hosted.get('supports_close'):
@@ -294,7 +294,7 @@ class DriverHostedAdapter(PaymentAdapter):
         if order is None:
             return RefundResult(out_refund_no=out_refund_no, status='FAILED', detail='Order not found for hosted refund')
 
-        hosted = self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
+        hosted = await self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
         is_manual = str(meta.get('trigger_source') or '').upper() == 'MANUAL'
         auto_enabled = str(self.config.get('auto_refund_via_driver') or 'disabled') == 'enabled'
         if not hosted.get('supports_refund'):
@@ -355,7 +355,7 @@ class DriverHostedAdapter(PaymentAdapter):
         order = await asyncio.to_thread(self._get_store().get_order_by_out_trade_no, out_trade_no)
         if order is None:
             return RefundResult(out_refund_no=out_refund_no, status='FAILED', detail='Order not found')
-        hosted = self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
+        hosted = await self._resolve_hosted_spec(order['mcp_id'], order['tool_name'])
         query_rf_action = hosted.get('query_refund_action')
         if query_rf_action:
             res = await self._call_driver(order['mcp_id'], order['tool_name'], {
@@ -397,32 +397,36 @@ class DriverHostedAdapter(PaymentAdapter):
         import config
         import mcp_client
 
-        found: list[str] = []
-        seen: set[tuple[str, str]] = set()
-        for mcp_id, info in (mcp_client.registry or {}).items():
-            for meta in (info.get('tool_meta') or {}).values():
-                if not isinstance(meta, dict):
-                    continue
-                payable = meta.get('payable') or {}
-                hosted = payable.get('hosted_payment') if isinstance(payable, dict) else None
-                tname = str(meta.get('tool_name') or '')
-                if tname and isinstance(hosted, dict) and hosted.get('supported'):
-                    if (mcp_id, tname) not in seen:
+        def _scan_hosted_tools_sync() -> list[str]:
+            found_local: list[str] = []
+            seen: set[tuple[str, str]] = set()
+            for mcp_id, info in (mcp_client.registry or {}).items():
+                for meta in (info.get('tool_meta') or {}).values():
+                    if not isinstance(meta, dict):
+                        continue
+                    payable = meta.get('payable') or {}
+                    hosted = payable.get('hosted_payment') if isinstance(payable, dict) else None
+                    tname = str(meta.get('tool_name') or '')
+                    if tname and isinstance(hosted, dict) and hosted.get('supported'):
+                        if (mcp_id, tname) not in seen:
+                            seen.add((mcp_id, tname))
+                            found_local.append(f'{mcp_id}/{tname}')
+            for m in config.main.get('services', {}).get('mcp', []) or []:
+                mcp_id = str(m.get('id') or '')
+                for td in m.get('tools') or []:
+                    if not isinstance(td, dict):
+                        continue
+                    tname = str(td.get('name') or '')
+                    if not tname or (mcp_id, tname) in seen:
+                        continue
+                    spec = get_payable_spec_for_tool(mcp_id, tname)
+                    hosted = (spec or {}).get('hosted_payment') if isinstance(spec, dict) else None
+                    if isinstance(hosted, dict) and hosted.get('supported'):
                         seen.add((mcp_id, tname))
-                        found.append(f'{mcp_id}/{tname}')
-        for m in config.main.get('services', {}).get('mcp', []) or []:
-            mcp_id = str(m.get('id') or '')
-            for td in m.get('tools') or []:
-                if not isinstance(td, dict):
-                    continue
-                tname = str(td.get('name') or '')
-                if not tname or (mcp_id, tname) in seen:
-                    continue
-                spec = get_payable_spec_for_tool(mcp_id, tname)
-                hosted = (spec or {}).get('hosted_payment') if isinstance(spec, dict) else None
-                if isinstance(hosted, dict) and hosted.get('supported'):
-                    seen.add((mcp_id, tname))
-                    found.append(f'{mcp_id}/{tname}')
+                        found_local.append(f'{mcp_id}/{tname}')
+            return found_local
+
+        found = await asyncio.to_thread(_scan_hosted_tools_sync)
 
         if found:
             return HealthCheckResult(

@@ -4170,6 +4170,205 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     self.assertEqual(quote_count_before['n'], 1)
                 finally:
                     self.engine._driver_caller = orig_eng_c2
+
+                # 19. follow_vendor_within_bounds guarantees >= 1 fen per item (prevents zero partial refund)
+                self.pricing.set_policy(
+                    mcp_id='armcafe', tool_name='coffee_maker',
+                    payment_mode='required',
+                    min_unit_price_fen=100,
+                    max_unit_price_fen=50000,
+                    max_order_total_fen=100000,
+                )
+                self.pricing.set_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', sku_id='sku_small',
+                    unit_price_fen=100, display_name='浓缩加份',
+                )
+                self.pricing.set_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', sku_id='sku_big',
+                    unit_price_fen=50000, display_name='精品整壶',
+                )
+                self.providers.update_provider(
+                    'incafe_hosted',
+                    config={
+                        'price_sync_mode': 'follow_vendor_within_bounds',
+                        'allow_unrevoked_close': 'allow_with_late_poll',
+                        'auto_refund_via_driver': 'enabled',
+                    },
+                )
+                orig_pm_skew = self.providers._driver_caller
+                orig_eng_skew = self.engine._driver_caller
+
+                async def _skew_hosted_caller(m, t, a):
+                    act = a.get('action')
+                    if act == 'quote':
+                        return {
+                            'ok': True,
+                            'machine_ref': 'armcafe:12',
+                            'expires_in_s': 180,
+                            'items': [
+                                {'item_key': 'item_0', 'sku_id': 'sku_small', 'name': '浓缩加份', 'qty': 1},
+                                {'item_key': 'item_1', 'sku_id': 'sku_big', 'name': '精品整壶', 'qty': 1},
+                            ],
+                            'canonical_request': {'action': 'make', 'items': ['sku_small', 'sku_big']},
+                        }
+                    if act == 'hosted_create_order':
+                        vid = 'vendor_skew_200'
+                        vendor_orders[vid] = {'state': 'OPEN', 'paid_fen': 200}
+                        return {
+                            'ok': True,
+                            'vendor_order_id': vid,
+                            'qr_code_url': 'weixin://wxpay/bizpayurl?pr=skew200',
+                            'vendor_total_fen': 200,
+                            'vendor_item_refs': {'item_0': 'otd_small', 'item_1': 'otd_big'},
+                        }
+                    if act == 'hosted_refund':
+                        return {'ok': True, 'status': 'SUCCEEDED', 'provider_refund_id': f'rf_{a.get("out_refund_no")}'}
+                    if act == 'fulfill_status':
+                        return {
+                            'status': 'partial_failed',
+                            'item_outcomes': [
+                                {'item_key': 'item_0', 'status': 'failed'},
+                                {'item_key': 'item_1', 'status': 'succeeded'},
+                            ],
+                        }
+                    return await orig_pm_skew(m, t, a)
+
+                self.providers._driver_caller = _skew_hosted_caller
+                self.engine._driver_caller = _skew_hosted_caller
+                orig_rf_caller = self.refunds._driver_caller
+                self.refunds._driver_caller = _skew_hosted_caller
+                try:
+                    c_skew = await self.engine.create_order(
+                        cashier_card_id='cashier_1', provider_id='incafe_hosted',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': 'skew_combo', 'count': 2},
+                    )
+                    ord_skew = self.store.get_order(c_skew['order_id'])
+                    allocs = {it['item_key']: int(it['allocated_paid_fen']) for it in ord_skew['items']}
+                    self.assertEqual(sum(allocs.values()), 200)
+                    self.assertGreaterEqual(allocs['item_0'], 1)
+                    self.assertGreaterEqual(allocs['item_1'], 1)
+                    self.assertEqual(allocs['item_0'], 1)
+                    self.assertEqual(allocs['item_1'], 199)
+
+                    # Pay & partially refund item_0: must succeed with refund_fen == 1 (never raise RefundError)
+                    otn_skew = ord_skew['active_attempt']['out_trade_no']
+                    vendor_orders['vendor_skew_200']['state'] = 'PAID'
+                    await self.engine.handle_payment_hint(
+                        provider_id='incafe_hosted', out_trade_no=otn_skew, auto_dispatch=False,
+                    )
+                    ord_skew_paid = self.store.get_order(c_skew['order_id'])
+                    disp_res = await self.dispatcher.apply_fulfillment_outcomes(
+                        ord_skew_paid,
+                        [
+                            {'item_key': 'item_0', 'status': 'failed'},
+                            {'item_key': 'item_1', 'status': 'succeeded'},
+                        ],
+                        self.providers.get_provider('incafe_hosted'),
+                    )
+                    self.assertTrue(disp_res['ok'], disp_res)
+                    ord_skew_after = self.store.get_order(c_skew['order_id'])
+                    self.assertEqual(ord_skew_after['status'], 'PARTIAL_REFUNDED')
+                    self.assertEqual(ord_skew_after['refunded_fen'], 1)
+                finally:
+                    self.providers._driver_caller = orig_pm_skew
+                    self.engine._driver_caller = orig_eng_skew
+                    self.refunds._driver_caller = orig_rf_caller
+
+                # 20. present_to_llm & is_payment_enforced(use_cache=True) perform ZERO SQLite I/O
+                import config as _cfg_mod
+                import commerce.gate as _gate_mod
+                saved_gate_store = _gate_mod.commerce_store
+                _gate_mod.commerce_store = self.store
+                self.pricing.set_policy(mcp_id='armcafe', tool_name='coffee_maker', payment_mode='optional')
+                self.store.warm_policy_cache()
+                wired_layout = {
+                    'cards': [
+                        {'id': 'core_1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                        {'id': 'cashier_1', 'mcpId': 'agentcore', 'toolName': 'payment_cashier'},
+                        {'id': 'coffee_1', 'mcpId': 'armcafe', 'toolName': 'coffee_maker'},
+                    ],
+                    'execConnections': [
+                        {'fromCardId': 'core_1', 'toCardId': 'cashier_1', 'toMcpId': 'agentcore', 'toToolName': 'payment_cashier'},
+                    ],
+                    'payableConnections': [
+                        {'fromCardId': 'cashier_1', 'toCardId': 'coffee_1', 'toMcpId': 'armcafe', 'toToolName': 'coffee_maker'},
+                    ],
+                }
+                _gate_mod.warm_cashier_bindings_cache(wired_layout)
+                orig_cfg_get = _cfg_mod.main.get
+                orig_get_conn = _cfg_mod._get_conn
+
+                def _forbid_sqlite(*_a, **_kw):
+                    raise AssertionError('SQLite accessed synchronously on prompt presentation path!')
+
+                _cfg_mod.main.get = _forbid_sqlite
+                _cfg_mod._get_conn = _forbid_sqlite
+                try:
+                    # Wired in optional mode -> enforced, hides 'make', ZERO SQLite reads!
+                    presented_wired = mcp_client.present_to_llm(
+                        {
+                            'name': 'mcp__armcafe__coffee_maker',
+                            'parameters': {
+                                'type': 'object',
+                                'properties': {
+                                    'action': {'type': 'string', 'enum': ['menu', 'make', 'quote']},
+                                },
+                            },
+                        },
+                        {
+                            'type': 'actuator',
+                            'mcp_id': 'armcafe',
+                            'tool_name': 'coffee_maker',
+                            'action_enum': ['menu', 'make', 'quote'],
+                            'payable': {
+                                'protocol': 'motus.payable/1',
+                                'actions': ['make'],
+                                'quote_action': 'quote',
+                                'require_grant': True,
+                            },
+                        },
+                    )
+                    self.assertIsNotNone(presented_wired)
+                    self.assertEqual(
+                        presented_wired['parameters']['properties']['action']['enum'],
+                        ['menu'],
+                    )
+                    # Unwired in optional mode -> not enforced, keeps 'make', still hides 'quote', ZERO SQLite reads!
+                    _gate_mod.warm_cashier_bindings_cache({'cards': [], 'execConnections': [], 'payableConnections': []})
+                    presented_unwired = mcp_client.present_to_llm(
+                        {
+                            'name': 'mcp__armcafe__coffee_maker',
+                            'parameters': {
+                                'type': 'object',
+                                'properties': {
+                                    'action': {'type': 'string', 'enum': ['menu', 'make', 'quote']},
+                                },
+                            },
+                        },
+                        {
+                            'type': 'actuator',
+                            'mcp_id': 'armcafe',
+                            'tool_name': 'coffee_maker',
+                            'action_enum': ['menu', 'make', 'quote'],
+                            'payable': {
+                                'protocol': 'motus.payable/1',
+                                'actions': ['make'],
+                                'quote_action': 'quote',
+                                'require_grant': True,
+                            },
+                        },
+                    )
+                    self.assertEqual(
+                        presented_unwired['parameters']['properties']['action']['enum'],
+                        ['menu', 'make'],
+                    )
+                finally:
+                    _cfg_mod.main.get = orig_cfg_get
+                    _cfg_mod._get_conn = orig_get_conn
+                    self.pricing.set_policy(mcp_id='armcafe', tool_name='coffee_maker', payment_mode='required')
+                    self.store.warm_policy_cache()
+                    _gate_mod.commerce_store = saved_gate_store
             finally:
                 self.providers._driver_caller = orig_pm_caller
                 self.engine._driver_caller = orig_eng_caller
