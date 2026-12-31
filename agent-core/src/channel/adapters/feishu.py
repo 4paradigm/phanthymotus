@@ -7,14 +7,16 @@ channel/adapters/feishu.py — Feishu (Lark) adapter。
 便于统一处理错误码，也无需为每个调用开线程池。
 
 Requires: pip install lark-oapi
-Config: {app_id, app_secret, domain?, bot_to_bot_enabled?}
+Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, read_context_images?}
 
 Required Feishu permissions:
 - im:message                — 接收消息
 - im:message:send_as_bot    — 以机器人身份发消息（只发文本时够了）
 - im:message.group_at_msg.include_bot:readonly
                             — 接收群内其他机器人明确 @ 当前机器人（Bot @ Bot 时必需）
-- im:resource               — 上传/下载图片与文件（收发附件必需；仅发送也可用
+- im:message:readonly       — 下载消息中的图片与文件
+- im:message.group_msg      — 查询群聊历史图片和接收 @ 后单独发送的图片
+- im:resource               — 上传图片与文件（发送附件必需；仅上传也可用
                               im:resource:upload。缺它时文本能发出去、附件一律 99991672）
 - im:chat:readonly          — 列出会话（可选）
 
@@ -35,6 +37,9 @@ import aiohttp
 from channel.adapter import (
     Attachment, ChannelAdapter, InboundMessage, OnMessageCallback, OutboundMessage,
     PartialSendError, KIND_AUDIO, KIND_FILE, KIND_IMAGE, KIND_VIDEO,
+)
+from channel.adapters.feishu_images import (
+    FeishuImages, context_image_settings, message_content, normalize_image_config,
 )
 
 # Common Feishu error codes and actionable messages
@@ -74,6 +79,12 @@ _FILE_TYPE_BY_EXT = {
 _ws_loop_lock = threading.Lock()
 
 
+class _SdkLoop:
+    """SDK 在收消息时也会访问全局 loop，按当前 WebSocket 线程选取。"""
+    def __getattr__(self, name):
+        return getattr(asyncio.get_event_loop(), name)
+
+
 def _enable_sdk_env_proxy(ws_mod) -> None:
     """Remove the SDK's explicit proxy disable once per imported module."""
     current = getattr(ws_mod, '_ws_connect_kwargs', None)
@@ -103,8 +114,12 @@ class FeishuAdapter(ChannelAdapter):
     """Feishu/Lark adapter using SDK WebSocket long connection."""
 
     SUPPORTED_FILE_KINDS = (KIND_IMAGE, KIND_VIDEO, KIND_AUDIO, KIND_FILE)
+    SINGLE_SESSION = True  # 同一应用的多个连接会分摊入站消息。
+    RETRY_START = True  # 凭据和网络探测在线程启动前完成，可在同一次启动中重试。
     SUPPORTS_BOT_TO_BOT = True
     USES_TRUSTED_BOTS = True
+    normalize_config = staticmethod(normalize_image_config)
+    public_settings = staticmethod(context_image_settings)
 
     def __init__(self, channel_id: str, platform: str, config: dict,
                  on_message: OnMessageCallback):
@@ -116,6 +131,7 @@ class FeishuAdapter(ChannelAdapter):
         self._token = ''
         self._token_expire = 0.0
         self._token_lock = asyncio.Lock()
+        self._images = FeishuImages(self)
         self._probe_ok = False
         self._probe_err = ''
         self._probe_ts = 0.0
@@ -160,7 +176,7 @@ class FeishuAdapter(ChannelAdapter):
     async def _request(self, method: str, path: str, *, json_body: dict | None = None,
                        params: dict | None = None, data=None,
                        raw: bool = False, return_body: bool = False,
-                       retry_auth: bool = True):
+                       retry_auth: bool = True, max_bytes: int | None = None):
         """调用开放平台 REST。raw=True 返回二进制；return_body=True 返回完整 JSON。"""
         token = await self._tenant_token()
         url = f'{self._domain}{path}'
@@ -172,7 +188,15 @@ class FeishuAdapter(ChannelAdapter):
                                      params=params, data=data) as resp:
                     ctype = resp.headers.get('Content-Type', '')
                     if raw and 'application/json' not in ctype:
-                        return await resp.read(), resp.headers
+                        resp.raise_for_status()
+                        if max_bytes is None:
+                            return await resp.read(), resp.headers
+                        payload = bytearray()
+                        async for chunk in resp.content.iter_chunked(65536):
+                            if len(payload) + len(chunk) > max_bytes:
+                                raise ValueError('图片超过本次读取大小限制')
+                            payload.extend(chunk)
+                        return payload, resp.headers
                     body = await resp.json(content_type=None)
         except FeishuError:
             raise
@@ -190,7 +214,7 @@ class FeishuAdapter(ChannelAdapter):
                 await self._tenant_token(force=True)
                 return await self._request(method, path, json_body=json_body, params=params,
                                           data=data, raw=raw, return_body=return_body,
-                                          retry_auth=False)
+                                          retry_auth=False, max_bytes=max_bytes)
             raise FeishuError(code, body.get('msg', ''), self._hint(code))
         return body if return_body else body.get('data', {})
 
@@ -215,6 +239,8 @@ class FeishuAdapter(ChannelAdapter):
         ok, err = await self._probe(force=True)
         if not ok:
             raise RuntimeError(f'Feishu credential check failed: {err}')
+        if err:
+            print(f'[feishu] {err}')
 
         event_handler = lark.EventDispatcherHandler.builder("", "") \
             .register_p2_im_message_receive_v1(self._handle_message_event) \
@@ -235,29 +261,21 @@ class FeishuAdapter(ChannelAdapter):
         print(f'[feishu] adapter started (WebSocket mode): {self.channel_id}')
 
     def _thread_target(self):
-        """Run lark SDK client.start() in a dedicated thread.
-
-        SDK's start() does:
-        1. _connect() — establishes WS, starts _receive_message_loop task
-        2. _ping_loop() — periodic keepalive pings
-        3. _select() — keeps event loop alive forever
-
-        _receive_message_loop has built-in auto_reconnect on disconnect.
-
-        SDK 把事件循环放在模块级 `lark_oapi.ws.client.loop`（import 时捕获主 uvloop）。
-        每个 adapter 换成自己的 loop，并只停自己的那个——共用模块变量时，
-        第二个 channel 启动会覆盖它，停第一个就会停错 loop。
-        """
+        """每条飞书长连接使用自己的线程和事件循环。"""
         import lark_oapi.ws.client as ws_mod
+        client = self._client
         new_loop = asyncio.new_event_loop()
         self._sdk_loop = new_loop
         asyncio.set_event_loop(new_loop)
         with _ws_loop_lock:
-            ws_mod.loop = new_loop
+            ws_mod.loop = _SdkLoop()
             _enable_sdk_env_proxy(ws_mod)
         try:
-            self._client.start()
+            if self._running:
+                client.start()
         except Exception as e:
+            if not self._running:
+                return
             err_msg = str(e)
             if 'invalid' in err_msg.lower() and ('app_id' in err_msg.lower() or 'secret' in err_msg.lower()):
                 print('[feishu] Connection failed: invalid app credentials. '
@@ -266,14 +284,30 @@ class FeishuAdapter(ChannelAdapter):
                 print(f'[feishu] WebSocket connection error: {e}')
         finally:
             self._running = False
+            # 单独停止 loop 会残留连接。先取消收包与重连，再关闭旧 socket。
+            pending = asyncio.all_tasks(new_loop)
+            for task in pending:
+                task.cancel()
+            try:
+                if pending:
+                    new_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                if hasattr(client, '_disconnect'):
+                    new_loop.run_until_complete(asyncio.wait_for(client._disconnect(), 3))
+            except Exception as e:
+                print(f'[feishu] ws cleanup failed: {type(e).__name__}')
+            finally:
+                new_loop.close()
             print(f'[feishu] ws thread exited: {self.channel_id}')
 
     async def stop(self) -> None:
         self._running = False
+        self._images.close()
 
         # 停自己的 SDK loop 以打断 _select()
-        if self._sdk_loop and self._sdk_loop.is_running():
+        if self._sdk_loop and not self._sdk_loop.is_closed():
             try:
+                if hasattr(self._client, '_auto_reconnect'):
+                    self._client._auto_reconnect = False
                 self._sdk_loop.call_soon_threadsafe(self._sdk_loop.stop)
             except RuntimeError:
                 pass
@@ -292,28 +326,29 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        应用没开 bot info 权限时不算故障——token 换到了就说明凭据没问题。
+        缺少 bot.open_id 时保留普通文字和私聊，提示读图受限，Bot @ Bot 仍阻止启动。
+        短暂缺失时保留本连接已核实的身份。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
             return self._probe_ok, self._probe_err
+        needs_identity = self.config.get('bot_to_bot_enabled')
+        ok, error = True, ''
         try:
             body = await self._request('GET', '/open-apis/bot/v3/info', return_body=True)
-            self._bot_open_id = ((body.get('bot') or {}).get('open_id') or '')
-            if self._bot_open_id:
+            open_id = (body.get('bot') or {}).get('open_id')
+            if open_id:
+                self._bot_open_id = open_id
                 self._missing_bot_id_drops = 0
                 self._missing_bot_id_log_ts = 0.0
-            if self.config.get('bot_to_bot_enabled') and not self._bot_open_id:
-                self._probe_ok = False
-                self._probe_err = 'bot-to-bot is enabled but /bot/v3/info returned no bot.open_id'
-            else:
-                self._probe_ok, self._probe_err = True, ''
-        except FeishuError as e:
-            if e.code == 99991672 and not self.config.get('bot_to_bot_enabled'):
-                self._probe_ok, self._probe_err = True, ''
-            else:
-                self._probe_ok, self._probe_err = False, str(e)
+            elif needs_identity:
+                raise RuntimeError('bot-to-bot is enabled but /bot/v3/info returned no bot.open_id')
         except Exception as e:
-            self._probe_ok, self._probe_err = False, str(e)
+            if not (isinstance(e, FeishuError) and e.code == 99991672 and not needs_identity):
+                ok, error = False, str(e)
+        if ok and not self._bot_open_id:
+            error = ('群聊读图不可用，未能从 /bot/v3/info 获取 bot.open_id，无法核验 @。'
+                     '请检查接口权限及应用发布状态。普通文字和私聊仍可用。')
+        self._probe_ok, self._probe_err = ok, error
         self._probe_ts = time.time()
         return self._probe_ok, self._probe_err
 
@@ -325,13 +360,13 @@ class FeishuAdapter(ChannelAdapter):
         return await self._probe()
 
     def status(self) -> str:
-        """同步状态：线程死了就是 disconnected；线程活着但最近探测失败为 degraded。
+        """线程停止时为 disconnected，探测失败或群聊身份缺失时为 degraded。
 
         探测本身是异步的（health_check），这里只读缓存结果，避免前端轮询打 API。
         """
         if not self._running or self._thread is None or not self._thread.is_alive():
             return 'disconnected'
-        if self._probe_ts and not self._probe_ok:
+        if self._probe_ts and (not self._probe_ok or self._probe_err):
             return 'degraded'
         return 'connected'
 
@@ -543,6 +578,8 @@ class FeishuAdapter(ChannelAdapter):
 
             raw = {
                 'message_id': getattr(message, 'message_id', '') or '',
+                'parent_id': getattr(message, 'parent_id', '') or '',
+                'create_time': getattr(message, 'create_time', '') or '',
                 'message_type': getattr(message, 'message_type', '') or '',
                 'content': getattr(message, 'content', '') or '',
                 'chat_id': getattr(message, 'chat_id', '') or '',
@@ -566,6 +603,34 @@ class FeishuAdapter(ChannelAdapter):
             print('  2. Subscription mode is set to "长连接" (WebSocket long connection)')
             print('  3. App has "im:message" permission and is published')
 
+    async def _verify_mention(self, raw: dict) -> list[dict]:
+        """事件缺少 @ 身份时仅核验当前消息，不能以昵称或正文占位符作为授权依据。"""
+        mid = raw['message_id']
+        if not (self._bot_open_id and mid and raw['sender_id'] and raw['chat_id']):
+            return []
+
+        async def lookup():
+            for attempt in range(2):
+                try:
+                    return await self._request('GET', f'/open-apis/im/v1/messages/{mid}',
+                                               params={'user_id_type': 'open_id'})
+                except (RuntimeError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if attempt or isinstance(exc, FeishuError):
+                        raise
+
+        try:
+            data = await asyncio.wait_for(lookup(), 3)
+            for item in data.get('items') or []:
+                if (item.get('message_id') == mid and item.get('chat_id') == raw['chat_id']
+                        and (item.get('sender') or {}).get('id') == raw['sender_id']
+                        and item.get('msg_type') == raw['message_type']
+                        and not item.get('deleted') and not item.get('updated')):
+                    return [{'key': m.get('key', ''), 'open_id': m['id'], 'is_self': m['id'] == self._bot_open_id}
+                            for m in item.get('mentions') or [] if m.get('id_type') == 'open_id' and m.get('id')]
+        except Exception as exc:
+            print(f'[feishu] mention lookup failed id={mid[:64]!r} error={type(exc).__name__}')
+        return []
+
     async def _process_event(self, raw: dict) -> None:
         """在主 loop 上解析消息、下载附件、回调 manager。"""
         try:
@@ -573,34 +638,40 @@ class FeishuAdapter(ChannelAdapter):
             if sender_type not in ('user', 'bot', 'app'):
                 return
             is_bot = sender_type in ('bot', 'app')
-            if is_bot:
-                if not self.config.get('bot_to_bot_enabled'):
+            group = raw.get('chat_type') == 'group'
+            if is_bot and (not group or not self.config.get('bot_to_bot_enabled')
+                           or raw.get('sender_id') == self._bot_open_id):
+                return
+            if is_bot and not self._bot_open_id:
+                self._missing_bot_id_drops += 1
+                now = time.time()
+                if now - self._missing_bot_id_log_ts >= _BOT_ID_LOG_INTERVAL:
+                    print('[feishu] bot events dropped: own bot open_id unavailable '
+                          f'(count={self._missing_bot_id_drops})')
+                    self._missing_bot_id_drops = 0
+                    self._missing_bot_id_log_ts = now
+                return
+            mentions = [
+                {**m, 'is_self': bool(self._bot_open_id) and m.get('open_id') == self._bot_open_id}
+                for m in raw.get('mentions', [])
+            ]
+            # group_msg 会额外投递未 @ 的消息，仅保留图片标识供 Agent 按需取图。
+            if group and not is_bot:
+                self._images.receive(raw)
+            post = [el for row in message_content(raw).get('content', []) or [] if isinstance(row, list)
+                    for el in row if isinstance(el, dict)] if raw['message_type'] == 'post' else []
+            group_text = group and not is_bot and (raw['message_type'] == 'text' or (
+                raw['message_type'] == 'post' and not any(el.get('tag') in ('img', 'media') for el in post)))
+            mentioned = any(m['is_self'] for m in mentions)
+            if group and not mentioned:
+                incomplete = any(not self._bot_open_id or not m.get('open_id') for m in mentions) or (not mentions and (
+                    '@_user_' in raw['content'] or any(el.get('tag') == 'at' for el in post)))
+                if not group_text or not incomplete:
                     return
-                if raw.get('chat_type') != 'group':
-                    return
-                if not self._bot_open_id:
-                    self._missing_bot_id_drops += 1
-                    now = time.time()
-                    if now - self._missing_bot_id_log_ts >= _BOT_ID_LOG_INTERVAL:
-                        print('[feishu] bot events dropped: own bot open_id unavailable '
-                              f'(count={self._missing_bot_id_drops})')
-                        self._missing_bot_id_drops = 0
-                        self._missing_bot_id_log_ts = now
-                    return
-                if raw.get('sender_id') == self._bot_open_id:
-                    return
-                if not any(
-                    mention.get('open_id') == self._bot_open_id
-                    for mention in raw.get('mentions', [])
-                ):
-                    return
-
             if self._is_duplicate(raw['message_id']):
                 return
 
             text, attachments = await self._parse_content(raw)
-            if not text and not attachments:
-                return
 
             expect_reply = None
             if is_bot:
@@ -613,11 +684,6 @@ class FeishuAdapter(ChannelAdapter):
                 else:
                     # 兼容其他机器人：明确 @ 当前机器人视作一次协作请求。
                     expect_reply = True
-
-            mentions = [
-                {**mention, 'is_self': mention.get('open_id') == self._bot_open_id}
-                for mention in raw.get('mentions', [])
-            ]
 
             msg = InboundMessage(
                 platform='feishu',
@@ -632,17 +698,18 @@ class FeishuAdapter(ChannelAdapter):
                 chat_type=raw.get('chat_type', ''),
                 mentions=mentions,
                 expect_reply=expect_reply,
+                reply_to_message_id=raw.get('parent_id', ''),
             )
-            await self._on_message(msg)
+            if text or attachments:
+                if group_text:
+                    self._images.remember(raw, mentioned)
+                await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')
 
     async def _parse_content(self, raw: dict) -> tuple[str, list[Attachment]]:
         msg_type = raw['message_type']
-        try:
-            content = json.loads(raw['content'] or '{}')
-        except json.JSONDecodeError:
-            content = {}
+        content = message_content(raw)
 
         message_id = raw['message_id']
         attachments: list[Attachment] = []
@@ -703,30 +770,29 @@ class FeishuAdapter(ChannelAdapter):
         return f'[{msg_type}]', []
 
     async def _download(self, message_id: str, key: str, res_type: str,
-                        kind: str, *, name: str = '', fallback_ext: str = '') -> Attachment | None:
+                        kind: str, *, name: str = '', fallback_ext: str = '',
+                        max_bytes: int | None = None, cache_key: str = '') -> Attachment | None:
         """下载消息资源并落盘。res_type: 'image' 用于图片，'file' 用于文件/视频/语音。"""
         if not message_id or not key:
             return None
         try:
             result = await self._request(
                 'GET', f'/open-apis/im/v1/messages/{message_id}/resources/{key}',
-                params={'type': res_type}, raw=True,
+                params={'type': res_type}, raw=True, max_bytes=max_bytes,
             )
         except Exception as e:
-            print(f'[feishu] resource download failed ({key}): {e}\n'
-                  f'  → 确认应用已获得 "im:resource" 权限并发布新版本')
+            if max_bytes is not None and isinstance(e, ValueError):
+                raise
+            print(f'[feishu] resource download failed: {type(e).__name__}')
             return None
-
-        # raw=True 时返回 (bytes, headers)；若平台回了 JSON（code==0 但无二进制体）则放弃
-        if not (isinstance(result, tuple) and isinstance(result[0], (bytes, bytearray))):
-            print(f'[feishu] resource download returned no binary data ({key}): {result!r:.200}')
+        if not (isinstance(result, tuple) and len(result) == 2
+                and isinstance(result[0], (bytes, bytearray)) and result[0]):
             return None
-        payload, headers = result
-
         from channel import store
+        payload, headers = result
         mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
-        return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
-                                name=name, mime=mime, fallback_ext=fallback_ext)
+        return store.save_bytes(self.channel_id, payload, kind=kind, name=name, mime=mime,
+                                fallback_ext=fallback_ext, cache_key=cache_key)
 
 
 def _chunks(text: str, size: int):

@@ -70,6 +70,7 @@ class InboundMessage:
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
     # Optional lazy media load, called by ChannelManager only after admission.
     prepare_attachments: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
+    reply_to_message_id: str = ''
 
 
 @dataclass

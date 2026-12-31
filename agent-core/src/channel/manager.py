@@ -708,58 +708,60 @@ class ChannelManager:
             on_message=self._on_inbound_message,
         )
 
-        if getattr(cls, 'SINGLE_SESSION', False):
+        single_session = getattr(cls, 'SINGLE_SESSION', False)
+        retry_start = getattr(cls, 'RETRY_START', False)
+
+        def is_stale():
+            current = get_channel_config(channel_id)
+            return (not current or not current.get('enabled') or current['platform'] != adapter.platform
+                    or dict(current['config'], bot_to_bot_enabled=current.get('bot_to_bot_enabled', False))
+                    != adapter.config)
+
+        if single_session:
             if channel_id in self._starting:
                 return
             self._starting.add(channel_id)
-            try:
-                return await self._start_chat_adapter(adapter, ch_cfg)
-            finally:
-                self._starting.discard(channel_id)
+            if not retry_start:
+                retries = 1
 
-        for attempt in range(retries):
-            try:
-                await adapter.start()
-                self._adapters[channel_id] = adapter
-                self._health[channel_id] = (True, '')
-                _update_status(channel_id, 'connected')
-                return
-            except Exception as e:
-                from channel.adapter import ChannelConfigError
-                if attempt < retries - 1 and not isinstance(e, ChannelConfigError):
-                    print(f'[channel] {channel_id} start failed (attempt {attempt + 1}/{retries}), '
-                          f'retrying in {delay}s: {e}')
-                    await asyncio.sleep(delay)
-                else:
-                    error_msg = f'[channel] Failed to start {channel_id} ({platform}) after {retries} attempts: {e}'
-                    print(error_msg)
-                    await self._push_error(error_msg)
-                    self._health[channel_id] = (False, str(e))
-                    _update_status(channel_id, 'error')
-                    return
-
-    async def _start_chat_adapter(self, adapter, channel) -> bool:
-        channel_id = channel['id']
-        startup_error = None
         try:
-            await adapter.start()
-        except Exception as exc:
-            startup_error = exc
-        current = get_channel_config(channel_id)
-        if (not current or not current.get('enabled')
-                or current['platform'] != channel['platform']
-                or current['config'] != channel['config']
-                or current.get('bot_to_bot_enabled', False) != channel.get('bot_to_bot_enabled', False)):
+            for attempt in range(retries):
+                if single_session and attempt and is_stale():
+                    break
+                try:
+                    await adapter.start()
+                    if single_session and is_stale():
+                        break
+                    self._adapters[channel_id] = adapter
+                    self._health[channel_id] = (True, '')
+                    _update_status(channel_id, 'connected')
+                    return False
+                except Exception as exc:
+                    if single_session and is_stale():
+                        break
+                    from channel.adapter import ChannelConfigError
+                    if attempt < retries - 1 and (single_session or not isinstance(exc, ChannelConfigError)):
+                        print(f'[channel] {channel_id} start failed (attempt {attempt + 1}/{retries}), '
+                              f'retrying in {delay}s: {exc}')
+                        await asyncio.sleep(delay)
+                    else:
+                        if not single_session or retry_start:
+                            error_msg = f'[channel] Failed to start {channel_id} ({platform}) after {retries} attempts: {exc}'
+                            print(error_msg)
+                            await self._push_error(error_msg)
+                        if single_session and is_stale():
+                            break
+                        self._health[channel_id] = (False, str(exc))
+                        _update_status(channel_id, 'error')
+                        return False
+            else:
+                return False
+            # A single-session start becomes stale when Stop, Delete or a config update wins.
             await adapter.stop()
             return True
-        if startup_error is not None:
-            self._health[channel_id] = (False, str(startup_error))
-            _update_status(channel_id, 'error')
-            return False
-        self._adapters[channel_id] = adapter
-        self._health[channel_id] = (True, '')
-        _update_status(channel_id, 'connected')
-        return False
+        finally:
+            if single_session:
+                self._starting.discard(channel_id)
 
     async def _push_error(self, message: str):
         """Push error to frontend activity stream."""
@@ -898,6 +900,8 @@ class ChannelManager:
         }
         if files:
             payload['files'] = files
+        if msg.reply_to_message_id:
+            payload['reply_to_message_id'] = msg.reply_to_message_id
         if private_chat:
             payload['chat_only'] = True
         if trusted_bot_id:
@@ -1131,12 +1135,14 @@ class ChannelManager:
             adapter = self._adapters.get(channel_id)
             health = self._health.get(channel_id)
             cls = _ADAPTER_CLASSES.get(ch_cfg['platform'])
+            public_settings = getattr(cls, 'public_settings', None)
             fields = cls.STATUS_CONFIG_FIELDS if cls else {}
             public = cls.public_config(ch_cfg['config']) if fields else {}
             status = adapter.status() if adapter else 'disconnected'
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
+                **(public_settings(ch_cfg['config']) if public_settings else {}),
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),

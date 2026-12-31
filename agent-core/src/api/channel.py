@@ -18,8 +18,9 @@ import asyncio
 
 import fastapi
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
+from channel.adapters import feishu_images
 from channel.manager import (
     manager, get_channel_config, add_channel_config,
     update_channel_config, delete_channel_config,
@@ -30,6 +31,7 @@ import config
 import auth
 
 router = fastapi.APIRouter(prefix='/channel', tags=['channel'])
+_IMAGE_SWITCH = AliasChoices('read_context_images', feishu_images.LEGACY_IMAGE_SWITCH)
 
 
 # ── Channel CRUD ─────────────────────────────────────────────────────────────
@@ -48,6 +50,8 @@ class AddChannelReq(BaseModel):
     bot_to_bot_enabled: bool = False
     trusted_bots: list[dict] = Field(default_factory=list)
     chat_only: bool = False  # Channel policy: may only reply to its own chat
+    # 兼容旧版客户端传入的顶层字段，新表单直接使用飞书 config。
+    read_context_images: bool = Field(default=True, validation_alias=_IMAGE_SWITCH)
 
 
 @router.post('/add')
@@ -64,11 +68,14 @@ async def add_channel(req: AddChannelReq):
             + (' — lan peers are trusted via pairing (Settings → Peers), not this list.'
                if req.platform == 'lan' else ''))
     try:
+        cfg = req.config
+        if req.platform == 'feishu':
+            cfg = cfg | req.model_dump(include=feishu_images.IMAGE_FIELDS, exclude_unset=True)
         entry = await asyncio.to_thread(
             add_channel_config,
             req.id,
             req.platform,
-            req.config,
+            cfg,
             req.enabled,
             req.bot_to_bot_enabled,
             req.trusted_bots,
@@ -89,6 +96,7 @@ class UpdateChannelReq(BaseModel):
     bot_to_bot_enabled: bool | None = None
     trusted_bots: list[dict] | None = None
     chat_only: bool | None = None
+    read_context_images: bool | None = Field(default=None, validation_alias=_IMAGE_SWITCH)
 
 
 @router.put('/{channel_id}')
@@ -100,6 +108,9 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
     if current is None:
         raise fastapi.HTTPException(404, f'Channel not found: {channel_id}')
     target_platform = updates.get('platform', current['platform'])
+    options = {k: updates.pop(k) for k in feishu_images.IMAGE_FIELDS if k in updates}
+    if options and target_platform != 'feishu':
+        raise fastapi.HTTPException(400, 'Message context is only supported for Feishu')
     if 'qq' in (current['platform'], target_platform):
         raise fastapi.HTTPException(400, 'Use the QQ settings endpoint')
     if updates.get('bot_to_bot_enabled') and not supports_bot_to_bot(target_platform):
@@ -113,6 +124,9 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
     if not supports_bot_to_bot(target_platform):
         updates['bot_to_bot_enabled'] = False
     try:
+        if target_platform == 'feishu' and (options or 'config' in updates):
+            previous = current['config'] if current['platform'] == 'feishu' else {}
+            updates['config'] = feishu_images.merge_image_settings(updates.get('config', {}) | options, previous)
         result = await asyncio.to_thread(update_channel_config, channel_id, **updates)
     except ValueError as e:
         raise fastapi.HTTPException(400, str(e))

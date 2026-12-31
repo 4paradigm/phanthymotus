@@ -15,9 +15,10 @@
 | 接收用户在群里的 @ | 接收群聊中提及机器人的消息 | `im:message.group_at_msg:readonly` | 不使用 Bot @ Bot 时的最小群聊权限 |
 | 接收其他机器人和用户在群里的 @ | 获取群组中其他机器人和用户 @ 当前机器人的消息 | `im:message.group_at_msg.include_bot:readonly` | 使用 Bot @ Bot 时替代上一项 |
 | 下载收到的图片、音频、视频和文件 | 读取消息 | `im:message:readonly` | 使用入站附件时必需 |
+| 查询历史图片及接收补图 | 获取群组中所有消息 | `im:message.group_msg` | 仅群聊读图需要，独立图片不触发任务 |
 | 上传并发送图片、音频、视频和文件 | 获取与上传图片或文件资源 | `im:resource` | 发送附件时必需 |
 
-`im:message.group_at_msg.include_bot:readonly` 仅适用于企业自建应用。不要申请 `im:message.group_msg.include_bot:read`；本功能只需要收到明确 `@` 当前机器人的消息，不需要读取群内所有消息。
+`im:message.group_at_msg.include_bot:readonly` 仅适用于企业自建应用。Bot @ Bot 只需要收到明确 `@` 当前机器人的消息，无需申请 `im:message.group_msg.include_bot:read`。群聊读图需要 `im:message.group_msg`。
 
 4. 进入 **事件与回调 → 事件配置**：
 
@@ -29,14 +30,14 @@
 
 ### 批量导入标准权限
 
-需要单聊、群聊、附件和 Bot @ Bot 的 Phanthy Motus 机器人，可直接使用 [标准权限清单](./feishu-bot-permissions.json)。该清单与已验收的上海 G1 应用当前导出格式一致；`include_bot` 已包含用户和其他机器人在群里的 `@` 消息，因此没有重复申请仅用户群聊的 `im:message.group_at_msg:readonly`。
+需要单聊、群聊读图、附件和 Bot @ Bot 的 Phanthy Motus 机器人，可直接使用 [标准权限清单](./feishu-bot-permissions.json)。`include_bot` 已包含用户和其他机器人在群里的 `@` 消息，无需重复申请 `im:message.group_at_msg:readonly`。
 
 1. 进入 **权限管理 → 批量处理 → 批量导入/导出权限 → 导入**。
 2. 复制权限清单的完整 JSON，粘贴到编辑器中，点击 **格式化 JSON → 下一步，确认新增权限**。飞书当前采用粘贴 JSON，不是上传文件；导入只会新增权限，不会关闭已有权限。
-3. 确认 5 项均为 **应用身份** 权限，然后进入 **版本管理与发布**，创建并发布新版本。
-4. 发布后回到 **批量导入/导出权限 → 导出**，确认 `tenant` 列表包含清单中的 5 个 Scope，`user` 为空。
+3. 确认 6 项均为 **应用身份** 权限，然后进入 **版本管理与发布**，创建并发布新版本。
+4. 发布后回到 **批量导入/导出权限 → 导出**，确认 `tenant` 列表包含清单中的 6 个 Scope，`user` 为空。
 
-只做纯文本且不收发附件时，可从导入内容中删除 `im:message:readonly` 和 `im:resource`；不使用 Bot @ Bot 时，则用权限表中的 `im:message.group_at_msg:readonly` 替换 `im:message.group_at_msg.include_bot:readonly`。
+仅用文字时，可从导入内容中删除 `im:message:readonly`、`im:resource` 和 `im:message.group_msg`。不使用 Bot @ Bot 时，用权限表中的 `im:message.group_at_msg:readonly` 替换 `im:message.group_at_msg.include_bot:readonly`。
 
 ## 2. 在 Agent Core 中添加飞书 Channel
 
@@ -49,6 +50,7 @@
    - **App ID**：飞书开发者后台 **凭证与基础信息** 中的 App ID
    - **App Secret**：同页的 App Secret
    - **Allow group Bot @ Bot**：默认关闭；只有需要机器人群聊协作时才开启
+   - **群聊读图** 默认开启。读图需用 `bot.open_id` 核验 @ 目标。未开启 Bot @ Bot 时，暂时取不到该 ID 不影响普通文字和私聊。
    - **Enabled**：开启
 
 4. 保存后确认 Channel 状态为 `connected`。已有 Channel 可以直接点击 `Bot @ Bot: Off` 开启；修改后 Adapter 会自动重启。
@@ -97,6 +99,19 @@ App Secret 只应保存在设备的 Agent Core 配置中，不要写入仓库、
 ```
 
 `channel_reply` 回复当前消息时使用 `source_message_id` 找回精确会话，不会被后到的群聊或私聊改写目标。主动向已配置的对端 Bot 发任务时，改用 `trusted_bot_id`；Core 会根据配置的 `chat_id` 发到固定群，并结构化 `@` 该 Bot。两个参数不能同时使用。连接多张回复卡时，主动 @ 的受信机器人 ID 必须在已连接渠道中唯一。重复 ID 或跨渠道重复消息 ID 会拒绝发送，避免误投到其他群。
+
+### 群聊读图
+
+开通 `im:message.group_msg` 和 `im:message:readonly` 后发布应用，启用视觉模型的 `vision_input`。发起人需有 `Read` 权限。只有 @ 机器人才会触发分析，结果发回原群。
+
+- **先发图**　发送 `@机器人 比较最近两张图片`，或引用旧图并 @ 机器人提问。
+- **先发指令**　发送 `@机器人 比较接下来两张图片`，再由本群任意成员分别发图。
+
+@ 消息立即进入 Agent，普通文字沿用原有流程。Agent 根据用户命令调用 `ReadFeishuImages` 选择历史图、引用图或后续图，再用 `Read` 查看图片。渠道不解析自然语言指令，也不在消息进入 Agent 前等图。
+
+后续图从 @ 起最多等待 30 秒，包含 Agent 思考期间收到的图片。指定数量时收齐即返回，读取全部时等待窗口结束。单独发图不会触发新任务，普通文字接收不受等图影响。
+
+不设图片张数和历史查询页数上限，Agent 按请求选择数量或读取全部。单图最多 10 MiB，查询和下载合计最多 20 秒，超时会返回已取得的图片并说明范围。
 
 ## 4. 机器人什么时候才会 @
 

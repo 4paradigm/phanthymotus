@@ -1833,6 +1833,7 @@ class Event:
 
         # 注册桌面工具（文件操作 / Shell / Python / 搜索 / Web）
         from event.desktop import DesktopTools
+        from channel.adapters.feishu_images import read_feishu_images
         self._desktop_tools = DesktopTools()
 
         # 注册系统工具（finish / memory / task / detailed_info / subagent / desktop）
@@ -1872,6 +1873,7 @@ class Event:
             ('Bash', self._desktop_tools.Bash),
             ('PythonExec', self._desktop_tools.PythonExec),
             ('Read', self._desktop_tools.Read),
+            ('ReadFeishuImages', read_feishu_images),
             ('Write', self._desktop_tools.Write),
             ('Edit', self._desktop_tools.Edit),
             ('Glob', self._desktop_tools.Glob),

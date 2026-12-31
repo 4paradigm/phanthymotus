@@ -103,6 +103,9 @@ function _renderChannels(channels) {
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="trusted-bots">
             Trusted Bots: ${(ch.trusted_bots || []).length}
+          </button>
+          <button class="btn-ghost btn-sm" data-channel-action="read-context-images">
+            群聊读图：${ch.read_context_images !== false ? '开启' : '关闭'}
           </button>` : ''}
         ${ch.platform === 'qq' ? `
           <button class="btn-ghost btn-sm" data-channel-action="qq-group">
@@ -189,6 +192,9 @@ function _showAddForm() {
           <input type="checkbox" id="channel-form-bot-to-bot" /> Allow group Bot @ Bot
         </label>
       </div>
+      <div class="channel-form-row hidden" id="channel-form-images-row">
+        <label><input type="checkbox" id="channel-form-read-context-images" checked /> 群聊读图</label>
+      </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
       </div>
@@ -224,6 +230,7 @@ function _showAddForm() {
     document.getElementById('channel-form-wecom-qr-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-wecom-secret-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
+    document.getElementById('channel-form-images-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-token-row').querySelector('label').textContent =
       isSlack ? 'Bot Token (xoxb-...)' : 'Bot Token';
     document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan || isWecom || isFanshi);
@@ -314,6 +321,7 @@ async function _submitAdd(formEl) {
     if (!appId || !appSecret) { alert('App ID and App Secret are required'); return; }
     config.app_id = appId;
     config.app_secret = appSecret;
+    config.read_context_images = document.getElementById('channel-form-read-context-images').checked;
   } else if (platform === 'wecom') {
     if (!botId || !wecomSecret) { alert('Bot ID and Secret are required'); return; }
     config.bot_id = botId;
@@ -372,8 +380,10 @@ function _handleChannelAction(e) {
 
   switch (btn.dataset.channelAction) {
     case 'qq-group': _setQQGroup(channel, btn); break;
-    case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
+    case 'bot-to-bot': return _updateFeishu(channel.id, btn, { bot_to_bot_enabled: !channel.bot_to_bot_enabled });
     case 'trusted-bots': _showTrustedBots(channel, item); break;
+    case 'read-context-images':
+      return _updateFeishu(channel.id, btn, { config: { read_context_images: channel.read_context_images === false } });
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
     case 'delete':     _confirmChannelDelete(channel, item, btn); break;
@@ -397,29 +407,31 @@ async function _setQQGroup(channel, btn) {
   }
 }
 
-async function _channelSetBotToBot(id, enabled, btn) {
-  if (enabled && !confirm(
+async function _updateFeishu(id, btn, updates) {
+  if (updates.bot_to_bot_enabled && !confirm(
     'Enable Bot @ Bot for this Feishu channel?\n\n'
     + 'Any bot in a shared group can explicitly @mention this Agent, but only Bots listed '
     + 'under Trusted Bots can activate Skills or invoke bound tools.'
   )) return;
-
+  const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Saving…';
   try {
     const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bot_to_bot_enabled: enabled }),
+      body: JSON.stringify(updates),
     });
     if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      alert(j.detail || `Update failed (${res.status})`);
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Update failed (${res.status})`);
     }
+    await _loadChannels();
   } catch (e) {
     alert('Update failed: ' + e.message);
   } finally {
-    setTimeout(_loadChannels, 500);
+    btn.disabled = false;
+    btn.textContent = label;
   }
 }
 
@@ -514,25 +526,7 @@ async function _saveTrustedBots(id, form, btn) {
   if (trustedBots.length && !confirm(
     'Trust these Bots with full Agent execution access?\n\nOnly exact open_id + group chat_id pairs will match.'
   )) return;
-
-  btn.disabled = true;
-  btn.textContent = 'Saving…';
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trusted_bots: trustedBots }),
-    });
-    if (!res.ok) {
-      const json = await res.json().catch(() => ({}));
-      throw new Error(json.detail || `Update failed (${res.status})`);
-    }
-    _loadChannels();
-  } catch (e) {
-    alert('Update failed: ' + e.message);
-    btn.disabled = false;
-    btn.textContent = 'Save';
-  }
+  return _updateFeishu(id, btn, { trusted_bots: trustedBots });
 }
 
 async function _channelStop(id, btn) {

@@ -67,12 +67,31 @@ def is_inbound_media(path: str | pathlib.Path) -> bool:
         return False
 
 
+def _cache_path(channel_id, key, name, fallback_ext):
+    filename = f'{_safe_name(key)}_{_safe_name(name, fallback_ext)}'
+    return (_ROOT / _safe_name(channel_id) / 'cache' / filename).resolve()
+
+
+def cached_attachment(channel_id, key, kind, name, fallback_ext) -> Attachment | None:
+    path = _cache_path(channel_id, key, name, fallback_ext)
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    if stat.st_size and path.is_file() and stat.st_mtime >= time.time() - _MAX_AGE_DAYS * 86400:
+        return Attachment(kind=kind, path=str(path), name=_safe_name(name, fallback_ext), size=stat.st_size)
+
+
 def save_bytes(channel_id: str, data: bytes, *, kind: str, name: str = '',
-               mime: str = '', fallback_ext: str = '') -> Attachment:
+               mime: str = '', fallback_ext: str = '', cache_key: str = '') -> Attachment:
     """把入站媒体写入持久化目录，返回带绝对路径的 Attachment。"""
-    d = dir_for(channel_id)
-    fname = f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
-    p = (d / fname).resolve()
+    if cache_key:
+        p = _cache_path(channel_id, cache_key, name, fallback_ext)
+        p.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        d = dir_for(channel_id)
+        fname = f'{int(time.time() * 1000)}_{os.urandom(3).hex()}_{_safe_name(name, fallback_ext)}'
+        p = (d / fname).resolve()
     with open(p, 'wb') as f:
         f.write(data)
     maybe_prune()
