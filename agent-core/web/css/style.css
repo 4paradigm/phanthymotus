@@ -10405,11 +10405,16 @@ html, body {
 .cap-payable-badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 17px;
+  height: 17px;
   margin-left: 4px;
-  padding: 1px 5px;
+  padding: 0 4px;
   border-radius: 4px;
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
   background: rgba(194, 120, 3, 0.14);
   color: #B45309;
   border: 1px solid rgba(194, 120, 3, 0.35);

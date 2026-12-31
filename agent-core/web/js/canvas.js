@@ -1163,7 +1163,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   if (isPayableCard) el.dataset.payable = '1';
 
   const typeBadge = effectiveType ? `<span class="cap-type-badge ${_esc(effectiveType)}">${_esc(effectiveType)}</span>` : '';
-  const payableBadge = isPayableCard ? '<span class="cap-payable-badge" title="收费设备 (motus.payable/1)">¥ 收费</span>' : '';
+  const payableBadge = isPayableCard ? '<span class="cap-payable-badge" title="支持商业收银 (motus.payable/1)" aria-label="支持商业收银">¥</span>' : '';
 
   // Build port HTML
   const inPortsHtml = topicIn.map((t, i) => {
