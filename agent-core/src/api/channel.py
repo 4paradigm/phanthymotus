@@ -15,7 +15,6 @@ api/channel.py — Channel 管理 REST API。
 """
 
 import asyncio
-from typing import Annotated
 
 import fastapi
 from fastapi.responses import PlainTextResponse
@@ -33,7 +32,6 @@ import auth
 
 router = fastapi.APIRouter(prefix='/channel', tags=['channel'])
 _IMAGE_SWITCH = AliasChoices('read_context_images', feishu_images.LEGACY_IMAGE_SWITCH)
-_ImageLimit = Annotated[int, Field(ge=1, le=feishu_images.MAX_IMAGES, strict=True)]
 
 
 # ── Channel CRUD ─────────────────────────────────────────────────────────────
@@ -53,7 +51,6 @@ class AddChannelReq(BaseModel):
     trusted_bots: list[dict] = Field(default_factory=list)
     chat_only: bool = False  # Channel policy: may only reply to its own chat
     # 兼容旧版客户端传入的顶层字段，新表单直接使用飞书 config。
-    context_message_limit: _ImageLimit = feishu_images.DEFAULT_IMAGE_LIMIT
     read_context_images: bool = Field(default=True, validation_alias=_IMAGE_SWITCH)
 
 
@@ -99,7 +96,6 @@ class UpdateChannelReq(BaseModel):
     bot_to_bot_enabled: bool | None = None
     trusted_bots: list[dict] | None = None
     chat_only: bool | None = None
-    context_message_limit: _ImageLimit | None = None
     read_context_images: bool | None = Field(default=None, validation_alias=_IMAGE_SWITCH)
 
 

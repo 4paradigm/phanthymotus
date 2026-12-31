@@ -17,42 +17,32 @@ if TYPE_CHECKING:
 
 _EXPLICIT_IMAGE_WAIT = 30
 _IMAGE_IO_TIMEOUT = 20
-_IMAGE_MAX_PAGES = 5
-DEFAULT_IMAGE_LIMIT = 15
-MAX_IMAGES = 50
-IMAGE_FIELDS = frozenset({'context_message_limit', 'read_context_images'})
+IMAGE_FIELDS = frozenset({'read_context_images'})
 LEGACY_IMAGE_SWITCH = 'read_all_context_images'
-_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
 
 
 def context_image_settings(config: dict) -> dict:
     return {
-        'context_message_limit': config.get('context_message_limit', DEFAULT_IMAGE_LIMIT),
         'read_context_images': config.get(
             'read_context_images', config.get(LEGACY_IMAGE_SWITCH, True)),
     }
 
 
-def _validate_limit(limit: int) -> None:
-    if type(limit) is not int or not 1 <= limit <= MAX_IMAGES:
-        raise ValueError(f'图片上限应为 1 到 {MAX_IMAGES} 的整数')
-
-
 def normalize_image_config(channel_id: str, cfg: dict) -> dict:
     settings = context_image_settings(cfg)
-    _validate_limit(settings['context_message_limit'])
     if type(settings['read_context_images']) is not bool:
         raise ValueError('群聊读图开关应为布尔值')
-    return {k: v for k, v in cfg.items() if k != LEGACY_IMAGE_SWITCH} | settings
+    return {k: v for k, v in cfg.items() if k not in (LEGACY_IMAGE_SWITCH, 'context_message_limit')} | settings
 
 
 def merge_image_settings(cfg: dict, current: dict) -> dict:
     """只改读图时保留连接配置，替换连接配置时保留读图设置。"""
     incoming = dict(cfg)
+    incoming.pop('context_message_limit', None)
     if LEGACY_IMAGE_SWITCH in incoming:
         incoming.setdefault('read_context_images', incoming.pop(LEGACY_IMAGE_SWITCH))
     settings = context_image_settings(current | incoming)
-    return (current if incoming and incoming.keys() <= IMAGE_FIELDS else {}) | incoming | settings
+    return (current if cfg and incoming.keys() <= IMAGE_FIELDS else {}) | incoming | settings
 
 
 def _created_ms(message: dict) -> int:
@@ -101,11 +91,11 @@ class _Wait:
         self.ready = asyncio.Event()
 
     def add(self, image):
-        if (len(self.photos) < self.limit
+        if ((not self.limit or len(self.photos) < self.limit)
                 and 0 < image.created - _created_ms(self.source) <= _EXPLICIT_IMAGE_WAIT * 1000
                 and (not self.sender or image.user_id == self.sender)):
             self.photos[image.message_id, image.key] = image
-            if len(self.photos) == self.limit:
+            if self.limit and len(self.photos) == self.limit:
                 self.ready.set()
 
 
@@ -141,15 +131,20 @@ class FeishuImages:
     def receive(self, raw):
         if self._closed or not self.enabled:
             return
+        cutoff = _created_ms(raw) - _EXPLICIT_IMAGE_WAIT * 1000
+        while self._recent and next(iter(self._recent.values())).created < cutoff:
+            self._recent.popitem(last=False)
         for image in _images(raw):
             self._recent[raw['chat_id'], image.message_id, image.key] = image
-            if len(self._recent) > _DEDUP_MAX:
-                self._recent.popitem(last=False)
             for wait in self._waits:
                 if wait.source['chat_id'] == raw['chat_id']:
                     wait.add(image)
 
-    async def _history(self, source, direction, limit, sender, can_read, context):
+    async def _lookup(self, source, direction, limit, sender, images, can_read):
+        if direction == 'after':
+            for image in sorted(images, key=lambda image: image.created, reverse=True):
+                yield image
+            return
         parent = source.get('parent_id') if direction == 'reply' else ''
         if direction == 'reply' and not parent:
             raise ValueError('当前消息没有引用图片消息')
@@ -157,10 +152,8 @@ class FeishuImages:
         params = {'user_id_type': 'open_id'} if parent else dict(
             container_id_type='chat', container_id=source['chat_id'], sort_type='ByCreateTimeDesc',
             page_size=50, end_time=str(_created_ms(source) // 1000 + 1))
-        found, tokens = {}, set()
-        for _ in range(_IMAGE_MAX_PAGES):
-            if not can_read():
-                return []
+        found, tokens = set(), set()
+        while can_read():
             data = await self._adapter._request('GET', path, params=dict(params))
             for item in data.get('items') or []:
                 mid = item.get('message_id')
@@ -168,10 +161,12 @@ class FeishuImages:
                         or (parent and mid != parent)):
                     continue
                 for image in reversed(_images(item)):
-                    if 0 < image.created < _created_ms(source) and (not sender or image.user_id == sender):
-                        found[mid, image.key] = image
-                        if len(found) == limit:
-                            return list(found.values())
+                    if (0 < image.created < _created_ms(source) and (not sender or image.user_id == sender)
+                            and (mid, image.key) not in found):
+                        found.add((mid, image.key))
+                        yield image
+                        if limit and len(found) == limit:
+                            return
             if parent or not data.get('has_more'):
                 break
             token = data.get('page_token')
@@ -179,42 +174,33 @@ class FeishuImages:
                 raise ValueError('飞书历史消息分页未能继续')
             tokens.add(token)
             params['page_token'] = token
-        else:
-            context['notice'] = '已达到历史查询页数上限，仅提供已找到的图片'
-        return list(found.values())
 
-    async def _download(self, image: _Image, budget: int):
+    async def _download(self, image: _Image):
         channel = self._adapter.channel_id
         resource = f'{channel}\0image\0{image.message_id}\0{image.key}'
         key = hashlib.sha256(resource.encode()).hexdigest()[:32]
+        budget = limit_for('feishu', KIND_IMAGE)
         async with self._locks.setdefault(key, asyncio.Lock()):
             file = store.cached_attachment(channel, key, KIND_IMAGE, 'image.jpg', '') or await self._adapter._download(
                 image.message_id, image.key, 'image', KIND_IMAGE, name='image.jpg', max_bytes=budget, cache_key=key)
             if not file or file.size > budget:
-                raise ValueError('图片超过本次读取大小限制' if file else '有图片未能下载，不能推断其内容')
+                raise ValueError('图片超过单图大小限制' if file else '有图片未能下载，不能推断其内容')
             return file
 
     async def _resolve(self, source, direction, limit, sender, images, can_read, context):
-        if direction != 'after':
-            images = await self._history(source, direction, limit, sender, can_read, context)
-            if not images:
-                context['error'] = '引用消息中没有可读取的图片' if direction == 'reply' else '未找到历史图片'
-        remaining = _IMAGE_TOTAL_BYTES
-        for image in sorted(images, key=lambda image: image.created, reverse=True):
+        async for image in self._lookup(source, direction, limit, sender, images, can_read):
             if not can_read():
                 return
-            if remaining <= 0:
-                context['error'] = '图片总大小已达上限，仅提供已下载的图片'
-                break
             try:
-                file = await self._download(image, min(remaining, limit_for('feishu', KIND_IMAGE)))
+                file = await self._download(image)
             except ValueError as exc:
                 context['error'] = str(exc)
                 continue
-            remaining -= file.size
             context['messages'].append(dict(
                 message_id=image.message_id, user_id=image.user_id, create_time=str(image.created),
                 files=[file.to_dict()]))
+        if not context['messages'] and direction != 'after':
+            context.setdefault('error', '引用消息中没有可读取的图片' if direction == 'reply' else '未找到历史图片')
 
     async def read(self, source_id, direction, limit, sender, can_read):
         context = dict(messages=[], direction=direction)
@@ -229,11 +215,8 @@ class FeishuImages:
                 raise ValueError('缺少本次 @ 消息的上下文，请重新 @ 机器人')
             if direction not in ('before', 'reply', 'after'):
                 raise ValueError('direction 应为 before、reply 或 after')
-            configured = context_image_settings(self._adapter.config)['context_message_limit']
-            _validate_limit(configured)
-            if type(limit) is not int or not 0 <= limit <= configured:
-                raise ValueError(f'本次最多读取 {configured} 张图片，limit=0 使用配置上限')
-            limit = limit or configured
+            if type(limit) is not int or limit < 0:
+                raise ValueError('limit 应为非负整数，0 表示全部图片')
             context['limit'] = limit
             if not source['verified']:
                 mentions = await self._adapter._verify_mention(source)
@@ -254,7 +237,9 @@ class FeishuImages:
                     except asyncio.TimeoutError:
                         pass
                 images = list(wait.photos.values())
-                if len(images) < limit:
+                if not images:
+                    context['error'] = '等待补图超时，未收到图片'
+                elif limit and len(images) < limit:
                     context['error'] = f'等待补图超时，已收到 {len(images)}/{limit} 张'
             await asyncio.wait_for(
                 self._resolve(source, direction, limit, sender, images, can_read, context), _IMAGE_IO_TIMEOUT)
@@ -274,13 +259,13 @@ class FeishuImages:
 async def read_feishu_images(
     source_message_id: Annotated[str, 'message_id of the triggering Feishu group @ event'],
     direction: Annotated[str, 'before = earlier images, reply = quoted image, after = images sent after the @'] = 'before',
-    limit: Annotated[int, 'Number of images. 0 uses the channel image limit'] = 1,
+    limit: Annotated[int, 'Number of images. 0 reads all matching images'] = 1,
     sender_id: Annotated[str, 'Optional sender user_id. Empty includes all group members'] = '',
 ) -> list[dict] | str:
     """Fetch images requested by a Feishu group @ command. Choose direction, count and sender from the request.
 
     For after, wait up to 30 seconds from the @, including images received while thinking.
-    Returns local paths. Use Read to view the images before analysis. Text-only messages need no lookup.
+    Returns local paths. Use Read to view the images before analysis.
     """
     from channel import acl
     from channel.manager import manager

@@ -106,9 +106,6 @@ function _renderChannels(channels) {
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="read-context-images">
             群聊读图：${ch.read_context_images !== false ? '开启' : '关闭'}
-          </button>
-          <button class="btn-ghost btn-sm" data-channel-action="context-limit">
-            图片上限：${Number(ch.context_message_limit) || 15} 张
           </button>` : ''}
         ${ch.platform === 'qq' ? `
           <button class="btn-ghost btn-sm" data-channel-action="qq-group">
@@ -197,8 +194,6 @@ function _showAddForm() {
       </div>
       <div class="channel-form-row hidden" id="channel-form-images-row">
         <label><input type="checkbox" id="channel-form-read-context-images" checked /> 群聊读图</label>
-        <label for="channel-form-context-limit">每次最多读取（张）</label>
-        <input type="number" id="channel-form-context-limit" value="15" min="1" max="50" />
       </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
@@ -295,13 +290,6 @@ function _showAddForm() {
   document.getElementById('channel-form-cancel').addEventListener('click', () => form.remove());
 }
 
-function _imageLimit(value) {
-  const limit = Number(value);
-  if (Number.isInteger(limit) && limit >= 1 && limit <= 50) return limit;
-  alert('图片上限需为 1 到 50 的整数。');
-  return null;
-}
-
 async function _submitAdd(formEl) {
   const submitBtn = document.getElementById('channel-form-submit');
   if (submitBtn.disabled) return;  // 防止重复提交
@@ -333,8 +321,6 @@ async function _submitAdd(formEl) {
     if (!appId || !appSecret) { alert('App ID and App Secret are required'); return; }
     config.app_id = appId;
     config.app_secret = appSecret;
-    config.context_message_limit = _imageLimit(document.getElementById('channel-form-context-limit').value);
-    if (config.context_message_limit === null) return;
     config.read_context_images = document.getElementById('channel-form-read-context-images').checked;
   } else if (platform === 'wecom') {
     if (!botId || !wecomSecret) { alert('Bot ID and Secret are required'); return; }
@@ -398,13 +384,6 @@ function _handleChannelAction(e) {
     case 'trusted-bots': _showTrustedBots(channel, item); break;
     case 'read-context-images':
       return _updateFeishu(channel.id, btn, { config: { read_context_images: channel.read_context_images === false } });
-    case 'context-limit': {
-      const value = prompt('每次最多读取多少张图片？（1–50）', String(channel.context_message_limit ?? 15));
-      if (value === null) return;
-      const limit = _imageLimit(value);
-      if (limit !== null) return _updateFeishu(channel.id, btn, { config: { context_message_limit: limit } });
-      break;
-    }
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
     case 'delete':     _confirmChannelDelete(channel, item, btn); break;

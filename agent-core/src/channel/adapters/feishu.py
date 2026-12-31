@@ -7,8 +7,7 @@ channel/adapters/feishu.py — Feishu (Lark) adapter。
 便于统一处理错误码，也无需为每个调用开线程池。
 
 Requires: pip install lark-oapi
-Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, context_message_limit?,
-         read_context_images?}
+Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, read_context_images?}
 
 Required Feishu permissions:
 - im:message                — 接收消息
