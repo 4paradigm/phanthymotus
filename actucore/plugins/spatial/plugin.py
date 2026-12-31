@@ -178,7 +178,6 @@ class SpatialActionSequencePlugin:
         self._engine: MotionEngine | None = None
 
         self._q_meas: np.ndarray | None = None
-        self._q_startup: np.ndarray | None = None
         self._q_obs: dict[str, float] = {}
         self._last_joint_mono: float = 0.0
         self._last_joint_stamp_ms: int | None = None
@@ -322,7 +321,6 @@ class SpatialActionSequencePlugin:
             self._engine = engine
             self._max_joint_age_s = max_joint_age_s
             self._part_z_ranges = z_ranges
-            self._q_startup = None
             self._eff_workspace_bounds_m = dict(collision.workspace_bounds_m)
             self._eff_workspace_z_min_m = collision.floor_z_m
             self._eff_collision_margin_m = self._collision_margin_m
@@ -369,8 +367,6 @@ class SpatialActionSequencePlugin:
                 if all_present and np.all(np.isfinite(q_arr)):
                     was_none = self._q_meas is None
                     self._q_meas = q_arr
-                    if self._q_startup is None:
-                        self._q_startup = q_arr.copy()
                     rebuild_col = None
                     if was_none:
                         self._tree.set_nominal_pose(q_arr)
@@ -739,7 +735,6 @@ class SpatialActionSequencePlugin:
                 self._urdf_xml = None
                 self._downstream_descriptor = {}
                 self._q_meas = None
-                self._q_startup = None
                 self._part_z_ranges = {}
             self._frames.set_dynamic_frames({})
             self._urdf_event.clear()
@@ -812,8 +807,6 @@ class SpatialActionSequencePlugin:
             self._cmd_pub = None
             self._subs = []
             self._q_meas = None
-            # Keep self._q_startup across stop/start restarts for the same model so
-            # home_joints stays anchored to the initial rest pose (only cleared on model change).
             self._q_obs = {}
             self._last_joint_mono = 0.0
             self._last_joint_stamp_ms = None
@@ -863,15 +856,11 @@ class SpatialActionSequencePlugin:
             z_ranges = dict(self._part_z_ranges)
             floor_z = self._collision.floor_z_m if self._collision is not None else None
             running = self._running
-            startup_q = self._q_startup.copy() if self._q_startup is not None else None
 
-        # 2-tier embodiment-agnostic home pose: startup_measured > tree.q_nom (never hard-coded 0)
-        if startup_q is not None:
-            q_home_full = startup_q
-            home_source = "startup_measured"
-        else:
-            q_home_full = tree.q_nom.copy()
-            home_source = "urdf_neutral"
+        # Stable URDF neutral pose (0 clamped into joint limits) so container/project restarts
+        # mid-air never redefine home_joints to an arbitrary raised arm pose.
+        q_home_full = tree.q_urdf_neutral.copy()
+        home_source = "urdf_neutral"
 
         dyn_frames = self._frames.dynamic_names()
         dyn_inv_mats: dict[str, np.ndarray] = {}

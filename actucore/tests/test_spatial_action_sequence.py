@@ -1284,8 +1284,8 @@ def test_home_joints_three_tier_and_dynamic_torso_frame():
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_boot, stamp_ms=int(time.time() * 1000))
     st1 = plugin.dispatch("action_sequence", {"action": "get_state"})
     assert "torso" in st1["frames"]
-    assert st1["parts"]["right_arm"]["home_source"] == "startup_measured"
-    assert st1["parts"]["right_arm"]["home_joints"] == pytest.approx([0.1, -0.3, 0.2], abs=1e-4)
+    assert st1["parts"]["right_arm"]["home_source"] == "urdf_neutral"
+    assert st1["parts"]["right_arm"]["home_joints"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-4)
 
     # Raise torso lift by +0.25 m -> right_arm home_position_m must shift up by +0.25 m (preserving current torso!)
     z_home_before = st1["parts"]["right_arm"]["home_position_m"][2]
@@ -1858,12 +1858,11 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     })
     assert loop_pp["ok"] is True and loop_pp["ping_pong"] is True
 
-    # 10. movej exceeding ACP_COMPLETION_TIMEOUT_S is rejected, and urdf_neutral home matches tree.q_nom
-    p_clean._q_startup = None
+    # 10. movej exceeding ACP_COMPLETION_TIMEOUT_S is rejected, and urdf_neutral home matches tree.q_urdf_neutral
     st_neu = p_clean.dispatch("action_sequence", {"action": "get_state"})
     assert st_neu["parts"]["right_arm"]["home_source"] == "urdf_neutral"
     r_idx = p_clean._tree.parts["right_arm"].act_indices
-    assert st_neu["parts"]["right_arm"]["home_joints"] == pytest.approx([float(p_clean._tree.q_nom[i]) for i in r_idx], abs=1e-4)
+    assert st_neu["parts"]["right_arm"]["home_joints"] == pytest.approx([float(p_clean._tree.q_urdf_neutral[i]) for i in r_idx], abs=1e-4)
     p_clean._tree.act_max_vel[:] = 0.05  # slow velocity so a 1.0 rad movej at speed=0.05 exceeds 120s
     slow_mj = p_clean.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 1.0}, "speed": 0.05})
     assert slow_mj["ok"] is False and slow_mj["error_code"] == "duration_exceeds_timeout"
@@ -2370,15 +2369,13 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     assert fail_par["ok"] is False and fail_par.get("failed_step_index") == 0
     assert "collision_hint" in fail_par and "part_errors_m" in fail_par and "reached_positions_m" in fail_par
 
-    # 6. _handle_stop preserves _q_startup across stop/start restarts and never raises 'cannot join current thread'
+    # 6. _handle_stop never raises 'cannot join current thread', and home_joints stays anchored to urdf_neutral
     import threading
-    assert p_diag._q_startup is not None
     orig_home = p_diag.dispatch("action_sequence", {"action": "get_state"})["parts"]["right_arm"]["home_joints"]
     p_diag._worker = threading.current_thread()
     stop_res = p_diag._handle_stop()
     assert stop_res["ok"] is True and stop_res["running"] is False
-    assert p_diag._q_startup is not None
-    # Restart with arm moved away from initial pose -> home_joints must remain the original rest pose
+    # Restart with arm moved away from neutral -> home_joints must still be urdf_neutral
     p_diag.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     q_moved = [0.0] * PRISMATIC_DESC["dof"]
     q_moved[PRISMATIC_DESC["joint_names"].index("r_j1")] = 0.6

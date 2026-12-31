@@ -691,11 +691,17 @@ class MotionEngine:
                     )
                     q_cand = res.q_next.copy()
                     # Final safety check before emitting q_cand (fail-closed hold if QP infeasible or unsafe;
-                    # allow strictly improving recovery if already inside collision margin, matching planner.py)
+                    # scope collision evaluation to links moved by the commanded parts, matching planner.py,
+                    # and allow strictly improving recovery if already inside collision margin)
+                    stream_parts = [t.part for t in self._stream_tasks if t.part in self.tree.parts]
+                    stream_active = self.tree.active_indices_for_parts(stream_parts, include_shared=False)
+                    moved_links = frozenset(
+                        link for i in stream_active for link in self.tree._subtree_links[i]
+                    )
                     fk_cur = self.tree.forward_kinematics(self._q_cmd, q_obs)
-                    _, clear_cur, _ = self.solver.collision.evaluate(fk_cur)
+                    _, clear_cur, _ = self.solver.collision.evaluate(fk_cur, moved_links=moved_links)
                     fk_next = self.tree.forward_kinematics(q_cand, q_obs)
-                    is_safe, clear_next, _ = self.solver.collision.evaluate(fk_next)
+                    is_safe, clear_next, _ = self.solver.collision.evaluate(fk_next, moved_links=moved_links)
                     if not is_safe and clear_cur < self.solver.collision.margin_m and clear_next > clear_cur + 1e-4:
                         is_safe = True
                     # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas

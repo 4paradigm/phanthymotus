@@ -295,6 +295,13 @@ class KinematicTree:
 
             self.act_cost_tier[i] = tier_by_idx.get(i, 0)
 
+        # Canonical URDF neutral posture (0.0 clamped into each non-continuous joint's limits):
+        # stable across restarts regardless of whatever mid-air pose the robot is in at boot.
+        self.q_urdf_neutral = np.zeros(self.dof, dtype=float)
+        for i in range(self.dof):
+            if self.act_types[i] != "continuous":
+                self.q_urdf_neutral[i] = max(self.act_lower[i], min(self.act_upper[i], 0.0))
+
         # Nominal resting posture: initialize to a safe 10% interior point (avoiding
         # asymmetric boundary singularities offline), then update to the robot's
         # first measured posture at start() via set_nominal_pose().
