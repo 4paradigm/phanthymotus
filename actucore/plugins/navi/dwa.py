@@ -118,17 +118,18 @@ def solve(
 
     vy_cap = max(0.0, float(vy_max))
     if vy_cap > 1e-4:
+        vs_omni = np.unique(np.concatenate(([0.0], vs)))
         vys_list = [0.0, -vy_cap, -0.5 * vy_cap, 0.5 * vy_cap, vy_cap]
         vys = np.unique(np.array(vys_list, dtype=np.float64))
         if vy_floor > 0.0:
             vys = vys[(vys == 0.0) | (np.abs(vys) >= float(vy_floor) - 1e-6)]
-        vv, ww, vvy = np.meshgrid(vs, ws, vys, indexing="ij")
+        vv, ww, vvy = np.meshgrid(vs_omni, ws, vys, indexing="ij")
         v_cand = vv.ravel().astype(np.float32)
         w_cand = ww.ravel().astype(np.float32)
         vy_cand = vvy.ravel().astype(np.float32)
-        # Keep planar speed magnitude within v_max.
+        # Keep non-zero planar motion within v_max.
         sp = np.hypot(v_cand, vy_cand)
-        keep_sp = sp <= np.float32(v_max + 1e-4)
+        keep_sp = (sp > np.float32(1e-4)) & (sp <= np.float32(v_max + 1e-4))
         v_cand, w_cand, vy_cand = v_cand[keep_sp], w_cand[keep_sp], vy_cand[keep_sp]
     else:
         vv, ww = np.meshgrid(vs, ws, indexing="ij")
@@ -171,8 +172,12 @@ def solve(
     vy_2d = vy_cand[:, None]
     df_arc = np.where(straight, vx_2d * t_cur, (vx_2d * sin_wt - vy_2d * (np.float32(1.0) - cos_wt)) / safe_w)
     dr_arc = np.where(straight, -vy_2d * t_cur, -(vx_2d * (np.float32(1.0) - cos_wt) + vy_2d * sin_wt) / safe_w)
-    f_ctr = np.float32(-half_rear) + df_arc + s_ext * cos_wt
-    r_ctr = dr_arc - s_ext * sin_wt
+    # Extend straight along the rotated body velocity unit vector (matches (cos_wt, -sin_wt) when vy == 0).
+    inv_sp = np.float32(1.0) / np.maximum(speed_cand[:, None], np.float32(1e-4))
+    ux = vx_2d * inv_sp
+    uy = vy_2d * inv_sp
+    f_ctr = np.float32(-half_rear) + df_arc + s_ext * (ux * cos_wt - uy * sin_wt)
+    r_ctr = dr_arc - s_ext * (ux * sin_wt + uy * cos_wt)
     f_nose = f_ctr + np.float32(half_rear) * cos_wt
     r_nose = r_ctr - np.float32(half_rear) * sin_wt
     f_tail = f_ctr - np.float32(half_rear) * cos_wt

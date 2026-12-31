@@ -951,11 +951,18 @@ class PlaceNavigationMixin:
                                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
                                              waypoint=waypoint)
         if not at_goal and decision.publishes and decision.values[0] > 0.18:
-            corner_cap = _corner_speed_cap(route.path, route.index, x, y, self._config.vx_max)
+            corner_cap = max(
+                float(self._config.floor_vx),
+                _corner_speed_cap(route.path, route.index, x, y, self._config.vx_max),
+            )
             if decision.values[0] > corner_cap:
                 scale = corner_cap / decision.values[0]
                 decision.values[0] = corner_cap
-                decision.values[1] *= scale
+                if decision.values[1] != 0.0:
+                    scaled_vy = decision.values[1] * scale
+                    if abs(scaled_vy) < float(self._config.floor_vy):
+                        scaled_vy = math.copysign(float(self._config.floor_vy), decision.values[1])
+                    decision.values[1] = scaled_vy
         pose = (x, y, yaw)
         hold = self._config.reactive_hold_s
         origins = self._step_origins(now)

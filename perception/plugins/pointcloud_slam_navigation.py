@@ -1901,6 +1901,11 @@ class GridScanRelocalizer:
         stride = max(1, int(round(0.35 / max(self._res, 1e-3))))
         free = (data == 0) & (self._dist >= 0.20)
         ys, xs = np.nonzero(free[::stride, ::stride])
+        # Keep coarse search strictly bounded (< 60 ms) even on very large maps.
+        max_cands = 3000
+        if len(xs) > max_cands:
+            pick = np.floor(np.linspace(0, len(xs) - 1, max_cands)).astype(np.int32)
+            xs, ys = xs[pick], ys[pick]
         self._cand_x = self._ox + (xs * stride + 0.5) * self._res
         self._cand_y = self._oy + (ys * stride + 0.5) * self._res
         self._candidate = None

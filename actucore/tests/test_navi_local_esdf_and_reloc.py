@@ -255,3 +255,21 @@ def test_paired_waypoint_with_fresh_lidar_skips_unprojected_raw_floor_veto():
     )
     assert state.unpaired_front_stop_ms is None
     assert dec.values is not None and dec.values[0] > 0.0
+
+
+def test_omni_dwa_pure_lateral_strafe_probes_along_strafe_vector():
+    """An omnidirectional base nose-to-wall should pure-strafe laterally when the side is open."""
+    from plugins.navi import dwa as dwa_mod
+
+    # Close wall directly ahead at f = 0.55 m spanning r in [-0.45, +0.45], open on the left (r < -0.5).
+    wall = np.column_stack((np.full(25, 0.55), np.linspace(-0.45, 0.45, 25)))
+    res = dwa_mod.solve(
+        wall,
+        goal_yaw=math.radians(35.0), goal_dist=2.0,
+        v_cur=0.0, w_cur=0.0,
+        v_max=0.35, w_max=0.60, vy_max=0.25,
+        v_floor=0.08, w_floor=0.08, vy_floor=0.05,
+        half_width=0.28, rear=0.45, margin=0.04,
+    )
+    assert res is not None
+    assert res.vy > 0.05, f"expected leftward strafe around front wall, got vy={res.vy:.3f}, vx={res.vx:.3f}"
