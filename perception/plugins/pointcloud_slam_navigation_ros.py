@@ -598,8 +598,14 @@ class SavedNavigationNode(Node):
             return
         current = map_from_body @ delta
         self._last_pose_pub_mono = now
-        pub_match_stamp = stamp if (stationary and (stamp - matched > max_match_age_s * 1e9 or age_scan > max_match_age_s)) else matched
-        pub_match_age_ms = max(0, int(round((age_odom if stationary and age_scan > max_match_age_s else age_scan) * 1000)))
+        if stationary and (age_scan >= 1.0 or stamp - matched >= 1_000_000_000):
+            # Advance the stationary anchor timestamp so the robot gets a full
+            # 15 s visual-match bridge budget when it starts moving again.
+            self._anchor = (stamp, current.copy(), odom.copy(), now)
+            matched = stamp
+            age_scan = age_odom
+        pub_match_stamp = matched
+        pub_match_age_ms = max(0, int(round(age_scan * 1000)))
         self._pose_status('localized', stamp, child_frame_id=child, x=float(current[0, 3]),
                           y=float(current[1, 3]), yaw=math.atan2(current[1, 0], current[0, 0]),
                           last_match_stamp_ms=int(pub_match_stamp // 1000000),
