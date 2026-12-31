@@ -34,6 +34,14 @@ AUTO_REFUND_ALLOWED_FROM = frozenset({
     'PARTIAL_REFUNDING',
 })
 
+# Source states eligible for operator manual refund transitions (excludes unpaid/closed
+# states and fully REFUNDED orders; duplicate-attempt refunds bypass primary transitions).
+MANUAL_REFUND_ALLOWED_FROM = AUTO_REFUND_ALLOWED_FROM | frozenset({
+    'FULFILLED',
+    'MANUAL_REVIEW',
+    'REFUND_MANUAL',
+})
+
 
 def compute_out_refund_no(order_id: str, item_keys: list[str], reason_code: str) -> str:
     """Deterministic idempotent refund number bound to order, item subset, and reason."""
@@ -680,6 +688,7 @@ class RefundEngine:
                 fresh['id'],
                 expected_version=fresh['version'],
                 to_status=done_status,
+                expected_from=MANUAL_REFUND_ALLOWED_FROM,
                 actor='operator',
                 event_type='MANUAL_REFUND_SUCCEEDED',
                 detail={'out_refund_no': out_refund_no, 'refund_fen': refund_fen, 'reason': clean_reason},
@@ -697,11 +706,14 @@ class RefundEngine:
                 actor='operator',
             )
             fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
+            if is_dup_manual:
+                return {'ok': True, 'duplicate_payment': True, 'reported': True, 'refund': rf, 'order': fresh}
             final_order = await asyncio.to_thread(
                 self._store.transition_order,
                 fresh['id'],
                 expected_version=fresh['version'],
                 to_status='MANUAL_REVIEW',
+                expected_from=MANUAL_REFUND_ALLOWED_FROM,
                 actor='operator',
                 event_type='MANUAL_REFUND_REPORTED_OMS',
                 detail={'out_refund_no': out_refund_no, 'detail': gw_res.detail},
@@ -719,12 +731,15 @@ class RefundEngine:
         )
         if gw_res.status == 'PENDING':
             fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
+            if is_dup_manual:
+                return {'ok': True, 'duplicate_payment': True, 'pending': True, 'refund': rf, 'order': fresh}
             in_prog = 'PARTIAL_REFUNDING' if (already_refunded + refund_fen) < paid_fen else 'REFUNDING'
             updated = await asyncio.to_thread(
                 self._store.transition_order,
                 fresh['id'],
                 expected_version=fresh['version'],
                 to_status=in_prog,
+                expected_from=MANUAL_REFUND_ALLOWED_FROM,
                 actor='operator',
                 event_type='MANUAL_REFUND_PENDING',
                 detail={'out_refund_no': out_refund_no, 'refund_fen': refund_fen},

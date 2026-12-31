@@ -3272,6 +3272,189 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_final_review_lock_scope_gate_helper_and_throttling(self):
+        async def run():
+            # 1. confirm_change MODIFY runs driver quote OUTSIDE per-order lock so a concurrent
+            #    payment webhook during quoting is not blocked and cleanly supersedes the modify.
+            created = await self.engine.create_order(
+                cashier_card_id='card_lock', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            oid = created['order_id']
+            otn = self.store.get_order(oid)['active_attempt']['out_trade_no']
+            prop = await self.engine.request_modify(
+                order_id=oid, current_turn_id='turn_1',
+                new_params={'goods_name': '生椰拿铁'},
+            )
+            token = prop['confirm_token']
+
+            entered_quote = asyncio.Event()
+            release_quote = asyncio.Event()
+            orig_caller = self.engine._driver_caller
+
+            async def slow_quote_caller(mcp_id, tool_name, args):
+                if args.get('action') == 'quote':
+                    entered_quote.set()
+                    await asyncio.wait_for(release_quote.wait(), timeout=5.0)
+                return await orig_caller(mcp_id, tool_name, args)
+
+            self.engine._driver_caller = slow_quote_caller
+            try:
+                confirm_task = asyncio.create_task(
+                    self.engine.confirm_change(
+                        order_id=oid, confirm_token=token, current_turn_id='turn_2',
+                    )
+                )
+                await asyncio.wait_for(entered_quote.wait(), timeout=5.0)
+                # While quote is suspended, payment webhook MUST NOT deadlock on order_lock!
+                MockPaymentAdapter.simulate_pay('mock_main', otn)
+                pay_res = await asyncio.wait_for(
+                    self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn, auto_dispatch=False),
+                    timeout=3.0,
+                )
+                self.assertTrue(pay_res['ok'])
+                self.assertEqual(self.store.get_order(oid)['status'], 'PAID_QUEUED')
+
+                release_quote.set()
+                with self.assertRaises(OrderError) as cm_err:
+                    await asyncio.wait_for(confirm_task, timeout=3.0)
+                self.assertIn(cm_err.exception.code, ('invalid_state', 'proposal_not_pending'))
+                # Paid order remains untouched in PAID_QUEUED!
+                self.assertEqual(self.store.get_order(oid)['status'], 'PAID_QUEUED')
+            finally:
+                self.engine._driver_caller = orig_caller
+
+            # 2. Shared enforce_tool_call_payment_gate strips grant keys everywhere, preserves
+            #    hook keys ONLY when keep_hook_keys=True, and never mutates caller's dict.
+            from commerce.gate import enforce_tool_call_payment_gate
+            raw_args = {
+                'action': 'make',
+                '_payment_grant': {'sig': 'fake'},
+                '_priced_items': [],
+                '_hook_token': 'tok_123',
+                '_core_hook': 'on_order_updated',
+            }
+            reg = {
+                'armcafe': {
+                    'tool_meta': {
+                        'mcp__armcafe__coffee_maker': {
+                            'tool_name': 'coffee_maker',
+                            'payable': parse_payable_spec({
+                                'x-payable': {'protocol': 'motus.payable/1', 'actions': ['make'], 'require_grant': True}
+                            }),
+                        }
+                    }
+                }
+            }
+            san_llm, blk_llm, _ = await enforce_tool_call_payment_gate(
+                'armcafe', 'coffee_maker', raw_args, registry=reg, keep_hook_keys=False,
+            )
+            self.assertTrue(blk_llm)
+            self.assertNotIn('_payment_grant', san_llm)
+            self.assertNotIn('_hook_token', san_llm)
+            self.assertNotIn('_core_hook', san_llm)
+            self.assertIn('_payment_grant', raw_args)  # caller dict untouched
+
+            san_hook, blk_hook, _ = await enforce_tool_call_payment_gate(
+                'armcafe', 'coffee_maker', {**raw_args, 'action': 'menu'}, registry=reg, keep_hook_keys=True,
+            )
+            self.assertFalse(blk_hook)
+            self.assertNotIn('_payment_grant', san_hook)
+            self.assertEqual(san_hook['_hook_token'], 'tok_123')
+            self.assertEqual(san_hook['_core_hook'], 'on_order_updated')
+
+            # 3. OrderReconciler.run() throttles repeated loop errors and clears on clean tick.
+            orig_tick = self.reconciler.tick
+            orig_recovery = self.reconciler.startup_recovery
+            orig_interval = self.reconciler._interval_s
+            calls = 0
+
+            async def flaky_tick():
+                nonlocal calls
+                calls += 1
+                if calls <= 2:
+                    raise RuntimeError('transient sqlite busy')
+                if calls == 3:
+                    return
+                raise asyncio.CancelledError()
+
+            async def noop_recovery():
+                return None
+
+            self.reconciler.tick = flaky_tick
+            self.reconciler.startup_recovery = noop_recovery
+            self.reconciler._interval_s = 0.001
+            self.reconciler._last_err_by_key.clear()
+            printed: list[str] = []
+            import builtins
+            orig_print = builtins.print
+            try:
+                builtins.print = lambda *a, **kw: printed.append(' '.join(str(x) for x in a))
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(self.reconciler.run(), timeout=3.0)
+            finally:
+                builtins.print = orig_print
+                self.reconciler.tick = orig_tick
+                self.reconciler.startup_recovery = orig_recovery
+                self.reconciler._interval_s = orig_interval
+
+            loop_logs = [m for m in printed if 'loop error: RuntimeError: transient sqlite busy' in m]
+            self.assertEqual(len(loop_logs), 1)
+            self.assertNotIn('loop', self.reconciler._last_err_by_key)
+
+            # 4. Duplicate-payment manual refund returning PENDING does not overwrite FULFILLED order status.
+            from payment.adapter import RefundResult
+            o_dup = await self.engine.create_order(
+                cashier_card_id='card_lock', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '拿铁'}, origin_channel='voice',
+            )
+            o_dup_id = o_dup['order_id']
+            ord_d = self.store.get_order(o_dup_id)
+            att1_otn = ord_d['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', att1_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=att1_otn, auto_dispatch=False)
+            ord_d = self.store.get_order(o_dup_id)
+            self.store.transition_order(o_dup_id, expected_version=ord_d['version'], to_status='FULFILLED', actor='test')
+            dup_otn = f'dup_{o_dup_id[-8:]}'
+            now_ts = time.time()
+            with self.store._lock:
+                self.store._connect().execute(
+                    "INSERT INTO payment_attempts (id, order_id, out_trade_no, provider_id, amount_fen, qr_code_url, status, expires_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)",
+                    (f'att_{dup_otn}', o_dup_id, dup_otn, 'mock_main', ord_d['paid_fen'], 'mock://dup', now_ts + 180, now_ts),
+                )
+                self.store._connect().commit()
+            self.store.reserve_refund(
+                out_refund_no='rf_dup_pending_test', order_id=o_dup_id, out_trade_no=dup_otn,
+                provider_id='mock_main', trigger_source='AUTO', reason_code='DUPLICATE_PAYMENT',
+                reason_detail='dup', item_keys=[], refund_fen=ord_d['paid_fen'], is_duplicate_attempt=True,
+            )
+            self.store.finalize_refund('rf_dup_pending_test', status='NEEDS_MANUAL', actor='test')
+
+            class _PendingRefundAdapter:
+                async def refund(self, **kw):
+                    return RefundResult(
+                        out_refund_no=kw['out_refund_no'],
+                        status='PENDING',
+                        provider_refund_id='pr_pend',
+                        detail='processing',
+                    )
+
+            orig_get_adapter = self.providers.get_adapter
+            self.providers.get_adapter = lambda pid, **kw: _PendingRefundAdapter()  # type: ignore[assignment]
+            try:
+                dup_res = await self.refunds.manual_refund(o_dup_id, reason='retry duplicate refund')
+            finally:
+                self.providers.get_adapter = orig_get_adapter  # type: ignore[assignment]
+            self.assertTrue(dup_res['ok'])
+            self.assertTrue(dup_res.get('duplicate_payment'))
+            self.assertTrue(dup_res.get('pending'))
+            self.assertEqual(self.store.get_order(o_dup_id)['status'], 'FULFILLED')
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

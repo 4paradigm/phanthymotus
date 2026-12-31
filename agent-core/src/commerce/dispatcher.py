@@ -11,6 +11,7 @@ import asyncio
 import secrets
 import time
 import uuid
+import weakref
 from typing import Any, Awaitable, Callable
 
 from commerce.display import publish_order_closed, publish_order_update
@@ -35,7 +36,7 @@ class FulfillmentDispatcher:
         self._issuer = issuer or grant_issuer
         self._refunds = refunds or refund_engine
         self._driver_caller = driver_caller
-        self._device_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._device_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
         self._active_tasks: set[asyncio.Task] = set()
         self._pending_order_ids: set[str] = set()
         self._busy_retry_not_before: dict[str, float] = {}

@@ -238,21 +238,18 @@ async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware:
     Core's `x-payable` gate and strip grant keys before calling `call_tool_direct` (while
     preserving `_hook_token` / `_core_hook` required by display hooks such as `avatar_screen`).
     """
-    for k in ('_payment_grant', '_priced_items', '_total_fen', '_currency', '_machine_ref'):
-        args.pop(k, None)
     try:
-        from commerce.gate import get_payable_spec_for_tool, is_action_payment_blocked
-        payable_spec = get_payable_spec_for_tool(binding.mcp_id, binding.tool, registry=mcp_client.registry)
-        if payable_spec:
-            # Check effective action (args['action'] injected from binding.action in fire(), with
-            # binding.action fallback); run off event loop because is_action_payment_blocked reads SQLite policy.
-            effective_action = args.get('action') or binding.action
-            blocked, reason = await asyncio.to_thread(
-                is_action_payment_blocked,
-                binding.mcp_id, binding.tool, effective_action, payable_spec,
-            )
-            if blocked:
-                raise PermissionError(reason)
+        from commerce.gate import enforce_tool_call_payment_gate
+        args, blocked, reason = await enforce_tool_call_payment_gate(
+            binding.mcp_id,
+            binding.tool,
+            args,
+            registry=mcp_client.registry,
+            fallback_action=binding.action,
+            keep_hook_keys=True,
+        )
+        if blocked:
+            raise PermissionError(reason)
     except PermissionError:
         raise
     except Exception as exc:

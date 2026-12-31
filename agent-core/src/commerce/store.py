@@ -1319,7 +1319,11 @@ class CommerceStore:
         detail: str = '',
         actor: str | None = None,
     ) -> dict[str, Any]:
-        """Settle a refund record and update order.refunded_fen + order_items.refund_status."""
+        """Settle a refund record and update order.refunded_fen + order_items.refund_status.
+
+        Note: settling a primary refund to `SUCCEEDED` atomically increments `orders.version`,
+        so callers MUST re-read the order before issuing a subsequent CAS `transition_order`.
+        """
         now = time.time()
         with self._lock:
             conn = self._connect()

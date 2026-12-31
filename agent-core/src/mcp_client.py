@@ -1084,18 +1084,13 @@ async def call_tool(full_name: str, args: dict) -> str:
     # ── Core Payment Gate: 禁止模型绕过收银台直调 x-payable 收费动作（含 peer 远端工具）──
     # Must execute BEFORE transport dispatch (including peer/mcp_bridge) so spoofed
     # `_payment_grant` args can never pass through to local OR remote payable drivers.
-    from commerce.gate import (
-        get_payable_spec_for_tool,
-        is_action_payment_blocked,
-        strip_internal_commerce_args,
-    )
-    # Work on a shallow copy so stripping spoofable keys never mutates the caller's transcript dict.
-    args = dict(args or {})
-    strip_internal_commerce_args(args)
-    _payable_for_gate = get_payable_spec_for_tool(mcp_id, tool_name, registry=registry) or meta.get('payable')
-    _blocked, _block_msg = await asyncio.to_thread(
-        is_action_payment_blocked,
-        mcp_id, tool_name, args.get('action'), _payable_for_gate,
+    from commerce.gate import enforce_tool_call_payment_gate
+    args, _blocked, _block_msg = await enforce_tool_call_payment_gate(
+        mcp_id,
+        tool_name,
+        args,
+        registry=registry,
+        fallback_payable_spec=meta.get('payable'),
     )
     if _blocked:
         _blk_key = (full_name, str(args.get('action') or ''))

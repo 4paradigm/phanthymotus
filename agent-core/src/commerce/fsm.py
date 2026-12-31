@@ -554,7 +554,64 @@ class OrderEngine:
                 code='same_turn_confirm_forbidden',
             )
 
+        # Pre-read order and run MODIFY preflight (breaker, queue cap, provider, and up to 30s
+        # driver quote RPC) BEFORE acquiring the per-order lock so concurrent WeChat/Alipay
+        # payment webhooks on this order are never blocked behind a slow driver quote call.
+        order = await asyncio.to_thread(self._store.get_order, order_id)
+        if order is None:
+            raise OrderError(f'订单不存在：{order_id}', code='not_found')
+        if order['status'] not in ('PENDING_CHANGE_CONFIRM', 'CLOSING'):
+            raise OrderError(
+                f'订单已不在待确认状态（当前为 {order["status"]}），无法执行变更。',
+                code='invalid_state',
+            )
+
+        # For MODIFY: pre-validate breaker, queue capacity, provider, driver quote, and
+        # Core pricebook BEFORE closing the old order at the gateway so an unorderable
+        # replacement never cancels the customer's existing valid order.
+        preflight_quoted: dict[str, Any] | None = None
+        if pc['change_type'] == 'MODIFY':
+            proposed = pc.get('proposed_params') or {}
+            proposed_action = proposed.get('target_action') or order['target_action']
+            proposed_params = proposed.get('params') or {}
+            breaker = await asyncio.to_thread(
+                self._store.get_circuit_breaker, order['mcp_id'], order['tool_name'],
+            )
+            if breaker.get('paused'):
+                raise OrderError(
+                    f'该设备因退款风控熔断已暂停接单：{breaker.get("reason") or "请联系店长检查设备"}',
+                    code='circuit_breaker_paused',
+                )
+            queued_cnt = await asyncio.to_thread(
+                self._store.count_queued_paid_orders, order['mcp_id'], order['tool_name'],
+            )
+            if queued_cnt >= max(1, int(max_queued_paid_orders)):
+                raise OrderError(
+                    f'当前制作队列已满（{queued_cnt}/{max_queued_paid_orders} 单排队中），暂无法改单，原订单已保留。',
+                    code='queue_full',
+                )
+            try:
+                await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=True)
+            except ProviderConfigError as exc:
+                raise OrderError(f'支付通道不可用，原订单已保留：{exc}', code='provider_unavailable') from exc
+            preflight_quoted = await self._quote_and_price(
+                mcp_id=order['mcp_id'],
+                tool_name=order['tool_name'],
+                target_action=proposed_action,
+                params=proposed_params,
+                quote_action=quote_action,
+                currency=order['currency'],
+            )
+
         async with self._lock_for(order_id):
+            # Re-verify proposal and order state under the per-order lock in case a concurrent
+            # payment webhook paid the order or another call expired/confirmed the proposal while quoting.
+            fresh_pc = await asyncio.to_thread(self._store.get_pending_change, confirm_token)
+            if fresh_pc is None or fresh_pc['status'] != 'PENDING':
+                raise OrderError(
+                    f'该确认提案已失效（status={(fresh_pc or {}).get("status", "missing")}）',
+                    code='proposal_not_pending',
+                )
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None:
                 raise OrderError(f'订单不存在：{order_id}', code='not_found')
@@ -562,43 +619,6 @@ class OrderEngine:
                 raise OrderError(
                     f'订单已不在待确认状态（当前为 {order["status"]}），无法执行变更。',
                     code='invalid_state',
-                )
-
-            # For MODIFY: pre-validate breaker, queue capacity, provider, driver quote, and
-            # Core pricebook BEFORE closing the old order at the gateway so an unorderable
-            # replacement never cancels the customer's existing valid order.
-            preflight_quoted: dict[str, Any] | None = None
-            if pc['change_type'] == 'MODIFY':
-                proposed = pc.get('proposed_params') or {}
-                proposed_action = proposed.get('target_action') or order['target_action']
-                proposed_params = proposed.get('params') or {}
-                breaker = await asyncio.to_thread(
-                    self._store.get_circuit_breaker, order['mcp_id'], order['tool_name'],
-                )
-                if breaker.get('paused'):
-                    raise OrderError(
-                        f'该设备因退款风控熔断已暂停接单：{breaker.get("reason") or "请联系店长检查设备"}',
-                        code='circuit_breaker_paused',
-                    )
-                queued_cnt = await asyncio.to_thread(
-                    self._store.count_queued_paid_orders, order['mcp_id'], order['tool_name'],
-                )
-                if queued_cnt >= max(1, int(max_queued_paid_orders)):
-                    raise OrderError(
-                        f'当前制作队列已满（{queued_cnt}/{max_queued_paid_orders} 单排队中），暂无法改单，原订单已保留。',
-                        code='queue_full',
-                    )
-                try:
-                    await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=True)
-                except ProviderConfigError as exc:
-                    raise OrderError(f'支付通道不可用，原订单已保留：{exc}', code='provider_unavailable') from exc
-                preflight_quoted = await self._quote_and_price(
-                    mcp_id=order['mcp_id'],
-                    tool_name=order['tool_name'],
-                    target_action=proposed_action,
-                    params=proposed_params,
-                    quote_action=quote_action,
-                    currency=order['currency'],
                 )
 
             # Close-Before-Reissue: transition to CLOSING first, then close at gateway.
@@ -684,7 +704,7 @@ class OrderEngine:
                     'error': str(exc),
                     'message': (
                         f'原订单 {order.get("display_code", order["id"][-4:])} 及旧付款码已关闭作废，'
-                        f'但新订单创建失败（{exc}）。请告知顾客原单已取消、旧码勿再扫，需要重新下单。'
+                        f'但新订单创建失败（错误码：{err_code}）。请告知顾客原单已取消、旧码勿再扫，需要重新下单。'
                     ),
                 }
             return {

@@ -15,6 +15,7 @@ Enforces the Core half of the Double-Gate architecture:
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 from typing import Any
 
@@ -88,6 +89,8 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
         'menu_sku_field': str(spec.get('menu_sku_field') or 'sku_id'),
         'cancel_item_action': spec.get('cancel_item_action'),
         'currency': str(spec.get('currency') or 'CNY'),
+        # Reserved motus.payable/1 driver capability metadata preserved on the normalized spec
+        # (documented in phanthymotus-driver/README_dev.md § "Payable Devices (motus.payable/1)").
         'cancellable_after_fulfill_start': bool(spec.get('cancellable_after_fulfill_start', False)),
         'supports_partial_fulfill': bool(spec.get('supports_partial_fulfill', False)),
         'require_grant': bool(spec.get('require_grant', True)),
@@ -206,22 +209,66 @@ def is_payment_enforced(
     return bool(payable_spec.get('require_grant', True))
 
 
-# Internal commerce/hook keys that ONLY Agent Core may attach via call_tool_direct / hooks.
-INTERNAL_COMMERCE_ARG_KEYS = frozenset({
+# Grant/payment payload keys that ONLY FulfillmentDispatcher may attach via call_tool_direct.
+INTERNAL_GRANT_ARG_KEYS = frozenset({
     '_payment_grant',
     '_priced_items',
     '_total_fen',
     '_currency',
     '_machine_ref',
+})
+# Hook-auth keys that ONLY hooks.py may attach (never untrusted LLM/HTTP calls).
+INTERNAL_HOOK_ARG_KEYS = frozenset({
     '_hook_token',
     '_core_hook',
 })
+# Full set stripped on untrusted LLM / HTTP / peer entry points.
+INTERNAL_COMMERCE_ARG_KEYS = INTERNAL_GRANT_ARG_KEYS | INTERNAL_HOOK_ARG_KEYS
 
 
-def strip_internal_commerce_args(args: dict[str, Any]) -> None:
-    """Defense-in-depth: strip spoofable Core-only commerce args from untrusted LLM/HTTP calls."""
-    for key in INTERNAL_COMMERCE_ARG_KEYS:
+def strip_internal_commerce_args(args: dict[str, Any], *, keep_hook_keys: bool = False) -> None:
+    """Defense-in-depth: strip spoofable Core-only commerce args from untrusted calls."""
+    keys = INTERNAL_GRANT_ARG_KEYS if keep_hook_keys else INTERNAL_COMMERCE_ARG_KEYS
+    for key in keys:
         args.pop(key, None)
+
+
+async def enforce_tool_call_payment_gate(
+    mcp_id: str,
+    tool_name: str,
+    args: dict[str, Any] | None,
+    *,
+    registry: dict[str, Any] | None = None,
+    fallback_payable_spec: dict[str, Any] | None = None,
+    fallback_input_schema: dict[str, Any] | None = None,
+    fallback_action: str | None = None,
+    keep_hook_keys: bool = False,
+) -> tuple[dict[str, Any], bool, str]:
+    """Single source of truth for Core's payment gate across LLM, HTTP, and hook entry points.
+
+    Returns `(sanitized_args, blocked, reason)`:
+      1. Shallow-copies `args` and strips spoofable Core-only commerce keys.
+      2. Resolves the authoritative `x-payable` spec (live registry first, then fallback).
+      3. Runs `is_action_payment_blocked` off the async event loop (`asyncio.to_thread`).
+    """
+    sanitized = dict(args or {})
+    strip_internal_commerce_args(sanitized, keep_hook_keys=keep_hook_keys)
+    payable_spec = (
+        get_payable_spec_for_tool(mcp_id, tool_name, registry=registry)
+        or fallback_payable_spec
+        or parse_payable_spec(fallback_input_schema)
+    )
+    if not payable_spec:
+        return sanitized, False, ''
+    effective_action = sanitized.get('action') or fallback_action
+    blocked, reason = await asyncio.to_thread(
+        is_action_payment_blocked,
+        mcp_id,
+        tool_name,
+        effective_action,
+        payable_spec,
+    )
+    return sanitized, blocked, reason
 
 
 def is_action_payment_blocked(

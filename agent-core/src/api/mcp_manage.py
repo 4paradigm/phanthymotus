@@ -1687,25 +1687,17 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             # first (so absent/stale persisted inputSchema can never fail open), strip spoofed
             # internal keys, and block direct paid actions unconditionally when enforced.
             import mcp_client as _mc
-            from commerce.gate import (
-                get_payable_spec_for_tool,
-                is_action_payment_blocked,
-                parse_payable_spec,
-                strip_internal_commerce_args,
-            )
-            strip_internal_commerce_args(final_args)
-            _payable_spec = (
-                get_payable_spec_for_tool(mcp_id, req.tool, registry=_mc.registry)
-                or parse_payable_spec(input_schema)
-            )
-            _blocked, _block_msg = await asyncio.to_thread(
-                is_action_payment_blocked,
-                mcp_id, req.tool, final_args.get('action'), _payable_spec,
+            from commerce.gate import enforce_tool_call_payment_gate
+            final_args, _blocked, _block_msg = await enforce_tool_call_payment_gate(
+                mcp_id,
+                req.tool,
+                final_args,
+                registry=_mc.registry,
+                fallback_input_schema=input_schema,
             )
             if _blocked:
                 return {'code': 403, 'message': _block_msg, 'data': None}
             if input_schema:
-                import mcp_client as _mc
                 final_args, transfer_error = await _mc._transfer_file_args(
                     mcp_id, target['url'], input_schema, final_args)
                 if transfer_error:

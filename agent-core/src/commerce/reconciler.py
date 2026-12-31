@@ -488,10 +488,14 @@ class OrderReconciler:
             await asyncio.sleep(self._interval_s)
             try:
                 await self.tick()
+                self._clear_err('loop')
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print(f'[commerce/reconciler] loop error: {exc}')
+                self._log_err_once(
+                    'loop',
+                    f'[commerce/reconciler] loop error: {type(exc).__name__}: {exc}',
+                )
 
 
 order_reconciler = OrderReconciler()

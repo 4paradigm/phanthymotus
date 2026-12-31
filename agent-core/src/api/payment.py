@@ -394,7 +394,9 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
                         {'provider_id': provider_id, 'out_trade_no': ev.out_trade_no, 'error': err_code},
                     )
                 elif bool((res or {}).get('state_conflict')):
-                    cnt = _webhook_conflict_counts.get(ev.out_trade_no, 0) + 1
+                    # Refresh insertion order on hit (LRU) so the 512-entry cap always evicts
+                    # the stalest out_trade_no rather than an actively retrying order.
+                    cnt = _webhook_conflict_counts.pop(ev.out_trade_no, 0) + 1
                     _webhook_conflict_counts[ev.out_trade_no] = cnt
                     while len(_webhook_conflict_counts) > 512:
                         _webhook_conflict_counts.pop(next(iter(_webhook_conflict_counts)), None)

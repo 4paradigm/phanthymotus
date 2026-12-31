@@ -188,7 +188,7 @@ All runtime configuration is managed through the Web UI and persisted to SQLite 
 ## Code Style
 
 - Python: Follow PEP 8, use type hints where practical
-- JavaScript: No build step required, vanilla JS
+- JavaScript: No build step required, vanilla JS (run unit tests with `node --test agent-core/web/js/*.test.mjs`)
 - Keep dependencies minimal
 
 ## License
