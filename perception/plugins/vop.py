@@ -545,13 +545,18 @@ class _VOPNode(Node):
             return self._status()
 
     def _image_cb(self, msg: CompressedImage):
+        from utils.frame_source import is_invalid_capture
+
+        header = getattr(msg, "header", None)
+        if is_invalid_capture(header):
+            return
         now = time.monotonic()
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
         # The header travels with its frame, so the result and the overlay
         # name the picture they came from even when the queue overwrites.
-        frame = (msg.data, msg.header)
+        frame = (msg.data, header)
         # Drop old frame if queue full (no backpressure)
         try:
             self._frame_queue.put_nowait(frame)
@@ -586,10 +591,12 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                stamp = header.stamp
+                stamp = getattr(header, "stamp", None)
                 # Zero means the camera driver left the header unstamped; several do.
-                image_stamp = stamp.sec + stamp.nanosec / 1_000_000_000 or None
-                self._publish_objects(objects, started, image_stamp=image_stamp)
+                image_stamp = (stamp.sec + stamp.nanosec / 1_000_000_000 or None
+                               if stamp is not None else None)
+                self._publish_objects(objects, started, image_stamp=image_stamp,
+                                      header=header, size=frame.shape[1::-1])
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes, scores, classes, header)
             except Exception as e:
@@ -653,7 +660,7 @@ class _VOPNode(Node):
         self._publish_objects(objects, started)
 
     def _publish_objects(self, objects: list, started: Optional[float] = None,
-                         *, image_stamp: Optional[float] = None):
+                         *, image_stamp: Optional[float] = None, header=None, size=None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -676,6 +683,13 @@ class _VOPNode(Node):
             # arrival: queue wait is a function of the fps cap, not of how long
             # detection takes, and mixing them makes the number unreadable.
             payload["latency_ms"] = int((time.time() - started) * 1000)
+        from utils.frame_source import source_header
+
+        source = source_header(header)
+        if source is not None:
+            payload["source"] = source
+            if size is not None:
+                payload["source_size"] = list(size)
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False)
         self._pub.publish(msg)
