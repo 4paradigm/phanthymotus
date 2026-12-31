@@ -243,6 +243,7 @@ class PricingService:
             raise PricingError('Quote returned no items', code='empty_items')
 
         policy = self._store.get_price_policy(mcp_id, tool_name)
+        target_currency = str(currency or 'CNY').strip().upper()
         priced_items: list[dict[str, Any]] = []
         total_fen = 0
 
@@ -264,6 +265,13 @@ class PricingService:
                 )
             if not entry.get('enabled', True):
                 raise PricingError(f'商品 "{name}" (SKU:{sku_id}) 已在价目表中停售。', code='sku_disabled')
+            entry_currency = str(entry.get('currency') or 'CNY').strip().upper()
+            if entry_currency != target_currency:
+                raise PricingError(
+                    f'商品 "{name}" (SKU:{sku_id}) 价目表币种 {entry_currency} 与订单币种 {target_currency} 不一致，已拒绝下单。',
+                    code='currency_mismatch',
+                    details={'sku_id': sku_id, 'entry_currency': entry_currency, 'order_currency': target_currency},
+                )
 
             unit_fen = int(entry['unit_price_fen'])
             if unit_fen < policy['min_unit_price_fen'] or unit_fen > policy['max_unit_price_fen']:

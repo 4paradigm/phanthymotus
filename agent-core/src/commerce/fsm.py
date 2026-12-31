@@ -83,10 +83,11 @@ class OrderEngine:
         quote_action: str = 'quote',
         currency: str = 'CNY',
     ) -> dict[str, Any]:
+        clean_params = _strip_price_fields(dict(params or {}))
         quote_res = await self._call_driver(mcp_id, tool_name, {
             'action': quote_action,
             'target_action': target_action,
-            'params': _strip_price_fields(dict(params or {})),
+            'params': clean_params,
         })
         if not isinstance(quote_res, dict):
             raise OrderError('驱动报价返回格式无效', code='bad_quote')
@@ -125,6 +126,7 @@ class OrderEngine:
             'total_fen': total_fen,
             'currency': currency,
             'canonical_request': canonical_request,
+            'source_params': dict(clean_params or {}),
             'quote_hash': quote_hash,
             'quote_expires_in_s': int(quote_res.get('expires_in_s') or 180),
             'quoted_at': time.time(),
@@ -213,7 +215,12 @@ class OrderEngine:
         if prequoted is not None:
             quoted_at = float(prequoted.get('quoted_at') or 0.0)
             q_ttl = int(prequoted.get('quote_expires_in_s') or 180)
-            if quoted_at > 0.0 and (time.time() - quoted_at) < max(5.0, float(q_ttl) - 5.0):
+            clean_req_params = _strip_price_fields(dict(params or {}))
+            params_match = (
+                'source_params' in prequoted
+                and prequoted.get('source_params') == clean_req_params
+            )
+            if params_match and quoted_at > 0.0 and (time.time() - quoted_at) < max(5.0, float(q_ttl) - 5.0):
                 try:
                     live_currency = str(prequoted.get('currency') or currency)
                     live_priced, live_total = await asyncio.to_thread(
@@ -1054,7 +1061,6 @@ class OrderEngine:
             # Mark attempt PAID ONLY AFTER the order CAS transition succeeds so a lost CAS
             # (state_conflict) never leaves attempt='PAID' to short-circuit gateway retries.
             if order['status'] in ('AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'):
-                await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 paid_updates: dict[str, Any] = {'paid_fen': verified_paid_fen}
                 # If vendor cloud auto-fulfills immediately on payment, mark driver_accepted_at now
                 # so reconciler NEVER blind-refunds on a later `not_found`.
@@ -1077,6 +1083,9 @@ class OrderEngine:
                     },
                 )
                 if paid_order is not None:
+                    # Abort pending voice change proposals ONLY AFTER CAS wins so a lost CAS
+                    # never leaves a PENDING_CHANGE_CONFIRM order with a stuck TV mask and no proposal.
+                    await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                     await asyncio.to_thread(
                         self._store.update_attempt,
                         out_trade_no,

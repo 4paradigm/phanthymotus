@@ -66,14 +66,27 @@ def grant_signing_bytes(grant_body: dict[str, Any]) -> bytes:
     return canonical_json(body)
 
 
+_warned_fallback_dir: bool = False
+
+
 def _default_commerce_dir() -> pathlib.Path:
+    global _warned_fallback_dir
     env_dir = os.environ.get('COMMERCE_DATA_DIR', '').strip()
     if env_dir:
         return pathlib.Path(env_dir)
     prod = pathlib.Path('/opt/phanthy-motus/data/commerce')
     if prod.exists() or os.access('/opt/phanthy-motus/data', os.W_OK):
         return prod
-    return pathlib.Path('./resource/commerce').resolve()
+    fallback = pathlib.Path('./resource/commerce').resolve()
+    if not _warned_fallback_dir:
+        _warned_fallback_dir = True
+        print(
+            f'[commerce/grant] WARNING: COMMERCE_DATA_DIR is unset and /opt/phanthy-motus/data is not writable; '
+            f'falling back to ephemeral/local {fallback} — mount /opt/phanthy-motus/data/commerce/public to drivers '
+            'or set COMMERCE_DATA_DIR explicitly in production so Ed25519 keys survive restarts.',
+            flush=True,
+        )
+    return fallback
 
 
 class GrantIssuer:

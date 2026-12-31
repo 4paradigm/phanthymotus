@@ -4125,6 +4125,51 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     self.assertEqual(self.store.get_order(oh_def)['status'], 'NEEDS_RECONCILIATION')
                 finally:
                     self.dispatcher._driver_caller = prev_disp_caller
+
+                # 17. price_quoted_items rejects pricebook entry currency != order currency
+                from commerce.pricing import PricingError
+                self.pricing.set_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+                    unit_price_fen=1800, display_name='冰美式', currency='USD',
+                )
+                try:
+                    with self.assertRaises(PricingError) as pe_cur:
+                        self.pricing.price_quoted_items(
+                            mcp_id='armcafe', tool_name='coffee_maker',
+                            quoted_items=[{'item_key': 'item_0', 'sku_id': '101', 'name': '冰美式', 'qty': 1}],
+                            currency='CNY',
+                        )
+                    self.assertEqual(pe_cur.exception.code, 'currency_mismatch')
+                finally:
+                    self.pricing.set_price(
+                        mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+                        unit_price_fen=1800, display_name='冰美式', currency='CNY',
+                    )
+
+                # 18. create_order(prequoted=...) refuses prequote reuse when source_params != params
+                preq_mism = await self.engine._quote_and_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1}, quote_action='quote', currency='CNY',
+                )
+                quote_count_before = {'n': 0}
+                orig_eng_c2 = self.engine._driver_caller
+
+                async def _spy_quote_caller(m, t, a):
+                    if a.get('action') == 'quote':
+                        quote_count_before['n'] += 1
+                    return await orig_eng_c2(m, t, a)
+
+                self.engine._driver_caller = _spy_quote_caller
+                try:
+                    await self.engine.create_order(
+                        cashier_card_id='cashier_1', provider_id='mock_main',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式', 'count': 2},
+                        prequoted=preq_mism,
+                    )
+                    self.assertEqual(quote_count_before['n'], 1)
+                finally:
+                    self.engine._driver_caller = orig_eng_c2
             finally:
                 self.providers._driver_caller = orig_pm_caller
                 self.engine._driver_caller = orig_eng_caller

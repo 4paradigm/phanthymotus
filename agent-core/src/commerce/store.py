@@ -283,6 +283,9 @@ class _ReentrantOrderLock:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        cur = asyncio.current_task()
+        if cur is not None and self._owner is not cur:
+            raise RuntimeError('_ReentrantOrderLock.__aexit__ called by non-owner task')
         self._depth -= 1
         if self._depth <= 0:
             self._depth = 0
