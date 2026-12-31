@@ -20,7 +20,7 @@ from ..motion_core.frames import FrameRegistry
 from ..motion_core.kinematics import KinematicTree, matrix_to_quat_xyzw
 from .planner import PlanError, TrajectoryPlanner
 from ..motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
-from .schema import ACP_COMPLETION_TIMEOUT_S, build_tool_schema
+from .schema import ACP_COMPLETION_TIMEOUT_S, DEFAULT_SPEED_SCALE, build_tool_schema
 from .stream import (
     DEFAULT_FOLLOWING_ERROR_M,
     DEFAULT_FOLLOWING_ERROR_RAD,
@@ -1019,7 +1019,7 @@ class SpatialActionSequencePlugin:
                 position=args.get("position"),
                 quat_xyzw=args.get("quat_xyzw"),
                 motion="auto",
-                speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
+                speed=float(args.get("speed") if args.get("speed") is not None else DEFAULT_SPEED_SCALE),
                 stop_on_contact=False,
                 q_obs=q_obs,
             )
@@ -1060,7 +1060,7 @@ class SpatialActionSequencePlugin:
                 part=str(args.get("part") or ""),
                 target=args["target"],
                 mode=str(args.get("mode") or "absolute"),
-                speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
+                speed=float(args.get("speed") if args.get("speed") is not None else DEFAULT_SPEED_SCALE),
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, TypeError, KeyError) as exc:
@@ -1095,9 +1095,11 @@ class SpatialActionSequencePlugin:
             plan = planner.plan_execute(
                 q_meas,
                 steps=args.get("steps"),
+                tracks=args.get("tracks"),
+                frame=str(args.get("frame") or "base"),
                 repeat=int(args.get("repeat") if args.get("repeat") is not None else 1),
                 ping_pong=bool(args.get("ping_pong", False)),
-                speed=float(args.get("speed") if args.get("speed") is not None else 0.5),
+                speed=float(args.get("speed") if args.get("speed") is not None else DEFAULT_SPEED_SCALE),
                 q_obs=q_obs,
             )
         except (PlanError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:

@@ -617,13 +617,13 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert set(cfg_props.keys()) == set(sample_vals.keys())
     for key in cfg_props:
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
-    # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
+    # Out-of-range speed (> 1.0 or < 0.05) is rejected with invalid_speed instead of silently clamped
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     # Changing urdf_topic invalidated the cached model on restart; reload it for the speed check
     assert plugin._tree is None
     plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
-    bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
+    bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.2})
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
     assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
@@ -642,7 +642,7 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
         "part", "frame", "position", "quat_xyzw", "speed",
     ]
     assert tool_schema["x-action-params"]["movej"]["params"] == ["part", "target", "mode", "speed"]
-    assert tool_schema["x-action-params"]["execute"]["params"] == ["steps", "repeat", "ping_pong", "speed"]
+    assert tool_schema["x-action-params"]["execute"]["params"] == ["steps", "tracks", "repeat", "ping_pong", "speed", "frame"]
     # Restart with incidental extra descriptor key (e.g. rate metadata) preserves loaded _tree
     desc_with_extra = dict(PRISMATIC_DESC, rate={"expected_hz": 50.0, "watchdog_ms": 200})
     r_same = plugin.dispatch("action_sequence", {
@@ -2377,6 +2377,80 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     stop_res = p_diag._handle_stop()
     assert stop_res["ok"] is True and stop_res["running"] is False
     assert p_diag._q_startup is None
+
+
+def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
+    """Verify execute.tracks parallel entry + 1:1 periodic sync (square + vertical yz circle) and arc defaults."""
+    # Give both arms a 0.15 m distal link beyond j3 so 3-DoF arms span full 3D XYZ
+    urdf_3d = PRISMATIC_DUAL_ARM_URDF.replace(
+        '<joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_eef"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>',
+        '<link name="r_wrist"/><joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_wrist"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>\n  <joint name="r_tip_fix" type="fixed"><parent link="r_wrist"/><child link="r_eef"/><origin xyz="0.15 0 0"/></joint>',
+    ).replace(
+        '<joint name="l_j3" type="revolute">\n    <parent link="l_fore"/><child link="l_eef"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>',
+        '<link name="l_wrist"/><joint name="l_j3" type="revolute">\n    <parent link="l_fore"/><child link="l_wrist"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>\n  <joint name="l_tip_fix" type="fixed"><parent link="l_wrist"/><child link="l_eef"/><origin xyz="0.15 0 0"/></joint>',
+    )
+    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01})
+    plugin.load_model(urdf_3d, PRISMATIC_DESC)
+    plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    q_init = [0.0] * PRISMATIC_DESC["dof"]
+    for jn, val in (("l_j1", 0.3), ("l_j2", -0.5), ("l_j3", 0.6), ("r_j1", -0.3), ("r_j2", 0.5), ("r_j3", 0.6)):
+        q_init[PRISMATIC_DESC["joint_names"].index(jn)] = val
+    plugin.update_joint_state(PRISMATIC_DESC["joint_names"], q_init, stamp_ms=int(time.time() * 1000))
+
+    fk0 = plugin._tree.forward_kinematics(plugin._q_meas)
+    p_l0, _ = plugin._tree.part_pose("left_arm", fk0)
+    p_r0, _ = plugin._tree.part_pose("right_arm", fk0)
+
+    # 1. Left arm draws vertical square (4 corners, auto-closed), right arm draws vertical circle (default plane='yz')
+    sq = [
+        [float(p_l0[0]), float(p_l0[1]) + 0.03, float(p_l0[2]) - 0.03],
+        [float(p_l0[0]), float(p_l0[1]) + 0.03, float(p_l0[2]) + 0.03],
+        [float(p_l0[0]), float(p_l0[1]) - 0.03, float(p_l0[2]) + 0.03],
+        [float(p_l0[0]), float(p_l0[1]) - 0.03, float(p_l0[2]) - 0.03],
+    ]
+    circle_c = [float(p_r0[0]), float(p_r0[1]), float(p_r0[2])]
+    plan = plugin._planner.plan_execute(
+        plugin._q_meas,
+        tracks={
+            "left_arm": sq,
+            "right_arm": {"center": circle_c, "radius": 0.03},  # plane omitted -> defaults to 'yz'
+        },
+        repeat=-1,
+        speed=0.75,
+    )
+    assert plan.repeat == -1 and plan.loop_start_seg == 1 and len(plan.segments) == 2
+    cycle = plan.segments[1].waypoints
+    assert cycle.shape[0] > 10
+    # Verify right arm traces vertical yz circle (x stays near circle_c[0], radius ~0.03 m)
+    r_pts = np.array([plugin._tree.part_pose("right_arm", plugin._tree.forward_kinematics(q))[0] for q in cycle])
+    assert float(np.max(np.abs(r_pts[:, 0] - circle_c[0]))) < 0.015
+    radii = np.hypot(r_pts[:, 1] - circle_c[1], r_pts[:, 2] - circle_c[2])
+    assert float(np.max(np.abs(radii - 0.03))) < 0.012
+    # Verify left arm closes back to start corner smoothly
+    p_l_start = plugin._tree.part_pose("left_arm", plugin._tree.forward_kinematics(cycle[0]))[0]
+    p_l_end = plugin._tree.part_pose("left_arm", plugin._tree.forward_kinematics(cycle[-1]))[0]
+    assert float(np.linalg.norm(p_l_end - p_l_start)) < 0.015
+
+    # 2. Dispatch via MCP execute returns status='looping'
+    res = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "tracks": {"left_arm": sq, "right_arm": {"center": circle_c, "radius": 0.03}},
+        "repeat": -1,
+    })
+    assert res["ok"] is True and res["status"] == "looping" and res["segments"] == 2
+
+    # 3. Passing both steps and tracks fails closed with conflicting_arguments
+    bad = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "steps": [{"type": "wait", "duration_s": 0.1}],
+        "tracks": {"right_arm": {"center": circle_c, "radius": 0.03}},
+    })
+    assert bad["ok"] is False and bad["error_code"] == "conflicting_arguments"
+
+    # 4. Single plan_arc starting at circle center smoothly approaches perimeter first (2 segments)
+    arc_plan = plugin._planner.plan_arc(plugin._q_meas, part="right_arm", center=circle_c, radius=0.03)
+    assert len(arc_plan.segments) == 2
+
 
 
 

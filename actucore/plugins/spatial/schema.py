@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Iterable
 
 ACP_COMPLETION_TIMEOUT_S = 120
-MAX_SPEED_SCALE = 0.8
+MAX_SPEED_SCALE = 1.0
+DEFAULT_SPEED_SCALE = 0.75
 DEFAULT_FOLLOWING_ERROR_RAD = 0.26
 DEFAULT_FOLLOWING_ERROR_M = 0.05
 
@@ -44,7 +45,7 @@ def build_tool_schema(
             "【调用原则】1) 先调 get_state 读当前运动状态（motion_status）、坐标系（base_frame.axes、frames、workspace_bounds_m）、链锚点（chain_landmarks_m）及各 part 状态（parent_part、position_m、position_in_frames、offset_from_home_m、at_home、home_joints/home_position_m、reach_m、z_range_m、aim_azimuth_deg/aim_elevation_deg、normalized_value）；需要逐关节 axis_in_base/limits 做 movej 时传 include_joints=true；"
             "2) 任意部件复位到自然姿态时**不要硬写 0，也不要用 base 绝对坐标**，直接用 movej(part, target=该部件的 home_joints, mode='absolute')，严格只动该部件绝不带动上游共享链；"
             "3) 空间移动优先用 move 且**一般留空 quat_xyzw 走 3-DoF**（勿编造四元数）；task_kind='look_at' 部件转向/看向任意方向或点位**一律用 move(part, frame='base', position=[x,y,z])**（按 base_frame.axes 如 +x 前/+y 左/+z 上填目标点，由 URDF 自动解算方向与限位，切勿改用 movej 猜测或复用历史关节正负号，方向对照 aim_azimuth_deg 左正、aim_elevation_deg 上正）；用机械臂指向超出臂展的远处目标 p_target 时，从 get_state() 取该臂根部锚点 p_root（chain_landmarks_m）与 reach_m，沿射线取 p_root + 0.75 * reach_m * unit(p_target - p_root) 下发 move（落在单臂臂展内，方向准确且不触发上游躯干联动）；若 frames 含动态参考系，可在对应参考系下直接参考 position_in_frames[frame] 下发相对坐标；"
-            "4) 多部件同时动作放进 execute 的 parallel 块（支持混用 move/arc/movej/aperture，其中 move 按部件 task_kind 自动走位姿或注视），仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；"
+            "4) 多部件同时各自画不同图形/周期轨迹（如左手画方、右手画圆、双臂同步画心等）优先用 execute 的 tracks 字典（每条轨道可传顶点列表 [[x,y,z],...] 或圆弧字典 {\"center\":[...],\"radius\":0.08,\"plane\":\"yz\",\"angle_deg\":360}，配合 repeat=-1 自动并行入场并同拍无缝循环）；顺序多步或需精确步进配对时用 steps + parallel，仅循环局部步骤时用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]}；"
             "5) 单轴/受限轴部件（查看 controllable_axes）对不可控轴传 null；task_kind='aperture' 部件用 execute 中的 aperture 步骤。"
         ),
         "topic_in": [
@@ -137,7 +138,11 @@ def build_tool_schema(
                 },
                 "steps": {
                     "type": "array",
-                    "description": "动作序列 JSON（每步必填 type；双臂同步用 {\"parallel\":[{\"type\":\"arc\",...},{\"type\":\"move\",...}]}；仅循环部分动作时前面放抬手入场步，循环体用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹；注意 execute 内每步的 frame='relative' 都是相对【上一步终点】累加，不是相对序列起点，抬手后循环摆动只写摆动增量勿重复写抬高量）",
+                    "description": "顺序动作序列 JSON（与 tracks 二选一；每步必填 type，arc 默认 plane='yz' 身前竖直画布；双臂同步步用 {\"parallel\":[...]}；仅循环部分步骤时用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]}；execute 内每步 frame='relative' 相对上一步终点累加）",
+                },
+                "tracks": {
+                    "type": "object",
+                    "description": "分部件独立并行轨道字典（与 steps 二选一；适合双臂同时画不同图形/连续循环，如 {\"left_arm\":[[x1,y1,z1],[x2,y2,z2],...],\"right_arm\":{\"center\":[x,y,z],\"radius\":0.08,\"plane\":\"yz\",\"angle_deg\":360}}）：自动并行平滑入场到各轨道起点，并将各部件周期自动时间对齐为 1:1 同拍无缝轨迹（repeat=-1 持续循环，闭合图形自动首尾相接）",
                 },
                 "repeat": {
                     "type": "integer",
@@ -151,10 +156,10 @@ def build_tool_schema(
                 },
                 "speed": {
                     "type": "number",
-                    "default": 0.5,
+                    "default": DEFAULT_SPEED_SCALE,
                     "minimum": 0.05,
                     "maximum": MAX_SPEED_SCALE,
-                    "description": f"可选速度倍率（默认 0.5，范围 0.05~{MAX_SPEED_SCALE}，保证自由空间伺服滞后低于接触守护阈值）",
+                    "description": f"可选速度倍率（默认 {DEFAULT_SPEED_SCALE}，范围 0.05~{MAX_SPEED_SCALE}）",
                 },
             },
             "x-action-params": {
@@ -171,8 +176,8 @@ def build_tool_schema(
                     "description": "关节空间直接目标（全量限位、自碰撞、三维围栏、上游倾角与 CoM 稳定性预检）：适用于自然复位（target=home_joints）、按 suggested_parent_adjustment 调整上游部件，或对照 get_state(include_joints=true) 的 joints.axis_in_base 做精确关节微调（对 task_kind='look_at' 部件仅用于 target=home_joints 复位或用户明确指定关节角，看向方向请一律用 move）。",
                 },
                 "execute": {
-                    "params": ["steps", "repeat", "ping_pong", "speed"],
-                    "description": "执行动作序列（全量预检）：支持 move/movej/arc(pitch_m)/spline/wait/aperture/loop（其中 move 按部件 task_kind 自动走位姿或注视）；多部件同时动作必须用 parallel 块（支持混用 move/arc/movej/aperture）；仅循环局部动作时先写入场步再用 {\"type\":\"loop\",\"repeat\":-1,\"steps\":[...]} 包裹循环体；相邻同速非 wait/非 stop_on_contact 步骤自动圆角平滑过渡（若需严格停驻中间点请在步骤间插 wait）；注意每步 frame='relative' 均相对【上一步终点】增量叠加（例如先 relative 抬手 [0,0,0.3] 后，循环左右摆应写 [0,-0.1,0]/[0,0.1,0] 而不是重复写 0.3）；精细直线操作可在 move 步骤显式传 \"motion\":\"linear\"。",
+                    "params": ["steps", "tracks", "repeat", "ping_pong", "speed", "frame"],
+                    "description": "执行多步或双臂同步动作序列（全量预检）：① 多部件同时画不同图形/周期轨迹（如左手画方+右手画圆）优先传 tracks={part: [[x,y,z],...] | {center,radius,plane:'yz',angle_deg:360}} + repeat=-1，自动并行入场、自动闭合与 1:1 周期对齐；② 顺序多步传 steps（支持 move/movej/arc(默认 plane='yz')/spline/wait/aperture/loop/parallel）；相邻同速非 wait/非 stop_on_contact 步骤自动圆角平滑过渡。",
                 },
                 "stop_motion": {
                     "params": ["part"],

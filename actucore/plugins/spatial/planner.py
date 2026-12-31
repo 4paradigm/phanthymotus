@@ -30,7 +30,7 @@ from ..motion_core.kinematics import (
     rotation_error_vec,
 )
 from ..motion_core.qp_solver import TaskTarget, WholeBodyQPSolver
-from .schema import MAX_SPEED_SCALE
+from .schema import DEFAULT_SPEED_SCALE, MAX_SPEED_SCALE
 
 
 def _min_jerk(u: float) -> float:
@@ -304,6 +304,7 @@ class TrajectoryPlanner:
         speed: float,
         blend_radius_m: float = 0.0,
         periodic: bool = False,
+        target_dur_s: float | None = None,
     ) -> tuple[np.ndarray, float]:
         """Resample a sequence of joint knots with velocity- and acceleration-limited S-curve timing.
 
@@ -352,6 +353,8 @@ class TrajectoryPlanner:
             t_vel = 1.875 * raw_vel_dur
             t_acc = float(np.max(np.sqrt(5.7735 * dq_total / a_max)))
             total_dur = max(t_vel, t_acc, 1.0 / self.control_hz)
+        if target_dur_s is not None and math.isfinite(float(target_dur_s)):
+            total_dur = max(total_dur, float(target_dur_s))
 
         # Normalized knot parameter s_k in [0, 1]
         s_knots = np.zeros(m, dtype=float)
@@ -881,11 +884,12 @@ class TrajectoryPlanner:
         part: str,
         center: Iterable[float],
         radius: float,
-        plane: str = "xy",
-        angle_deg: float = 90.0,
+        plane: str = "yz",
+        angle_deg: float = 360.0,
         pitch_m: float = 0.0,
+        start_angle_deg: float | None = None,
         frame: str = "base",
-        speed: float = 0.5,
+        speed: float = DEFAULT_SPEED_SCALE,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
         if part not in self.tree.parts:
@@ -899,7 +903,7 @@ class TrajectoryPlanner:
         r = float(radius)
         if r <= 1e-4:
             raise PlanError("invalid_radius", "arc radius must be > 0")
-        plane_low = str(plane or "xy").strip().lower()
+        plane_low = str(plane or "yz").strip().lower()
         axes_map = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
         if plane_low not in axes_map:
             raise PlanError("invalid_plane", f"arc plane must be xy|xz|yz, got {plane!r}")
@@ -909,19 +913,44 @@ class TrajectoryPlanner:
         p0, R0 = self.tree.part_pose(part, fk0)
         c_base, _, _ = self.frames.transform_pose_to_base(frame, center, None, current_pos=p0, current_R=R0)
 
-        theta0 = math.atan2(float(p0[ax2] - c_base[ax2]), float(p0[ax1] - c_base[ax1]))
+        if start_angle_deg is not None:
+            theta0 = math.radians(float(start_angle_deg))
+        else:
+            d1 = float(p0[ax1] - c_base[ax1])
+            d2 = float(p0[ax2] - c_base[ax2])
+            theta0 = math.atan2(d2, d1) if (d1 * d1 + d2 * d2) > 1e-6 else 0.0
         sweep = math.radians(float(angle_deg))
-        n_pts = max(8, int(math.ceil(abs(sweep) / math.radians(8.0))))
+        n_pts = max(12, int(math.ceil(abs(sweep) / math.radians(8.0))))
 
-        knots = [q_start.copy()]
+        p_arc0 = c_base.copy()
+        p_arc0[ax1] = c_base[ax1] + r * math.cos(theta0)
+        p_arc0[ax2] = c_base[ax2] + r * math.sin(theta0)
+
+        segments: list[TrajectorySegment] = []
+        total_dur = 0.0
+        min_clear = float("inf")
         q_cur = q_start.copy()
+
+        # Smoothly approach the arc perimeter if current tip is off-circle (e.g., at center)
+        if float(np.linalg.norm(p0 - p_arc0)) > 0.015:
+            entry = self.plan_move(
+                q_cur, part=part, frame="base", position=p_arc0, motion="auto", speed=speed, q_obs=q_obs
+            )
+            for seg in entry.segments:
+                if seg.waypoints.shape[0] > 0:
+                    segments.append(seg)
+                    q_cur = seg.waypoints[-1].copy()
+            total_dur += entry.duration_s
+            min_clear = min(min_clear, entry.min_clearance_m)
+
+        knots = [q_cur.copy()]
         for k in range(1, n_pts + 1):
             frac = k / float(n_pts)
             th = theta0 + frac * sweep
             p_k = c_base.copy()
             p_k[ax1] = c_base[ax1] + r * math.cos(th)
             p_k[ax2] = c_base[ax2] + r * math.sin(th)
-            p_k[ax_n] = p0[ax_n] + frac * float(pitch_m)
+            p_k[ax_n] = c_base[ax_n] + frac * float(pitch_m)
             sr = self.solver.solve_ik(
                 q_cur,
                 [TaskTarget(part=part, mode="pose", position=p_k)],
@@ -936,14 +965,17 @@ class TrajectoryPlanner:
             knots.append(q_cur.copy())
 
         samples, dur = self._time_sync_joint_path(knots, speed=speed)
-        min_clear = self._check_path_collision(samples, q_obs)
+        min_clear = min(min_clear, self._check_path_collision(samples, q_obs))
+        segments.append(TrajectorySegment(waypoints=samples, label=f"arc:{part}", speed=speed))
+        total_dur += dur
         recruited_torso = any(
-            float(np.max(np.abs(samples[:, i] - samples[0, i]))) > 1e-4
+            float(np.max(np.abs(seg.waypoints[:, i] - q_start[i]))) > 1e-4
+            for seg in segments if seg.waypoints.shape[0] > 0
             for i in self.tree.shared_ancestor_indices
-        ) if samples.shape[0] > 0 else False
+        )
         return PlannedTrajectory(
-            segments=[TrajectorySegment(waypoints=samples, label=f"arc:{part}", speed=speed)],
-            duration_s=dur,
+            segments=segments,
+            duration_s=total_dur,
             min_clearance_m=min_clear,
             recruited_shared_ancestor=recruited_torso,
         )
@@ -1026,18 +1058,245 @@ class TrajectoryPlanner:
 
     # ── Sequence Planner (execute) ───────────────────────────────────────────
 
+    def plan_tracks(
+        self,
+        q_start: np.ndarray,
+        *,
+        tracks: dict[str, Any],
+        frame: str = "base",
+        repeat: int = 1,
+        ping_pong: bool = False,
+        speed: float = DEFAULT_SPEED_SCALE,
+        q_obs: dict[str, float] | None = None,
+    ) -> PlannedTrajectory:
+        """Plan simultaneous per-part heterogeneous tracks (polygons, polylines, arcs) with
+        parallel entry from current pose and automatic 1:1 cycle time synchronization."""
+        if not isinstance(tracks, dict) or not tracks:
+            raise PlanError("empty_tracks", "execute.tracks must be a non-empty {part: spec} dict")
+        if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
+            raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
+
+        q_cur = np.asarray(q_start, dtype=float).copy()
+        fk0 = self.tree.forward_kinematics(q_cur, q_obs)
+        is_periodic = int(repeat) == -1 and not ping_pong
+
+        used_indices: set[int] = set()
+        part_pts_base: dict[str, list[np.ndarray]] = {}
+        axes_map = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
+
+        for pname, spec in tracks.items():
+            if pname not in self.tree.parts:
+                raise PlanError("unknown_part", f"unknown part {pname!r} in tracks; available: {sorted(self.tree.parts)}")
+            part_spec = self.tree.parts[pname]
+            if part_spec.task_kind != "pose":
+                raise PlanError(
+                    "unsupported_part_task_kind",
+                    f"tracks[{pname!r}] requires a pose part (got task_kind={part_spec.task_kind!r})",
+                    part=pname,
+                )
+            p_idx_set = set(part_spec.act_indices)
+            if used_indices & p_idx_set:
+                raise PlanError("overlapping_track_parts", f"tracks part {pname!r} shares joints with another track")
+            used_indices |= p_idx_set
+
+            p0, R0 = self.tree.part_pose(pname, fk0)
+            pts_dense: list[np.ndarray] = []
+
+            if isinstance(spec, dict) and ("center" in spec or "arc" in spec):
+                arc_obj = spec.get("arc") if isinstance(spec.get("arc"), dict) else spec
+                tr_frame = str(spec.get("frame", arc_obj.get("frame", frame)))
+                raw_c = arc_obj.get("center")
+                raw_r = arc_obj.get("radius", arc_obj.get("radius_m"))
+                if raw_c is None or raw_r is None or isinstance(raw_r, (bool, list, dict)):
+                    raise PlanError("invalid_track", f"tracks[{pname!r}] arc requires center=[x,y,z] and radius>0")
+                r = float(raw_r)
+                if not math.isfinite(r) or r <= 1e-4:
+                    raise PlanError("invalid_radius", f"tracks[{pname!r}] arc radius must be > 0")
+                plane_low = str(arc_obj.get("plane", spec.get("plane", "yz"))).strip().lower()
+                if plane_low not in axes_map:
+                    raise PlanError("invalid_plane", f"tracks[{pname!r}] arc plane must be xy|xz|yz, got {plane_low!r}")
+                ax1, ax2, ax_n = axes_map[plane_low]
+                c_base, _, _ = self.frames.transform_pose_to_base(tr_frame, raw_c, None, current_pos=p0, current_R=R0)
+                ang_deg = _opt_float(arc_obj.get("angle_deg", spec.get("angle_deg")), 360.0, f"tracks.{pname}.angle_deg")
+                start_deg = _opt_float(arc_obj.get("start_angle_deg", spec.get("start_angle_deg")), 0.0, f"tracks.{pname}.start_angle_deg")
+                pitch_m = _opt_float(arc_obj.get("pitch_m", spec.get("pitch_m")), 0.0, f"tracks.{pname}.pitch_m")
+                th0 = math.radians(start_deg)
+                sweep = math.radians(ang_deg)
+                n_pts = max(12, int(math.ceil(abs(sweep) / math.radians(10.0))))
+                for k in range(n_pts + 1):
+                    frac = k / float(n_pts)
+                    th = th0 + frac * sweep
+                    p_k = c_base.copy()
+                    p_k[ax1] = c_base[ax1] + r * math.cos(th)
+                    p_k[ax2] = c_base[ax2] + r * math.sin(th)
+                    p_k[ax_n] = c_base[ax_n] + frac * pitch_m
+                    pts_dense.append(p_k)
+            else:
+                if isinstance(spec, dict):
+                    raw_wps = spec.get("waypoints") or spec.get("poses") or spec.get("positions")
+                    tr_frame = str(spec.get("frame", frame))
+                elif isinstance(spec, list):
+                    raw_wps = spec
+                    tr_frame = frame
+                else:
+                    raise PlanError("invalid_track", f"tracks[{pname!r}] must be a vertex list [[x,y,z],...] or arc dict")
+                if not isinstance(raw_wps, list) or len(raw_wps) < 2:
+                    raise PlanError("invalid_track", f"tracks[{pname!r}] vertex list needs at least 2 points")
+                verts: list[np.ndarray] = []
+                for wp in raw_wps:
+                    if not isinstance(wp, (list, tuple)) or len(wp) < 3:
+                        raise PlanError("invalid_track", f"tracks[{pname!r}] waypoint must be [x,y,z]")
+                    pb, _, _ = self.frames.transform_pose_to_base(tr_frame, wp[:3], None, current_pos=p0, current_R=R0)
+                    verts.append(pb)
+                if is_periodic and float(np.linalg.norm(verts[-1] - verts[0])) > 5e-3:
+                    verts.append(verts[0].copy())
+                pts_dense.append(verts[0].copy())
+                for i in range(len(verts) - 1):
+                    seg_len = float(np.linalg.norm(verts[i + 1] - verts[i]))
+                    n_sub = max(2, int(math.ceil(seg_len / 0.025)))
+                    for s in range(1, n_sub + 1):
+                        a = s / float(n_sub)
+                        pts_dense.append((1.0 - a) * verts[i] + a * verts[i + 1])
+
+            part_pts_base[pname] = pts_dense
+
+        # 1. Parallel entry to all track start points simultaneously
+        entry_tasks = [
+            TaskTarget(part=pname, mode="pose", position=pts[0])
+            for pname, pts in part_pts_base.items()
+        ]
+        sr_entry = self.solver.solve_ik(
+            q_cur,
+            entry_tasks,
+            q_obs=q_obs,
+            allow_shared_ancestors=False,
+            max_iters=80,
+            pos_tol_m=0.010,
+            restarts=1,
+            time_budget_s=1.0,
+        )
+        if not sr_entry.converged:
+            fk_e = self.tree.forward_kinematics(sr_entry.q_next, q_obs)
+            reached = {
+                pn: [round(float(v), 4) for v in self.tree.part_pose(pn, fk_e)[0]]
+                for pn in part_pts_base
+            }
+            block_col = self._blocking_collision_info(fk_e)
+            extra = {"reached_positions_m": reached}
+            if block_col is not None:
+                extra["blocking_collision"] = block_col
+            raise PlanError(
+                "track_entry_unreachable",
+                f"track start pose unreachable (pos_err={sr_entry.max_pos_err_m:.4f} m)",
+                **extra,
+            )
+        q_entry = sr_entry.q_next.copy()
+
+        segments: list[TrajectorySegment] = []
+        total_dur = 0.0
+        min_clear = float("inf")
+        if float(np.max(np.abs(q_entry - q_cur))) > 1e-3:
+            entry_samples, entry_dur = self._time_sync_joint_path([q_cur, q_entry], speed=speed, periodic=False)
+            min_clear = min(min_clear, self._check_path_collision(entry_samples, q_obs))
+            segments.append(TrajectorySegment(waypoints=entry_samples, label="tracks_entry", speed=speed))
+            total_dur += entry_dur
+        loop_start_seg = len(segments)
+
+        # 2. Solve each part's own Cartesian track continuously from q_entry
+        part_knots: dict[str, list[np.ndarray]] = {}
+        part_durs: dict[str, float] = {}
+        for pname, pts in part_pts_base.items():
+            q_iter = q_entry.copy()
+            knots_p = [q_entry.copy()]
+            for k in range(1, len(pts)):
+                sr_k = self.solver.solve_ik(
+                    q_iter,
+                    [TaskTarget(part=pname, mode="pose", position=pts[k])],
+                    q_obs=q_obs,
+                    allow_shared_ancestors=False,
+                    max_iters=45,
+                    pos_tol_m=0.010,
+                    restarts=0,
+                )
+                if not sr_k.converged:
+                    fk_k = self.tree.forward_kinematics(sr_k.q_next, q_obs)
+                    p_reached, _ = self.tree.part_pose(pname, fk_k)
+                    block_col = self._blocking_collision_info(fk_k)
+                    extra: dict[str, Any] = {
+                        "part": pname,
+                        "waypoint_index": k,
+                        "reached_position_m": [round(float(v), 4) for v in p_reached],
+                    }
+                    if block_col is not None:
+                        extra["blocking_collision"] = block_col
+                    raise PlanError(
+                        "out_of_reach",
+                        f"tracks[{pname!r}] waypoint {k}/{len(pts) - 1} unreachable (err={sr_k.max_pos_err_m:.4f} m)",
+                        **extra,
+                    )
+                q_iter = sr_k.q_next
+                knots_p.append(q_iter.copy())
+            if is_periodic and float(np.linalg.norm(pts[-1] - pts[0])) <= 5e-3:
+                knots_p[-1] = q_entry.copy()
+            _, dur_p = self._time_sync_joint_path(knots_p, speed=speed, periodic=is_periodic)
+            part_knots[pname] = knots_p
+            part_durs[pname] = dur_p
+
+        # 3. Time-synchronize all tracks to the slowest cycle and merge into whole-body trajectory
+        sync_dur = max(part_durs.values())
+        part_samples: dict[str, np.ndarray] = {}
+        for pname, knots_p in part_knots.items():
+            samp_p, _ = self._time_sync_joint_path(
+                knots_p, speed=speed, periodic=is_periodic, target_dur_s=sync_dur
+            )
+            part_samples[pname] = samp_p
+
+        n_frames = min(s.shape[0] for s in part_samples.values())
+        q_cycle = np.tile(q_entry, (n_frames, 1))
+        for pname, samp_p in part_samples.items():
+            for idx in self.tree.parts[pname].act_indices:
+                q_cycle[:, idx] = samp_p[:n_frames, idx]
+
+        min_clear = min(min_clear, self._check_path_collision(q_cycle, q_obs))
+        segments.append(TrajectorySegment(waypoints=q_cycle, label="tracks_cycle", speed=speed))
+        total_dur += sync_dur
+
+        return PlannedTrajectory(
+            segments=segments,
+            duration_s=total_dur,
+            min_clearance_m=min_clear,
+            recruited_shared_ancestor=False,
+            repeat=int(repeat),
+            ping_pong=bool(ping_pong),
+            loop_start_seg=loop_start_seg,
+        )
+
     def plan_execute(
         self,
         q_start: np.ndarray,
         *,
-        steps: list[Any],
+        steps: list[Any] | None = None,
+        tracks: dict[str, Any] | None = None,
+        frame: str = "base",
         repeat: int = 1,
         ping_pong: bool = False,
-        speed: float = 0.5,
+        speed: float = DEFAULT_SPEED_SCALE,
         q_obs: dict[str, float] | None = None,
     ) -> PlannedTrajectory:
+        if tracks is not None:
+            if steps:
+                raise PlanError("conflicting_arguments", "specify either execute.tracks or execute.steps, not both")
+            return self.plan_tracks(
+                q_start,
+                tracks=tracks,
+                frame=frame,
+                repeat=repeat,
+                ping_pong=ping_pong,
+                speed=speed,
+                q_obs=q_obs,
+            )
         if not isinstance(steps, list) or not steps:
-            raise PlanError("empty_steps", "execute.steps must be a non-empty list")
+            raise PlanError("empty_steps", "execute requires non-empty steps or tracks")
         if isinstance(repeat, bool) or (int(repeat) != -1 and int(repeat) < 1):
             raise PlanError("invalid_repeat", f"repeat must be -1 (loop) or an integer >= 1 (got {repeat!r})")
 
@@ -1358,8 +1617,8 @@ class TrajectoryPlanner:
                 part=str(step["part"]),
                 center=step["center"],
                 radius=_opt_float(step.get("radius"), None, "arc.radius"),
-                plane=str(step.get("plane", "xy")),
-                angle_deg=_opt_float(step.get("angle_deg"), 90.0, "arc.angle_deg"),
+                plane=str(step.get("plane", "yz")),
+                angle_deg=_opt_float(step.get("angle_deg"), 360.0, "arc.angle_deg"),
                 pitch_m=_opt_float(step.get("pitch_m"), 0.0, "arc.pitch_m"),
                 frame=str(step.get("frame", "base")),
                 speed=step_speed,
@@ -1510,7 +1769,7 @@ class TrajectoryPlanner:
                         f"parallel arc radius must be > 0 (got {radius})",
                         template=arc_tpl,
                     )
-                plane = str(arc_obj.get("plane", sub.get("plane", "xy"))).lower()
+                plane = str(arc_obj.get("plane", sub.get("plane", "yz"))).lower()
                 if plane == "xy":
                     u_ax, v_ax, n_ax = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
                 elif plane == "xz":
