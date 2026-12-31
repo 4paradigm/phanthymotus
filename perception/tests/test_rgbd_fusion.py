@@ -665,3 +665,47 @@ def test_from_prior_warm_relock_survives_1s_bridge_under_sigma_limit():
     cov = np.array(f.camera_pose()['covariance']).reshape(6, 6)
     sigma_p = float(np.sqrt(max(0.0, np.linalg.eigvalsh(cov[:3, :3]).max())))
     assert sigma_p < SIGMA_LIMIT_M, f"warm re-lock sigma {sigma_p:.3f}m exceeded {SIGMA_LIMIT_M}m in 1s"
+
+
+def test_turn_rotation_jitter_inflation_and_huber_keep_eskf_locked():
+    from plugins.rgbd_fusion import exp_rotation, quaternion
+
+    f = InertialFilter(1_000_000_000, pose(), [0, 0, 0], [0, 0, G], [0, 0, 0], [0, 0, 0])
+    # Brisk 0.7 rad/s (~40 deg/s) yaw turn for 100 ms.
+    for _ in range(20):
+        f.propagate(0.005, [0.0, 0.0, 0.7], [0.0, 0.0, G])
+    assert f.last_gyro_norm > 0.65
+    # Visual frame has ~2.5 deg yaw exposure-sync jitter + 3 cm translation noise.
+    jitter_r = f.R @ exp_rotation([0.0, 0.0, np.deg2rad(2.5)])
+    meas = dict(
+        position=(f.p + np.array([0.03, 0.0, 0.0])).tolist(),
+        quaternion=quaternion(jitter_r),
+    )
+    tight_cov = np.diag([0.008**2] * 3 + [np.deg2rad(0.5)**2] * 3)
+    assert f.correct(meas, tight_cov)
+    assert f.rejection is None
+
+    # Gross rotation outlier (>15 deg hard absolute gate) is still strictly rejected.
+    gross_r = f.R @ exp_rotation([0.0, 0.0, np.deg2rad(18.0)])
+    gross_meas = dict(position=f.p.tolist(), quaternion=quaternion(gross_r))
+    assert not f.correct(gross_meas, tight_cov)
+    assert f.rejection == 'absolute_residual_gate'
+
+
+def test_soft_reanchor_accepts_moderate_turn_visual_covariance():
+    c, anchor = warmed()
+    color, depth = images()
+    # Push filter off by 0.25 m while consecutive visual poses have moderate
+    # turn covariance (sigma_p = 4 cm, sigma_r = 4 deg) and smooth motion.
+    c.filter.p = c.filter.p + np.array([0.25, 0., 0.])
+    turn_cov = np.diag([0.04**2] * 3 + [0.07**2] * 3).ravel().tolist()
+    for step in (1, 2):
+        for i in range((step - 1) * 20 + 1, step * 20 + 1):
+            t = anchor + i * 5_000_000
+            c.observe_imu(source(t), t)
+        ts = anchor + step * 100_000_000
+        vp = pose(x=0.02 * step)
+        vp['covariance'] = turn_cov
+        c.observe_frame(ts, color, depth, vp, ts)
+    assert c.soft_reanchors == 1
+    assert c.state == 'recovering' and c.good == 1

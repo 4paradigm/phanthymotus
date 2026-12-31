@@ -218,7 +218,7 @@ class InertialFilter:
         base_a = getattr(self, '_base_sigma_a', .15)
         base_w = getattr(self, '_base_sigma_w', .01)
         sigma_a = base_a if dyn_accel <= 2.5 else min(3.5, base_a + .35 * (dyn_accel - 2.5))
-        sigma_w = base_w if w_norm <= 2.0 else min(.15, base_w + .02 * (w_norm - 2.0))
+        sigma_w = base_w if w_norm <= .3 else min(.15, base_w + .025 * (w_norm - .3))
         # Because mid is orthogonal (mid @ mid.T == I), Q = noise @ diag(...) @ noise.T
         # is purely diagonal; compute half @ Q @ half.T directly without 15x12 mats.
         half = _EYE15.copy()
@@ -273,13 +273,17 @@ class InertialFilter:
             basis = np.eye(6)
             basis[3:, 3:] = self.R.T
             covariance = basis@covariance@basis.T
-            # Inflate position covariance for lever-arm angular-rate coupling
-            # (head/neck compliance & exposure jitter on legged/humanoid robots).
-            lever_norm = float(np.linalg.norm(self.lever))
-            if lever_norm > 1e-3 and self.last_gyro_norm > .3:
-                lever_sigma = .04 * self.last_gyro_norm * lever_norm
+            # Inflate measurement covariance during active rotation:
+            # - rotation: camera-IMU exposure/timestamp jitter (~40 ms * |w|)
+            # - position: lever-arm angular-rate coupling (head/neck compliance)
+            if self.last_gyro_norm > .25:
                 covariance = covariance.copy()
-                covariance[:3, :3] += np.eye(3) * (lever_sigma * lever_sigma)
+                rot_sigma = min(.06, .04 * self.last_gyro_norm)
+                covariance[3:, 3:] += np.eye(3) * (rot_sigma * rot_sigma)
+                lever_norm = float(np.linalg.norm(self.lever))
+                if lever_norm > 1e-3 and self.last_gyro_norm > .3:
+                    lever_sigma = .04 * self.last_gyro_norm * lever_norm
+                    covariance[:3, :3] += np.eye(3) * (lever_sigma * lever_sigma)
         # Absolute gates are independent of possibly over-large model covariance.
         if np.linalg.norm(absolute[:3]) > .15 or np.linalg.norm(absolute[3:]) > np.deg2rad(15.):
             self.rejection = 'absolute_residual_gate'
@@ -290,8 +294,10 @@ class InertialFilter:
         if nis > chi2_limit:
             # For full 6-DoF visual updates inside the absolute gate, apply
             # Huber R-inflation in the moderate outlier band instead of hard
-            # dropping into coasting on single-frame legged gait jolts.
-            if projection is None and nis <= chi2_limit * 2.5:
+            # dropping into coasting on single-frame legged gait jolts or
+            # motion-blurred turn frames.
+            huber_mult = 4.0 if self.last_gyro_norm > .3 else 2.5
+            if projection is None and nis <= chi2_limit * huber_mult:
                 covariance = covariance * (nis / chi2_limit)
             else:
                 self.rejection = 'innovation_gate'
@@ -831,7 +837,7 @@ class ShortTermFusion:
             self._gate_reject_prev = None
             return False
         cov = np.asarray(visual_pose['covariance'], dtype=float).reshape(6, 6)
-        if np.max(np.diag(cov)[:3]) > .025**2 or np.max(np.diag(cov)[3:]) > .05**2:
+        if np.max(np.diag(cov)[:3]) > .05**2 or np.max(np.diag(cov)[3:]) > .08**2:
             self._gate_reject_prev = None
             return False
         ref_stamp, _, ref_pose = self.reference
