@@ -2120,3 +2120,39 @@ def test_proactive_path_blockage_stamps_zone_after_persistence_without_stopping(
             goal_dist=4.0, at_goal=False, was_recovering=False, dt=0.1,
         ) is False
     assert wide_route.blocked_zones == []
+
+
+def test_backed_up_against_charging_dock_pulls_forward_before_pivoting():
+    """When backed up close to a rear wall/charging dock and asked to pivot in
+    place, refine_place_decision must pull forward into open space first."""
+    import math
+    from plugins.navi import policy as policy_mod
+    from plugins.navi.map_planner import NavigationMap
+    from plugins.navi.place_controller import PlaceRoute, refine_place_decision
+
+    cells = np.zeros((80, 80), dtype=np.int8)
+    nav_map = NavigationMap({
+        "schema": "motus.navigation_map/1", "available": True,
+        "map_id": "m", "revision": 1, "segment_id": "s", "frame_id": "map",
+        "width": 80, "height": 80, "resolution_m": 0.05,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+        "places": [],
+    }, radius_m=0.35)
+    route = PlaceRoute(nav_map, [(1.0, 2.0), (1.0, 3.5)], index=1)
+    cfg = policy_mod.Config(half_width_m=0.275, vx_max=0.30, wz_max=0.80, floor_vx=0.10, floor_wz=0.15)
+    state = policy_mod.State(target="外面")
+    # Charging dock behind the robot at x = -0.48 m (inside rear_sweep_r ~ 0.71 m), front open.
+    rear_dock = np.column_stack((np.full(9, -0.48), np.linspace(-0.25, 0.25, 9)))
+    dec = policy_mod.Decision([0.0, 0.0, 0.0, 0.0, 0.0, 0.60], policy_mod.ALIGNING, "turning",
+                              place_body_points=rear_dock)
+    out = refine_place_decision(
+        dec,
+        route=route, config=cfg, state=state, depth=None, odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+        published_twist=(0.0, 0.0, 0.0), live_near_pts=rear_dock, distance=2.0,
+        yaw_err=math.radians(150), on_final_leg=False, at_goal=False, onward=(1.0, 3.5),
+        now=1.0, dt=0.1, depth_mount_required=False,
+        clear_live=lambda t: True, clear_static=lambda t, o: True,
+    )
+    assert out.values[0] >= 0.10, f"expected forward pull-out away from rear dock, got {out.values}"
+    assert out.values[5] == 0.0

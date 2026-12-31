@@ -983,9 +983,18 @@ class NavigationMap:
         if start_yaw is not None and type(start_yaw) in (int, float) and math.isfinite(start_yaw):
             grid_yaw = float(start_yaw) - self._yaw
             start_turn_scale = min(1.5, 0.5 * turn_cost_90)
+            src_occ = occ_dist_flat[source]
+            tight_start_scale = 36.0 * (1.0 - src_occ / turn_r) if src_occ < turn_r else 0.0
             start_turn_pen = tuple(
                 (abs(math.atan2(math.sin(ang - grid_yaw), math.cos(ang - grid_yaw))) / (math.pi * 0.5))
-                * start_turn_scale
+                * (
+                    start_turn_scale
+                    + (
+                        tight_start_scale
+                        if abs(math.atan2(math.sin(ang - grid_yaw), math.cos(ang - grid_yaw))) > math.radians(50)
+                        else 0.0
+                    )
+                )
                 for ang in _STEP_ANGLES
             )
 

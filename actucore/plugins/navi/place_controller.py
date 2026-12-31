@@ -211,6 +211,38 @@ def refine_place_decision(
         elif wz != 0.0:
             route.turn_sign = 1 if wz > 0 else -1
 
+        # When about to pivot in place while backed up close to a rear wall or
+        # charging dock (inside the turning-sweep envelope + 0.15 m margin),
+        # pull forward into open space first before rotating.
+        if (not at_goal and vx == 0.0 and vy == 0.0 and wz != 0.0
+                and not state.reactive.front_blocked
+                and live_near_pts is not None and len(live_near_pts) > 0):
+            rear_half = (
+                0.5 * config.reactive_rear_m
+                if config.reactive_rear_m is not None
+                else 1.5 * config.half_width_m
+            )
+            rear_sweep_r = (
+                math.hypot(rear_half, config.half_width_m)
+                + max(0.06, config.clearance_margin_m)
+                + 0.15
+            )
+            arr = np.asarray(live_near_pts, dtype=float)
+            if arr.ndim == 2 and arr.shape[1] >= 2:
+                rx, ry = arr[:, 0], arr[:, 1]
+                rear_close = (
+                    np.isfinite(rx) & np.isfinite(ry)
+                    & (rx < -0.10) & (np.abs(ry) <= config.half_width_m + 0.30)
+                    & ((rx * rx + ry * ry) <= rear_sweep_r * rear_sweep_r)
+                )
+                if rear_close.any():
+                    pull = _try_wall_pull_out(config, wz, clear_live)
+                    if pull is not None:
+                        vx, vy, wz = pull[0], pull[1], pull[5]
+                        decision.values = pull
+                        decision.status = policy_mod.AVOIDING
+                        decision.reason = "后方贴墙/充电桩：先向前驶离再转向"
+
         # Outermost live swept-footprint guard with graceful speed/arc fallback.
         if not clear_live((vx, vy, wz)):
             if (vx == 0.0 and wz == 0.0 and vy != 0.0
