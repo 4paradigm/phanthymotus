@@ -751,3 +751,18 @@ plugins:
     # 没有 camera_info 时的兜底；留空 = 不猜，只输出距离。
     half_fov_rad: null
     half_fov_v_rad: null
+
+  scene_3d:
+    # 3D 场景感知（纯 CPU/NumPy，零额外 GPU 推理）：
+    # 消费对齐深度图（image/depth-zlib）和可选 VOP 检测结果（data/json），
+    # 1) 对 ActuCore spatial_action_sequence 发布 motus.obstacles/1（base_link 体素障碍球 + AABB），
+    # 2) 对 Agent 提供按需 get_scene 查询（已知物体 3D + 未知障碍 AABB，不刷屏上下文）。
+    enabled: true
+    topic: /perception/scene_3d/obstacles
+    rate_hz: 5
+    transform_to_base: true
+    voxel_size_m: 0.03
+    min_depth_m: 0.15
+    max_depth_m: 2.5
+    max_spheres: 256
+    max_boxes: 8
