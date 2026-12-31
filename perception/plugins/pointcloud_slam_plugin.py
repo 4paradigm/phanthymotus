@@ -1441,6 +1441,8 @@ class PointCloudSlamPlugin:
                     self._finish_load_action('failed', {'state': 'failed', 'map_id': map_id,
                                                         'map_name': entry['name'], 'revision': revision})
                     raise
+            elif hasattr(self._navigation, 'republish_grid'):
+                self._navigation.republish_grid()
             self._map_loaded = True
             nav_status = self._navigation.status()
             if nav_status.get('state') == 'localized':

@@ -241,6 +241,12 @@ class SavedNavigationNode(Node):
             self._publish_grid()
         self._grid_sub_count = count
 
+    def republish_grid(self):
+        """Force-republish the current navigation_map snapshot (e.g. on repeated load_map)."""
+        with self._condition:
+            if not self._inactive() and self._grid is not None:
+                self._publish_grid()
+
     def status(self):
         with self._condition:
             out = dict(self._status)
