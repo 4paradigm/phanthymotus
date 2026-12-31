@@ -1139,13 +1139,13 @@ class OrderEngine:
                 f'Target tool "{tool_name}" paused by refund circuit breaker: {breaker.get("reason")}',
                 code='circuit_breaker_paused',
             )
-        # Enforce Core-controlled queue cap (bound cashier card config or Core constant;
-        # NEVER read queue limit from the inbound request body).
+        # Enforce Core-controlled queue cap (strictest / minimum cap across all cashier cards wired
+        # to this target, or Core constant; NEVER read queue limit from the inbound request body).
         from commerce.gate import cashier_bindings_from_layout, cashier_card_config
-        bound_cid = cashier_bindings_from_layout()['target_to_cashier'].get((mcp_id, tool_name))
+        bound_cids = cashier_bindings_from_layout()['target_to_cashiers'].get((mcp_id, tool_name)) or []
         max_queued = (
-            max(1, int(cashier_card_config(bound_cid).get('max_queued_paid_orders') or 5))
-            if bound_cid
+            min(max(1, int(cashier_card_config(cid).get('max_queued_paid_orders') or 5)) for cid in bound_cids)
+            if bound_cids
             else 20
         )
         queued_cnt = await asyncio.to_thread(self._store.count_queued_paid_orders, mcp_id, tool_name)

@@ -217,6 +217,8 @@ class RefundEngine:
         refund_fen = sum(int(it['allocated_paid_fen']) for it in target_items)
         if reason_code == 'LATE_PAYMENT_AFTER_CLOSE' and item_keys is None:
             remaining = paid_fen - int(order.get('refunded_fen') or 0)
+            if remaining <= 0:
+                return {'ok': True, 'already_refunded': True, 'order': order}
             refund_fen = min(paid_fen, remaining)
         if refund_fen <= 0:
             raise RefundError('Computed refund_fen must be > 0', code='invalid_refund_amount')

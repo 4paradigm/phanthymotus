@@ -3238,12 +3238,37 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             self.assertNotIn('REFUND_MANUAL', _REC_ST)
 
             # 16. GET /api/payment/prices default policy has no phantom require_confirm_drop_pct key
-            self.assertNotIn('require_confirm_drop_pct', self.store._default_price_policy('armcafe', 'coffee_maker'))
+            self.assertNotIn('require_confirm_drop_pct', self.store.default_price_policy('armcafe', 'coffee_maker'))
 
             # 17. mcp_client.call_tool does NOT mutate caller's args dict in place
             caller_args = {'action': 'make', '_payment_grant': {'forged': True}}
             _ = await mcp_client.call_tool('mcp__armcafe__coffee_maker', caller_args)
             self.assertIn('_payment_grant', caller_args)
+
+            # 18. Crash-stranded REFUNDING order (refund row already SUCCEEDED, 0 PENDING) recovers cleanly to REFUNDED
+            o_str = await self.engine.create_order(
+                cashier_card_id='card_str', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式'}, origin_channel='voice',
+            )
+            o_str_otn = self.store.get_order(o_str['order_id'])['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', o_str_otn)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=o_str_otn, auto_dispatch=False)
+            ord_s = self.store.get_order(o_str['order_id'])
+            self.store.reserve_refund(
+                out_refund_no='rf_crash_stranded', order_id=o_str['order_id'], out_trade_no=o_str_otn,
+                provider_id='mock_main', trigger_source='AUTO', reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                reason_detail='crash simulation', item_keys=[ord_s['items'][0]['item_key']], refund_fen=ord_s['paid_fen'],
+            )
+            self.store.transition_order(
+                o_str['order_id'], expected_version=ord_s['version'], to_status='REFUNDING', actor='test',
+            )
+            # Simulate process crash right after finalize_refund(SUCCEEDED) BEFORE transition_order(REFUNDED)
+            self.store.finalize_refund('rf_crash_stranded', status='SUCCEEDED', actor='test')
+            self.assertEqual(self.store.get_order(o_str['order_id'])['status'], 'REFUNDING')
+            rec_str = await self.reconciler.reconcile_order(o_str['order_id'])
+            self.assertTrue(rec_str['ok'])
+            self.assertEqual(self.store.get_order(o_str['order_id'])['status'], 'REFUNDED')
 
         asyncio.run(run())
 

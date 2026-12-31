@@ -635,7 +635,7 @@ class CommerceStore:
             return [dict(r) for r in rows]
 
     @staticmethod
-    def _default_price_policy(mcp_id: str, tool_name: str) -> dict[str, Any]:
+    def default_price_policy(mcp_id: str, tool_name: str) -> dict[str, Any]:
         return {
             'mcp_id': mcp_id,
             'tool_name': tool_name,
@@ -645,6 +645,8 @@ class CommerceStore:
             'max_order_total_fen': 100000,
             'updated_at': 0.0,
         }
+
+    _default_price_policy = default_price_policy
 
     def warm_policy_cache(self) -> None:
         """Preload/refresh all persisted price policies into memory (call off event loop)."""

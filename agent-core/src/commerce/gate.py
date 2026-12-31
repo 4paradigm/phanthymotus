@@ -119,16 +119,11 @@ def cashier_bindings_from_layout(layout: dict[str, Any] | None = None) -> dict[s
     payable_conns = layout.get('payableConnections', []) or []
 
     card_by_id = {c.get('id'): c for c in cards if isinstance(c, dict) and c.get('id')}
+    # Match decision_core consistently with event/llm.py, canvas_binding.py, and web/js/workbench.js
     core_card_ids = {
         c['id'] for c in cards
-        if isinstance(c, dict) and c.get('mcpId') == 'agentcore' and c.get('toolName') == 'decision_core'
+        if isinstance(c, dict) and c.get('mcpId') == 'agentcore' and c.get('toolName') in (None, '', 'decision_core')
     }
-    if not core_card_ids:
-        # Backward-compat with layouts where decision_core was matched only by mcpId == 'agentcore'
-        core_card_ids = {
-            c['id'] for c in cards
-            if isinstance(c, dict) and c.get('mcpId') == 'agentcore' and c.get('toolName') in (None, '', 'decision_core')
-        }
 
     wired_cashiers: set[str] = set()
     for ec in exec_conns:
@@ -141,6 +136,7 @@ def cashier_bindings_from_layout(layout: dict[str, Any] | None = None) -> dict[s
 
     cashier_to_targets: dict[str, list[dict[str, str]]] = {cid: [] for cid in wired_cashiers}
     target_to_cashier: dict[tuple[str, str], str] = {}
+    target_to_cashiers: dict[tuple[str, str], list[str]] = {}
 
     for pc in payable_conns:
         from_id = pc.get('fromCardId')
@@ -155,11 +151,15 @@ def cashier_bindings_from_layout(layout: dict[str, Any] | None = None) -> dict[s
             if entry not in cashier_to_targets[from_id]:
                 cashier_to_targets[from_id].append(entry)
             target_to_cashier[(mcp_id, tool_name)] = from_id
+            cids = target_to_cashiers.setdefault((mcp_id, tool_name), [])
+            if from_id not in cids:
+                cids.append(from_id)
 
     return {
         'wired_cashiers': wired_cashiers,
         'cashier_to_targets': cashier_to_targets,
         'target_to_cashier': target_to_cashier,
+        'target_to_cashiers': target_to_cashiers,
     }
 
 
