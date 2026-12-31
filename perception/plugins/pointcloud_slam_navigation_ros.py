@@ -865,6 +865,15 @@ class SavedNavigationNode(Node):
                                 pass
 
                         threading.Thread(target=_load_geo_tracker, name='saved_nav_geo_init', daemon=True).start()
+                        grid_reloc = None
+                        try:
+                            from .pointcloud_slam_navigation import GridScanRelocalizer
+                            if grid is not None:
+                                grid_reloc = GridScanRelocalizer(grid)
+                        except Exception:
+                            grid_reloc = None
+                        search_start_mono = time.monotonic()
+                        last_grid_reloc_try = 0.0
                         last_geo_try = 0.0
                         generation = self._generation
                         while True:
@@ -885,6 +894,9 @@ class SavedNavigationNode(Node):
                                 matched_depth = self._match_depth_for_stamp(stamp)
                             if generation != epoch:
                                 native_loc.reset_odom_cache()
+                                if grid_reloc is not None:
+                                    grid_reloc.reset()
+                                search_start_mono = now_mono
                                 generation = epoch
                             if not native_loc.is_alive():
                                 raise RuntimeError('native RTAB-Map localizer exited unexpectedly')
@@ -898,6 +910,33 @@ class SavedNavigationNode(Node):
                                               odom_cov_scale=odom_cov_scale,
                                               searching=(anchor_snap is None))
                             geo_tracker = geo_box[0]
+                            if (grid_reloc is not None and anchor_snap is None
+                                    and now_mono - search_start_mono >= 4.0
+                                    and now_mono - last_grid_reloc_try >= 1.5):
+                                last_grid_reloc_try = now_mono
+                                try:
+                                    body_pts = points @ matrix[:3, :3].T + matrix[:3, 3]
+                                    g_hit = grid_reloc.observe(body_pts, odom, now_mono)
+                                except Exception:
+                                    g_hit = None
+                                if g_hit is not None:
+                                    with self._condition:
+                                        if (not self._inactive() and epoch == self._generation
+                                                and self._anchor is None):
+                                            applied = g_hit['pose']
+                                            self._anchor = (stamp, applied, odom, received)
+                                            native_loc._locked = True
+                                            self._last_localized_pose = (time.monotonic(), applied.copy())
+                                            self._last_localized_anchor = (
+                                                stamp, applied.copy(), odom.copy(), time.monotonic())
+                                            self._publish_current()
+                                            log.info(
+                                                '[saved_nav] 2D scan-to-grid fallback localized '
+                                                '(score=%.2f inlier=%.2f margin=%.2f pts=%d xy=(%.2f,%.2f))',
+                                                g_hit['score'], g_hit['inlier_fraction'], g_hit['margin'],
+                                                g_hit['scan_points'],
+                                                float(applied[0, 3]), float(applied[1, 3]),
+                                            )
                             if (geo_tracker is not None and anchor_snap is not None
                                     and now_mono - anchor_snap[3] >= 4.0
                                     and now_mono - last_geo_try >= 1.0):

@@ -48,7 +48,7 @@ from . import lidar as lidar_mod
 from . import odom as odom_mod
 from .place_controller import PlaceNavigationMixin, PlaceRoute
 from .sensor_ingress import SensorIngressMixin
-from . import policy as policy_mod
+from . import plugin_view, policy as policy_mod, tool_schema
 from . import reactive as reactive_mod
 
 log = logging.getLogger(__name__)
@@ -298,186 +298,16 @@ class NaviPlugin(PlaceNavigationMixin, SensorIngressMixin):
     # ── tool ─────────────────────────────────────────────────────────────────
 
     def get_tools(self) -> list:
-        tuning_properties = {
-            "stop_distance_m": {"type": "number", "minimum": 0,
-                                "title": "目标停止距离 stop_distance_m（m）",
-                                "description": "期望停在目标前的距离，按相机到目标"
-                                               "计算；到达距离阈值为此值加停止容差"},
-        }
-        stop_tolerance_spec = {
-            "type": "number", "minimum": 0,
-            "default": policy_mod.Config.__dataclass_fields__["stop_tolerance_m"].default,
-            "title": "本次停止距离容差 stop_tolerance_m（m）",
-            "description": "仅覆盖本次 navigate_to；不写入卡片配置。"
-                           "未填时每次恢复 0.05m，用于容纳相机测距误差。"
-                           "距离不大于停止距离加该容差时满足距离条件，"
-                           "仍需有效观测及原有对正条件。",
-        }
-        for key, spec in tuning_properties.items():
-            spec["default"] = self._cfg.get(
-                key, policy_mod.Config.__dataclass_fields__[key].default)
-        return [{
-            "name": "navi",
-            "type": "processor",
-            "multiInstance": False,
-            "description": ("导航：可以按已保存的地图标记前往地点，也可以朝视觉目标走过去。目标不在视野里时会**自行"
-                            "原地转身搜索**，所以不需要先手动转动机器人。"
-                            "路上按深度减速避障，到设定距离停下。"
-                            "底盘速度范围、横移能力、搜索转速和转向响应均从"
-                            "下游 Driver 描述符读取；未声明响应时使用通用默认"
-                            "转向P。info 可查看最终采用的限制和增益。"),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string",
-                               "enum": ["start", "stop", "list_visible_objects",
-                                        "navigate_to", "navigate_to_place", "rotate_to", "stop_navigation",
-                                        "pause", "resume", "info", "config"]},
-                    "tag_name": {"type": "string", "description": "所选地图中的地点标记全名"},
-                    "target": {"type": "string",
-                               "description": "目标物体名称。用 list_visible_objects "
-                                              "返回的 key（如 chair#azure）最准；"
-                                              "也接受纯名字，但同名多个时挑哪一个不保证"},
-                    "continuous": {"type": "boolean", "default": True,
-                                   "description": "rotate_to 模式：true 持续跟随目标旋转直到 "
-                                                  "stop_navigation；false 对准一次即完成回调"},
-                    "search": {"type": "boolean",
-                               "description": "rotate_to 丢失目标时是否原地旋转搜索。"
-                                              "接 head_servo 时自动左右往复扫视"},
-                    "actuator": {"type": "string",
-                                 "enum": ["auto", "head", "base"],
-                                 "default": "auto",
-                                 "description": "rotate_to 执行器选择（同时接 loco_servo 与 head_servo 时生效）："
-                                                "auto=底盘水平对准+头部上下俯仰；"
-                                                "head=仅转头跟随（底盘静止）；"
-                                                "base=仅转底盘（头部回正）。"},
-                    **{key: dict(spec) for key, spec in tuning_properties.items()},
-                    "stop_tolerance_m": dict(stop_tolerance_spec),
-                    # Handed over by agent-core from the card wired downstream.
-                    # Not operator-editable: it is a reading of another card,
-                    # and a hand-typed copy is a copy that goes stale.
-                    "control_interface": {"type": "object"},
-                    "control_interfaces": {"type": "object"},
-                    "scan_info": {"type": "object"},
-                },
-                "required": ["action"],
-                "x-action-params": {
-                    "list_visible_objects": {
-                        "params": [],
-                        "description": "列出**当前视野里**稳定看到的物体（最近若干帧"
-                                       "的交集，单帧检测会闪）。"
-                                       "用在**需要甄别或让人挑选**的时候：眼前有好几"
-                                       "个同类、要报给用户看、或者指令本身含糊（「过去"
-                                       "那边」）。目的明确的寻找和跟随不用先调它，"
-                                       "直接 navigate_to 即可。"
-                                       "另外它只看得到眼前 —— 返回为空**不代表目标不"
-                                       "存在**，navigate_to 会自己转身去找，别拿它当"
-                                       "存在性检查。",
-                    },
-                    "navigate_to": {
-                        "params": ["target", "stop_distance_m", "stop_tolerance_m"],
-                        "description":
-                            "朝目标走过去。**目标不必现在就看得见** —— 看不见时会"
-                            "自行原地转身搜索，转满一圈仍未找到才算失败，所以不要"
-                            "为了让它「先看见」而自己去发转向指令。已在导航时再调"
-                            "即为换目标（旧目标立即作废）。异步：立即返回 "
-                            "action_id，到达或失败时回调通知，失败的回调里带着原因"
-                            "（没找到 / 被挡住 / 长时间没有进展）。"
-                            "**如果失败原因是「没找到」，先调 list_visible_objects "
-                            "看一眼机器人现在到底认出了什么**，再把看到的东西报给"
-                            "用户让他确认 —— 检测模型给同一个物体的类别并不稳定"
-                            "（同一个灭火器可能这一分钟叫 fire extinguisher、"
-                            "下一分钟叫 bottle），所以「没找到」往往是名字对不上，"
-                            "而不是东西不在。"
-                            "**任务目的明确时直接调这个就行**（「去沙发那边」"
-                            "「跟着那个人」），用普通名字即可，不必先 "
-                            "list_visible_objects —— 那一步在这里只是多一次往返。",
-                    },
-                    "navigate_to_place": {
-                        "params": ["tag_name"], "required": ["tag_name"],
-                        "description": "前往当前所选地图的标记地点。需要地图、有效定位和新鲜深度图；"
-                                       "返回 action_id，到达或失败时回调。",
-                    },
-                    "rotate_to": {
-                        "params": ["target", "continuous", "search", "actuator"],
-                        "required": ["target"],
-                        "description":
-                            "仅旋转对准或持续跟随视觉目标（不前进也不横移）。"
-                            "单接 loco_servo 时输出 wz 控制机器人底盘旋转；"
-                            "单接 head_servo 时输出 wy + wz 控制头部上下和左右旋转跟随；"
-                            "同时接 loco_servo 与 head_servo 时可通过 actuator 选择 "
-                            "auto（底盘水平+头部俯仰）/ head（仅转头，底盘不动）/ base（仅转底盘）。"
-                            "默认 continuous=true 持续跟随直到调用 stop_navigation；"
-                            "设为 continuous=false 时对准后即完成并回调。",
-                    },
-                    "stop_navigation": {"params": [],
-                                        "description": "停止导航或旋转跟随，放弃当前目标"},
-                    "pause": {"params": [], "description": "暂停，保留目标"},
-                    "resume": {"params": [], "description": "继续"},
-                    "config": {
-                        "params": list(_TUNING_FIELDS),
-                        "description": "配置默认停止距离。"
-                                       "只更新填写的参数；配置保留到本进程后续"
-                                       "启动，容器重启后需由画布配置或 YAML 恢复。",
-                    },
-                },
-                # Unlike the vla card, this one finishes: arriving is an answer.
-                "x-completion": {"actions": ["navigate_to", "navigate_to_place", "rotate_to"], "timeout": _ACP_TIMEOUT_S},
-                "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
-                            "on_interrupt_motion": {"action": "stop_navigation"}},
-                "x-input-bindings": True,
-                "x-is-dangerous": True,
-                "x-resource": ["base"],
-            },
-            # agent-core submits schema defaults along with dialog values.
-            # Tuning defaults must therefore reflect this card's startup YAML,
-            # rather than overwrite it or copy a previous chassis's limits.
-            "configSchema": {
-                "type": "object",
-                "properties": {
-                    "rate_hz": {"type": "number", "default": 10,
-                                "description": "指令频率，Hz。会被下游的 max_hz 夹住",
-                                "scope": "instance"},
-                    "obstacle_stop_m": {"type": "number",
-                                        "default": self._cfg.get("obstacle_stop_m", 0.6),
-                                        "description": "正前方障碍近于这个距离就完全"
-                                                       "不前进（米）。达到或超过到达"
-                                                       "距离阈值时，目标可能先被当作"
-                                                       "障碍挡停；请结合底盘实际外廓核对",
-                                        "scope": "instance"},
-                    **{key: {**spec, "scope": "instance"}
-                       for key, spec in tuning_properties.items()},
-                },
-                "required": [],
-            },
-            # Declared rather than discovered after start — a card that names no
-            # topic until it runs leaves a downstream card with "missing topic"
-            # the moment this one fails to start, which reads like a wiring
-            # problem on a canvas that is wired correctly.
-            "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT,
-                           "desc": "motus.control/1 twist 底盘主控速度流（接 loco_servo）"},
-                          {"topic": self._view_topic, "format": "image/jpeg",
-                           "desc": "这张卡片看到的与决定的：深度图、走廊、目标框与"
-                                   "距离、三个轴的指令。只给人看"},
-                          {"topic": self._head_topic, "format": HEAD_TOPIC_FORMAT,
-                           "desc": "头部协调角速度流（可选，接 head_servo，与 loco_servo 联动实现先转头找目标及避障中安全盯目标；也可单独接线做纯转头 rotate_to）"}],
-            "topic_in": [
-                {"format": "data/json",
-                 "desc": "VOP 检测结果（视觉目标导航必需），可同时接入 visual_depth 的深度摘要"},
-                {"format": "image/jpeg",
-                 "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
-                         "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
-                         "于是一眼能同时看到它看见了什么和它在反应什么"},
-                {"format": "image/depth-zlib",
-                 "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
-                {"format": "state/odom",
-                 "desc": "motus.odom/1（可选，接上才有卡死检测）"},
-                {"format": "sensor/pointcloud",
-                 "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
-                {"format": "data/navigation-map",
-                 "desc": "地点导航所用的占据栅格地图、标点与实时地图定位（来自 pointcloud_slam）"},
-            ],
-        }]
+        return tool_schema.build_navi_tools(
+            cfg=self._cfg,
+            topic=self._topic,
+            view_topic=self._view_topic,
+            head_topic=self._head_topic,
+            topic_format=TOPIC_FORMAT,
+            head_topic_format=HEAD_TOPIC_FORMAT,
+            tuning_fields=_TUNING_FIELDS,
+            acp_timeout_s=_ACP_TIMEOUT_S,
+        )
 
     def dispatch(self, name: str, args: dict):
         action = args.get("action") or name
@@ -2053,121 +1883,37 @@ class NaviPlugin(PlaceNavigationMixin, SensorIngressMixin):
                 pass
 
     def _view_worker(self, view_queue, stop, publisher):
-        """Render and publish, off the command tick.
+        """Render and publish, off the command tick."""
+        def _on_error(error):
+            if not self._view_failed:
+                self._view_failed = True
+                log.warning("navi view render failed, disabling it: %s",
+                            error, exc_info=True)
 
-        A failure disables the port and is logged once: the command stream must
-        carry on, and a log line per frame from a broken codec would bury it.
-        """
-        while not stop.is_set():
-            try:
-                snapshot = view_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                from sensor_msgs.msg import CompressedImage
-
-                from . import view as view_mod
-
-                box, measured = self._box_for(snapshot)
-                frame = view_mod.render(
-                    depth_m=snapshot["depth_m"],
-                    decision=snapshot["decision"],
-                    track=snapshot["track"],
-                    box=box, measured=measured,
-                    clearance=snapshot["clearance"],
-                    coverage=snapshot["coverage"],
-                    rgb_jpeg=snapshot["jpeg"], blend=self._view_blend,
-                    config=self._config)
-                message = CompressedImage()
-                message.format = "jpeg"
-                message.data = view_mod.encode(frame)
-                if stop.is_set():
-                    return
-                publisher.publish(message)
-            except Exception as error:                        # noqa: BLE001
-                if stop.is_set():
-                    return
-                if not self._view_failed:
-                    self._view_failed = True
-                    log.warning("navi view render failed, disabling it: %s",
-                                error, exc_info=True)
-                return
+        plugin_view.run_view_worker(
+            view_queue,
+            stop,
+            publisher,
+            box_for_fn=self._box_for,
+            view_blend=self._view_blend,
+            get_config=lambda: self._config,
+            on_error=_on_error,
+        )
 
     def _box_stats(self) -> dict:
-        """Why the overlay has a box or has not, without guessing.
-
-        Four things have to line up — a detection arrived, vop attached a pixel
-        box, the camera declared a resolution to normalise it with, and the name
-        matches what is being chased — and all four failures look identical on
-        the picture. These say which.
-        """
-        payload = self._objects or {}
-        objects = payload.get("objects") or []
-        target = (self._state.target or "").strip().lower()
-        target = "" if getattr(self, "_place_route", None) is not None else (self._state.target or "").lower()
-        named = [o for o in objects
-                 if target and (target in str(o.get("name") or "").lower()
-                                or str(o.get("name") or "").lower() in target)]
-        return {
-            "detections": len(objects),
-            "with_bbox": sum(1 for o in objects if o.get("bbox")),
-            "with_bbox_norm": sum(1 for o in objects if o.get("bbox_norm")),
-            "matching_target": len(named),
-            "target_has_box": sum(1 for o in named if o.get("bbox_norm")),
-        }
+        return plugin_view.compute_box_stats(
+            self._objects,
+            self._state.target or "",
+            getattr(self, "_place_route", None) is not None,
+        )
 
     def _box_for(self, snapshot: dict):
-        """`(box, measured_distance)` for the thing being chased, or `(None, None)`.
-
-        The measured distance is drawn **next to the tracker's**, and that
-        comparison is the point. The two are different quantities: one is what
-        the depth map says right now, the other is a filtered estimate that has
-        been ego-motion compensated every tick since the last observation. When
-        there is no odometry the compensation runs on the *commanded* twist, so
-        a robot told to walk at 1 m/s that does not quite manage it has its
-        target dragged 0.1 m closer per tick with nothing to pull it back but a
-        4 Hz detector — which shows up as a tracked range **below the nearest
-        thing in the whole picture**, an impossible reading that nothing was
-        reporting.
-
-        Associated here rather than carried through the tracker on purpose: the
-        tracker works in metres and bearings and has no use for a rectangle, and
-        threading one through it to draw a picture would put display concerns
-        into the estimator. The cost is that this is a *display-time* guess —
-        the nearest detection by bearing, of the right name — and when the
-        detector is not seeing the target at all there is simply no box, which
-        is itself the thing worth showing.
-        """
-        payload = snapshot["objects"] or {}
-        if getattr(self, "_place_route", None) is not None:
-            return None, None
-        target = snapshot["target"]
-        bearing = snapshot["bearing"]
-        if not target or bearing is None:
-            return None, None
-        best, best_gap, best_obj = None, 1e9, None
-        for obj in payload.get("objects") or []:
-            name = str(obj.get("name") or "").lower()
-            if target not in name and name not in target:
-                continue
-            box = obj.get("bbox_norm")
-            if not box:
-                continue
-            position = obj.get("position") or [0.0, 0.0]
-            obj_bearing = float(position[0]) * self._config.half_fov_rad
-            gap = abs(obj_bearing - bearing)
-            if gap < best_gap:
-                best, best_gap, best_obj = box, gap, obj
-        if best_obj is None:
-            return None, None
-        depth_m = snapshot["depth_m"]
-        source = ({"map": depth_m, "bands": dict(self._depth_bands)}
-                  if depth_m is not None or self._depth_bands else None)
-        try:
-            measured = policy_mod.target_distance(best_obj, source, self._config)
-        except Exception:                                     # noqa: BLE001
-            measured = None
-        return best, measured
+        return plugin_view.select_overlay_box(
+            snapshot,
+            is_place_route=getattr(self, "_place_route", None) is not None,
+            config=self._config,
+            depth_bands=self._depth_bands,
+        )
 
     def _maybe_complete(self):
         """Report the outcome once, on arrival **or** failure.
@@ -2198,29 +1944,6 @@ class NaviPlugin(PlaceNavigationMixin, SensorIngressMixin):
                          daemon=True, name="navi_acp").start()
 
     def _post_acp(self, action_id: str, status: str, result: dict):
-        """POST the completion to agent-core, off the timer thread.
-
-        On a thread because this runs from the publish tick: a slow or hanging
-        HTTP call here would stall the command stream, and a stalled stream is
-        a robot whose watchdog stops it — a network hiccup must not become a
-        motion fault.
-        """
-        import json as _json
-        import os as _os
-        import ssl as _ssl
-        import urllib.request as _urllib
-
-        url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = _ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = _ssl.CERT_NONE
-        payload = _json.dumps({"action_id": action_id, "status": status,
-                               "result": result, "tool": "navi",
-                               "ts": time.time()}).encode()
-        request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
-                                  headers={"Content-Type": "application/json"})
-        try:
-            _urllib.urlopen(request, timeout=_ACP_CALLBACK_TIMEOUT_S, context=context).read()
-            log.info("navi ACP %s: %s", status, result.get("reason"))
-        except Exception as error:                            # noqa: BLE001
-            log.warning("navi ACP callback failed: %s", error)
+        plugin_view.post_acp_completion(
+            action_id, status, result, timeout_s=_ACP_CALLBACK_TIMEOUT_S, logger=log,
+        )

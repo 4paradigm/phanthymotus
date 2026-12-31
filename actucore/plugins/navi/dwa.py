@@ -23,6 +23,7 @@ class DwaResult:
     wz: float
     min_clearance_m: float
     end_heading_err: float
+    vy: float = 0.0
 
 
 def _subsample_obstacles(obstacles: np.ndarray, max_range_m: float, max_points: int = 256) -> np.ndarray:
@@ -54,8 +55,10 @@ def solve(
     w_cur: float = 0.0,
     v_max: float = 0.3,
     w_max: float = 1.0,
+    vy_max: float = 0.0,
     v_floor: float = 0.0,
     w_floor: float = 0.0,
+    vy_floor: float = 0.0,
     half_width: float = 0.28,
     rear: float = 0.56,
     margin: float = 0.03,
@@ -113,45 +116,63 @@ def solve(
     ws = np.unique(np.array(ws_list, dtype=np.float64))
     ws = ws[(ws >= -w_max - 1e-9) & (ws <= w_max + 1e-9)]
 
-    vv, ww = np.meshgrid(vs, ws, indexing="ij")
-    v_cand = vv.ravel().astype(np.float32)
-    w_cand = ww.ravel().astype(np.float32)
+    vy_cap = max(0.0, float(vy_max))
+    if vy_cap > 1e-4:
+        vys_list = [0.0, -vy_cap, -0.5 * vy_cap, 0.5 * vy_cap, vy_cap]
+        vys = np.unique(np.array(vys_list, dtype=np.float64))
+        if vy_floor > 0.0:
+            vys = vys[(vys == 0.0) | (np.abs(vys) >= float(vy_floor) - 1e-6)]
+        vv, ww, vvy = np.meshgrid(vs, ws, vys, indexing="ij")
+        v_cand = vv.ravel().astype(np.float32)
+        w_cand = ww.ravel().astype(np.float32)
+        vy_cand = vvy.ravel().astype(np.float32)
+        # Keep planar speed magnitude within v_max.
+        sp = np.hypot(v_cand, vy_cand)
+        keep_sp = sp <= np.float32(v_max + 1e-4)
+        v_cand, w_cand, vy_cand = v_cand[keep_sp], w_cand[keep_sp], vy_cand[keep_sp]
+    else:
+        vv, ww = np.meshgrid(vs, ws, indexing="ij")
+        v_cand = vv.ravel().astype(np.float32)
+        w_cand = ww.ravel().astype(np.float32)
+        vy_cand = np.zeros_like(v_cand)
     if w_floor > 0.0:
         small_w = (np.abs(w_cand) > 0.0) & (np.abs(w_cand) < np.float32(w_floor) - np.float32(1e-5))
         if small_w.any():
             w_cand = np.where(small_w, np.float32(0.0), w_cand)
 
-    # Roll out true (v_cand, w_cand) over eff_horizon, then continue straight along
-    # end heading th_end if needed so every candidate probes at least min_probe_m
-    # ahead without artificially exaggerating curvature on slow arcs. Cap by
-    # goal_dist when close to a target/wall-adjacent goal so straight arcs do
-    # not probe past the goal into the surface behind it.
+    # Roll out true (v_cand, vy_cand, w_cand) over eff_horizon, then continue straight
+    # along end heading th_end if needed so every candidate probes at least min_probe_m.
     base_probe_m = max(1.15, float(stop_line) + 0.55)
     goal_probe_m = max(0.25, float(goal_dist) + 0.15)
     min_probe_m = min(base_probe_m, goal_probe_m)
     eff_horizon = float(horizon_s)
+    speed_cand = np.hypot(v_cand, vy_cand)
     max_arc_len = max(min_probe_m, float(v_hi) * eff_horizon)
     n_steps = max(int(steps), int(math.ceil(max_arc_len / 0.08)))
     u = np.linspace(1.0 / n_steps, 1.0, n_steps, dtype=np.float32)  # (S,)
 
     # Arc travel over eff_horizon + straight tangent extension up to min_probe_m.
-    arc_dist = v_cand * np.float32(eff_horizon)  # (M,)
+    arc_dist = speed_cand * np.float32(eff_horizon)  # (M,)
     extra = np.maximum(np.float32(0.0), np.float32(min_probe_m) - arc_dist)  # (M,)
     total_dist = arc_dist + extra  # (M,)
     s_cur = total_dist[:, None] * u[None, :]  # (M, S)
     in_arc = s_cur <= arc_dist[:, None] + np.float32(1e-6)
-    t_cur = np.where(in_arc, s_cur / np.maximum(v_cand[:, None], np.float32(1e-4)), np.float32(eff_horizon))
+    t_cur = np.where(in_arc, s_cur / np.maximum(speed_cand[:, None], np.float32(1e-4)), np.float32(eff_horizon))
     s_ext = np.maximum(np.float32(0.0), s_cur - arc_dist[:, None])
 
-    # Exact constant-curvature unicycle rollout pivoted at base center (-half_rear, 0):
+    # Exact constant-twist SE(2) rollout pivoted at base center (-half_rear, 0);
+    # note body vy is left-positive while r is right-positive (r = -y_left).
     wt = w_cand[:, None] * t_cur
     straight = np.abs(w_cand)[:, None] < 1e-4
     safe_w = np.where(straight, np.float32(1.0), w_cand[:, None])
-    ratio = v_cand[:, None] / safe_w
     cos_wt = np.cos(wt)
     sin_wt = np.sin(wt)
-    f_ctr = np.float32(-half_rear) + np.where(straight, v_cand[:, None] * t_cur, ratio * sin_wt) + s_ext * cos_wt
-    r_ctr = np.where(straight, np.float32(0.0), -ratio * (np.float32(1.0) - cos_wt)) - s_ext * sin_wt
+    vx_2d = v_cand[:, None]
+    vy_2d = vy_cand[:, None]
+    df_arc = np.where(straight, vx_2d * t_cur, (vx_2d * sin_wt - vy_2d * (np.float32(1.0) - cos_wt)) / safe_w)
+    dr_arc = np.where(straight, -vy_2d * t_cur, -(vx_2d * (np.float32(1.0) - cos_wt) + vy_2d * sin_wt) / safe_w)
+    f_ctr = np.float32(-half_rear) + df_arc + s_ext * cos_wt
+    r_ctr = dr_arc - s_ext * sin_wt
     f_nose = f_ctr + np.float32(half_rear) * cos_wt
     r_nose = r_ctr - np.float32(half_rear) * sin_wt
     f_tail = f_ctr - np.float32(half_rear) * cos_wt
@@ -163,8 +184,12 @@ def solve(
     wt_e = w_cand * t_eval
     st_e = np.abs(w_cand) < 1e-4
     sw_e = np.where(st_e, np.float32(1.0), w_cand)
-    f_end = np.float32(-half_rear) + np.where(st_e, v_cand * t_eval, (v_cand / sw_e) * np.sin(wt_e)) + np.float32(half_rear) * np.cos(wt_e)
-    r_end = np.where(st_e, np.float32(0.0), -(v_cand / sw_e) * (np.float32(1.0) - np.cos(wt_e))) - np.float32(half_rear) * np.sin(wt_e)
+    cos_e = np.cos(wt_e)
+    sin_e = np.sin(wt_e)
+    df_e = np.where(st_e, v_cand * t_eval, (v_cand * sin_e - vy_cand * (np.float32(1.0) - cos_e)) / sw_e)
+    dr_e = np.where(st_e, -vy_cand * t_eval, -(v_cand * (np.float32(1.0) - cos_e) + vy_cand * sin_e) / sw_e)
+    f_end = np.float32(-half_rear) + df_e + np.float32(half_rear) * cos_e
+    r_end = dr_e - np.float32(half_rear) * sin_e
     th_end = wt_e
 
     max_reach = float(np.max(total_dist) + half_rear + body_r + 0.45)
@@ -245,7 +270,8 @@ def solve(
     if nominal_v is not None and nominal_w is not None and v_min_exec <= nominal_v <= v_max:
         nom_mask = (feasible
                     & (np.abs(v_cand - np.float32(nominal_v)) <= np.float32(1e-3))
-                    & (np.abs(w_cand - np.float32(nominal_w)) <= np.float32(1e-3)))
+                    & (np.abs(w_cand - np.float32(nominal_w)) <= np.float32(1e-3))
+                    & (np.abs(vy_cand) <= np.float32(1e-4)))
         if nom_mask.any():
             ni = int(np.flatnonzero(nom_mask)[0])
             if float(clearance[ni]) >= 0.22:
@@ -254,10 +280,12 @@ def solve(
                     wz=max(-w_max, min(w_max, float(nominal_w))),
                     min_clearance_m=float(clearance[ni]),
                     end_heading_err=0.0,
+                    vy=0.0,
                 )
 
     idx_ok = np.flatnonzero(feasible)
     v_ok = v_cand[idx_ok]
+    vy_ok = vy_cand[idx_ok]
     w_ok = w_cand[idx_ok]
     cl_ok = clearance[idx_ok]
     f_e = f_end[idx_ok]
@@ -300,20 +328,27 @@ def solve(
         + np.float32(0.60) * (w_ref_err * w_ref_err)
     )
 
+    vy_cost = (
+        np.float32(0.15) * (vy_ok / np.float32(max(1e-4, vy_cap))) ** 2
+        if vy_cap > 1e-4 else np.float32(0.0)
+    )
     total_cost = (
         np.float32(1.60) * head_err
         + np.float32(1.50) * dist_norm
         + np.float32(1.35) * clear_cost
         + np.float32(0.30) * vel_cost
+        + vy_cost
         + blind_cost
         + smooth_cost
     )
     best_i = int(np.argmin(total_cost))
     vx_out = min(v_max, max(0.0, float(v_ok[best_i])))
+    vy_out = max(-vy_cap, min(vy_cap, float(vy_ok[best_i]))) if vy_cap > 1e-4 else 0.0
     wz_out = max(-w_max, min(w_max, float(w_ok[best_i])))
     return DwaResult(
         vx=vx_out,
         wz=wz_out,
         min_clearance_m=float(cl_ok[best_i]),
         end_heading_err=float(head_err[best_i]),
+        vy=vy_out,
     )

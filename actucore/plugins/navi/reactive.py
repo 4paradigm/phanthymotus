@@ -21,6 +21,7 @@ class Avoidance:
     near_still_s: float = 0.
     last_heading: float = 0.
     last_vx: float = 0.
+    last_vy: float = 0.
     last_wz: float = 0.
     side: int = 0
     remaining: float = 0.
@@ -416,8 +417,10 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
             front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
-            half_fov_rad=None, turn_radius=None, pivot_floor=None, use_dwa=False):
-    """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
+            half_fov_rad=None, turn_radius=None, pivot_floor=None, use_dwa=False,
+            vy_max=0., vy_floor=0.):
+    """Compute safe (vx, wz) (and optional omnidirectional state.last_vy) via swept-footprint scoring."""
+    state.last_vy = 0.
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
     width = half_width + margin + cell
@@ -560,6 +563,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             v_cur=measured[0] if abs(measured[0]) > 1e-3 else state.last_vx,
             w_cur=measured[2] if abs(measured[2]) > 1e-3 else state.last_wz,
             v_max=dwa_v_max, w_max=yaw_limit,
+            vy_max=vy_max, vy_floor=vy_floor,
             v_floor=max(forward_floor, .03) if state.side_limited else forward_floor,
             w_floor=yaw_floor,
             half_width=half_width, rear=rear, margin=margin,
@@ -570,12 +574,14 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         )
         if dwa_res is not None:
             vx_out = min(dwa_res.vx, cap)
+            vy_out = float(dwa_res.vy)
             min_fwd = max(forward_floor, .03) if state.side_limited else forward_floor
-            if vx_out >= min_fwd and vx_out > 0.:
+            if (vx_out >= min_fwd and vx_out > 0.) or (vy_max > 0. and abs(vy_out) >= max(vy_floor, .03)):
                 static_floor = yaw_floor if standstill_floor is None else standstill_floor
                 pivot_err = best_heading if abs(best_heading) >= abs(desired_yaw) else desired_yaw
                 state.standstill_wz = _yaw_at_floor(static_floor, pivot_err) if pivot_err else None
                 state.last_vx = vx_out
+                state.last_vy = vy_out
                 state.last_wz = dwa_res.wz
                 state.forward_below_floor = False
                 return vx_out, dwa_res.wz

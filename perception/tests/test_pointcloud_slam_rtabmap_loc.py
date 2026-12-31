@@ -507,3 +507,109 @@ def test_matching_anti_degradation_and_localizer_fixes(tmp_path):
         {'loop_closure_id': 0, 'proximity_detection_id': 71, 'visual_inliers': 15},
     )
     assert published == []
+
+
+def _asymmetric_room_grid():
+    """6 m x 5 m L-shaped room with an interior pillar for unambiguous 2D scan matching."""
+    res = 0.05
+    w, h = 140, 120  # 7.0 m x 6.0 m
+    data = np.full((h, w), -1, dtype=np.int8)
+    # Free interior: x in [10, 120), y in [10, 100) minus an alcove cutout in top-right.
+    data[10:100, 10:120] = 0
+    data[65:100, 80:120] = -1
+    # Occupied walls around perimeter + alcove corner + asymmetric pillar.
+    data[10, 10:120] = 100
+    data[99, 10:80] = 100
+    data[10:100, 10] = 100
+    data[10:66, 119] = 100
+    data[65, 80:120] = 100
+    data[65:100, 80] = 100
+    # Asymmetric pillar inside room at x in [38..46], y in [32..40].
+    data[32:41, 38:47] = 100
+    return {
+        'width': w, 'height': h, 'resolution': res,
+        'origin_x': 0.0, 'origin_y': 0.0, 'data': data,
+    }
+
+
+def _simulate_body_scan(grid: dict, rx: float, ry: float, ryaw: float) -> np.ndarray:
+    """Extract map obstacle points within 4.5 m of (rx, ry, ryaw) in body frame."""
+    data = grid['data']
+    res = grid['resolution']
+    ys, xs = np.nonzero(data >= 50)
+    wx = grid['origin_x'] + (xs + 0.5) * res
+    wy = grid['origin_y'] + (ys + 0.5) * res
+    dx, dy = wx - rx, wy - ry
+    c, s = math.cos(-ryaw), math.sin(-ryaw)
+    bx = c * dx - s * dy
+    by = s * dx + c * dy
+    r = np.hypot(bx, by)
+    keep = (r >= 0.4) & (r <= 4.5)
+    bz = np.full(int(keep.sum()), 0.7, dtype=np.float64)
+    return np.column_stack((bx[keep], by[keep], bz))
+
+
+def test_grid_scan_relocalizer_cold_localizes_asymmetric_room():
+    from plugins.pointcloud_slam_navigation import GridScanRelocalizer
+
+    grid = _asymmetric_room_grid()
+    reloc = GridScanRelocalizer(grid)
+    true_x, true_y, true_yaw = 3.1, 2.2, math.radians(38.0)
+    scan = _simulate_body_scan(grid, true_x, true_y, true_yaw)
+    hit = reloc.match(scan)
+    assert hit is not None
+    est = hit['pose']
+    err_xy = math.hypot(float(est[0, 3]) - true_x, float(est[1, 3]) - true_y)
+    est_yaw = math.atan2(float(est[1, 0]), float(est[0, 0]))
+    err_yaw = abs(math.remainder(est_yaw - true_yaw, 2.0 * math.pi))
+    assert err_xy <= 0.15, f"err_xy={err_xy:.3f}"
+    assert err_yaw <= math.radians(8.0), f"err_yaw_deg={math.degrees(err_yaw):.2f}"
+    assert hit['inlier_fraction'] >= 0.85
+
+
+def test_grid_scan_relocalizer_rejects_flat_single_wall():
+    from plugins.pointcloud_slam_navigation import GridScanRelocalizer
+
+    grid = _asymmetric_room_grid()
+    reloc = GridScanRelocalizer(grid)
+    # Single flat wall at x = 1.5 m, y in [-1.5, 1.5]: collinear -> must be rejected.
+    ys = np.linspace(-1.5, 1.5, 40)
+    flat_wall = np.column_stack((np.full_like(ys, 1.5), ys, np.full_like(ys, 0.7)))
+    assert reloc.match(flat_wall) is None
+
+
+def test_grid_scan_relocalizer_rejects_symmetric_square_room():
+    from plugins.pointcloud_slam_navigation import GridScanRelocalizer
+
+    res = 0.05
+    n = 100  # 5 m x 5 m perfectly symmetric square room (4-fold rotational symmetry).
+    data = np.full((n, n), -1, dtype=np.int8)
+    data[10:90, 10:90] = 0
+    data[10, 10:90] = 100
+    data[89, 10:90] = 100
+    data[10:90, 10] = 100
+    data[10:90, 89] = 100
+    grid = {'width': n, 'height': n, 'resolution': res, 'origin_x': 0.0, 'origin_y': 0.0, 'data': data}
+    reloc = GridScanRelocalizer(grid)
+    scan = _simulate_body_scan(grid, 2.5, 2.5, 0.0)
+    # 4 identical 90-degree rotations have zero uniqueness margin -> must fail closed.
+    assert reloc.match(scan) is None
+
+
+def test_grid_scan_relocalizer_requires_two_frame_odom_consensus():
+    from plugins.pointcloud_slam_navigation import GridScanRelocalizer
+
+    grid = _asymmetric_room_grid()
+    reloc = GridScanRelocalizer(grid)
+    scan1 = _simulate_body_scan(grid, 3.1, 2.2, math.radians(38.0))
+    odom1 = _planar_matrix(0.0, 0.0, 0.0)
+    # Frame 1 buffers candidate, does not lock yet.
+    assert reloc.observe(scan1, odom1, now_mono=10.0) is None
+    # Frame 2 moved +0.30 m forward in body frame (matching odom delta).
+    yaw = math.radians(38.0)
+    scan2 = _simulate_body_scan(grid, 3.1 + 0.30 * math.cos(yaw), 2.2 + 0.30 * math.sin(yaw), yaw)
+    odom2 = _planar_matrix(0.30, 0.0, 0.0)
+    confirmed = reloc.observe(scan2, odom2, now_mono=11.5)
+    assert confirmed is not None
+    assert math.hypot(float(confirmed['pose'][0, 3]) - (3.1 + 0.30 * math.cos(yaw)),
+                      float(confirmed['pose'][1, 3]) - (2.2 + 0.30 * math.sin(yaw))) <= 0.18

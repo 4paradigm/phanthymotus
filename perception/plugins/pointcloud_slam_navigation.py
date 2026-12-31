@@ -1844,6 +1844,227 @@ class LocalGeometryTracker:
         }
 
 
+def _grid_obstacle_distance(occupied: np.ndarray, res_m: float, max_dist_m: float = 0.60) -> np.ndarray:
+    """2D Euclidean distance (m) to nearest occupied cell, capped at `max_dist_m`."""
+    if not occupied.any():
+        return np.full(occupied.shape, max_dist_m, dtype=np.float32)
+    try:
+        import cv2
+        if hasattr(cv2, 'distanceTransform'):
+            free = (~occupied).astype(np.uint8)
+            dist = cv2.distanceTransform(free, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            return np.minimum(dist * np.float32(res_m), np.float32(max_dist_m))
+    except Exception:
+        pass
+    h, w = occupied.shape
+    r = max(1, int(math.ceil(max_dist_m / max(res_m, 1e-3))))
+    cap_sq = np.float32((r + 1) * (r + 1))
+    g = np.full((h, w), cap_sq, dtype=np.float32)
+    for dy in range(min(r, h - 1), 0, -1):
+        d2 = np.float32(dy * dy)
+        g[dy:][occupied[:-dy]] = d2
+        g[:-dy][occupied[dy:]] = d2
+    g[occupied] = np.float32(0.0)
+    out = g.copy()
+    for dx in range(1, min(r, w - 1) + 1):
+        d2 = np.float32(dx * dx)
+        np.minimum(out[:, dx:], g[:, :-dx] + d2, out=out[:, dx:])
+        np.minimum(out[:, :-dx], g[:, dx:] + d2, out=out[:, :-dx])
+    return np.minimum(np.sqrt(out) * np.float32(res_m), np.float32(max_dist_m))
+
+
+class GridScanRelocalizer:
+    """Pure-NumPy 2D Scan-to-Grid coarse relocalization fallback for cold starts.
+
+    Used only when visual RTAB-Map has not localized after several seconds
+    (e.g. facing textureless white walls or dark corridors). Strictly gated by:
+      1. non-collinear 2D obstacle geometry (rejects single flat walls),
+      2. high likelihood score + obstacle inlier fraction,
+      3. uniqueness margin over the second spatially distinct peak,
+      4. 2-frame odometry-consistent consensus before locking.
+    """
+
+    def __init__(self, grid: dict):
+        data = np.asarray(grid['data'], dtype=np.int8)
+        h = int(grid['height'])
+        w = int(grid['width'])
+        if data.ndim == 1:
+            data = data.reshape((h, w))
+        self._h, self._w = int(data.shape[0]), int(data.shape[1])
+        self._res = float(grid['resolution'])
+        self._ox = float(grid['origin_x'])
+        self._oy = float(grid['origin_y'])
+        occupied = data >= 50
+        self._dist = _grid_obstacle_distance(occupied, self._res, max_dist_m=0.60)
+        sigma = 0.14
+        self._score_map = np.exp(-0.5 * (self._dist / np.float32(sigma)) ** 2).astype(np.float32)
+        stride = max(1, int(round(0.35 / max(self._res, 1e-3))))
+        free = (data == 0) & (self._dist >= 0.20)
+        ys, xs = np.nonzero(free[::stride, ::stride])
+        self._cand_x = self._ox + (xs * stride + 0.5) * self._res
+        self._cand_y = self._oy + (ys * stride + 0.5) * self._res
+        self._candidate = None
+
+    def reset(self):
+        self._candidate = None
+
+    @staticmethod
+    def _extract_2d_scan(body_points) -> np.ndarray | None:
+        pts = np.asarray(body_points, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] < 2 or len(pts) < 20:
+            return None
+        finite = np.isfinite(pts[:, 0]) & np.isfinite(pts[:, 1])
+        if pts.shape[1] >= 3:
+            finite &= np.isfinite(pts[:, 2]) & (pts[:, 2] >= 0.15) & (pts[:, 2] <= 1.60)
+        pts2 = pts[finite, :2]
+        if len(pts2) < 20:
+            return None
+        r = np.hypot(pts2[:, 0], pts2[:, 1])
+        pts2 = pts2[(r >= 0.25) & (r <= 6.0)]
+        if len(pts2) < 20:
+            return None
+        # 12 cm 2D voxelization so close dense surfaces do not dominate distant walls.
+        keys = np.floor(pts2 / 0.12).astype(np.int32)
+        _, uniq_idx = np.unique(keys, axis=0, return_index=True)
+        pts2 = pts2[np.sort(uniq_idx)]
+        if len(pts2) < 20:
+            return None
+        # Reject 1D collinear flat-wall scans (ambiguous translation along the wall).
+        centered = pts2 - pts2.mean(axis=0)
+        evals = np.linalg.eigvalsh((centered.T @ centered) / max(1, len(pts2)))
+        if float(evals[0]) < 0.22 ** 2:
+            return None
+        if len(pts2) > 80:
+            step = len(pts2) / 80.0
+            pts2 = pts2[np.floor(np.arange(80) * step).astype(np.int32)]
+        return pts2
+
+    def _eval_batch(self, xs: np.ndarray, ys: np.ndarray, rot_pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        gx = np.floor((xs[:, None] + rot_pts[None, :, 0] - self._ox) / self._res).astype(np.int32)
+        gy = np.floor((ys[:, None] + rot_pts[None, :, 1] - self._oy) / self._res).astype(np.int32)
+        in_b = (gx >= 0) & (gx < self._w) & (gy >= 0) & (gy < self._h)
+        cgx = np.clip(gx, 0, self._w - 1)
+        cgy = np.clip(gy, 0, self._h - 1)
+        scores = np.where(in_b, self._score_map[cgy, cgx], np.float32(0.0)).mean(axis=1)
+        inliers = np.where(in_b, self._dist[cgy, cgx] <= 0.15, False).mean(axis=1)
+        return scores, inliers
+
+    def match(
+        self,
+        body_points,
+        *,
+        min_score: float = 0.72,
+        min_inliers: float = 0.70,
+        min_margin: float = 0.08,
+    ) -> dict | None:
+        if len(self._cand_x) == 0:
+            return None
+        pts2 = self._extract_2d_scan(body_points)
+        if pts2 is None:
+            return None
+        # Coarse 36-yaw x free-space search.
+        coarse_peaks: list[tuple[float, float, float, float]] = []
+        yaws = np.linspace(-math.pi, math.pi, 36, endpoint=False)
+        for yaw in yaws:
+            c, s = math.cos(yaw), math.sin(yaw)
+            rot = np.column_stack((c * pts2[:, 0] - s * pts2[:, 1], s * pts2[:, 0] + c * pts2[:, 1]))
+            scores, _ = self._eval_batch(self._cand_x, self._cand_y, rot)
+            if len(scores) == 0:
+                continue
+            top_k = np.argsort(scores)[-3:][::-1]
+            for idx in top_k:
+                sc = float(scores[idx])
+                if sc >= 0.45:
+                    coarse_peaks.append((sc, float(self._cand_x[idx]), float(self._cand_y[idx]), float(yaw)))
+        if not coarse_peaks:
+            return None
+        coarse_peaks.sort(key=lambda t: t[0], reverse=True)
+        # Keep up to 8 spatially distinct coarse peaks for fine refinement.
+        distinct_coarse: list[tuple[float, float, float, float]] = []
+        for cand in coarse_peaks:
+            _, cx, cy, cyaw = cand
+            if all(
+                math.hypot(cx - ox, cy - oy) >= 0.80
+                or abs(math.remainder(cyaw - oyaw, 2.0 * math.pi)) >= math.radians(30.0)
+                for _, ox, oy, oyaw in distinct_coarse
+            ):
+                distinct_coarse.append(cand)
+                if len(distinct_coarse) >= 8:
+                    break
+        # Local fine refinement around each distinct coarse peak.
+        offs = np.arange(-0.20, 0.201, 0.05)
+        ox_g, oy_g = np.meshgrid(offs, offs)
+        ox_f, oy_f = ox_g.ravel(), oy_g.ravel()
+        dyaws = np.radians(np.arange(-6.0, 6.1, 2.0))
+        refined: list[tuple[float, float, float, float, float]] = []
+        for _, cx, cy, cyaw in distinct_coarse:
+            best_local = (-1.0, 0.0, cx, cy, cyaw)
+            xs = cx + ox_f
+            ys = cy + oy_f
+            for dyaw in dyaws:
+                yaw = math.remainder(cyaw + float(dyaw), 2.0 * math.pi)
+                c, s = math.cos(yaw), math.sin(yaw)
+                rot = np.column_stack((c * pts2[:, 0] - s * pts2[:, 1], s * pts2[:, 0] + c * pts2[:, 1]))
+                scores, inliers = self._eval_batch(xs, ys, rot)
+                j = int(np.argmax(scores))
+                sc = float(scores[j])
+                if sc > best_local[0]:
+                    best_local = (sc, float(inliers[j]), float(xs[j]), float(ys[j]), yaw)
+            refined.append(best_local)
+        refined.sort(key=lambda t: t[0], reverse=True)
+        best_sc, best_inl, bx, by, byaw = refined[0]
+        if best_sc < min_score or best_inl < min_inliers:
+            return None
+        rival_sc = 0.0
+        for sc, _, rx, ry, ryaw in refined[1:]:
+            if (math.hypot(rx - bx, ry - by) >= 1.0
+                    or abs(math.remainder(ryaw - byaw, 2.0 * math.pi)) >= math.radians(35.0)):
+                rival_sc = sc
+                break
+        margin = best_sc - rival_sc
+        if margin < min_margin:
+            return None
+        pose = np.eye(4, dtype=float)
+        c, s = math.cos(byaw), math.sin(byaw)
+        pose[0, 0], pose[0, 1] = c, -s
+        pose[1, 0], pose[1, 1] = s, c
+        pose[0, 3], pose[1, 3] = bx, by
+        return {
+            'pose': pose,
+            'score': best_sc,
+            'inlier_fraction': best_inl,
+            'margin': margin,
+            'scan_points': len(pts2),
+        }
+
+    def observe(self, body_points, odom_from_body, now_mono: float) -> dict | None:
+        """Require 2 odometry-consistent scan-to-grid matches within 6 s before locking."""
+        odom = np.asarray(odom_from_body, dtype=float)
+        if odom.shape != (4, 4) or not np.isfinite(odom).all():
+            return None
+        hit = self.match(body_points)
+        if hit is None:
+            return None
+        cand = self._candidate
+        if cand is not None and (now_mono - cand[2]) <= 6.0:
+            try:
+                pred = cand[0] @ np.linalg.solve(cand[1], odom)
+                c_xy = math.hypot(
+                    float(hit['pose'][0, 3]) - float(pred[0, 3]),
+                    float(hit['pose'][1, 3]) - float(pred[1, 3]),
+                )
+                pyaw = math.atan2(float(pred[1, 0]), float(pred[0, 0]))
+                hyaw = math.atan2(float(hit['pose'][1, 0]), float(hit['pose'][0, 0]))
+                c_yaw = abs(math.remainder(hyaw - pyaw, 2.0 * math.pi))
+                if c_xy <= 0.35 and c_yaw <= math.radians(15.0):
+                    self._candidate = None
+                    return hit
+            except np.linalg.LinAlgError:
+                pass
+        self._candidate = (hit['pose'].copy(), odom.copy(), float(now_mono))
+        return None
+
+
 if __name__ == '__main__':
     import sys as _sys
     if len(_sys.argv) >= 2:

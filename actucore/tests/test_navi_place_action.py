@@ -1924,45 +1924,23 @@ def test_place_cross_track_replan_is_non_blocking(place_card):
     assert route.recovery == ""
 
 
-def test_corridor_obstacle_near_ignores_open_side_walls_and_detects_lane_obstacle():
-    from plugins.navi.local_esdf import LocalEsdf
+def test_dwa_threads_narrow_doorway_without_veering_into_room():
+    """A 1.1 m doorway centered ahead should keep unified DWA driving straight through."""
+    from plugins.navi import dwa as dwa_mod
 
-    esdf = LocalEsdf()
-    # Open 1.5 m wide corridor: walls at y = +0.75 m and y = -0.75 m.
-    xs = np.linspace(0.0, 1.4, 29)
-    walls = np.vstack([
-        np.column_stack([xs, np.full_like(xs, 0.75)]),
-        np.column_stack([xs, np.full_like(xs, -0.75)]),
-    ])
-    esdf.update(walls, now_s=1.0)
-    assert esdf.corridor_obstacle_near(half_width_m=0.30, lookahead_m=1.05, margin_m=0.08) is False
-
-    # Add an obstacle encroaching on the forward centerline at x = 0.80 m, y = 0.10 m.
-    obs = np.vstack([walls, np.array([[0.80, 0.10], [0.80, 0.05], [0.85, 0.10]])])
-    esdf.update(obs, now_s=1.1)
-    assert esdf.corridor_obstacle_near(half_width_m=0.30, lookahead_m=1.05, margin_m=0.08) is True
-
-
-def test_mppi_threads_narrow_doorway_without_veering_into_room():
-    """A 1.1 m doorway centered ahead should keep MPPI driving straight through, not veering away."""
-    from plugins.navi.local_esdf import LocalEsdf
-
-    esdf = LocalEsdf()
-    # Wall at x=0.95 m with an open 1.1 m doorway in y in [-0.55, +0.55].
+    # Wall at f=0.95 m with an open 1.1 m doorway in r in [-0.55, +0.55].
     left_wall = np.column_stack([np.full(30, 0.95), np.linspace(0.56, 2.0, 30)])
     right_wall = np.column_stack([np.full(30, 0.95), np.linspace(-2.0, -0.56, 30)])
-    esdf.update(np.vstack([left_wall, right_wall]), now_s=1.0)
-
-    cmd = esdf.mppi_step(
-        goal_dist_m=2.0, goal_yaw_rad=0.0,
-        vx_max=0.35, wz_max=0.65, floor_vx=0.10, floor_wz_moving=0.10,
-        radius_m=0.33, half_length_m=0.33, safety_margin_m=0.08,
-        prev_vx=0.25, prev_wz=0.0,
+    res = dwa_mod.solve(
+        np.vstack([left_wall, right_wall]),
+        goal_yaw=0.0, goal_dist=2.0,
+        v_cur=0.25, w_cur=0.0,
+        v_max=0.35, w_max=0.65, v_floor=0.10, w_floor=0.10,
+        half_width=0.33, rear=0.66, margin=0.04,
     )
-    assert cmd is not None
-    vx, wz = cmd
-    assert vx >= 0.15
-    assert abs(wz) <= 0.20, f"expected straight doorway passage, got wz={wz:.3f}"
+    assert res is not None
+    assert res.vx >= 0.15
+    assert abs(res.wz) <= 0.20, f"expected straight doorway passage, got wz={res.wz:.3f}"
 
 
 def test_open_turn_sign_prefers_goal_side_when_both_sides_feasible():
@@ -1976,9 +1954,8 @@ def test_open_turn_sign_prefers_goal_side_when_both_sides_feasible():
     assert esdf.open_turn_sign(0.30, 0.08, goal_yaw_rad=-0.5) == -1.0
 
 
-def test_place_controller_unified_mppi_threads_offset_doorway_and_pivots_on_large_yaw_block():
-    """Unified place_controller threads an offset doorway via ESDF MPPI without
-    separate doorway heuristics, and pivots toward open space on >85 deg front blocks."""
+def test_place_controller_pivots_toward_open_side_on_front_block():
+    """Unified place_controller pivots toward open space on front blocks without deadlocking."""
     import math
     from types import SimpleNamespace
     from plugins.navi import place_controller as pc, policy as P
@@ -1987,25 +1964,25 @@ def test_place_controller_unified_mppi_threads_offset_doorway_and_pivots_on_larg
     cfg = P.Config(vx_max=0.40, wz_max=0.80, floor_vx=0.05, floor_wz=0.12,
                    half_width_m=0.28, clearance_margin_m=0.08)
     route = SimpleNamespace(
-        local_esdf=LocalEsdf(), mppi_hold_s=0.4, escape_turn_sign=0,
+        local_esdf=LocalEsdf(), escape_turn_sign=0,
         turn_sign=0, blocked_zones=[], route_block_s=0.0,
         route_block_anchor=None, blocked_replans=0, replanning=False, recovery="",
     )
-    # Offset doorway at x=0.90 m (gap y in [-0.20, +0.90], center +0.35 m; straight y=0 hits right jamb).
+    # Front-right obstacle; left side is open.
     pts = np.vstack([
-        np.column_stack([np.full(20, 0.90), np.linspace(0.90, 1.50, 20)]),
-        np.column_stack([np.full(20, 0.90), np.linspace(-1.50, -0.20, 20)]),
+        np.column_stack([np.full(20, 0.45), np.linspace(-1.50, 0.15, 20)]),
     ])
     state = P.State(target="外面", mode="place")
-    dec = P.Decision([0.30, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "前进",
+    state.reactive.front_blocked = True
+    dec = P.Decision([0.0] * 6, P.AVOIDING, "前向受阻",
                      distance_m=2.0, bearing=0.0, place_body_points=pts)
     out = pc.refine_place_decision(
-        dec, route=route, config=cfg, state=state, depth={}, odom={"vx": 0.2, "vy": 0.0, "wz": 0.0},
-        published_twist=(0.2, 0.0, 0.0), live_near_pts=pts, distance=2.0, yaw_err=0.0,
+        dec, route=route, config=cfg, state=state, depth={}, odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+        published_twist=(0.0, 0.0, 0.0), live_near_pts=pts, distance=2.0, yaw_err=0.0,
         on_final_leg=False, at_goal=False, onward=(2.0, 0.0), now=1.0, dt=0.1,
         depth_mount_required=False, clear_live=lambda t: True, clear_static=lambda t, o: True,
     )
-    assert out.values[0] > 0.0 and out.values[5] > 0.0  # steers gently left toward doorway center
+    assert out.values[5] > 0.0  # pivots left toward open side
 
     # Large-angle (>85 deg) front block pivots toward open side instead of deadlocking.
     route.local_esdf = LocalEsdf()

@@ -1,10 +1,10 @@
-"""Zero-dependency 3 m x 3 m rolling local ESDF costmap + vectorized arc planner.
+"""Zero-dependency 3 m x 3 m rolling local ESDF costmap.
 
 Maintains a body-centered 60x60 (5 cm) rolling obstacle grid propagated by
 odometry and decayed over time (2.5 s) so narrow-FOV RGB-D robots retain
 recently-seen side/doorframe obstacles even without 2D LiDAR, while dynamic
-people clear automatically.  Evaluates curvature-regulated forward arcs over a
-1.2 s horizon in < 1 ms (pure NumPy + optional cv2.distanceTransform).
+people clear automatically.  Used to choose the clearer rotation side when
+CBF-DWA cannot find a forward trajectory (pure NumPy + optional cv2 EDT).
 """
 from __future__ import annotations
 
@@ -57,14 +57,11 @@ class LocalEsdf:
         self._stamps = np.full((_GRID_N, _GRID_N), -1e9, dtype=np.float64)
         self._esdf = np.full((_GRID_N, _GRID_N), _MAX_DIST_M, dtype=np.float32)
         self._last_t = 0.0
-        self._mppi_u = None  # (H, 2) warm-started [vx, wz] control sequence
-        self._mppi_rng = np.random.default_rng(42)
 
     def reset(self):
         self._stamps.fill(-1e9)
         self._esdf.fill(_MAX_DIST_M)
         self._last_t = 0.0
-        self._mppi_u = None
 
     def update(self, body_points: np.ndarray | None, *,
                odom_delta: tuple[float, float, float] = (0.0, 0.0, 0.0),
@@ -113,44 +110,12 @@ class LocalEsdf:
         self._esdf = _esdf_meters(self._stamps >= cutoff)
         return self._esdf
 
-    def _footprint_esdf(self, xs: np.ndarray, ys: np.ndarray, theta: np.ndarray, offset: float) -> np.ndarray:
-        """Sample minimum ESDF clearance across center, nose (+offset), and tail (-offset) discs."""
-        def _sample(px: np.ndarray, py: np.ndarray) -> np.ndarray:
-            gx = np.floor(px / _RES_M + _HALF).astype(np.int32)
-            gy = np.floor(py / _RES_M + _HALF).astype(np.int32)
-            in_g = (gx >= 0) & (gx < _GRID_N) & (gy >= 0) & (gy < _GRID_N)
-            return np.where(in_g, self._esdf[np.clip(gy, 0, _GRID_N - 1), np.clip(gx, 0, _GRID_N - 1)], _MAX_DIST_M)
-
-        clr = _sample(xs, ys)
-        if offset > 0.02:
-            dx = offset * np.cos(theta)
-            dy = offset * np.sin(theta)
-            clr = np.minimum(clr, _sample(xs + dx, ys + dy))
-            clr = np.minimum(clr, _sample(xs - dx, ys - dy))
-        return clr
-
     def _sample_points(self, pts: list[tuple[float, float]]) -> np.ndarray:
         arr = np.asarray(pts, dtype=np.float64)
         gx = np.floor(arr[:, 0] / _RES_M + _HALF).astype(np.int32)
         gy = np.floor(arr[:, 1] / _RES_M + _HALF).astype(np.int32)
         in_g = (gx >= 0) & (gx < _GRID_N) & (gy >= 0) & (gy < _GRID_N)
         return np.where(in_g, self._esdf[np.clip(gy, 0, _GRID_N - 1), np.clip(gx, 0, _GRID_N - 1)], _MAX_DIST_M)
-
-    def corridor_obstacle_near(
-        self,
-        half_width_m: float,
-        lookahead_m: float = 1.05,
-        margin_m: float = 0.08,
-    ) -> bool:
-        """Return True only if an obstacle encroaches on the robot's forward centerline lane."""
-        xs = np.linspace(0.30, lookahead_m, 9)
-        ys = np.array([-0.08, 0.0, 0.08], dtype=np.float64)
-        xx, yy = np.meshgrid(xs, ys)
-        gx = np.floor(xx / _RES_M + _HALF).astype(np.int32)
-        gy = np.floor(yy / _RES_M + _HALF).astype(np.int32)
-        in_g = (gx >= 0) & (gx < _GRID_N) & (gy >= 0) & (gy < _GRID_N)
-        vals = np.where(in_g, self._esdf[np.clip(gy, 0, _GRID_N - 1), np.clip(gx, 0, _GRID_N - 1)], _MAX_DIST_M)
-        return bool(float(vals.min()) < float(half_width_m) + float(margin_m))
 
     def open_turn_sign(self, radius_m: float, safety_margin_m: float = 0.08, *,
                        prev_sign: int = 0, goal_yaw_rad: float | None = None) -> float | None:
@@ -178,146 +143,3 @@ class LocalEsdf:
             if goal_yaw_rad < 0.0 and right_clr >= min_req and left_clr - right_clr < 0.25:
                 return -1.0
         return 1.0 if left_clr >= right_clr else -1.0
-
-    def mppi_step(
-        self,
-        goal_dist_m: float,
-        goal_yaw_rad: float,
-        *,
-        vx_max: float,
-        wz_max: float,
-        floor_vx: float = 0.0,
-        floor_wz_moving: float = 0.0,
-        radius_m: float = 0.30,
-        half_length_m: float | None = None,
-        safety_margin_m: float = 0.08,
-        prev_vx: float = 0.0,
-        prev_wz: float = 0.0,
-        dt: float = 0.12,
-        horizon_steps: int = 10,
-        n_samples: int = 96,
-        temperature: float = 0.45,
-    ) -> tuple[float, float] | None:
-        """Vectorized Model Predictive Path Integral (MPPI) local controller over the rolling ESDF.
-
-        Maintains a warm-started `(H, 2)` control sequence `[vx, wz]` across ticks for
-        temporal continuity under narrow-FOV RGB-D perception, blends feasible rollouts
-        with softmax weights, and guards against bimodal obstacle averaging.
-        Returns smooth `(vx, wz)` if any collision-free trajectory exists, else `None`.
-        """
-        if vx_max <= 0.0 or goal_dist_m <= 0.05 or abs(goal_yaw_rad) > math.radians(88):
-            self._mppi_u = None
-            return None
-
-        H = int(horizon_steps)
-        K = int(n_samples)
-        min_vx = max(0.05, float(floor_vx))
-        if min_vx > vx_max:
-            min_vx = vx_max
-        min_req = float(radius_m + safety_margin_m)
-        disc_offset = max(0.0, float(half_length_m) - float(radius_m)) if half_length_m is not None else 0.0
-        soft_margin = min_req + 0.14
-        # Scale rollout step so the horizon spans at least ~1.1 m at nominal speed
-        # (prevents slow straight rollouts from stopping short of a 0.7-1.0 m obstacle).
-        eff_dt = max(float(dt), min(0.22, 1.15 / (max(vx_max, 0.20) * H)))
-
-        # 1. Warm-start nominal control sequence shifted forward by one control tick.
-        if self._mppi_u is None or self._mppi_u.shape != (H, 2):
-            v_init = min(vx_max, max(min_vx, 0.85 * goal_dist_m))
-            w_init = float(np.clip(goal_yaw_rad * 0.9, -wz_max, wz_max))
-            u_nom = np.empty((H, 2), dtype=np.float64)
-            u_nom[:, 0] = v_init
-            u_nom[:, 1] = w_init
-        else:
-            u_nom = np.empty((H, 2), dtype=np.float64)
-            u_nom[:-1] = self._mppi_u[1:]
-            u_nom[-1] = self._mppi_u[-1]
-
-        # 2. Sample deterministic perturbations around nominal + structured
-        #    left/right/straight escape seeds so identical observations yield
-        #    identical smooth commands without tick-to-tick Monte-Carlo jitter.
-        n_seeds = 24
-        n_rand = max(16, K - n_seeds)
-        noise = np.random.default_rng(42).normal(0.0, 1.0, size=(n_rand, H, 2))
-        # Temporally smooth noise along horizon (1-pole IIR) for physically smooth curves.
-        for t in range(1, H):
-            noise[:, t, :] = 0.65 * noise[:, t - 1, :] + 0.76 * noise[:, t, :]
-        U_rand = u_nom[None, :, :] + noise * np.array([0.22 * vx_max, 0.32 * max(wz_max, 0.2)])[None, None, :]
-
-        seed_wzs = np.linspace(-wz_max, wz_max, n_seeds, dtype=np.float64)
-        U_seed = np.empty((n_seeds, H, 2), dtype=np.float64)
-        for i, sw in enumerate(seed_wzs):
-            sv = vx_max / (1.0 + 1.3 * abs(float(sw)))
-            sv = min(sv, max(min_vx, 0.9 * goal_dist_m))
-            U_seed[i, :, 0] = max(min_vx, sv)
-            # First half turns to clear obstacle, second half gently straightens toward goal.
-            U_seed[i, : H // 2, 1] = sw
-            U_seed[i, H // 2 :, 1] = 0.35 * sw
-
-        U = np.concatenate((U_rand, U_seed), axis=0)
-        U[:, :, 0] = np.clip(U[:, :, 0], min_vx, vx_max)
-        U[:, :, 1] = np.clip(U[:, :, 1], -wz_max, wz_max)
-
-        # 3. Vectorized kinematic rollout in body frame (forward=+x, left=+y).
-        vxs = U[:, :, 0]
-        wzs = U[:, :, 1]
-        theta = np.cumsum(wzs * eff_dt, axis=1)
-        xs = np.cumsum(vxs * np.cos(theta) * eff_dt, axis=1)
-        ys = np.cumsum(vxs * np.sin(theta) * eff_dt, axis=1)
-
-        # 4. Vectorized ESDF clearance lookup across center + nose/tail footprint discs.
-        esdf_vals = self._footprint_esdf(xs, ys, theta, disc_offset)
-        min_clear = np.min(esdf_vals, axis=1)
-        feasible = min_clear >= min_req
-        if not feasible.any():
-            self._mppi_u = None
-            return None
-
-        # 5. Unified continuous cost (goal progress + heading + soft ESDF field + smoothness).
-        goal_x = min(goal_dist_m, 2.2) * math.cos(goal_yaw_rad)
-        goal_y = min(goal_dist_m, 2.2) * math.sin(goal_yaw_rad)
-        dist_now = math.hypot(goal_x, goal_y)
-        dist_end = np.hypot(goal_x - xs[:, -1], goal_y - ys[:, -1])
-        progress = dist_now - dist_end
-        heading_err = np.abs(np.arctan2(np.sin(goal_yaw_rad - theta[:, -1]), np.cos(goal_yaw_rad - theta[:, -1])))
-
-        best_clear = float(np.max(min_clear[feasible]))
-        eff_soft_margin = min(soft_margin, max(min_req + 0.06, best_clear))
-        penetration = np.maximum(0.0, eff_soft_margin - esdf_vals)
-        obs_cost = 2.5 * np.mean(penetration * penetration, axis=1) + 1.0 * np.maximum(0.0, eff_soft_margin - min_clear)
-        du_v = np.abs(vxs[:, 0] - prev_vx)
-        du_w = np.abs(wzs[:, 0] - prev_wz)
-        jitter = np.mean(np.abs(np.diff(wzs, axis=1)), axis=1)
-        smooth_cost = 0.35 * du_v + 0.18 * du_w + 0.25 * jitter
-        speed_cost = -0.55 * np.mean(vxs / max(vx_max, 1e-3), axis=1)
-
-        costs = -3.0 * progress + 0.85 * heading_err + obs_cost + smooth_cost + speed_cost
-        costs = np.where(feasible, costs, np.inf)
-
-        # 6. Softmax MPPI weighted average + bimodal collision guard.
-        best_idx = int(np.argmin(costs))
-        c_min = float(costs[best_idx])
-        if not math.isfinite(c_min):
-            self._mppi_u = None
-            return None
-        weights = np.where(feasible, np.exp(-np.clip((costs - c_min) / max(temperature, 1e-3), 0.0, 50.0)), 0.0)
-        w_sum = float(np.sum(weights))
-        if w_sum <= 1e-12:
-            u_opt = U[best_idx].copy()
-        else:
-            u_opt = np.tensordot(weights / w_sum, U, axes=(0, 0))
-            # Bimodal safety check: if blending left + right trajectories passes through
-            # a front obstacle, fall back to the single best feasible trajectory.
-            th_b = np.cumsum(u_opt[:, 1] * eff_dt)
-            xb = np.cumsum(u_opt[:, 0] * np.cos(th_b) * eff_dt)
-            yb = np.cumsum(u_opt[:, 0] * np.sin(th_b) * eff_dt)
-            clr_b = self._footprint_esdf(xb, yb, th_b, disc_offset)
-            if float(np.min(clr_b)) < min_req:
-                u_opt = U[best_idx].copy()
-
-        self._mppi_u = u_opt
-        out_vx = float(np.clip(u_opt[0, 0], min_vx, vx_max))
-        out_wz = float(np.clip(u_opt[0, 1], -wz_max, wz_max))
-        if 0.0 < abs(out_wz) < floor_wz_moving:
-            out_wz = math.copysign(floor_wz_moving, out_wz) if abs(out_wz) >= 0.5 * floor_wz_moving else 0.0
-        return out_vx, out_wz

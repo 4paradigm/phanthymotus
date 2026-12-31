@@ -10,21 +10,12 @@ from plugins.navi import policy as policy_mod
 from plugins.navi.local_esdf import LocalEsdf
 
 
-def test_local_esdf_propagates_side_obstacles_decays_dynamic_and_curves_smoothly():
+def test_local_esdf_propagates_side_obstacles_and_decays_dynamic():
     esdf = LocalEsdf(decay_s=2.5)
-    # Place a real obstacle ahead-right (x=0.75 m, y=-0.35..0.0 m) so curving LEFT (+wz) is strictly clearer.
+    # Place a real obstacle ahead-right (x=0.75 m, y=-0.35..0.0 m).
     obs = np.array([[0.75, y] for y in np.linspace(-0.35, 0.0, 8)], dtype=np.float64)
     grid = esdf.update(obs, odom_delta=(0.0, 0.0, 0.0), now_s=10.0)
     assert float(grid.min()) == pytest.approx(0.0, abs=1e-4)
-
-    arc = esdf.mppi_step(
-        goal_dist_m=2.5, goal_yaw_rad=0.0,
-        vx_max=0.40, wz_max=0.60, radius_m=0.25, safety_margin_m=0.08,
-    )
-    assert arc is not None
-    vx, wz = arc
-    # Must curve smoothly LEFT (+wz) around the right-of-center obstacle while keeping forward progress.
-    assert vx > 0.10 and wz > 0.05
 
     # Propagate forward by 0.5 m with no new observations: obstacle shifts back to x=0.5 m (still remembered!).
     grid2 = esdf.update(None, odom_delta=(0.5, 0.0, 0.0), now_s=11.0)
@@ -70,69 +61,28 @@ def test_active_head_pan_scan_sweeps_level_during_relocalization_and_reverses():
     assert h2.values is not None and h2.values[5] < -0.1
 
 
-def test_mppi_curves_smoothly_around_front_obstacle_and_returns_none_on_dead_end():
-    esdf = LocalEsdf(decay_s=2.5)
-    # Centered obstacle 0.75 m ahead with open space on both sides.
-    ys = np.linspace(-0.18, 0.18, 8)
-    pts = np.column_stack((np.full_like(ys, 0.75), ys))
-    esdf.update(pts, now_s=1.0)
-    cmd1 = esdf.mppi_step(
-        goal_dist_m=2.0, goal_yaw_rad=0.0,
-        vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
-        prev_vx=0.25, prev_wz=0.0,
+def test_dwa_omnidirectional_strafes_around_offset_obstacle_and_caps_corner_speed():
+    from plugins.navi import dwa as dwa_mod
+    from plugins.navi.place_controller import _corner_speed_cap
+
+    # Obstacle blocking straight-right (f=0.80 m, r in [-0.05, 0.45]): omnidirectional
+    # DWA (vy_max=0.30) can strafe left (+vy) while advancing cleanly.
+    obs = np.array([[0.80, r] for r in np.linspace(-0.05, 0.45, 10)], dtype=np.float32)
+    res = dwa_mod.solve(
+        obs, goal_yaw=0.0, goal_dist=2.5,
+        v_max=0.40, w_max=0.80, vy_max=0.30,
+        half_width=0.28, rear=0.56, margin=0.04,
     )
-    assert cmd1 is not None
-    vx1, wz1 = cmd1
-    assert vx1 > 0.08
-    assert abs(wz1) > 0.15  # actively curves around centered obstacle
+    assert res is not None
+    assert res.vx > 0.05
+    assert res.vy > 0.0 or res.wz > 0.05
 
-    # Consecutive warm-started tick preserves consistent steering direction (no oscillation).
-    cmd2 = esdf.mppi_step(
-        goal_dist_m=1.9, goal_yaw_rad=0.0,
-        vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
-        prev_vx=vx1, prev_wz=wz1,
-    )
-    assert cmd2 is not None
-    assert (cmd2[1] > 0) == (wz1 > 0)
-
-    # Full dead-end wall across [-1.5, 1.5] at x=0.40 m -> returns None cleanly.
-    esdf_wall = LocalEsdf(decay_s=2.5)
-    wall_y = np.linspace(-1.4, 1.4, 60)
-    esdf_wall.update(np.column_stack((np.full_like(wall_y, 0.40), wall_y)), now_s=1.0)
-    assert esdf_wall.mppi_step(
-        goal_dist_m=2.0, goal_yaw_rad=0.0,
-        vx_max=0.40, wz_max=0.60, radius_m=0.28, safety_margin_m=0.08,
-    ) is None
-
-
-def test_mppi_three_disc_footprint_rejects_nose_collision_for_elongated_chassis():
-    esdf = LocalEsdf(decay_s=2.5)
-    # Wall across [-1.4, 1.4] at x=0.62 m: center disc (radius 0.25 + margin 0.08 = 0.33)
-    # would clear at x=0.25, but an elongated chassis (half_length=0.55 -> nose +0.30 m)
-    # hits the wall on step 1 and must return None.
-    wall_y = np.linspace(-1.4, 1.4, 60)
-    esdf.update(np.column_stack((np.full_like(wall_y, 0.62), wall_y)), now_s=1.0)
-    assert esdf.mppi_step(
-        goal_dist_m=2.0, goal_yaw_rad=0.0,
-        vx_max=0.35, wz_max=0.50, radius_m=0.25, half_length_m=0.55, safety_margin_m=0.08,
-    ) is None
-
-
-def test_corridor_obstacle_near_ignores_side_walls_and_detects_lane_obstacle():
-    esdf = LocalEsdf(decay_s=2.5)
-    # Corridor side walls at y = +-1.1 m along x in [0, 1.5].
-    xs = np.linspace(0.0, 1.4, 20)
-    walls = np.vstack([
-        np.column_stack((xs, np.full_like(xs, 1.1))),
-        np.column_stack((xs, np.full_like(xs, -1.1))),
-    ])
-    esdf.update(walls, now_s=1.0)
-    assert not esdf.corridor_obstacle_near(half_width_m=0.28, lookahead_m=1.25)
-
-    # Now add a real obstacle inside the forward lane at (0.85, 0.10).
-    obs = np.vstack([walls, np.array([[0.85, 0.10]])])
-    esdf.update(obs, now_s=1.2)
-    assert esdf.corridor_obstacle_near(half_width_m=0.28, lookahead_m=1.25)
+    # Corner lookahead speed cap smoothly slows fast (0.50 m/s) approach to a 90 deg turn.
+    path = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)]
+    assert _corner_speed_cap(path, 1, 0.5, 0.0, 0.50) == pytest.approx(0.50)
+    v_mid = _corner_speed_cap(path, 1, 1.4, 0.0, 0.50)
+    v_near = _corner_speed_cap(path, 1, 1.85, 0.0, 0.50)
+    assert 0.18 <= v_near < v_mid < 0.50
 
 
 def test_open_turn_sign_picks_clearer_side_when_front_blocked():
@@ -144,31 +94,6 @@ def test_open_turn_sign_picks_clearer_side_when_front_blocked():
     ])
     esdf.update(pts, now_s=1.0)
     assert esdf.open_turn_sign(radius_m=0.28, safety_margin_m=0.08) == 1.0
-
-
-def test_mppi_narrow_doorway_centers_and_advances_smoothly():
-    esdf = LocalEsdf(decay_s=2.5)
-    # 0.95 m glass doorway centered at y=0, walls at y <= -0.475 and y >= +0.475 across x in [0.45, 0.95].
-    xs = np.linspace(0.45, 0.95, 12)
-    ys_left = np.linspace(0.48, 1.30, 14)
-    ys_right = np.linspace(-1.30, -0.48, 14)
-    xx_l, yy_l = np.meshgrid(xs, ys_left)
-    xx_r, yy_r = np.meshgrid(xs, ys_right)
-    pts = np.vstack([
-        np.column_stack((xx_l.ravel(), yy_l.ravel())),
-        np.column_stack((xx_r.ravel(), yy_r.ravel())),
-    ])
-    esdf.update(pts, now_s=1.0)
-    # Slightly shifted goal heading (+12 deg) simulating 20 cm localization offset.
-    cmd = esdf.mppi_step(
-        goal_dist_m=2.0, goal_yaw_rad=math.radians(12.0),
-        vx_max=0.35, wz_max=0.50, floor_vx=0.10,
-        radius_m=0.25, safety_margin_m=0.08,
-    )
-    assert cmd is not None
-    vx, wz = cmd
-    assert vx >= 0.10
-    assert abs(wz) < 0.35
 
 
 def test_open_turn_sign_hysteresis_holds_prev_sign_within_tolerance():

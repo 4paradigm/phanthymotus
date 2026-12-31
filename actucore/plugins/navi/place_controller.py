@@ -43,6 +43,30 @@ def crop_near_body_points(body_points):
     return body_points
 
 
+def _corner_speed_cap(path, index: int, x: float, y: float, vx_max: float) -> float:
+    """Curvature-regulated forward speed cap ahead of sharp path corners (Nav2 RPP style)."""
+    if vx_max <= 0.18 or not path or index <= 0 or index >= len(path) - 1:
+        return vx_max
+    vx_pt, vy_pt = path[index]
+    d_corner = math.hypot(vx_pt - x, vy_pt - y)
+    if d_corner >= 1.0:
+        return vx_max
+    p_prev = path[index - 1]
+    p_next = path[index + 1]
+    ax, ay = vx_pt - p_prev[0], vy_pt - p_prev[1]
+    bx, by = p_next[0] - vx_pt, p_next[1] - vy_pt
+    la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+    if la < 1e-4 or lb < 1e-4:
+        return vx_max
+    cos_a = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+    corner_rad = math.acos(cos_a)
+    if corner_rad <= math.radians(30.0):
+        return vx_max
+    alpha = max(0.0, min(1.0, (1.0 - d_corner) / 0.8))
+    v_corner = max(0.18, vx_max * math.cos(0.5 * min(math.pi * 0.85, corner_rad)))
+    return vx_max - alpha * (vx_max - v_corner)
+
+
 def _try_open_side_pivot(route, config, yaw_err, clear_live):
     """Rotate in place toward the clearer side (preferring the reference path) if live-clear."""
     if config.wz_max <= 0.0:
@@ -109,7 +133,7 @@ def refine_place_decision(
     clear_live,
     clear_static,
 ):
-    """Apply unified ESDF MPPI refinement, slew smoothing, sweep guard, and bounded escape."""
+    """Apply slew smoothing, sweep guard, and bounded escape on top of unified CBF-DWA."""
     stop = [0.0] * ACTION_DIM
     ovx = float(odom.get("vx") or 0.0) if isinstance(odom, dict) else float(published_twist[0])
     ovy = float(odom.get("vy") or 0.0) if isinstance(odom, dict) else float(published_twist[1])
@@ -123,17 +147,8 @@ def refine_place_decision(
     if not decision.publishes:
         decision.values = stop
     else:
-        margin = max(0.08, config.clearance_margin_m)
-        corridor_lookahead = max(1.05, 2.0 * config.half_width_m + config.obstacle_stop_m)
         close_goal_m = max(0.45, config.place_arrival_tolerance_m + 0.25)
         has_pts = decision.place_body_points is not None and len(decision.place_body_points) > 0
-        if (live_near_pts is not None and len(live_near_pts) > 0
-                and route.local_esdf.corridor_obstacle_near(
-                    config.half_width_m, lookahead_m=corridor_lookahead, margin_m=margin)):
-            route.mppi_hold_s = 0.4
-        else:
-            route.mppi_hold_s = max(0.0, route.mppi_hold_s - max(0.0, dt))
-
         front_brake_avoidable = (
             decision.status == policy_mod.AVOIDING
             and state.reactive.front_blocked
@@ -141,58 +156,7 @@ def refine_place_decision(
             and distance > close_goal_m
             and has_pts
         )
-        forward_near_obs = (
-            decision.status == policy_mod.APPROACHING
-            and decision.values[0] > 0.0 and abs(decision.values[1]) < 1e-6
-            and not state.reactive.front_blocked
-            and distance > close_goal_m and abs(yaw_err) <= math.radians(75)
-            and has_pts
-            and route.mppi_hold_s > 0.0
-        )
-
-        # Single unified local ESDF MPPI controller for obstacle-aware arcs.
-        if forward_near_obs or (front_brake_avoidable and abs(yaw_err) <= math.radians(85)):
-            mppi_vx_max = (
-                min(config.vx_max, float(decision.values[0]))
-                if forward_near_obs else config.vx_max * 0.55
-            )
-            mppi_cmd = route.local_esdf.mppi_step(
-                distance, yaw_err,
-                vx_max=mppi_vx_max,
-                wz_max=config.wz_max,
-                floor_vx=config.floor_vx,
-                floor_wz_moving=config.floor_wz_moving,
-                radius_m=config.half_width_m,
-                half_length_m=(
-                    0.5 * config.reactive_rear_m
-                    if config.reactive_rear_m is not None
-                    else 1.5 * config.half_width_m
-                ),
-                safety_margin_m=margin,
-                prev_vx=float(published_twist[0]),
-                prev_wz=float(published_twist[2]),
-            )
-            applied_mppi = None
-            if mppi_cmd is not None:
-                if clear_live((mppi_cmd[0], 0.0, mppi_cmd[1])):
-                    applied_mppi = mppi_cmd
-                else:
-                    slow_vx = max(config.floor_vx, mppi_cmd[0] * 0.6)
-                    if slow_vx > 0.0 and clear_live((slow_vx, 0.0, mppi_cmd[1])):
-                        applied_mppi = (slow_vx, mppi_cmd[1])
-            if applied_mppi is not None:
-                if front_brake_avoidable:
-                    decision.values = [0.0] * ACTION_DIM
-                    decision.status = policy_mod.APPROACHING
-                    decision.reason = "局部 MPPI 平滑绕障"
-                decision.values[0], decision.values[5] = applied_mppi[0], applied_mppi[1]
-            elif front_brake_avoidable and not decision.static_reverse_candidate:
-                esc = _try_open_side_pivot(route, config, yaw_err, clear_live)
-                if esc is not None:
-                    decision.values = esc
-                    decision.status = policy_mod.AVOIDING
-                    decision.reason = "前向受阻：朝实时开阔侧转向脱困"
-        elif front_brake_avoidable and not decision.static_reverse_candidate:
+        if front_brake_avoidable and not decision.static_reverse_candidate:
             esc = _try_open_side_pivot(route, config, yaw_err, clear_live)
             if esc is not None:
                 decision.values = esc
@@ -508,7 +472,6 @@ class PlaceRoute:
     goal_position_locked: bool = False
     final_approach_min_m: float | None = None
     escape_turn_sign: int = 0
-    mppi_hold_s: float = 0.0
     blocked_zones: list = field(default_factory=list)
     route_block_s: float = 0.0
     route_block_anchor: tuple[float, float] | None = None
@@ -803,7 +766,6 @@ class PlaceNavigationMixin:
                 route.goal_position_locked = False
                 route.final_approach_min_m = None
                 route.escape_turn_sign = 0
-                route.mppi_hold_s = 0.0
                 route.route_block_s = 0.0
                 route.route_block_anchor = None
                 if not zones or not route.grid.path_enters_blocked_zones(path, zones):
@@ -984,10 +946,16 @@ class PlaceNavigationMixin:
         # Always run decide_command first so live depth/mount pairing, BLIND veto
         # and live obstacle points (`place_body_points`) govern every branch,
         # including goal_yaw alignment and final-step creep.
-        waypoint = policy_mod.MapWaypoint(distance, yaw_err, at_goal and not need_goal_align, skip_dwa=route.mppi_hold_s > 0.0)
+        waypoint = policy_mod.MapWaypoint(distance, yaw_err, at_goal and not need_goal_align)
         decision = policy_mod.decide_command(detections=None, depth=depth, odom=odom, config=self._config,
                                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
                                              waypoint=waypoint)
+        if not at_goal and decision.publishes and decision.values[0] > 0.18:
+            corner_cap = _corner_speed_cap(route.path, route.index, x, y, self._config.vx_max)
+            if decision.values[0] > corner_cap:
+                scale = corner_cap / decision.values[0]
+                decision.values[0] = corner_cap
+                decision.values[1] *= scale
         pose = (x, y, yaw)
         hold = self._config.reactive_hold_s
         origins = self._step_origins(now)
