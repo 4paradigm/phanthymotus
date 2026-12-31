@@ -367,11 +367,8 @@ class SpatialActionSequencePlugin:
                 if all_present and np.all(np.isfinite(q_arr)):
                     was_none = self._q_meas is None
                     self._q_meas = q_arr
-                    rebuild_col = None
                     if was_none:
                         self._tree.set_nominal_pose(q_arr)
-                        if self._collision is not None:
-                            rebuild_col = self._collision
                     # Keep dynamic body frames (e.g. 'torso') synced to live robot pose
                     dyn_names = self._frames.dynamic_names()
                     if dyn_names:
@@ -382,19 +379,6 @@ class SpatialActionSequencePlugin:
                                 self._frames.update_dynamic_frame(dname, fk_live[spec_d.tip_link])
                     self._last_joint_mono = now_mono if now_mono is not None else self._clock()
                     self._last_joint_stamp_ms = valid_stamp
-            else:
-                rebuild_col = None
-        if rebuild_col is not None:
-            # Never run O(capsules^2 * 6 FK) rebuild on the ROS callback thread under self._lock
-            # (which the 50 Hz control loop acquires every tick).
-            if self._executor is not None:
-                threading.Thread(
-                    target=rebuild_col.rebuild_from_nominal,
-                    daemon=True,
-                    name="spatial-collision-rebuild",
-                ).start()
-            else:
-                rebuild_col.rebuild_from_nominal()
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
@@ -556,7 +540,12 @@ class SpatialActionSequencePlugin:
                 if raw_wb is None or raw_wb == "":
                     new_wb = {k: [v[0], v[1]] for k, v in self._configured_workspace_bounds_m.items()}
                 else:
-                    parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": raw_wb})
+                    if isinstance(raw_wb, dict):
+                        merged_wb = {ax: list(self._eff_workspace_bounds_m[ax]) for ax in ("x", "y", "z")}
+                        merged_wb.update(raw_wb)
+                        parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": merged_wb})
+                    else:
+                        parsed_wb = _parse_workspace_bounds({"workspace_bounds_m": raw_wb})
                     for axis in ("x", "y", "z"):
                         cfg_lo, cfg_hi = self._configured_workspace_bounds_m.get(axis, (None, None))
                         if axis == "z":

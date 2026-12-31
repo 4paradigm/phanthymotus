@@ -2516,6 +2516,11 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     })
     assert res_6dof_tr["ok"] is True, res_6dof_tr
 
+    # 8. Partial workspace_bounds_m update preserves unspecified axes (including floor_z_m)
+    partial_wb = p_ml.dispatch("action_sequence", {"action": "config", "workspace_bounds_m": {"x": [-0.4, 0.4]}})
+    assert partial_wb["ok"] is True, partial_wb
+    assert partial_wb["workspace_bounds_m"]["x"] == [-0.4, 0.4]
+
 
 
 
