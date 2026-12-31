@@ -53,8 +53,6 @@ def _malformed_payable_spec(reason: str) -> dict[str, Any]:
         'menu_sku_field': 'sku_id',
         'cancel_item_action': None,
         'currency': 'CNY',
-        'cancellable_after_fulfill_start': False,
-        'supports_partial_fulfill': False,
         'require_grant': True,
         'hosted_payment': None,
     }
@@ -107,13 +105,19 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
         'menu_sku_field': str(spec.get('menu_sku_field') or 'sku_id'),
         'cancel_item_action': spec.get('cancel_item_action'),
         'currency': str(spec.get('currency') or 'CNY'),
-        # Reserved motus.payable/1 driver capability metadata preserved on the normalized spec
-        # (documented in phanthymotus-driver/README_dev.md § "Payable Devices (motus.payable/1)").
-        'cancellable_after_fulfill_start': bool(spec.get('cancellable_after_fulfill_start', False)),
-        'supports_partial_fulfill': bool(spec.get('supports_partial_fulfill', False)),
         'require_grant': bool(spec.get('require_grant', True)),
         'hosted_payment': hosted_payment,
     }
+
+
+def bump_throttled_count(counter: dict[Any, int], key: Any, *, max_entries: int = 256) -> int:
+    """Increment a bounded LRU-evicting throttle counter so active keys never reset on cap."""
+    prev = counter.pop(key, 0)
+    cnt = prev + 1
+    while len(counter) >= max_entries:
+        counter.pop(next(iter(counter)))
+    counter[key] = cnt
+    return cnt
 
 
 def hidden_payable_framework_actions(payable_spec: dict[str, Any] | None) -> set[str]:

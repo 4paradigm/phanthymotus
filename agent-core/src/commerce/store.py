@@ -913,6 +913,15 @@ class CommerceStore:
             row = conn.execute('SELECT * FROM orders WHERE id = ?', (att['order_id'],)).fetchone()
             return self._hydrate_order(conn, row)
 
+    def attempt_belongs_to_order(self, order_id: str, out_trade_no: str) -> bool:
+        """Verify that `out_trade_no` is an actual payment attempt recorded under `order_id`."""
+        with self._lock:
+            row = self._connect().execute(
+                'SELECT 1 FROM payment_attempts WHERE order_id = ? AND out_trade_no = ? LIMIT 1',
+                (order_id, out_trade_no),
+            ).fetchone()
+            return row is not None
+
     def get_order_by_external_id(self, provider_id: str, external_order_id: str) -> dict[str, Any] | None:
         with self._lock:
             conn = self._connect()

@@ -278,6 +278,15 @@ class RefundEngine:
 
         # Layer 3 + DB ledger reservation BEFORE transitioning order status so a failed
         # reservation (over-refund / duplicate item) never strands the order in REFUNDING.
+        if out_trade_no_override:
+            belongs = await asyncio.to_thread(
+                self._store.attempt_belongs_to_order, order['id'], out_trade_no_override,
+            )
+            if not belongs:
+                raise RefundError(
+                    f'out_trade_no {out_trade_no_override!r} does not belong to order {order["id"]}',
+                    code='invalid_attempt_for_order',
+                )
         paid_attempt = next(
             (a for a in (order.get('attempts') or []) if a.get('status') == 'PAID'),
             None,

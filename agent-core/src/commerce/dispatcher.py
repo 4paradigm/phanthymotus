@@ -91,6 +91,9 @@ class FulfillmentDispatcher:
             self._busy_retry_not_before.pop(order_id, None)
             return {'ok': False, 'skipped': f'status={order["status"]}'}
 
+        # Lock-ordering invariant: always acquire per-device lock BEFORE store.order_lock(order_id).
+        # Callers holding order_lock (e.g. on_acp_complete -> kick_next_queued) MUST NEVER await
+        # dispatch_order inline; they enqueue via schedule_dispatch() (detached asyncio.Task).
         async with self._lock_for(order['mcp_id'], order['tool_name']), self._store.order_lock(order_id):
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None or order['status'] != 'PAID_QUEUED':
@@ -418,7 +421,12 @@ class FulfillmentDispatcher:
                 print(f'[commerce/dispatcher] external OMS report_fulfillment failed for {ext_id}: {exc}')
 
     async def kick_next_queued(self, mcp_id: str, tool_name: str) -> None:
-        """Dispatch the true oldest PAID_QUEUED order for this device (FIFO by created_at ASC)."""
+        """Dispatch the true oldest PAID_QUEUED order for this device (FIFO by created_at ASC).
+
+        Intentionally schedules via detached `schedule_dispatch()` task (never awaits `dispatch_order`
+        inline) so callers holding `order_lock` cannot form an ABBA cycle with `dispatch_order`'s
+        `device_lock -> order_lock` acquisition order.
+        """
         oldest = await asyncio.to_thread(
             self._store.get_oldest_order_by_status,
             'PAID_QUEUED',

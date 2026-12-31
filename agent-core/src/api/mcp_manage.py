@@ -777,12 +777,15 @@ async def _do_ping(mcp_id: str) -> dict:
         'input_schemas': input_schemas,
     })
 
-    # Register system hooks from x-hooks declarations
+    # Register/sync system hooks from x-hooks declarations (refreshes rotated params
+    # in place and prunes hooks removed by an updated driver schema).
     import hooks
-    for tool in caps['tools']:
-        x_hooks = (tool.get('inputSchema') or {}).get('x-hooks')
-        if x_hooks and isinstance(x_hooks, dict):
-            hooks.register(mcp_id, tool.get('name', ''), x_hooks)
+    device_tool_hooks = [
+        (tool.get('name', ''), (tool.get('inputSchema') or {}).get('x-hooks'))
+        for tool in caps['tools']
+        if isinstance(tool, dict)
+    ]
+    hooks.sync_device(mcp_id, device_tool_hooks)
 
     # Notify inspection module about all topics from this device
     asyncio.create_task(_notify_inspector(mcp_id, topic_out, topic_in))
@@ -1093,9 +1096,19 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             'message': 'payment_cashier order actions cannot be invoked directly over /api/mcp/agentcore/call',
             'data': None,
         }
-    # For LLM order actions, Core-bound cashier card context takes strict precedence over
-    # model-controllable arguments['instance_id'] so the LLM cannot spoof a sibling cashier card.
-    if not is_lifecycle_action and bound_cashier_id:
+    # Fail-Closed: for ALL non-lifecycle order actions, Core-bound `current_cashier_card_id_var`
+    # MUST be present (set by `event/llm.py` from canvas wiring); never fall back to model-supplied
+    # arguments['instance_id'], otherwise an unbound caller could spoof a sibling cashier card.
+    if not is_lifecycle_action:
+        if not bound_cashier_id:
+            return {
+                'code': 403,
+                'message': 'payment_cashier order actions require Core-bound cashier card context',
+                'data': {
+                    'error': 'payment_cashier order actions require Core-bound cashier card context',
+                    'code': 'missing_cashier_binding',
+                },
+            }
         instance_id = bound_cashier_id
     else:
         instance_id = str(req.arguments.get('instance_id') or '').strip()
@@ -1226,8 +1239,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             return {'code': 200, 'data': {'result': res}}
 
         def _check_order_belongs_to_bound_cashier(existing_ord):
-            effective_cid = bound_cashier_id or instance_id
-            if effective_cid and existing_ord and existing_ord.get('cashier_card_id') != effective_cid:
+            if existing_ord and existing_ord.get('cashier_card_id') != bound_cashier_id:
                 return '不允许跨收银台卡片操作其他收银台的订单。'
             return None
 

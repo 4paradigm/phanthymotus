@@ -995,6 +995,9 @@ class ToolCallError(str):
     """
 
 
+_gate_block_counts: dict[tuple[str, str], int] = {}
+
+
 async def call_tool(full_name: str, args: dict) -> str:
     """
     调用 MCP 工具。full_name 格式: 'mcp__<mcp_id>__<tool_name>'
@@ -1090,7 +1093,7 @@ async def call_tool(full_name: str, args: dict) -> str:
     # ── Core Payment Gate: 禁止模型绕过收银台直调 x-payable 收费动作（含 peer 远端工具）──
     # Must execute BEFORE transport dispatch (including peer/mcp_bridge) so spoofed
     # `_payment_grant` args can never pass through to local OR remote payable drivers.
-    from commerce.gate import enforce_tool_call_payment_gate
+    from commerce.gate import bump_throttled_count, enforce_tool_call_payment_gate
     args, _blocked, _block_msg = await enforce_tool_call_payment_gate(
         mcp_id,
         tool_name,
@@ -1100,14 +1103,7 @@ async def call_tool(full_name: str, args: dict) -> str:
     )
     if _blocked:
         _blk_key = (full_name, str(args.get('action') or ''))
-        _blk_counts = getattr(call_tool, '_gate_block_counts', None)
-        if _blk_counts is None:
-            _blk_counts = {}
-            call_tool._gate_block_counts = _blk_counts  # type: ignore[attr-defined]
-        cnt = _blk_counts.get(_blk_key, 0) + 1
-        _blk_counts[_blk_key] = cnt
-        if len(_blk_counts) > 256:
-            _blk_counts.clear()
+        cnt = bump_throttled_count(_gate_block_counts, _blk_key)
         if cnt == 1 or cnt == 10 or cnt % 50 == 0:
             print(f'[commerce/gate] blocked direct call {full_name}(action={args.get("action")}) [count={cnt}]')
         return ToolCallError(_block_msg)

@@ -1163,7 +1163,9 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
                 params={'goods_name': '冰美式', 'count': 1},
             )
+            from commerce.gate import current_cashier_card_id_var
             tok = current_turn_id_var.set('')
+            tok_c = current_cashier_card_id_var.set('cashier_1')
             try:
                 req = mcp_manage.MCPCallRequest(
                     tool='payment_cashier',
@@ -1179,6 +1181,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     fsm_mod.order_engine = orig_engine
                 self.assertEqual(out['data'].get('code'), 'missing_turn_id')
             finally:
+                current_cashier_card_id_var.reset(tok_c)
                 current_turn_id_var.reset(tok)
 
         asyncio.run(run_cashier())
@@ -1865,7 +1868,9 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     params={'goods_name': '冰美式', 'count': 1},
                 )
                 o4 = c4['order_id']
+                from commerce.gate import current_cashier_card_id_var
                 t1 = current_turn_id_var.set('real_turn_A')
+                c1_tok = current_cashier_card_id_var.set('cashier_1')
                 try:
                     req_res_raw = await _mc.call_tool('mcp__agentcore__payment_cashier', {
                         'action': 'order_request_cancel',
@@ -1883,9 +1888,11 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     self.assertIsInstance(same_raw, _mc.ToolCallError)
                     self.assertIn('不允许在同一对话轮次内自行确认', str(same_raw))
                 finally:
+                    current_cashier_card_id_var.reset(c1_tok)
                     current_turn_id_var.reset(t1)
 
                 t2 = current_turn_id_var.set('real_turn_B')
+                c2_tok = current_cashier_card_id_var.set('cashier_1')
                 try:
                     ok_raw = await _mc.call_tool('mcp__agentcore__payment_cashier', {
                         'action': 'order_confirm_change',
@@ -1896,6 +1903,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     self.assertTrue(ok_res.get('ok'))
                     self.assertEqual(ok_res.get('status'), 'CANCELLED')
                 finally:
+                    current_cashier_card_id_var.reset(c2_tok)
                     current_turn_id_var.reset(t2)
             finally:
                 _fsm_mod.order_engine = saved_engine
@@ -3881,6 +3889,114 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     from_http=True,
                 )
                 self.assertEqual(http_denied['code'], 403)
+
+                # 8. Unbound current_cashier_card_id_var MUST fail closed (never trust arguments['instance_id'])
+                from commerce.gate import current_cashier_card_id_var
+                tok_empty = current_cashier_card_id_var.set('')
+                try:
+                    unbound_denied = await mcp_manage._handle_payment_cashier_call(
+                        mcp_manage.MCPCallRequest(
+                            tool='payment_cashier',
+                            arguments={'action': 'order_status', 'instance_id': 'c1', 'order_id': oid},
+                        ),
+                        from_http=False,
+                    )
+                    self.assertEqual(unbound_denied['code'], 403)
+                    self.assertEqual((unbound_denied.get('data') or {}).get('code'), 'missing_cashier_binding')
+                finally:
+                    current_cashier_card_id_var.reset(tok_empty)
+
+                # 9. _fetch_qr_image_bytes SSRF defenses: empty allowlist, unlisted host, private IP, non-image, valid PNG
+                from unittest.mock import patch
+                from commerce.display import _fetch_qr_image_bytes, _parse_allowed_qr_hosts
+                self.assertEqual(
+                    _parse_allowed_qr_hosts({'config': {'allowed_qr_hosts': 'Coffee.Qarmbot.cn, cdn.example.com'}}),
+                    {'coffee.qarmbot.cn', 'cdn.example.com'},
+                )
+                self.assertIsNone(_fetch_qr_image_bytes('https://coffee.qarmbot.cn/qr.png', allowed_hosts=set()))
+                self.assertIsNone(_fetch_qr_image_bytes('https://169.254.169.254/latest', allowed_hosts={'coffee.qarmbot.cn'}))
+                self.assertIsNone(_fetch_qr_image_bytes('http://coffee.qarmbot.cn/qr.png', allowed_hosts={'coffee.qarmbot.cn'}))
+                with patch('commerce.display.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('127.0.0.1', 443))]):
+                    self.assertIsNone(_fetch_qr_image_bytes('https://coffee.qarmbot.cn/qr.png', allowed_hosts={'coffee.qarmbot.cn'}))
+                with patch('commerce.display.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('169.254.169.254', 443))]):
+                    self.assertIsNone(_fetch_qr_image_bytes('https://coffee.qarmbot.cn/qr.png', allowed_hosts={'coffee.qarmbot.cn'}))
+
+                class _FakeResp:
+                    def __init__(self, ctype: str, body: bytes):
+                        self.headers = {'Content-Type': ctype}
+                        self._body = body
+                    def read(self, n=-1):
+                        return self._body[:n] if n >= 0 else self._body
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+
+                class _FakeOpener:
+                    def __init__(self, ctype: str, body: bytes):
+                        self._resp = _FakeResp(ctype, body)
+                    def open(self, req, timeout=10):
+                        return self._resp
+
+                with patch('commerce.display.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))]):
+                    with patch('commerce.display.build_opener', return_value=_FakeOpener('text/html', b'<html>no</html>')):
+                        self.assertIsNone(_fetch_qr_image_bytes('https://coffee.qarmbot.cn/qr.png', allowed_hosts={'coffee.qarmbot.cn'}))
+                    fake_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
+                    with patch('commerce.display.build_opener', return_value=_FakeOpener('image/png', fake_png)):
+                        self.assertEqual(
+                            _fetch_qr_image_bytes('https://coffee.qarmbot.cn/qr.png', allowed_hosts={'coffee.qarmbot.cn'}),
+                            fake_png,
+                        )
+
+                # 10. refund._auto_refund_locked rejects out_trade_no_override not belonging to order
+                from commerce.refund import RefundError
+                c_rf = await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='mock_main',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+                o_rf = c_rf['order_id']
+                otn_rf = self.store.get_order(o_rf)['active_attempt']['out_trade_no']
+                MockPaymentAdapter.simulate_pay('mock_main', otn_rf)
+                await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn_rf, auto_dispatch=False)
+                with self.assertRaises(RefundError) as ctx_rf:
+                    await self.refunds.auto_refund(
+                        o_rf, reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                        reason_detail='spoofed attempt',
+                        out_trade_no='pm_other_order_999',
+                    )
+                self.assertEqual(ctx_rf.exception.code, 'invalid_attempt_for_order')
+
+                # 11. hooks.sync_device refreshes rotated params AND prunes removed actions;
+                #     bump_throttled_count evicts oldest without resetting active keys
+                import hooks as _hk
+                from commerce.gate import bump_throttled_count
+                _hk.sync_device('sync_dev', [
+                    ('screen', {
+                        'on_order_updated': {'action': 'overlay', 'params': {'_hook_token': 'v1'}},
+                        'on_old_event': {'action': 'legacy', 'params': {}},
+                    }),
+                ])
+                self.assertIn('on_old_event', _hk.list_hooks())
+                _hk.sync_device('sync_dev', [
+                    ('screen', {
+                        'on_order_updated': {'action': 'overlay', 'params': {'_hook_token': 'v2'}},
+                    }),
+                ])
+                self.assertNotIn('on_old_event', _hk.list_hooks())
+                upd = [b for b in _hk.list_hooks().get('on_order_updated', []) if b['mcp_id'] == 'sync_dev']
+                self.assertEqual(len(upd), 1)
+                self.assertEqual(upd[0]['params']['_hook_token'], 'v2')
+                _hk.unregister_device('sync_dev')
+
+                ctr: dict[str, int] = {}
+                self.assertEqual(bump_throttled_count(ctr, 'hot', max_entries=2), 1)
+                self.assertEqual(bump_throttled_count(ctr, 'cold', max_entries=2), 1)
+                self.assertEqual(bump_throttled_count(ctr, 'hot', max_entries=2), 2)
+                self.assertEqual(bump_throttled_count(ctr, 'new', max_entries=2), 1)
+                self.assertIn('hot', ctr)
+                self.assertNotIn('cold', ctr)
+                self.assertEqual(bump_throttled_count(ctr, 'hot', max_entries=2), 3)
             finally:
                 self.providers._driver_caller = orig_pm_caller
                 self.engine._driver_caller = orig_eng_caller

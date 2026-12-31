@@ -30,6 +30,7 @@ class HookBinding:
 
 _registry: dict[str, list[HookBinding]] = {}
 _fire_log: deque = deque(maxlen=30)
+_fail_closed_counts: dict[tuple[str, str, str, str], int] = {}
 
 
 def register(mcp_id: str, tool_name: str, x_hooks: dict):
@@ -59,6 +60,28 @@ def register(mcp_id: str, tool_name: str, x_hooks: dict):
         else:
             _registry[hook_id].append(binding)
             print(f'[hooks] registered: {hook_id} → {mcp_id}/{tool_name}.{action}')
+
+
+def sync_device(mcp_id: str, tool_hooks: list[tuple[str, Any]]):
+    """Synchronize all x-hooks for a device: refresh rotated params in place and prune removed actions."""
+    desired: set[tuple[str, str, str]] = set()
+    for tool_name, x_hooks in tool_hooks:
+        if not isinstance(x_hooks, dict) or not x_hooks:
+            continue
+        register(mcp_id, tool_name, x_hooks)
+        for hook_id, spec in x_hooks.items():
+            if isinstance(spec, dict):
+                desired.add((hook_id, tool_name, spec.get('action', '')))
+    for hook_id in list(_registry.keys()):
+        before = len(_registry[hook_id])
+        _registry[hook_id] = [
+            b for b in _registry[hook_id]
+            if b.mcp_id != mcp_id or (hook_id, b.tool, b.action) in desired
+        ]
+        if len(_registry[hook_id]) != before:
+            print(f'[hooks] pruned {before - len(_registry[hook_id])} stale binding(s) for {mcp_id} on {hook_id}')
+        if not _registry[hook_id]:
+            del _registry[hook_id]
 
 
 def unregister_device(mcp_id: str):
@@ -254,16 +277,10 @@ async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware:
         raise
     except Exception as exc:
         # Fail closed: never allow an unexpected error in the payment gate to let a driver
-        # x-hooks declaration bypass Core's x-payable check (throttled per binding to avoid log floods).
+        # x-hooks declaration bypass Core's x-payable check (bounded LRU throttle to avoid log floods).
+        from commerce.gate import bump_throttled_count
         _fc_key = (binding.mcp_id, binding.tool, binding.action, type(exc).__name__)
-        _fc_counts = getattr(_fire_one, '_fail_closed_counts', None)
-        if _fc_counts is None:
-            _fc_counts = {}
-            _fire_one._fail_closed_counts = _fc_counts  # type: ignore[attr-defined]
-        cnt = _fc_counts.get(_fc_key, 0) + 1
-        _fc_counts[_fc_key] = cnt
-        if len(_fc_counts) > 256:
-            _fc_counts.clear()
+        cnt = bump_throttled_count(_fail_closed_counts, _fc_key)
         if cnt == 1 or cnt == 10 or cnt % 50 == 0:
             print(f'[hooks] FAIL-CLOSED: payment gate check failed for {binding.mcp_id}/{binding.tool}: {exc} [count={cnt}]')
         raise PermissionError(f'Payment gate check failed for hook {binding.mcp_id}/{binding.tool}: {exc}') from exc

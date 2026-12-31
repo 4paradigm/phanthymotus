@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
+import socket
 import struct
 import tempfile
 import time
 import zlib
 from typing import Any, Coroutine
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 # Track already-dispatched channel QRs by out_trade_no (insertion-ordered FIFO eviction)
 # to prevent duplicate chat messages without ever clearing still-active orders.
@@ -156,6 +160,97 @@ def build_order_view(order: dict[str, Any], provider: dict[str, Any] | None = No
     return view
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Fail-closed redirect blocker so server-side QR image fetches cannot bounce to internal hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f'HTTP redirect ({code}) blocked for QR image fetch')
+
+
+def _parse_allowed_qr_hosts(provider: dict[str, Any] | None) -> set[str]:
+    """Extract normalized lowercase HTTPS hostnames allowed for Core-side QR image fetching."""
+    cfg = (provider or {}).get('config') or {}
+    raw = cfg.get('allowed_qr_hosts')
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip().lower() for x in raw]
+    elif isinstance(raw, str):
+        items = [tok.strip().lower() for tok in raw.split(',')]
+    else:
+        return set()
+    return {h for h in items if h and '/' not in h and ':' not in h and '@' not in h}
+
+
+def _is_valid_qr_image_bytes(data: bytes) -> bool:
+    if len(data) < 12:
+        return False
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return True
+    if data.startswith(b'\xff\xd8\xff'):
+        return True
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return True
+    return False
+
+
+def _fetch_qr_image_bytes(image_url: str, *, allowed_hosts: set[str] | None = None) -> bytes | None:
+    """Download a vendor-hosted PNG QR image directly (NEVER double-encode image_url into a QR).
+
+    SSRF defenses (Fail-Closed):
+    - Requires an explicit provider `allowed_qr_hosts` allowlist matching `parsed.hostname` exactly.
+    - Requires HTTPS on standard port 443 with no userinfo.
+    - Resolves DNS and verifies every returned IP is strictly public (`is_global`, rejecting
+      loopback, RFC1918 private, link-local 169.254.0.0/16, multicast, and reserved ranges).
+    - Disables HTTP redirects (`_NoRedirectHandler`).
+    - Enforces `Content-Type: image/*`, valid PNG/JPEG/WEBP magic bytes, and a 512 KB cap.
+    """
+    hosts = {h.strip().lower() for h in (allowed_hosts or set()) if h and h.strip()}
+    if not hosts:
+        return None
+    parsed = urlparse(image_url)
+    host = (parsed.hostname or '').strip().lower()
+    if (
+        parsed.scheme != 'https'
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+        or host not in hosts
+    ):
+        return None
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        if not infos:
+            return None
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if (
+                not ip.is_global
+                or ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                print(f'[commerce/display] WARNING: blocked non-public IP {ip} for hosted QR host {host}')
+                return None
+        opener = build_opener(_NoRedirectHandler())
+        req = Request(image_url, headers={'User-Agent': 'PhanthyMotus/1.0'})
+        with opener.open(req, timeout=10) as resp:
+            ctype = str(resp.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if not ctype.startswith('image/'):
+                return None
+            data = resp.read(512 * 1024 + 1)
+            if not data or len(data) > 512 * 1024 or not _is_valid_qr_image_bytes(data):
+                return None
+            return data
+    except Exception as exc:
+        print(f'[commerce/display] WARNING: failed to fetch hosted QR image ({exc}); falling back to URL text')
+        return None
+
+
 async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
     """When an order originated from Feishu/WeCom/Telegram/Slack, push QR PNG directly to that chat."""
     if view.get('status') != 'AWAITING_PAYMENT':
@@ -175,26 +270,21 @@ async def _deliver_channel_qr_if_needed(view: dict[str, Any]) -> None:
     channel_id, source_message_id = parts[1], parts[2]
     _inflight_channel_qrs.add(out_trade_no)
 
-    def _fetch_qr_image_bytes(image_url: str) -> bytes | None:
-        """Download a vendor-hosted PNG QR image directly (NEVER double-encode image_url into a QR)."""
-        from urllib.parse import urlparse
-        from urllib.request import Request, urlopen
-        parsed = urlparse(image_url)
-        if parsed.scheme != 'https' or not parsed.hostname:
-            return None
+    allowed_qr_hosts: set[str] = set()
+    if qr_render_mode == 'image_url' and view.get('provider_id'):
         try:
-            req = Request(image_url, headers={'User-Agent': 'PhanthyMotus/1.0'})
-            with urlopen(req, timeout=10) as resp:
-                data = resp.read(512 * 1024 + 1)
-                if not data or len(data) > 512 * 1024:
-                    return None
-                return data
-        except Exception as exc:
-            print(f'[commerce/display] WARNING: failed to fetch hosted QR image ({exc}); falling back to URL text')
-            return None
+            from payment.manager import payment_manager
+            prov = await asyncio.to_thread(payment_manager.get_provider, str(view['provider_id']))
+            allowed_qr_hosts = _parse_allowed_qr_hosts(prov)
+        except Exception:
+            allowed_qr_hosts = set()
 
     def _write_qr_png() -> str | None:
-        png_bytes = _fetch_qr_image_bytes(qr_url) if qr_render_mode == 'image_url' else render_qr_png_bytes(qr_url)
+        png_bytes = (
+            _fetch_qr_image_bytes(qr_url, allowed_hosts=allowed_qr_hosts)
+            if qr_render_mode == 'image_url'
+            else render_qr_png_bytes(qr_url)
+        )
         if not png_bytes:
             return None
         safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', out_trade_no)[:64]

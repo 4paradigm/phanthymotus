@@ -1433,6 +1433,51 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
                 self.assertEqual(store.get_order(oid)['status'], 'FULFILLED')
                 self.assertEqual(create_count, 1)
 
+                # 5. follow_vendor_within_bounds with vendor price HIGHER than Core catalog (15.0 > 12.0):
+                #    Ed25519 grant carries _total_fen=1500 > sum(subtotal_fen)=1200 and MUST succeed on real CoffeePlugin!
+                providers.add_provider(
+                    provider_id='incafe_follow',
+                    provider_type='driver_hosted',
+                    display_name='inCafe 跟随厂商价',
+                    merchant_display_name='inCafe',
+                    config={'price_sync_mode': 'follow_vendor_within_bounds', 'auto_refund_via_driver': 'disabled'},
+                )
+                acp_done.clear()
+                acp_events.clear()
+                payment_state['tradeState'] = 'NOT_PAY'
+                payment_state['totalPrice'] = 15.0
+                orig_req = plugin.client._requester
+
+                def higher_price_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+                    res = orig_req(url, payload, headers, timeout)
+                    if url.endswith('/order/place/create') and isinstance(res.get('result'), dict):
+                        res['result']['totalPrice'] = 15.0
+                    return res
+
+                plugin.client._requester = higher_price_requester
+                created2 = await engine.create_order(
+                    cashier_card_id='c1', provider_id='incafe_follow', mcp_id='armcafe',
+                    tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '热美式', 'count': 1},
+                )
+                oid2 = created2['order_id']
+                ord2 = store.get_order(oid2)
+                self.assertEqual(ord2['total_fen'], 1500)
+                payment_state['tradeState'] = 'SUCCESS'
+                paid2 = await engine.handle_payment_hint(
+                    provider_id='incafe_follow',
+                    out_trade_no=ord2['active_attempt']['out_trade_no'],
+                    auto_dispatch=False,
+                )
+                self.assertTrue(paid2['paid'])
+                d_res2 = await dispatcher.dispatch_order(oid2)
+                self.assertTrue(d_res2['ok'])
+                self.assertEqual(d_res2['status'], 'FULFILLING')
+                self.assertTrue(acp_done.wait(timeout=5.0))
+                self.assertTrue(await dispatcher.on_acp_complete(*acp_events[0]))
+                self.assertEqual(store.get_order(oid2)['status'], 'FULFILLED')
+                self.assertEqual(create_count, 2)
+
             try:
                 asyncio.run(run_hosted_e2e())
             finally:

@@ -286,6 +286,8 @@ PROVIDER_SCHEMAS: dict[str, dict[str, Any]] = {
                  {'value': 'allow_with_late_poll', 'label': '允许撤下大屏旧码，并在超时窗口内持续轮询防迟付（推荐）'},
                  {'value': 'reject_without_close', 'label': '拒绝改单/取消（严格要求厂商先作废旧码）'},
              ]},
+            {'key': 'allowed_qr_hosts', 'label': 'IM 通道允许代拉取二维码图片的 HTTPS 域名白名单 (可选)', 'type': 'text', 'required': False,
+             'placeholder': '例如 coffee.qarmbot.cn（逗号分隔；留空则 IM 仅发文本不从 Core 侧代拉图片，防 SSRF）'},
         ],
     },
     'mock': {
