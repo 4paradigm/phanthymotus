@@ -122,16 +122,27 @@ class RefundEngine:
                 self._store.finalize_refund, out_refund_no, status='NEEDS_MANUAL', detail=reason,
             )
         fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
-        updated = await asyncio.to_thread(
-            self._store.transition_order,
-            fresh['id'],
-            expected_version=fresh['version'],
-            to_status='REFUND_MANUAL',
-            expected_from=AUTO_REFUND_ALLOWED_FROM,
-            actor='refund_engine',
-            event_type='REFUND_ESCALATED_MANUAL',
-            detail={'reason': reason, 'trip_breaker': trip_breaker},
-        )
+        updated = None
+        cand = fresh
+        for _ in range(2):
+            updated = await asyncio.to_thread(
+                self._store.transition_order,
+                cand['id'],
+                expected_version=cand['version'],
+                to_status='REFUND_MANUAL',
+                expected_from=AUTO_REFUND_ALLOWED_FROM,
+                actor='refund_engine',
+                event_type='REFUND_ESCALATED_MANUAL',
+                detail={'reason': reason, 'trip_breaker': trip_breaker},
+            )
+            if updated is not None:
+                break
+            reloaded = await asyncio.to_thread(self._store.get_order, cand['id'])
+            if reloaded is None or reloaded['status'] not in AUTO_REFUND_ALLOWED_FROM:
+                cand = reloaded or cand
+                break
+            cand = reloaded
+        cas_conflict = updated is None
         if trip_breaker:
             await asyncio.to_thread(
                 self._store.set_circuit_breaker,
@@ -146,6 +157,23 @@ class RefundEngine:
                 f'退款熔断已触发，已自动暂停 {fresh["tool_name"]} 接单：{reason}',
                 {'order_id': fresh['id'], 'mcp_id': fresh['mcp_id'], 'tool_name': fresh['tool_name']},
             )
+        elif cas_conflict:
+            await asyncio.to_thread(
+                self._store.append_audit,
+                cand['id'],
+                'ESCALATE_MANUAL_TRANSITION_CONFLICT',
+                actor='refund_engine',
+                detail={
+                    'reason': reason,
+                    'out_refund_no': out_refund_no,
+                    'actual_status': cand['status'],
+                },
+            )
+            await publish_payment_alert(
+                'critical',
+                f'订单 {cand["id"]} 自动退款转人工状态跃迁发生并发冲突（当前 {cand["status"]}，原原因：{reason}），请立即人工核对账本',
+                {'order_id': cand['id'], 'out_refund_no': out_refund_no, 'actual_status': cand['status']},
+            )
         else:
             await publish_payment_alert(
                 'warning',
@@ -156,7 +184,13 @@ class RefundEngine:
         final_order = updated or await asyncio.to_thread(self._store.get_order, fresh['id'])
         if final_order:
             await publish_order_update(final_order, provider)
-        return {'ok': False, 'escalated_manual': True, 'reason': reason, 'order': final_order}
+        return {
+            'ok': False,
+            'escalated_manual': not cas_conflict,
+            **({'transition_conflict': True} if cas_conflict else {}),
+            'reason': reason,
+            'order': final_order,
+        }
 
     async def auto_refund(
         self,

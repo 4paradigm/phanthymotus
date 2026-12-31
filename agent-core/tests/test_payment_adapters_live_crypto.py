@@ -831,7 +831,10 @@ class TestHardeningAndKioskIsolation(unittest.TestCase):
             oid = created['order_id']
             ord_obj = self.store.get_order(oid)
             otn = ord_obj['active_attempt']['out_trade_no']
-            self.store.transition_order(oid, expected_version=ord_obj['version'], to_status='CLOSING', actor='crash_sim')
+            self.store.transition_order(
+                oid, expected_version=ord_obj['version'], to_status='CLOSING',
+                expected_from={'AWAITING_PAYMENT'}, actor='crash_sim',
+            )
             MockPaymentAdapter.simulate_pay('mock_h', otn)
 
             await self.reconciler.tick()
@@ -849,7 +852,10 @@ class TestHardeningAndKioskIsolation(unittest.TestCase):
             MockPaymentAdapter.simulate_pay('mock_h', otn2)
             await self.engine.handle_payment_hint(provider_id='mock_h', out_trade_no=otn2, auto_dispatch=False)
             ord2 = self.store.get_order(oid2)
-            self.store.transition_order(oid2, expected_version=ord2['version'], to_status='REFUNDING', actor='test')
+            self.store.transition_order(
+                oid2, expected_version=ord2['version'], to_status='REFUNDING',
+                expected_from={'PAID_QUEUED'}, actor='test',
+            )
             self.store.reserve_refund(
                 out_refund_no='rf_pending_settle_1', order_id=oid2, out_trade_no=otn2,
                 provider_id='mock_h', trigger_source='AUTO', reason_code='PRE_DISPATCH_UNAVAILABLE',

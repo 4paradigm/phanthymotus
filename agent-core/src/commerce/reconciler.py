@@ -385,7 +385,7 @@ class OrderReconciler:
         # Query only automated in-flight states so accumulated MANUAL_REVIEW / REFUND_MANUAL
         # orders can never starve live AWAITING_PAYMENT / DISPATCHING / FULFILLING orders.
         active = await asyncio.to_thread(
-            self._store.list_orders, statuses=sorted(RECONCILABLE_STATUSES), limit=50,
+            self._store.list_orders, statuses=sorted(RECONCILABLE_STATUSES), limit=200,
         )
         active_ids = {o['id'] for o in active}
         # Prune cached poll timestamps for orders that have left active states so memory stays bounded.

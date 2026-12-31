@@ -104,6 +104,8 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
     # Payment gateway webhooks & external OMS inbound orders authenticate via
     # provider-specific cryptographic signatures (HMAC/platform certs), not ACCESS_TOKEN.
+    # Invariant: every path exempted here MUST verify its provider signature inside
+    # `api/payment.py::payment_webhook` or `api/payment.py::external_oms_order` (returning 403 on unknown/invalid).
     if request.method == 'POST' and '..' not in path and '%2e' not in path.lower() and (
         re.fullmatch(r'/api/payment/webhook/[^/]+', path)
         or re.fullmatch(r'/api/commerce/external/[^/]+/orders', path)

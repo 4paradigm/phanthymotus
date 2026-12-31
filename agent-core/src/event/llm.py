@@ -1818,6 +1818,7 @@ class Event:
         self._subagent_mgr = None             # SubagentManager instance
         self._bound_instance_ids: dict = {}   # full_name → card_id (canvas binding)
         self._bound_reply_instances: list[str] = []
+        self._bound_cashier_instances: list[str] = []
 
     async def __aenter__(self):
         global _event_instance
@@ -1947,6 +1948,7 @@ class Event:
         seen_schema_names = set()
         self._bound_instance_ids = {}  # full_name → card_id (for multiInstance tools)
         self._bound_reply_instances = []
+        self._bound_cashier_instances = []
         wired_cashier_ids = []
         for ec in exec_conns:
             if ec.get('fromCardId') not in core_card_ids:
@@ -1958,12 +1960,14 @@ class Event:
                 continue
             if mcp_id == 'agentcore' and tool_name == 'payment_cashier' and card_id:
                 wired_cashier_ids.append(card_id)
+                if card_id not in self._bound_cashier_instances:
+                    self._bound_cashier_instances.append(card_id)
             # 从 mcp_client registry 中取该工具的 schema
             info = mcp_client.registry.get(mcp_id)
             if not info or not info.get('online'):
                 continue
             full_name = f"mcp__{mcp_id}__{tool_name}"
-            if card_id and full_name != 'mcp__channel__channel_reply':
+            if card_id and full_name not in ('mcp__channel__channel_reply', 'mcp__agentcore__payment_cashier'):
                 self._bound_instance_ids[full_name] = card_id
             # present_to_llm 而不是直接用生料：它负责滤掉 processor 的系统 action
             # （start/stop/config/info —— 插件生命周期归画布管，不归 LLM 管）并注入
@@ -2895,6 +2899,7 @@ class Event:
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
         bound_reply_instances = self._bound_reply_instances
+        bound_cashier_instances = self._bound_cashier_instances
         system_tools = list(self._sys_tools.values())
         from event.desktop import search_configured
         if not search_configured():
@@ -3296,7 +3301,21 @@ class Event:
                             name == 'mcp__agentcore__payment_cashier'
                             or name.startswith('mcp__agentcore__payment_cashier__')
                         )
-                        bound_cashier_id = self._bound_instance_ids.get(name, '') if is_cashier_tool else ''
+                        bound_cashier_id = ''
+                        if is_cashier_tool and bound_cashier_instances:
+                            if len(bound_cashier_instances) == 1:
+                                bound_cashier_id = bound_cashier_instances[0]
+                            else:
+                                from commerce.gate import resolve_cashier_instance
+                                bound_cashier_id, route_error = await asyncio.to_thread(
+                                    resolve_cashier_instance,
+                                    bound_cashier_instances,
+                                    action=str(args.get('action') or ''),
+                                    target_tool=str(args.get('target_tool') or ''),
+                                    order_id=str(args.get('order_id') or ''),
+                                )
+                        elif is_cashier_tool:
+                            bound_cashier_id = self._bound_instance_ids.get(name, '')
                         if is_cashier_tool and bound_cashier_id:
                             # Always overwrite model-supplied instance_id with the Core-bound cashier
                             # card_id so the LLM cannot spoof a sibling cashier card's bindings/provider.

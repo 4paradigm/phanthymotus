@@ -1156,13 +1156,19 @@ class CommerceStore:
         *,
         expected_version: int,
         to_status: str,
-        expected_from: set[str] | None = None,
+        expected_from: set[str] | frozenset[str],
         updates: dict[str, Any] | None = None,
         actor: str = 'system',
         event_type: str = 'STATUS_CHANGED',
         detail: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Atomic optimistic-lock CAS state transition. Returns updated order or None on CAS conflict."""
+        """Atomic optimistic-lock CAS state transition. Returns updated order or None on CAS conflict.
+
+        Requires an explicit non-empty `expected_from` set AND enforces store-level terminal-state
+        invariants so REFUNDED/CANCELLED/EXPIRED/FULFILLED orders can never be illegally resurrected.
+        """
+        if not expected_from:
+            raise ValueError('transition_order requires a non-empty expected_from set')
         now = time.time()
         allowed_cols = {
             'paid_fen', 'refunded_fen', 'active_attempt_id', 'grant_jti',
@@ -1179,7 +1185,20 @@ class CommerceStore:
                     conn.execute('ROLLBACK')
                     return None
                 from_status = cur['status']
-                if expected_from is not None and from_status not in expected_from:
+                if from_status not in expected_from:
+                    conn.execute('ROLLBACK')
+                    return None
+                # Store-level terminal-state guard (defense-in-depth independent of caller):
+                if from_status == 'REFUNDED':
+                    conn.execute('ROLLBACK')
+                    return None
+                if from_status in ('CANCELLED', 'EXPIRED') and to_status != 'LATE_PAID':
+                    conn.execute('ROLLBACK')
+                    return None
+                if from_status == 'FULFILLED' and to_status not in (
+                    'REFUNDING', 'PARTIAL_REFUNDING', 'PARTIAL_REFUNDED',
+                    'REFUNDED', 'MANUAL_REVIEW', 'REFUND_MANUAL',
+                ):
                     conn.execute('ROLLBACK')
                     return None
 

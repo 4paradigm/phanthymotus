@@ -383,17 +383,24 @@ async def enforce_tool_call_payment_gate(
     fallback_payable_spec: dict[str, Any] | None = None,
     fallback_input_schema: dict[str, Any] | None = None,
     fallback_action: str | None = None,
+    authoritative_action: str | None = None,
     keep_hook_keys: bool = False,
 ) -> tuple[dict[str, Any], bool, str]:
     """Single source of truth for Core's payment gate across LLM, HTTP, and hook entry points.
 
     Returns `(sanitized_args, blocked, reason)`:
       1. Shallow-copies `args` and strips spoofable Core-only commerce keys.
-      2. Resolves the authoritative `x-payable` spec (live registry first, then fallback).
-      3. Runs `is_action_payment_blocked` off the async event loop (`asyncio.to_thread`).
+      2. When `authoritative_action` is provided (e.g. a declared `HookBinding.action`), checks
+         both any supplied `args['action']` and `authoritative_action` and binds `sanitized['action']`
+         to `authoritative_action` so a driver hook's `params` can never mask its declared action.
+      3. Resolves the authoritative `x-payable` spec (live registry first, then fallback).
+      4. Runs `is_action_payment_blocked` off the async event loop (`asyncio.to_thread`).
     """
     sanitized = dict(args or {})
     strip_internal_commerce_args(sanitized, keep_hook_keys=keep_hook_keys)
+    supplied_action = sanitized.get('action')
+    if authoritative_action:
+        sanitized['action'] = authoritative_action
 
     def _resolve_and_check() -> tuple[bool, str]:
         payable_spec = (
@@ -403,7 +410,20 @@ async def enforce_tool_call_payment_gate(
         )
         if not payable_spec:
             return False, ''
-        effective_action = sanitized.get('action') or fallback_action
+        if authoritative_action:
+            blk_auth, rsn_auth = is_action_payment_blocked(
+                mcp_id, tool_name, authoritative_action, payable_spec,
+            )
+            if blk_auth:
+                return True, rsn_auth
+            if supplied_action and supplied_action != authoritative_action:
+                blk_sup, rsn_sup = is_action_payment_blocked(
+                    mcp_id, tool_name, supplied_action, payable_spec,
+                )
+                if blk_sup:
+                    return True, rsn_sup
+            return False, ''
+        effective_action = supplied_action or fallback_action
         return is_action_payment_blocked(
             mcp_id,
             tool_name,
@@ -524,3 +544,70 @@ def find_payable_target_for_cashier(
             if payable and not payable.get('malformed'):
                 return mcp_id, tool_name, payable
     return None
+
+
+def resolve_cashier_instance(
+    bound_cashier_ids: list[str],
+    *,
+    action: str = '',
+    target_tool: str = '',
+    order_id: str = '',
+    layout: dict[str, Any] | None = None,
+    store: Any = None,
+) -> tuple[str, str]:
+    """Deterministically route an LLM `payment_cashier` call across N wired cashier cards.
+
+    Returns `(resolved_card_id, error_message)`. Fail-Closed: NEVER returns a card_id
+    outside `bound_cashier_ids`, and never guesses silently across ambiguous cashiers.
+    """
+    valid_ids = [cid for cid in bound_cashier_ids if cid]
+    if not valid_ids:
+        return '', '当前画布未连接任何 payment_cashier 收银阀门卡片。'
+    if len(valid_ids) == 1:
+        return valid_ids[0], ''
+
+    st = store or commerce_store
+    clean_action = str(action or '').strip()
+    clean_order_id = str(order_id or '').strip()
+    if clean_order_id:
+        ord_obj = st.get_order(clean_order_id)
+        if ord_obj is None:
+            return '', f'未找到订单 {clean_order_id}。'
+        owner = str(ord_obj.get('cashier_card_id') or '')
+        if owner in valid_ids:
+            return owner, ''
+        return '', '不允许跨收银台卡片操作未绑定到当前决策核心的订单。'
+
+    if clean_action == 'order_create':
+        bindings = cashier_bindings_from_layout(layout)
+        clean_target = str(target_tool or '').strip()
+        if clean_target:
+            matches = [
+                cid for cid in valid_ids
+                if any(
+                    clean_target in (t['tool_name'], f'mcp__{t["mcp_id"]}__{t["tool_name"]}')
+                    for t in bindings['cashier_to_targets'].get(cid, [])
+                )
+            ]
+            if len(matches) == 1:
+                return matches[0], ''
+            if len(matches) > 1:
+                return '', f'付费工具 "{clean_target}" 同时连在多个收银阀门下，请在画布中保留唯一收银连接。'
+            return '', f'未找到连在已绑定收银阀门下的付费工具 "{clean_target}"。'
+        all_targets = [
+            (cid, t['tool_name'])
+            for cid in valid_ids
+            for t in bindings['cashier_to_targets'].get(cid, [])
+        ]
+        if len(all_targets) == 1:
+            return all_targets[0][0], ''
+        names = ', '.join(sorted({t for _, t in all_targets}))
+        return '', f'当前绑定了多个收银阀门/付费设备，请显式指定 target_tool：{names or "（请先连接付费设备）"}'
+
+    if clean_action == 'order_status':
+        for cid in valid_ids:
+            if st.list_active_orders(1, cashier_card_id=cid):
+                return cid, ''
+        return valid_ids[0], ''
+
+    return '', '当前绑定了多个收银阀门，请提供 order_id 以确定目标收银台。'

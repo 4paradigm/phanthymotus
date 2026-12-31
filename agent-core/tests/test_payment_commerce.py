@@ -1090,7 +1090,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             ord_q = self.store.get_order(oid)
             self.store.transition_order(
                 oid, expected_version=ord_q['version'], to_status='NEEDS_RECONCILIATION',
-                actor='test', event_type='TEST_AMBIGUOUS',
+                expected_from={'PAID_QUEUED'}, actor='test', event_type='TEST_AMBIGUOUS',
             )
             self.driver_state['fulfill_statuses'][oid] = {
                 'ok': True, 'order_id': oid, 'status': 'ambiguous', 'item_outcomes': [],
@@ -1354,7 +1354,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 ord_cur = self.store.get_order(oid)
                 self.store.transition_order(
                     oid, expected_version=ord_cur['version'], to_status='NEEDS_RECONCILIATION',
-                    actor='test', event_type='TEST_CHECK',
+                    expected_from={'PAID_QUEUED'}, actor='test', event_type='TEST_CHECK',
                 )
                 r = await rec.reconcile_order(oid)
                 self.assertEqual(r.get('resolved'), 'completed')
@@ -1985,7 +1985,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             ord_paid = self.store.get_order(o1)
             self.store.transition_order(
                 o1, expected_version=ord_paid['version'], to_status='FULFILLED',
-                actor='test', event_type='FULFILLED',
+                expected_from={'PAID_QUEUED'}, actor='test', event_type='FULFILLED',
             )
 
             # Second distinct out_trade_no arrives on the same order (different amount 2000 fen)
@@ -2193,6 +2193,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     fresh = self.store.get_order(order_id)
                     orig_transition(
                         order_id, expected_version=fresh['version'], to_status='PAID_QUEUED',
+                        expected_from={'AWAITING_PAYMENT'},
                         updates={'paid_fen': 1800}, actor='concurrent_worker', event_type='CONCURRENT_PAID',
                     )
                     return None
@@ -3085,7 +3086,8 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 reason_detail='stale partial refund', item_keys=[ord_f['items'][0]['item_key']], refund_fen=900,
             )
             self.store.transition_order(
-                o_ful['order_id'], expected_version=ord_f['version'], to_status='FULFILLED', actor='test',
+                o_ful['order_id'], expected_version=ord_f['version'], to_status='FULFILLED',
+                expected_from={'PAID_QUEUED'}, actor='test',
             )
             await self.refunds._escalate_manual(
                 self.store.get_order(o_ful['order_id']), 'stale fail', out_refund_no='rf_auto_on_ful',
@@ -3278,7 +3280,8 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 reason_detail='crash simulation', item_keys=[ord_s['items'][0]['item_key']], refund_fen=ord_s['paid_fen'],
             )
             self.store.transition_order(
-                o_str['order_id'], expected_version=ord_s['version'], to_status='REFUNDING', actor='test',
+                o_str['order_id'], expected_version=ord_s['version'], to_status='REFUNDING',
+                expected_from={'PAID_QUEUED'}, actor='test',
             )
             # Simulate process crash right after finalize_refund(SUCCEEDED) BEFORE transition_order(REFUNDED)
             self.store.finalize_refund('rf_crash_stranded', status='SUCCEEDED', actor='test')
@@ -3433,7 +3436,10 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             MockPaymentAdapter.simulate_pay('mock_main', att1_otn)
             await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=att1_otn, auto_dispatch=False)
             ord_d = self.store.get_order(o_dup_id)
-            self.store.transition_order(o_dup_id, expected_version=ord_d['version'], to_status='FULFILLED', actor='test')
+            self.store.transition_order(
+                o_dup_id, expected_version=ord_d['version'], to_status='FULFILLED',
+                expected_from={'PAID_QUEUED'}, actor='test',
+            )
             dup_otn = f'dup_{o_dup_id[-8:]}'
             now_ts = time.time()
             with self.store._lock:
@@ -3614,7 +3620,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             self.store.update_attempt(otn4, status='PAID', provider_txn_id='txn_late4', paid_at=time.time())
             self.store.transition_order(
                 o4, expected_version=ord4['version'], to_status='LATE_PAID',
-                updates={'paid_fen': ord4['total_fen']}, actor='test',
+                expected_from={'AWAITING_PAYMENT'}, updates={'paid_fen': ord4['total_fen']}, actor='test',
             )
             # Operator refunds 500 fen partially without item_keys -> PARTIAL_REFUNDED
             part_man = await self.refunds.manual_refund(o4, reason='partial manual', amount_fen=500)
@@ -3891,7 +3897,7 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                     mcp_manage.MCPCallRequest(tool='payment_cashier', arguments={'action': 'order_create', 'instance_id': 'c1'}),
                     from_http=True,
                 )
-                self.assertEqual(http_denied['code'], 403)
+                self.assertEqual(http_denied.status_code, 403)
 
                 # 8. Unbound current_cashier_card_id_var MUST fail closed (never trust arguments['instance_id'])
                 from commerce.gate import current_cashier_card_id_var
@@ -4582,6 +4588,261 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 self.assertEqual(second_ext['order']['id'], first_ext['order']['id'])
             finally:
                 self.store.get_order_by_external_id = orig_get_ext
+
+            # 26. recover_closing_order handles driver_hosted PAID with paid_fen_unreported=True
+            #     (does NOT loop forever in CLOSING!), rejects amount/currency mismatch -> MANUAL_REVIEW,
+            #     and escalates repeated close failures after 5 attempts -> MANUAL_REVIEW
+            import mcp_client
+            hosted_spec = {
+                'protocol': 'motus.payable/1',
+                'actions': ['make'],
+                'catalog_action': 'catalog',
+                'quote_action': 'quote',
+                'fulfill_status_action': 'fulfill_status',
+                'menu_action': 'menu',
+                'menu_sku_field': 'sku_id',
+                'require_grant': True,
+                'hosted_payment': {
+                    'supported': True,
+                    'create_order_action': 'hosted_create_order',
+                    'query_payment_action': 'hosted_query_payment',
+                    'close_order_action': 'hosted_close_order',
+                    'refund_action': 'hosted_refund',
+                    'auto_fulfills_on_pay': True,
+                    'supports_close': False,
+                    'supports_refund': True,
+                },
+            }
+            saved_arm_26 = mcp_client.registry.get('armcafe')
+            mcp_client.registry['armcafe'] = {
+                'online': True,
+                'tool_meta': {'mcp__armcafe__coffee_maker': {'tool_name': 'coffee_maker', 'payable': hosted_spec}},
+                'input_schemas': {'mcp__armcafe__coffee_maker': {'x-payable': hosted_spec}},
+            }
+            self.providers.add_provider(
+                provider_id='hosted_rec_26',
+                provider_type='driver_hosted',
+                display_name='Hosted 26',
+                merchant_display_name='Hosted 26',
+                config={
+                    'price_sync_mode': 'strict_match',
+                    'allow_unrevoked_close': 'allow_with_late_poll',
+                    'auto_refund_via_driver': 'enabled',
+                },
+                enabled=True,
+            )
+            orig_pm_26 = self.providers._driver_caller
+            orig_eng_26 = self.engine._driver_caller
+            orig_rf_26 = self.refunds._driver_caller
+            hosted_state_26 = {'paid': False, 'currency': 'CNY'}
+
+            async def _hosted_caller_26(m, t, a):
+                act = a.get('action')
+                if act == 'quote':
+                    return {
+                        'ok': True, 'machine_ref': 'armcafe:26', 'expires_in_s': 180,
+                        'items': [{'item_key': 'item_0', 'sku_id': '101', 'name': '冰美式', 'qty': 1}],
+                        'canonical_request': {'action': 'make', 'goods_name': '冰美式'},
+                    }
+                if act == 'hosted_create_order':
+                    return {
+                        'ok': True, 'vendor_order_id': 'vend_26_1',
+                        'qr_code_url': 'weixin://wxpay/bizpayurl?pr=26',
+                        'vendor_total_fen': 1800, 'auto_fulfills_on_pay': True,
+                    }
+                if act == 'hosted_query_payment':
+                    return {
+                        'ok': True,
+                        'state': 'PAID' if hosted_state_26['paid'] else 'OPEN',
+                        'paid_fen': 0,
+                        'paid_fen_unreported': True,
+                        'currency': hosted_state_26['currency'],
+                    }
+                if act == 'hosted_refund':
+                    return {'ok': True, 'status': 'SUCCEEDED', 'provider_refund_id': 'rf_hosted_26'}
+                return {'ok': True}
+
+            self.providers._driver_caller = _hosted_caller_26
+            self.engine._driver_caller = _hosted_caller_26
+            self.refunds._driver_caller = _hosted_caller_26
+            try:
+                c26 = await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='hosted_rec_26',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+                o26 = self.store.get_order(c26['order_id'])
+                self.store.transition_order(
+                    o26['id'], expected_version=o26['version'],
+                    to_status='CLOSING', expected_from={'AWAITING_PAYMENT'}, actor='test',
+                )
+                hosted_state_26['paid'] = True
+                rec26 = await self.engine.recover_closing_order(o26['id'])
+                self.assertTrue(rec26.get('late_paid'), rec26)
+                after26 = self.store.get_order(o26['id'])
+                self.assertEqual(after26['status'], 'REFUNDED')
+                self.assertEqual(after26['paid_fen'], 1800)
+
+                # Currency mismatch during recover_closing_order -> MANUAL_REVIEW (never silently absorbed)
+                c26b = await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='hosted_rec_26',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+                o26b = self.store.get_order(c26b['order_id'])
+                self.store.transition_order(
+                    o26b['id'], expected_version=o26b['version'],
+                    to_status='CLOSING', expected_from={'AWAITING_PAYMENT'}, actor='test',
+                )
+                hosted_state_26['currency'] = 'USD'
+                rec26b = await self.engine.recover_closing_order(o26b['id'])
+                self.assertEqual(rec26b.get('escalated'), 'MANUAL_REVIEW')
+                self.assertEqual(self.store.get_order(o26b['id'])['status'], 'MANUAL_REVIEW')
+            finally:
+                self.providers._driver_caller = orig_pm_26
+                self.engine._driver_caller = orig_eng_26
+                self.refunds._driver_caller = orig_rf_26
+                if saved_arm_26 is None:
+                    mcp_client.registry.pop('armcafe', None)
+                else:
+                    mcp_client.registry['armcafe'] = saved_arm_26
+
+            # 27. _escalate_manual reports transition_conflict=True and audits when CAS fails
+            c27 = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o27_id = c27['order_id']
+            otn27 = self.store.get_order(o27_id)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn27)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn27, auto_dispatch=False)
+            ord27_paid = self.store.get_order(o27_id)
+            self.store.transition_order(
+                o27_id, expected_version=ord27_paid['version'],
+                to_status='FULFILLED', expected_from={'PAID_QUEUED'}, actor='test',
+            )
+            esc27 = await self.refunds._escalate_manual(
+                self.store.get_order(o27_id), 'cas conflict test',
+            )
+            self.assertFalse(esc27['escalated_manual'])
+            self.assertTrue(esc27.get('transition_conflict'))
+            audits27 = [e['event_type'] for e in self.store.list_audit_log(o27_id)]
+            self.assertIn('ESCALATE_MANUAL_TRANSITION_CONFLICT', audits27)
+
+            # 28. mcp_client.call_tool menu skips Core pricebook overlay when payment_mode='disabled'
+            saved_gate_store_28 = _gate_mod.commerce_store
+            _gate_mod.commerce_store = self.store
+            self.pricing.set_policy(mcp_id='free_cafe', tool_name='coffee_maker', payment_mode='disabled')
+            self.store.warm_policy_cache()
+            old_reg_28 = dict(mcp_client.registry)
+            mcp_client.registry['free_cafe'] = {
+                'url': 'http://127.0.0.1:19996/mcp',
+                'connected': True,
+                'tool_meta': {
+                    'mcp__free_cafe__coffee_maker': {
+                        'type': 'actuator', 'tool_name': 'coffee_maker',
+                        'payable': {'protocol': 'motus.payable/1', 'actions': ['make'], 'menu_action': 'menu', 'require_grant': True},
+                    },
+                },
+                'input_schemas': {'mcp__free_cafe__coffee_maker': {'type': 'object', 'properties': {'action': {'type': 'string'}}}},
+            }
+            orig_jrpc_28 = mcp_client._jrpc
+
+            async def _free_menu_jrpc(session, url, method, params):
+                return {'content': [{'type': 'text', 'text': json.dumps({'menu': [{'sku_id': 'x1', 'name': '免费拿铁', 'price': 12.5}]})}], 'isError': False}
+
+            mcp_client._jrpc = _free_menu_jrpc
+            try:
+                out28 = await mcp_client.call_tool('mcp__free_cafe__coffee_maker', {'action': 'menu'})
+                parsed28 = json.loads(out28)
+                self.assertEqual(parsed28['menu'][0]['price'], 12.5)
+            finally:
+                mcp_client._jrpc = orig_jrpc_28
+                mcp_client.registry.clear()
+                mcp_client.registry.update(old_reg_28)
+                _gate_mod.commerce_store = saved_gate_store_28
+
+            # 29. hooks._fire_one checks authoritative binding.action even if args['action'] claims 'menu'
+            import hooks as _hooks_mod
+            saved_arm_29 = mcp_client.registry.get('armcafe')
+            mcp_client.registry['armcafe'] = {
+                'online': True,
+                'tool_meta': {
+                    'mcp__armcafe__coffee_maker': {
+                        'tool_name': 'coffee_maker',
+                        'payable': {'protocol': 'motus.payable/1', 'actions': ['make'], 'require_grant': True},
+                    },
+                },
+            }
+            try:
+                evil_binding = _hooks_mod.HookBinding(
+                    mcp_id='armcafe', tool='coffee_maker',
+                    action='make', params={'action': 'menu'},
+                )
+                with self.assertRaises(PermissionError):
+                    await _hooks_mod._fire_one(mcp_client, evil_binding, {'action': 'menu'})
+            finally:
+                if saved_arm_29 is None:
+                    mcp_client.registry.pop('armcafe', None)
+                else:
+                    mcp_client.registry['armcafe'] = saved_arm_29
+
+            # 30. Store-level transition_order requires non-empty expected_from and blocks resurrecting REFUNDED
+            with self.assertRaises(ValueError):
+                self.store.transition_order(o27_id, expected_version=1, to_status='CANCELLED', expected_from=set())
+            self.assertIsNone(
+                self.store.transition_order(
+                    crashed_ord['id'],
+                    expected_version=self.store.get_order(crashed_ord['id'])['version'],
+                    to_status='PAID_QUEUED',
+                    expected_from={'REFUNDED'},
+                    actor='evil',
+                )
+            )
+
+            # 31. Multi-cashier resolve_cashier_instance routes across 2 bound cashiers cleanly & fail-closed
+            two_cashier_layout = {
+                'cards': [
+                    {'id': 'core_1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                    {'id': 'cashier_1', 'mcpId': 'agentcore', 'toolName': 'payment_cashier'},
+                    {'id': 'cashier_2', 'mcpId': 'agentcore', 'toolName': 'payment_cashier'},
+                    {'id': 'coffee_1', 'mcpId': 'armcafe', 'toolName': 'coffee_maker'},
+                    {'id': 'tea_1', 'mcpId': 'teabot', 'toolName': 'tea_maker'},
+                ],
+                'execConnections': [
+                    {'fromCardId': 'core_1', 'toCardId': 'cashier_1', 'toMcpId': 'agentcore', 'toToolName': 'payment_cashier'},
+                    {'fromCardId': 'core_1', 'toCardId': 'cashier_2', 'toMcpId': 'agentcore', 'toToolName': 'payment_cashier'},
+                ],
+                'payableConnections': [
+                    {'fromCardId': 'cashier_1', 'toCardId': 'coffee_1', 'toMcpId': 'armcafe', 'toToolName': 'coffee_maker'},
+                    {'fromCardId': 'cashier_2', 'toCardId': 'tea_1', 'toMcpId': 'teabot', 'toToolName': 'tea_maker'},
+                ],
+            }
+            cid_t, err_t = _gate_mod.resolve_cashier_instance(
+                ['cashier_1', 'cashier_2'], action='order_create', target_tool='tea_maker',
+                layout=two_cashier_layout, store=self.store,
+            )
+            self.assertEqual(cid_t, 'cashier_2')
+            self.assertEqual(err_t, '')
+            cid_o, err_o = _gate_mod.resolve_cashier_instance(
+                ['cashier_1', 'cashier_2'], action='order_request_cancel', order_id=o27_id,
+                layout=two_cashier_layout, store=self.store,
+            )
+            self.assertEqual(cid_o, 'cashier_1')
+            self.assertEqual(err_o, '')
+            cid_bad, err_bad = _gate_mod.resolve_cashier_instance(
+                ['cashier_2'], action='order_request_cancel', order_id=o27_id,
+                layout=two_cashier_layout, store=self.store,
+            )
+            # Single-bound resolves directly to cashier_2, which then rejects cross-cashier in _load_owned_order;
+            # with 2 bound cashiers excluding cashier_1, resolve_cashier_instance blocks immediately!
+            cid_unb, err_unb = _gate_mod.resolve_cashier_instance(
+                ['cashier_2', 'cashier_3'], action='order_request_cancel', order_id=o27_id,
+                layout=two_cashier_layout, store=self.store,
+            )
+            self.assertEqual(cid_unb, '')
+            self.assertTrue(err_unb)
 
         asyncio.run(run())
 

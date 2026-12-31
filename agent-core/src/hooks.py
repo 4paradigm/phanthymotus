@@ -269,6 +269,7 @@ async def _fire_one(mcp_client, binding: HookBinding, args: dict, barrier_aware:
             args,
             registry=mcp_client.registry,
             fallback_action=binding.action,
+            authoritative_action=binding.action or None,
             keep_hook_keys=True,
         )
         if blocked:

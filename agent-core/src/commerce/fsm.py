@@ -1319,6 +1319,43 @@ class OrderEngine:
 
     async def recover_closing_order(self, order_id: str) -> dict[str, Any]:
         """Recover an order left in CLOSING after crash or transient gateway failure."""
+        from commerce.display import publish_payment_alert
+
+        async def _bump_closing_retry(cur_order: dict[str, Any], detail_msg: str) -> dict[str, Any]:
+            attempts = int(cur_order.get('reconcile_attempts') or 0) + 1
+            if attempts >= 5:
+                manual = await asyncio.to_thread(
+                    self._store.transition_order,
+                    cur_order['id'],
+                    expected_version=cur_order['version'],
+                    to_status='MANUAL_REVIEW',
+                    expected_from={'CLOSING'},
+                    updates={'reconcile_attempts': attempts},
+                    actor='reconciler',
+                    event_type='CLOSING_RECONCILE_EXHAUSTED',
+                    detail={'attempts': attempts, 'reason': detail_msg[:300]},
+                )
+                await publish_payment_alert(
+                    'critical',
+                    f'订单 {cur_order["id"]} 多次关单对账未收敛（{attempts}次），已转人工复核：{detail_msg[:200]}',
+                    {'order_id': cur_order['id'], 'attempts': attempts},
+                )
+                if manual:
+                    await publish_order_update(manual, provider)
+                return {'ok': False, 'escalated': 'MANUAL_REVIEW', 'reason': detail_msg}
+            await asyncio.to_thread(
+                self._store.transition_order,
+                cur_order['id'],
+                expected_version=cur_order['version'],
+                to_status='CLOSING',
+                expected_from={'CLOSING'},
+                updates={'reconcile_attempts': attempts},
+                actor='reconciler',
+                event_type='CLOSING_RETRY_PENDING',
+                detail={'attempts': attempts, 'reason': detail_msg[:300]},
+            )
+            return {'ok': False, 'retrying': True, 'attempts': attempts, 'detail': detail_msg}
+
         async with self._lock_for(order_id):
             order = await asyncio.to_thread(self._store.get_order, order_id)
             if order is None or order['status'] != 'CLOSING':
@@ -1340,27 +1377,89 @@ class OrderEngine:
             out_trade_no = attempt['out_trade_no']
             adapter = await asyncio.to_thread(self._providers.get_adapter, order['provider_id'], require_enabled=False)
             q = await adapter.query_order(out_trade_no)
-            if q.state == 'PAID' and int(q.paid_fen or 0) > 0:
+            if q.state == 'PAID':
+                # Enforce the exact same financial assertions as handle_payment_hint (and support
+                # driver_hosted `paid_fen_unreported` via `_resolve_verified_paid_fen`).
+                verified_paid_fen, paid_inferred = self._resolve_verified_paid_fen(adapter, order, attempt, q)
+                q_currency = str(q.currency or 'CNY').upper()
+                ord_currency = str(order['currency']).upper()
+                mismatch_reason = ''
+                if q.out_trade_no != out_trade_no:
+                    mismatch_reason = f'out_trade_no mismatch (expected {out_trade_no}, got {q.out_trade_no})'
+                elif verified_paid_fen <= 0 or verified_paid_fen != int(attempt['amount_fen']):
+                    mismatch_reason = f'amount mismatch (expected {attempt["amount_fen"]} fen, got {verified_paid_fen} fen)'
+                elif q_currency != ord_currency:
+                    mismatch_reason = f'currency mismatch (expected {ord_currency}, got {q_currency})'
+                if mismatch_reason:
+                    await asyncio.to_thread(
+                        self._store.append_audit,
+                        order['id'],
+                        'CLOSING_PAYMENT_MISMATCH',
+                        actor='security',
+                        detail={
+                            'out_trade_no': out_trade_no,
+                            'expected_fen': attempt['amount_fen'],
+                            'actual_fen': verified_paid_fen,
+                            'expected_currency': ord_currency,
+                            'actual_currency': q_currency,
+                            'reason': mismatch_reason,
+                        },
+                    )
+                    manual = await asyncio.to_thread(
+                        self._store.transition_order,
+                        order['id'],
+                        expected_version=order['version'],
+                        to_status='MANUAL_REVIEW',
+                        expected_from={'CLOSING'},
+                        actor='security',
+                        event_type='CLOSING_PAYMENT_MISMATCH_ESCALATED',
+                        detail={'reason': mismatch_reason},
+                    )
+                    await publish_payment_alert(
+                        'critical',
+                        f'关单恢复发现支付核验不一致（订单 {order["id"]}：{mismatch_reason}），已转人工复核',
+                        {'order_id': order['id'], 'out_trade_no': out_trade_no, 'reason': mismatch_reason},
+                    )
+                    if manual:
+                        await publish_order_update(manual, provider)
+                    return {'ok': False, 'escalated': 'MANUAL_REVIEW', 'reason': mismatch_reason}
+
+                paid_at_ts = q.paid_at or time.time()
                 await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
-                await asyncio.to_thread(
-                    self._store.update_attempt, out_trade_no, status='PAID',
-                    provider_txn_id=q.provider_txn_id, paid_at=q.paid_at or time.time(),
-                )
+                late_updates: dict[str, Any] = {'paid_fen': verified_paid_fen}
+                if order.get('auto_fulfills_on_pay'):
+                    late_updates['driver_accepted_at'] = paid_at_ts
                 late = await asyncio.to_thread(
                     self._store.transition_order,
-                    order['id'], expected_version=order['version'], to_status='LATE_PAID',
-                    expected_from={'CLOSING'}, updates={'paid_fen': int(q.paid_fen)},
-                    actor='reconciler', event_type='CLOSING_RECOVERED_LATE_PAID',
+                    order['id'],
+                    expected_version=order['version'],
+                    to_status='LATE_PAID',
+                    expected_from={'CLOSING'},
+                    updates=late_updates,
+                    actor='reconciler',
+                    event_type='CLOSING_RECOVERED_LATE_PAID',
+                    detail={
+                        'out_trade_no': out_trade_no,
+                        'paid_fen': verified_paid_fen,
+                        **({'paid_fen_inferred_from_order': True} if paid_inferred else {}),
+                    },
                 )
-                if late:
-                    await publish_order_update(late, provider)
+                if late is None:
+                    return await _bump_closing_retry(order, 'CAS conflict transitioning CLOSING -> LATE_PAID')
+                await asyncio.to_thread(
+                    self._store.update_attempt, out_trade_no, status='PAID',
+                    provider_txn_id=q.provider_txn_id, paid_at=paid_at_ts,
+                )
+                late = await asyncio.to_thread(self._store.get_order, late['id']) or late
+                await publish_order_update(late, provider)
                 rf = await self._refunds.auto_refund(
                     order['id'], reason_code='LATE_PAYMENT_AFTER_CLOSE',
                     reason_detail='Recovered PAID attempt on CLOSING order',
+                    out_trade_no=out_trade_no,
                 )
                 return {'ok': True, 'late_paid': True, 'refund_result': rf}
 
-            if q.state in ('CLOSED', 'EXPIRED', 'NOTPAY'):
+            if q.state in ('CLOSED', 'EXPIRED', 'NOTPAY', 'NOT_FOUND'):
                 await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSED')
                 await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 terminal = 'EXPIRED' if time.time() >= float(order['expires_at']) else 'CANCELLED'
@@ -1374,22 +1473,30 @@ class OrderEngine:
                     await publish_order_closed(done['id'], terminal)
                 return {'ok': True, 'status': terminal}
 
-            # Still OPEN at gateway: retry close_order
+            # Still OPEN/UNKNOWN at gateway: retry close_order (bounded by reconcile_attempts)
             close_res = await adapter.close_order(out_trade_no)
-            if close_res.outcome in ('CLOSED', 'NOT_FOUND'):
-                await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSED')
+            if close_res.outcome in ('CLOSED', 'NOT_FOUND', 'CLOSED_UNREVOKED'):
+                is_unrevoked = close_res.outcome == 'CLOSED_UNREVOKED'
+                await asyncio.to_thread(
+                    self._store.update_attempt,
+                    out_trade_no,
+                    status='UNREVOKED' if is_unrevoked else 'CLOSED',
+                )
                 await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
                 terminal = 'EXPIRED' if time.time() >= float(order['expires_at']) else 'CANCELLED'
                 done = await asyncio.to_thread(
                     self._store.transition_order,
                     order['id'], expected_version=order['version'], to_status=terminal,
-                    expected_from={'CLOSING'}, actor='reconciler', event_type='CLOSING_RETRY_SUCCEEDED',
+                    expected_from={'CLOSING'}, actor='reconciler',
+                    event_type='CLOSING_RETRY_UNREVOKED' if is_unrevoked else 'CLOSING_RETRY_SUCCEEDED',
                 )
                 if done:
                     await publish_order_update(done, provider)
                     await publish_order_closed(done['id'], terminal)
-                return {'ok': True, 'status': terminal}
-            return {'ok': False, 'outcome': close_res.outcome, 'detail': close_res.detail}
+                return {'ok': True, 'unrevoked': is_unrevoked, 'status': terminal}
+            return await _bump_closing_retry(
+                order, f'close_order outcome={close_res.outcome}: {close_res.detail}',
+            )
 
     async def ingest_external_order(
         self,

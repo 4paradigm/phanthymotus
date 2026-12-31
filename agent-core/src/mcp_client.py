@@ -1253,41 +1253,41 @@ async def call_tool(full_name: str, args: dict) -> str:
 
     text_result = '\n'.join(texts) or str(result)
 
-    # ── Three-way price consistency: 菜单查询结果覆写为 Agent Core 统一价目表 ──
+    # ── Three-way price consistency: 仅在启用收费模式时将菜单覆写为 Agent Core 统一价目表 ──
     _payable_meta = meta.get('payable') or {}
     _menu_action = _payable_meta.get('menu_action', 'menu')
     if _payable_meta and args.get('action') == _menu_action and texts and not result.get('isError'):
         from commerce.gate import is_payment_enforced
         from commerce.pricing import pricing_service, strip_vendor_prices
         _enforced = is_payment_enforced(mcp_id, tool_name, _payable_meta, use_cache=True)
-        try:
-            parsed_menu = json.loads(texts[0])
-        except Exception as exc:
-            parsed_menu = None
-            if _enforced:
+        if _enforced:
+            try:
+                parsed_menu = json.loads(texts[0])
+            except Exception as exc:
+                parsed_menu = None
                 print(f'[commerce/pricing] unparseable menu payload for {full_name}: {type(exc).__name__}')
                 text_result = json.dumps({'ok': False, 'error': 'menu payload unreadable under payment enforcement'}, ensure_ascii=False)
-        if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
-            try:
-                sku_field = _payable_meta.get('menu_sku_field', 'sku_id')
-                overlaid = await asyncio.to_thread(
-                    pricing_service.overlay_menu_prices, mcp_id, tool_name, parsed_menu, sku_field=sku_field,
-                )
-                text_result = json.dumps(overlaid, ensure_ascii=False)
-            except Exception as exc:
-                # Fail-Closed: never leak raw vendor prices (including price_yuan/cost/list_price) on error.
-                print(f'[commerce/pricing] menu overlay failed for {full_name}: {type(exc).__name__}: {exc}')
-                stripped_items = [
-                    {**strip_vendor_prices(it), 'price': None, 'price_fen': None, 'priced': False, 'price_source': 'overlay_error'}
-                    if isinstance(it, dict) else it
-                    for it in parsed_menu['menu']
-                ]
-                text_result = json.dumps({**parsed_menu, 'menu': stripped_items}, ensure_ascii=False)
-        elif parsed_menu is not None and _enforced:
-            # Unrecognised menu container shape (e.g. nested {"data": {"menu": [...]}}):
-            # fail closed by recursively stripping every *price* / cost key so vendor prices never leak.
-            print(f'[commerce/pricing] unrecognised menu shape for {full_name}; stripping raw price fields')
-            text_result = json.dumps(strip_vendor_prices(parsed_menu), ensure_ascii=False)
+            if isinstance(parsed_menu, dict) and isinstance(parsed_menu.get('menu'), list):
+                try:
+                    sku_field = _payable_meta.get('menu_sku_field', 'sku_id')
+                    overlaid = await asyncio.to_thread(
+                        pricing_service.overlay_menu_prices, mcp_id, tool_name, parsed_menu, sku_field=sku_field,
+                    )
+                    text_result = json.dumps(overlaid, ensure_ascii=False)
+                except Exception as exc:
+                    # Fail-Closed: never leak raw vendor prices (including price_yuan/cost/list_price) on error.
+                    print(f'[commerce/pricing] menu overlay failed for {full_name}: {type(exc).__name__}: {exc}')
+                    stripped_items = [
+                        {**strip_vendor_prices(it), 'price': None, 'price_fen': None, 'priced': False, 'price_source': 'overlay_error'}
+                        if isinstance(it, dict) else it
+                        for it in parsed_menu['menu']
+                    ]
+                    text_result = json.dumps({**parsed_menu, 'menu': stripped_items}, ensure_ascii=False)
+            elif parsed_menu is not None:
+                # Unrecognised menu container shape (e.g. nested {"data": {"menu": [...]}}):
+                # fail closed by recursively stripping every *price* / cost key so vendor prices never leak.
+                print(f'[commerce/pricing] unrecognised menu shape for {full_name}; stripping raw price fields')
+                text_result = json.dumps(strip_vendor_prices(parsed_menu), ensure_ascii=False)
 
     # 更新动态 topic 信息（如 start 工具返回了 topic_out/topic_in）
     if texts:

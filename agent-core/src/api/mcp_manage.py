@@ -1092,11 +1092,14 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
     # (`config`/`start`/`stop`/`info`). Order actions must execute via Core-bound LLM turns
     # (`event/llm.py`, which sets `current_cashier_card_id_var`) or `/api/orders/*`.
     if from_http and not is_lifecycle_action:
-        return {
-            'code': 403,
-            'message': 'payment_cashier order actions cannot be invoked directly over /api/mcp/agentcore/call',
-            'data': None,
-        }
+        return fastapi.responses.JSONResponse(
+            status_code=403,
+            content={
+                'code': 403,
+                'message': 'payment_cashier order actions cannot be invoked directly over /api/mcp/agentcore/call',
+                'data': None,
+            },
+        )
     # Fail-Closed: for ALL non-lifecycle order actions, Core-bound `current_cashier_card_id_var`
     # MUST be present (set by `event/llm.py` from canvas wiring); never fall back to model-supplied
     # arguments['instance_id'], otherwise an unbound caller could spoof a sibling cashier card.
