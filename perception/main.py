@@ -10,6 +10,7 @@ perception/main.py — Perception Stack bundle 统一入口。
   vop              物体检测（YOLOE-26 + TensorRT）
   visual_depth     单目深度（YOLO26-depth + TensorRT）
   measure          物体可见宽高测量（VOP + 深度 + camera_info）
+  scene_3d         3D 场景感知（零额外 GPU 推理：融合深度 + 可选 VOP，输出 motus.obstacles/1 与 get_scene）
   ocr              文字识别（RapidOCR + TensorRT）
   barcode          扫码（zxing-cpp，二维码/条形码，零模型，按需识别）
   aruco            ArUco 定位（相机光学坐标系位姿，可选监控叠加图）
@@ -246,6 +247,11 @@ class PerceptionBundle:
             from plugins.measure import MeasurePlugin
             self._plugins.append(MeasurePlugin(plugins_cfg["measure"], executor))
             log.info("MeasurePlugin loaded")
+
+        if plugins_cfg.get("scene_3d", {}).get("enabled", False):
+            from plugins.scene_3d import Scene3DPlugin
+            self._plugins.append(Scene3DPlugin(plugins_cfg["scene_3d"], executor))
+            log.info("Scene3DPlugin loaded")
 
         if plugins_cfg.get("pose", {}).get("enabled", False):
             import re, socket
