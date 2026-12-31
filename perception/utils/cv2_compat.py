@@ -18,9 +18,11 @@ container is headless, and some OpenCV code paths call them unconditionally.
 
 from __future__ import annotations
 
+import functools
 import glob
 import importlib.util
 import logging
+import os
 import sys
 
 log = logging.getLogger(__name__)
@@ -64,4 +66,17 @@ def _headless_stub(name: str):
     return lambda *args, **kwargs: None
 
 
-__all__ = ["load_cv2"]
+@functools.lru_cache(maxsize=1)
+def cuda_available() -> bool:
+    """Return True when OpenCV CUDA is built and at least one CUDA GPU is usable."""
+    if os.environ.get("MOTUS_DISABLE_CUDA", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        cv2 = load_cv2()
+        cuda = getattr(cv2, "cuda", None)
+        return bool(cuda is not None and cuda.getCudaEnabledDeviceCount() > 0)
+    except Exception:
+        return False
+
+
+__all__ = ["cuda_available", "load_cv2"]

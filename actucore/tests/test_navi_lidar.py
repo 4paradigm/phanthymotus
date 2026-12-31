@@ -363,3 +363,29 @@ def test_sparse_close_lidar_return_is_never_suppressed_after_clear_scan():
     assert len(plugin._lidar_points) == 1
     assert math.isclose(plugin._lidar_points[0, 0], 0.45, abs_tol=1e-4)
     assert math.isclose(plugin._lidar_points[0, 1], 0.0, abs_tol=1e-4)
+
+
+def test_concurrent_lidar_arrival_during_tick_keeps_lidar_fresh_without_blind_fallback():
+    """A newer LiDAR scan arriving on its callback thread while _place_decision
+    is running advances self._lidar_ms past tick `now_ms`. _safety_observation_ms
+    must use the snapshotted depth['lidar_ms'] so lidar_fresh never flips False
+    and falls back to an older depth timestamp."""
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin({}, None)
+    now_ms = 1_700_000_010_000
+    # Snapshot captured at observation() time: 40 ms old verified LiDAR, 580 ms old depth.
+    depth = {
+        "lidar_verified_mount": True,
+        "lidar_ms": now_ms - 40,
+        "paired_source_ms": now_ms - 580,
+        "received_ms": now_ms - 580,
+    }
+    # Simulate a concurrent LiDAR callback arriving 25 ms AFTER tick `now_ms`.
+    plugin._lidar_ms = now_ms + 25
+    plugin._depth_header_host_time = True
+    plugin._depth_mount_required = True
+
+    safety_ms, lidar_fresh = plugin._safety_observation_ms(depth, now_ms, now_ms)
+    assert lidar_fresh is True
+    assert safety_ms == now_ms - 40

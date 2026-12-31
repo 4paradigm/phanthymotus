@@ -1125,3 +1125,60 @@ class Tracker:
             "position_std_m": round(track.position_std_m, 2),
             "reason": self.last_reason,
         }
+
+
+def backproject_box_to_depth(box, motion, range_m: float, config):
+    """Map a current-frame normalized bbox back to an ego-registered depth frame."""
+    x1, y1, x2, y2 = box
+    if not (0. <= x1 < x2 <= 1. and 0. <= y1 < y2 <= 1.):
+        return None
+    forward, left, yaw = motion
+    c, s = math.cos(yaw), math.sin(yaw)
+    z = max(0.5, float(range_m))
+    intr = config.reactive_intrinsics
+    half_tan = math.tan(config.half_fov_rad)
+
+    def map_x(xn: float) -> float | None:
+        t_now = (xn * intr[0] - 0.5 - intr[2]) / intr[1] if intr is not None else (2. * xn - 1.) * half_tan
+        f_old = c * z + s * (z * t_now) + forward
+        if f_old <= 0.1:
+            return None
+        r_old = -s * z + c * (z * t_now) - left
+        t_old = r_old / f_old
+        if intr is not None:
+            return (t_old * intr[1] + intr[2] + 0.5) / intr[0]
+        return 0.5 + 0.5 * t_old / max(1e-6, half_tan)
+
+    old_x1, old_x2 = map_x(x1), map_x(x2)
+    if old_x1 is None or old_x2 is None:
+        return None
+    lo, hi = max(0., min(old_x1, old_x2)), min(1., max(old_x1, old_x2))
+    if hi - lo < 1e-3:
+        return None
+    return (lo, y1, hi, y2)
+
+
+def coasted_person_mask(obstacles: np.ndarray, track, config, rear: float, use_body: bool):
+    """Mask a briefly coasted/reacquiring person from steering obstacles without masking walls or foreground blockers."""
+    from . import depth as depth_mod
+
+    pf = float(track.position[0]) - (rear / 2. if use_body else 0.)
+    pr = -float(track.position[1])
+    if pf <= 0. or not len(obstacles):
+        return None
+    f, r = obstacles.T
+    near = max(0., pf - config.stop_distance_m)
+    far = pf + max(config.stop_tolerance_m, 0.35)
+    at_goal = (f >= near) & (f <= far)
+    inside = at_goal & (np.abs(r - pr) <= 0.35)
+    if not inside.any():
+        return None
+    adjacent = (at_goal[1:] & at_goal[:-1]
+                & depth_mod._same_surface(f[1:], f[:-1])
+                & (np.abs(r[1:] - r[:-1]) <= 0.12))
+    group = np.cumsum(np.r_[False, ~adjacent])
+    support = np.bincount(group, weights=inside)
+    span = np.bincount(group)
+    associated = 2 * support > span
+    mask = at_goal & associated[group]
+    return mask if mask.any() else None

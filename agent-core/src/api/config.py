@@ -1,3 +1,4 @@
+import logging
 import time
 from urllib.parse import urlparse
 from typing import List
@@ -11,6 +12,7 @@ from tool_config import find_tool
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
+log = logging.getLogger("main")
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
@@ -664,6 +666,9 @@ async def _do_start_project_impl():
                                  control_interface: dict = None,
                                  control_interfaces: dict = None,
                                  camera_info: dict = None,
+                                 slam_inputs: dict = None,
+                                 source_metadata: dict = None,
+                                 input_bindings: dict = None,
                                  scan_info: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
@@ -726,6 +731,19 @@ async def _do_start_project_impl():
             # cards, keyed by topic, so binary `sensor/pointcloud` consumers can
             # verify and transform points into `base_link`.
             args['scan_info'] = scan_info
+
+        if slam_inputs is not None:
+            # Strict consumers get exactly the metadata for their connected
+            # ports. An empty input_metadata is still meaningful: it disables
+            # Perception's legacy ROS inference instead of inventing evidence.
+            args.update(slam_inputs)
+        else:
+            if source_metadata:
+                # Depth -> pointcloud can propagate provenance without changing
+                # the contract for ordinary older or display-only cards.
+                args['input_metadata'] = source_metadata
+            if input_bindings:
+                args['input_bindings'] = input_bindings
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -979,6 +997,75 @@ async def _do_start_project_impl():
                     out[topic] = entry
         return out
 
+    def _tool_of(card: dict) -> dict | None:
+        mcp_id, tool_name = card.get('mcpId'), card.get('toolName')
+        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+            if mcp.get('id') != mcp_id:
+                continue
+            for tool in mcp.get('tools') or []:
+                if isinstance(tool, dict) and tool.get('name') == tool_name:
+                    return tool
+        return None
+
+    def _requires_slam_metadata(card: dict) -> bool:
+        """Opt-in strictly from the consumer's declared inputSchema."""
+        tool = _tool_of(card)
+        return ((tool.get('inputSchema') or {}).get('x-slam-input-contract')
+                == 'motus.slam_input/1') if tool else False
+
+    def _consumer_input_ports(card: dict) -> list:
+        tool = _tool_of(card)
+        return (tool.get('topic_in') or []) if tool else []
+
+    def _upstream_slam_inputs(card_id: str, input_ports: list) -> dict:
+        from api.slam_metadata import collect_slam_inputs
+        inbound = [c for c in connections if c.get('toCardId') == card_id]
+        return collect_slam_inputs(inbound, resolved_info, _topic_of_connection, input_ports=input_ports)
+
+    def _requires_source_metadata(card: dict) -> bool:
+        """Opt-in strictly from the consumer's declared inputSchema."""
+        tool = _tool_of(card)
+        return ((tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True) if tool else False
+
+    def _upstream_source_metadata(card_id: str) -> dict:
+        from api.slam_metadata import collect_connected_metadata
+        inbound = [c for c in connections if c.get('toCardId') == card_id]
+        return collect_connected_metadata(inbound, resolved_info, _topic_of_connection)
+
+    def _port_format(out_list: list, port_idx: int) -> str:
+        if 0 <= port_idx < len(out_list):
+            return str(out_list[port_idx].get('format') or '')
+        return str(out_list[0].get('format') or '') if len(out_list) == 1 else ''
+
+    def _format_of_connection(conn: dict) -> str:
+        from_card_id = conn.get('fromCardId', '')
+        port_idx = _source_port_index(conn)
+        fmt = _port_format(resolved_topics.get(from_card_id) or [], port_idx)
+        if not fmt:
+            fmt = str(conn.get('format') or '')
+        from_card = next((c for c in cards if c.get('id') == from_card_id), None)
+        if not fmt:
+            fmt = _port_format((from_card or {}).get('topicOut') or [], port_idx)
+        if not fmt and from_card:
+            tool = _tool_of(from_card)
+            if tool:
+                fmt = _port_format(tool.get('topic_out') or [], port_idx)
+        return fmt
+
+    def _requires_input_bindings(card: dict) -> bool:
+        tool = _tool_of(card)
+        return ((tool.get('inputSchema') or {}).get('x-input-bindings') is True) if tool else False
+
+    def _upstream_input_bindings(card_id: str) -> dict:
+        """Explicit `{topic: format}` bindings for connected inputs on canvas."""
+        out: dict = {}
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            topic = _topic_of_connection(conn)
+            fmt = _format_of_connection(conn)
+            if topic and fmt and topic not in out:
+                out[topic] = fmt
+        return out
+
     def _upstream_scan_info(card_id: str) -> dict:
         """LiDAR frame/mount declarations (`motus.scan/1`) from upstream sources, keyed by topic."""
         out: dict = {}
@@ -1105,6 +1192,12 @@ async def _do_start_project_impl():
     # input_topic exactly as the old "sources first" phase gave it.
     for card in all_ordered:
         input_topic, input_topics, unresolved = _resolve_input_topics(card.get('id', ''))
+        slam_consumer = _requires_slam_metadata(card)
+        input_ports = _consumer_input_ports(card) if slam_consumer else []
+        if slam_consumer:
+            from api.slam_metadata import is_optional_rgb_connection
+            unresolved = [conn for conn in unresolved
+                          if not is_optional_rgb_connection(conn, input_ports)]
         if unresolved:
             # Starting it anyway is what made this class of bug invisible: the
             # card comes up subscribed to nothing and reports 已就绪. Fail it
@@ -1131,10 +1224,53 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
+        slam_inputs = None
+        if slam_consumer:
+            try:
+                slam_inputs = _upstream_slam_inputs(card.get('id', ''), input_ports)
+                # Unavailable optional RGB wires are diagnosed but not passed as
+                # subscriptions. Required inputs retain their strict routing.
+                topics = list(slam_inputs['input_bindings'])
+                input_topic = topics[0] if len(topics) == 1 else ''
+                input_topics = topics if len(topics) > 1 else []
+            except ValueError as error:
+                tool_name = card.get('toolName', '')
+                message = f'SLAM 输入路由失败: {error}'
+                # Keep producer/canvas-controlled text on one bounded log line.
+                # The event below retains the full diagnostic for the UI.
+                log_detail = repr(f'{tool_name}: {message}'[:1024])
+                log.warning('[start-project] %s', log_detail[:1024])
+                await push_event({'type': 'project_start_item', 'payload': {
+                    'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
+                    'status': 'error', 'message': message,
+                }})
+                errors.append(f'{tool_name} ({card.get("id", "")})')
+                continue
+
+        source_metadata = None
+        if slam_inputs is None and _requires_source_metadata(card):
+            try:
+                source_metadata = _upstream_source_metadata(card.get('id', ''))
+            except ValueError as error:
+                tool_name = card.get('toolName', '')
+                message = f'上游采集元数据冲突: {error}'
+                await push_event({'type': 'project_start_item', 'payload': {
+                    'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
+                    'status': 'error', 'message': message,
+                }})
+                errors.append(f'{tool_name} ({card.get("id", "")})')
+                continue
+
+        input_bindings = None
+        if slam_inputs is None and _requires_input_bindings(card):
+            input_bindings = _upstream_input_bindings(card.get('id', ''))
+
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')),
+                                 slam_inputs=slam_inputs, source_metadata=source_metadata,
+                                 input_bindings=input_bindings,
                                  scan_info=_upstream_scan_info(card.get('id', '')))
 
     # 有 card 失败 → 全部回滚，不标记 running

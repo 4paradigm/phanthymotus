@@ -26,6 +26,9 @@ def dispose_node(executor, node, *, label: str = "") -> None:
     name = label or getattr(node, "get_name", lambda: type(node).__name__)()
     try:
         executor.remove_node(node)
+        wake = getattr(executor, "wake", None)
+        if callable(wake):
+            wake()
     except Exception as error:
         log.warning("failed to remove ROS node %r from executor: %s", name, error)
     try:

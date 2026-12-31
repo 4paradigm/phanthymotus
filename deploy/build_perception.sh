@@ -106,7 +106,13 @@ fi
 
 select_mirror
 
-do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS[@]}"
+if [ "${DOCKERFILE}" = "${REPO_ROOT}/perception/Dockerfile.jetson" ]; then
+    # perception/Dockerfile.jetson uses BuildKit cache/bind mounts; scope
+    # DOCKER_BUILDKIT=1 to this command so it does not leak into the shell.
+    DOCKER_BUILDKIT=1 do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS[@]}"
+else
+    do_build "${DOCKERFILE}" "${BUILD_CONTEXT}" "${FULL_IMAGE}" "${BUILD_ARGS[@]}"
+fi
 
 if ${PUSH_ENABLED}; then
     do_push "${FULL_IMAGE}"

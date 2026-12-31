@@ -86,9 +86,11 @@ def _filter_and_bin(
 
     points = np.column_stack((forward, right)).astype(np.float64, copy=False)
     obstacles = points[near]
+    rear_coverage = bool(np.any(points[:, 0] < -0.15))
     return obstacles, {
         "raw_count": raw_count, "kept_count": len(obstacles),
         "verified_mount": verified_mount, "far_returns": points[~near],
+        "rear_coverage": rear_coverage,
     }
 
 

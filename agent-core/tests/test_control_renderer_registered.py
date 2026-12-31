@@ -47,6 +47,7 @@ class ControlRendererRegistration(unittest.TestCase):
         for view, _ in REGISTRATIONS:
             names = _renderers_array((WEB / view).read_text())
             with self.subTest(view=view):
+                self.assertIn('ControlRenderer', names, f'{view} renderer list omits ControlRenderer')
                 index = names.index('ControlRenderer')
                 for catch_all in ('TextRenderer', 'ActivityRenderer'):
                     if catch_all in names:

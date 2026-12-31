@@ -1,0 +1,58 @@
+--- a/corelib/src/Rtabmap.cpp
++++ b/corelib/src/Rtabmap.cpp
+@@ -1681,6 +1681,55 @@
+ 		else
+ 		{
+ 			newPose = _mapCorrection * signature->getPose();
++			const auto & links = signature->getLinks();
++			if(_memory->isIncremental() && !_optimizeFromGraphEnd && !_graphOptimizer->isSlam2d() &&
++			   !rehearsedId && externalStats.count("Motus/GravityAlignedOdometry/") &&
++			   !signature->getPose().isNull())
++			{
++				const Link * neighbor = 0;
++				for(const auto & entry : links)
++				{
++					if(entry.second.type() == Link::kNeighbor)
++					{
++						neighbor = &entry.second;
++						break;
++					}
++				}
++				if(neighbor != 0)
++				{
++					const int previousId = neighbor->to();
++					const auto anchor = _optimizedPoses.find(previousId);
++					if(anchor != _optimizedPoses.end())
++					{
++						const Signature * previous = _memory->getSignature(previousId);
++						UASSERT(previous != 0);
++						if(!previous->getPose().isNull())
++						{
++							// Propagate both translation and orientation with the yaw-only map
++							// correction so horizontal odometry does not leak into map z and
++							// consecutive gravity-aligned frames do not shear into a staircase.
++							const Transform & prevOdom = previous->getPose();
++							const Transform & currOdom = signature->getPose();
++							const Transform anchorCorrection = anchor->second * prevOdom.inverse();
++							float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
++							anchorCorrection.getEulerAngles(roll, pitch, yaw);
++							const Transform yawOnly(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, yaw);
++							const Transform deltaOdom(
++								currOdom.x() - prevOdom.x(),
++								currOdom.y() - prevOdom.y(),
++								currOdom.z() - prevOdom.z(),
++								0.0f, 0.0f, 0.0f);
++							const Transform rotatedDelta = yawOnly * deltaOdom;
++							const Transform levelRotation = yawOnly * currOdom.rotation();
++							newPose = Transform(
++								levelRotation.r11(), levelRotation.r12(), levelRotation.r13(), anchor->second.x() + rotatedDelta.x(),
++								levelRotation.r21(), levelRotation.r22(), levelRotation.r23(), anchor->second.y() + rotatedDelta.y(),
++								levelRotation.r31(), levelRotation.r32(), levelRotation.r33(), anchor->second.z() + rotatedDelta.z());
++							_mapCorrection = newPose * currOdom.inverse();
++						}
++					}
++				}
++			}
+ 		}
+ 
+ 		// Get statistics about the closest node in the graph
