@@ -336,6 +336,9 @@ class KinematicTree:
         self.has_rotational_torso_pitch: bool = self._detect_rotational_torso_pitch()
         self.max_reach_m: float = self._estimate_max_reach_m()
         self.support_radius_m: float | None = self._descriptor_support_radius_m()
+        self.total_mass_kg: float = sum(
+            float(inert.mass) for inert in self.inertials.values() if float(inert.mass) > 0.0
+        )
         # Precompute downstream link subtree for each actuated joint (for diagonal kinetic-energy inertia)
         self._subtree_links: list[tuple[str, ...]] = self._build_subtree_links()
 

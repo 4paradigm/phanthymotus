@@ -505,7 +505,9 @@ class SpatialActionSequencePlugin:
                 "workspace_guard_active": self._collision.workspace_guard_active if self._collision is not None else False,
                 "workspace_z_min_m": self._eff_workspace_z_min_m,
                 "floor_guard_active": self._collision.floor_z_m is not None if self._collision is not None else False,
-                "com_guard_active": self._tree.support_radius_m is not None if self._tree is not None else False,
+                "com_guard_active": (
+                    self._tree.support_radius_m is not None and self._tree.total_mass_kg > 1.0
+                ) if self._tree is not None else False,
                 "self_collision_check": self._self_collision_check,
                 "collision_margin_m": self._eff_collision_margin_m,
                 "urdf_topic": self._eff_urdf_topic_override or self._downstream_descriptor.get("urdf_topic", ""),

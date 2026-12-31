@@ -142,7 +142,7 @@ def build_tool_schema(
                 },
                 "tracks": {
                     "type": "object",
-                    "description": "分部件独立并行轨道字典（与 steps 二选一；适合双臂同时画不同图形/连续循环，如 {\"left_arm\":[[x1,y1,z1],[x2,y2,z2],...],\"right_arm\":{\"center\":[x,y,z],\"radius\":0.08,\"plane\":\"yz\",\"angle_deg\":360}}）：圆弧 plane 取值 yz=身前正面竖直画布（默认，x 固定、y 左右、z 上下）、xy=水平桌面（z 固定）、xz=身体侧面竖直面（y 固定）；自动并行平滑入场到各轨道起点，并将各部件周期自动时间对齐为 1:1 同拍无缝轨迹（repeat=-1 持续循环，闭合图形自动首尾相接）",
+                    "description": "分部件独立并行轨道字典（与 steps 二选一；适合双臂同时画不同图形/连续循环，如 {\"left_arm\":[[x1,y1,z1],[x2,y2,z2],...],\"right_arm\":{\"center\":[x,y,z],\"radius\":0.08,\"plane\":\"yz\",\"angle_deg\":360}}）：圆弧 plane 取值 yz=身前正面竖直画布（默认，x 固定、y 左右、z 上下）、xy=水平桌面（z 固定）、xz=身体侧面竖直面（y 固定）；需控末端朝向时顶点可传 7 维 [x,y,z,qx,qy,qz,qw] 或字典附带 quat_xyzw / keep_orientation=true；自动并行平滑入场到各轨道起点，并将各部件周期自动时间对齐为 1:1 同拍无缝轨迹（repeat=-1 持续循环，闭合图形自动首尾相接）",
                 },
                 "repeat": {
                     "type": "integer",

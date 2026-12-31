@@ -1082,6 +1082,7 @@ class TrajectoryPlanner:
 
         used_indices: set[int] = set()
         part_pts_base: dict[str, list[np.ndarray]] = {}
+        part_rots_base: dict[str, list[np.ndarray | None]] = {}
         axes_map = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
 
         for pname, spec in tracks.items():
@@ -1101,6 +1102,7 @@ class TrajectoryPlanner:
 
             p0, R0 = self.tree.part_pose(pname, fk0)
             pts_dense: list[np.ndarray] = []
+            rots_dense: list[np.ndarray | None] = []
 
             if isinstance(spec, dict) and ("center" in spec or "arc" in spec):
                 arc_obj = spec.get("arc") if isinstance(spec.get("arc"), dict) else spec
@@ -1116,7 +1118,11 @@ class TrajectoryPlanner:
                 if plane_low not in axes_map:
                     raise PlanError("invalid_plane", f"tracks[{pname!r}] arc plane must be xy|xz|yz, got {plane_low!r}")
                 ax1, ax2, ax_n = axes_map[plane_low]
-                c_base, _, _ = self.frames.transform_pose_to_base(tr_frame, raw_c, None, current_pos=p0, current_R=R0)
+                raw_q = arc_obj.get("quat_xyzw", spec.get("quat_xyzw"))
+                keep_ori = bool(arc_obj.get("keep_orientation", spec.get("keep_orientation", False)))
+                c_base, _, R_const = self.frames.transform_pose_to_base(tr_frame, raw_c, raw_q, current_pos=p0, current_R=R0)
+                if R_const is None and keep_ori:
+                    R_const = R0.copy()
                 ang_deg = _opt_float(arc_obj.get("angle_deg", spec.get("angle_deg")), 360.0, f"tracks.{pname}.angle_deg")
                 start_deg = _opt_float(arc_obj.get("start_angle_deg", spec.get("start_angle_deg")), 0.0, f"tracks.{pname}.start_angle_deg")
                 pitch_m = _opt_float(arc_obj.get("pitch_m", spec.get("pitch_m")), 0.0, f"tracks.{pname}.pitch_m")
@@ -1131,10 +1137,15 @@ class TrajectoryPlanner:
                     p_k[ax2] = c_base[ax2] + r * math.sin(th)
                     p_k[ax_n] = c_base[ax_n] + frac * pitch_m
                     pts_dense.append(p_k)
+                    rots_dense.append(R_const)
             else:
+                default_q = None
+                keep_ori = False
                 if isinstance(spec, dict):
                     raw_wps = spec.get("waypoints") or spec.get("poses") or spec.get("positions")
                     tr_frame = str(spec.get("frame", frame))
+                    default_q = spec.get("quat_xyzw")
+                    keep_ori = bool(spec.get("keep_orientation", False))
                 elif isinstance(spec, list):
                     raw_wps = spec
                     tr_frame = frame
@@ -1143,26 +1154,39 @@ class TrajectoryPlanner:
                 if not isinstance(raw_wps, list) or len(raw_wps) < 2:
                     raise PlanError("invalid_track", f"tracks[{pname!r}] vertex list needs at least 2 points")
                 verts: list[np.ndarray] = []
+                vert_rots: list[np.ndarray | None] = []
                 for wp in raw_wps:
-                    if not isinstance(wp, (list, tuple)) or len(wp) < 3:
-                        raise PlanError("invalid_track", f"tracks[{pname!r}] waypoint must be [x,y,z]")
-                    pb, _, _ = self.frames.transform_pose_to_base(tr_frame, wp[:3], None, current_pos=p0, current_R=R0)
+                    if not isinstance(wp, (list, tuple)) or len(wp) not in (3, 7):
+                        raise PlanError("invalid_track", f"tracks[{pname!r}] waypoint must be [x,y,z] or [x,y,z,qx,qy,qz,qw]")
+                    wp_q = list(wp[3:7]) if len(wp) == 7 else default_q
+                    pb, _, Rb = self.frames.transform_pose_to_base(tr_frame, wp[:3], wp_q, current_pos=p0, current_R=R0)
+                    if Rb is None and keep_ori:
+                        Rb = R0.copy()
                     verts.append(pb)
+                    vert_rots.append(Rb)
                 if is_periodic and float(np.linalg.norm(verts[-1] - verts[0])) > 5e-3:
                     verts.append(verts[0].copy())
+                    vert_rots.append(vert_rots[0].copy() if vert_rots[0] is not None else None)
                 pts_dense.append(verts[0].copy())
+                rots_dense.append(vert_rots[0])
                 for i in range(len(verts) - 1):
                     seg_len = float(np.linalg.norm(verts[i + 1] - verts[i]))
                     n_sub = max(2, int(math.ceil(seg_len / 0.025)))
+                    Ra, Rb = vert_rots[i], vert_rots[i + 1]
                     for s in range(1, n_sub + 1):
                         a = s / float(n_sub)
                         pts_dense.append((1.0 - a) * verts[i] + a * verts[i + 1])
+                        if Ra is not None and Rb is not None:
+                            rots_dense.append(_slerp(Ra, Rb, a))
+                        else:
+                            rots_dense.append(Rb if Rb is not None else Ra)
 
             part_pts_base[pname] = pts_dense
+            part_rots_base[pname] = rots_dense
 
         # 1. Parallel entry to all track start points simultaneously
         entry_tasks = [
-            TaskTarget(part=pname, mode="pose", position=pts[0])
+            TaskTarget(part=pname, mode="pose", position=pts[0], rotation=part_rots_base[pname][0])
             for pname, pts in part_pts_base.items()
         ]
         sr_entry = self.solver.solve_ik(
@@ -1196,13 +1220,15 @@ class TrajectoryPlanner:
         # For closed periodic loops on redundant arms (e.g. 7-DoF), run a limit-cycle warm-start
         # pass and smoothly distribute any tiny residual nullspace wrap across the whole cycle so
         # there is never an extra unwinding/resetting swing at the loop seam.
-        def _solve_track_pass(pname: str, pts: list[np.ndarray], q_seed: np.ndarray) -> list[np.ndarray]:
+        def _solve_track_pass(
+            pname: str, pts: list[np.ndarray], rots: list[np.ndarray | None], q_seed: np.ndarray
+        ) -> list[np.ndarray]:
             q_iter = q_seed.copy()
             knots_out = [q_seed.copy()]
             for k in range(1, len(pts)):
                 sr_k = self.solver.solve_ik(
                     q_iter,
-                    [TaskTarget(part=pname, mode="pose", position=pts[k])],
+                    [TaskTarget(part=pname, mode="pose", position=pts[k], rotation=rots[k])],
                     q_obs=q_obs,
                     allow_shared_ancestors=False,
                     max_iters=45,
@@ -1233,7 +1259,8 @@ class TrajectoryPlanner:
         part_durs: dict[str, float] = {}
         for pname, pts in part_pts_base.items():
             p_idx = self.tree.parts[pname].act_indices
-            knots_p = _solve_track_pass(pname, pts, q_entry)
+            rots = part_rots_base[pname]
+            knots_p = _solve_track_pass(pname, pts, rots, q_entry)
             if is_periodic and float(np.linalg.norm(pts[-1] - pts[0])) <= 5e-3:
                 drift = max((abs(float(knots_p[-1][i] - knots_p[0][i])) for i in p_idx), default=0.0)
                 if drift > 0.03:
@@ -1241,7 +1268,7 @@ class TrajectoryPlanner:
                     q_seed2 = q_entry.copy()
                     for i in p_idx:
                         q_seed2[i] = knots_p[-1][i]
-                    knots_p2 = _solve_track_pass(pname, pts, q_seed2)
+                    knots_p2 = _solve_track_pass(pname, pts, rots, q_seed2)
                     drift2 = max((abs(float(knots_p2[-1][i] - knots_p2[0][i])) for i in p_idx), default=0.0)
                     if drift2 <= drift:
                         knots_p = knots_p2
@@ -1260,7 +1287,7 @@ class TrajectoryPlanner:
                                 q_blend[i] = max(self.tree.act_lower[i], min(self.tree.act_upper[i], q_blend[i]))
                         sr_fix = self.solver.solve_ik(
                             q_blend,
-                            [TaskTarget(part=pname, mode="pose", position=pts[k])],
+                            [TaskTarget(part=pname, mode="pose", position=pts[k], rotation=rots[k])],
                             q_obs=q_obs,
                             allow_shared_ancestors=False,
                             max_iters=20,

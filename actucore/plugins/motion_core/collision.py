@@ -208,7 +208,7 @@ class CollisionChecker:
                     uj = self.tree.joints.get(self.tree.act_joint_names[idx])
                     if uj is not None:
                         manipulator_links.add(uj.child)
-        fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
+        fk_nom = self.tree.forward_kinematics(self.tree.q_urdf_neutral)
         for cap in self.capsules:
             if cap.link in manipulator_links or cap.link not in fk_nom:
                 continue
@@ -395,7 +395,7 @@ class CollisionChecker:
         must be declared explicitly in ``descriptor.disabled_collision_pairs``.
         """
         new_check_pairs: list[tuple[int, int]] = []
-        fk_nom = self.tree.forward_kinematics(self.tree.q_nom)
+        fk_nom = self.tree.forward_kinematics(self.tree.q_urdf_neutral)
         n = len(self.capsules)
         for i in range(n):
             ca = self.capsules[i]

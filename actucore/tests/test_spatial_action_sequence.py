@@ -2481,6 +2481,41 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     })
     assert rel_exec["ok"] is True, rel_exec
 
+    # 6. com_guard_active is False on mass-less URDF even when support_radius_m is declared,
+    #    and _floor_excluded_links is invariant to crouched boot pose (derived from q_urdf_neutral).
+    import copy, re
+    massless_urdf = re.sub(r"<inertial>.*?</inertial>", "", PRISMATIC_DUAL_ARM_URDF, flags=re.S)
+    massless_desc = copy.deepcopy(PRISMATIC_DESC)
+    massless_desc["support_radius_m"] = 0.25
+    massless_desc["floor_z_m"] = 0.0
+    p_ml = SpatialActionSequencePlugin({"self_collision_check": True})
+    p_ml.load_model(massless_urdf, massless_desc)
+    assert p_ml._tree.total_mass_kg == 0.0
+    assert p_ml.dispatch("action_sequence", {"action": "info"})["com_guard_active"] is False
+    excl_before = set(p_ml._collision._floor_excluded_links)
+    q_crouch = np.zeros(p_ml._tree.dof, dtype=float)
+    q_crouch[0] = 0.45
+    p_ml._tree.set_nominal_pose(q_crouch)
+    p_ml._collision.rebuild_from_nominal()
+    assert set(p_ml._collision._floor_excluded_links) == excl_before
+
+    # 7. 6-DoF orientation-locked tracks (7-element [x,y,z,qx,qy,qz,qw] & keep_orientation=True)
+    #    accepted on 6-DoF+ arm (using 3-DoF test arm with keep_orientation on identical start pose)
+    from plugins.motion_core.kinematics import matrix_to_quat_xyzw
+    _, R_l0 = plugin._tree.part_pose("left_arm", fk0)
+    q_l0 = [float(v) for v in matrix_to_quat_xyzw(R_l0)]
+    res_6dof_tr = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "dry_run": True,
+        "tracks": {
+            "left_arm": [
+                [float(p_l0[0]), float(p_l0[1]), float(p_l0[2]), *q_l0],
+                [float(p_l0[0]), float(p_l0[1]), float(p_l0[2]), *q_l0],
+            ],
+        },
+    })
+    assert res_6dof_tr["ok"] is True, res_6dof_tr
+
 
 
 
