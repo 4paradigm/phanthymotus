@@ -211,11 +211,21 @@ class SavedNavigationNode(Node):
             if not self._inactive() and self._anchor is not None and self._latest is not None:
                 now = time.monotonic()
                 max_match_age_s = max(self._stream.max_age_s, _MAX_MATCH_BRIDGE_S)
-                if (now - self._latest[3] > self._stream.max_age_s
-                        or now - self._anchor[3] > max_match_age_s):
+                age_odom = now - self._latest[3]
+                age_scan = now - self._anchor[3]
+                stationary = False
+                if age_odom <= self._stream.max_age_s:
+                    try:
+                        delta = np.linalg.solve(self._anchor[2], self._latest[1])
+                        dist = float(np.linalg.norm(delta[:2, 3]))
+                        dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
+                        stationary = (dist <= 0.10 and dyaw <= math.radians(5.0))
+                    except np.linalg.LinAlgError:
+                        stationary = False
+                if age_odom > self._stream.max_age_s or (age_scan > max_match_age_s and not stationary):
                     # Missing odometry or exceeding the dead-reckoning bridge window
-                    # revokes driving permission. Keep the old geometric hypothesis
-                    # as a guess for the next measured scan.
+                    # while moving revokes driving permission. Keep the old geometric
+                    # hypothesis as a guess for the next measured scan.
                     self._pose_status('lost', self._anchor[0])
                     self._anchor = None
                     loc = getattr(self, '_native_localizer', None)
@@ -223,7 +233,7 @@ class SavedNavigationNode(Node):
                         loc._locked = False
                 elif now - float(getattr(self, '_last_pose_pub_mono', 0.0)) >= 0.25:
                     # Keep motus.map_pose/1 fresh at 4 Hz during brief VO coasting pauses
-                    # while still strictly within max_age_s and _MAX_MATCH_BRIDGE_S.
+                    # or while parked stationary.
                     self._publish_current()
 
     def _maybe_republish_grid(self):
@@ -571,8 +581,12 @@ class SavedNavigationNode(Node):
         max_dist_m = 20.0
         # Allow full 180-deg U-turns when live odometry is fresh; keep 120-deg bound on stale odom.
         max_dyaw_rad = math.pi + 1e-3 if age_odom < 0.3 else math.radians(120)
-        if (stamp < matched or stamp - matched > max_match_age_s * 1e9
-                or age_odom > self._stream.max_age_s or age_scan > max_match_age_s
+        # While parked stationary with fresh live odometry, pose cannot drift:
+        # keep localization alive instead of dropping to `lost` after 15 s idle.
+        stationary = (age_odom <= self._stream.max_age_s and dist <= 0.10 and dyaw <= math.radians(5.0))
+        if (stamp < matched
+                or age_odom > self._stream.max_age_s
+                or (not stationary and (stamp - matched > max_match_age_s * 1e9 or age_scan > max_match_age_s))
                 or dist > max_dist_m or dyaw > max_dyaw_rad):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
                      (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))
@@ -584,11 +598,13 @@ class SavedNavigationNode(Node):
             return
         current = map_from_body @ delta
         self._last_pose_pub_mono = now
+        pub_match_stamp = stamp if (stationary and (stamp - matched > max_match_age_s * 1e9 or age_scan > max_match_age_s)) else matched
+        pub_match_age_ms = max(0, int(round((age_odom if stationary and age_scan > max_match_age_s else age_scan) * 1000)))
         self._pose_status('localized', stamp, child_frame_id=child, x=float(current[0, 3]),
                           y=float(current[1, 3]), yaw=math.atan2(current[1, 0], current[0, 0]),
-                          last_match_stamp_ms=int(matched // 1000000),
+                          last_match_stamp_ms=int(pub_match_stamp // 1000000),
                           pose_age_ms=max(0, int(round(age_odom * 1000))),
-                          match_age_ms=max(0, int(round(age_scan * 1000))))
+                          match_age_ms=pub_match_age_ms)
 
     def _on_native_localized(self, stamp_ns, map_from_body, odom_at_match, received_mono, diag):
         with self._condition:
@@ -745,7 +761,7 @@ class SavedNavigationNode(Node):
                         float(map_from_body[0, 3]), float(map_from_body[1, 3]),
                     )
                     return
-                if self._has_rgb_sub and inliers < 35:
+                if self._has_rgb_sub and inliers < 30:
                     cand = getattr(self, '_cold_candidate', None)
                     confirmed = False
                     if cand is not None and (received_mono - cand[3]) <= 12.0:
@@ -774,12 +790,14 @@ class SavedNavigationNode(Node):
                         return
                 self._cold_candidate = None
                 applied = map_from_body
-            self._anchor = (stamp_ns, applied, odom_at_match, received_mono)
+            now_mono = time.monotonic()
+            anchor_recv = max(float(received_mono), now_mono - 1.0)
+            self._anchor = (stamp_ns, applied, odom_at_match, anchor_recv)
             loc = getattr(self, '_native_localizer', None)
             if loc is not None:
                 loc._locked = True
-            self._last_localized_pose = (time.monotonic(), applied.copy())
-            self._last_localized_anchor = (stamp_ns, applied.copy(), odom_at_match.copy(), time.monotonic())
+            self._last_localized_pose = (now_mono, applied.copy())
+            self._last_localized_anchor = (stamp_ns, applied.copy(), odom_at_match.copy(), now_mono)
             self._publish_current()
             if prev_state != 'localized' and self._status.get('state') == 'localized':
                 log.info('[saved_nav] native RTAB-Map localized: loop=%s prox=%s inliers=%s xy=(%.2f,%.2f)',
