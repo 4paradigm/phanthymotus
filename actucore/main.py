@@ -434,7 +434,7 @@ def main():
     rclpy.init()
     # Cap executor worker threads to avoid GIL contention on many-core hosts
     # (e.g. 12-core Jetson Orin) while keeping concurrent sensor/service callbacks responsive.
-    executor = rclpy.executors.MultiThreadedExecutor(num_threads=4)
+    executor = rclpy.executors.MultiThreadedExecutor(num_threads=6)
     _bundle  = ActuCoreBundle(cfg, executor)
 
     spin_thread = threading.Thread(target=_spin_executor, args=(executor,), daemon=True, name="actucore_spin")

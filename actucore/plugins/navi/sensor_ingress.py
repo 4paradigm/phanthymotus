@@ -301,7 +301,7 @@ class SensorIngressMixin:
                                  history=HistoryPolicy.KEEP_LAST)
             node.create_subscription(String, bound["navigation_map"],
                                      lambda msg: self._on_map_input("navigation_map", msg, node),
-                                     profile, **_cb_kwargs(obs_group))
+                                     profile, **_cb_kwargs(_new_callback_group(node)))
         if bound["lidar"]:
             lidar_topic = bound["lidar"]
             if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):
@@ -310,7 +310,7 @@ class SensorIngressMixin:
             node.create_subscription(
                 UInt8MultiArray, lidar_topic,
                 lambda message: self._on_lidar_pointcloud(message, node=node), qos,
-                **_cb_kwargs(obs_group),
+                **_cb_kwargs(_new_callback_group(node)),
             )
         return bound, ""
 
