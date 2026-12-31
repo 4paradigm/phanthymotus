@@ -618,13 +618,13 @@ def test_following_error_rad_defaults_and_safety_bounds_consistent():
     assert set(cfg_props.keys()) == set(sample_vals.keys())
     for key in cfg_props:
         assert plugin.dispatch("action_sequence", {"action": "config", key: sample_vals[key]})["ok"] is True
-    # Out-of-range speed (> 1.0 or < 0.05) is rejected with invalid_speed instead of silently clamped
+    # Out-of-range speed (> 0.8 or < 0.05) is rejected with invalid_speed instead of silently clamped
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     # Changing urdf_topic invalidated the cached model on restart; reload it for the speed check
     assert plugin._tree is None
     plugin.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
     plugin.update_joint_state(PRISMATIC_DESC["joint_names"], [0.0] * PRISMATIC_DESC["dof"], stamp_ms=int(time.time() * 1000))
-    bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.2})
+    bad_fast = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 1.0})
     assert bad_fast["ok"] is False and bad_fast["error_code"] == "invalid_speed"
     bad_slow = plugin.dispatch("action_sequence", {"action": "movej", "part": "right_arm", "target": {"r_j1": 0.05}, "speed": 0.01})
     assert bad_slow["ok"] is False and bad_slow["error_code"] == "invalid_speed"
@@ -2441,13 +2441,22 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     p_l_end = plugin._tree.part_pose("left_arm", plugin._tree.forward_kinematics(cycle[-1]))[0]
     assert float(np.linalg.norm(p_l_end - p_l_start)) < 0.015
 
-    # 2. Dispatch via MCP execute returns status='looping'
+    # 2. Dispatch via MCP execute (both dict and canvas JSON-string tracks) returns status='looping'
+    import json as _json
     res = plugin.dispatch("action_sequence", {
         "action": "execute",
         "tracks": {"left_arm": sq, "right_arm": {"center": circle_c, "radius": 0.03}},
         "repeat": -1,
     })
     assert res["ok"] is True and res["status"] == "looping" and res["segments"] == 2
+    res_json_str = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "tracks": _json.dumps({"left_arm": sq, "right_arm": {"center": circle_c, "radius": 0.03}}),
+        "repeat": -1,
+    })
+    assert res_json_str["ok"] is True and res_json_str["status"] == "looping"
+    # Verify periodic seam has no abrupt joint-space jump (wrap delta bounded by single-step velocity)
+    assert float(np.max(np.abs(cycle[-1] - cycle[0]))) < 0.08
 
     # 3. Passing both steps and tracks fails closed with conflicting_arguments
     bad = plugin.dispatch("action_sequence", {

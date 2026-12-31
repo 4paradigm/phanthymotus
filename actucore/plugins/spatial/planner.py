@@ -1192,22 +1192,13 @@ class TrajectoryPlanner:
             )
         q_entry = sr_entry.q_next.copy()
 
-        segments: list[TrajectorySegment] = []
-        total_dur = 0.0
-        min_clear = float("inf")
-        if float(np.max(np.abs(q_entry - q_cur))) > 1e-3:
-            entry_samples, entry_dur = self._time_sync_joint_path([q_cur, q_entry], speed=speed, periodic=False)
-            min_clear = min(min_clear, self._check_path_collision(entry_samples, q_obs))
-            segments.append(TrajectorySegment(waypoints=entry_samples, label="tracks_entry", speed=speed))
-            total_dur += entry_dur
-        loop_start_seg = len(segments)
-
-        # 2. Solve each part's own Cartesian track continuously from q_entry
-        part_knots: dict[str, list[np.ndarray]] = {}
-        part_durs: dict[str, float] = {}
-        for pname, pts in part_pts_base.items():
-            q_iter = q_entry.copy()
-            knots_p = [q_entry.copy()]
+        # 2. Solve each part's own Cartesian track continuously from q_entry.
+        # For closed periodic loops on redundant arms (e.g. 7-DoF), run a limit-cycle warm-start
+        # pass and smoothly distribute any tiny residual nullspace wrap across the whole cycle so
+        # there is never an extra unwinding/resetting swing at the loop seam.
+        def _solve_track_pass(pname: str, pts: list[np.ndarray], q_seed: np.ndarray) -> list[np.ndarray]:
+            q_iter = q_seed.copy()
+            knots_out = [q_seed.copy()]
             for k in range(1, len(pts)):
                 sr_k = self.solver.solve_ik(
                     q_iter,
@@ -1235,14 +1226,80 @@ class TrajectoryPlanner:
                         **extra,
                     )
                 q_iter = sr_k.q_next
-                knots_p.append(q_iter.copy())
+                knots_out.append(q_iter.copy())
+            return knots_out
+
+        part_knots: dict[str, list[np.ndarray]] = {}
+        part_durs: dict[str, float] = {}
+        for pname, pts in part_pts_base.items():
+            p_idx = self.tree.parts[pname].act_indices
+            knots_p = _solve_track_pass(pname, pts, q_entry)
             if is_periodic and float(np.linalg.norm(pts[-1] - pts[0])) <= 5e-3:
-                knots_p[-1] = q_entry.copy()
+                drift = max((abs(float(knots_p[-1][i] - knots_p[0][i])) for i in p_idx), default=0.0)
+                if drift > 0.03:
+                    # 2nd pass seeded from pass-1 end settles redundant joints onto a closed limit cycle
+                    q_seed2 = q_entry.copy()
+                    for i in p_idx:
+                        q_seed2[i] = knots_p[-1][i]
+                    knots_p2 = _solve_track_pass(pname, pts, q_seed2)
+                    drift2 = max((abs(float(knots_p2[-1][i] - knots_p2[0][i])) for i in p_idx), default=0.0)
+                    if drift2 <= drift:
+                        knots_p = knots_p2
+                        drift = drift2
+                # Smoothly distribute any remaining nullspace wrap across the entire cycle
+                if drift > 1e-3 and len(knots_p) >= 3:
+                    n_seg = len(knots_p) - 1
+                    dq_wrap = knots_p[-1] - knots_p[0]
+                    closed_knots = [knots_p[0].copy()]
+                    for k in range(1, n_seg):
+                        q_blend = knots_p[k].copy()
+                        frac = k / float(n_seg)
+                        for i in p_idx:
+                            q_blend[i] = q_blend[i] - frac * dq_wrap[i]
+                            if self.tree.act_types[i] != "continuous":
+                                q_blend[i] = max(self.tree.act_lower[i], min(self.tree.act_upper[i], q_blend[i]))
+                        sr_fix = self.solver.solve_ik(
+                            q_blend,
+                            [TaskTarget(part=pname, mode="pose", position=pts[k])],
+                            q_obs=q_obs,
+                            allow_shared_ancestors=False,
+                            max_iters=20,
+                            pos_tol_m=0.010,
+                            restarts=0,
+                        )
+                        closed_knots.append(sr_fix.q_next.copy() if sr_fix.converged else knots_p[k].copy())
+                    closed_knots.append(knots_p[0].copy())
+                    knots_p = closed_knots
+                else:
+                    knots_p[-1] = knots_p[0].copy()
+                # Anchor one-time entry directly to the limit-cycle start configuration
+                for i in p_idx:
+                    q_entry[i] = knots_p[0][i]
             _, dur_p = self._time_sync_joint_path(knots_p, speed=speed, periodic=is_periodic)
             part_knots[pname] = knots_p
             part_durs[pname] = dur_p
 
-        # 3. Time-synchronize all tracks to the slowest cycle and merge into whole-body trajectory
+        # 3. Parallel one-time entry from current pose straight to the limit-cycle start q_entry
+        segments: list[TrajectorySegment] = []
+        total_dur = 0.0
+        min_clear = float("inf")
+        if float(np.max(np.abs(q_entry - q_cur))) > 1e-3:
+            entry_samples, entry_dur = self._time_sync_joint_path([q_cur, q_entry], speed=speed, periodic=False)
+            try:
+                min_clear = min(min_clear, self._check_path_collision(entry_samples, q_obs))
+            except PlanError as exc:
+                if exc.code != "self_collision":
+                    raise
+                rrt_knots = self._birrt_avoid(q_cur, q_entry, used_indices, q_obs, max_iters=300)
+                if rrt_knots is None:
+                    raise
+                entry_samples, entry_dur = self._time_sync_joint_path(rrt_knots, speed=speed, periodic=False)
+                min_clear = min(min_clear, self._check_path_collision(entry_samples, q_obs))
+            segments.append(TrajectorySegment(waypoints=entry_samples, label="tracks_entry", speed=speed))
+            total_dur += entry_dur
+        loop_start_seg = len(segments)
+
+        # 4. Time-synchronize all tracks to the slowest cycle and merge into whole-body trajectory
         sync_dur = max(part_durs.values())
         part_samples: dict[str, np.ndarray] = {}
         for pname, knots_p in part_knots.items():
@@ -1970,7 +2027,7 @@ class TrajectoryPlanner:
         samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
         min_clear = self._check_path_collision(samples, q_obs)
         any_soc = any(bool(sub.get("stop_on_contact", False)) for sub in sub_steps)
-        par_speed = max(
+        par_speed = min(
             (_opt_float(sub.get("speed"), default_speed, "parallel.speed") for sub in sub_steps),
             default=default_speed,
         )

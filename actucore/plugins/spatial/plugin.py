@@ -402,7 +402,7 @@ class SpatialActionSequencePlugin:
 
     # ── MCP Dispatch ─────────────────────────────────────────────────────────
 
-    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "workspace_bounds_m"})
+    _JSON_STRUCT_FIELDS = frozenset({"position", "quat_xyzw", "target", "steps", "tracks", "workspace_bounds_m"})
     _OPT_SCALAR_FIELDS = frozenset({"speed", "repeat"})
     _BOOL_FIELDS = frozenset({"ping_pong", "include_joints"})
 
