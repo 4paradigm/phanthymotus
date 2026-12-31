@@ -518,3 +518,30 @@ def test_plan_reference_uses_start_yaw_to_break_symmetric_fork():
     path_south, _ = grid.plan_reference((1.5, 4.0), (6.5, 4.0), start_yaw=-math.pi / 2)
     assert max(p[1] for p in path_north) > 5.5, f"expected north branch for +pi/2 yaw: {path_north}"
     assert min(p[1] for p in path_south) < 2.5, f"expected south branch for -pi/2 yaw: {path_south}"
+
+
+def test_plan_reference_wall_hugging_start_pulls_away_before_doorway():
+    """When starting 15 cm from the wall beside a doorway, string-pulling must NOT
+    flatten the escape segment into a wall-scraping chord along the jamb."""
+    import base64
+    import zlib
+    import numpy as np
+
+    h, w = 120, 200
+    cells = np.full((h, w), 100, dtype=np.int8)
+    cells[20:100, 10:70] = 0    # room x in [0.5, 3.5], y in [1.0, 5.0]
+    cells[52:69, 70:76] = 0     # 85 cm doorway at x=3.5..3.8, y=2.60..3.45
+    cells[35:85, 76:190] = 0    # corridor
+    payload = {
+        "schema": "motus.navigation_map/1", "map_id": "wall_exit", "frame_id": "map",
+        "segment_id": "seg1", "revision": 1, "width": w, "height": h, "resolution_m": 0.05,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(), "places": [],
+    }
+    grid = NavigationMap(payload, 0.50, 0.15, half_length_m=0.4125, half_width_m=0.275,
+                         vx_max=0.5, wz_max=1.0, omnidirectional=False)
+    path, _ = grid.plan_reference((3.35, 1.80), (9.0, 3.0), start_yaw=0.0)
+    # First waypoint must pull left into open space (x <= 3.25) rather than scraping x=3.35..3.38.
+    assert path[1][0] <= 3.25, f"path scraped right wall instead of pulling away: {path}"
+    for a, b in zip(path[:-1], path[1:]):
+        assert not grid.segment_clips_clearance(a, b), f"segment clipped clearance: {a}->{b}"

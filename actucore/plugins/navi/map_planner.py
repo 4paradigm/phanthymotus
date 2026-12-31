@@ -838,11 +838,8 @@ class NavigationMap:
         ib_y = min(h - 1, max(0, int(math.floor(by))))
         extra = 0.08 / self.resolution if self._rect is not None else 0.0
         safe_band = self._inscribed_radius + extra
-        min_keep = min(
-            float(self._occ_dist[ia_y, ia_x]),
-            float(self._occ_dist[ib_y, ib_x]),
-            safe_band,
-        )
+        d_a = min(float(self._occ_dist[ia_y, ia_x]), safe_band)
+        d_b = min(float(self._occ_dist[ib_y, ib_x]), safe_band)
         steps = max(1, int(math.ceil(math.hypot(bx - ax, by - ay) * 2.0)))
         for i in range(1, steps):
             t = i / steps
@@ -853,7 +850,8 @@ class NavigationMap:
                     return True
                 if blocked_mask is not None and blocked_mask[iy, ix]:
                     return True
-                if min_keep > 0.0 and float(self._occ_dist[iy, ix]) + 1e-4 < min_keep:
+                req_d = d_a + t * (d_b - d_a)
+                if req_d > 0.0 and float(self._occ_dist[iy, ix]) + 1e-4 < req_d:
                     return True
         return False
 
