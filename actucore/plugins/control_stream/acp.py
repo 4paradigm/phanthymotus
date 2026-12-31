@@ -13,6 +13,7 @@ import logging
 import os
 import ssl
 import time
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger(__name__)
@@ -20,12 +21,12 @@ log = logging.getLogger(__name__)
 _TLS: ssl.SSLContext | None = None
 
 
-def _get_tls_context() -> ssl.SSLContext:
-    """Lazy loopback-only TLS context for Agent Core's self-signed localhost cert.
-
-    Deliberate trade-off lifted from ``navi._post_acp`` for local loopback ACP
-    callbacks only — do not reuse this context for external hosts.
-    """
+def _get_tls_context(url: str) -> ssl.SSLContext:
+    """Return a TLS context: loopback-only self-signed relaxation for local Agent Core,
+    standard verified TLS for any non-loopback host."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        return ssl.create_default_context()
     global _TLS
     if _TLS is None:
         ctx = ssl.create_default_context()
@@ -60,7 +61,7 @@ def post_acp_complete(
             data=payload,
             headers={"Content-Type": "application/json"},
         )
-        urllib.request.urlopen(req, timeout=timeout_s, context=_get_tls_context()).read()
+        urllib.request.urlopen(req, timeout=timeout_s, context=_get_tls_context(url)).read()
         log.info("%s ACP %s: %s", tool, status, result.get("reason", ""))
     except Exception as error:  # noqa: BLE001
         log.warning("%s ACP callback failed (%s): %s", tool, status, error)

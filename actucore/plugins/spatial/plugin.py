@@ -812,7 +812,8 @@ class SpatialActionSequencePlugin:
             self._cmd_pub = None
             self._subs = []
             self._q_meas = None
-            self._q_startup = None
+            # Keep self._q_startup across stop/start restarts for the same model so
+            # home_joints stays anchored to the initial rest pose (only cleared on model change).
             self._q_obs = {}
             self._last_joint_mono = 0.0
             self._last_joint_stamp_ms = None

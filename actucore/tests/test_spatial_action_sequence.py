@@ -339,7 +339,8 @@ def test_execute_parallel_lock_relative_pose_and_spline_and_helix():
         '<joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_eef"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>',
         '<link name="r_wrist"/><joint name="r_j3" type="revolute">\n    <parent link="r_fore"/><child link="r_wrist"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>\n  <joint name="r_tip_fix" type="fixed"><parent link="r_wrist"/><child link="r_eef"/><origin xyz="0.15 0 0"/></joint>',
     )
-    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01})
+    fake_now = [1000.0]
+    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01}, clock=lambda: fake_now[0])
     plugin.load_model(urdf_3d, PRISMATIC_DESC)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     q_init = [0.0] * PRISMATIC_DESC["dof"]
@@ -2083,12 +2084,11 @@ def test_cylinder_disk_capsule_geometry_and_stationary_pair_isolation():
     assert res_r_bad["ok"] is False and res_r_bad["error_code"] == "self_collision"
     assert isinstance(res_r_bad.get("pair"), list) and len(res_r_bad["pair"]) == 2
 
-    # 3. control_stream.negotiate.ttl_ms with min_ttl_ms prevents 50 ms jitter stutter while respecting watchdog caps
+    # 3. control_stream.negotiate.ttl_ms with min_ttl_ms prevents 50 ms jitter stutter while respecting watchdog_ms cap
     from plugins.control_stream import negotiate as ctrl_negotiate
     from plugins.spatial.plugin import SPATIAL_MIN_TTL_MS
-    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 80
-    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 60, "max_command_ttl_ms": 300}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 60
-    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200, "max_command_ttl_ms": 70}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 70
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 200}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 80
+    assert ctrl_negotiate.ttl_ms(50.0, {"rate": {"watchdog_ms": 60}}, min_ttl_ms=SPATIAL_MIN_TTL_MS) == 60
     # 3b. parallel arc missing center / bad radius returns actionable template
     bad_parc = plugin.dispatch("action_sequence", {
         "action": "execute",
@@ -2370,13 +2370,22 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     assert fail_par["ok"] is False and fail_par.get("failed_step_index") == 0
     assert "collision_hint" in fail_par and "part_errors_m" in fail_par and "reached_positions_m" in fail_par
 
-    # 6. _handle_stop resets _q_startup and never raises 'cannot join current thread' when invoked from worker
+    # 6. _handle_stop preserves _q_startup across stop/start restarts and never raises 'cannot join current thread'
     import threading
     assert p_diag._q_startup is not None
+    orig_home = p_diag.dispatch("action_sequence", {"action": "get_state"})["parts"]["right_arm"]["home_joints"]
     p_diag._worker = threading.current_thread()
     stop_res = p_diag._handle_stop()
     assert stop_res["ok"] is True and stop_res["running"] is False
-    assert p_diag._q_startup is None
+    assert p_diag._q_startup is not None
+    # Restart with arm moved away from initial pose -> home_joints must remain the original rest pose
+    p_diag.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
+    q_moved = [0.0] * PRISMATIC_DESC["dof"]
+    q_moved[PRISMATIC_DESC["joint_names"].index("r_j1")] = 0.6
+    p_diag.update_joint_state(PRISMATIC_DESC["joint_names"], q_moved, stamp_ms=int(time.time() * 1000))
+    st_after = p_diag.dispatch("action_sequence", {"action": "get_state"})
+    assert st_after["parts"]["right_arm"]["home_joints"] == orig_home
+    assert st_after["parts"]["right_arm"]["at_home"] is False
 
 
 def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
@@ -2389,7 +2398,8 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
         '<joint name="l_j3" type="revolute">\n    <parent link="l_fore"/><child link="l_eef"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>',
         '<link name="l_wrist"/><joint name="l_j3" type="revolute">\n    <parent link="l_fore"/><child link="l_wrist"/>\n    <origin xyz="0.30 0 0"/><axis xyz="0 1 0"/><limit lower="-2.5" upper="2.5" velocity="1.0"/>\n  </joint>\n  <joint name="l_tip_fix" type="fixed"><parent link="l_wrist"/><child link="l_eef"/><origin xyz="0.15 0 0"/></joint>',
     )
-    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01})
+    fake_now = [1000.0]
+    plugin = SpatialActionSequencePlugin({"self_collision_check": True, "collision_margin_m": 0.01}, clock=lambda: fake_now[0])
     plugin.load_model(urdf_3d, PRISMATIC_DESC)
     plugin.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": PRISMATIC_DESC})
     q_init = [0.0] * PRISMATIC_DESC["dof"]
