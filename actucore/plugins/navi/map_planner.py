@@ -18,6 +18,31 @@ _MAX_AXIS = 4096
 _MAX_PYTHON_EDT_CELLS = 250_000
 _MAX_NUMPY_BOUNDED_RADIUS = 128
 _STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+_STEP_ANGLES = tuple(math.atan2(dy, dx) for dx, dy in _STEPS)
+_STEP_LEN = tuple(math.sqrt(2.0) if (dx and dy) else 1.0 for dx, dy in _STEPS)
+
+
+def _build_turn_table():
+    table = []
+    for a in _STEP_ANGLES:
+        row = []
+        for b in _STEP_ANGLES:
+            diff = abs(math.atan2(math.sin(b - a), math.cos(b - a)))
+            if diff < 0.2:
+                row.append(0.0)
+            elif diff < 1.0:
+                row.append(0.25)
+            elif diff < 1.9:
+                row.append(1.0)
+            elif diff < 2.7:
+                row.append(1.8)
+            else:
+                row.append(2.5)
+        table.append(tuple(row))
+    return tuple(table)
+
+
+_TURN_FACTOR = _build_turn_table()
 
 
 def _number(value):
@@ -129,7 +154,8 @@ def _edt_sq(blocked, max_radius=None):
 
 
 class NavigationMap:
-    def __init__(self, payload, radius_m, tracking_margin_m=0., *, half_length_m=None, half_width_m=None):
+    def __init__(self, payload, radius_m, tracking_margin_m=0., *, half_length_m=None, half_width_m=None,
+                 vx_max=0.4, wz_max=0.8, omnidirectional=False):
         if not isinstance(payload, dict) or payload.get("schema") != "motus.navigation_map/1":
             raise ValueError("invalid navigation map schema")
         self.map_id = _name(payload.get("map_id"))
@@ -158,6 +184,17 @@ class NavigationMap:
                 raise ValueError("invalid chassis footprint or safety radius")
             self._rect = (length / self.resolution, width / self.resolution)
             self._padding = (radius_m - base_radius) / self.resolution + 1e-10
+        # Narrowest straight-passable half-width vs full rotation envelope.
+        self._inscribed_radius = (
+            min(self._rect[0], self._rect[1]) if self._rect is not None else self._radius
+        )
+        # Equivalent cell cost of a 90-degree heading change derived from chassis
+        # kinematics: differential-drive robots (vy=0) pay a larger deceleration/
+        # turn time cost than omnidirectional bases.
+        vx = max(0.1, float(vx_max) if type(vx_max) in (int, float) and math.isfinite(vx_max) else 0.4)
+        wz = max(0.2, float(wz_max) if type(wz_max) in (int, float) and math.isfinite(wz_max) else 0.8)
+        turn_scale = 0.25 if omnidirectional else 0.60
+        self._turn_cost_90 = max(0.5, min(3.0, turn_scale * (vx / wz) / self.resolution))
         origin = payload.get("origin")
         if not isinstance(origin, dict):
             raise ValueError("invalid map origin")
@@ -179,28 +216,35 @@ class NavigationMap:
             raise ValueError("invalid occupancy value")
         self._cells = cells
         self._blocked = cells != 0
-        self._edt_sq = _edt_sq(self._blocked, max_radius=max(self._preferred_radius, self._radius))
-        rad = max(1e-3, self._radius)
-        pref = max(rad, self._preferred_radius)
-        pref_sq = pref * pref
-        band = max(1e-6, pref - rad)
-        d = np.sqrt(np.maximum(np.float32(0.0), self._edt_sq))
-        closeness = np.clip((pref - d) / band, 0.0, 1.0)
-        free_cost = np.where(
-            self._edt_sq >= pref_sq,
-            np.float32(1.0),
-            np.where(
-                d < rad,
-                np.float32(2.0) + np.float32(4.0) * (np.float32(1.0) - d / np.float32(rad)),
-                np.float32(1.0) + np.float32(2.0) * closeness * closeness,
-            ),
+        max_edt_r = max(self._preferred_radius, self._radius)
+        self._edt_sq = _edt_sq(self._blocked, max_radius=max_edt_r)
+        # Distance specifically to solid occupied walls (cells >= 50) distinguishes
+        # physically impassable narrow gaps from partially mapped doorway edges.
+        self._occ_edt_sq = _edt_sq(cells >= 50, max_radius=max_edt_r)
+        self._occ_dist = np.sqrt(np.maximum(np.float32(0.0), self._occ_edt_sq))
+        inscribed = max(1e-3, self._inscribed_radius)
+        pref = max(inscribed + 1e-3, self._preferred_radius)
+        band = max(1e-6, pref - inscribed)
+        d_free = np.sqrt(np.maximum(np.float32(0.0), self._edt_sq))
+        d_occ = self._occ_dist
+        # Three-tier passability + travel-time cost for free cells:
+        # 1) d_free >= pref: full-speed corridor center (1.0x)
+        # 2) inscribed <= d_occ & d_free < pref: passable with speed taper (1.0..4.5x)
+        # 3) d_occ < inscribed: physically narrower than chassis half-width (60..120x),
+        #    strongly steering A* to wider passages while remaining << solid wall (2000x)
+        #    so wall-hugging starts or single map specks never deadlock.
+        closeness = np.clip((pref - d_free) / band, 0.0, 1.0)
+        speed_cost = np.float32(1.0) + np.float32(3.5) * closeness * closeness
+        narrow_wall_cost = np.float32(60.0) + np.float32(60.0) * np.clip(
+            np.float32(1.0) - d_occ / np.float32(inscribed), 0.0, 1.0
         )
+        free_cost = np.where(d_occ < np.float32(inscribed), narrow_wall_cost, speed_cost)
         # Unknown cells within ~0.8 m of mapped free space (and not touching an
         # occupied wall) represent short depth-mapping gaps inside real corridors
         # (4.5x) rather than deep unexplored rooms (14.0x).
         gap_r = max(2, int(round(0.8 / self.resolution)))
         free_dist_sq = _edt_sq(cells == 0, max_radius=gap_r)
-        occ_adj = _edt_sq(cells >= 50, max_radius=1) <= np.float32(1.0)
+        occ_adj = self._occ_edt_sq <= np.float32(1.0)
         unk_cost = np.where(
             (free_dist_sq <= np.float32(gap_r * gap_r)) & (~occ_adj),
             np.float32(4.5),
@@ -212,6 +256,7 @@ class NavigationMap:
             np.where(cells < 0, unk_cost, free_cost),
         )
         self._soft_base_cost = soft_cost.astype(np.float32, copy=False).ravel().tolist()
+        self._occ_dist_flat = self._occ_dist.ravel().tolist()
         places = payload.get("places")
         if not isinstance(places, list):
             raise ValueError("invalid navigation map places")
@@ -782,6 +827,53 @@ class NavigationMap:
                 return True
         return False
 
+    def segment_clips_clearance(self, a, b, *, blocked_mask=None) -> bool:
+        """Return True if segment a->b hits a wall, dynamic blocked zone, or clearance buffer."""
+        ax, ay = self._grid(a)
+        bx, by = self._grid(b)
+        w, h = self.width, self.height
+        ia_x = min(w - 1, max(0, int(math.floor(ax))))
+        ia_y = min(h - 1, max(0, int(math.floor(ay))))
+        ib_x = min(w - 1, max(0, int(math.floor(bx))))
+        ib_y = min(h - 1, max(0, int(math.floor(by))))
+        extra = 0.08 / self.resolution if self._rect is not None else 0.0
+        safe_band = self._inscribed_radius + extra
+        min_keep = min(
+            float(self._occ_dist[ia_y, ia_x]),
+            float(self._occ_dist[ib_y, ib_x]),
+            safe_band,
+        )
+        steps = max(1, int(math.ceil(math.hypot(bx - ax, by - ay) * 2.0)))
+        for i in range(1, steps):
+            t = i / steps
+            ix = int(math.floor(ax + t * (bx - ax)))
+            iy = int(math.floor(ay + t * (by - ay)))
+            if 0 <= ix < w and 0 <= iy < h:
+                if self._cells[iy, ix] >= 50:
+                    return True
+                if blocked_mask is not None and blocked_mask[iy, ix]:
+                    return True
+                if min_keep > 0.0 and float(self._occ_dist[iy, ix]) + 1e-4 < min_keep:
+                    return True
+        return False
+
+    @staticmethod
+    def _pull_string(points, segment_blocked):
+        """Greedy clearance-preserving line-of-sight string-pulling (removes 8-grid staircase bends)."""
+        if len(points) <= 2:
+            return list(points)
+        out = [points[0]]
+        i = 0
+        last = len(points) - 1
+        while i < last:
+            # Find farthest reachable waypoint j > i whose direct segment stays clear.
+            j = last
+            while j > i + 1 and segment_blocked(points[i], points[j]):
+                j -= 1
+            out.append(points[j])
+            i = j
+        return out
+
     @staticmethod
     def _simplify_polyline(points, eps_m, *, segment_hits_occupied=None):
         """Douglas-Peucker simplification preserving exact start/end and avoiding wall clipping."""
@@ -822,14 +914,14 @@ class NavigationMap:
                 stack.append((best_i, i1))
         return [p for p, k in zip(points, keep) if k]
 
-    def _plan_soft(self, start, goal, *, blocked_zones=()):
-        """Soft-cost A* reference trajectory guided by the saved occupancy grid.
+    def _plan_soft(self, start, goal, *, start_yaw=None, blocked_zones=()):
+        """Soft-cost A* reference trajectory guided by passability, speed, and turn kinematics.
 
-        Treats the saved map as a soft guidance field (free corridor center = 1x,
-        narrow free clearance = up to 6x, corridor-gap unknown = 4.5x,
-        deep unknown = 14x, static occupied = 2000x, dynamic blocked zones = 500x)
-        so local live RGB-D / LiDAR avoidance governs actual passability while
-        real walls remain prohibitively expensive guides.
+        Treats the saved map as a three-tier guidance field (full-speed center = 1x,
+        passable tight clearance = 1..4.5x, impassable gap narrower than chassis
+        half-width = 60..120x, corridor-gap unknown = 4.5x, deep unknown = 14x,
+        static occupied = 2000x, dynamic blocked zones = 120x) plus kinematics-scaled
+        heading-change penalties and turn-envelope clearance checks.
         """
         a = self._grid(start)
         b = self._grid(goal)
@@ -886,17 +978,33 @@ class NavigationMap:
         else:
             cost_grid = self._soft_base_cost
 
+        occ_dist_flat = self._occ_dist_flat
+        turn_r = self._radius
+        turn_cost_90 = self._turn_cost_90
+        start_turn_pen = None
+        if start_yaw is not None and type(start_yaw) in (int, float) and math.isfinite(start_yaw):
+            grid_yaw = float(start_yaw) - self._yaw
+            start_turn_scale = min(1.5, 0.5 * turn_cost_90)
+            start_turn_pen = tuple(
+                (abs(math.atan2(math.sin(ang - grid_yaw), math.cos(ang - grid_yaw))) / (math.pi * 0.5))
+                * start_turn_scale
+                for ang in _STEP_ANGLES
+            )
+
         costs = [math.inf] * size
         parents = [-1] * size
+        parent_dir = [-1] * size
         costs[source] = 0.0
-        sqrt2 = math.sqrt(2.0)
-        diag_delta = sqrt2 - 1.0
+        diag_delta = math.sqrt(2.0) - 1.0
         queue = [(math.hypot(gx - sx, gy - sy), 0.0, source)]
         max_expansions = min(size, 250_000)
         expanded = 0
         found = False
         heappop = heapq.heappop
         heappush = heapq.heappush
+        turn_table = _TURN_FACTOR
+        step_lens = _STEP_LEN
+        steps_8 = _STEPS
         while queue and expanded < max_expansions:
             _, cost, node = heappop(queue)
             if node == target:
@@ -906,16 +1014,30 @@ class NavigationMap:
                 continue
             expanded += 1
             y, x = divmod(node, w)
-            for dx, dy in _STEPS:
+            pdir = parent_dir[node]
+            node_occ = occ_dist_flat[node]
+            tight_turn = node_occ < turn_r
+            turn_row = turn_table[pdir] if pdir >= 0 else None
+            for d_idx in range(8):
+                dx, dy = steps_8[d_idx]
                 nx = x + dx
                 ny = y + dy
                 if 0 <= nx < w and 0 <= ny < h:
                     nxt = ny * w + nx
-                    step = (sqrt2 if (dx and dy) else 1.0) * cost_grid[nxt]
+                    step = step_lens[d_idx] * cost_grid[nxt]
+                    if turn_row is not None:
+                        tf = turn_row[d_idx]
+                        if tf > 0.0:
+                            step += tf * turn_cost_90
+                            if tight_turn:
+                                step += (6.0 if tf >= 1.0 else 2.5) * (1.0 - node_occ / turn_r)
+                    elif start_turn_pen is not None:
+                        step += start_turn_pen[d_idx]
                     new_cost = cost + step
                     if new_cost < costs[nxt]:
                         costs[nxt] = new_cost
                         parents[nxt] = node
+                        parent_dir[nxt] = d_idx
                         hx = nx - gx if nx >= gx else gx - nx
                         hy = ny - gy if ny >= gy else gy - ny
                         heuristic = (hx if hx >= hy else hy) + diag_delta * (hy if hx >= hy else hx)
@@ -930,9 +1052,14 @@ class NavigationMap:
         world_pts = [tuple(start)] + [
             self._world(((n % w) + .5, (n // w) + .5)) for n in nodes[1:-1]
         ] + [tuple(goal)]
+        seg_blocked = (
+            (lambda p0, p1: self.segment_clips_clearance(p0, p1, blocked_mask=blocked_mask))
+            if blocked_mask is not None else self.segment_clips_clearance
+        )
+        pulled = self._pull_string(world_pts, seg_blocked)
         return self._simplify_polyline(
-            world_pts, max(0.15, 1.5 * self.resolution),
-            segment_hits_occupied=self.segment_hits_occupied,
+            pulled, max(0.15, 1.5 * self.resolution),
+            segment_hits_occupied=seg_blocked,
         )
 
     @staticmethod
@@ -980,13 +1107,13 @@ class NavigationMap:
         return False
 
     def plan_reference(self, start, goal, start_yaw=None, *, blocked_zones=()):
-        """Plan a soft-cost global reference trajectory without hard-wall detours.
+        """Plan a passability-, speed-, and turn-aware global reference trajectory.
 
         Returns `(path, used_soft_fallback)`. Uses soft-cost A* directly so real
-        walls remain high-cost guides while stale static specks or temporary
-        obstacles never force giant zigzag detours or sideways escape jumps.
+        walls and physically impassable gaps are avoided while stale static specks
+        or wall-hugging starts never deadlock navigation.
         """
-        path = self._plan_soft(start, goal, blocked_zones=blocked_zones)
+        path = self._plan_soft(start, goal, start_yaw=start_yaw, blocked_zones=blocked_zones)
         used_soft = not self.has_margin(start, 0.0)
         return path, used_soft
 

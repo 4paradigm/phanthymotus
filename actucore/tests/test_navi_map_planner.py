@@ -412,3 +412,109 @@ def test_plan_reference_never_punches_through_solid_wall_even_with_long_detour_o
     assert max(p[0] for p in path_bz) >= 18.5, f"blocked_zone caused wall punch: {path_bz}"
     for a, b in zip(path_bz[:-1], path_bz[1:]):
         assert not grid.segment_hits_occupied(a, b), f"blocked_zone segment clipped wall: {a}->{b}"
+
+
+def test_plan_reference_avoids_impassable_narrow_gap_for_wider_corridor():
+    """A 0.40 m gap (narrower than chassis 2*half_width=0.60 m) must be bypassed
+    in favor of a longer 1.40 m passable corridor."""
+    import base64
+    import zlib
+    import numpy as np
+
+    # 80 x 80 grid at 0.10 m/cell (8 m x 8 m): vertical wall at x=40 with two openings:
+    # - narrow 0.40 m gap at y=18..21 (impassable for half_width=0.30 m)
+    # - wide 1.40 m doorway at y=55..68 (passable)
+    h, w = 80, 80
+    cells = np.zeros((h, w), dtype=np.int8)
+    cells[:, 40] = 100
+    cells[18:22, 40] = 0
+    cells[55:69, 40] = 0
+    payload = {
+        "schema": "motus.navigation_map/1", "map_id": "narrow_gap", "frame_id": "map",
+        "segment_id": "seg1", "revision": 1, "width": w, "height": h, "resolution_m": 0.1,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(), "places": [],
+    }
+    grid = NavigationMap(payload, 0.50, 0.15, half_length_m=0.35, half_width_m=0.30)
+    path, _ = grid.plan_reference((2.0, 2.0), (6.0, 2.0))
+    # Crossing points near x=4.0 must go through the wide doorway (y >= 5.0), not the 0.40 m gap.
+    cross_ys = [p[1] for p in path if 3.4 <= p[0] <= 4.6]
+    assert cross_ys and min(cross_ys) >= 5.0, f"path entered impassable 0.40 m gap: {path}"
+
+
+def test_plan_reference_still_uses_passable_doorway_and_preserves_corner_clearance():
+    """An 0.85 m doorway (> 2*half_width=0.55 m, < 2*turn_radius) remains passable
+    and polyline simplification must not clip the doorway jamb."""
+    import base64
+    import zlib
+    import numpy as np
+
+    # 80 x 80 grid at 0.05 m/cell (4 m x 4 m): wall at x=40 with 0.85 m doorway at y=32..48 (17 cells).
+    h, w = 80, 80
+    cells = np.zeros((h, w), dtype=np.int8)
+    cells[:, 40] = 100
+    cells[32:49, 40] = 0
+    payload = {
+        "schema": "motus.navigation_map/1", "map_id": "door_85cm", "frame_id": "map",
+        "segment_id": "seg1", "revision": 1, "width": w, "height": h, "resolution_m": 0.05,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(), "places": [],
+    }
+    grid = NavigationMap(payload, 0.50, 0.15, half_length_m=0.41, half_width_m=0.275,
+                         vx_max=0.5, wz_max=1.0, omnidirectional=False)
+    # L-shaped approach from below-left to above-right through the 85 cm doorway.
+    path, _ = grid.plan_reference((1.0, 0.8), (3.0, 3.2))
+    for a, b in zip(path[:-1], path[1:]):
+        assert not grid.segment_clips_clearance(a, b), f"simplified segment clipped doorway clearance: {a}->{b}"
+
+
+def test_plan_reference_prefers_fast_wide_corridor_over_tight_squeezed_shortcut():
+    """Between a tight 0.65 m squeeze and a slightly longer 2.0 m wide corridor,
+    the travel-time cost field prefers the wide full-speed corridor."""
+    import base64
+    import zlib
+    import numpy as np
+
+    # 120 x 80 grid at 0.10 m/cell (12 m x 8 m):
+    # Top corridor y=10..16 (0.7 m wide, tight for half_width=0.275 m, pref=0.65 m)
+    # Bottom corridor y=35..55 (2.1 m wide, full-speed center)
+    h, w = 80, 120
+    cells = np.full((h, w), 100, dtype=np.int8)
+    cells[10:17, 10:110] = 0    # tight straight corridor (10 m long)
+    cells[10:56, 10:25] = 0     # west hall
+    cells[10:56, 95:110] = 0    # east hall
+    cells[35:56, 10:110] = 0    # wide corridor (~4 m detour, full speed)
+    payload = {
+        "schema": "motus.navigation_map/1", "map_id": "speed_choice", "frame_id": "map",
+        "segment_id": "seg1", "revision": 1, "width": w, "height": h, "resolution_m": 0.1,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(), "places": [],
+    }
+    grid = NavigationMap(payload, 0.45, 0.20, half_length_m=0.35, half_width_m=0.275,
+                         vx_max=0.5, wz_max=0.8, omnidirectional=False)
+    path, _ = grid.plan_reference((1.5, 2.2), (10.5, 2.2))
+    assert max(p[1] for p in path) >= 3.5, f"expected wide full-speed corridor, got {path}"
+
+
+def test_plan_reference_uses_start_yaw_to_break_symmetric_fork():
+    """On a symmetric loop around a central pillar, start_yaw breaks the tie
+    toward the branch aligned with the robot's current heading."""
+    import base64
+    import zlib
+    import numpy as np
+
+    h, w = 80, 80
+    cells = np.zeros((h, w), dtype=np.int8)
+    cells[25:55, 30:50] = 100  # symmetric central pillar
+    payload = {
+        "schema": "motus.navigation_map/1", "map_id": "sym_fork", "frame_id": "map",
+        "segment_id": "seg1", "revision": 1, "width": w, "height": h, "resolution_m": 0.1,
+        "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "cells": base64.b64encode(zlib.compress(cells.tobytes())).decode(), "places": [],
+    }
+    grid = NavigationMap(payload, 0.40, 0.10, half_length_m=0.30, half_width_m=0.25,
+                         vx_max=0.5, wz_max=0.8, omnidirectional=False)
+    path_north, _ = grid.plan_reference((1.5, 4.0), (6.5, 4.0), start_yaw=math.pi / 2)
+    path_south, _ = grid.plan_reference((1.5, 4.0), (6.5, 4.0), start_yaw=-math.pi / 2)
+    assert max(p[1] for p in path_north) > 5.5, f"expected north branch for +pi/2 yaw: {path_north}"
+    assert min(p[1] for p in path_south) < 2.5, f"expected south branch for -pi/2 yaw: {path_south}"

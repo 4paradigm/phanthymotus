@@ -582,13 +582,18 @@ class PlaceNavigationMixin:
                 snapshot.get("frame_id"), snapshot.get("width"), snapshot.get("height"),
                 snapshot.get("resolution_m"), origin_d.get("x"), origin_d.get("y"), origin_d.get("yaw"),
                 cells_digest, radius, tracking_margin, nav_half_length, nav_half_width,
+                self._config.vx_max, self._config.wz_max, self._config.use_lateral,
                 json.dumps(snapshot.get("places"), sort_keys=True, ensure_ascii=False),
             )
             if cached is not None and cached[0] == cache_key:
                 grid = cached[1]
             else:
-                grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
-                                     half_length_m=nav_half_length, half_width_m=nav_half_width)
+                grid = NavigationMap(
+                    snapshot, radius, tracking_margin_m=tracking_margin,
+                    half_length_m=nav_half_length, half_width_m=nav_half_width,
+                    vx_max=self._config.vx_max, wz_max=self._config.wz_max,
+                    omnidirectional=self._config.use_lateral,
+                )
                 built_new_grid = True
             if name not in grid.places:
                 available = ", ".join(repr(k) for k in sorted(grid.places))
