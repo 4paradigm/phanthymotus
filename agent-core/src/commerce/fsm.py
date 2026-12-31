@@ -207,13 +207,36 @@ class OrderEngine:
 
         # 4. Quote from driver + authoritative Core pricebook lock.
         #    Reuse preflight quote only if it has not expired (with a 5s safety margin)
-        #    while waiting for the gateway to close the replaced order.
+        #    AND live pricebook verification still matches the prequoted prices & hash
+        #    (guards against operator price edits or SKU disables during confirm_timeout_s).
         use_prequoted = False
         if prequoted is not None:
             quoted_at = float(prequoted.get('quoted_at') or 0.0)
             q_ttl = int(prequoted.get('quote_expires_in_s') or 180)
             if quoted_at > 0.0 and (time.time() - quoted_at) < max(5.0, float(q_ttl) - 5.0):
-                use_prequoted = True
+                try:
+                    live_currency = str(prequoted.get('currency') or currency)
+                    live_priced, live_total = await asyncio.to_thread(
+                        self._pricing.price_quoted_items,
+                        mcp_id=mcp_id,
+                        tool_name=tool_name,
+                        quoted_items=prequoted.get('priced_items') or [],
+                        currency=live_currency,
+                    )
+                    live_hash = compute_quote_hash(
+                        currency=live_currency,
+                        machine_ref=str(prequoted.get('machine_ref') or ''),
+                        items_priced=live_priced,
+                        total_fen=int(live_total),
+                        canonical_request=prequoted.get('canonical_request') or {},
+                    )
+                    if (
+                        int(live_total) == int(prequoted.get('total_fen') or -1)
+                        and live_hash == prequoted.get('quote_hash')
+                    ):
+                        use_prequoted = True
+                except PricingError as exc:
+                    raise OrderError(str(exc), code=exc.code, details=exc.details) from exc
         quoted = prequoted if use_prequoted else await self._quote_and_price(
             mcp_id=mcp_id,
             tool_name=tool_name,
@@ -1377,7 +1400,14 @@ class OrderEngine:
         quoted_items = quote_res.get('items') or []
         canonical_request = quote_res.get('canonical_request') or {}
         machine_ref = str(quote_res.get('machine_ref') or f'{mcp_id}:{tool_name}')
-        currency = str(payload.get('currency') or 'CNY')
+        spec_currency = str(payable_spec.get('currency') or 'CNY').strip().upper()
+        req_currency = str(payload.get('currency') or '').strip().upper()
+        if req_currency and req_currency != spec_currency:
+            raise OrderError(
+                f'External order currency {req_currency!r} does not match target tool currency {spec_currency!r}',
+                code='currency_mismatch',
+            )
+        currency = spec_currency
         paid_fen = int(payload.get('paid_fen') or 0)
 
         # Match external prices strictly by sku_id (never list index) and verify exact qty parity!
@@ -1427,15 +1457,27 @@ class OrderEngine:
                 code='price_out_of_bounds',
             )
         if paid_fen != computed_total:
-            # Proportionally allocate paid_fen across items if external OMS applied coupons/discounts
-            allocated = 0
+            # Proportionally allocate paid_fen across items if external OMS applied coupons/discounts,
+            # guaranteeing every item receives >= 1 fen so partial-item refunds can never round to 0.
+            n_items = len(priced_items)
+            if paid_fen < n_items:
+                raise OrderError(
+                    f'External order paid_fen ({paid_fen}) cannot allocate at least 1 fen to each of {n_items} items',
+                    code='price_out_of_bounds',
+                )
+            remaining = paid_fen - n_items
+            base_shares = [1] * n_items
+            extra_used = 0
             for idx, pit in enumerate(priced_items):
-                if idx == len(priced_items) - 1:
-                    pit['allocated_paid_fen'] = max(0, paid_fen - allocated)
+                if idx == n_items - 1:
+                    add = max(0, remaining - extra_used)
                 else:
-                    share = (paid_fen * pit['subtotal_fen']) // max(1, computed_total)
-                    pit['allocated_paid_fen'] = share
-                    allocated += share
+                    add = (remaining * pit['subtotal_fen']) // max(1, computed_total)
+                    add = max(0, min(add, remaining - extra_used))
+                    extra_used += add
+                base_shares[idx] += add
+            for pit, share in zip(priced_items, base_shares):
+                pit['allocated_paid_fen'] = share
 
         quote_hash = compute_quote_hash(
             currency=currency,

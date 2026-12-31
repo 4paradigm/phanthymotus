@@ -192,6 +192,9 @@ def _is_valid_qr_image_bytes(data: bytes) -> bool:
     return False
 
 
+_last_qr_fetch_err: str | None = None
+
+
 def _fetch_qr_image_bytes(image_url: str, *, allowed_hosts: set[str] | None = None) -> bytes | None:
     """Download a vendor-hosted PNG QR image directly (NEVER double-encode image_url into a QR).
 
@@ -203,6 +206,7 @@ def _fetch_qr_image_bytes(image_url: str, *, allowed_hosts: set[str] | None = No
     - Disables HTTP redirects (`_NoRedirectHandler`).
     - Enforces `Content-Type: image/*`, valid PNG/JPEG/WEBP magic bytes, and a 512 KB cap.
     """
+    global _last_qr_fetch_err
     hosts = {h.strip().lower() for h in (allowed_hosts or set()) if h and h.strip()}
     if not hosts:
         return None
@@ -234,7 +238,10 @@ def _fetch_qr_image_bytes(image_url: str, *, allowed_hosts: set[str] | None = No
                 or ip.is_reserved
                 or ip.is_unspecified
             ):
-                print(f'[commerce/display] WARNING: blocked non-public IP {ip} for hosted QR host {host}')
+                err_key = f'non_public_ip:{host}:{ip}'
+                if _last_qr_fetch_err != err_key:
+                    _last_qr_fetch_err = err_key
+                    print(f'[commerce/display] WARNING: blocked non-public IP {ip} for hosted QR host {host}')
                 return None
         opener = build_opener(_NoRedirectHandler())
         req = Request(image_url, headers={'User-Agent': 'PhanthyMotus/1.0'})
@@ -245,9 +252,13 @@ def _fetch_qr_image_bytes(image_url: str, *, allowed_hosts: set[str] | None = No
             data = resp.read(512 * 1024 + 1)
             if not data or len(data) > 512 * 1024 or not _is_valid_qr_image_bytes(data):
                 return None
+            _last_qr_fetch_err = None
             return data
     except Exception as exc:
-        print(f'[commerce/display] WARNING: failed to fetch hosted QR image ({exc}); falling back to URL text')
+        err_key = f'{type(exc).__name__}: {exc}'
+        if _last_qr_fetch_err != err_key:
+            _last_qr_fetch_err = err_key
+            print(f'[commerce/display] WARNING: failed to fetch hosted QR image ({err_key}); falling back to URL text')
         return None
 
 

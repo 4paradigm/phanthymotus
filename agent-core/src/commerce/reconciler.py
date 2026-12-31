@@ -78,6 +78,7 @@ class OrderReconciler:
         if self._driver_caller is not None:
             return await self._driver_caller(mcp_id, tool_name, args)
         import mcp_client
+        # 20s read-only fulfill_status RPC timeout (paired with 30s dispatch RPC timeout and 45s DISPATCHING_STALE_S).
         return await mcp_client.call_tool_direct(mcp_id, tool_name, args, timeout_s=20.0)
 
     async def reconcile_order(self, order_id: str) -> dict[str, Any]:
@@ -108,6 +109,13 @@ class OrderReconciler:
             return {'ok': True, 'resolved': settled or 'polled_refunds', 'results': results}
         if status not in ('NEEDS_RECONCILIATION', 'DISPATCHING', 'FULFILLING'):
             return {'ok': True, 'skipped': f'status={status}'}
+        # Safety invariant: enforce DISPATCHING_STALE_S (45s = 30s dispatch RPC timeout + 15s headroom)
+        # inside _reconcile_order_locked itself (not only in tick()) so manual POST /orders/{id}/reconcile
+        # on a fresh in-flight DISPATCHING order can NEVER treat a pre-arrival `not_found` as auto-refundable.
+        if status == 'DISPATCHING':
+            age_s = time.time() - float(order.get('updated_at') or 0)
+            if age_s < self.DISPATCHING_STALE_S:
+                return {'ok': True, 'skipped': 'dispatching_in_flight', 'age_s': round(age_s, 1)}
 
         provider = await asyncio.to_thread(self._providers.get_provider, order['provider_id'])
         from commerce.gate import get_payable_spec_for_tool
@@ -248,54 +256,60 @@ class OrderReconciler:
     async def _settle_stranded_refunding_order(self, order_id: str) -> str | None:
         """Recover a REFUNDING/PARTIAL_REFUNDING order whose primary refund rows already settled
         (e.g. process crashed or CAS lost right between finalize_refund and transition_order)."""
-        fresh = await asyncio.to_thread(self._store.get_order, order_id)
-        if fresh is None or fresh['status'] not in ('REFUNDING', 'PARTIAL_REFUNDING'):
-            return None
-        primary_refunds = [
-            r for r in (fresh.get('refunds') or [])
-            if r.get('reason_code') != 'DUPLICATE_PAYMENT'
-        ]
-        if any(r.get('status') == 'PENDING' for r in primary_refunds):
-            return None
+        for _attempt in range(2):
+            fresh = await asyncio.to_thread(self._store.get_order, order_id)
+            if fresh is None or fresh['status'] not in ('REFUNDING', 'PARTIAL_REFUNDING'):
+                return None
+            primary_refunds = [
+                r for r in (fresh.get('refunds') or [])
+                if r.get('reason_code') != 'DUPLICATE_PAYMENT'
+            ]
+            if any(r.get('status') == 'PENDING' for r in primary_refunds):
+                return None
 
-        provider = await asyncio.to_thread(self._providers.get_provider, fresh['provider_id'])
-        paid_fen = int(fresh.get('paid_fen') or 0)
-        refunded_fen = int(fresh.get('refunded_fen') or 0)
+            provider = await asyncio.to_thread(self._providers.get_provider, fresh['provider_id'])
+            paid_fen = int(fresh.get('paid_fen') or 0)
+            refunded_fen = int(fresh.get('refunded_fen') or 0)
 
-        if any(r.get('status') == 'NEEDS_MANUAL' for r in primary_refunds):
-            target = 'REFUND_MANUAL'
-            ev_type = 'REFUNDING_RECOVERED_MANUAL'
-        elif any(r.get('status') == 'REPORTED' for r in primary_refunds):
-            target = 'MANUAL_REVIEW'
-            ev_type = 'REFUNDING_RECOVERED_REPORTED'
-        elif paid_fen > 0 and refunded_fen >= paid_fen:
-            target = 'REFUNDED'
-            ev_type = 'REFUNDING_RECOVERED_SUCCEEDED'
-        elif refunded_fen > 0:
-            target = 'PARTIAL_REFUNDED'
-            ev_type = 'REFUNDING_RECOVERED_PARTIAL'
-        else:
-            target = 'MANUAL_REVIEW'
-            ev_type = 'REFUNDING_RECOVERED_ORPHANED'
-            await publish_payment_alert(
-                'critical',
-                f'订单 {order_id} 滞留在 {fresh["status"]} 且无在途退款，已转人工复核',
-                {'order_id': order_id},
+            if any(r.get('status') == 'NEEDS_MANUAL' for r in primary_refunds):
+                target = 'REFUND_MANUAL'
+                ev_type = 'REFUNDING_RECOVERED_MANUAL'
+            elif any(r.get('status') == 'REPORTED' for r in primary_refunds):
+                target = 'MANUAL_REVIEW'
+                ev_type = 'REFUNDING_RECOVERED_REPORTED'
+            elif paid_fen > 0 and refunded_fen >= paid_fen:
+                target = 'REFUNDED'
+                ev_type = 'REFUNDING_RECOVERED_SUCCEEDED'
+            elif refunded_fen > 0:
+                target = 'PARTIAL_REFUNDED'
+                ev_type = 'REFUNDING_RECOVERED_PARTIAL'
+            else:
+                target = 'MANUAL_REVIEW'
+                ev_type = 'REFUNDING_RECOVERED_ORPHANED'
+                await publish_payment_alert(
+                    'critical',
+                    f'订单 {order_id} 滞留在 {fresh["status"]} 且无在途退款，已转人工复核',
+                    {'order_id': order_id},
+                )
+
+            updated = await asyncio.to_thread(
+                self._store.transition_order,
+                fresh['id'],
+                expected_version=fresh['version'],
+                to_status=target,
+                expected_from={'REFUNDING', 'PARTIAL_REFUNDING'},
+                actor='reconciler',
+                event_type=ev_type,
+                detail={'refunded_fen': refunded_fen, 'paid_fen': paid_fen},
             )
-
-        updated = await asyncio.to_thread(
-            self._store.transition_order,
-            fresh['id'],
-            expected_version=fresh['version'],
-            to_status=target,
-            expected_from={'REFUNDING', 'PARTIAL_REFUNDING'},
-            actor='reconciler',
-            event_type=ev_type,
-            detail={'refunded_fen': refunded_fen, 'paid_fen': paid_fen},
+            if updated:
+                self._clear_err(f'settle_refund:{order_id}')
+                await publish_order_update(updated, provider)
+                return f'recovered_{target.lower()}'
+        self._log_err_once(
+            f'settle_refund:{order_id}',
+            f'[commerce/reconciler] CAS conflict settling stranded REFUNDING order {order_id}; will retry next tick',
         )
-        if updated:
-            await publish_order_update(updated, provider)
-            return f'recovered_{target.lower()}'
         return None
 
     async def _bump_reconcile_attempt(

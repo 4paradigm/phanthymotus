@@ -3494,6 +3494,9 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 o1, expected_version=ord1['version'], to_status='DISPATCHING',
                 expected_from={'PAID_QUEUED'}, actor='test',
             )
+            # Backdate updated_at past DISPATCHING_STALE_S (45s) to simulate a stale crashed dispatch
+            self.store._connect().execute('UPDATE orders SET updated_at = ? WHERE id = ?', (time.time() - 60.0, o1))
+            self.store._connect().commit()
             self.assertIsNone(self.store.get_order(o1).get('acp_action_id'))
             self.assertIsNone(self.store.get_order(o1).get('driver_accepted_at'))
 
@@ -3997,6 +4000,131 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
                 self.assertIn('hot', ctr)
                 self.assertNotIn('cold', ctr)
                 self.assertEqual(bump_throttled_count(ctr, 'hot', max_entries=2), 3)
+
+                # 12. present_to_llm returns None Fail-Closed for malformed x-payable and missing action_enum
+                mal_spec = parse_payable_spec({'x-payable': {'protocol': 'bad/99'}})
+                self.assertIsNone(mcp_client.present_to_llm(
+                    {'name': 'mcp__armcafe__coffee_maker', 'parameters': {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': ['menu']}}}},
+                    {'type': 'actuator', 'mcp_id': 'armcafe', 'tool_name': 'coffee_maker', 'payable': mal_spec},
+                ))
+                self.assertIsNone(mcp_client.present_to_llm(
+                    {'name': 'mcp__armcafe__coffee_maker', 'parameters': {'type': 'object', 'properties': {'x': {'type': 'string'}}}},
+                    {'type': 'actuator', 'mcp_id': 'armcafe', 'tool_name': 'coffee_maker', 'payable': parsed},
+                ))
+
+                # 13. reconciler.reconcile_order refuses to reconcile/auto-refund a fresh (<45s) DISPATCHING order
+                from commerce.reconciler import OrderReconciler
+                c_disp = await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='mock_main',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+                o_disp = c_disp['order_id']
+                otn_d = self.store.get_order(o_disp)['active_attempt']['out_trade_no']
+                MockPaymentAdapter.simulate_pay('mock_main', otn_d)
+                await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn_d, auto_dispatch=False)
+                cur_d = self.store.get_order(o_disp)
+                self.store.transition_order(
+                    o_disp, expected_version=cur_d['version'], to_status='DISPATCHING',
+                    expected_from={'PAID_QUEUED'}, actor='test', event_type='TEST_DISPATCHING',
+                )
+                status_calls_fresh = {'n': 0}
+
+                async def _not_found_caller(m, t, a):
+                    status_calls_fresh['n'] += 1
+                    return {'ok': True, 'order_id': o_disp, 'status': 'not_found', 'item_outcomes': []}
+
+                rec_guard = OrderReconciler(
+                    store=self.store, providers=self.providers, engine=self.engine,
+                    dispatcher=self.dispatcher, refunds=self.refunds, driver_caller=_not_found_caller,
+                )
+                r_fresh = await rec_guard.reconcile_order(o_disp)
+                self.assertEqual(r_fresh.get('skipped'), 'dispatching_in_flight')
+                self.assertEqual(status_calls_fresh['n'], 0)
+                self.assertEqual(self.store.get_order(o_disp)['status'], 'DISPATCHING')
+                # Clear o_disp out of DISPATCHING so subsequent dispatch tests on armcafe aren't queued behind it
+                self.store.transition_order(
+                    o_disp, expected_version=self.store.get_order(o_disp)['version'],
+                    to_status='MANUAL_REVIEW', expected_from={'DISPATCHING'}, actor='test',
+                )
+
+                # 14. create_order(prequoted=...) detects live pricebook change during confirm window & re-prices
+                preq = await self.engine._quote_and_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1}, quote_action='quote', currency='CNY',
+                )
+                self.pricing.set_price(
+                    mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+                    unit_price_fen=2100, display_name='冰美式',
+                )
+                try:
+                    c_repriced = await self.engine.create_order(
+                        cashier_card_id='cashier_1', provider_id='mock_main',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式', 'count': 1},
+                        prequoted=preq,
+                    )
+                    self.assertEqual(c_repriced['total_fen'], 2100)
+                finally:
+                    self.pricing.set_price(
+                        mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+                        unit_price_fen=1800, display_name='冰美式',
+                    )
+
+                # 15. External OMS rejects mismatched currency (USD vs CNY) Fail-Closed
+                self.providers.add_provider(
+                    provider_id='oms_curr', provider_type='external_oms',
+                    display_name='OMS Currency Test', merchant_display_name='OMS',
+                    config={'base_url': 'https://oms.example.com', 'store_id': 's1', 'auth_type': 'bearer',
+                            'refund_policy': 'auto_refund_via_oms'},
+                    secrets={'api_key': 'oms_out', 'inbound_verify_key': 'oms_sec'},
+                )
+                self.store.upsert_sku_mapping(
+                    provider_id='oms_curr', external_sku='EXT_101',
+                    mcp_id='armcafe', tool_name='coffee_maker', sku_id='101',
+                )
+                with self.assertRaises(OrderError) as curr_err:
+                    await self.engine.ingest_external_order(
+                        provider_id='oms_curr',
+                        payload={
+                            'external_order_id': 'ext_usd_1',
+                            'currency': 'USD',
+                            'target_action': 'make',
+                            'paid_fen': 1800,
+                            'items': [{'external_sku': 'EXT_101', 'qty': 1, 'unit_price_fen': 1800}],
+                        },
+                    )
+                self.assertEqual(curr_err.exception.code, 'currency_mismatch')
+
+                # 16. Defense-in-depth: dispatcher NEVER auto-refunds auto_fulfills_on_pay on PRE_DISPATCH_REJECTED
+                # Mark earlier order `oid` FULFILLED so `oh_def` is not queued behind it.
+                cur_oid = self.store.get_order(oid)
+                if cur_oid and cur_oid['status'] in ('DISPATCHING', 'FULFILLING'):
+                    self.store.transition_order(
+                        oid, expected_version=cur_oid['version'],
+                        to_status='FULFILLED', expected_from={'DISPATCHING', 'FULFILLING'}, actor='test',
+                    )
+                c_host_def = await self.engine.create_order(
+                    cashier_card_id='cashier_1', provider_id='incafe_hosted',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式', 'count': 1},
+                )
+                oh_def = c_host_def['order_id']
+                otn_hdef = self.store.get_order(oh_def)['active_attempt']['out_trade_no']
+                vid_hdef = self.store.get_order(oh_def)['vendor_order_id']
+                vendor_orders[vid_hdef]['state'] = 'PAID'
+                await self.engine.handle_payment_hint(provider_id='incafe_hosted', out_trade_no=otn_hdef, auto_dispatch=False)
+                prev_disp_caller = self.dispatcher._driver_caller
+
+                async def _reject_disp_caller(m, t, a):
+                    return {'error': 'hosted record lost', 'error_code': 'PRE_DISPATCH_REJECTED'}
+
+                self.dispatcher._driver_caller = _reject_disp_caller
+                try:
+                    await self.dispatcher.dispatch_order(oh_def)
+                    self.assertEqual(self.store.get_order(oh_def)['status'], 'NEEDS_RECONCILIATION')
+                finally:
+                    self.dispatcher._driver_caller = prev_disp_caller
             finally:
                 self.providers._driver_caller = orig_pm_caller
                 self.engine._driver_caller = orig_eng_caller

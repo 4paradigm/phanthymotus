@@ -723,13 +723,16 @@ async def lifespan(app):
                 core['project_running'] = False
                 config.main['core'] = core
 
-        from commerce.reconciler import order_reconciler
         tasks = [
             asyncio.create_task(event.llm.run_forever()),
             asyncio.create_task(scheduler.run()),
             asyncio.create_task(daily_summary.run()),
-            asyncio.create_task(order_reconciler.run()),
         ]
+        try:
+            from commerce.reconciler import order_reconciler
+            tasks.append(asyncio.create_task(order_reconciler.run()))
+        except Exception as _rec_exc:
+            print(f'[commerce] WARNING: order_reconciler startup skipped (degraded mode): {_rec_exc}')
         try:
             yield
         finally:

@@ -336,6 +336,11 @@ async def payment_webhook(provider_id: str, request: fastapi.Request):
     raw_body = await request.body()
     headers = dict(request.headers)
     try:
+        # Intentionally pass require_enabled=False: disabling a provider stops NEW checkouts,
+        # but already-issued QRs can still settle at WeChat/Alipay moments later — dropping signed
+        # callbacks for existing orders would silently lose customer payments instead of fulfilling
+        # or refunding them. (By contrast, /api/commerce/external/*/orders creates NEW orders and
+        # rejects disabled providers.)
         adapter = await asyncio.to_thread(payment_manager.get_adapter, provider_id, require_enabled=False)
     except ProviderConfigError as exc:
         # Flat 403 before signature verification so unauthenticated callers cannot enumerate provider IDs.
@@ -464,6 +469,9 @@ async def external_oms_inbound_order(provider_id: str, request: fastapi.Request)
     raw_body = await request.body()
     headers = dict(request.headers)
     try:
+        # Look up adapter with require_enabled=False so disabled/missing providers return a flat 403
+        # after signature verification (preventing unauthenticated provider-ID enumeration); disabled
+        # providers are explicitly rejected right below before creating any new order.
         adapter = await asyncio.to_thread(payment_manager.get_adapter, provider_id, require_enabled=False)
         if not isinstance(adapter, ExternalOmsAdapter):
             raise fastapi.HTTPException(403, 'External OMS authentication failed')

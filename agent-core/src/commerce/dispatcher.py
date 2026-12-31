@@ -235,17 +235,22 @@ class FulfillmentDispatcher:
                         reason_detail=err_text[:200],
                     )
                     return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
-                if err_code == 'PRE_DISPATCH_UNAVAILABLE':
-                    rf = await self._refunds.auto_refund(
-                        dispatching['id'],
-                        reason_code='PRE_DISPATCH_UNAVAILABLE',
-                        reason_detail=err_text[:200],
+                if err_code in ('PRE_DISPATCH_UNAVAILABLE', 'PRE_DISPATCH_REJECTED'):
+                    # Defense-in-depth: never auto-refund an already-accepted or auto-fulfilling
+                    # hosted order even if the driver returns a pre-dispatch error code (e.g. lost
+                    # local hosted_orders file); escalate to reconciliation / manual review instead.
+                    if dispatching.get('auto_fulfills_on_pay') or dispatching.get('driver_accepted_at'):
+                        return await self._mark_needs_reconciliation(
+                            dispatching, f'{err_code} on accepted/auto-fulfill order: {err_text}', provider,
+                        )
+                    reason_code = (
+                        'PRE_DISPATCH_UNAVAILABLE'
+                        if err_code == 'PRE_DISPATCH_UNAVAILABLE'
+                        else 'DISPATCH_DEFINITELY_NOT_SENT'
                     )
-                    return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
-                if err_code == 'PRE_DISPATCH_REJECTED':
                     rf = await self._refunds.auto_refund(
                         dispatching['id'],
-                        reason_code='DISPATCH_DEFINITELY_NOT_SENT',
+                        reason_code=reason_code,
                         reason_detail=err_text[:200],
                     )
                     return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
