@@ -1378,6 +1378,7 @@ class TrajectoryPlanner:
                 sub_plan = self.plan_execute(
                     q_cur,
                     steps=loop_substeps,
+                    frame=str(raw_step.get("frame", frame)),
                     repeat=int(sub_rep),
                     ping_pong=sub_pp,
                     speed=sub_speed,
@@ -1436,6 +1437,7 @@ class TrajectoryPlanner:
                         sub_steps,
                         lock_relative_pose=lock_rel,
                         default_speed=step_speed,
+                        default_frame=str(raw_step.get("frame", frame)) if isinstance(raw_step, dict) else frame,
                         q_obs=q_obs,
                     )
                 elif isinstance(raw_step, dict):
@@ -1444,6 +1446,7 @@ class TrajectoryPlanner:
                         q_cur,
                         raw_step,
                         default_speed=step_speed,
+                        default_frame=frame,
                         q_obs=q_obs,
                     )
                 else:
@@ -1610,6 +1613,7 @@ class TrajectoryPlanner:
         step: dict[str, Any],
         *,
         default_speed: float,
+        default_frame: str = "base",
         q_obs: dict[str, float] | None,
     ) -> PlannedTrajectory:
         stype = str(step.get("type") or "").strip().lower()
@@ -1635,7 +1639,7 @@ class TrajectoryPlanner:
             return self.plan_move(
                 q_cur,
                 part=str(step["part"]),
-                frame=str(step.get("frame", "base")),
+                frame=str(step.get("frame", default_frame)),
                 position=step.get("position"),
                 quat_xyzw=step.get("quat_xyzw"),
                 motion=str(step.get("motion", "auto")),
@@ -1677,7 +1681,7 @@ class TrajectoryPlanner:
                 plane=str(step.get("plane", "yz")),
                 angle_deg=_opt_float(step.get("angle_deg"), 360.0, "arc.angle_deg"),
                 pitch_m=_opt_float(step.get("pitch_m"), 0.0, "arc.pitch_m"),
-                frame=str(step.get("frame", "base")),
+                frame=str(step.get("frame", default_frame)),
                 speed=step_speed,
                 q_obs=q_obs,
             )
@@ -1696,7 +1700,7 @@ class TrajectoryPlanner:
                 q_cur,
                 part=str(step["part"]),
                 waypoints=list(step["waypoints"]),
-                frame=str(step.get("frame", "base")),
+                frame=str(step.get("frame", default_frame)),
                 speed=step_speed,
                 q_obs=q_obs,
             )
@@ -1738,6 +1742,7 @@ class TrajectoryPlanner:
         *,
         lock_relative_pose: bool,
         default_speed: float,
+        default_frame: str = "base",
         q_obs: dict[str, float] | None,
     ) -> PlannedTrajectory:
         if not sub_steps:
@@ -1765,7 +1770,7 @@ class TrajectoryPlanner:
                     if raw_t is None:
                         raise PlanError("missing_target", f"parallel move on look_at part {pname!r} requires position")
                     t_m, _, _ = self.frames.transform_pose_to_base(
-                        str(sub.get("frame", "base")),
+                        str(sub.get("frame", default_frame)),
                         [float(x) for x in np.asarray(raw_t, dtype=float).reshape(3)],
                         None,
                         current_pos=p0,
@@ -1774,7 +1779,7 @@ class TrajectoryPlanner:
                     tasks.append(TaskTarget(part=pname, mode="look_at", position=t_m))
                 else:
                     p_des, p_mask, R_des = self.frames.transform_pose_to_base(
-                        str(sub.get("frame", "base")), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
+                        str(sub.get("frame", default_frame)), sub.get("position"), sub.get("quat_xyzw"), current_pos=p0, current_R=R0
                     )
                     if pspec.task_kind == "pose":
                         axis_names = ("x", "y", "z")
@@ -1811,7 +1816,7 @@ class TrajectoryPlanner:
                         f"parallel arc for {pname!r} requires center=[x,y,z] and radius>0",
                         template=arc_tpl,
                     )
-                c_b, _, _ = self.frames.transform_pose_to_base(str(sub.get("frame", "base")), raw_c, None, current_pos=p0, current_R=R0)
+                c_b, _, _ = self.frames.transform_pose_to_base(str(sub.get("frame", default_frame)), raw_c, None, current_pos=p0, current_R=R0)
                 raw_r = arc_obj.get("radius", arc_obj.get("radius_m"))
                 if raw_r is None or isinstance(raw_r, (bool, list, dict)):
                     raise PlanError(

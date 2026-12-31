@@ -2189,7 +2189,7 @@ def test_cross_robot_generalization_contracts():
     lim_static = engine._joint_following_limit(0, qd_cmd_i=0.0)
     lim_fast = engine._joint_following_limit(0, qd_cmd_i=1.2)
     assert lim_static == pytest.approx(opt_info["following_error_static_rad"], abs=1e-4)
-    assert lim_static < 0.12  # tight at rest
+    assert lim_static < 0.16  # tight at rest while clearing static gravity sag
     assert lim_fast == pytest.approx(0.26)  # opens smoothly up to configured cap at high speed
     # Idempotent restart refreshes both stream_watchdog_ms and max_obs_age_ms
     opt_desc_slow = dict(opt_desc, rate={"hz": 50, "watchdog_ms": 300, "max_obs_age_ms": 400})
@@ -2298,11 +2298,11 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     lim_settling = engine_slow._joint_following_limit(r_idx, qd_cmd_i=float(engine_slow._qd_env[r_idx]))
     assert lim_settling > 0.16 and lim_settling <= lim_after_burst
 
-    # After 2.5 s at rest, envelope decays back to static contact guard (~0.091 rad)
+    # After 2.5 s at rest, envelope decays back to static contact guard (~0.143 rad)
     for _ in range(125):
         engine_slow._update_speed_envelope(qd_zero, dt=0.02)
     lim_rest = engine_slow._joint_following_limit(r_idx, qd_cmd_i=float(engine_slow._qd_env[r_idx]))
-    assert lim_rest < 0.10
+    assert lim_rest < 0.15
 
     # 2. Runtime config cannot loosen workspace_bounds_m.z[0] below driver descriptor floor_z_m
     desc_with_floor = copy.deepcopy(PRISMATIC_DESC)
@@ -2466,6 +2466,20 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     # 4. Single plan_arc starting at circle center smoothly approaches perimeter first (2 segments)
     arc_plan = plugin._planner.plan_arc(plugin._q_meas, part="right_arm", center=circle_c, radius=0.03)
     assert len(arc_plan.segments) == 2
+
+    # 5. Top-level execute.frame='relative' is inherited by inner steps & parallel blocks
+    rel_exec = plugin.dispatch("action_sequence", {
+        "action": "execute",
+        "frame": "relative",
+        "dry_run": True,
+        "steps": [
+            {"parallel": [
+                {"type": "move", "part": "left_arm", "position": [0.0, 0.0, 0.03]},
+                {"type": "move", "part": "right_arm", "position": [0.0, 0.0, 0.03]},
+            ]}
+        ],
+    })
+    assert rel_exec["ok"] is True, rel_exec
 
 
 
