@@ -51,7 +51,6 @@
    - **App Secret**：同页的 App Secret
    - **Allow group Bot @ Bot**：默认关闭；只有需要机器人群聊协作时才开启
    - **群聊读图** 默认开启。读图需用 `bot.open_id` 核验 @ 目标。未开启 Bot @ Bot 时，暂时取不到该 ID 不影响普通文字和私聊。
-   - **图片上限** 默认为 `15` 张，可设置为 `1`～`50` 张。
    - **Enabled**：开启
 
 4. 保存后确认 Channel 状态为 `connected`。已有 Channel 可以直接点击 `Bot @ Bot: Off` 开启；修改后 Adapter 会自动重启。
