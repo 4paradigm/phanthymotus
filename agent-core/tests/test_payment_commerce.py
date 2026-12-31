@@ -4380,6 +4380,211 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_write_ahead_creating_reconciler_health_ambiguous_dispatch_manual_precond_and_oms_race(self):
+        async def run():
+            import uuid as _uuid
+            import api.mcp_manage as _mcp_mgr
+            import commerce.gate as _gate_mod
+            from commerce.refund import RefundError
+
+            # 21. Write-ahead CREATING order intent before gateway create_qr_order:
+            #     a) crash before finalize_creating_order still preserves out_trade_no -> payment hint
+            #        recovers as LATE_PAID + auto-refund (never order_not_found!)
+            #     b) startup_recovery promotes stranded CREATING -> CLOSING -> CANCELLED
+            orig_fin = self.store.finalize_creating_order
+
+            def _crash_after_qr(*_a, **_kw):
+                raise RuntimeError('simulated crash right after gateway create_qr_order')
+
+            self.store.finalize_creating_order = _crash_after_qr
+            try:
+                with self.assertRaises(RuntimeError):
+                    await self.engine.create_order(
+                        cashier_card_id='cashier_1', provider_id='mock_main',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式', 'count': 1},
+                    )
+            finally:
+                self.store.finalize_creating_order = orig_fin
+
+            creating_orders = self.store.list_orders(status='CLOSING', limit=10)
+            self.assertEqual(len(creating_orders), 1)
+            crashed_ord = creating_orders[0]
+            crashed_otn = crashed_ord['active_attempt']['out_trade_no']
+            mock_ad = self.providers.get_adapter('mock_main')
+            MockPaymentAdapter.simulate_pay('mock_main', crashed_otn)
+            hint_crashed = await self.engine.handle_payment_hint(
+                provider_id='mock_main', out_trade_no=crashed_otn, auto_dispatch=False,
+            )
+            self.assertTrue(hint_crashed.get('late_paid'), hint_crashed)
+            self.assertEqual(self.store.get_order(crashed_ord['id'])['status'], 'REFUNDED')
+
+            sigkill_otn = f'pm_sigkill_{_uuid.uuid4().hex[:8]}'
+            sigkill_oid = f'ord_sigkill_{_uuid.uuid4().hex[:8]}'
+            await mock_ad.create_qr_order(
+                out_trade_no=sigkill_otn, amount_fen=1800, currency='CNY',
+                description='sigkill test', expires_in_s=180,
+            )
+            self.store.create_order_with_attempt(
+                order={
+                    'id': sigkill_oid, 'status': 'CREATING', 'cashier_card_id': 'cashier_1',
+                    'provider_id': 'mock_main', 'mcp_id': 'armcafe', 'tool_name': 'coffee_maker',
+                    'target_action': 'make', 'currency': 'CNY', 'total_fen': 1800, 'paid_fen': 0,
+                    'quote_hash': 'sha256:sigkill', 'machine_ref': 'armcafe:12',
+                    'canonical_request': {'action': 'make'}, 'display_code': 'Z901',
+                    'origin_channel': 'voice', 'expires_at': time.time() + 180,
+                },
+                items=[{
+                    'id': f'{sigkill_oid}_item_0', 'item_key': 'item_0', 'sku_id': '101',
+                    'name': '冰美式', 'qty': 1, 'list_price_fen': 1800, 'unit_price_fen': 1800,
+                    'subtotal_fen': 1800, 'allocated_paid_fen': 1800,
+                }],
+                attempt={
+                    'id': f'att_{_uuid.uuid4().hex[:8]}', 'out_trade_no': sigkill_otn,
+                    'provider_id': 'mock_main', 'amount_fen': 1800, 'qr_code_url': '',
+                    'status': 'OPEN', 'expires_at': time.time() + 180,
+                },
+            )
+            await self.reconciler.startup_recovery()
+            self.assertEqual(self.store.get_order(sigkill_oid)['status'], 'CANCELLED')
+
+            # 22. Degraded OrderReconciler blocks create_order and payment_cashier start Fail-Closed
+            _gate_mod.mark_reconciler_degraded('simulated reconciler crash')
+            try:
+                with self.assertRaises(OrderError) as rec_err:
+                    await self.engine.create_order(
+                        cashier_card_id='cashier_1', provider_id='mock_main',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式', 'count': 1},
+                    )
+                self.assertEqual(rec_err.exception.code, 'reconciler_unavailable')
+                start_res = await _mcp_mgr._handle_payment_cashier_call(
+                    _mcp_mgr.MCPCallRequest(tool='payment_cashier', arguments={'action': 'start', 'instance_id': 'cashier_1'}),
+                    from_http=True,
+                )
+                self.assertEqual(start_res['data']['state'], 'error')
+                self.assertIn('对账', start_res['data']['message'])
+            finally:
+                _gate_mod.reset_reconciler_health()
+
+            # 23. Non-error ambiguous driver response without action_id persists driver_accepted_at,
+            #     so a later driver restart returning `not_found` escalates to MANUAL_REVIEW (no blind refund!)
+            c_amb = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o_amb = c_amb['order_id']
+            otn_amb = self.store.get_order(o_amb)['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn_amb)
+            await self.engine.handle_payment_hint(provider_id='mock_main', out_trade_no=otn_amb, auto_dispatch=False)
+            prev_disp_amb = self.dispatcher._driver_caller
+            prev_rec_amb = self.reconciler._driver_caller
+
+            async def _weird_non_error_driver(m, t, a):
+                return {'ok': True, 'note': 'accepted_without_action_id'}
+
+            async def _restarted_not_found_driver(m, t, a):
+                return {'status': 'not_found'}
+
+            self.dispatcher._driver_caller = _weird_non_error_driver
+            self.reconciler._driver_caller = _restarted_not_found_driver
+            try:
+                await self.dispatcher.dispatch_order(o_amb)
+                mid_amb = self.store.get_order(o_amb)
+                self.assertEqual(mid_amb['status'], 'NEEDS_RECONCILIATION')
+                self.assertIsNotNone(mid_amb['driver_accepted_at'])
+                await self.reconciler.reconcile_order(o_amb)
+                after_amb = self.store.get_order(o_amb)
+                self.assertEqual(after_amb['status'], 'MANUAL_REVIEW')
+                self.assertEqual(after_amb['refunded_fen'], 0)
+            finally:
+                self.dispatcher._driver_caller = prev_disp_amb
+                self.reconciler._driver_caller = prev_rec_amb
+
+            # 24. Manual refund checks MANUAL_REFUND_ALLOWED_FROM BEFORE calling adapter.refund
+            c_bad_st = await self.engine.create_order(
+                cashier_card_id='cashier_1', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '冰美式', 'count': 1},
+            )
+            o_bad_st = c_bad_st['order_id']
+            with self.store._lock:
+                conn = self.store._connect()
+                conn.execute("UPDATE orders SET status = 'CANCELLED', paid_fen = 1800 WHERE id = ?", (o_bad_st,))
+                conn.commit()
+            gw_called = {'n': 0}
+            orig_mock_rf = mock_ad.refund
+
+            async def _spy_rf(**kw):
+                gw_called['n'] += 1
+                return await orig_mock_rf(**kw)
+
+            mock_ad.refund = _spy_rf
+            try:
+                with self.assertRaises(RefundError) as rf_st_err:
+                    await self.refunds.manual_refund(o_bad_st, reason='should reject invalid state upfront')
+                self.assertEqual(rf_st_err.exception.code, 'invalid_state')
+                self.assertEqual(gw_called['n'], 0)
+            finally:
+                mock_ad.refund = orig_mock_rf
+
+            # 25. External OMS concurrent dedup race catches sqlite3.IntegrityError and returns idempotent order
+            self.providers.add_provider(
+                provider_id='ext_race_oms',
+                provider_type='external_oms',
+                display_name='Race OMS',
+                merchant_display_name='Race OMS',
+                config={'base_url': 'https://oms.example.com', 'store_id': 's_race', 'auth_type': 'bearer',
+                        'refund_policy': 'auto_refund_via_oms'},
+                secrets={'api_key': 'oms_out_key', 'inbound_verify_key': 'race_secret_key'},
+                enabled=True,
+            )
+            self.store.upsert_sku_mapping(
+                provider_id='ext_race_oms', external_sku='EXT_ICE_AM',
+                mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', display_name='冰美式',
+            )
+            first_ext = await self.engine.ingest_external_order(
+                provider_id='ext_race_oms',
+                payload={
+                    'external_order_id': 'ext_dup_race_001',
+                    'items': [{'external_sku': 'EXT_ICE_AM', 'qty': 1, 'unit_price_fen': 1800}],
+                    'paid_fen': 1800,
+                    'currency': 'CNY',
+                },
+                auto_dispatch=False,
+            )
+            self.assertTrue(first_ext['ok'])
+
+            orig_get_ext = self.store.get_order_by_external_id
+            lookup_calls = {'n': 0}
+
+            def _racy_get_ext(pid, eid):
+                lookup_calls['n'] += 1
+                if lookup_calls['n'] == 1:
+                    return None
+                return orig_get_ext(pid, eid)
+
+            self.store.get_order_by_external_id = _racy_get_ext
+            try:
+                second_ext = await self.engine.ingest_external_order(
+                    provider_id='ext_race_oms',
+                    payload={
+                        'external_order_id': 'ext_dup_race_001',
+                        'items': [{'external_sku': 'EXT_ICE_AM', 'qty': 1, 'unit_price_fen': 1800}],
+                        'paid_fen': 1800,
+                        'currency': 'CNY',
+                    },
+                    auto_dispatch=False,
+                )
+                self.assertTrue(second_ext['ok'])
+                self.assertTrue(second_ext.get('idempotent'))
+                self.assertEqual(second_ext['order']['id'], first_ext['order']['id'])
+            finally:
+                self.store.get_order_by_external_id = orig_get_ext
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

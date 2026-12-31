@@ -195,54 +195,49 @@ async def toggle_provider(provider_id: str, req: ToggleProviderReq, request: fas
 
 # ── Unified Pricing ──────────────────────────────────────────────────────────
 
-def _discover_payable_tools_sync(policies: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sync helper run off the event loop to inspect persisted MCP configs + live registry."""
+def _iter_payable_mcp_tools(*, online_only: bool = False) -> list[tuple[dict[str, Any], str, dict[str, Any]]]:
+    """Single-source sync discovery of valid x-payable MCP tools (call off event loop)."""
     import config
     import mcp_client
     from commerce.gate import get_payable_spec_for_tool
 
-    policy_by_key = {(p['mcp_id'], p['tool_name']): p for p in policies}
-    payable_tools: list[dict[str, Any]] = []
+    found: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     for m in config.main.get('services', {}).get('mcp', []) or []:
         mid = m.get('id', '')
-        for t in m.get('tools', []) or []:
-            if not isinstance(t, dict):
-                continue
-            tname = t.get('name', '')
-            spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
-            if spec and not spec.get('malformed'):
-                pol = policy_by_key.get((mid, tname)) or commerce_store.default_price_policy(mid, tname)
-                payable_tools.append({
-                    'mcp_id': mid,
-                    'mcp_name': m.get('name', mid),
-                    'tool_name': tname,
-                    'currency': spec.get('currency', 'CNY'),
-                    'actions': spec.get('actions', []),
-                    'policy': pol,
-                })
-    return payable_tools
-
-
-def _collect_online_payable_sync_targets() -> list[tuple[str, str, str]]:
-    """Sync helper run off the event loop to list online payable tools for catalog sync."""
-    import config
-    import mcp_client
-    from commerce.gate import get_payable_spec_for_tool
-
-    targets: list[tuple[str, str, str]] = []
-    for m in config.main.get('services', {}).get('mcp', []) or []:
-        mid = m.get('id', '')
-        if not (mcp_client.registry.get(mid) or {}).get('online'):
+        if online_only and not (mcp_client.registry.get(mid) or {}).get('online'):
             continue
         for t in m.get('tools', []) or []:
             if not isinstance(t, dict):
                 continue
             tname = t.get('name', '')
             spec = get_payable_spec_for_tool(mid, tname, registry=mcp_client.registry) or parse_payable_spec(t.get('inputSchema'))
-            if not spec or spec.get('malformed'):
-                continue
-            targets.append((mid, tname, str(spec.get('catalog_action') or 'catalog')))
-    return targets
+            if spec and not spec.get('malformed'):
+                found.append((m, tname, spec))
+    return found
+
+
+def _discover_payable_tools_sync(policies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    policy_by_key = {(p['mcp_id'], p['tool_name']): p for p in policies}
+    payable_tools: list[dict[str, Any]] = []
+    for m, tname, spec in _iter_payable_mcp_tools(online_only=False):
+        mid = m.get('id', '')
+        pol = policy_by_key.get((mid, tname)) or commerce_store.default_price_policy(mid, tname)
+        payable_tools.append({
+            'mcp_id': mid,
+            'mcp_name': m.get('name', mid),
+            'tool_name': tname,
+            'currency': spec.get('currency', 'CNY'),
+            'actions': spec.get('actions', []),
+            'policy': pol,
+        })
+    return payable_tools
+
+
+def _collect_online_payable_sync_targets() -> list[tuple[str, str, str]]:
+    return [
+        (m.get('id', ''), tname, str(spec.get('catalog_action') or 'catalog'))
+        for m, tname, spec in _iter_payable_mcp_tools(online_only=True)
+    ]
 
 
 @router.get('/payment/prices')

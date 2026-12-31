@@ -1081,6 +1081,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
         current_origin_channel_var,
         current_turn_id_var,
         find_payable_target_for_cashier,
+        is_reconciler_healthy,
     )
     from payment.manager import payment_manager
 
@@ -1131,8 +1132,9 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             await asyncio.to_thread(grant_issuer.public_info)
         except Exception as exc:
             issuer_err = str(exc)
+        rec_ok, rec_err = is_reconciler_healthy()
         return {'code': 200, 'data': {
-            'state': 'running' if (provider and provider.get('enabled') and not issuer_err) else 'idle',
+            'state': 'running' if (provider and provider.get('enabled') and not issuer_err and rec_ok) else 'idle',
             'provider_id': provider_id,
             'provider_name': (provider or {}).get('display_name', ''),
             'is_mock': bool((provider or {}).get('is_mock')),
@@ -1141,11 +1143,18 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             'confirm_timeout_s': card_cfg['confirm_timeout_s'],
             'max_queued_paid_orders': card_cfg['max_queued_paid_orders'],
             'grant_issuer_error': issuer_err or None,
+            'reconciler_error': rec_err or None,
             'topic_out': [{'topic': '/payment/orders', 'format': 'data/json'}],
         }}
 
     if action == 'start':
         from commerce.grant import grant_issuer
+        rec_ok, rec_err = is_reconciler_healthy()
+        if not rec_ok:
+            return {'code': 200, 'data': {
+                'state': 'error',
+                'message': f'后台对账服务未运行，无法启动收银阀门：{rec_err}',
+            }}
         try:
             await asyncio.to_thread(grant_issuer.public_info)
         except Exception as exc:
@@ -1241,19 +1250,30 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             )
             return {'code': 200, 'data': {'result': res}}
 
-        def _check_order_belongs_to_bound_cashier(existing_ord):
-            if existing_ord and existing_ord.get('cashier_card_id') != bound_cashier_id:
-                return '不允许跨收银台卡片操作其他收银台的订单。'
-            return None
+        async def _load_owned_order(order_id: str) -> tuple[dict[str, typing.Any] | None, str | None]:
+            from commerce.store import commerce_store
+            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
+            if existing_ord and bound_cashier_id and existing_ord.get('cashier_card_id') != bound_cashier_id:
+                return existing_ord, '不允许跨收银台卡片操作其他收银台的订单。'
+            return existing_ord, None
+
+        async def _quote_action_for(existing_ord: dict[str, typing.Any] | None) -> str:
+            if not existing_ord:
+                return 'quote'
+            res_tgt = await asyncio.to_thread(
+                find_payable_target_for_cashier,
+                existing_ord.get('cashier_card_id') or instance_id,
+                existing_ord.get('tool_name', ''),
+                registry=mcp_client.registry,
+            )
+            return res_tgt[2].get('quote_action', 'quote') if res_tgt else 'quote'
 
         if action == 'order_request_cancel':
             order_id = str(req.arguments.get('order_id') or '').strip()
             reason = str(req.arguments.get('reason') or 'customer requested cancel').strip()
             if not order_id:
                 return {'code': 200, 'data': {'error': 'order_id is required'}}
-            from commerce.store import commerce_store
-            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
-            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            _, err_msg = await _load_owned_order(order_id)
             if err_msg:
                 return {'code': 200, 'data': {'error': err_msg}}
             res = await order_engine.request_cancel(
@@ -1270,21 +1290,10 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             target_action = req.arguments.get('target_action')
             if not order_id or not isinstance(new_params, dict):
                 return {'code': 200, 'data': {'error': 'order_id and new_params (object) are required'}}
-            quote_action = 'quote'
-            from commerce.store import commerce_store
-            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
-            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            existing_ord, err_msg = await _load_owned_order(order_id)
             if err_msg:
                 return {'code': 200, 'data': {'error': err_msg}}
-            if existing_ord:
-                res_tgt = await asyncio.to_thread(
-                    find_payable_target_for_cashier,
-                    existing_ord.get('cashier_card_id') or instance_id,
-                    existing_ord.get('tool_name', ''),
-                    registry=mcp_client.registry,
-                )
-                if res_tgt:
-                    quote_action = res_tgt[2].get('quote_action', 'quote')
+            quote_action = await _quote_action_for(existing_ord)
             res = await order_engine.request_modify(
                 order_id=order_id,
                 new_params=new_params,
@@ -1300,21 +1309,10 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             confirm_token = str(req.arguments.get('confirm_token') or '').strip()
             if not order_id or not confirm_token:
                 return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
-            quote_action = 'quote'
-            from commerce.store import commerce_store
-            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
-            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            existing_ord, err_msg = await _load_owned_order(order_id)
             if err_msg:
                 return {'code': 200, 'data': {'error': err_msg}}
-            if existing_ord:
-                res_tgt = await asyncio.to_thread(
-                    find_payable_target_for_cashier,
-                    existing_ord.get('cashier_card_id') or instance_id,
-                    existing_ord.get('tool_name', ''),
-                    registry=mcp_client.registry,
-                )
-                if res_tgt:
-                    quote_action = res_tgt[2].get('quote_action', 'quote')
+            quote_action = await _quote_action_for(existing_ord)
             res = await order_engine.confirm_change(
                 order_id=order_id,
                 confirm_token=confirm_token,
@@ -1330,9 +1328,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
             confirm_token = str(req.arguments.get('confirm_token') or '').strip()
             if not order_id or not confirm_token:
                 return {'code': 200, 'data': {'error': 'order_id and confirm_token are required'}}
-            from commerce.store import commerce_store
-            existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
-            err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+            _, err_msg = await _load_owned_order(order_id)
             if err_msg:
                 return {'code': 200, 'data': {'error': err_msg}}
             res = await order_engine.abort_change(
@@ -1345,9 +1341,7 @@ async def _handle_payment_cashier_call(req: MCPCallRequest, *, from_http: bool =
         if action == 'order_status':
             order_id = str(req.arguments.get('order_id') or '').strip() or None
             if order_id and bound_cashier_id:
-                from commerce.store import commerce_store
-                existing_ord = await asyncio.to_thread(commerce_store.get_order, order_id)
-                err_msg = _check_order_belongs_to_bound_cashier(existing_ord)
+                _, err_msg = await _load_owned_order(order_id)
                 if err_msg:
                     return {'code': 200, 'data': {'error': err_msg}}
             res = await order_engine.get_order_status(
@@ -1562,6 +1556,10 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                 return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/remote_control/image', 'format': 'image/jpeg'}]}}
             return {'code': 200, 'data': None}
         if req.tool == 'payment_cashier':
+            # Auth contract: FastAPI always injects `request: fastapi.Request` for HTTP POST
+            # `/api/mcp/agentcore/call` (restricting HTTP callers to lifecycle actions only),
+            # whereas internal in-process LLM dispatch (`mcp_client._dispatch_internal`) invokes
+            # `mcp_call_tool` directly with `request=None` alongside Core-bound `current_cashier_card_id_var`.
             return await _handle_payment_cashier_call(req, from_http=request is not None)
         return await _handle_agentcore_call(req)
 

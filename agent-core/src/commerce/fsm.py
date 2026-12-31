@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import sqlite3
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -166,8 +167,17 @@ class OrderEngine:
         }
 
     @staticmethod
-    def _validate_target_action(mcp_id: str, tool_name: str, target_action: str) -> None:
-        """Fail-closed validation of `target_action` against the tool's declared `x-payable.actions`."""
+    def _validate_target_action(
+        mcp_id: str,
+        tool_name: str,
+        target_action: str | None = None,
+        *,
+        allow_default_fallback: bool = False,
+    ) -> tuple[dict[str, Any], str]:
+        """Fail-closed validation of `target_action` against the tool's declared `x-payable.actions`.
+
+        Returns `(payable_spec, resolved_target_action)`.
+        """
         from commerce.gate import get_payable_spec_for_tool
         spec = get_payable_spec_for_tool(mcp_id, tool_name)
         if not spec:
@@ -180,12 +190,34 @@ class OrderEngine:
                 f'工具 [{tool_name}] 的 x-payable 协议声明畸形，拒绝创建或修改订单。',
                 code='malformed_payable_spec',
             )
-        allowed = spec.get('actions') or []
-        if target_action not in allowed:
+        allowed = list(spec.get('actions') or [])
+        if not allowed:
             raise OrderError(
-                f'不支持的收费动作 "{target_action}"，仅允许 x-payable 声明的收费动作：{", ".join(allowed)}',
-                code='invalid_target_action',
+                f'工具 [{mcp_id}/{tool_name}] 未声明任何可收费动作，拒绝创建或修改订单。',
+                code='not_payable_tool',
             )
+        clean_action = str(target_action or '').strip()
+        if clean_action:
+            if clean_action not in allowed:
+                raise OrderError(
+                    f'不支持的收费动作 "{clean_action}"，仅允许 x-payable 声明的收费动作：{", ".join(allowed)}',
+                    code='invalid_target_action',
+                )
+            return spec, clean_action
+        if allow_default_fallback:
+            default_act = str(spec.get('default_action') or '').strip()
+            if default_act and default_act in allowed:
+                return spec, default_act
+            if len(allowed) == 1:
+                return spec, allowed[0]
+            raise OrderError(
+                f'外部订单必须显式指定 target_action（{mcp_id}/{tool_name} 可选：{", ".join(allowed)}）',
+                code='target_action_required',
+            )
+        raise OrderError(
+            f'不支持的收费动作 "{clean_action}"，仅允许 x-payable 声明的收费动作：{", ".join(allowed)}',
+            code='invalid_target_action',
+        )
 
     async def create_order(
         self,
@@ -206,9 +238,16 @@ class OrderEngine:
         prequoted: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create an unpaid order, generate a dynamic QR code, push to display, and return immediately."""
-        # 0. Verify target_action against x-payable allowlist AND grant issuer readiness upfront
-        #    so degraded crypto/key storage refuses to take customer money instead of charge-and-refund.
+        # 0. Verify target_action against x-payable allowlist, reconciler liveness, AND grant issuer
+        #    readiness upfront so degraded recovery/signing refuses to take customer money.
         await asyncio.to_thread(self._validate_target_action, mcp_id, tool_name, target_action)
+        from commerce.gate import is_reconciler_healthy
+        rec_ok, rec_err = is_reconciler_healthy()
+        if not rec_ok:
+            raise OrderError(
+                f'后台对账服务未运行，已拒绝开单收款（请恢复对账循环后再试）：{rec_err}',
+                code='reconciler_unavailable',
+            )
         try:
             await asyncio.to_thread(self._issuer.public_info)
         except Exception as exc:
@@ -286,9 +325,12 @@ class OrderEngine:
             currency=currency,
         )
 
-        # 5. Generate dynamic QR order at payment gateway (or via driver hosted_payment)
+        # 5. Write-ahead persist CREATING intent BEFORE calling the external payment gateway so
+        #    a crash or DB failure between gateway QR creation and confirmation can NEVER drop a
+        #    live out_trade_no as `order_not_found` (webhooks & OrderReconciler recover it safely).
         order_id = f'ord_{time.strftime("%Y%m%d")}_{uuid.uuid4().hex[:8]}'
         out_trade_no = f'pm_{uuid.uuid4().hex[:20]}'
+        attempt_id = f'att_{uuid.uuid4().hex[:12]}'
         ttl_s = max(30, min(int(order_timeout_s), int(quoted['quote_expires_in_s'])))
         description = f'{(provider or {}).get("merchant_display_name") or "PhanthyMotus"} - {_items_summary(quoted["priced_items"])}'
 
@@ -310,128 +352,180 @@ class OrderEngine:
                 'hosted_spec': hosted_spec,
             })
 
-        try:
-            qr = await adapter.create_qr_order(
-                out_trade_no=out_trade_no,
-                amount_fen=quoted['total_fen'],
-                currency=quoted['currency'],
-                description=description[:120],
-                expires_in_s=ttl_s,
-                metadata=qr_metadata,
-            )
-        except ProviderOperationError as exc:
-            raise OrderError(f'生成收款码失败：{exc}', code=exc.code) from exc
-
-        # Driver-hosted checkout guards: reject unexpected free orders & verify price alignment
-        # so voice quote == big-screen display == vendor WeChat/Alipay checkout amount.
-        final_total_fen = int(quoted['total_fen'])
-        final_quote_hash = quoted['quote_hash']
-        final_priced_items = [dict(it) for it in quoted['priced_items']]
-        if adapter.provider_type == 'driver_hosted':
-            if bool((qr.raw or {}).get('is_free')) and final_total_fen > 0:
-                raise OrderError(
-                    '设备厂商云端返回免费订单（isFree=true），与当前收费模式冲突，已拦截出单；'
-                    '请确认厂商后台已开启该设备的微信/在线收款。',
-                    code='unexpected_free_order',
-                )
-            if qr.vendor_total_fen is not None and int(qr.vendor_total_fen) != final_total_fen:
-                v_total = int(qr.vendor_total_fen)
-                sync_mode = str(((provider or {}).get('config') or {}).get('price_sync_mode') or 'strict_match')
-                if sync_mode != 'follow_vendor_within_bounds':
-                    raise OrderError(
-                        f'厂商云端实收金额 {_fmt_yuan(v_total)} 与 Core 价目表 {_fmt_yuan(final_total_fen)} 不一致，'
-                        '已拦截出码；请先在「设置 → 支付管理」同步商品价格，或调整托管渠道价格策略。',
-                        code='vendor_price_mismatch',
-                    )
-                policy = await asyncio.to_thread(self._store.get_price_policy, mcp_id, tool_name)
-                total_qty = sum(int(it.get('qty', 1) or 1) for it in final_priced_items)
-                min_bound = max(1, int(policy.get('min_unit_price_fen') or 100) * max(1, total_qty))
-                max_bound = int(policy.get('max_order_total_fen') or 100000)
-                if v_total < min_bound or v_total > max_bound:
-                    raise OrderError(
-                        f'厂商实时价格 {_fmt_yuan(v_total)} 超出 Core 安全价格护栏 '
-                        f'[{_fmt_yuan(min_bound)}, {_fmt_yuan(max_bound)}]，已拒绝出码。',
-                        code='vendor_price_out_of_bounds',
-                    )
-                # Proportionally allocate vendor_total_fen across items with >= 1 fen floor per item
-                # (matching external-OMS allocation so partial refunds can never round to 0) and
-                # recompute the Ed25519 quote_hash.
-                _allocate_paid_fen_with_floor(
-                    final_priced_items,
-                    v_total,
-                    error_label='Vendor hosted',
-                    error_code='vendor_price_out_of_bounds',
-                )
-                final_total_fen = v_total
-                final_quote_hash = compute_quote_hash(
-                    currency=quoted['currency'],
-                    machine_ref=quoted['machine_ref'],
-                    items_priced=[
-                        {
-                            'item_key': it['item_key'],
-                            'sku_id': it['sku_id'],
-                            'qty': int(it['qty']),
-                            'unit_price_fen': int(it['unit_price_fen']),
-                            'subtotal_fen': int(it['subtotal_fen']),
-                        }
-                        for it in final_priced_items
-                    ],
-                    total_fen=final_total_fen,
-                    canonical_request=quoted['canonical_request'],
-                )
-
-        now = time.time()
-        expires_at = qr.expires_at if qr.expires_at > now else (now + ttl_s)
         display_code = await asyncio.to_thread(self._store.next_display_code)
-
-        vendor_item_refs = qr.vendor_item_refs or {}
-        item_rows = [
-            {
-                'id': f'{order_id}_{it["item_key"]}',
-                **it,
-                'vendor_ref': vendor_item_refs.get(it['item_key']) or it.get('vendor_ref'),
-            }
-            for it in final_priced_items
+        provisional_expires_at = time.time() + ttl_s
+        initial_item_rows = [
+            {'id': f'{order_id}_{it["item_key"]}', **it}
+            for it in quoted['priced_items']
         ]
-        attempt_row = {
-            'id': f'att_{uuid.uuid4().hex[:12]}',
-            'out_trade_no': out_trade_no,
-            'provider_id': provider_id,
-            'amount_fen': final_total_fen,
-            'qr_code_url': qr.qr_code_url,
-            'qr_render_mode': qr.qr_render_mode,
-            'provider_order_id': qr.provider_order_id,
-            'status': 'OPEN',
-            'expires_at': expires_at,
-        }
-        order_row = {
-            'id': order_id,
-            'status': 'AWAITING_PAYMENT',
-            'cashier_card_id': cashier_card_id,
-            'provider_id': provider_id,
-            'mcp_id': mcp_id,
-            'tool_name': tool_name,
-            'target_action': target_action,
-            'currency': quoted['currency'],
-            'total_fen': final_total_fen,
-            'paid_fen': 0,
-            'quote_hash': final_quote_hash,
-            'machine_ref': quoted['machine_ref'],
-            'canonical_request': quoted['canonical_request'],
-            'display_code': display_code,
-            'origin_channel': origin_channel,
-            'vendor_order_id': qr.provider_order_id if adapter.provider_type == 'driver_hosted' else None,
-            'auto_fulfills_on_pay': bool(qr.auto_fulfills_on_pay) if adapter.provider_type == 'driver_hosted' else False,
-            'parent_order_id': parent_order_id,
-            'expires_at': expires_at,
-        }
-        saved = await asyncio.to_thread(
+        creating = await asyncio.to_thread(
             self._store.create_order_with_attempt,
-            order=order_row,
-            items=item_rows,
-            attempt=attempt_row,
+            order={
+                'id': order_id,
+                'status': 'CREATING',
+                'cashier_card_id': cashier_card_id,
+                'provider_id': provider_id,
+                'mcp_id': mcp_id,
+                'tool_name': tool_name,
+                'target_action': target_action,
+                'currency': quoted['currency'],
+                'total_fen': int(quoted['total_fen']),
+                'paid_fen': 0,
+                'quote_hash': quoted['quote_hash'],
+                'machine_ref': quoted['machine_ref'],
+                'canonical_request': quoted['canonical_request'],
+                'display_code': display_code,
+                'origin_channel': origin_channel,
+                'vendor_order_id': None,
+                'auto_fulfills_on_pay': False,
+                'parent_order_id': parent_order_id,
+                'expires_at': provisional_expires_at,
+            },
+            items=initial_item_rows,
+            attempt={
+                'id': attempt_id,
+                'out_trade_no': out_trade_no,
+                'provider_id': provider_id,
+                'amount_fen': int(quoted['total_fen']),
+                'qr_code_url': '',
+                'qr_render_mode': 'encode_qr',
+                'provider_order_id': '',
+                'status': 'OPEN',
+                'expires_at': provisional_expires_at,
+            },
             actor=actor,
         )
+
+        qr = None
+        try:
+            try:
+                qr = await adapter.create_qr_order(
+                    out_trade_no=out_trade_no,
+                    amount_fen=quoted['total_fen'],
+                    currency=quoted['currency'],
+                    description=description[:120],
+                    expires_in_s=ttl_s,
+                    metadata=qr_metadata,
+                )
+            except ProviderOperationError as exc:
+                raise OrderError(f'生成收款码失败：{exc}', code=exc.code) from exc
+
+            # Driver-hosted checkout guards: reject unexpected free orders & verify price alignment
+            # so voice quote == big-screen display == vendor WeChat/Alipay checkout amount.
+            final_total_fen = int(quoted['total_fen'])
+            final_quote_hash = quoted['quote_hash']
+            final_priced_items = [dict(it) for it in quoted['priced_items']]
+            if adapter.provider_type == 'driver_hosted':
+                if bool((qr.raw or {}).get('is_free')) and final_total_fen > 0:
+                    raise OrderError(
+                        '设备厂商云端返回免费订单（isFree=true），与当前收费模式冲突，已拦截出单；'
+                        '请确认厂商后台已开启该设备的微信/在线收款。',
+                        code='unexpected_free_order',
+                    )
+                if qr.vendor_total_fen is not None and int(qr.vendor_total_fen) != final_total_fen:
+                    v_total = int(qr.vendor_total_fen)
+                    sync_mode = str(((provider or {}).get('config') or {}).get('price_sync_mode') or 'strict_match')
+                    if sync_mode != 'follow_vendor_within_bounds':
+                        raise OrderError(
+                            f'厂商云端实收金额 {_fmt_yuan(v_total)} 与 Core 价目表 {_fmt_yuan(final_total_fen)} 不一致，'
+                            '已拦截出码；请先在「设置 → 支付管理」同步商品价格，或调整托管渠道价格策略。',
+                            code='vendor_price_mismatch',
+                        )
+                    policy = await asyncio.to_thread(self._store.get_price_policy, mcp_id, tool_name)
+                    total_qty = sum(int(it.get('qty', 1) or 1) for it in final_priced_items)
+                    min_bound = max(1, int(policy.get('min_unit_price_fen') or 100) * max(1, total_qty))
+                    max_bound = int(policy.get('max_order_total_fen') or 100000)
+                    if v_total < min_bound or v_total > max_bound:
+                        raise OrderError(
+                            f'厂商实时价格 {_fmt_yuan(v_total)} 超出 Core 安全价格护栏 '
+                            f'[{_fmt_yuan(min_bound)}, {_fmt_yuan(max_bound)}]，已拒绝出码。',
+                            code='vendor_price_out_of_bounds',
+                        )
+                    # Proportionally allocate vendor_total_fen across items with >= 1 fen floor per item
+                    # (matching external-OMS allocation so partial refunds can never round to 0) and
+                    # recompute the Ed25519 quote_hash.
+                    _allocate_paid_fen_with_floor(
+                        final_priced_items,
+                        v_total,
+                        error_label='Vendor hosted',
+                        error_code='vendor_price_out_of_bounds',
+                    )
+                    final_total_fen = v_total
+                    final_quote_hash = compute_quote_hash(
+                        currency=quoted['currency'],
+                        machine_ref=quoted['machine_ref'],
+                        items_priced=[
+                            {
+                                'item_key': it['item_key'],
+                                'sku_id': it['sku_id'],
+                                'qty': int(it['qty']),
+                                'unit_price_fen': int(it['unit_price_fen']),
+                                'subtotal_fen': int(it['subtotal_fen']),
+                            }
+                            for it in final_priced_items
+                        ],
+                        total_fen=final_total_fen,
+                        canonical_request=quoted['canonical_request'],
+                    )
+
+            now = time.time()
+            expires_at = qr.expires_at if qr.expires_at > now else (now + ttl_s)
+            vendor_item_refs = qr.vendor_item_refs or {}
+            item_updates = [
+                {
+                    'item_key': it['item_key'],
+                    'allocated_paid_fen': int(it['allocated_paid_fen']),
+                    'vendor_ref': vendor_item_refs.get(it['item_key']) or it.get('vendor_ref'),
+                }
+                for it in final_priced_items
+            ]
+            saved = await asyncio.to_thread(
+                self._store.finalize_creating_order,
+                order_id=creating['id'],
+                expected_version=creating['version'],
+                attempt_id=attempt_id,
+                total_fen=final_total_fen,
+                quote_hash=final_quote_hash,
+                expires_at=expires_at,
+                qr_code_url=qr.qr_code_url,
+                qr_render_mode=qr.qr_render_mode,
+                provider_order_id=qr.provider_order_id or '',
+                vendor_order_id=qr.provider_order_id if adapter.provider_type == 'driver_hosted' else None,
+                auto_fulfills_on_pay=bool(qr.auto_fulfills_on_pay) if adapter.provider_type == 'driver_hosted' else False,
+                item_updates=item_updates,
+                actor=actor,
+            )
+            if saved is None:
+                raise OrderError(
+                    '订单在出码期间发生并发状态变更或已关闭，请重新发起下单。',
+                    code='order_state_changed',
+                )
+        except Exception as exc:
+            # Transition write-ahead CREATING row to CLOSING (preserving any provider_order_id already
+            # returned before a price guard or finalize error) so OrderReconciler closes or late-refunds it.
+            try:
+                close_updates: dict[str, Any] = {}
+                if qr is not None and getattr(qr, 'provider_order_id', ''):
+                    await asyncio.to_thread(
+                        self._store.update_attempt, out_trade_no, provider_order_id=qr.provider_order_id,
+                    )
+                    if adapter.provider_type == 'driver_hosted':
+                        close_updates['vendor_order_id'] = qr.provider_order_id
+                        close_updates['auto_fulfills_on_pay'] = bool(qr.auto_fulfills_on_pay)
+                await asyncio.to_thread(
+                    self._store.transition_order,
+                    creating['id'],
+                    expected_version=creating['version'],
+                    to_status='CLOSING',
+                    expected_from={'CREATING'},
+                    updates=close_updates or None,
+                    actor=actor,
+                    event_type='ORDER_CREATE_ABORTED',
+                    detail={'error': str(exc)[:300]},
+                )
+            except Exception as abort_exc:
+                print(f'[commerce/fsm] warning: failed to move aborted CREATING order {order_id} to CLOSING: {abort_exc}')
+            raise
         view = await publish_order_update(saved, provider)
         return {
             'ok': True,
@@ -893,7 +987,7 @@ class OrderEngine:
                 order['id'],
                 expected_version=order['version'],
                 to_status='CLOSING',
-                expected_from={'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'},
+                expected_from={'CREATING', 'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'},
                 actor=actor,
                 event_type='ORDER_CLOSING',
                 detail={'reason': reason},
@@ -1052,7 +1146,7 @@ class OrderEngine:
                     )
                     return {'ok': True, 'late_paid': True, 'refund_result': rf, 'order': order}
                 if order['status'] not in (
-                    'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM', 'CLOSING', 'CANCELLED', 'EXPIRED',
+                    'CREATING', 'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM', 'CLOSING', 'CANCELLED', 'EXPIRED',
                 ):
                     return {'ok': True, 'already_paid': True, 'idempotent': True, 'order': order}
 
@@ -1133,11 +1227,12 @@ class OrderEngine:
                 # close/cancel/expire moved the order there; NEVER fall through into
                 # refund_duplicate_attempt for the primary attempt that just raced on CAS.
                 order = await asyncio.to_thread(self._store.get_order, order['id']) or order
-                if order['status'] not in ('CLOSING', 'CANCELLED', 'EXPIRED'):
+                if order['status'] not in ('CREATING', 'CLOSING', 'CANCELLED', 'EXPIRED'):
                     return {'ok': False, 'state_conflict': True, 'status': order['status'], 'order': order}
 
-            # Race path: payment arrived AFTER close / cancel / expire -> LATE_PAID + automatic full refund
-            if order['status'] in ('CLOSING', 'CANCELLED', 'EXPIRED'):
+            # Race path: payment arrived while CREATING (unconfirmed crash) or AFTER close/cancel/expire
+            # -> LATE_PAID + automatic full refund (never drops customer payment, never dispenses unconfirmed QR)
+            if order['status'] in ('CREATING', 'CLOSING', 'CANCELLED', 'EXPIRED'):
                 late_updates: dict[str, Any] = {'paid_fen': verified_paid_fen}
                 if order.get('auto_fulfills_on_pay'):
                     late_updates['driver_accepted_at'] = paid_at_ts
@@ -1146,7 +1241,7 @@ class OrderEngine:
                     order['id'],
                     expected_version=order['version'],
                     to_status='LATE_PAID',
-                    expected_from={'CLOSING', 'CANCELLED', 'EXPIRED'},
+                    expected_from={'CREATING', 'CLOSING', 'CANCELLED', 'EXPIRED'},
                     updates=late_updates,
                     actor='payment_gateway',
                     event_type='LATE_PAYMENT_ARRIVED',
@@ -1396,38 +1491,13 @@ class OrderEngine:
                     code='price_mismatch',
                 )
 
-        from commerce.gate import get_payable_spec_for_tool
-        payable_spec = await asyncio.to_thread(get_payable_spec_for_tool, mcp_id, tool_name)
-        if not payable_spec or payable_spec.get('malformed'):
-            raise OrderError(
-                f'Target tool {mcp_id}/{tool_name} has no valid x-payable declaration; refusing external OMS order',
-                code='not_payable_tool',
-            )
-        declared_actions = list(payable_spec.get('actions') or [])
-        if not declared_actions:
-            raise OrderError(
-                f'Target tool {mcp_id}/{tool_name} declares no payable actions; refusing external OMS order',
-                code='not_payable_tool',
-            )
-        target_action = str(payload.get('target_action') or '').strip()
-        if target_action:
-            if target_action not in declared_actions:
-                raise OrderError(
-                    f'Unsupported target_action "{target_action}" for {mcp_id}/{tool_name}',
-                    code='invalid_target_action',
-                )
-        else:
-            default_act = str(payable_spec.get('default_action') or '').strip()
-            if default_act and default_act in declared_actions:
-                target_action = default_act
-            elif len(declared_actions) == 1:
-                target_action = declared_actions[0]
-            else:
-                raise OrderError(
-                    f'Inbound external order must specify target_action for {mcp_id}/{tool_name} '
-                    f'(declared actions: {", ".join(declared_actions)})',
-                    code='target_action_required',
-                )
+        payable_spec, target_action = await asyncio.to_thread(
+            self._validate_target_action,
+            mcp_id,
+            tool_name,
+            str(payload.get('target_action') or '').strip() or None,
+            allow_default_fallback=True,
+        )
         quote_action = str(payable_spec.get('quote_action') or 'quote')
 
         quote_params = {'items': local_items_for_quote}
@@ -1524,31 +1594,39 @@ class OrderEngine:
         external_pickup_code = str(payload.get('pickup_code') or '').strip()
         now = time.time()
 
-        saved = await asyncio.to_thread(
-            self._store.create_order_with_attempt,
-            order={
-                'id': order_id,
-                'status': 'PAID_QUEUED',
-                'cashier_card_id': f'external:{provider_id}',
-                'provider_id': provider_id,
-                'mcp_id': mcp_id,
-                'tool_name': tool_name,
-                'target_action': target_action,
-                'currency': currency,
-                'total_fen': paid_fen,
-                'paid_fen': paid_fen,
-                'quote_hash': quote_hash,
-                'machine_ref': machine_ref,
-                'canonical_request': canonical_request,
-                'display_code': display_code,
-                'origin_channel': f'external_oms:{provider_id}',
-                'external_order_id': ext_id,
-                'expires_at': now + 600,
-            },
-            items=[{'id': f'{order_id}_{it["item_key"]}', **it} for it in priced_items],
-            attempt=None,
-            actor=f'external_oms:{provider_id}',
-        )
+        try:
+            saved = await asyncio.to_thread(
+                self._store.create_order_with_attempt,
+                order={
+                    'id': order_id,
+                    'status': 'PAID_QUEUED',
+                    'cashier_card_id': f'external:{provider_id}',
+                    'provider_id': provider_id,
+                    'mcp_id': mcp_id,
+                    'tool_name': tool_name,
+                    'target_action': target_action,
+                    'currency': currency,
+                    'total_fen': paid_fen,
+                    'paid_fen': paid_fen,
+                    'quote_hash': quote_hash,
+                    'machine_ref': machine_ref,
+                    'canonical_request': canonical_request,
+                    'display_code': display_code,
+                    'origin_channel': f'external_oms:{provider_id}',
+                    'external_order_id': ext_id,
+                    'expires_at': now + 600,
+                },
+                items=[{'id': f'{order_id}_{it["item_key"]}', **it} for it in priced_items],
+                attempt=None,
+                actor=f'external_oms:{provider_id}',
+            )
+        except sqlite3.IntegrityError:
+            # Concurrent retry won the unique (provider_id, external_order_id) index race:
+            # return the winner idempotently instead of surfacing a 500.
+            existing = await asyncio.to_thread(self._store.get_order_by_external_id, provider_id, ext_id)
+            if existing is not None:
+                return {'ok': True, 'idempotent': True, 'order': existing}
+            raise
         if external_pickup_code:
             await asyncio.to_thread(
                 self._store.append_audit,

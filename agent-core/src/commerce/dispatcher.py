@@ -257,7 +257,12 @@ class FulfillmentDispatcher:
                     )
                     return {'ok': False, 'refunded': rf.get('ok', False), 'error': err_text}
                 # Missing error_code, 'AMBIGUOUS', or any unstructured error -> NEVER blind-refund!
-                return await self._mark_needs_reconciliation(dispatching, err_text, provider)
+                # If the driver explicitly returned 'AMBIGUOUS', it already attempted cloud/hardware
+                # dispense: persist driver_accepted_at so a subsequent driver restart returning
+                # `not_found` escalates to MANUAL_REVIEW instead of blind-refunding.
+                return await self._mark_needs_reconciliation(
+                    dispatching, err_text, provider, mark_driver_accepted=(err_code == 'AMBIGUOUS'),
+                )
 
             self._busy_retry_not_before.pop(dispatching['id'], None)
             action_id = str(res.get('action_id') or '').strip()
@@ -286,22 +291,37 @@ class FulfillmentDispatcher:
                 ]
                 return await self.apply_fulfillment_outcomes(dispatching, outcomes, provider)
 
+            # Non-error driver response without action_id: the RPC was demonstrably received and
+            # not rejected by the driver, so record driver_accepted_at to forbid blind-refunding
+            # if the driver later restarts and loses in-memory order state (`not_found`).
             return await self._mark_needs_reconciliation(
-                dispatching, f'unexpected driver response without action_id: {str(res)[:200]}', provider,
+                dispatching,
+                f'unexpected driver response without action_id: {str(res)[:200]}',
+                provider,
+                mark_driver_accepted=True,
             )
 
     async def _mark_needs_reconciliation(
-        self, order: dict[str, Any], reason: str, provider: dict[str, Any] | None
+        self,
+        order: dict[str, Any],
+        reason: str,
+        provider: dict[str, Any] | None,
+        *,
+        mark_driver_accepted: bool = False,
     ) -> dict[str, Any]:
+        updates: dict[str, Any] | None = None
+        if mark_driver_accepted and not order.get('driver_accepted_at'):
+            updates = {'driver_accepted_at': time.time()}
         updated = await asyncio.to_thread(
             self._store.transition_order,
             order['id'],
             expected_version=order['version'],
             to_status='NEEDS_RECONCILIATION',
             expected_from={'DISPATCHING', 'FULFILLING', 'NEEDS_RECONCILIATION'},
+            updates=updates,
             actor='dispatcher',
             event_type='DISPATCH_AMBIGUOUS',
-            detail={'reason': reason[:300]},
+            detail={'reason': reason[:300], 'driver_accepted': bool(mark_driver_accepted or order.get('driver_accepted_at'))},
         )
         final_order = updated or order
         await publish_order_update(final_order, provider)

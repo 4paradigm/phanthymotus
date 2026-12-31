@@ -731,10 +731,18 @@ async def lifespan(app):
             asyncio.create_task(daily_summary.run()),
         ]
         try:
+            from commerce.gate import attach_reconciler_task
             from commerce.reconciler import order_reconciler
-            tasks.append(asyncio.create_task(order_reconciler.run()))
+            _reconciler_task = asyncio.create_task(order_reconciler.run())
+            attach_reconciler_task(_reconciler_task)
+            tasks.append(_reconciler_task)
         except Exception as _rec_exc:
             print(f'[commerce] WARNING: order_reconciler startup skipped (degraded mode): {_rec_exc}')
+            try:
+                from commerce.gate import mark_reconciler_degraded
+                mark_reconciler_degraded(f'{type(_rec_exc).__name__}: {_rec_exc}')
+            except Exception:
+                pass
         try:
             yield
         finally:

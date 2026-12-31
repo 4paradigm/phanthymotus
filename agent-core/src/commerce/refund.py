@@ -600,6 +600,11 @@ class RefundEngine:
 
         if selected_manual is not None:
             is_dup_manual = selected_manual.get('reason_code') == 'DUPLICATE_PAYMENT'
+            if not is_dup_manual and order['status'] not in MANUAL_REFUND_ALLOWED_FROM:
+                raise RefundError(
+                    f'订单当前状态（{order["status"]}）不允许发起人工退款。',
+                    code='invalid_state',
+                )
             if not is_dup_manual and remaining_fen <= 0:
                 raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
             out_refund_no = selected_manual['out_refund_no']
@@ -614,6 +619,11 @@ class RefundEngine:
                 )
                 gateway_total_fen = int((matched_att or {}).get('amount_fen') or refund_fen)
         else:
+            if order['status'] not in MANUAL_REFUND_ALLOWED_FROM:
+                raise RefundError(
+                    f'订单当前状态（{order["status"]}）不允许发起人工退款。',
+                    code='invalid_state',
+                )
             if remaining_fen <= 0:
                 raise RefundError('Order has no remaining refundable balance', code='nothing_to_refund')
             # Exclude balances already reserved by PENDING / NEEDS_MANUAL / REPORTED primary refunds
@@ -718,6 +728,47 @@ class RefundEngine:
                 f'支付网关退款调用异常，已转入后台对账轮询确认结果（退款单号 {out_refund_no}）：{exc}',
                 code='gateway_error',
             ) from exc
+        async def _transition_manual_order(
+            current: dict[str, Any],
+            *,
+            to_status: str,
+            event_type: str,
+            detail: dict[str, Any],
+        ) -> tuple[dict[str, Any], bool]:
+            """Transition order after gateway manual refund without silently swallowing a lost CAS."""
+            cand = current
+            for _ in range(2):
+                moved = await asyncio.to_thread(
+                    self._store.transition_order,
+                    cand['id'],
+                    expected_version=cand['version'],
+                    to_status=to_status,
+                    expected_from=MANUAL_REFUND_ALLOWED_FROM,
+                    actor='operator',
+                    event_type=event_type,
+                    detail=detail,
+                )
+                if moved is not None:
+                    return moved, False
+                reloaded = await asyncio.to_thread(self._store.get_order, cand['id'])
+                if reloaded is None or reloaded['status'] not in MANUAL_REFUND_ALLOWED_FROM:
+                    cand = reloaded or cand
+                    break
+                cand = reloaded
+            await asyncio.to_thread(
+                self._store.append_audit,
+                cand['id'],
+                'MANUAL_REFUND_TRANSITION_CONFLICT',
+                actor='operator',
+                detail={'intended_status': to_status, 'actual_status': cand['status'], **detail},
+            )
+            await publish_payment_alert(
+                'critical',
+                f'订单 {cand["id"]} 人工退款已提交网关（{out_refund_no}），但主订单状态跃迁至 {to_status} 发生并发冲突（当前 {cand["status"]}），请核对账本',
+                {'order_id': cand['id'], 'out_refund_no': out_refund_no, 'actual_status': cand['status']},
+            )
+            return cand, True
+
         if gw_res.status == 'SUCCEEDED':
             rf = await asyncio.to_thread(
                 self._store.finalize_refund,
@@ -738,18 +789,19 @@ class RefundEngine:
                 )
                 return {'ok': True, 'duplicate_payment': True, 'refund': rf, 'order': fresh}
             done_status = 'PARTIAL_REFUNDED' if int(fresh['refunded_fen']) < int(fresh['paid_fen']) else 'REFUNDED'
-            final_order = await asyncio.to_thread(
-                self._store.transition_order,
-                fresh['id'],
-                expected_version=fresh['version'],
+            final_order, cas_conflict = await _transition_manual_order(
+                fresh,
                 to_status=done_status,
-                expected_from=MANUAL_REFUND_ALLOWED_FROM,
-                actor='operator',
                 event_type='MANUAL_REFUND_SUCCEEDED',
                 detail={'out_refund_no': out_refund_no, 'refund_fen': refund_fen, 'reason': clean_reason},
-            ) or fresh
+            )
             await publish_order_update(final_order, provider)
-            return {'ok': True, 'refund': rf, 'order': final_order}
+            return {
+                'ok': not cas_conflict,
+                **({'transition_conflict': True} if cas_conflict else {}),
+                'refund': rf,
+                'order': final_order,
+            }
 
         if gw_res.status == 'REPORTED':
             rf = await asyncio.to_thread(
@@ -763,18 +815,20 @@ class RefundEngine:
             fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
             if is_dup_manual:
                 return {'ok': True, 'duplicate_payment': True, 'reported': True, 'refund': rf, 'order': fresh}
-            final_order = await asyncio.to_thread(
-                self._store.transition_order,
-                fresh['id'],
-                expected_version=fresh['version'],
+            final_order, cas_conflict = await _transition_manual_order(
+                fresh,
                 to_status='MANUAL_REVIEW',
-                expected_from=MANUAL_REFUND_ALLOWED_FROM,
-                actor='operator',
                 event_type='MANUAL_REFUND_REPORTED_OMS',
                 detail={'out_refund_no': out_refund_no, 'detail': gw_res.detail},
-            ) or fresh
+            )
             await publish_order_update(final_order, provider)
-            return {'ok': True, 'reported': True, 'refund': rf, 'order': final_order}
+            return {
+                'ok': not cas_conflict,
+                'reported': True,
+                **({'transition_conflict': True} if cas_conflict else {}),
+                'refund': rf,
+                'order': final_order,
+            }
 
         rf = await asyncio.to_thread(
             self._store.finalize_refund,
@@ -789,18 +843,20 @@ class RefundEngine:
             if is_dup_manual:
                 return {'ok': True, 'duplicate_payment': True, 'pending': True, 'refund': rf, 'order': fresh}
             in_prog = 'PARTIAL_REFUNDING' if (already_refunded + refund_fen) < paid_fen else 'REFUNDING'
-            updated = await asyncio.to_thread(
-                self._store.transition_order,
-                fresh['id'],
-                expected_version=fresh['version'],
+            updated, cas_conflict = await _transition_manual_order(
+                fresh,
                 to_status=in_prog,
-                expected_from=MANUAL_REFUND_ALLOWED_FROM,
-                actor='operator',
                 event_type='MANUAL_REFUND_PENDING',
                 detail={'out_refund_no': out_refund_no, 'refund_fen': refund_fen},
-            ) or fresh
+            )
             await publish_order_update(updated, provider)
-            return {'ok': True, 'pending': True, 'refund': rf, 'order': updated}
+            return {
+                'ok': not cas_conflict,
+                'pending': True,
+                **({'transition_conflict': True} if cas_conflict else {}),
+                'refund': rf,
+                'order': updated,
+            }
         return {'ok': False, 'refund': rf, 'detail': gw_res.detail}
 
     async def refund_duplicate_attempt(

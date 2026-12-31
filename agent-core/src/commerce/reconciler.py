@@ -33,6 +33,9 @@ class OrderReconciler:
     # DISPATCHING (exceeding 30s dispatch RPC timeout + 15s headroom) is reconciled in-band
     # without waiting for an Agent Core restart.
     DISPATCHING_STALE_S = 45.0
+    # Threshold after which a write-ahead CREATING order (crashed or timed out mid create_qr_order)
+    # is promoted to CLOSING so recover_closing_order queries gateway truth and closes/refunds it.
+    CREATING_STALE_S = 45.0
 
     def __init__(
         self,
@@ -395,6 +398,23 @@ class OrderReconciler:
         for order in active:
             status = order['status']
             try:
+                # 0. Recover stranded write-ahead CREATING orders that outlived create_qr_order RPC
+                if status == 'CREATING':
+                    if (now - float(order.get('updated_at') or 0)) >= self.CREATING_STALE_S:
+                        moved = await asyncio.to_thread(
+                            self._store.transition_order,
+                            order['id'],
+                            expected_version=order['version'],
+                            to_status='CLOSING',
+                            expected_from={'CREATING'},
+                            actor='reconciler',
+                            event_type='CREATING_ORDER_STALE',
+                            detail={'age_s': round(now - float(order.get('updated_at') or 0), 1)},
+                        )
+                        if moved is not None:
+                            await self._engine.recover_closing_order(order['id'])
+                    continue
+
                 # 1. Expire stale pending voice confirmation -> lift mask, restore AWAITING_PAYMENT
                 if status == 'PENDING_CHANGE_CONFIRM':
                     pc = order.get('pending_change')
@@ -513,6 +533,18 @@ class OrderReconciler:
         in-flight RPC future and must query the driver's read-only fulfill_status immediately rather
         than wait for DISPATCHING_STALE_S.
         """
+        stranded_creating = await asyncio.to_thread(self._store.list_orders, status='CREATING', limit=50)
+        for order in stranded_creating:
+            await asyncio.to_thread(
+                self._store.transition_order,
+                order['id'],
+                expected_version=order['version'],
+                to_status='CLOSING',
+                expected_from={'CREATING'},
+                actor='reconciler',
+                event_type='STARTUP_RECOVERY_CREATING',
+                detail={'note': 'Process restarted while CREATING (before QR confirmation)'},
+            )
         stranded = await asyncio.to_thread(self._store.list_orders, status='DISPATCHING', limit=50)
         for order in stranded:
             await asyncio.to_thread(

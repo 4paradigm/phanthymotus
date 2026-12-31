@@ -27,6 +27,63 @@ from commerce.store import commerce_store
 _cashier_bindings_lock = threading.Lock()
 _cashier_bindings_cache: dict[str, Any] | None = None
 
+_reconciler_health_lock = threading.Lock()
+_reconciler_degraded_reason: str | None = None
+_reconciler_task: asyncio.Task[Any] | None = None
+
+
+def mark_reconciler_degraded(reason: str) -> None:
+    """Record that background OrderReconciler is unavailable so checkout fails closed."""
+    with _reconciler_health_lock:
+        global _reconciler_degraded_reason
+        _reconciler_degraded_reason = str(reason or 'order_reconciler unavailable')
+
+
+def attach_reconciler_task(task: asyncio.Task[Any]) -> None:
+    """Bind the live OrderReconciler asyncio.Task so crashes immediately pause checkout."""
+    with _reconciler_health_lock:
+        global _reconciler_task, _reconciler_degraded_reason
+        _reconciler_task = task
+        _reconciler_degraded_reason = None
+
+    def _on_done(t: asyncio.Task[Any]) -> None:
+        if t.cancelled():
+            return
+        exc = t.exception()
+        reason = (
+            f'order_reconciler crashed: {type(exc).__name__}: {exc}'
+            if exc is not None
+            else 'order_reconciler exited unexpectedly'
+        )
+        mark_reconciler_degraded(reason)
+        print(f'[commerce/reconciler] CRITICAL: {reason}; checkout paused fail-closed')
+
+    task.add_done_callback(_on_done)
+
+
+def reset_reconciler_health() -> None:
+    """Clear degraded/task tracking state (for clean restarts and unit tests)."""
+    with _reconciler_health_lock:
+        global _reconciler_degraded_reason, _reconciler_task
+        _reconciler_degraded_reason = None
+        _reconciler_task = None
+
+
+def is_reconciler_healthy() -> tuple[bool, str]:
+    """Fail-closed liveness check used by payment_cashier start/info and OrderEngine.create_order."""
+    with _reconciler_health_lock:
+        if _reconciler_degraded_reason:
+            return False, _reconciler_degraded_reason
+        task = _reconciler_task
+    if task is not None and task.done():
+        if task.cancelled():
+            return False, 'order_reconciler task cancelled'
+        exc = task.exception()
+        if exc is not None:
+            return False, f'order_reconciler crashed: {type(exc).__name__}: {exc}'
+        return False, 'order_reconciler task is not running'
+    return True, ''
+
 
 def _empty_cashier_bindings() -> dict[str, Any]:
     return {

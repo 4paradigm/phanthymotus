@@ -21,6 +21,7 @@ from typing import Any
 # Automated in-flight states polled by OrderReconciler.tick() — deliberately excludes
 # MANUAL_REVIEW / REFUND_MANUAL so accumulated manual tickets can never starve live orders.
 RECONCILABLE_STATUSES = frozenset({
+    'CREATING',
     'AWAITING_PAYMENT',
     'PENDING_CHANGE_CONFIRM',
     'CLOSING',
@@ -899,6 +900,108 @@ class CommerceStore:
                 raise
             return self.get_order(order['id'])  # type: ignore[return-value]
 
+    def finalize_creating_order(
+        self,
+        *,
+        order_id: str,
+        expected_version: int,
+        attempt_id: str,
+        total_fen: int,
+        quote_hash: str,
+        expires_at: float,
+        qr_code_url: str,
+        qr_render_mode: str = 'encode_qr',
+        provider_order_id: str = '',
+        vendor_order_id: str | None = None,
+        auto_fulfills_on_pay: bool = False,
+        item_updates: list[dict[str, Any]] | None = None,
+        actor: str = 'system',
+    ) -> dict[str, Any] | None:
+        """Atomically promote a write-ahead CREATING order to AWAITING_PAYMENT once gateway QR is ready."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'AWAITING_PAYMENT',
+                        version = version + 1,
+                        total_fen = ?,
+                        quote_hash = ?,
+                        vendor_order_id = ?,
+                        auto_fulfills_on_pay = ?,
+                        expires_at = ?,
+                        updated_at = ?
+                    WHERE id = ? AND version = ? AND status = 'CREATING'
+                    """,
+                    (
+                        int(total_fen),
+                        quote_hash,
+                        vendor_order_id,
+                        1 if auto_fulfills_on_pay else 0,
+                        float(expires_at),
+                        now,
+                        order_id,
+                        int(expected_version),
+                    ),
+                )
+                if cur.rowcount != 1:
+                    conn.execute('ROLLBACK')
+                    return None
+                conn.execute(
+                    """
+                    UPDATE payment_attempts
+                    SET amount_fen = ?,
+                        qr_code_url = ?,
+                        qr_render_mode = ?,
+                        provider_order_id = ?,
+                        expires_at = ?
+                    WHERE id = ? AND order_id = ?
+                    """,
+                    (
+                        int(total_fen),
+                        qr_code_url,
+                        str(qr_render_mode or 'encode_qr'),
+                        provider_order_id or '',
+                        float(expires_at),
+                        attempt_id,
+                        order_id,
+                    ),
+                )
+                for it in (item_updates or []):
+                    conn.execute(
+                        """
+                        UPDATE order_items
+                        SET allocated_paid_fen = ?, vendor_ref = COALESCE(?, vendor_ref)
+                        WHERE order_id = ? AND item_key = ?
+                        """,
+                        (
+                            int(it['allocated_paid_fen']),
+                            it.get('vendor_ref'),
+                            order_id,
+                            it['item_key'],
+                        ),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO order_audit_log (order_id, event_type, from_status, to_status, actor, detail_json, ts)
+                    VALUES (?, 'ORDER_QR_READY', 'CREATING', 'AWAITING_PAYMENT', ?, ?, ?)
+                    """,
+                    (
+                        order_id,
+                        actor,
+                        json.dumps({'total_fen': int(total_fen), 'provider_order_id': provider_order_id or ''}, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.execute('COMMIT')
+            except Exception:
+                conn.execute('ROLLBACK')
+                raise
+            return self.get_order(order_id)
+
     def get_order(self, order_id: str) -> dict[str, Any] | None:
         with self._lock:
             conn = self._connect()
@@ -1065,6 +1168,7 @@ class CommerceStore:
             'paid_fen', 'refunded_fen', 'active_attempt_id', 'grant_jti',
             'fulfill_nonce', 'acp_action_id', 'driver_accepted_at',
             'reconcile_attempts', 'dispatch_busy_attempts', 'expires_at',
+            'vendor_order_id', 'auto_fulfills_on_pay',
         }
         with self._lock:
             conn = self._connect()
@@ -1085,7 +1189,7 @@ class CommerceStore:
                     if k not in allowed_cols:
                         raise ValueError(f'Disallowed update column: {k}')
                     sets.append(f'{k} = ?')
-                    vals.append(v)
+                    vals.append((1 if v else 0) if k == 'auto_fulfills_on_pay' else v)
                 vals.extend([order_id, expected_version])
                 res = conn.execute(
                     f'UPDATE orders SET {", ".join(sets)} WHERE id = ? AND version = ?',
@@ -1112,19 +1216,28 @@ class CommerceStore:
         self,
         out_trade_no: str,
         *,
-        status: str,
+        status: str | None = None,
+        provider_order_id: str | None = None,
         provider_txn_id: str | None = None,
         paid_at: float | None = None,
     ) -> None:
         with self._lock:
-            sets = ['status = ?']
-            vals: list[Any] = [status]
+            sets: list[str] = []
+            vals: list[Any] = []
+            if status is not None:
+                sets.append('status = ?')
+                vals.append(status)
+            if provider_order_id is not None:
+                sets.append('provider_order_id = ?')
+                vals.append(provider_order_id)
             if provider_txn_id is not None:
                 sets.append('provider_txn_id = ?')
                 vals.append(provider_txn_id)
             if paid_at is not None:
                 sets.append('paid_at = ?')
                 vals.append(paid_at)
+            if not sets:
+                return
             vals.append(out_trade_no)
             self._connect().execute(
                 f'UPDATE payment_attempts SET {", ".join(sets)} WHERE out_trade_no = ?',
