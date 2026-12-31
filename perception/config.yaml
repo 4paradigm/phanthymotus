@@ -455,6 +455,12 @@ plugins:
     rate_hz: 5.0
     publish_overlay: true
 
+  # 通用相机畸变校正：零设置、无卡面选项。接入未校正视频流，自动读取上游
+  # camera_info 的 K / D / distortion_model，输出校正后的视频流并更新下游
+  # camera_info；缺少内参或畸变全零时原样透传并在 info() 中注明原因。
+  undistort:
+    enabled: true
+
   # 表格数据库：skill 用自己的库（db = skill slug）维护条目，可导入飞书发来的
   # SQLite 数据表卡片：单库表级 CRUD（tables / create_table / drop_table /
   # insert / select / update / delete）与 .csv / .xlsx 导入导出（import / export）。
