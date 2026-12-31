@@ -1315,11 +1315,9 @@ class TrajectoryPlanner:
             try:
                 min_clear = min(min_clear, self._check_path_collision(entry_samples, q_obs))
             except PlanError as exc:
-                if exc.code != "self_collision":
+                if exc.error_code != "self_collision":
                     raise
                 rrt_knots = self._birrt_avoid(q_cur, q_entry, used_indices, q_obs, max_iters=300)
-                if rrt_knots is None:
-                    raise
                 entry_samples, entry_dur = self._time_sync_joint_path(rrt_knots, speed=speed, periodic=False)
                 min_clear = min(min_clear, self._check_path_collision(entry_samples, q_obs))
             segments.append(TrajectorySegment(waypoints=entry_samples, label="tracks_entry", speed=speed))

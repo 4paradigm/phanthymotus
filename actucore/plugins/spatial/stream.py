@@ -441,8 +441,9 @@ class MotionEngine:
         """Velocity-envelope following-error limit capped by ``_joint_following_cap``.
 
         Physical basis (embodiment-agnostic):
-        - ``e_static`` = ``min(e_cap, max(0.08 rad / 0.015 m, 0.35 * e_cap))`` gives a
-          tight quasi-static contact guard at rest / low creep speed.
+        - ``e_static`` = ``static_following_error_limit(e_cap, is_prismatic)`` =
+          ``min(e_cap, max(0.14 rad / 0.015 m, 0.55 * e_cap))`` gives a tight quasi-static
+          contact guard at rest while clearing static gravity sag (~0.10–0.12 rad on head).
         - ``tau_lag`` = ``clamp((watchdog_ms + max_obs_age_ms) / 1000, 0.25, 0.50)`` s is
           derived directly from the driver's declared end-to-end control + observation
           latency budget.

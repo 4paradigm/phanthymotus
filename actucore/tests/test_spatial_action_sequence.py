@@ -2521,6 +2521,27 @@ def test_execute_tracks_bimanual_square_circle_and_arc_yz_default():
     assert partial_wb["ok"] is True, partial_wb
     assert partial_wb["workspace_bounds_m"]["x"] == [-0.4, 0.4]
 
+    # 9. Colliding tracks entry triggers self_collision recovery/error cleanly (never AttributeError)
+    orig_check = plugin._planner._check_path_collision
+    call_count = [0]
+    def _fail_entry_once(samples, q_obs=None):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise PlanError("self_collision", "simulated entry collision", pair=["l_fore", "torso"], clearance_m=0.005)
+        return orig_check(samples, q_obs)
+    plugin._planner._check_path_collision = _fail_entry_once
+    try:
+        res_col = plugin.dispatch("action_sequence", {
+            "action": "execute",
+            "dry_run": True,
+            "tracks": {"left_arm": sq},
+        })
+        assert isinstance(res_col, dict) and "ok" in res_col
+        if not res_col["ok"]:
+            assert res_col["error_code"] in ("self_collision", "birrt_failed")
+    finally:
+        plugin._planner._check_path_collision = orig_check
+
 
 
 
