@@ -486,146 +486,6 @@ def update_blocked_zone(
     return True
 
 
-def detect_proactive_path_blockage(
-    decision,
-    *,
-    route,
-    config,
-    state,
-    x: float,
-    y: float,
-    yaw: float,
-    goal_dist: float,
-    at_goal: bool,
-    was_recovering: bool,
-    dt: float,
-) -> bool:
-    """Detect a persistent full-corridor blockage 1.2..3.2 m ahead while moving.
-
-    Returns True (and stamps a blocked zone) only when the robot is actively
-    advancing (not already front-blocked) and live obstacles occupy the
-    reference centerline AND neither immediate lateral bypass is passable (live
-    or static map), sustained for >= 0.8 s. Allows smooth non-blocking
-    background A* replanning before the robot ever reaches or stops at the blockage.
-    """
-    eligible = (
-        not at_goal
-        and not was_recovering
-        and not route.recovery
-        and not route.replanning
-        and not state.reactive.front_blocked
-        and route.blocked_replans < 5
-        and decision.status not in (policy_mod.BLIND, policy_mod.ARRIVED, policy_mod.FAILED)
-        and decision.values is not None
-        and decision.values[0] > 0.05
-        and goal_dist > 1.85
-    )
-    if not eligible:
-        route.proactive_block_s = 0.0
-        route.proactive_block_xy = None
-        return False
-
-    pts = decision.place_body_points
-    if pts is None or len(pts) < 3:
-        route.proactive_block_s = max(0.0, route.proactive_block_s - max(0.0, dt))
-        return False
-    arr = np.asarray(pts, dtype=float)
-    if arr.ndim != 2 or arr.shape[1] < 2:
-        return False
-    fx, fy = arr[:, 0], arr[:, 1]
-    keep = np.isfinite(fx) & np.isfinite(fy) & (fx >= 0.90) & (fx <= 3.60) & (np.abs(fy) <= 2.40)
-    if int(keep.sum()) < 3:
-        route.proactive_block_s = max(0.0, route.proactive_block_s - max(0.0, dt))
-        return False
-    c, s = math.cos(yaw), math.sin(yaw)
-    wx = x + c * fx[keep] - s * fy[keep]
-    wy = y + s * fx[keep] + c * fy[keep]
-
-    # Walk upcoming path segments and sample checkpoints at 0.30 m intervals in [1.2, 3.2] m.
-    max_s = min(3.2, goal_dist - 0.65)
-    if max_s < 1.2:
-        return False
-    nodes = [(x, y)] + list(route.path[route.index:])
-    cum_s = 0.0
-    next_sample = 1.2
-    clear_r = config.half_width_m + max(0.05, config.clearance_margin_m)
-    bypass_off = clear_r + config.half_width_m + 0.06
-    grid = route.grid
-    hit_xy = None
-
-    for i in range(len(nodes) - 1):
-        ax, ay = nodes[i]
-        bx, by = nodes[i + 1]
-        seg_len = math.hypot(bx - ax, by - ay)
-        if seg_len < 1e-4:
-            continue
-        tx, ty = (bx - ax) / seg_len, (by - ay) / seg_len
-        nx, ny = -ty, tx
-        while next_sample <= cum_s + seg_len and next_sample <= max_s:
-            f = (next_sample - cum_s) / seg_len
-            px = ax + f * (bx - ax)
-            py = ay + f * (by - ay)
-            dpx = wx - px
-            dpy = wy - py
-            along = dpx * tx + dpy * ty
-            near_slice = np.abs(along) <= 0.30
-            if int(near_slice.sum()) >= 3:
-                lat = dpx[near_slice] * nx + dpy[near_slice] * ny
-                if int((np.abs(lat) <= clear_r).sum()) >= 3:
-                    # Centerline is occupied; check whether left or right bypass is free.
-                    left_live_ok = not np.any(np.abs(lat - bypass_off) <= clear_r)
-                    right_live_ok = not np.any(np.abs(lat + bypass_off) <= clear_r)
-                    left_static_ok = grid.has_margin((px + bypass_off * nx, py + bypass_off * ny), 0.0)
-                    right_static_ok = grid.has_margin((px - bypass_off * nx, py - bypass_off * ny), 0.0)
-                    if not ((left_live_ok and left_static_ok) or (right_live_ok and right_static_ok)):
-                        hit_xy = (px, py)
-                        break
-            next_sample += 0.30
-        if hit_xy is not None:
-            break
-        cum_s += seg_len
-        if cum_s >= max_s:
-            break
-
-    if hit_xy is None:
-        route.proactive_block_s = max(0.0, route.proactive_block_s - max(0.0, dt))
-        if route.proactive_block_s <= 0.0:
-            route.proactive_block_xy = None
-        return False
-
-    if (route.proactive_block_xy is None
-            or math.hypot(hit_xy[0] - route.proactive_block_xy[0],
-                          hit_xy[1] - route.proactive_block_xy[1]) > 0.65):
-        route.proactive_block_xy = hit_xy
-        route.proactive_block_s = max(0.0, dt)
-        return False
-
-    route.proactive_block_s += max(0.0, dt)
-    if route.proactive_block_s < 0.80:
-        return False
-
-    zone_radius = max(0.42, config.half_width_m + max(0.08, config.clearance_margin_m))
-    duplicate = any(
-        math.hypot(hit_xy[0] - zx, hit_xy[1] - zy) < max(0.45, zone_radius)
-        for zx, zy, _ in route.blocked_zones
-    )
-    if duplicate:
-        route.proactive_block_s = 0.0
-        return False
-    route.blocked_zones.append((hit_xy[0], hit_xy[1], zone_radius))
-    if len(route.blocked_zones) > 12:
-        route.blocked_zones.pop(0)
-    route.blocked_replans += 1
-    route.proactive_block_s = 0.0
-    route.proactive_block_xy = None
-    log.info(
-        "navi: proactive lookahead detected blocked corridor ahead at (%.2f, %.2f) (r=%.2fm); "
-        "stamping blocked zone #%d and replanning in background",
-        hit_xy[0], hit_xy[1], zone_radius, len(route.blocked_zones),
-    )
-    return True
-
-
 @dataclass
 class PlaceRoute:
     grid: NavigationMap
@@ -647,8 +507,6 @@ class PlaceRoute:
     blocked_zones: list = field(default_factory=list)
     route_block_s: float = 0.0
     route_block_anchor: tuple[float, float] | None = None
-    proactive_block_s: float = 0.0
-    proactive_block_xy: tuple[float, float] | None = None
     blocked_replans: int = 0
     replanning: bool = False
     local_esdf: LocalEsdf = field(default_factory=LocalEsdf)
@@ -944,8 +802,6 @@ class PlaceNavigationMixin:
                 route.escape_turn_sign = 0
                 route.route_block_s = 0.0
                 route.route_block_anchor = None
-                route.proactive_block_s = 0.0
-                route.proactive_block_xy = None
                 if not zones or not route.grid.path_enters_blocked_zones(path, zones):
                     self._state.blocked_for_s = 0.0
                     self._state.idle_for_s = 0.0
@@ -1216,17 +1072,6 @@ class PlaceNavigationMixin:
             threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
                              daemon=True, name="navi_place_replan").start()
             return wait_for_route("前方通道受阻，正在重新规划绕行路线")
-        if detect_proactive_path_blockage(
-            decision,
-            route=route, config=self._config, state=self._state,
-            x=x, y=y, yaw=yaw, goal_dist=goal_dist,
-            at_goal=at_goal, was_recovering=was_recovering, dt=dt,
-        ):
-            route.replanning = True
-            threading.Thread(
-                target=self._replan_place, args=(route, (x, y, yaw)),
-                kwargs={"proactive": True}, daemon=True, name="navi_place_proactive_replan",
-            ).start()
         if not at_goal:
             if goal_dist > near_goal_zone_m + .15:
                 route.near_goal_best_m = None
