@@ -20,9 +20,12 @@ Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import math
 import threading
 import time
+
+log = logging.getLogger(__name__)
 from typing import Any, Callable
 
 import numpy as np
@@ -91,6 +94,7 @@ class MotionEngine:
         self._stream_rx_mono: float = 0.0
         self._stopped_latch: bool = False
         self._stopped_parts: set[str] = set()
+        self._stream_hold_logged: bool = False
 
         # Default part for legacy single-arm control/eef payloads
         pose_parts = [p.name for p in tree.parts.values() if p.task_kind == "pose" and p.cost_tier == 0]
@@ -655,37 +659,59 @@ class MotionEngine:
                 if joint_obs_stamp_ms is None:
                     return None, None
                 if (now - self._stream_rx_mono) * 1000.0 > self.stream_watchdog_ms:
+                    age_ms = round((now - self._stream_rx_mono) * 1000.0, 1)
+                    log.warning(
+                        "spatial control/eef stream watchdog timeout (%.1f ms > %.1f ms); transitioning to idle",
+                        age_ms,
+                        self.stream_watchdog_ms,
+                    )
                     self._stream_tasks = []
+                    self._stream_hold_logged = False
                     self._mode = "idle"
-                    return None, None
-                res = self.solver.step(
-                    self._q_cmd,
-                    self._stream_tasks,
-                    dt=dt,
-                    q_obs=q_obs,
-                    allow_shared_ancestors=False,
-                    speed_scale=MAX_SPEED_SCALE,
-                )
-                q_cand = res.q_next.copy()
-                # Final safety check before emitting q_cand (fail-closed hold if QP infeasible or unsafe;
-                # allow strictly improving recovery if already inside collision margin, matching planner.py)
-                fk_cur = self.tree.forward_kinematics(self._q_cmd, q_obs)
-                _, clear_cur, _ = self.solver.collision.evaluate(fk_cur)
-                fk_next = self.tree.forward_kinematics(q_cand, q_obs)
-                is_safe, clear_next, _ = self.solver.collision.evaluate(fk_next)
-                if not is_safe and clear_cur < self.solver.collision.margin_m and clear_next > clear_cur + 1e-4:
-                    is_safe = True
-                # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
-                eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
-                if not res.feasible or not is_safe or not np.all(np.isfinite(q_cand)):
-                    self._update_speed_envelope(np.zeros(self.tree.dof, dtype=float), dt)
-                    out_q = self._q_cmd.copy()
-                    out_obs_ms = eff_obs_ms
+                    event_to_emit = ActiveActionEvent(
+                        None,
+                        "stopped",
+                        {"reason": f"stream_watchdog_timeout ({age_ms} ms > {self.stream_watchdog_ms} ms)"},
+                    )
+                    out_q, out_obs_ms = None, None
                 else:
-                    self._update_speed_envelope((q_cand - self._q_cmd) / dt, dt)
-                    self._q_cmd = q_cand
-                    out_q = self._q_cmd.copy()
-                    out_obs_ms = eff_obs_ms
+                    res = self.solver.step(
+                        self._q_cmd,
+                        self._stream_tasks,
+                        dt=dt,
+                        q_obs=q_obs,
+                        allow_shared_ancestors=False,
+                        speed_scale=MAX_SPEED_SCALE,
+                    )
+                    q_cand = res.q_next.copy()
+                    # Final safety check before emitting q_cand (fail-closed hold if QP infeasible or unsafe;
+                    # allow strictly improving recovery if already inside collision margin, matching planner.py)
+                    fk_cur = self.tree.forward_kinematics(self._q_cmd, q_obs)
+                    _, clear_cur, _ = self.solver.collision.evaluate(fk_cur)
+                    fk_next = self.tree.forward_kinematics(q_cand, q_obs)
+                    is_safe, clear_next, _ = self.solver.collision.evaluate(fk_next)
+                    if not is_safe and clear_cur < self.solver.collision.margin_m and clear_next > clear_cur + 1e-4:
+                        is_safe = True
+                    # Stamp with oldest contributing observation so a fresh task stream never masks stale q_meas
+                    eff_obs_ms = min(int(joint_obs_stamp_ms), int(self._stream_obs_stamp_ms))
+                    if not res.feasible or not is_safe or not np.all(np.isfinite(q_cand)):
+                        if not self._stream_hold_logged:
+                            reason = (
+                                "non_finite_qp_output"
+                                if not np.all(np.isfinite(q_cand))
+                                else ("qp_infeasible" if not res.feasible else f"collision_margin ({clear_next:.4f} m)")
+                            )
+                            log.warning("spatial control/eef stream holding pose: %s", reason)
+                            self._stream_hold_logged = True
+                        self._update_speed_envelope(np.zeros(self.tree.dof, dtype=float), dt)
+                        out_q = self._q_cmd.copy()
+                        out_obs_ms = eff_obs_ms
+                    else:
+                        self._stream_hold_logged = False
+                        self._update_speed_envelope((q_cand - self._q_cmd) / dt, dt)
+                        self._q_cmd = q_cand
+                        out_q = self._q_cmd.copy()
+                        out_obs_ms = eff_obs_ms
 
         if event_to_emit is not None:
             self._emit(event_to_emit)

@@ -39,6 +39,8 @@ _ALL_CONFIG_KEYS = _HOT_CONFIG_KEYS | _RESTART_CONFIG_KEYS
 # Default observation staleness basis when downstream descriptor omits rate.max_obs_age_ms
 # (500 ms matches navi's default; when descriptor declares max_obs_age_ms, match it 1:1).
 DEFAULT_MAX_OBS_AGE_MS = 500.0
+# Command TTL floor (ms): measured Kuavo 5-W #026 Jetson ROS 2 -> rosbridge delivery p50=20.4 ms,
+# p95=58.1 ms; 80 ms covers p95 jitter with margin while staying well below watchdog_ms=200 ms.
 SPATIAL_MIN_TTL_MS = 80.0
 
 
@@ -790,12 +792,13 @@ class SpatialActionSequencePlugin:
             self._cmd_pub = None
             self._subs = []
             self._q_meas = None
+            self._q_startup = None
             self._q_obs = {}
             self._last_joint_mono = 0.0
             self._last_joint_stamp_ms = None
         if engine is not None:
             engine.stop_motion("all")
-        if worker is not None and worker.is_alive():
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
             worker.join(timeout=2.0)
         if node is not None:
             try:

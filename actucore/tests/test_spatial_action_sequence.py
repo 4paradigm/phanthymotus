@@ -2376,6 +2376,15 @@ def test_speed_envelope_deceleration_and_floor_z_config_guard():
     assert fail_par["ok"] is False and fail_par.get("failed_step_index") == 0
     assert "collision_hint" in fail_par and "part_errors_m" in fail_par
 
+    # 6. _handle_stop resets _q_startup and never raises 'cannot join current thread' when invoked from worker
+    import threading
+    assert p_diag._q_startup is not None
+    p_diag._worker = threading.current_thread()
+    stop_res = p_diag._handle_stop()
+    assert stop_res["ok"] is True and stop_res["running"] is False
+    assert p_diag._q_startup is None
+
+
 
 
 
