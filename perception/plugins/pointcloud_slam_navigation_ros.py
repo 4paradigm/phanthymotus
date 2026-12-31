@@ -764,7 +764,7 @@ class SavedNavigationNode(Node):
                 if self._has_rgb_sub and inliers < 30:
                     cand = getattr(self, '_cold_candidate', None)
                     confirmed = False
-                    if cand is not None and (received_mono - cand[3]) <= 12.0:
+                    if cand is not None and (received_mono - cand[3]) <= 25.0:
                         try:
                             cand_pred = cand[1] @ np.linalg.solve(cand[2], odom_at_match)
                             c_xy = math.hypot(
