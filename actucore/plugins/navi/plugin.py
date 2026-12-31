@@ -1626,13 +1626,14 @@ class NaviPlugin(PlaceNavigationMixin, SensorIngressMixin):
         return True
 
     def _safety_observation_ms(self, depth, now_ms, fallback_ms, *, place_route=None):
+        lidar_ms = int(depth.get("lidar_ms") or self._lidar_ms or 0)
         lidar_fresh = (
             bool(depth.get("lidar_verified_mount"))
-            and self._lidar_ms > 0
-            and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
+            and lidar_ms > 0
+            and 0 <= now_ms - lidar_ms <= self._config.max_lidar_age_ms
         )
-        if depth.get("depth_stale_lidar_guard") and self._lidar_ms and (not place_route or depth.get("map") is None):
-            depth_ms = int(self._lidar_ms)
+        if depth.get("depth_stale_lidar_guard") and lidar_ms and (not place_route or depth.get("map") is None):
+            depth_ms = lidar_ms
         else:
             source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
             recv_ms = depth.get("paired_received_ms", depth.get("received_ms", fallback_ms))
@@ -1647,7 +1648,7 @@ class NaviPlugin(PlaceNavigationMixin, SensorIngressMixin):
         # collision-safety timestamp (max of depth and LiDAR) and do not
         # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
         # downstream loco_servo's 600 ms hard-brake watchdog.
-        safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
+        safety_ms = max(int(depth_ms), lidar_ms) if lidar_fresh else int(depth_ms)
         return safety_ms, lidar_fresh
 
     def _place_freshness_deadlines(self, safety_ms, lidar_fresh):
@@ -1717,7 +1718,7 @@ class NaviPlugin(PlaceNavigationMixin, SensorIngressMixin):
             obs_ms = sent_ms
         elif self._state.mode != "rotate" and depth:
             safety_ms, lidar_fresh = self._safety_observation_ms(
-                depth, now_ms, obs_ms, place_route=place_route,
+                depth, max(now_ms, sent_ms), obs_ms, place_route=place_route,
             )
             track = self._state.tracker.track
             if place_route:

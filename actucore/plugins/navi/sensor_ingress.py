@@ -880,6 +880,7 @@ class SensorIngressMixin:
                         )
                     depth["lidar_verified_mount"] = bool(
                         self._lidar_meta.get("verified_mount"))
+                    depth["lidar_ms"] = int(self._lidar_ms)
                     lidar_only_robot = (
                         bool(self._bound_inputs.get("lidar"))
                         and not self._bound_inputs.get("depth_map")
