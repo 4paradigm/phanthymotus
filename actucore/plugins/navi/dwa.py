@@ -142,8 +142,11 @@ def solve(
             w_cand = np.where(small_w, np.float32(0.0), w_cand)
 
     # Roll out true (v_cand, vy_cand, w_cand) over eff_horizon, then continue straight
-    # along end heading th_end if needed so every candidate probes at least min_probe_m.
-    base_probe_m = max(1.15, float(stop_line) + 0.55)
+    # along the rotated travel vector if needed so every candidate probes at least
+    # min_probe_m ahead. Scale probe distance with speed so fast cruises (0.8-1.0 m/s)
+    # initiate smooth detours ~1.8-2.2 m before obstacles instead of late swerves.
+    speed_probe_m = 2.2 * max(float(v_cur), float(v_max) * 0.75)
+    base_probe_m = min(2.20, max(1.15, float(stop_line) + 0.55, speed_probe_m))
     goal_probe_m = max(0.25, float(goal_dist) + 0.15)
     min_probe_m = min(base_probe_m, goal_probe_m)
     eff_horizon = float(horizon_s)

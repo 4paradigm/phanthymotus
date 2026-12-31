@@ -2034,3 +2034,89 @@ def test_place_navigation_binds_lidar_only_wheeled_robot_without_depth_camera(pl
     assert bound["navigation_map"] == "/pointcloud_slam/navigation_map"
     assert bound["lidar"] == "/base/laser_scan/points"
     assert bound["depth_map"] == ""
+
+
+def test_dwa_high_speed_initiates_early_detour_at_1_8m():
+    """At 0.9 m/s cruise speed, DWA probes ~2.0 m ahead and curves around a
+    centerline obstacle at 1.8 m instead of waiting until 1.15 m."""
+    from plugins.navi import dwa as dwa_mod
+
+    # Obstacle dead ahead at f=1.80 m, r in [-0.25, +0.25], open space on both sides.
+    obs = np.column_stack((np.full(11, 1.80), np.linspace(-0.25, 0.25, 11)))
+    res = dwa_mod.solve(
+        obs,
+        goal_yaw=0.0, goal_dist=4.0,
+        v_cur=0.90, w_cur=0.0,
+        v_max=0.95, w_max=0.80, v_floor=0.10, w_floor=0.08,
+        half_width=0.28, rear=0.50, margin=0.04,
+        nominal_v=0.90, nominal_w=0.0,
+    )
+    assert res is not None
+    assert abs(res.wz) >= 0.12, f"expected early proactive curve at 1.8m, got wz={res.wz:.3f}"
+
+
+def test_proactive_path_blockage_stamps_zone_after_persistence_without_stopping():
+    """A full-corridor blockage 2.0 m ahead triggers proactive background replan
+    after 0.8 s, while a narrow obstacle in a wide open room does not."""
+    from plugins.navi import policy as policy_mod
+    from plugins.navi.map_planner import NavigationMap
+    from plugins.navi.place_controller import PlaceRoute, detect_proactive_path_blockage
+
+    def _mk_map(cells, res=0.05):
+        h, w = cells.shape
+        return NavigationMap({
+            "schema": "motus.navigation_map/1", "available": True,
+            "map_id": "m", "revision": 1, "segment_id": "s", "frame_id": "map",
+            "width": w, "height": h, "resolution_m": res,
+            "origin": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            "cells": base64.b64encode(zlib.compress(cells.astype(np.int8).tobytes())).decode(),
+            "places": [],
+        }, radius_m=0.28)
+
+    # Narrow 1.0 m corridor along y=1.5 m (walls at y=0.9 m and y=2.1 m).
+    res = 0.05
+    w, h = 120, 60  # 6.0 m x 3.0 m
+    cells = np.full((h, w), 100, dtype=np.int8)
+    cells[18:42, 6:114] = 0  # y in [0.9, 2.1] m free
+    nav_map = _mk_map(cells, res=res)
+    route = PlaceRoute(nav_map, [(0.8, 1.5), (4.8, 1.5)], index=1)
+    cfg = policy_mod.Config(half_width_m=0.28, clearance_margin_m=0.05)
+    state = policy_mod.State(target="P0")
+
+    # Full-width barrier across corridor at x = 2.8 m (2.0 m ahead of robot at x=0.8, yaw=0).
+    ys = np.linspace(-0.55, 0.55, 23)
+    barrier = np.column_stack((np.full_like(ys, 2.0), ys))
+    dec = policy_mod.Decision([0.4, 0.0, 0.0, 0.0, 0.0, 0.0], policy_mod.APPROACHING, "moving",
+                              place_body_points=barrier)
+
+    # Single tick (0.1 s) does not trigger yet (filters transient crossings).
+    assert detect_proactive_path_blockage(
+        dec, route=route, config=cfg, state=state, x=0.8, y=1.5, yaw=0.0,
+        goal_dist=4.0, at_goal=False, was_recovering=False, dt=0.1,
+    ) is False
+
+    triggered = False
+    for _ in range(10):
+        if detect_proactive_path_blockage(
+            dec, route=route, config=cfg, state=state, x=0.8, y=1.5, yaw=0.0,
+            goal_dist=4.0, at_goal=False, was_recovering=False, dt=0.1,
+        ):
+            triggered = True
+            break
+    assert triggered is True
+    assert len(route.blocked_zones) == 1
+    assert 2.3 <= route.blocked_zones[0][0] <= 3.1
+
+    # Wide open room (6 m x 6 m) with a small 0.30 m chair ahead: lateral bypass is free -> no global replan!
+    wide_cells = np.zeros((120, 120), dtype=np.int8)
+    wide_map = _mk_map(wide_cells, res=res)
+    wide_route = PlaceRoute(wide_map, [(0.8, 3.0), (4.8, 3.0)], index=1)
+    chair = np.column_stack((np.full(7, 2.0), np.linspace(-0.15, 0.15, 7)))
+    dec_chair = policy_mod.Decision([0.4, 0.0, 0.0, 0.0, 0.0, 0.0], policy_mod.APPROACHING, "moving",
+                                    place_body_points=chair)
+    for _ in range(12):
+        assert detect_proactive_path_blockage(
+            dec_chair, route=wide_route, config=cfg, state=state, x=0.8, y=3.0, yaw=0.0,
+            goal_dist=4.0, at_goal=False, was_recovering=False, dt=0.1,
+        ) is False
+    assert wide_route.blocked_zones == []
