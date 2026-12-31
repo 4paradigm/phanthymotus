@@ -14,6 +14,13 @@ from commerce.store import CommerceStore, commerce_store
 
 _MONEY_STRING_RE = re.compile(r'^\s*[¥￥$€£]?\s*-?\d+(?:\.\d+)?\s*(?:元|分|CNY|USD|RMB)?\s*$', re.IGNORECASE)
 
+# Single source of truth for monetary key detection across BOTH vendor menu stripping
+# (`strip_vendor_prices`) and untrusted LLM order parameter stripping (`strip_untrusted_price_fields`).
+_VENDOR_EXACT_MONEY_KEYS = frozenset({
+    'cost', 'unit_cost', 'fee', 'amount', 'value_fen', 'total_fen', 'subtotal_fen', 'amount_fen',
+})
+_LLM_EXTRA_PRICE_KEYS = frozenset({'total', 'sum', 'paid_fen'})
+
 
 def _is_vendor_money_key(key: str) -> bool:
     """Return True if `key` looks like a vendor-supplied monetary field (without matching words like 'coffee')."""
@@ -21,10 +28,29 @@ def _is_vendor_money_key(key: str) -> bool:
     return (
         'price' in kl
         or 'discount' in kl
-        or kl in ('cost', 'unit_cost', 'fee', 'amount', 'value_fen', 'total_fen', 'subtotal_fen', 'amount_fen')
+        or kl in _VENDOR_EXACT_MONEY_KEYS
         or kl.endswith(('_cost', '_fee', '_fen', '_cents', '_amount'))
         or kl.startswith(('fee_', 'cost_'))
     )
+
+
+def strip_untrusted_price_fields(obj: Any) -> Any:
+    """Defensively strip any monetary or `_`-prefixed internal keys LLM might attempt to inject into order params.
+
+    Shares `_is_vendor_money_key` with `strip_vendor_prices` so both price-leak defenses stay in sync,
+    and recursively drops all `_`-prefixed keys reserved by Core (`_payment_grant`, `_priced_items`, etc.).
+    """
+    if isinstance(obj, dict):
+        return {
+            k: strip_untrusted_price_fields(v)
+            for k, v in obj.items()
+            if not str(k).startswith('_')
+            and not _is_vendor_money_key(k)
+            and str(k).lower() not in _LLM_EXTRA_PRICE_KEYS
+        }
+    if isinstance(obj, list):
+        return [strip_untrusted_price_fields(v) for v in obj]
+    return obj
 
 
 def _is_monetary_value(val: Any) -> bool:

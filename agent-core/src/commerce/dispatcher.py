@@ -42,6 +42,10 @@ class FulfillmentDispatcher:
         self._busy_retry_not_before: dict[str, float] = {}
         self._last_oms_err: dict[str, str] = {}
 
+    @property
+    def issuer(self) -> GrantIssuer:
+        return self._issuer
+
     def _lock_for(self, mcp_id: str, tool_name: str) -> asyncio.Lock:
         key = (mcp_id, tool_name)
         lock = self._device_locks.get(key)

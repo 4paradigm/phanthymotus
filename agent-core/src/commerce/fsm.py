@@ -10,8 +10,13 @@ from typing import Any, Awaitable, Callable
 
 from commerce.dispatcher import FulfillmentDispatcher, fulfillment_dispatcher
 from commerce.display import build_order_view, publish_order_closed, publish_order_update
-from commerce.grant import compute_quote_hash
-from commerce.pricing import PricingError, PricingService, pricing_service
+from commerce.grant import GrantIssuer, compute_quote_hash, grant_issuer
+from commerce.pricing import (
+    PricingError,
+    PricingService,
+    pricing_service,
+    strip_untrusted_price_fields as _strip_price_fields,
+)
 from commerce.refund import RefundEngine, refund_engine
 from commerce.store import CommerceStore, commerce_store
 from payment.adapter import ProviderConfigError, ProviderOperationError
@@ -37,30 +42,6 @@ def _items_summary(items: list[dict[str, Any]]) -> str:
     return '、'.join(f'{it["name"]}×{it["qty"]}' for it in items)
 
 
-_FORBIDDEN_PRICE_KEYS = frozenset({
-    'price', 'unit_price', 'unit_price_fen', 'price_fen', 'total_fen',
-    'total', 'sum', 'discount', 'discount_fen', 'amount', 'amount_fen',
-    'paid_fen', '_payment_grant', '_priced_items', '_total_fen',
-})
-
-
-def _strip_price_fields(obj: Any) -> Any:
-    """Defensively strip any price/grant keys LLM might attempt to inject into order params.
-
-    Deliberately drops all keys starting with `_` recursively because Core reserves `_`-prefixed
-    fields for signed/internal control metadata (e.g. `_payment_grant`, `_priced_items`).
-    """
-    if isinstance(obj, dict):
-        return {
-            k: _strip_price_fields(v)
-            for k, v in obj.items()
-            if str(k).lower() not in _FORBIDDEN_PRICE_KEYS and not str(k).startswith('_')
-        }
-    if isinstance(obj, list):
-        return [_strip_price_fields(v) for v in obj]
-    return obj
-
-
 class OrderEngine:
     """Core order state machine used by payment_cashier tools, webhooks, external OMS, and reconciler."""
 
@@ -72,6 +53,7 @@ class OrderEngine:
         pricing: PricingService | None = None,
         dispatcher: FulfillmentDispatcher | None = None,
         refunds: RefundEngine | None = None,
+        issuer: GrantIssuer | None = None,
         driver_caller: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     ):
         self._store = store or commerce_store
@@ -79,6 +61,7 @@ class OrderEngine:
         self._pricing = pricing or pricing_service
         self._dispatcher = dispatcher or fulfillment_dispatcher
         self._refunds = refunds or refund_engine
+        self._issuer = issuer or (dispatcher.issuer if dispatcher is not None else grant_issuer)
         self._driver_caller = driver_caller
 
     def _lock_for(self, order_id: str):
@@ -192,7 +175,7 @@ class OrderEngine:
         #    so degraded crypto/key storage refuses to take customer money instead of charge-and-refund.
         self._validate_target_action(mcp_id, tool_name, target_action)
         try:
-            await asyncio.to_thread(self._dispatcher._issuer.public_info)
+            await asyncio.to_thread(self._issuer.public_info)
         except Exception as exc:
             raise OrderError(
                 f'支付凭证签名器未就绪，已拒绝开单收款（请检查 cryptography 依赖与密钥目录权限）：{exc}',

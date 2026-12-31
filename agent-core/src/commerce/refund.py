@@ -211,23 +211,29 @@ class RefundEngine:
             raise RefundError('Order has no verified paid amount to refund', code='unpaid')
 
         all_items = order.get('items') or []
-        if item_keys is None:
-            target_items = [it for it in all_items if it.get('refund_status') == 'NONE']
-        else:
-            key_set = set(item_keys)
-            target_items = [it for it in all_items if it['item_key'] in key_set]
-
-        if not target_items:
-            return {'ok': True, 'already_refunded': True, 'order': order}
-
-        target_keys = [it['item_key'] for it in target_items]
-        is_partial = len(target_keys) < len(all_items)
-        refund_fen = sum(int(it['allocated_paid_fen']) for it in target_items)
         if reason_code == 'LATE_PAYMENT_AFTER_CLOSE' and item_keys is None:
+            # Always refund the full remaining unrefunded balance on LATE_PAYMENT_AFTER_CLOSE even
+            # if a prior partial amount-only manual refund already marked item rows REFUNDED.
             remaining = paid_fen - int(order.get('refunded_fen') or 0)
             if remaining <= 0:
                 return {'ok': True, 'already_refunded': True, 'order': order}
+            target_items = [it for it in all_items if it.get('refund_status') == 'NONE']
+            target_keys = [it['item_key'] for it in target_items]
+            is_partial = False
             refund_fen = min(paid_fen, remaining)
+        else:
+            if item_keys is None:
+                target_items = [it for it in all_items if it.get('refund_status') == 'NONE']
+            else:
+                key_set = set(item_keys)
+                target_items = [it for it in all_items if it['item_key'] in key_set]
+
+            if not target_items:
+                return {'ok': True, 'already_refunded': True, 'order': order}
+
+            target_keys = [it['item_key'] for it in target_items]
+            is_partial = len(target_keys) < len(all_items)
+            refund_fen = sum(int(it['allocated_paid_fen']) for it in target_items)
         if refund_fen <= 0:
             raise RefundError('Computed refund_fen must be > 0', code='invalid_refund_amount')
 
@@ -283,7 +289,9 @@ class RefundEngine:
             or order.get('external_order_id')
             or order['id']
         )
-        out_refund_no = compute_out_refund_no(order['id'], target_keys, reason_code)
+        out_refund_no = compute_out_refund_no(
+            order['id'], target_keys or [f'rem_{refund_fen}'], reason_code,
+        )
 
         try:
             created_new, rf_record = await asyncio.to_thread(
@@ -633,8 +641,11 @@ class RefundEngine:
                 )
             else:
                 target_items = [it for it in all_items if it.get('refund_status') == 'NONE']
-                target_keys = [it['item_key'] for it in target_items]
                 refund_fen = int(amount_fen) if amount_fen is not None else available_fen
+                # Only mark all remaining items REFUNDED when refunding the full available balance;
+                # a partial amount-only manual refund leaves item refund_status untouched so the
+                # remaining balance stays cleanly refundable without item-level conflicts.
+                target_keys = [it['item_key'] for it in target_items] if refund_fen == available_fen else []
 
             if refund_fen <= 0 or refund_fen > available_fen:
                 raise RefundError(

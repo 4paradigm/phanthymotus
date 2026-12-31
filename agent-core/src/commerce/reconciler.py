@@ -195,7 +195,8 @@ class OrderReconciler:
         if drv_status == 'running':
             now = time.time()
             self._last_fulfill_poll[order['id']] = now
-            if status == 'FULFILLING' and (now - float(order.get('updated_at') or now)) >= self.MAX_FULFILLING_WAIT_S:
+            accepted_anchor = float(order.get('driver_accepted_at') or order.get('updated_at') or now)
+            if status == 'FULFILLING' and (now - accepted_anchor) >= self.MAX_FULFILLING_WAIT_S:
                 return await self._bump_reconcile_attempt(
                     order,
                     f'fulfill_status still running past {int(self.MAX_FULFILLING_WAIT_S)}s safety ceiling',

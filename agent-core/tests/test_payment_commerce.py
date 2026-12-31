@@ -3589,6 +3589,68 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
             finally:
                 self.engine._driver_caller = orig_eng_caller
 
+            # 4. Partial amount-only manual refund on a LATE_PAID order + follow-up auto_refund
+            #    MUST refund the exact remaining balance (never return already_refunded and strand money!).
+            c4 = await self.engine.create_order(
+                cashier_card_id='card_acc', provider_id='mock_main',
+                mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                params={'goods_name': '拿铁'}, origin_channel='voice',
+            )
+            o4 = c4['order_id']
+            ord4 = self.store.get_order(o4)
+            otn4 = ord4['active_attempt']['out_trade_no']
+            MockPaymentAdapter.simulate_pay('mock_main', otn4)
+            self.store.update_attempt(otn4, status='PAID', provider_txn_id='txn_late4', paid_at=time.time())
+            self.store.transition_order(
+                o4, expected_version=ord4['version'], to_status='LATE_PAID',
+                updates={'paid_fen': ord4['total_fen']}, actor='test',
+            )
+            # Operator refunds 500 fen partially without item_keys -> PARTIAL_REFUNDED
+            part_man = await self.refunds.manual_refund(o4, reason='partial manual', amount_fen=500)
+            self.assertTrue(part_man['ok'])
+            self.assertEqual(self.store.get_order(o4)['status'], 'PARTIAL_REFUNDED')
+            self.assertEqual(self.store.get_order(o4)['refunded_fen'], 500)
+            # Even if a legacy row had marked items REFUNDED, auto_refund(LATE_PAYMENT_AFTER_CLOSE)
+            # MUST still refund the remaining 1500 fen instead of returning already_refunded!
+            with self.store._lock:
+                self.store._connect().execute(
+                    "UPDATE order_items SET refund_status = 'REFUNDED' WHERE order_id = ?", (o4,),
+                )
+                self.store._connect().commit()
+            rem_auto = await self.refunds.auto_refund(
+                o4, reason_code='LATE_PAYMENT_AFTER_CLOSE', reason_detail='sweep remaining balance',
+            )
+            self.assertTrue(rem_auto['ok'])
+            self.assertFalse(rem_auto.get('already_refunded', False))
+            final_o4 = self.store.get_order(o4)
+            self.assertEqual(final_o4['status'], 'REFUNDED')
+            self.assertEqual(final_o4['refunded_fen'], final_o4['paid_fen'])
+
+            # 5. Unified price-key stripping (pricing.strip_untrusted_price_fields) + OrderEngine(issuer=...)
+            from commerce.pricing import strip_untrusted_price_fields
+            cleaned_p = strip_untrusted_price_fields({
+                'goods_name': '拿铁', 'unit_cost': 1, 'fee_service': 9, 'total': 10,
+                'price_fen': 1, '_payment_grant': {'x': 1}, 'nested': {'discount_rate': 0.1, 'ice': 'less'},
+            })
+            self.assertEqual(cleaned_p, {'goods_name': '拿铁', 'nested': {'ice': 'less'}})
+
+            class _BrokenIssuer:
+                def public_info(self):
+                    raise RuntimeError('custom injected issuer unavailable')
+
+            eng_custom_iss = OrderEngine(
+                store=self.store, providers=self.providers, pricing=self.pricing,
+                dispatcher=self.dispatcher, refunds=self.refunds, issuer=_BrokenIssuer(),
+                driver_caller=self.engine._driver_caller,
+            )
+            with self.assertRaises(OrderError) as iss_exc:
+                await eng_custom_iss.create_order(
+                    cashier_card_id='card_acc', provider_id='mock_main',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '拿铁'}, origin_channel='voice',
+                )
+            self.assertEqual(iss_exc.exception.code, 'grant_issuer_unavailable')
+
         asyncio.run(run())
 
 
