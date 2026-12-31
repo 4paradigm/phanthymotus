@@ -27,6 +27,7 @@ from .stream import (
     DEFAULT_STREAM_WATCHDOG_MS,
     ActiveActionEvent,
     MotionEngine,
+    static_following_error_limit,
 )
 
 log = logging.getLogger(__name__)
@@ -136,9 +137,15 @@ class SpatialActionSequencePlugin:
                 "deploy config following_error_m=%s clamped to %s (allowed range [0.002, %s])",
                 raw_err_m, self._following_error_m, DEFAULT_FOLLOWING_ERROR_M,
             )
-        self._max_torso_tilt_deg = float(
+        raw_tilt_deg = float(
             self._cfg.get("max_torso_tilt_deg") if self._cfg.get("max_torso_tilt_deg") is not None else 20.0
         )
+        self._max_torso_tilt_deg = min(60.0, max(5.0, raw_tilt_deg))
+        if self._max_torso_tilt_deg != raw_tilt_deg:
+            log.warning(
+                "deploy config max_torso_tilt_deg=%s clamped to %s (allowed range [5.0, 60.0])",
+                raw_tilt_deg, self._max_torso_tilt_deg,
+            )
         self._max_joint_age_s: float = 0.5
         self._part_z_ranges: dict[str, list[float]] = {}
         self._config_error: str | None = None
@@ -489,7 +496,13 @@ class SpatialActionSequencePlugin:
                 "starting": self._starting,
                 "control_hz": self._control_hz,
                 "following_error_rad": self._following_error_rad,
+                "following_error_static_rad": round(
+                    static_following_error_limit(self._following_error_rad, is_prismatic=False), 4
+                ),
                 "following_error_m": self._following_error_m,
+                "following_error_static_m": round(
+                    static_following_error_limit(self._following_error_m, is_prismatic=True), 4
+                ),
                 "workspace_bounds_m": {
                     k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()
                 },
@@ -602,7 +615,13 @@ class SpatialActionSequencePlugin:
                     self._eff_workspace_z_min_m = wb_tuples["z"][0]
             applied = {
                 "following_error_rad": self._following_error_rad,
+                "following_error_static_rad": round(
+                    static_following_error_limit(self._following_error_rad, is_prismatic=False), 4
+                ),
                 "following_error_m": self._following_error_m,
+                "following_error_static_m": round(
+                    static_following_error_limit(self._following_error_m, is_prismatic=True), 4
+                ),
                 "workspace_bounds_m": {k: [v[0], v[1]] for k, v in self._eff_workspace_bounds_m.items()},
                 "self_collision_check": self._self_collision_check,
                 "collision_margin_m": self._collision_margin_m,
@@ -738,6 +757,7 @@ class SpatialActionSequencePlugin:
                 self._max_joint_age_s = max_joint_age_s
                 if self._engine is not None:
                     self._engine.stream_watchdog_ms = max(50.0, wd_ms)
+                    self._engine.max_obs_age_ms = max(50.0, max_joint_age_s * 1000.0)
 
         # ROS 2 wiring when running inside live ActuCore runtime
         if self._executor is not None:

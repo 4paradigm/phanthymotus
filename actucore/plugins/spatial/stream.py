@@ -46,6 +46,12 @@ class ActiveActionEvent:
     payload: dict[str, Any] = field(default_factory=dict)
 
 
+def static_following_error_limit(e_cap: float, *, is_prismatic: bool = False) -> float:
+    """Effective quasi-static (qd=0) following-error trip threshold for a given dynamic cap."""
+    cap = float(e_cap)
+    return min(cap, max(0.015 if is_prismatic else 0.08, 0.35 * cap))
+
+
 class MotionEngine:
     """Thread-safe 50 Hz motion execution & multi-part streaming engine."""
 
@@ -448,7 +454,7 @@ class MotionEngine:
         if qd_cmd_i is None or not math.isfinite(float(qd_cmd_i)):
             return e_cap
         is_pris = self.tree.act_types[idx] == "prismatic"
-        e_static = min(e_cap, max(0.015 if is_pris else 0.08, 0.35 * e_cap))
+        e_static = static_following_error_limit(e_cap, is_prismatic=is_pris)
         tau_lag = max(0.25, min(0.50, (self.stream_watchdog_ms + self.max_obs_age_ms) / 1000.0))
         return min(e_cap, e_static + tau_lag * abs(float(qd_cmd_i)))
 

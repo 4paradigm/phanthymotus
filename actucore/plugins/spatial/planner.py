@@ -1711,7 +1711,10 @@ class TrajectoryPlanner:
         samples, dur = self._time_sync_joint_path(knots, speed=default_speed)
         min_clear = self._check_path_collision(samples, q_obs)
         any_soc = any(bool(sub.get("stop_on_contact", False)) for sub in sub_steps)
-        par_speed = max((float(sub.get("speed") or default_speed) for sub in sub_steps), default=default_speed)
+        par_speed = max(
+            (_opt_float(sub.get("speed"), default_speed, "parallel.speed") for sub in sub_steps),
+            default=default_speed,
+        )
         return PlannedTrajectory(
             segments=[TrajectorySegment(waypoints=samples, stop_on_contact=any_soc, label="parallel", speed=par_speed)],
             duration_s=dur,

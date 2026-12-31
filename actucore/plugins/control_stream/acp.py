@@ -21,7 +21,11 @@ _TLS: ssl.SSLContext | None = None
 
 
 def _get_tls_context() -> ssl.SSLContext:
-    """Lazy TLS context matching navi's original self-signed Agent Core behavior."""
+    """Lazy loopback-only TLS context for Agent Core's self-signed localhost cert.
+
+    Deliberate trade-off lifted from ``navi._post_acp`` for local loopback ACP
+    callbacks only — do not reuse this context for external hosts.
+    """
     global _TLS
     if _TLS is None:
         ctx = ssl.create_default_context()

@@ -514,51 +514,16 @@ class KinematicTree:
             tier = int(g.get("cost_tier")) if g.get("cost_tier") is not None else (
                 self.act_cost_tier[indices[0]] if indices else 0
             )
-            explicit_tip = g.get("tip_link")
-            if explicit_tip is not None:
-                tip_str = str(explicit_tip).strip()
-                if not tip_str or tip_str not in self.links:
-                    raise ValueError(
-                        f"descriptor.groups[{gname!r}].tip_link {explicit_tip!r} does not exist in URDF links"
-                    )
-                tip_link = tip_str
-            else:
-                tip_link = self._deepest_link_for_joints(jnames)
+            tip_link = self._deepest_link_for_joints(jnames)
 
-            raw_task_kind = g.get("task_kind")
-            if raw_task_kind is not None:
-                tk = str(raw_task_kind).strip().lower()
-                if tk not in ("pose", "look_at", "aperture"):
-                    raise ValueError(
-                        f"descriptor.groups[{gname!r}].task_kind must be 'pose', 'look_at', or 'aperture' (got {raw_task_kind!r})"
-                    )
-                task_kind = tk
-            elif res in ("gripper", "hand", "fingers") or unit in ("normalized", "ratio"):
+            if res in ("gripper", "hand", "fingers") or unit in ("normalized", "ratio"):
                 task_kind = "aperture"
             elif res == "head":
                 task_kind = "look_at"
             else:
                 task_kind = "pose"
 
-            raw_opt_axis = g.get("optical_axis")
-            if raw_opt_axis is not None:
-                if (
-                    not isinstance(raw_opt_axis, (list, tuple))
-                    or len(raw_opt_axis) != 3
-                    or any(isinstance(v, bool) for v in raw_opt_axis)
-                ):
-                    raise ValueError(
-                        f"descriptor.groups[{gname!r}].optical_axis must be a 3-element numeric vector"
-                    )
-                v_opt = np.asarray([float(v) for v in raw_opt_axis], dtype=float)
-                n_opt = float(np.linalg.norm(v_opt))
-                if not np.all(np.isfinite(v_opt)) or n_opt < 1e-6:
-                    raise ValueError(
-                        f"descriptor.groups[{gname!r}].optical_axis must be a finite non-zero 3-vector"
-                    )
-                v_opt = v_opt / n_opt
-                optical_axis_local = (float(v_opt[0]), float(v_opt[1]), float(v_opt[2]))
-            elif task_kind == "look_at" and tip_link in fk_nom:
+            if task_kind == "look_at" and tip_link in fk_nom:
                 R_nom = fk_nom[tip_link][:3, :3]
                 best_ax = (1.0, 0.0, 0.0)
                 best_dot = -2.0

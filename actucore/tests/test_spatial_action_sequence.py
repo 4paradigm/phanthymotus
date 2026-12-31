@@ -1780,16 +1780,11 @@ def test_restart_refreshes_rate_timing_stale_joint_rejected_and_doctype_blocked(
     p_zero_m = SpatialActionSequencePlugin({"collision_margin_m": 0.0})
     assert p_zero_m.dispatch("action_sequence", {"action": "info"})["collision_margin_m"] == 0.0
 
-    # Explicit groups[i].tip_link override is honored when valid and fails closed when absent from URDF
-    tip_desc = copy.deepcopy(PRISMATIC_DESC)
-    tip_desc["groups"][2]["tip_link"] = "r_fore"
-    p_tip = SpatialActionSequencePlugin({})
-    p_tip.load_model(PRISMATIC_DUAL_ARM_URDF, tip_desc)
-    assert p_tip._tree.parts["right_arm"].tip_link == "r_fore"
-    bad_tip_desc = copy.deepcopy(PRISMATIC_DESC)
-    bad_tip_desc["groups"][2]["tip_link"] = "nonexistent_tcp"
-    with pytest.raises(ValueError):
-        SpatialActionSequencePlugin({}).load_model(PRISMATIC_DUAL_ARM_URDF, bad_tip_desc)
+    # Deploy max_torso_tilt_deg below 5 deg floor is clamped at __init__ so info() matches planner
+    p_zero_tilt = SpatialActionSequencePlugin({"max_torso_tilt_deg": 0.0})
+    p_zero_tilt.load_model(PRISMATIC_DUAL_ARM_URDF, PRISMATIC_DESC)
+    assert p_zero_tilt.dispatch("action_sequence", {"action": "info"})["max_torso_tilt_deg"] == pytest.approx(5.0)
+    assert math.degrees(p_zero_tilt._planner.max_torso_tilt_rad) == pytest.approx(5.0)
     p_par_base = p_clean._planner.plan_execute(
         p_clean._q_meas,
         steps=[{"parallel": [
@@ -2145,8 +2140,7 @@ def test_cross_robot_generalization_contracts():
                 "offset": 0,
                 "count": 2,
                 "unit": "rad",
-                "resource": "neck",  # non-'head' resource name, disambiguated by explicit task_kind
-                "task_kind": "look_at",
+                "resource": "head",
             }
         ],
     }
@@ -2188,22 +2182,21 @@ def test_cross_robot_generalization_contracts():
     u_des = u_des / np.linalg.norm(u_des)
     assert float(np.dot(u_gaze, u_des)) > 0.995  # < 5.7 deg gaze error
 
-    # Invalid task_kind / optical_axis / following_error_max fail closed
-    bad_tk_desc = dict(opt_desc, groups=[dict(opt_desc["groups"][0], task_kind="fly")])
-    with pytest.raises(ValueError, match="task_kind"):
-        KinematicTree(optical_urdf, bad_tk_desc)
-    bad_opt_desc = dict(opt_desc, groups=[dict(opt_desc["groups"][0], optical_axis=[0.0, 0.0, 0.0])])
-    with pytest.raises(ValueError, match="optical_axis"):
-        KinematicTree(optical_urdf, bad_opt_desc)
-
-    # 2. Velocity-adaptive following error guard
+    # 2. Velocity-adaptive following error guard matches info() reported static & dynamic limits
     engine = p_opt._engine
     assert engine is not None
-    assert engine._joint_following_limit(0, qd_cmd_i=None) == pytest.approx(0.26)
+    opt_info = p_opt.dispatch("action_sequence", {"action": "info"})
+    assert engine._joint_following_limit(0, qd_cmd_i=None) == pytest.approx(opt_info["following_error_rad"])
     lim_static = engine._joint_following_limit(0, qd_cmd_i=0.0)
     lim_fast = engine._joint_following_limit(0, qd_cmd_i=1.2)
+    assert lim_static == pytest.approx(opt_info["following_error_static_rad"], abs=1e-4)
     assert lim_static < 0.12  # tight at rest
     assert lim_fast == pytest.approx(0.26)  # opens smoothly up to configured cap at high speed
+    # Idempotent restart refreshes both stream_watchdog_ms and max_obs_age_ms
+    opt_desc_slow = dict(opt_desc, rate={"hz": 50, "watchdog_ms": 300, "max_obs_age_ms": 400})
+    p_opt.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": opt_desc_slow})
+    assert engine.stream_watchdog_ms == pytest.approx(300.0)
+    assert engine.max_obs_age_ms == pytest.approx(400.0)
     # Small lag (0.15 rad) trips at rest (qd=0) but passes during fast sweep (qd=1.0)
     q_cmd = np.array([0.15, 0.0])
     q_meas = np.array([0.0, 0.0])
