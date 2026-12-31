@@ -1106,7 +1106,7 @@ async def _apply_canvas(canvas: dict, mapping: dict) -> dict:
             c['toMcpId'] = target['mcpId']
         exec_connections.append(c)
 
-    old_cards = (config.main.get('canvas_layout', {}) or {}).get('cards', [])
+    old_layout = _layout()
     config.main['canvas_layout'] = {
         'cards':           cards,
         'connections':     connections,
@@ -1115,7 +1115,7 @@ async def _apply_canvas(canvas: dict, mapping: dict) -> dict:
     }
     # 方案里的卡片是整套替换的，被换掉的那些卡片的实例不会再有人来停它
     from api.config import stop_removed_cards
-    await stop_removed_cards(old_cards, cards)
+    await stop_removed_cards(old_layout.get('cards'), cards, connections=old_layout.get('connections') or [])
     # 绕过编辑锁直接改写了布局，所有开着画布的客户端都得重新拉一次
     notify_layout_changed()
 
