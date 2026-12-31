@@ -2593,7 +2593,7 @@ def test_elbow_position_nullspace_guidance():
         "joint_names": ["j1", "j2", "j3", "j4"],
         "groups": [{"name": "arm", "offset": 0, "count": 4, "tip_link": "ee_link", "task_kind": "pose"}],
     }
-    p = SpatialActionSequencePlugin({"self_collision_check": False})
+    p = SpatialActionSequencePlugin({"self_collision_check": False}, clock=lambda: 1000.0)
     p.load_model(urdf_4dof, desc)
     p.dispatch("action_sequence", {"action": "start", "input_topic": "/robot/joints", "downstream_descriptor": desc})
     q0 = np.array([0.0, 0.0, 0.0, 0.5], dtype=float)
