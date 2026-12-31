@@ -3653,6 +3653,219 @@ class TestPaymentCommerceEndToEnd(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_driver_hosted_payment_mode_full_lifecycle(self):
+        async def run():
+            import mcp_client
+            from commerce.gate import enforce_tool_call_payment_gate, hidden_payable_framework_actions
+
+            hosted_schema = {
+                'x-payable': {
+                    'protocol': 'motus.payable/1',
+                    'actions': ['make', 'make_batch'],
+                    'catalog_action': 'catalog',
+                    'quote_action': 'quote',
+                    'fulfill_status_action': 'fulfill_status',
+                    'menu_action': 'menu',
+                    'menu_sku_field': 'makeConfigId',
+                    'require_grant': True,
+                    'hosted_payment': {
+                        'supported': True,
+                        'create_order_action': 'hosted_create_order',
+                        'query_payment_action': 'hosted_query_payment',
+                        'close_order_action': 'hosted_close_order',
+                        'refund_action': 'hosted_refund',
+                        'auto_fulfills_on_pay': True,
+                        'supports_close': False,
+                        'supports_refund': True,
+                    },
+                }
+            }
+            parsed = parse_payable_spec(hosted_schema)
+            self.assertTrue(parsed['hosted_payment']['supported'])
+            hidden = hidden_payable_framework_actions(parsed)
+            for act in ('hosted_create_order', 'hosted_query_payment', 'hosted_close_order', 'hosted_refund'):
+                self.assertIn(act, hidden)
+
+            # 1. Payment gate hides/blocks all hosted_* actions AND strips spoofed _vendor_order_ref
+            reg = {
+                'armcafe': {
+                    'online': True,
+                    'tool_meta': {'mcp__armcafe__coffee_maker': {'tool_name': 'coffee_maker', 'payable': parsed}},
+                    'input_schemas': {'mcp__armcafe__coffee_maker': hosted_schema},
+                }
+            }
+            san, blk, _ = await enforce_tool_call_payment_gate(
+                'armcafe', 'coffee_maker',
+                {'action': 'hosted_create_order', '_vendor_order_ref': {'vendor_order_id': 'spoof'}},
+                registry=reg,
+            )
+            self.assertTrue(blk)
+            self.assertNotIn('_vendor_order_ref', san)
+
+            # Wire fake hosted driver & driver_hosted provider
+            saved_arm = mcp_client.registry.get('armcafe')
+            mcp_client.registry['armcafe'] = reg['armcafe']
+
+            vendor_orders: dict[str, dict] = {}
+            dispatch_calls: list[dict] = []
+            create_behavior = {'is_free': False, 'vendor_total_fen': 1800}
+
+            async def hosted_driver_caller(mcp_id, tool_name, args):
+                act = args.get('action')
+                if act == 'quote':
+                    return {
+                        'ok': True, 'machine_ref': 'armcafe:eq:21', 'currency': 'CNY', 'expires_in_s': 300,
+                        'items': [{'item_key': 'item_0', 'sku_id': '101', 'name': '冰美式', 'qty': 1, 'spec': {}}],
+                        'canonical_request': {'action': 'make', 'goods_name': '冰美式'},
+                    }
+                if act == 'hosted_create_order':
+                    vid = f'vend_{len(vendor_orders) + 1}'
+                    vendor_orders[vid] = {'state': 'OPEN', 'paid_fen': 0, 'paid_fen_unreported': True}
+                    return {
+                        'ok': True,
+                        'vendor_order_id': vid,
+                        'vendor_item_refs': {'item_0': f'otd_{vid}_0'},
+                        'qr_code_url': '' if create_behavior['is_free'] else f'weixin://wxpay/bizpayurl?pr={vid}',
+                        'expires_in_s': 300,
+                        'is_free': create_behavior['is_free'],
+                        'vendor_total_fen': create_behavior['vendor_total_fen'],
+                        'auto_fulfills_on_pay': True,
+                    }
+                if act == 'hosted_query_payment':
+                    vid = args['vendor_order_id']
+                    rec = vendor_orders.get(vid) or {'state': 'NOT_FOUND', 'paid_fen': 0}
+                    return {'ok': True, 'vendor_order_id': vid, 'currency': 'CNY', **rec}
+                if act == 'make':
+                    dispatch_calls.append(dict(args))
+                    return {'action_id': f'acp_hosted_{len(dispatch_calls)}', 'state': 'running'}
+                return {'ok': True}
+
+            orig_pm_caller = self.providers._driver_caller
+            orig_eng_caller = self.engine._driver_caller
+            orig_disp_caller = self.dispatcher._driver_caller
+            self.providers._driver_caller = hosted_driver_caller
+            self.engine._driver_caller = hosted_driver_caller
+            self.dispatcher._driver_caller = hosted_driver_caller
+            try:
+                self.providers.add_provider(
+                    provider_id='incafe_hosted',
+                    provider_type='driver_hosted',
+                    display_name='厂商自带微信收银',
+                    merchant_display_name='inCafe Coffee',
+                    config={
+                        'price_sync_mode': 'strict_match',
+                        'auto_refund_via_driver': 'disabled',
+                        'allow_unrevoked_close': 'allow_with_late_poll',
+                    },
+                )
+                # 2. Reject unexpected is_free=True
+                create_behavior['is_free'] = True
+                with self.assertRaises(OrderError) as free_err:
+                    await self.engine.create_order(
+                        cashier_card_id='card_h', provider_id='incafe_hosted',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式'},
+                    )
+                self.assertEqual(free_err.exception.code, 'unexpected_free_order')
+
+                # 3. Reject vendor_price_mismatch in strict_match mode
+                create_behavior['is_free'] = False
+                create_behavior['vendor_total_fen'] = 2200  # Core pricebook has 1800
+                with self.assertRaises(OrderError) as pm_err:
+                    await self.engine.create_order(
+                        cashier_card_id='card_h', provider_id='incafe_hosted',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式'},
+                    )
+                self.assertEqual(pm_err.exception.code, 'vendor_price_mismatch')
+
+                # 4. follow_vendor_within_bounds accepts in-bounds vendor price & rejects out-of-bounds
+                self.providers.update_provider(
+                    'incafe_hosted', config={'price_sync_mode': 'follow_vendor_within_bounds'},
+                )
+                create_behavior['vendor_total_fen'] = 50  # below min_unit_price_fen (100)
+                with self.assertRaises(OrderError) as oob_err:
+                    await self.engine.create_order(
+                        cashier_card_id='card_h', provider_id='incafe_hosted',
+                        mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                        params={'goods_name': '冰美式'},
+                    )
+                self.assertEqual(oob_err.exception.code, 'vendor_price_out_of_bounds')
+
+                # 5. Happy path with vendor_total_fen=1500 (within bounds) + paid_fen_unreported=True
+                create_behavior['vendor_total_fen'] = 1500
+                created = await self.engine.create_order(
+                    cashier_card_id='card_h', provider_id='incafe_hosted',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式'},
+                )
+                oid = created['order_id']
+                ord_rec = self.store.get_order(oid)
+                self.assertEqual(ord_rec['total_fen'], 1500)
+                self.assertTrue(ord_rec['auto_fulfills_on_pay'])
+                vid = ord_rec['vendor_order_id']
+                self.assertTrue(vid.startswith('vend_'))
+                self.assertEqual(ord_rec['items'][0]['vendor_ref'], f'otd_{vid}_0')
+
+                # Customer pays vendor QR -> reconciler / handle_payment_hint detects PAID -> dispatches with _vendor_order_ref
+                vendor_orders[vid]['state'] = 'PAID'
+                otn = ord_rec['active_attempt']['out_trade_no']
+                pay_res = await self.engine.handle_payment_hint(
+                    provider_id='incafe_hosted', out_trade_no=otn, auto_dispatch=False,
+                )
+                self.assertTrue(pay_res['paid'])
+                paid_ord = self.store.get_order(oid)
+                self.assertEqual(paid_ord['status'], 'PAID_QUEUED')
+                self.assertEqual(paid_ord['paid_fen'], 1500)
+                # auto_fulfills_on_pay stamps driver_accepted_at right on payment so reconciler never blind-refunds!
+                self.assertIsNotNone(paid_ord['driver_accepted_at'])
+
+                d_res = await self.dispatcher.dispatch_order(oid)
+                self.assertTrue(d_res['ok'])
+                self.assertEqual(len(dispatch_calls), 1)
+                self.assertEqual(dispatch_calls[0]['_vendor_order_ref']['vendor_order_id'], vid)
+                self.assertEqual(dispatch_calls[0]['_vendor_order_ref']['vendor_item_refs'], {'item_0': f'otd_{vid}_0'})
+                self.assertEqual(dispatch_calls[0]['_total_fen'], 1500)
+
+                # 6. Voice cancel on vendor without close API -> CLOSED_UNREVOKED -> late payment caught & escalated to REFUND_MANUAL
+                create_behavior['vendor_total_fen'] = 1800
+                c2 = await self.engine.create_order(
+                    cashier_card_id='card_h', provider_id='incafe_hosted',
+                    mcp_id='armcafe', tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '冰美式'},
+                )
+                o2 = c2['order_id']
+                vid2 = self.store.get_order(o2)['vendor_order_id']
+                otn2 = self.store.get_order(o2)['active_attempt']['out_trade_no']
+                prop = await self.engine.request_cancel(order_id=o2, reason='不要了', current_turn_id='turn_a')
+                canceled = await self.engine.confirm_change(
+                    order_id=o2, confirm_token=prop['confirm_token'], current_turn_id='turn_b',
+                )
+                self.assertTrue(canceled['ok'])
+                self.assertTrue(canceled.get('unrevoked'))
+                self.assertEqual(self.store.get_order(o2)['status'], 'CANCELLED')
+                self.assertEqual(self.store.get_order(o2)['active_attempt']['status'], 'UNREVOKED')
+
+                # Customer scans removed unrevoked QR late -> late-poll list includes UNREVOKED -> LATE_PAID -> REFUND_MANUAL
+                late_candidates = self.store.list_recent_closed_orders_for_late_poll(time.time() - 600, 30)
+                self.assertTrue(any(r['out_trade_no'] == otn2 for r in late_candidates))
+                vendor_orders[vid2]['state'] = 'PAID'
+                late_res = await self.engine.handle_payment_hint(
+                    provider_id='incafe_hosted', out_trade_no=otn2, auto_dispatch=False,
+                )
+                self.assertTrue(late_res.get('late_paid'))
+                self.assertEqual(self.store.get_order(o2)['status'], 'REFUND_MANUAL')
+            finally:
+                self.providers._driver_caller = orig_pm_caller
+                self.engine._driver_caller = orig_eng_caller
+                self.dispatcher._driver_caller = orig_disp_caller
+                if saved_arm is None:
+                    mcp_client.registry.pop('armcafe', None)
+                else:
+                    mcp_client.registry['armcafe'] = saved_arm
+
+        asyncio.run(run())
+
 
 if __name__ == '__main__':
     unittest.main()

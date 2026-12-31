@@ -56,6 +56,9 @@ class QrOrderResult:
     provider_order_id: str = ''
     expires_at: float = 0.0
     raw: dict[str, Any] = field(default_factory=dict)
+    vendor_item_refs: dict[str, str] = field(default_factory=dict)
+    vendor_total_fen: int | None = None
+    auto_fulfills_on_pay: bool = False
 
 
 @dataclass
@@ -260,6 +263,28 @@ PROVIDER_SCHEMAS: dict[str, dict[str, Any]] = {
                  {'value': 'report_failure_only', 'label': '仅回传失败实证，由外部 OMS 财务侧决定退款'},
              ]},
             {'key': 'ca_cert_pem', 'label': '自定义 CA 证书 PEM (可选)', 'type': 'textarea', 'required': False},
+        ],
+    },
+    'driver_hosted': {
+        'label': '设备/厂商自带收银 (托管支付)',
+        'category': 'payment',
+        'description': '复用付费设备驱动自带的厂商云端下单与收款能力（如厂商微信二维码收银），无需在 Core 重复配置商户私钥；大屏二维码、语音两步改单、账本与对账照常生效。',
+        'fields': [
+            {'key': 'price_sync_mode', 'label': '价格核对策略', 'type': 'select', 'required': False, 'default': 'strict_match',
+             'options': [
+                 {'value': 'strict_match', 'label': '严格核对 Core 价目表（与厂商实收不一致即拦截，推荐）'},
+                 {'value': 'follow_vendor_within_bounds', 'label': '跟随厂商云端实时价格（受 Core 价格上下限保护）'},
+             ]},
+            {'key': 'auto_refund_via_driver', 'label': '异常自动经驱动退款', 'type': 'select', 'required': False, 'default': 'disabled',
+             'options': [
+                 {'value': 'disabled', 'label': '关闭（异常转人工复核，确认厂商支持真微信原路退款后再开启）'},
+                 {'value': 'enabled', 'label': '开启（异常时调用驱动 hosted_refund 发起退款）'},
+             ]},
+            {'key': 'allow_unrevoked_close', 'label': '厂商无未支付关单接口时的处理', 'type': 'select', 'required': False, 'default': 'allow_with_late_poll',
+             'options': [
+                 {'value': 'allow_with_late_poll', 'label': '允许撤下大屏旧码，并在超时窗口内持续轮询防迟付（推荐）'},
+                 {'value': 'reject_without_close', 'label': '拒绝改单/取消（严格要求厂商先作废旧码）'},
+             ]},
         ],
     },
     'mock': {

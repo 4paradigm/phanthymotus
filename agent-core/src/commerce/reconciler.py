@@ -134,7 +134,12 @@ class OrderReconciler:
             # FULFILLING). Once a driver accepts or reports `running`, `driver_accepted_at` stays
             # persisted even across FULFILLING -> NEEDS_RECONCILIATION retries, so a later driver
             # restart/state loss returning `not_found` NEVER blind-refunds a dispensed order.
-            if status == 'FULFILLING' or bool(order.get('acp_action_id')) or bool(order.get('driver_accepted_at')):
+            if (
+                status == 'FULFILLING'
+                or bool(order.get('acp_action_id'))
+                or bool(order.get('driver_accepted_at'))
+                or bool(order.get('auto_fulfills_on_pay'))
+            ):
                 manual = await asyncio.to_thread(
                     self._store.transition_order,
                     order['id'],

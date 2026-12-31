@@ -56,6 +56,7 @@ def _malformed_payable_spec(reason: str) -> dict[str, Any]:
         'cancellable_after_fulfill_start': False,
         'supports_partial_fulfill': False,
         'require_grant': True,
+        'hosted_payment': None,
     }
 
 
@@ -78,6 +79,23 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
     actions = [str(a) for a in raw_actions if isinstance(a, str) and a]
     if not actions:
         return _malformed_payable_spec('actions list is empty')
+    raw_hosted = spec.get('hosted_payment')
+    hosted_payment: dict[str, Any] | None = None
+    if raw_hosted is not None:
+        if not isinstance(raw_hosted, dict):
+            return _malformed_payable_spec(f'hosted_payment must be an object, got {type(raw_hosted).__name__}')
+        if raw_hosted.get('supported'):
+            hosted_payment = {
+                'supported': True,
+                'create_order_action': str(raw_hosted.get('create_order_action') or 'hosted_create_order'),
+                'query_payment_action': str(raw_hosted.get('query_payment_action') or 'hosted_query_payment'),
+                'close_order_action': str(raw_hosted.get('close_order_action') or 'hosted_close_order'),
+                'refund_action': str(raw_hosted.get('refund_action') or 'hosted_refund'),
+                'query_refund_action': str(raw_hosted.get('query_refund_action') or '').strip() or None,
+                'auto_fulfills_on_pay': bool(raw_hosted.get('auto_fulfills_on_pay', True)),
+                'supports_close': bool(raw_hosted.get('supports_close', False)),
+                'supports_refund': bool(raw_hosted.get('supports_refund', False)),
+            }
     return {
         'protocol': 'motus.payable/1',
         'actions': actions,
@@ -94,6 +112,7 @@ def parse_payable_spec(raw_input_schema: dict[str, Any] | None) -> dict[str, Any
         'cancellable_after_fulfill_start': bool(spec.get('cancellable_after_fulfill_start', False)),
         'supports_partial_fulfill': bool(spec.get('supports_partial_fulfill', False)),
         'require_grant': bool(spec.get('require_grant', True)),
+        'hosted_payment': hosted_payment,
     }
 
 
@@ -108,6 +127,11 @@ def hidden_payable_framework_actions(payable_spec: dict[str, Any] | None) -> set
     }
     if payable_spec.get('cancel_item_action'):
         out.add(str(payable_spec['cancel_item_action']))
+    hosted = payable_spec.get('hosted_payment')
+    if isinstance(hosted, dict) and hosted.get('supported'):
+        for key in ('create_order_action', 'query_payment_action', 'close_order_action', 'refund_action', 'query_refund_action'):
+            if hosted.get(key):
+                out.add(str(hosted[key]))
     return {a for a in out if a}
 
 
@@ -216,6 +240,7 @@ INTERNAL_GRANT_ARG_KEYS = frozenset({
     '_total_fen',
     '_currency',
     '_machine_ref',
+    '_vendor_order_ref',
 })
 # Hook-auth keys that ONLY hooks.py may attach (never untrusted LLM/HTTP calls).
 INTERNAL_HOOK_ARG_KEYS = frozenset({

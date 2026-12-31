@@ -212,7 +212,7 @@ class OrderEngine:
         if prequoted is not None:
             quoted_at = float(prequoted.get('quoted_at') or 0.0)
             q_ttl = int(prequoted.get('quote_expires_in_s') or 180)
-            if quoted_at <= 0.0 or (time.time() - quoted_at) < max(5.0, float(q_ttl) - 5.0):
+            if quoted_at > 0.0 and (time.time() - quoted_at) < max(5.0, float(q_ttl) - 5.0):
                 use_prequoted = True
         quoted = prequoted if use_prequoted else await self._quote_and_price(
             mcp_id=mcp_id,
@@ -223,11 +223,29 @@ class OrderEngine:
             currency=currency,
         )
 
-        # 5. Generate dynamic QR order at payment gateway
+        # 5. Generate dynamic QR order at payment gateway (or via driver hosted_payment)
         order_id = f'ord_{time.strftime("%Y%m%d")}_{uuid.uuid4().hex[:8]}'
         out_trade_no = f'pm_{uuid.uuid4().hex[:20]}'
         ttl_s = max(30, min(int(order_timeout_s), int(quoted['quote_expires_in_s'])))
         description = f'{(provider or {}).get("merchant_display_name") or "PhanthyMotus"} - {_items_summary(quoted["priced_items"])}'
+
+        qr_metadata: dict[str, Any] = {'order_id': order_id, 'mcp_id': mcp_id, 'tool_name': tool_name}
+        if adapter.provider_type == 'driver_hosted':
+            from commerce.gate import get_payable_spec_for_tool
+            payable_spec = get_payable_spec_for_tool(mcp_id, tool_name) or {}
+            hosted_spec = payable_spec.get('hosted_payment')
+            if not (isinstance(hosted_spec, dict) and hosted_spec.get('supported')):
+                raise OrderError(
+                    f'设备工具 [{mcp_id}/{tool_name}] 不支持厂商托管收银（缺少 x-payable.hosted_payment），'
+                    '请切换为自有收款渠道或在驱动中接入 hosted_payment。',
+                    code='hosted_payment_unsupported',
+                )
+            qr_metadata.update({
+                'canonical_request': quoted['canonical_request'],
+                'priced_items': quoted['priced_items'],
+                'machine_ref': quoted['machine_ref'],
+                'hosted_spec': hosted_spec,
+            })
 
         try:
             qr = await adapter.create_qr_order(
@@ -236,27 +254,89 @@ class OrderEngine:
                 currency=quoted['currency'],
                 description=description[:120],
                 expires_in_s=ttl_s,
-                metadata={'order_id': order_id, 'mcp_id': mcp_id, 'tool_name': tool_name},
+                metadata=qr_metadata,
             )
         except ProviderOperationError as exc:
             raise OrderError(f'生成收款码失败：{exc}', code=exc.code) from exc
+
+        # Driver-hosted checkout guards: reject unexpected free orders & verify price alignment
+        # so voice quote == big-screen display == vendor WeChat/Alipay checkout amount.
+        final_total_fen = int(quoted['total_fen'])
+        final_quote_hash = quoted['quote_hash']
+        final_priced_items = [dict(it) for it in quoted['priced_items']]
+        if adapter.provider_type == 'driver_hosted':
+            if bool((qr.raw or {}).get('is_free')) and final_total_fen > 0:
+                raise OrderError(
+                    '设备厂商云端返回免费订单（isFree=true），与当前收费模式冲突，已拦截出单；'
+                    '请确认厂商后台已开启该设备的微信/在线收款。',
+                    code='unexpected_free_order',
+                )
+            if qr.vendor_total_fen is not None and int(qr.vendor_total_fen) != final_total_fen:
+                v_total = int(qr.vendor_total_fen)
+                sync_mode = str(((provider or {}).get('config') or {}).get('price_sync_mode') or 'strict_match')
+                if sync_mode != 'follow_vendor_within_bounds':
+                    raise OrderError(
+                        f'厂商云端实收金额 {_fmt_yuan(v_total)} 与 Core 价目表 {_fmt_yuan(final_total_fen)} 不一致，'
+                        '已拦截出码；请先在「设置 → 支付管理」同步商品价格，或调整托管渠道价格策略。',
+                        code='vendor_price_mismatch',
+                    )
+                policy = await asyncio.to_thread(self._store.get_price_policy, mcp_id, tool_name)
+                total_qty = sum(int(it.get('qty', 1) or 1) for it in final_priced_items)
+                min_bound = max(1, int(policy.get('min_unit_price_fen') or 100) * max(1, total_qty))
+                max_bound = int(policy.get('max_order_total_fen') or 100000)
+                if v_total < min_bound or v_total > max_bound:
+                    raise OrderError(
+                        f'厂商实时价格 {_fmt_yuan(v_total)} 超出 Core 安全价格护栏 '
+                        f'[{_fmt_yuan(min_bound)}, {_fmt_yuan(max_bound)}]，已拒绝出码。',
+                        code='vendor_price_out_of_bounds',
+                    )
+                # Proportionally allocate vendor_total_fen across items and recompute Ed25519 quote_hash.
+                base_sum = sum(int(it['subtotal_fen']) for it in final_priced_items) or 1
+                running = 0
+                for idx, it in enumerate(final_priced_items):
+                    if idx == len(final_priced_items) - 1:
+                        alloc = v_total - running
+                    else:
+                        alloc = int(round(v_total * int(it['subtotal_fen']) / base_sum))
+                        alloc = max(0, min(alloc, v_total - running))
+                        running += alloc
+                    it['allocated_paid_fen'] = alloc
+                final_total_fen = v_total
+                final_quote_hash = compute_quote_hash(
+                    currency=quoted['currency'],
+                    machine_ref=quoted['machine_ref'],
+                    items_priced=[
+                        {
+                            'item_key': it['item_key'],
+                            'sku_id': it['sku_id'],
+                            'qty': int(it['qty']),
+                            'unit_price_fen': int(it['unit_price_fen']),
+                            'subtotal_fen': int(it['subtotal_fen']),
+                        }
+                        for it in final_priced_items
+                    ],
+                    total_fen=final_total_fen,
+                    canonical_request=quoted['canonical_request'],
+                )
 
         now = time.time()
         expires_at = qr.expires_at if qr.expires_at > now else (now + ttl_s)
         display_code = await asyncio.to_thread(self._store.next_display_code)
 
+        vendor_item_refs = qr.vendor_item_refs or {}
         item_rows = [
             {
                 'id': f'{order_id}_{it["item_key"]}',
                 **it,
+                'vendor_ref': vendor_item_refs.get(it['item_key']) or it.get('vendor_ref'),
             }
-            for it in quoted['priced_items']
+            for it in final_priced_items
         ]
         attempt_row = {
             'id': f'att_{uuid.uuid4().hex[:12]}',
             'out_trade_no': out_trade_no,
             'provider_id': provider_id,
-            'amount_fen': quoted['total_fen'],
+            'amount_fen': final_total_fen,
             'qr_code_url': qr.qr_code_url,
             'provider_order_id': qr.provider_order_id,
             'status': 'OPEN',
@@ -271,13 +351,15 @@ class OrderEngine:
             'tool_name': tool_name,
             'target_action': target_action,
             'currency': quoted['currency'],
-            'total_fen': quoted['total_fen'],
+            'total_fen': final_total_fen,
             'paid_fen': 0,
-            'quote_hash': quoted['quote_hash'],
+            'quote_hash': final_quote_hash,
             'machine_ref': quoted['machine_ref'],
             'canonical_request': quoted['canonical_request'],
             'display_code': display_code,
             'origin_channel': origin_channel,
+            'vendor_order_id': qr.provider_order_id if adapter.provider_type == 'driver_hosted' else None,
+            'auto_fulfills_on_pay': bool(qr.auto_fulfills_on_pay) if adapter.provider_type == 'driver_hosted' else False,
             'parent_order_id': parent_order_id,
             'expires_at': expires_at,
         }
@@ -651,11 +733,16 @@ class OrderEngine:
             )
 
         if pc['change_type'] == 'CANCEL':
+            unrevoked_tip = (
+                '（提示：厂商云端无主动关单接口，旧码已从大屏撤下，请提醒顾客切勿再扫旧码；如不慎付款系统将自动巡检处理）'
+                if close_outcome.get('unrevoked') else ''
+            )
             return {
                 'ok': True,
                 'order_id': order_id,
                 'status': 'CANCELLED',
-                'message': f'订单 {order.get("display_code", order_id[-4:])} 已关闭取消，原付款码已作废。',
+                'unrevoked': bool(close_outcome.get('unrevoked')),
+                'message': f'订单 {order.get("display_code", order_id[-4:])} 已关闭取消，原付款码已作废。{unrevoked_tip}',
             }
 
         if pc['change_type'] == 'MODIFY':
@@ -709,6 +796,22 @@ class OrderEngine:
             }
 
         raise OrderError(f'Unsupported change_type: {pc["change_type"]}', code='unsupported_change')
+
+    @staticmethod
+    def _resolve_verified_paid_fen(
+        adapter: Any, order: dict[str, Any], attempt: dict[str, Any], q: Any,
+    ) -> tuple[int, bool]:
+        """Resolve authoritative paid_fen from gateway query; only infer for driver_hosted when explicitly unreported."""
+        paid_fen = int(q.paid_fen or 0)
+        if (
+            paid_fen <= 0
+            and getattr(adapter, 'provider_type', '') == 'driver_hosted'
+            and bool((q.raw or {}).get('paid_fen_unreported'))
+            and order.get('vendor_order_id')
+            and str((q.raw or {}).get('vendor_order_id') or '') == str(order['vendor_order_id'])
+        ):
+            return int(attempt['amount_fen']), True
+        return paid_fen, False
 
     async def _close_order_at_gateway(
         self,
@@ -779,7 +882,8 @@ class OrderEngine:
                     'late_paid': False,
                     'detail': f'close_order reported ALREADY_PAID but query_order failed: {exc}; staying in CLOSING for reconciler',
                 }
-            if q.state != 'PAID' or int(q.paid_fen or 0) <= 0:
+            verified_paid_fen, paid_inferred = self._resolve_verified_paid_fen(adapter, closing, attempt, q)
+            if q.state != 'PAID' or verified_paid_fen <= 0:
                 return {
                     'closed': False,
                     'late_paid': False,
@@ -788,24 +892,31 @@ class OrderEngine:
                         f'state={q.state!r}, paid_fen={q.paid_fen!r}; staying in CLOSING for reconciler'
                     ),
                 }
-            verified_paid_fen = int(q.paid_fen)
+            paid_at_ts = q.paid_at or time.time()
             await asyncio.to_thread(
                 self._store.update_attempt,
                 out_trade_no,
                 status='PAID',
                 provider_txn_id=q.provider_txn_id,
-                paid_at=q.paid_at or time.time(),
+                paid_at=paid_at_ts,
             )
+            close_late_updates: dict[str, Any] = {'paid_fen': verified_paid_fen}
+            if closing.get('auto_fulfills_on_pay'):
+                close_late_updates['driver_accepted_at'] = paid_at_ts
             late = await asyncio.to_thread(
                 self._store.transition_order,
                 closing['id'],
                 expected_version=closing['version'],
                 to_status='LATE_PAID',
                 expected_from={'CLOSING'},
-                updates={'paid_fen': verified_paid_fen},
+                updates=close_late_updates,
                 actor='payment_gateway',
                 event_type='LATE_PAYMENT_DETECTED_ON_CLOSE',
-                detail={'out_trade_no': out_trade_no, 'paid_fen': verified_paid_fen},
+                detail={
+                    'out_trade_no': out_trade_no,
+                    'paid_fen': verified_paid_fen,
+                    **({'paid_fen_inferred_from_order': True} if paid_inferred else {}),
+                },
             )
             if late:
                 await publish_order_update(late, provider)
@@ -822,8 +933,11 @@ class OrderEngine:
                 'refund_result': rf,
             }
 
-        if close_res.outcome in ('CLOSED', 'NOT_FOUND'):
-            await asyncio.to_thread(self._store.update_attempt, out_trade_no, status='CLOSED')
+        if close_res.outcome in ('CLOSED', 'NOT_FOUND', 'CLOSED_UNREVOKED'):
+            is_unrevoked = close_res.outcome == 'CLOSED_UNREVOKED'
+            await asyncio.to_thread(
+                self._store.update_attempt, out_trade_no, status='UNREVOKED' if is_unrevoked else 'CLOSED',
+            )
             if abort_pending_changes:
                 await asyncio.to_thread(self._store.abort_all_pending_changes, closing['id'])
             done = await asyncio.to_thread(
@@ -833,13 +947,13 @@ class OrderEngine:
                 to_status=terminal_on_closed,
                 expected_from={'CLOSING'},
                 actor=actor,
-                event_type='ORDER_CLOSED',
-                detail={'reason': reason, 'gateway_outcome': close_res.outcome},
+                event_type='ORDER_CLOSED_UNREVOKED' if is_unrevoked else 'ORDER_CLOSED',
+                detail={'reason': reason, 'gateway_outcome': close_res.outcome, 'detail': close_res.detail},
             )
             if done:
                 await publish_order_update(done, provider)
                 await publish_order_closed(done['id'], terminal_on_closed)
-            return {'closed': True, 'status': terminal_on_closed}
+            return {'closed': True, 'unrevoked': is_unrevoked, 'status': terminal_on_closed}
 
         return {'closed': False, 'detail': close_res.detail or close_res.outcome}
 
@@ -893,16 +1007,17 @@ class OrderEngine:
             # Strict financial assertions
             if q.out_trade_no != out_trade_no:
                 raise OrderError('Gateway query out_trade_no mismatch', code='gateway_mismatch')
-            if int(q.paid_fen) != int(attempt['amount_fen']):
+            verified_paid_fen, paid_fen_inferred = self._resolve_verified_paid_fen(adapter, order, attempt, q)
+            if verified_paid_fen != int(attempt['amount_fen']):
                 await asyncio.to_thread(
                     self._store.append_audit,
                     order['id'],
                     'PAID_AMOUNT_MISMATCH',
                     actor='security',
-                    detail={'expected_fen': attempt['amount_fen'], 'actual_fen': q.paid_fen},
+                    detail={'expected_fen': attempt['amount_fen'], 'actual_fen': verified_paid_fen},
                 )
                 raise OrderError(
-                    f'实付金额不一致（预期 {attempt["amount_fen"]} 分，网关返回 {q.paid_fen} 分），拒绝放行！',
+                    f'实付金额不一致（预期 {attempt["amount_fen"]} 分，网关返回 {verified_paid_fen} 分），拒绝放行！',
                     code='amount_mismatch',
                 )
             if str(q.currency or 'CNY').upper() != str(order['currency']).upper():
@@ -916,16 +1031,26 @@ class OrderEngine:
             # (state_conflict) never leaves attempt='PAID' to short-circuit gateway retries.
             if order['status'] in ('AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'):
                 await asyncio.to_thread(self._store.abort_all_pending_changes, order['id'])
+                paid_updates: dict[str, Any] = {'paid_fen': verified_paid_fen}
+                # If vendor cloud auto-fulfills immediately on payment, mark driver_accepted_at now
+                # so reconciler NEVER blind-refunds on a later `not_found`.
+                if order.get('auto_fulfills_on_pay'):
+                    paid_updates['driver_accepted_at'] = paid_at_ts
                 paid_order = await asyncio.to_thread(
                     self._store.transition_order,
                     order['id'],
                     expected_version=order['version'],
                     to_status='PAID_QUEUED',
                     expected_from={'AWAITING_PAYMENT', 'PENDING_CHANGE_CONFIRM'},
-                    updates={'paid_fen': int(q.paid_fen)},
+                    updates=paid_updates,
                     actor='payment_gateway',
                     event_type='PAYMENT_VERIFIED',
-                    detail={'out_trade_no': out_trade_no, 'provider_txn_id': q.provider_txn_id, 'paid_fen': q.paid_fen},
+                    detail={
+                        'out_trade_no': out_trade_no,
+                        'provider_txn_id': q.provider_txn_id,
+                        'paid_fen': verified_paid_fen,
+                        **({'paid_fen_inferred_from_order': True} if paid_fen_inferred else {}),
+                    },
                 )
                 if paid_order is not None:
                     await asyncio.to_thread(
@@ -949,16 +1074,24 @@ class OrderEngine:
 
             # Race path: payment arrived AFTER close / cancel / expire -> LATE_PAID + automatic full refund
             if order['status'] in ('CLOSING', 'CANCELLED', 'EXPIRED'):
+                late_updates: dict[str, Any] = {'paid_fen': verified_paid_fen}
+                if order.get('auto_fulfills_on_pay'):
+                    late_updates['driver_accepted_at'] = paid_at_ts
                 late = await asyncio.to_thread(
                     self._store.transition_order,
                     order['id'],
                     expected_version=order['version'],
                     to_status='LATE_PAID',
                     expected_from={'CLOSING', 'CANCELLED', 'EXPIRED'},
-                    updates={'paid_fen': int(q.paid_fen)},
+                    updates=late_updates,
                     actor='payment_gateway',
                     event_type='LATE_PAYMENT_ARRIVED',
-                    detail={'out_trade_no': out_trade_no, 'provider_txn_id': q.provider_txn_id, 'paid_fen': q.paid_fen},
+                    detail={
+                        'out_trade_no': out_trade_no,
+                        'provider_txn_id': q.provider_txn_id,
+                        'paid_fen': verified_paid_fen,
+                        **({'paid_fen_inferred_from_order': True} if paid_fen_inferred else {}),
+                    },
                 )
                 if late is None:
                     fresh = await asyncio.to_thread(self._store.get_order, order['id']) or order
@@ -1004,7 +1137,7 @@ class OrderEngine:
             dup_rf = await self._refunds.refund_duplicate_attempt(
                 order['id'],
                 out_trade_no=out_trade_no,
-                paid_fen=int(q.paid_fen),
+                paid_fen=verified_paid_fen,
                 reason_detail=f'Second/late payment arrived while order was in {order["status"]}',
             )
             return {'ok': True, 'late_paid': True, 'duplicate_payment': True, 'refund_result': dup_rf, 'order': order}

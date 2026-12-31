@@ -688,7 +688,12 @@ class RefundEngine:
                 refund_fen=refund_fen,
                 total_fen=gateway_total_fen,
                 reason=f'MANUAL: {clean_reason}'[:120],
-                metadata={'order_id': order['id'], 'item_keys': target_keys, 'operator_note': operator_note},
+                metadata={
+                    'order_id': order['id'],
+                    'item_keys': target_keys,
+                    'operator_note': operator_note,
+                    'trigger_source': 'MANUAL',
+                },
             )
         except Exception as exc:
             # Gateway may have accepted the request before timing out / raising; keep the reserved row

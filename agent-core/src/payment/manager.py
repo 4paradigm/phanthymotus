@@ -53,8 +53,9 @@ def _normalize_risk_limits(raw: dict[str, Any] | None) -> dict[str, Any]:
 class PaymentManager:
     """Manages configured payment & commerce providers backed by CommerceStore + 0600 secrets."""
 
-    def __init__(self, store=None):
+    def __init__(self, store=None, driver_caller=None):
         self._store = store
+        self._driver_caller = driver_caller
 
     def _get_store(self):
         if self._store is None:
@@ -255,6 +256,14 @@ class PaymentManager:
         if cls is None:
             raise ProviderConfigError(f'No adapter implementation for provider type: {ptype}')
         secrets = vault.load_secrets(provider_id)
+        if ptype == 'driver_hosted':
+            return cls(
+                provider_id,
+                row.get('config') or {},
+                secrets,
+                store=store,
+                driver_caller=self._driver_caller,
+            )
         return cls(provider_id, row.get('config') or {}, secrets)
 
     def get_default_provider_id(self) -> str | None:

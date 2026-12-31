@@ -178,6 +178,16 @@ class FulfillmentDispatcher:
                 '_currency': dispatching['currency'],
                 '_machine_ref': dispatching.get('machine_ref', ''),
             }
+            if dispatching.get('auto_fulfills_on_pay') and dispatching.get('vendor_order_id'):
+                vendor_item_refs = {
+                    it['item_key']: it['vendor_ref']
+                    for it in (dispatching.get('items') or [])
+                    if it.get('vendor_ref')
+                }
+                driver_args['_vendor_order_ref'] = {
+                    'vendor_order_id': dispatching['vendor_order_id'],
+                    'vendor_item_refs': vendor_item_refs,
+                }
 
             try:
                 res = await self._call_driver(dispatching['mcp_id'], dispatching['tool_name'], driver_args)

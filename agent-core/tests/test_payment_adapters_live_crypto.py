@@ -1240,6 +1240,210 @@ class TestCrossRepoEd25519ArmCafeE2E(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_cross_repo_ed25519_driver_hosted_armcafe_single_create_order_e2e(self):
+        """REAL cross-repo E2E: DriverHostedAdapter + real Ed25519 GrantIssuer + real CoffeePlugin.
+
+        Proves:
+          1. `POST /order/place/create` is invoked EXACTLY ONCE (at QR creation, NEVER a second time on dispatch!).
+          2. Post-payment dispatch verifies Ed25519 grant + `_vendor_order_ref` even while `isBusy` returns 423
+             (because vendor cloud already started brewing this order on payment).
+          3. CoffeePlugin worker polls `otdstatus` -> emits real ACP completion -> Core settles `FULFILLED`!
+        """
+        driver_repo = pathlib.Path(__file__).resolve().parents[3] / 'phanthymotus-driver'
+        if not (driver_repo / 'qarmbot' / 'armcafe' / 'coffee_plugin.py').exists():
+            self.skipTest(f'Sibling phanthymotus-driver repo not found at {driver_repo}')
+
+        import threading
+        for p in (str(driver_repo), str(driver_repo / 'qarmbot' / 'armcafe')):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+        from common.payment_grant import PaymentGrantVerifier
+        from common.vendor_runtime import DriverBundle
+        from coffee_client import CoffeeApiClient
+        from coffee_plugin import CoffeePlugin
+
+        from commerce.dispatcher import FulfillmentDispatcher
+        from commerce.fsm import OrderEngine
+        from commerce.grant import GrantIssuer
+        from commerce.pricing import PricingService
+        from commerce.refund import RefundEngine
+        from commerce.store import CommerceStore
+        from payment.manager import PaymentManager
+
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='cross_repo_hosted_'))
+        os.environ['PAYMENT_CREDENTIALS_DIR'] = str(tmp / 'secrets')
+        issuer = GrantIssuer(tmp / 'commerce')
+        issuer.public_info()
+        store = CommerceStore(tmp / 'orders.db')
+
+        old_env_pub = os.environ.get('MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE')
+        old_env_alg = os.environ.get('MOTUS_PAYMENT_GRANT_ALG')
+        os.environ['MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE'] = str(tmp / 'commerce' / 'public' / 'grant_public.key')
+        os.environ['MOTUS_PAYMENT_GRANT_ALG'] = 'ed25519'
+        try:
+            create_count = 0
+            payment_state = {'status': 'WAIT_PAY', 'paidAmount': 0.0}
+            otd_polls = {'cnt': 0}
+
+            def fake_incafe_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+                nonlocal create_count
+                if url.endswith('/user/auth/login'):
+                    return {'code': 200, 'result': {'token': 'tok', 'mobile': '138', 'corpUUID': 'corp_h', 'expire': 3600}}
+                if url.endswith('/order/place/isBusy'):
+                    # After QR is created & paid, machine is 423 busy brewing THIS order!
+                    return {'code': 200, 'result': {'status': 423 if create_count > 0 else 200, 'message': 'ok'}}
+                if url.endswith('/armbot/equipment/material/queryList'):
+                    return {'code': 200, 'result': {'materialList': [
+                        {'materialCode': 'cup_hot_10oz', 'countWay': 30, 'cupStatus': 1},
+                        {'materialCode': 'bean_hoppers1', 'countWay': 30, 'cupStatus': 1},
+                        {'materialCode': 'milk', 'remain': 500, 'stopThreshold': 5},
+                    ]}}
+                if url.endswith('/armbot/armCafe/makeConfig/queryList'):
+                    return {'code': 200, 'result': [
+                        {'id': 101, 'makeConfigId': 101, 'mcUUID': 'mc_101', 'name': 'hot_coffee', 'nameCn': '热美式', 'price': 12.0, 'state': 1},
+                    ]}
+                if url.endswith('/inCafe/material/queryAll'):
+                    return {'code': 200, 'result': []}
+                if url.endswith('/order/place/create'):
+                    create_count += 1
+                    return {
+                        'code': 200,
+                        'result': {
+                            'orderUUID': 'vend_uuid_live_1',
+                            'orderCode': 'IC20261231001',
+                            'tradeType': 'WECHAT',
+                            'isFree': False,
+                            'qrCodeUrl': 'weixin://wxpay/bizpayurl?pr=LIVE_INCAFE',
+                            'duration': 300,
+                            'totalPrice': 12.0,
+                            'items': [{'otdUUID': 'otd_live_1'}],
+                        },
+                    }
+                if url.endswith('/order/place/status'):
+                    return {'code': 200, 'result': {'orderUUID': payload['orderUUID'], **payment_state}}
+                if url.endswith('/order/place/otdstatus'):
+                    otd_polls['cnt'] += 1
+                    return {'code': 200, 'result': {'makeState': 'MAKING' if otd_polls['cnt'] == 1 else 'SUCCESS'}}
+                return {'code': 200, 'result': {}}
+
+            acp_done = threading.Event()
+            acp_events: list[tuple] = []
+
+            def on_acp(action_id, status, payload):
+                acp_events.append((action_id, status, payload))
+                acp_done.set()
+
+            verifier = PaymentGrantVerifier('armcafe_hosted', ledger_path=tmp / 'grants.json')
+            cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 21, 'order_poll_interval_s': 0.05}}
+            plugin = CoffeePlugin(
+                cfg,
+                client=CoffeeApiClient(cfg, requester=fake_incafe_requester),
+                notify=on_acp,
+                payment_required=True,
+                grant_verifier=verifier,
+            )
+            bundle = DriverBundle([plugin])
+
+            async def real_driver_caller(mcp_id, tool_name, args):
+                try:
+                    res = bundle.dispatch(tool_name, dict(args))
+                    if isinstance(res, dict) and 'action_id' in res:
+                        plugin.response_sent(res['action_id'])
+                        res = {**res, 'action_id': str(res['action_id'])}
+                    return res
+                except Exception as exc:
+                    return {'error': str(exc)}
+
+            providers = PaymentManager(store, driver_caller=real_driver_caller)
+            pricing = PricingService(store)
+            refunds = RefundEngine(store=store, providers=providers, driver_caller=real_driver_caller)
+            dispatcher = FulfillmentDispatcher(
+                store=store, providers=providers, issuer=issuer,
+                refunds=refunds, driver_caller=real_driver_caller,
+            )
+            engine = OrderEngine(
+                store=store, providers=providers, pricing=pricing,
+                dispatcher=dispatcher, refunds=refunds, issuer=issuer, driver_caller=real_driver_caller,
+            )
+
+            import mcp_client as _mc_h
+            from commerce.gate import parse_payable_spec as _parse_ps_h
+            saved_arm_h = _mc_h.registry.get('armcafe')
+            real_schema = plugin.get_tools()[0]['inputSchema']
+            _mc_h.registry['armcafe'] = {
+                'online': True,
+                'transport': 'http',
+                'tool_meta': {'mcp__armcafe__coffee_maker': {'tool_name': 'coffee_maker', 'payable': _parse_ps_h(real_schema)}},
+                'input_schemas': {'mcp__armcafe__coffee_maker': real_schema},
+            }
+
+            providers.add_provider(
+                provider_id='incafe_live',
+                provider_type='driver_hosted',
+                display_name='inCafe 托管收银',
+                merchant_display_name='inCafe',
+                config={'price_sync_mode': 'strict_match', 'auto_refund_via_driver': 'disabled'},
+                is_default=True,
+            )
+            pricing.set_price(mcp_id='armcafe', tool_name='coffee_maker', sku_id='101', unit_price_fen=1200, display_name='热美式')
+
+            async def run_hosted_e2e():
+                # 1. Create order -> invokes hosted_create_order -> 1st (and ONLY!) call to /order/place/create
+                created = await engine.create_order(
+                    cashier_card_id='c1', provider_id='incafe_live', mcp_id='armcafe',
+                    tool_name='coffee_maker', target_action='make',
+                    params={'goods_name': '热美式', 'count': 1},
+                )
+                self.assertEqual(create_count, 1)
+                oid = created['order_id']
+                ord_rec = store.get_order(oid)
+                self.assertEqual(ord_rec['vendor_order_id'], 'vend_uuid_live_1')
+                self.assertEqual(ord_rec['active_attempt']['qr_code_url'], 'weixin://wxpay/bizpayurl?pr=LIVE_INCAFE')
+                otn = ord_rec['active_attempt']['out_trade_no']
+
+                # 2. Customer scans WeChat QR & pays -> poll detects PAID
+                payment_state['status'] = 'PAID'
+                payment_state['paidAmount'] = 12.0
+                paid = await engine.handle_payment_hint(provider_id='incafe_live', out_trade_no=otn, auto_dispatch=False)
+                self.assertTrue(paid['paid'])
+
+                # 3. Core dispatches Ed25519 grant + _vendor_order_ref -> CoffeePlugin attaches WITHOUT calling create_order again!
+                d_res = await dispatcher.dispatch_order(oid)
+                self.assertTrue(d_res['ok'])
+                self.assertEqual(d_res['status'], 'FULFILLING')
+                self.assertEqual(create_count, 1)  # CRITICAL: NEVER double-brewed!
+
+                # 4. Wait for real CoffeePlugin worker to poll otdstatus & emit ACP completion
+                self.assertTrue(acp_done.wait(timeout=5.0), 'CoffeePlugin hosted worker did not complete')
+                aid, st, payload = acp_events[0]
+                self.assertEqual(st, 'completed')
+                self.assertEqual(payload['order_id'], oid)
+
+                handled = await dispatcher.on_acp_complete(aid, st, payload)
+                self.assertTrue(handled)
+                self.assertEqual(store.get_order(oid)['status'], 'FULFILLED')
+                self.assertEqual(create_count, 1)
+
+            try:
+                asyncio.run(run_hosted_e2e())
+            finally:
+                if saved_arm_h is None:
+                    _mc_h.registry.pop('armcafe', None)
+                else:
+                    _mc_h.registry['armcafe'] = saved_arm_h
+            plugin.stop()
+        finally:
+            store.close()
+            if old_env_pub is None:
+                os.environ.pop('MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE', None)
+            else:
+                os.environ['MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE'] = old_env_pub
+            if old_env_alg is None:
+                os.environ.pop('MOTUS_PAYMENT_GRANT_ALG', None)
+            else:
+                os.environ['MOTUS_PAYMENT_GRANT_ALG'] = old_env_alg
+
 
 if __name__ == '__main__':
     unittest.main()

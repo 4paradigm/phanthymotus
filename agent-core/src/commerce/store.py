@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS orders (
     display_code       TEXT NOT NULL DEFAULT '',
     origin_channel     TEXT NOT NULL DEFAULT 'voice',
     external_order_id  TEXT,
+    vendor_order_id    TEXT,
+    auto_fulfills_on_pay INTEGER NOT NULL DEFAULT 0,
     parent_order_id    TEXT,
     active_attempt_id  TEXT,
     grant_jti          TEXT,
@@ -331,6 +333,10 @@ class CommerceStore:
                 conn.execute('ALTER TABLE orders ADD COLUMN dispatch_busy_attempts INTEGER NOT NULL DEFAULT 0')
             if 'driver_accepted_at' not in cols:
                 conn.execute('ALTER TABLE orders ADD COLUMN driver_accepted_at REAL')
+            if 'vendor_order_id' not in cols:
+                conn.execute('ALTER TABLE orders ADD COLUMN vendor_order_id TEXT')
+            if 'auto_fulfills_on_pay' not in cols:
+                conn.execute('ALTER TABLE orders ADD COLUMN auto_fulfills_on_pay INTEGER NOT NULL DEFAULT 0')
             self._conn = conn
             return conn
 
@@ -764,6 +770,7 @@ class CommerceStore:
         if row is None:
             return None
         d = dict(row)
+        d['auto_fulfills_on_pay'] = bool(d.get('auto_fulfills_on_pay'))
         d['canonical_request'] = json.loads(d['canonical_request'])
         items = conn.execute(
             'SELECT * FROM order_items WHERE order_id = ? ORDER BY item_key', (d['id'],)
@@ -814,9 +821,10 @@ class CommerceStore:
                         mcp_id, tool_name, target_action, currency,
                         total_fen, paid_fen, refunded_fen, quote_hash, machine_ref,
                         canonical_request, display_code, origin_channel,
-                        external_order_id, parent_order_id, active_attempt_id,
+                        external_order_id, vendor_order_id, auto_fulfills_on_pay,
+                        parent_order_id, active_attempt_id,
                         expires_at, created_at, updated_at
-                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         order['id'], order['status'], order['cashier_card_id'], order['provider_id'],
@@ -825,7 +833,9 @@ class CommerceStore:
                         order['quote_hash'], order.get('machine_ref', ''),
                         json.dumps(order['canonical_request'], ensure_ascii=False),
                         order.get('display_code', ''), order.get('origin_channel', 'voice'),
-                        order.get('external_order_id'), order.get('parent_order_id'),
+                        order.get('external_order_id'), order.get('vendor_order_id'),
+                        1 if order.get('auto_fulfills_on_pay') else 0,
+                        order.get('parent_order_id'),
                         attempt['id'] if attempt else None,
                         float(order['expires_at']), now, now,
                     ),
@@ -836,13 +846,14 @@ class CommerceStore:
                         INSERT INTO order_items (
                             id, order_id, item_key, sku_id, name, qty,
                             list_price_fen, unit_price_fen, subtotal_fen, allocated_paid_fen,
-                            fulfill_status, refund_status, spec_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?)
+                            fulfill_status, vendor_ref, refund_status, spec_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, 'NONE', ?)
                         """,
                         (
                             it['id'], order['id'], it['item_key'], str(it['sku_id']), it['name'], int(it['qty']),
                             int(it['list_price_fen']), int(it['unit_price_fen']),
                             int(it['subtotal_fen']), int(it['allocated_paid_fen']),
+                            it.get('vendor_ref'),
                             json.dumps(it.get('spec') or {}, ensure_ascii=False),
                         ),
                     )
@@ -974,7 +985,7 @@ class CommerceStore:
                 JOIN payment_attempts a ON a.order_id = o.id
                 WHERE o.status IN ('CANCELLED', 'EXPIRED')
                   AND o.updated_at >= ?
-                  AND a.status IN ('OPEN', 'CLOSING', 'CLOSED')
+                  AND a.status IN ('OPEN', 'CLOSING', 'CLOSED', 'UNREVOKED')
                 ORDER BY o.updated_at DESC
                 LIMIT ?
                 """,
