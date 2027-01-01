@@ -248,6 +248,7 @@ class _StreamAccumulator:
         self.tool_calls: dict[int, dict] = {}
         self.finish_reason: str | None = None
         self.usage = None
+        self.answered = False
         self.chunks = 0
 
     @property
@@ -279,6 +280,7 @@ class _StreamAccumulator:
         if delta is None:
             return
 
+        self.answered = True
         text = _attr(delta, 'content', '')
         if text:
             self.content_parts.append(text)
@@ -416,6 +418,8 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
                     if first else
                     f'stream stalled {CHUNK_TIMEOUT_S:.0f}s after {acc.chunks} chunks')
             raise _timeout(url, f'{model}: {what} (elapsed {waited:.1f}s)') from None
+        if _attr(chunk, 'success') is False or _attr(chunk, 'error'):
+            raise ValueError(f'{model}: HTTP 200，但 LLM 返回错误，请检查接口配置')
         acc.feed(chunk)
 
 
@@ -784,6 +788,8 @@ class Client():
                     except Exception:
                         pass
 
+                if not acc.answered:
+                    raise ValueError(f'{model}: HTTP 200，但未收到有效的流式回复，请检查 LLM 接口地址')
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(acc.usage, elapsed)
                 think = f' | reasoning={len(acc.reasoning)}字' if acc.reasoning else ''
@@ -825,6 +831,8 @@ class Client():
                     stream=False,
                     **_extra(client, think_mode),
                 ))
+                if not _attr(response, 'choices') or _attr(response.choices[0], 'message') is None:
+                    raise ValueError(f'{model}: HTTP 200，但未收到有效的对话回复，请检查 LLM 接口地址')
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''
